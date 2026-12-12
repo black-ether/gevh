@@ -1,10 +1,10 @@
 ---
 id: session-ingestion
-status: awaiting-evaluation
+status: done
 base: f22445d
 revision: 1
 requests: [R1]
-evaluation: pending
+evaluation: accepted
 related: [session-foundation]
 ---
 
@@ -27,7 +27,7 @@ Done when: Open prefixes retain identities and evidence, late data resolves cons
 
 # Close-out
 
-Outcome: Done-when met locally. Independent evaluation pending.
+Outcome: Done-when met locally. Accepted after focused verification of prefix identities, late correlation and finalized replay (18 session tests passed locally).
 Verified: Windows working tree gevh 94 pass (local, 93 library including 18 session tests, 1 main, 0 bench, 0 inspect). Includes a pre-existing user test. Formatting, strict all-target Clippy, release build and release inspector fixture checks passed.
 Not verified: Other platforms, clean checkout and remote CI. No remote configured.
 Deviations: None. In-place response enrichment avoids merges and aliases.
