@@ -1021,7 +1021,7 @@ fn short_tokens(n: u64) -> String {
 
 /// `file://` URL for a local path. Forward slashes and percent-encoding of the characters that
 /// actually break a URL; plenty of terminals accept the raw path, but a correct URL costs little.
-fn file_url(path: &str) -> String {
+pub(crate) fn file_url(path: &str) -> String {
     let norm = path.replace('\\', "/");
     let norm = if norm.starts_with('/') {
         norm
@@ -1417,78 +1417,89 @@ fn draw_detail_tab(
         );
         return;
     };
-    if let Some(s) = &app.imported {
-        let a = &s.activities[index];
-        let status = crate::execution::status(a);
-        let mut lines = vec![Line::styled(
-            format!(
-                "#{} {} · {}",
-                index + 1,
-                crate::execution::clean(crate::execution::label(a)),
-                st_label(status)
-            ),
-            Style::new().fg(status_color(status)).bold(),
-        )];
-        lines.extend(crate::execution::detail(s, a));
-        draw_detail_text(
-            f,
-            (&mut app.details.entry(pane).or_default().viewport, palette),
-            pane,
-            body,
-            bg,
-            hits,
-            lines,
-        );
-        return;
-    }
-    let ev = &app.session.events[index];
-    let st = ev.status_at(app.clock_ms);
-    let buf = f.buffer_mut();
-    let mut x = body.x;
-    let y = body.y;
-
-    // Row 1: identity, status, direction, spend, elapsed.
-    let head = [
+    let imported = app.imported.as_ref().map(|s| (s, &s.activities[index]));
+    let (id, title, st, io, tokens, timing, file) = if let Some((s, a)) = imported {
+        use crate::execution;
         (
-            format!("#{} ", ev.id),
-            Style::new()
-                .fg(status_color(st))
-                .add_modifier(Modifier::BOLD),
-        ),
+            index as u64 + 1,
+            execution::clean(execution::label(a)),
+            execution::status(a),
+            execution::category(a).1,
+            None,
+            execution::timing(a),
+            execution::file(s, a),
+        )
+    } else {
+        let ev = &app.session.events[index];
         (
-            format!("{}  ", ev.title),
-            Style::new().fg(Color::Rgb(235, 238, 246)),
-        ),
-        (
-            format!("{} {}  ", st_label(st), ev.io.label()),
-            Style::new().fg(status_color(st)),
-        ),
-        (
-            format!(
-                "tokens {}{}  ",
-                short_tokens(ev.tokens),
-                if ev.tokens > crate::data::EXPENSIVE_TOKENS {
-                    " (!)"
-                } else {
-                    ""
-                }
-            ),
-            if ev.tokens > crate::data::EXPENSIVE_TOKENS {
-                Style::new()
-                    .fg(Color::Rgb(255, 232, 120))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().fg(Color::Rgb(205, 210, 220))
-            },
-        ),
-        (
+            ev.id,
+            ev.title.clone(),
+            ev.status_at(app.clock_ms),
+            ev.io,
+            Some(ev.tokens),
             format!(
                 "{:.1}s / {:.1}s  ",
                 (app.clock_ms.saturating_sub(ev.start_ms).min(ev.dur_ms)) as f64 / 1000.0,
                 ev.dur_ms as f64 / 1000.0
             ),
-            Style::new().fg(app.theme.palette().muted),
+            ev.file.clone(),
+        )
+    };
+    let buf = f.buffer_mut();
+    let mut x = body.x;
+    let y = body.y;
+
+    // Row 1: identity, status, direction, spend, elapsed.
+    let spend = tokens.map_or_else(String::new, |n| {
+        format!(
+            "tokens {}{}  ",
+            short_tokens(n),
+            if n > crate::data::EXPENSIVE_TOKENS {
+                " (!)"
+            } else {
+                ""
+            }
+        )
+    });
+    let state = if st == Status::Unknown
+        && imported.is_some_and(|(_, a)| {
+            matches!(
+                a.kind,
+                crate::session::Kind::User
+                    | crate::session::Kind::Instruction
+                    | crate::session::Kind::Assistant
+            )
+        }) {
+        format!("recorded {}  ", io.label())
+    } else {
+        format!("{} {}  ", st_label(st), io.label())
+    };
+    let number = format!("#{id} ");
+    let title = if imported.is_some() {
+        let reserved = number.width() + state.width() + timing.width() + 2;
+        shorten(
+            &title,
+            (body.width as usize).saturating_sub(reserved).max(10),
+        )
+    } else {
+        title
+    };
+    let head = [
+        (number, Style::new().fg(status_color(st)).bold()),
+        (
+            format!("{title}  "),
+            Style::new().fg(Color::Rgb(235, 238, 246)),
         ),
+        (state, Style::new().fg(status_color(st))),
+        (
+            spend,
+            if tokens.is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS) {
+                Style::new().fg(Color::Rgb(255, 232, 120)).bold()
+            } else {
+                Style::new().fg(Color::Rgb(205, 210, 220))
+            },
+        ),
+        (timing, Style::new().fg(palette.muted)),
     ];
     for (text, style) in head {
         if x >= body.right() {
@@ -1499,78 +1510,128 @@ fn draw_detail_tab(
     }
 
     // Row 2: the file link, drawn by hand so it can carry an OSC 8 hyperlink after the frame.
+    let expanded = app.details[&pane].viewport.metadata;
     if body.height >= 3 {
         let y2 = y + 1;
-        x = buf
-            .set_stringn(
-                body.x,
+        let mut right = body.right();
+        if imported.is_some() {
+            let key = app.shortcuts.hint(KeyCode::Enter, KeyModifiers::NONE);
+            let toggle = format!("{} Metadata [{}]", if expanded { "▾" } else { "▸" }, key);
+            let width = (toggle.width() as u16).min(body.width);
+            right -= width;
+            let rect = Rect::new(right, y2, width, 1);
+            hits.metadata_buttons.push((pane, rect));
+            buf.set_stringn(
+                right,
                 y2,
-                "file ",
-                body.width as usize,
-                Style::new().fg(app.theme.palette().muted).bg(bg),
-            )
-            .0;
-        if let Some(path) = &ev.file {
-            let room = body.right().saturating_sub(x + 2) as usize;
-            if room >= 8 {
-                let full = path.display().to_string();
-                let text = shorten(&full, room.min(56));
-                if text != "…" {
-                    let text_w = UnicodeWidthStr::width(text.as_str()) as u16;
+                toggle,
+                width as usize,
+                Style::new().fg(palette.accent).bg(bg),
+            );
+            if file.is_none() && right - body.x >= 26 {
+                buf.set_string(
+                    body.x,
+                    y2,
+                    "j/k scroll · Home/End",
+                    Style::new().fg(palette.muted).bg(bg),
+                );
+            }
+        }
+        if imported.is_none() || file.is_some() && right - body.x >= 16 {
+            x = buf
+                .set_stringn(
+                    body.x,
+                    y2,
+                    "file ",
+                    body.width as usize,
+                    Style::new().fg(app.theme.palette().muted).bg(bg),
+                )
+                .0;
+            if let Some(path) = &file {
+                let room = right.saturating_sub(x + 2) as usize;
+                if room >= 8 {
+                    let full = path.display().to_string();
+                    let text = shorten(&full, room.min(56));
+                    if text != "…" {
+                        let text_w = UnicodeWidthStr::width(text.as_str()) as u16;
+                        buf.set_stringn(
+                            x + 1,
+                            y2,
+                            "↗",
+                            1,
+                            Style::new().fg(app.theme.palette().link).bg(bg),
+                        );
+                        buf.set_stringn(
+                            x + 2,
+                            y2,
+                            &text,
+                            room,
+                            Style::new()
+                                .fg(app.theme.palette().link)
+                                .bg(bg)
+                                .add_modifier(Modifier::UNDERLINED),
+                        );
+                        hits.file_links.push(crate::app::FileLink {
+                            rect: Rect::new(x + 2, y2, text_w, 1),
+                            url: file_url(&full),
+                            imported_pane: imported.map(|_| pane),
+                            text,
+                        });
+                    }
+                } else {
                     buf.set_stringn(
-                        x + 1,
+                        x,
                         y2,
-                        "↗",
+                        "…",
                         1,
                         Style::new().fg(app.theme.palette().link).bg(bg),
                     );
-                    buf.set_stringn(
-                        x + 2,
-                        y2,
-                        &text,
-                        room,
-                        Style::new()
-                            .fg(app.theme.palette().link)
-                            .bg(bg)
-                            .add_modifier(Modifier::UNDERLINED),
-                    );
-                    hits.file_links.push(crate::app::FileLink {
-                        rect: Rect::new(x + 2, y2, text_w, 1),
-                        url: file_url(&full),
-                        text,
-                    });
                 }
             } else {
                 buf.set_stringn(
                     x,
                     y2,
-                    "…",
-                    1,
-                    Style::new().fg(app.theme.palette().link).bg(bg),
+                    "(none)",
+                    body.width.saturating_sub(x - body.x) as usize,
+                    Style::new().fg(app.theme.palette().muted).bg(bg),
                 );
             }
-        } else {
-            buf.set_stringn(
-                x,
-                y2,
-                "(none)",
-                body.width.saturating_sub(x - body.x) as usize,
-                Style::new().fg(app.theme.palette().muted).bg(bg),
-            );
         }
     }
-
-    // Model context uses its own scroll position and never reads the model answer.
+    // Keep identity and actions visible as long content scrolls.
+    let fixed = if imported.is_some() && body.height < 3 {
+        body.height.saturating_sub(1)
+    } else {
+        2
+    };
     let out = Rect::new(
         body.x,
-        body.y + 2,
+        body.y + fixed,
         body.width,
-        body.height.saturating_sub(2),
+        body.height.saturating_sub(fixed),
     );
     if out.height == 0 {
         app.details.entry(pane).or_default().viewport.fit(0, 0);
         return;
     }
+    if let Some((s, a)) = imported {
+        let lines = if expanded {
+            crate::execution::metadata(s, a)
+        } else {
+            crate::execution::detail(s, a, &palette)
+        };
+        draw_detail_text(
+            f,
+            (&mut app.details.entry(pane).or_default().viewport, palette),
+            pane,
+            out,
+            bg,
+            hits,
+            lines,
+        );
+        return;
+    }
+    let ev = &app.session.events[index];
     let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
     lines.push(Line::from(Span::styled(
         format!(
@@ -1840,6 +1901,59 @@ fn trunc(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_detail_links_and_evidence_follow_the_selected_activity() {
+        use crate::session::Ingestor;
+        use serde_json::json;
+        let mut reader =
+            Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        for row in [
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"shell","type":"CommandExecution","command":["sh","-c","cat ui.rs"],"cwd":"src","parsed_cmd":[{"path":"ui.rs"}],"aggregated_output":"example output","exit_code":0,"status":"completed","duration_ms":42}}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"change","type":"FileChange","changes":{"../elsewhere.rs":{"type":"update","unified_diff":"+changed"}}}}}),
+        ] {
+            reader.push(format!("{row}\n").as_bytes());
+        }
+        let mut app = App::from_session(reader.finish());
+        let mut terminal = Terminal::new(TestBackend::new(84, 20)).unwrap();
+        let mut render = |app: &mut App| {
+            let mut hits = HitRects::default();
+            terminal
+                .draw(|f| draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut hits))
+                .unwrap();
+            app.hits = hits;
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(84)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let initial = render(&mut app);
+        for token in [
+            "Shell command",
+            "exit 0",
+            "42 ms",
+            "$ cat ui.rs",
+            "Working directory  src",
+            "example output",
+            "▸ Metadata",
+        ] {
+            assert!(initial.contains(token), "{initial}");
+        }
+        assert!(!initial.contains("Raw record"));
+        let link = &app.hits.file_links[0];
+        assert!(link.url.ends_with("/src/ui.rs"));
+        assert_eq!(link.imported_pane, Some(0));
+        app.details.get_mut(&0).unwrap().viewport.metadata = true;
+        assert!(render(&mut app).contains("Activity ID"));
+        app.sel = Some(1);
+        let next = render(&mut app);
+        assert!(next.contains("+changed") && !next.contains("Activity ID"));
+        assert!(app.hits.file_links.is_empty());
+    }
+
     #[test]
     fn imported_workspace_retains_controls_and_status() {
         use crossterm::event::{KeyCode, KeyEvent};

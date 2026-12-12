@@ -82,6 +82,7 @@ pub struct HitRects {
     /// Clickable file links in visible detail panes.
     pub file_links: Vec<FileLink>,
     pub detail_scrollbars: Vec<Scrollbar>,
+    pub metadata_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub detail_pin_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
     /// (view, owning pane, rect) for each tab drawn last frame.
@@ -185,6 +186,7 @@ fn encode_key(key: KeyEvent, ctrl: bool, alt: bool) -> Vec<u8> {
 /// Where the detail pane's file link was drawn, plus what to emit for it.
 #[derive(Clone, Debug)]
 pub struct FileLink {
+    pub(crate) imported_pane: Option<crate::bsp::PaneId>,
     pub rect: Rect,
     pub url: String,
     /// The visible text, for the OSC 8 injection after the frame.
@@ -264,6 +266,8 @@ pub(crate) enum DetailId {
 
 #[derive(Default)]
 pub(crate) struct TextViewport {
+    pub(crate) metadata: bool,
+    content_scroll: u16,
     event: Option<DetailId>,
     scroll: u16,
     page: u16,
@@ -561,6 +565,36 @@ impl App {
     /// Sets the initial output offset for a headless Detail render.
     pub fn set_detail_scroll(&mut self, pane: crate::bsp::PaneId, scroll: u16) {
         self.prepare_detail(pane).viewport.scroll = scroll;
+    }
+
+    fn toggle_metadata(&mut self, pane: crate::bsp::PaneId) {
+        let view = &mut self.prepare_detail(pane).viewport;
+        view.metadata = !view.metadata;
+        if view.metadata {
+            view.content_scroll = view.scroll;
+            view.scroll = 0;
+        } else {
+            view.scroll = view.content_scroll;
+        }
+        self.detail_scroll_drag = None;
+    }
+
+    fn open_imported_file(&mut self, pane: crate::bsp::PaneId) {
+        let Some(index) = self.detail_event_index(pane) else {
+            return;
+        };
+        let Some(path) = self
+            .imported
+            .as_ref()
+            .and_then(|s| crate::execution::file(s, &s.activities[index]))
+        else {
+            return;
+        };
+        // Keep imported filenames out of the Windows command interpreter.
+        #[cfg(windows)]
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+        #[cfg(not(windows))]
+        self.open_path(&crate::ui::file_url(&path.to_string_lossy()));
     }
 
     fn toggle_detail_pin(&mut self, pane: crate::bsp::PaneId) {
@@ -1480,6 +1514,14 @@ impl App {
         let pane = self.layout.focus();
         match self.kind() {
             pane::Kind::Detail => {
+                if self.imported.is_some() && key.code == KeyCode::Enter {
+                    self.toggle_metadata(pane);
+                    return;
+                }
+                if self.imported.is_some() && key.code == KeyCode::Char('o') {
+                    self.open_imported_file(pane);
+                    return;
+                }
                 if key.code == KeyCode::Char('p') {
                     self.toggle_detail_pin(pane);
                     return;
@@ -2105,6 +2147,16 @@ impl App {
                     self.toggle_detail_pin(pane);
                     return;
                 }
+                if let Some(&(pane, _)) = self
+                    .hits
+                    .metadata_buttons
+                    .iter()
+                    .find(|(_, r)| r.contains(point))
+                {
+                    self.layout.set_focus(pane);
+                    self.toggle_metadata(pane);
+                    return;
+                }
                 if let Some(bar) = self.hits.detail_scrollbars.iter().copied().find(|bar| {
                     bar.track.contains(point) && self.kind_in(bar.pane) == pane::Kind::Detail
                 }) {
@@ -2130,6 +2182,10 @@ impl App {
                     .iter()
                     .find(|link| link.rect.contains(position))
                 {
+                    if let Some(pane) = link.imported_pane {
+                        self.open_imported_file(pane);
+                        return;
+                    }
                     let url = link.url.clone();
                     self.open_path(&url);
                     return;
@@ -3074,7 +3130,7 @@ mod viewport_tests {
         let session = app.imported.as_ref().unwrap();
         let id = session.activities[i].id.clone();
         assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
-        assert!(crate::execution::detail(session, &session.activities[i])
+        assert!(crate::execution::metadata(session, &session.activities[i])
             .iter()
             .any(|line| line.to_string().contains(&id)));
         key(&mut app, KeyCode::Char('p'));
@@ -3117,7 +3173,7 @@ mod viewport_tests {
         assert!(
             text.contains("Retrieval")
                 && text.contains("fixture data")
-                && text.contains("Parent · Recorded")
+                && !text.contains("Parent · Recorded")
         );
         assert!(app.hits.file_links.is_empty());
         let area = app
@@ -3136,6 +3192,19 @@ mod viewport_tests {
             frame(&mut app, &mut terminal);
         }
         assert!(app.take_selection_copy().unwrap().contains("Retrieval"));
+        let toggle = app
+            .hits
+            .metadata_buttons
+            .iter()
+            .find(|(p, _)| *p == detail)
+            .unwrap()
+            .1;
+        click(&mut app, toggle);
+        frame(&mut app, &mut terminal);
+        assert!(body_text(&app, &terminal, detail).contains("Parent · Recorded"));
+        key(&mut app, KeyCode::Enter);
+        frame(&mut app, &mut terminal);
+        assert!(!body_text(&app, &terminal, detail).contains("Parent · Recorded"));
         app.layout.set_focus(0);
         app.pointer = None;
         for code in ['s', 'r', 'o'] {

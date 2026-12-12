@@ -1,7 +1,11 @@
 //! Read-only wall projection. Keep source evidence on its own activity.
+use crate::appearance::Palette;
 use crate::data::{Answer, Io, Kind as Brick, Status};
 use crate::session::{Activity, Evidence, Kind, Link, Occurrence, Session};
-use ratatui::text::Line;
+use ratatui::{
+    style::{Color, Style},
+    text::{Line, Span},
+};
 use serde_json::Value;
 
 pub(crate) fn label(a: &Activity) -> &str {
@@ -131,55 +135,274 @@ fn text(lines: &mut Vec<String>, value: &str) {
     );
 }
 
-fn value(lines: &mut Vec<String>, v: &Value) {
-    match v {
-        Value::String(s) => text(lines, s),
-        Value::Null => lines.push("Content unavailable".into()),
-        Value::Array(items) if !items.is_empty() => {
-            for item in items {
-                let part = item["text"].as_str().filter(|_| {
-                    matches!(
-                        item["type"].as_str(),
-                        Some(
-                            "text"
-                                | "input_text"
-                                | "output_text"
-                                | "summary_text"
-                                | "reasoning_text"
+fn decoded(v: &Value) -> Option<Value> {
+    let input = v.as_str()?.trim();
+    if !input.starts_with(['{', '[']) {
+        return None;
+    }
+    serde_json::from_str(input).ok()
+}
+
+struct Body<'a> {
+    lines: Vec<Line<'static>>,
+    palette: &'a Palette,
+}
+
+impl Body<'_> {
+    fn section(&mut self, title: &str) {
+        if !self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+        self.lines.push(Line::styled(
+            format!("──── {} ────", clean(title)),
+            Style::new().fg(self.palette.accent).bold(),
+        ));
+    }
+    fn plain(&mut self, t: &str) {
+        self.lines.extend(
+            t.lines()
+                .map(|l| Line::styled(clean(l), Style::new().fg(Color::Rgb(198, 204, 218)))),
+        );
+    }
+    fn field(&mut self, key: &str, v: &Value) {
+        if v.is_null() || v.as_str() == Some("") {
+            return;
+        }
+        let label = Span::styled(
+            format!("{}  ", clean(key).replace('_', " ")),
+            Style::new().fg(self.palette.muted),
+        );
+        if !v.is_array() && !v.is_object() && !v.as_str().is_some_and(|t| t.contains('\n')) {
+            self.lines.push(Line::from(vec![
+                label,
+                Span::raw(v.as_str().map(clean).unwrap_or_else(|| v.to_string())),
+            ]));
+        } else {
+            self.lines.push(Line::from(label));
+            self.value(v);
+        }
+    }
+    fn value(&mut self, v: &Value) {
+        match v {
+            Value::String(t) => self.plain(t),
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(t) = item["text"].as_str().filter(|_| {
+                        matches!(
+                            item["type"].as_str(),
+                            Some(
+                                "input_text"
+                                    | "output_text"
+                                    | "text"
+                                    | "summary_text"
+                                    | "reasoning_text"
+                            )
                         )
-                    )
-                });
-                if let Some(s) = part {
-                    text(lines, s);
-                } else {
-                    value(lines, item);
+                    }) {
+                        self.plain(t)
+                    } else {
+                        self.value(item)
+                    }
                 }
             }
+            Value::Object(fields) => {
+                for (key, v) in fields {
+                    self.field(key, v);
+                }
+            }
+            Value::Null => self.plain("Content unavailable"),
+            _ => self.plain(&v.to_string()),
         }
-        _ => text(lines, &serde_json::to_string_pretty(v).unwrap()),
+    }
+    fn answer(&mut self, v: &Value) {
+        let start = self.lines.len();
+        self.value(v);
+        let md = self
+            .lines
+            .drain(start..)
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.lines
+            .extend(crate::answer::render(&Answer::Markdown(md)));
+    }
+    fn command(&mut self, v: &Value) {
+        let args = v["command"].as_array().map(Vec::as_slice);
+        // A shell wrapper is useful context, but the script is what the user ran.
+        let script = match args {
+            Some([shell, flag, script])
+                if flag.as_str().is_some_and(|f| {
+                    matches!(
+                        f.to_ascii_lowercase().as_str(),
+                        "-command" | "-c" | "-lc" | "/c"
+                    )
+                }) =>
+            {
+                self.field("Shell", shell);
+                script.as_str()
+            }
+            _ => None,
+        };
+        let cmd = if let Some(script) = script {
+            script.to_owned()
+        } else {
+            match args {
+                Some(args) => args
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|arg| {
+                        if arg.is_empty() || arg.contains(char::is_whitespace) {
+                            format!("\"{arg}\"")
+                        } else {
+                            arg.into()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                None => v["command"]
+                    .as_str()
+                    .unwrap_or("Command unavailable")
+                    .to_owned(),
+            }
+        };
+        self.section("Command");
+        for (i, line) in cmd.lines().enumerate() {
+            self.lines.push(Line::from(vec![
+                Span::styled(
+                    if i == 0 { "$ " } else { "  " },
+                    Style::new().fg(self.palette.accent),
+                ),
+                Span::styled(clean(line), Style::new().bold()),
+            ]));
+        }
+        self.field("Working directory", &v["cwd"]);
+        for cmd in v["parsed_cmd"].as_array().into_iter().flatten() {
+            self.field("Path", &cmd["path"]);
+        }
+        self.section("Output");
+        match v["output"].as_str() {
+            Some("") => self.plain("(empty)"),
+            _ => self.value(&v["output"]),
+        }
+    }
+    fn changes(&mut self, v: &Value) {
+        if let Some(files) = v["changes"].as_object() {
+            for (path, change) in files {
+                self.section(change["type"].as_str().unwrap_or("File change"));
+                self.plain(path);
+                if let Some(fields) = change.as_object() {
+                    for (key, val) in fields {
+                        match key.as_str() {
+                            "type" => {}
+                            "unified_diff" | "diff" if val.is_string() => {
+                                for line in val.as_str().unwrap().lines() {
+                                    let color = match line.chars().next() {
+                                        Some('+') => Color::Rgb(125, 219, 155),
+                                        Some('-') => Color::Rgb(255, 145, 145),
+                                        Some('@') => self.palette.accent,
+                                        _ => Color::Rgb(198, 204, 218),
+                                    };
+                                    self.lines
+                                        .push(Line::styled(clean(line), Style::new().fg(color)));
+                                }
+                            }
+                            _ => self.field(key, val),
+                        }
+                    }
+                } else {
+                    self.value(change)
+                }
+            }
+        } else {
+            self.field("Changes", &v["changes"])
+        }
+        self.field("Output", &v["stdout"]);
+        self.field("Error output", &v["stderr"]);
     }
 }
 
-fn field(lines: &mut Vec<String>, name: &str, v: &Value) {
-    if !v.is_null() && v.as_str() != Some("") {
-        lines.push(name.into());
-        value(lines, v);
+pub(crate) fn file(s: &Session, a: &Activity) -> Option<std::path::PathBuf> {
+    for o in &a.details {
+        let v = content(s, o);
+        let args;
+        let (path, cwd) = match o.role.as_str() {
+            "file change" => {
+                return v["changes"]
+                    .as_object()?
+                    .keys()
+                    .find_map(|p| workspace_file(p, None))
+            }
+            "command" => (
+                v["parsed_cmd"]
+                    .as_array()?
+                    .iter()
+                    .find_map(|c| c["path"].as_str())?,
+                v["cwd"].as_str(),
+            ),
+            "function_call" | "custom_tool_call" => {
+                let input = if v["arguments"].is_null() {
+                    &v["input"]
+                } else {
+                    &v["arguments"]
+                };
+                args = decoded(input);
+                let m = args.as_ref().unwrap_or(input);
+                (
+                    m["path"].as_str().or_else(|| m["file_path"].as_str())?,
+                    m["cwd"].as_str().or_else(|| m["workdir"].as_str()),
+                )
+            }
+            _ => continue,
+        };
+        return workspace_file(path, cwd);
     }
+    None
 }
 
-fn arguments(lines: &mut Vec<String>, v: &Value) {
-    // Codex may store function arguments as a JSON string, or a custom tool's
-    // input as an ordinary script. Decode only objects to reveal named fields.
-    let decoded = v
-        .as_str()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    if let Some(fields) = decoded.as_ref().unwrap_or(v).as_object() {
-        for (key, entry) in fields {
-            field(lines, key, entry);
-        }
+fn workspace_file(path: &str, cwd: Option<&str>) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Path};
+    let root = std::env::current_dir().ok()?;
+    let path = Path::new(path);
+    let candidate = if path.is_absolute() {
+        path.to_owned()
     } else {
-        value(lines, v);
+        if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
+            return None;
+        }
+        root.join(cwd.unwrap_or("")).join(path)
+    };
+    // Reject foreign roots and traversal before touching a source-supplied location.
+    let relative = candidate.strip_prefix(&root).ok()?;
+    if !relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
     }
+    if candidate.to_str()?.chars().any(char::is_control) || relative.to_str()?.contains(':') {
+        return None;
+    }
+    #[cfg(unix)]
+    if candidate.to_str()?.contains('\\') {
+        return None;
+    }
+    // Do not follow a symlink or junction into a different workspace or a share.
+    let mut local = root.clone();
+    for component in relative.components() {
+        local.push(component);
+        let meta = local.symlink_metadata().ok()?;
+        if meta.is_symlink() {
+            return None;
+        }
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+            return None;
+        }
+    }
+    if !local.is_file() || local.canonicalize().ok()? != root.canonicalize().ok()?.join(relative) {
+        return None;
+    }
+    Some(candidate)
 }
 
 fn timestamp(raw: &str) -> String {
@@ -224,7 +447,7 @@ fn duration(record: &crate::session::Observation) -> Option<String> {
     Some(elapsed(secs * 1000 + u128::from(nanos / 1_000_000)))
 }
 
-fn usage(lines: &mut Vec<String>, usage: Option<&Value>) {
+fn usage(usage: Option<&Value>) -> String {
     let fields = [
         ("input", ["input_tokens", "prompt_tokens"]),
         ("output", ["output_tokens", "completion_tokens"]),
@@ -243,11 +466,11 @@ fn usage(lines: &mut Vec<String>, usage: Option<&Value>) {
             Some(format!("{n} {label}"))
         })
         .collect();
-    lines.push(if parts.is_empty() {
+    if parts.is_empty() {
         "Tokens unknown".into()
     } else {
         format!("Tokens · {}", parts.join(" · "))
-    });
+    }
 }
 
 fn occurrence_metadata(lines: &mut Vec<String>, o: &Occurrence) {
@@ -264,66 +487,67 @@ fn occurrence_metadata(lines: &mut Vec<String>, o: &Occurrence) {
     }
 }
 
-pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let mut markdown = Vec::new();
+pub(crate) fn timing(a: &Activity) -> String {
+    let mut parts = vec![];
+    if let Some(code) = a
+        .records
+        .iter()
+        .rev()
+        .find_map(|r| r.native.get("exit_code")?.as_i64())
+    {
+        parts.push(format!("exit {code}"));
+    }
+    if let Some(d) = a.records.iter().rev().find_map(duration) {
+        parts.push(d)
+    }
+    if let Some(ms) = a
+        .records
+        .iter()
+        .find_map(|r| r.native.get("time_to_first_token_ms")?.as_u64())
+    {
+        parts.push(format!("first token {}", elapsed(ms.into())));
+    }
+    parts.join("  ")
+}
+
+pub(crate) fn detail(s: &Session, a: &Activity, palette: &Palette) -> Vec<Line<'static>> {
+    let mut body = Body {
+        lines: vec![],
+        palette,
+    };
     for o in &a.details {
         let v = content(s, o);
         match o.role.as_str() {
             "function_call" | "custom_tool_call" => {
                 if !v.is_object() {
-                    value(&mut lines, v);
+                    body.value(v)
                 }
-                for key in ["arguments", "input"] {
+                for (key, title) in [("arguments", "Arguments"), ("input", "Input")] {
                     if !v[key].is_null() {
-                        lines.push(if key == "input" { "Input" } else { "Arguments" }.into());
-                        arguments(&mut lines, &v[key]);
+                        body.section(title);
+                        body.value(decoded(&v[key]).as_ref().unwrap_or(&v[key]));
                     }
                 }
             }
             "function_call_output" | "custom_tool_call_output" | "result" => {
-                lines.push("Result".into());
-                value(&mut lines, v);
-            }
-            "command" => {
-                if let Some(argv) = v["command"].as_array() {
-                    lines.push("Command arguments".into());
-                    for arg in argv {
-                        value(&mut lines, arg);
-                    }
+                body.section(if a.kind == Kind::Retrieval {
+                    "Retrieval result"
                 } else {
-                    field(&mut lines, "Command", &v["command"]);
-                }
-                field(&mut lines, "Working directory", &v["cwd"]);
-                if let Some(commands) = v["parsed_cmd"].as_array() {
-                    for cmd in commands {
-                        field(&mut lines, "Recorded path", &cmd["path"]);
-                    }
-                }
-                field(&mut lines, "Output", &v["output"]);
+                    "Result"
+                });
+                body.value(decoded(v).as_ref().unwrap_or(v));
             }
-            "file change" => {
-                if let Some(changes) = v["changes"].as_object() {
-                    for (path, change) in changes {
-                        lines.push(path.clone());
-                        for (key, entry) in change.as_object().into_iter().flatten() {
-                            field(&mut lines, key, entry);
-                        }
-                        if !change.is_object() {
-                            value(&mut lines, change);
-                        }
-                    }
-                } else {
-                    field(&mut lines, "Changes", &v["changes"]);
-                }
-                field(&mut lines, "Output", &v["stdout"]);
-                field(&mut lines, "Error output", &v["stderr"]);
-            }
-            "assistant" if o.phase.as_deref() == Some("final_answer") => value(&mut markdown, v),
-            _ => value(&mut lines, v),
+            "command" => body.command(v),
+            "file change" => body.changes(v),
+            "assistant" if o.phase.as_deref() == Some("final_answer") => body.answer(v),
+            _ => body.value(v),
         }
     }
     if let Some(round) = &a.round {
+        body.lines.push(Line::styled(
+            usage(round.usage.as_ref()),
+            Style::new().fg(palette.muted),
+        ));
         if s.source.starts_with("gev:") {
             for o in &round.inputs {
                 if matches!(o.role.as_str(), "system" | "developer" | "user")
@@ -335,31 +559,41 @@ pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<Line<'static>> {
                         .flat_map(|prior| &prior.inputs)
                         .any(|prior| prior.role == o.role && prior.content_id == o.content_id)
                 {
-                    lines.push(format!("Recorded {} message", o.role));
-                    value(&mut lines, content(s, o));
+                    body.section(&format!("Recorded {} message", o.role));
+                    body.value(content(s, o));
                 }
             }
         }
         for o in &round.outputs {
             match o.role.as_str() {
                 "reasoning" if content(s, o).is_null() => {
-                    lines.push("Reasoning text unavailable from the source".into());
+                    body.plain("Reasoning text unavailable from the source")
                 }
                 "reasoning" => {
-                    lines.push("Visible reasoning".into());
-                    value(&mut lines, content(s, o));
+                    body.section("Visible reasoning");
+                    body.value(content(s, o));
+                }
+                "assistant" if o.phase.as_deref() == Some("commentary") => {
+                    body.section("Commentary");
+                    body.value(content(s, o));
                 }
                 "assistant" if s.source.starts_with("gev:") => {
-                    lines.push("Assistant response".into());
-                    value(&mut markdown, content(s, o));
+                    body.section("Assistant response");
+                    body.answer(content(s, o));
                 }
-                // These response items have their own bricks.
                 "assistant" | "function_call" | "custom_tool_call" => {}
-                _ => value(&mut lines, content(s, o)),
+                _ => body.value(content(s, o)),
             }
         }
-        usage(&mut lines, round.usage.as_ref());
     }
+    if body.lines.is_empty() {
+        body.plain("No content recorded")
+    }
+    body.lines
+}
+
+pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
+    let mut lines = vec!["Metadata".into()];
     for r in &a.records {
         if let Some(code) = r.native.get("exit_code").filter(|v| !v.is_null()) {
             lines.push(format!("Exit code {code}"))
@@ -391,20 +625,6 @@ pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<Line<'static>> {
             }
         }
     }
-    let mut rendered: Vec<_> = lines
-        .drain(..)
-        .map(|line| Line::raw(clean(&line)))
-        .collect();
-    if !markdown.is_empty() {
-        let markdown = markdown
-            .iter()
-            .map(|line| clean(line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        rendered.extend(crate::answer::render(&Answer::Markdown(markdown)));
-    }
-    lines.push(String::new());
-    lines.push("Metadata".into());
     for gap in a.gaps.iter().chain(a.round.iter().flat_map(|r| &r.gaps)) {
         lines.push(format!("Gap: {gap}"));
     }
@@ -490,17 +710,42 @@ pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<Line<'static>> {
             text(&mut lines, &serde_json::to_string_pretty(raw).unwrap());
         }
     }
-    rendered.extend(lines.into_iter().map(|line| Line::raw(clean(&line))));
-    rendered
+    lines
+        .into_iter()
+        .map(|line| Line::raw(clean(&line)))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     fn detail(s: &Session, a: &Activity) -> Vec<String> {
-        super::detail(s, a)
-            .iter()
-            .map(ToString::to_string)
+        super::detail(s, a, &crate::appearance::Theme::default().palette())
+            .into_iter()
+            .chain(super::metadata(s, a))
+            .map(|line| line.to_string())
             .collect()
+    }
+    #[test]
+    fn imported_targets_must_be_local_regular_files() {
+        let root = std::env::current_dir().unwrap();
+        let expected = root.join("src").join("ui.rs");
+        assert_eq!(workspace_file("ui.rs", Some("src")), Some(expected.clone()));
+        assert_eq!(
+            workspace_file(expected.to_str().unwrap(), None),
+            Some(expected)
+        );
+        for path in [
+            "src",
+            "missing-file",
+            "../gevh/src/ui.rs",
+            "src/../Cargo.toml",
+            "https://example.com",
+            "src/ui.rs:stream",
+            "src/ui.rs\x1b",
+        ] {
+            assert!(workspace_file(path, None).is_none(), "{path}");
+        }
+        assert!(workspace_file("Cargo.toml", Some("..")).is_none());
     }
     #[test]
     fn content_and_readable_times_precede_raw_metadata() {
@@ -559,14 +804,9 @@ mod tests {
         );
         let model_text = detail(&s, model).join("\n");
         let primary = model_text.split("\nMetadata\n").next().unwrap();
-        assert!(primary.contains("Visible summary"));
+        assert!(primary.contains("Visible summary") && primary.contains("A progress update"));
         assert!(primary.contains("Reasoning text unavailable from the source"));
-        for hidden in [
-            "A user question",
-            "Initial instructions",
-            "opaque",
-            "A progress update",
-        ] {
+        for hidden in ["A user question", "Initial instructions", "opaque"] {
             assert!(!primary.contains(hidden));
         }
         let answer = s
@@ -599,14 +839,24 @@ mod tests {
         assert_eq!(label(tool), "shell");
         let full = detail(&s, tool).join("\n");
         let (primary, metadata) = full.split_once("\nMetadata\n").unwrap();
-        assert!(primary.contains("Arguments\ncmd\necho one\necho two"));
-        assert!(primary.contains("Result\none\ntwo"));
+        assert!(primary.contains("Arguments") && primary.contains("echo one\necho two"));
+        assert!(primary.contains("Result") && primary.contains("one\ntwo"));
         assert!(!primary.contains("call_id"));
         assert!(metadata.contains("Raw record · line 1"));
         let file = s.execution().find(|a| a.kind == Kind::FileChange).unwrap();
         let full = detail(&s, file).join("\n");
         let primary = full.split_once("\nMetadata\n").unwrap().0;
         assert!(primary.contains("src/example.rs") && primary.contains("+line"));
+        let lines = super::detail(&s, file, &crate::appearance::Theme::default().palette());
+        assert_eq!(
+            lines
+                .iter()
+                .find(|l| l.to_string() == "+line")
+                .unwrap()
+                .style
+                .fg,
+            Some(Color::Rgb(125, 219, 155))
+        );
     }
     #[test]
     fn fixture_outcomes_and_evidence() {
@@ -632,8 +882,8 @@ mod tests {
             let text = detail(&s, tool).join("\n");
             assert!(
                 text.contains("Child Command")
-                    && text.contains("Input\n")
-                    && text.contains("Result\n")
+                    && text.contains("──── Input ────")
+                    && text.contains("──── Result ────")
             );
         }
     }

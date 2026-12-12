@@ -1,0 +1,3 @@
+- 2026-12-13 [G1]: New visual acceptance criteria follow the rejected fidelity milestone. Keep prior tasks unchanged. Isolate existing edits in app.rs, data.rs, shortcuts.rs, docs, AGENTS.md and .gitignore.
+- 2026-12-13 [G1]: The original renderer uses event titles and prebuilt output lines for tool and command text. Shared header spans, file hit targets and scroll rendering now serve both modes. Enter or the metadata control switches to source evidence. Only explicitly requested files under the launch directory can open through the app.
+- 2026-12-13 [G1]: Temporary frame capture shared Cargo artifacts with the library tests. Rebuilt without the harness and checked the working tree separately.
