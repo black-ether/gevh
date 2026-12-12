@@ -1,6 +1,6 @@
 //! gevh, a visual prototype of the Session.
 //!
-//! Not wired into gev / gev-editor / gev-ai. Fake data only (`src/data.rs`).
+//! Synthetic demo or a read-only execution snapshot.
 //! Run: `cargo run --release` from the crate directory.
 
 use std::io::{self, Write};
@@ -18,19 +18,113 @@ use gevh::{
     SettingsPage,
 };
 
+#[derive(Default)]
+struct Options {
+    stress: bool,
+    no_osc8: bool,
+    source: Option<(String, std::path::PathBuf)>,
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, &'static str> {
+        let mut options = Self::default();
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--stress" | "-s") => options.stress = true,
+                Some("--no-osc8") => options.no_osc8 = true,
+                Some("--session") if options.source.is_none() => {
+                    let adapter = args.next().ok_or("expected --session codex|gev FILE")?;
+                    if adapter != "codex" && adapter != "gev" {
+                        return Err("unsupported adapter, expected codex or gev");
+                    }
+                    let path = args.next().ok_or("missing session file")?;
+                    options.source = Some((adapter.to_string_lossy().into_owned(), path.into()));
+                }
+                _ => return Err("unexpected argument, see gevh --help"),
+            }
+        }
+        if options.stress && options.source.is_some() {
+            return Err("--stress cannot be combined with --session");
+        }
+        Ok(options)
+    }
+
+    fn load(&self) -> io::Result<Option<gevh::session::Session>> {
+        let Some((adapter, path)) = &self.source else {
+            return Ok(None);
+        };
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a local session file",
+            ));
+        }
+        let session = gevh::session::import(adapter, path)?;
+        if session.activities.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "no {adapter} activities found ({} diagnostics), check the file and adapter",
+                    session.diagnostics.len()
+                ),
+            ));
+        }
+        Ok(Some(session))
+    }
+}
+
+#[test]
+fn session_arguments_and_sources() {
+    let parse = |s: &str| Options::parse(s.split_whitespace().map(Into::into));
+    assert!(parse("").unwrap().load().unwrap().is_none());
+    for invalid in [
+        "--session",
+        "--session codex",
+        "--session other file",
+        "--session gev file --stress",
+        "--session gev a --session gev b",
+    ] {
+        assert!(parse(invalid).is_err());
+    }
+    for invalid in [
+        "--session gev tests/fixtures",
+        "--session codex tests/fixtures/absent.jsonl",
+        "--session gev tests/fixtures/codex.jsonl",
+        "--session codex Cargo.toml",
+    ] {
+        assert!(parse(invalid).unwrap().load().is_err());
+    }
+    for (args, n) in [
+        ("--session gev tests/fixtures/gev/direct/events.jsonl", 1),
+        ("--no-osc8 --session codex tests/fixtures/codex.jsonl", 147),
+    ] {
+        assert_eq!(
+            parse(args)
+                .unwrap()
+                .load()
+                .unwrap()
+                .unwrap()
+                .activities
+                .len(),
+            n
+        );
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().any(|a| a == "--help" || a == "-h") {
+    if std::env::args_os().any(|a| a == "--help" || a == "-h") {
         println!(
             "gevh — Session prototype\n\n\
-             USAGE:\n  cargo run --release              live session\n  \
-             cargo run --release -- --stress  5,000 bricks\n\n\
+             USAGE:\n  cargo run --release              synthetic demo\n  \
+             cargo run --release -- --stress  5,000 bricks\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
              Headless render bench: cargo run --release --bin bench"
         );
         return Ok(());
     }
-    let stress = std::env::args().any(|a| a == "--stress" || a == "-s");
-    let no_osc8 = std::env::args().any(|a| a == "--no-osc8");
+    let options = Options::parse(std::env::args_os().skip(1))?;
+    let session = options.load()?;
+    let imported = session.is_some();
     // Fail with a sentence rather than a panic when stdout is not a terminal (e.g. piped).
     if !std::io::IsTerminal::is_terminal(&io::stdout()) {
         eprintln!("gevh needs a real terminal on stdout; run it directly, not piped.");
@@ -43,16 +137,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste,)?;
     let mut terminal = ratatui::init();
 
-    // Real files so the detail pane's file:// link has somewhere to go.
-    seed_workspace();
-    let mut app = App::new();
+    // Only the demo creates example files for clickable links.
+    let mut app = if let Some(s) = session {
+        App::from_session(s)
+    } else {
+        seed_workspace();
+        App::new()
+    };
     let preferences = preferences_path();
     let shortcut_preferences = preferences
         .as_ref()
         .map(|path| path.with_file_name("shortcuts.conf"));
-    let layout_preferences = preferences
-        .as_ref()
-        .map(|path| path.with_file_name("layout.conf"));
+    let layout_preferences = preferences.as_ref().map(|path| {
+        path.with_file_name(if imported {
+            "execution-layout.conf"
+        } else {
+            "layout.conf"
+        })
+    });
     if let Some(saved) = preferences.as_ref().and_then(|path| {
         std::fs::read_to_string(path)
             .or_else(|error| {
@@ -69,13 +171,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }) {
         app.restore_appearance(&saved);
     }
-    app.osc8 = !no_osc8;
+    app.osc8 = !options.no_osc8 && !imported;
     if let Some(path) = &shortcut_preferences {
         if let Ok(saved) = load_or_create_preferences(path, &app.shortcuts.preferences()) {
             app.shortcuts.restore_preferences(&saved);
         }
     }
-    if stress {
+    if options.stress {
         app.restart_session(Mode::Stress);
     }
     if terminal

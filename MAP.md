@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-13 through Execution projection. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-13 through the imported Execution wall. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -10,13 +10,13 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 #### Application (`src/`)
 
-`src/lib.rs` — declares the shared application modules once. Application modules are private and selected types and functions are re-exported for the demo and bench. Shared inline tests run in the library target.
+`src/lib.rs` — declares the shared application modules once. Application modules are private and selected types and functions are re-exported for the TUI and bench. Shared inline tests run in the library target.
 
-`src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
+`src/main.rs` — interactive entry point. Optional `--session codex|gev FILE` finalizes a local snapshot through `session::import` before entering the terminal. No session flag starts the demo. Handles terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits demo OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
 
 `src/app.rs` — `App` state and behavior: session clock, manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines and elapsed-time refreshes for visible running Details. Removed bottom-bar diagnostics have no frame timing or self CPU sampler.
 
-`src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. Bottom controls show glyph mode and provider/model/profile selectors, with shortcut hints above and no separate status row. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
+`src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. In imported mode the bottom bar identifies the adapter, position and diagnostic count. Only Session, Detail and shell tabs are available. Demo bottom controls show glyph mode and provider/model/profile selectors, with shortcut hints above and no separate status row. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
 
 `src/selection.rs` — pane- and view-owned visible text ranges. Validates ranges against the current rendered glyphs, highlights wide glyphs as units, and extracts rows without pane chrome or scrollbar gutters.
 
@@ -62,11 +62,11 @@ Historical `docs/` captures are deleted in the current working tree. Generate fr
 
 ### Cross-module contracts
 
-**Preferences.** `main` owns disk I/O; `App`, BSP, and shortcuts serialize their respective state. Files are `appearance.conf`, `shortcuts.conf`, and `layout.conf` under the platform config directory's `gevh/` (`APPDATA`, macOS Application Support, or XDG config/`~/.config`). Appearance can fall back to legacy `gev-pro/appearance.conf`. Layout saves tree/focus and non-shell tab state; it does not restore running shells.
+**Preferences.** `main` owns disk I/O; `App`, BSP, and shortcuts serialize their respective state. Files are `appearance.conf`, `shortcuts.conf`, demo `layout.conf` and imported `execution-layout.conf` under the platform config directory's `gevh/` (`APPDATA`, macOS Application Support, or XDG config/`~/.config`). Appearance can fall back to legacy `gev-pro/appearance.conf`. Layout saves tree/focus and non-shell tab state; it does not restore running shells.
 
 **Shell identity and ownership.** `App` stores PTYs in a `BTreeMap<ShellId, PtyTab>` keyed by monotonically assigned, workspace-local IDs. Key iteration gives creation order. Pane selections, closed-tab markers and UI hit targets use the same IDs. Closing a pane releases its owned shells, including hidden ones. Closing a shared shell tab or its selecting pane releases the shell when no remaining pane selects it. Validated layout replacement resets pane state, drops pane-owned PTYs, and retains shared PTYs under their existing IDs. Pane closure and layout replacement invalidate cached input targets tied to the old geometry.
 
-**Detail and Answer viewports.** Session selection is shared. Detail tabs follow it by default, or bind to a live Session event by ID with `p` or the Pin control. Each pane owns its Detail and Answer scroll geometry. Tab switching preserves it, and closing the owning tab or pane discards it. Layout replacement and session restart clear pins, and layout files retain the same format. Session input uses the receiving pane’s dimensions with the shared Flow cache and shared scroll position.
+**Detail and Answer viewports.** Session selection is shared. Detail tabs follow it by default, or bind to a demo event or imported activity by ID with `p` or the Pin control. Each pane owns its Detail and Answer scroll geometry. Tab switching preserves it, and closing the owning tab or pane discards it. Layout replacement and session restart clear pins, and layout files retain the same format. Session input uses the receiving pane’s dimensions with the shared Flow cache and shared scroll position.
 
 **Rendering and input.** `main → App/ui`; UI consumes BSP/Flow geometry and records hit targets for App input. PTY output updates the emulator off-thread and signals the application; the renderer consumes snapshots. Preserve wide-cell continuation handling when changing PTY rendering. Shell, Detail, Feedback, and Request register selectable content rectangles alongside control hit targets. App routes controls first and snapshots rendered glyphs only during a selection. Mouse release and Ctrl+C over an active selection queue a clipboard copy after render revalidation. Otherwise Ctrl+C follows the normal shortcut routing, including the default global Quit binding in Shell.
 

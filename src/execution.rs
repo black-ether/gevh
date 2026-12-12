@@ -46,7 +46,7 @@ pub(crate) fn status(a: &Activity) -> Status {
         {
             return Failed;
         }
-        if missing || n.get("partial").and_then(|v| v.as_bool()) == Some(true) {
+        if n.get("partial").and_then(|v| v.as_bool()) == Some(true) {
             return Incomplete;
         }
         if ["status", "outcome"].iter().any(|key| {
@@ -55,10 +55,14 @@ pub(crate) fn status(a: &Activity) -> Status {
                     || v.as_u64().is_some_and(|c| (200..300).contains(&c))
             })
         }) {
-            return Completed;
+            return if missing { Incomplete } else { Completed };
         }
     }
-    Unknown
+    if missing {
+        Incomplete
+    } else {
+        Unknown
+    }
 }
 
 fn parent(link: &Link) -> Option<(&str, Evidence)> {
@@ -222,6 +226,23 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn open_tool_and_inert_content() {
+        let mut s = import("codex", Path::new("tests/fixtures/window.jsonl")).unwrap();
+        let tool = s
+            .execution()
+            .find(|a| a.gaps.iter().any(|gap| gap == "missing result"))
+            .unwrap();
+        assert_eq!(status(tool), Status::Incomplete);
+        let id = tool.details[0].content_id.clone().unwrap();
+        let key = tool.id.clone();
+        s.content
+            .insert(id, "\x1b]52;c;AAAA\x07https://invalid.example/".into());
+        let text = detail(&s, s.resolve(&key).unwrap()).join(" ");
+        assert!(!text.chars().any(char::is_control));
+        assert!(text.contains("https://invalid.example/"));
+    }
+
     #[test]
     fn missing_evidence_and_recorded_zero() {
         let mut s = import("gev", Path::new("tests/fixtures/broken.jsonl")).unwrap();

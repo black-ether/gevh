@@ -106,14 +106,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         hits.file_links.clear();
     }
     if let Some((id, anchor)) = app.tab_menu {
-        let height = crate::app::TAB_TYPES.len() as u16 + 2;
+        let height = app.tab_types().len() as u16 + 2;
         let width = 18;
         let shell_width = 22;
         let x = anchor.x.min(area.right() - width - shell_width);
         let y = anchor.bottom().min(area.bottom() - height);
         if hits.pane_rects.iter().any(|(pane, _)| *pane == id) {
             let popup = Rect::new(x, y, width, height);
-            let rows = crate::app::TAB_TYPES
+            let rows = app
+                .tab_types()
                 .iter()
                 .enumerate()
                 .map(|(i, (label, _))| Line::from(format!(" {} {label}", i + 1)))
@@ -126,7 +127,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 popup,
             );
             hits.tab_menu = Some(popup);
-            let trigger = Rect::new(popup.right() - 4, y + crate::app::SHELL_MENU_ROW, 3, 1);
+            let trigger = Rect::new(popup.right() - 4, y + app.tab_types().len() as u16, 3, 1);
             frame.buffer_mut().set_stringn(
                 trigger.x,
                 trigger.y,
@@ -1714,6 +1715,20 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         area,
     );
     let mut x = area.x + glyphs.len() as u16;
+    if let Some(s) = &app.imported {
+        let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
+        let position = app.sel.map_or(0, |i| i + 1);
+        let label = format!(
+            " {adapter} · Execution · {position}/{} · read only · {} diagnostics",
+            app.arrived,
+            s.diagnostics.len()
+        );
+        f.render_widget(
+            Paragraph::new(label).style(Style::new().fg(palette.muted)),
+            Rect::new(x, area.y, area.right().saturating_sub(x), 1),
+        );
+        return;
+    }
     for (field, label) in [
         (BottomField::Provider, "Provider"),
         (BottomField::Model, "Model"),

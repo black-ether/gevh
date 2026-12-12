@@ -50,8 +50,6 @@ pub const TAB_TYPES: [(&str, Option<pane::Kind>); 5] = [
     ("Shell", None),
 ];
 
-pub const SHELL_MENU_ROW: u16 = TAB_TYPES.len() as u16;
-
 pub struct ShellMenu {
     pub choices: Vec<std::path::PathBuf>,
     pub selected: usize,
@@ -867,7 +865,11 @@ impl App {
             if name.trim().is_empty() || name.contains(['[', ']', '\r', '\n']) {
                 return None;
             }
-            let mut validation = App::new();
+            let mut validation = App::workspace(
+                self.imported
+                    .as_ref()
+                    .map(|_| crate::session::Session::default()),
+            );
             validation.restore_layout(body)?;
             if presets.iter().any(|(existing, _)| existing == name) {
                 return None;
@@ -886,6 +888,9 @@ impl App {
             let mut fields = line.split('|');
             let id = fields.next()?.parse().ok()?;
             let active = pane::Kind::from_config(fields.next()?)?;
+            if !self.supports_tab(active) {
+                return None;
+            }
             let extra = fields
                 .next()?
                 .split(',')
@@ -1104,8 +1109,18 @@ impl App {
         }
     }
 
+    pub(crate) fn tab_types(&self) -> &'static [(&'static str, Option<pane::Kind>)] {
+        if self.imported.is_some() {
+            &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4]]
+        } else {
+            &TAB_TYPES
+        }
+    }
+
     fn choose_tab_type(&mut self, index: usize) {
-        if let (Some((id, _)), Some((_, kind))) = (self.tab_menu.take(), TAB_TYPES.get(index)) {
+        if let (Some((id, _)), Some((_, kind))) =
+            (self.tab_menu.take(), self.tab_types().get(index))
+        {
             self.layout.set_focus(id);
             self.pointer = None;
             if let Some(kind) = kind {
@@ -1498,7 +1513,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('a') if self.imported.is_none() => {
                 self.animate = !self.animate;
                 self.last_tick = Instant::now();
             }
@@ -1589,6 +1604,10 @@ impl App {
             .any(|tab| tab != self.kind())
     }
 
+    fn supports_tab(&self, kind: pane::Kind) -> bool {
+        self.imported.is_none() || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
+    }
+
     pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
         if let pane::Kind::Shell(shell_id) = kind {
             return self.shells.get(&shell_id).is_some_and(|shell| {
@@ -1596,7 +1615,7 @@ impl App {
                     && !self.closed_tabs.contains(&(id, kind))
             });
         }
-        !self.closed_tabs.contains(&(id, kind))
+        self.supports_tab(kind) && !self.closed_tabs.contains(&(id, kind))
     }
 
     /// The focused pane's kind, defaulting to detail for a pane that has not been told otherwise.
@@ -1628,6 +1647,9 @@ impl App {
     }
 
     pub fn set_kind_in(&mut self, id: crate::bsp::PaneId, kind: pane::Kind) {
+        if !self.supports_tab(kind) {
+            return;
+        }
         if self
             .selection
             .as_ref()
@@ -1657,6 +1679,13 @@ impl App {
         use crate::bsp::Dir;
 
         let wall = self.layout.focus();
+        if self.imported.is_some() {
+            if let Some(detail) = self.layout.split(wall, Dir::Horizontal, 0.45) {
+                self.set_kind_in(detail, pane::Kind::Detail);
+            }
+            self.layout.set_focus(wall);
+            return;
+        }
         if let Some(answer) = self.layout.split(wall, Dir::Horizontal, 0.60) {
             self.set_kind_in(answer, pane::Kind::Answer);
         }
@@ -1997,7 +2026,7 @@ impl App {
             {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) {
                     let row = usize::from(m.row - area.y);
-                    if row > 0 && row <= TAB_TYPES.len() {
+                    if row > 0 && row <= self.tab_types().len() {
                         self.choose_tab_type(row - 1);
                     }
                 }
@@ -2964,6 +2993,110 @@ mod viewport_tests {
     use crate::bsp::{Dir, PaneId};
     use pane::Kind;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn imported_codex_navigation_and_pin() {
+        let session =
+            crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+                .unwrap();
+        let mut app = App::from_session(session);
+        assert_eq!(app.arrived, 147);
+        assert_eq!(app.next_wakeup(), None);
+        assert!(app.events().is_empty());
+        let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
+        frame(&mut app, &mut terminal);
+        for i in 1..147 {
+            key(&mut app, KeyCode::Right);
+            assert_eq!(app.sel, Some(i));
+        }
+        frame(&mut app, &mut terminal);
+        assert!(app.scroll > 0 && app.hits.blocks.iter().any(|(i, _)| *i == 146));
+        key(&mut app, KeyCode::Home);
+        frame(&mut app, &mut terminal);
+        let (i, area) = app.hits.blocks[1];
+        click(&mut app, area);
+        assert_eq!(app.sel, Some(i));
+        app.pointer = None;
+        key(&mut app, KeyCode::Enter);
+        frame(&mut app, &mut terminal);
+        let id = app.imported.as_ref().unwrap().activities[i].id.clone();
+        assert!(body_text(&app, &terminal, 0).contains(&id[..18]));
+        key(&mut app, KeyCode::Char('p'));
+        app.sel = Some(3);
+        app.imported.as_mut().unwrap().activities.swap(i, 4);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.detail_event_index(0), Some(4));
+        assert!(body_text(&app, &terminal, 0).contains(&id[..18]));
+        key(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.detail_event_index(0), Some(3));
+        assert!(app.hits.file_links.is_empty());
+    }
+
+    #[test]
+    fn imported_gev_workspace_and_shell() {
+        let session = crate::session::import(
+            "gev",
+            std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
+        )
+        .unwrap();
+        let mut app = App::from_session(session);
+        app.open_prompt_workspace();
+        let saved = app.layout_preferences();
+        app.choose_layout(0);
+        app.restore_layout(&saved).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.hits.blocks.len(), 3);
+        let area = app.hits.blocks[1].1;
+        click(&mut app, area);
+        frame(&mut app, &mut terminal);
+        let detail = *app
+            .kinds
+            .iter()
+            .find(|(_, kind)| **kind == Kind::Detail)
+            .unwrap()
+            .0;
+        let text = body_text(&app, &terminal, detail);
+        assert!(
+            text.contains("Retrieval")
+                && text.contains("fixture data")
+                && text.contains("Parent · Recorded")
+        );
+        assert!(app.hits.file_links.is_empty());
+        let area = app
+            .hits
+            .text_areas
+            .iter()
+            .find(|a| a.pane == detail)
+            .unwrap()
+            .rect;
+        for (kind, x) in [
+            (MouseEventKind::Down(MouseButton::Left), area.x),
+            (MouseEventKind::Drag(MouseButton::Left), area.x + 11),
+            (MouseEventKind::Up(MouseButton::Left), area.x + 11),
+        ] {
+            mouse(&mut app, kind, x, area.y);
+            frame(&mut app, &mut terminal);
+        }
+        assert!(app.take_selection_copy().unwrap().contains("Retrieval"));
+        app.layout.set_focus(0);
+        app.pointer = None;
+        for code in ['s', 'r', 'o'] {
+            key(&mut app, KeyCode::Char(code))
+        }
+        app.set_kind(Kind::System);
+        app.handle_paste("ignored");
+        assert!(app.prompt.text.is_empty());
+        assert_eq!(app.kind(), Kind::Wall);
+        assert_eq!(app.arrived, 3);
+        app.try_open_shell(&crate::shell::executable()).unwrap();
+        assert!(app.kind_is_shell());
+        frame(&mut app, &mut terminal);
+        app.close_focused_tab();
+        assert!(app.shells.is_empty());
+        assert_eq!(app.sel, Some(1));
+        assert_eq!(app.next_wakeup(), None);
+    }
 
     fn app_with_events(count: usize) -> App {
         let mut app = App::new();

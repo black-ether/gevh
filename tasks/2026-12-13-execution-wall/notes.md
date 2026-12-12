@@ -1,1 +1,2 @@
 - 2026-12-13 [G1]: Pre-existing unstaged edits in app, data, shortcuts, AGENTS.md, .gitignore and deleted docs remain outside group commits. No Git remote configured.
+- 2026-12-13 [G2]: Imported workspaces share a separate layout file. A sequential ConPTY test restored the previous two Detail panes on the second launch. With fresh preferences per fixture, both passed the same mouse and keyboard checks.

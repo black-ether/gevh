@@ -19,4 +19,22 @@
 
 - First implementation — Headless gev and Codex import, Execution and round Context implemented. [Contract, fixtures and Windows verification](docs/SESSION-IMPORT.md). Accepted for the documented offline fixtures only. Live observation remains open.
 - Incremental ingestion — Accepted after focused verification of stable IDs, delayed correlation and replay in `gevh::session`. See the [append contract](docs/SESSION-IMPORT.md#append-api).
-- Deferred — Filesystem monitoring, imported Detail bindings, Claude reader, profile and session discovery, interactive integration and runtime control.
+- Real-data Execution wall — Implemented for explicit local snapshots. One brick per normalized activity in observed order. Detail follows selection or pins by full activity ID. Missing timing and usage stay unknown. Commands retain their own outcomes. Imported sessions save layouts separately and omit demo prompts and selectors.
+- Deferred — Interactive Context inspection, filesystem monitoring, Claude reader, profile and session discovery and runtime control.
+
+## Trying the Execution wall
+
+Run in PowerShell from the repository root. The final example selects the most recently modified rollout from the default local Codex sessions directory.
+
+```powershell
+cargo build --release
+.\target\release\gevh.exe --session gev tests/fixtures/gev/direct/events.jsonl
+.\target\release\gevh.exe --session gev tests/fixtures/gev/need/events.jsonl
+.\target\release\gevh.exe --session codex tests/fixtures/codex.jsonl
+.\target\release\gevh.exe --session codex tests/fixtures/window.jsonl
+.\target\release\gevh.exe --session gev tests/fixtures/broken.jsonl
+$rollout = Get-ChildItem "$HOME/.codex/sessions" -Recurse -File -Filter 'rollout-*.jsonl' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($rollout) { .\target\release\gevh.exe --session codex $rollout.FullName }
+```
+
+Select a brick by clicking or using the arrows. Enter opens Detail in the current pane. If a saved layout opens on Detail, select the Session tab to return to the wall. Press `p` in Detail to pin or resume following. Use Page Up and Page Down to scroll. Imported text stays inert. Open the file again to see later records. Run `gevh` without arguments for the synthetic demo.
