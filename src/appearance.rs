@@ -1,0 +1,303 @@
+use ratatui::style::Color;
+
+#[derive(Clone, Copy, Default)]
+pub enum Theme {
+    #[default]
+    Slate,
+    Ocean,
+    Forest,
+    Plum,
+}
+
+pub struct Palette {
+    pub background: Color,
+    pub surface: Color,
+    pub raised: Color,
+    pub border: Color,
+    pub muted: Color,
+    pub accent: Color,
+    pub link: Color,
+}
+
+impl Theme {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Slate => Self::Ocean,
+            Self::Ocean => Self::Forest,
+            Self::Forest => Self::Plum,
+            Self::Plum => Self::Slate,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slate => "Slate",
+            Self::Ocean => "Ocean",
+            Self::Forest => "Forest",
+            Self::Plum => "Plum",
+        }
+    }
+
+    pub fn palette(self) -> Palette {
+        use Color::Rgb;
+        let (background, surface, raised, border, muted, accent, link) = match self {
+            Self::Slate => (
+                Rgb(8, 9, 13),
+                Rgb(30, 32, 44),
+                Rgb(50, 54, 68),
+                Rgb(150, 158, 182),
+                Rgb(122, 129, 148),
+                Rgb(255, 214, 102),
+                Rgb(120, 200, 255),
+            ),
+            Self::Ocean => (
+                Rgb(8, 20, 31),
+                Rgb(17, 37, 54),
+                Rgb(26, 60, 82),
+                Rgb(129, 182, 212),
+                Rgb(128, 165, 185),
+                Rgb(100, 222, 232),
+                Rgb(117, 211, 255),
+            ),
+            Self::Forest => (
+                Rgb(10, 23, 16),
+                Rgb(23, 42, 32),
+                Rgb(37, 66, 48),
+                Rgb(145, 185, 154),
+                Rgb(136, 170, 147),
+                Rgb(182, 230, 121),
+                Rgb(127, 221, 175),
+            ),
+            Self::Plum => (
+                Rgb(25, 15, 31),
+                Rgb(43, 26, 52),
+                Rgb(70, 43, 81),
+                Rgb(190, 156, 201),
+                Rgb(172, 143, 183),
+                Rgb(246, 163, 219),
+                Rgb(208, 174, 255),
+            ),
+        };
+        Palette {
+            background,
+            surface,
+            raised,
+            border,
+            muted,
+            accent,
+            link,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColorChoice {
+    #[default]
+    Default,
+    Blue,
+    Green,
+    Amber,
+    Purple,
+    Teal,
+    Sky,
+    Rose,
+    Coral,
+    Lavender,
+    Mint,
+    Gold,
+    NeonCyan,
+    ElectricBlue,
+    Lime,
+    BrightYellow,
+    HotPink,
+    VividOrange,
+    NeonViolet,
+    Scarlet,
+    Black,
+    DarkGray,
+    White,
+}
+
+impl ColorChoice {
+    pub const BRICKS: &[Self] = &[
+        Self::Default,
+        Self::Blue,
+        Self::Green,
+        Self::Amber,
+        Self::Purple,
+        Self::Teal,
+        Self::Sky,
+        Self::Rose,
+        Self::Coral,
+        Self::Lavender,
+        Self::Mint,
+        Self::Gold,
+    ];
+    pub const HIGHLIGHTS: &[Self] = &[
+        Self::Default,
+        Self::Blue,
+        Self::Green,
+        Self::Amber,
+        Self::Purple,
+        Self::NeonCyan,
+        Self::ElectricBlue,
+        Self::Lime,
+        Self::BrightYellow,
+        Self::HotPink,
+        Self::VividOrange,
+        Self::NeonViolet,
+        Self::Scarlet,
+    ];
+    pub const BACKGROUNDS: &[Self] = &[
+        Self::Default,
+        Self::Blue,
+        Self::Green,
+        Self::Amber,
+        Self::Purple,
+        Self::Black,
+        Self::DarkGray,
+        Self::White,
+    ];
+
+    pub fn next(self, choices: &[Self]) -> Self {
+        let index = choices
+            .iter()
+            .position(|&choice| choice == self)
+            .unwrap_or_default();
+        choices[(index + 1) % choices.len()]
+    }
+
+    fn preset(self) -> (&'static str, Option<Color>) {
+        use Color::Rgb;
+        match self {
+            Self::Default => ("Default", None),
+            Self::Blue => ("Blue", Some(Rgb(140, 205, 255))),
+            Self::Green => ("Green", Some(Rgb(149, 224, 171))),
+            Self::Amber => ("Amber", Some(Rgb(255, 205, 125))),
+            Self::Purple => ("Purple", Some(Rgb(213, 177, 255))),
+            Self::Teal => ("Teal", Some(Rgb(86, 201, 196))),
+            Self::Sky => ("Sky", Some(Rgb(132, 227, 255))),
+            Self::Rose => ("Rose", Some(Rgb(239, 154, 193))),
+            Self::Coral => ("Coral", Some(Rgb(251, 157, 137))),
+            Self::Lavender => ("Lavender", Some(Rgb(189, 191, 255))),
+            Self::Mint => ("Mint", Some(Rgb(167, 246, 206))),
+            Self::Gold => ("Gold", Some(Rgb(244, 224, 112))),
+            Self::NeonCyan => ("Neon cyan", Some(Rgb(0, 255, 255))),
+            Self::ElectricBlue => ("Electric blue", Some(Rgb(30, 123, 255))),
+            Self::Lime => ("Lime", Some(Rgb(136, 255, 0))),
+            Self::BrightYellow => ("Bright yellow", Some(Rgb(255, 245, 0))),
+            Self::HotPink => ("Hot pink", Some(Rgb(255, 22, 170))),
+            Self::VividOrange => ("Vivid orange", Some(Rgb(255, 115, 0))),
+            Self::NeonViolet => ("Neon violet", Some(Rgb(166, 65, 255))),
+            Self::Scarlet => ("Scarlet", Some(Rgb(255, 52, 43))),
+            Self::Black => ("Black", Some(Rgb(0, 0, 0))),
+            Self::DarkGray => ("Dark gray", Some(Rgb(40, 40, 40))),
+            Self::White => ("White", Some(Rgb(255, 255, 255))),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.preset().0
+    }
+
+    pub fn color(self) -> Option<Color> {
+        self.preset().1
+    }
+}
+
+#[derive(Default)]
+pub struct SessionColors {
+    pub background: ColorChoice,
+    pub input: ColorChoice,
+    pub output: ColorChoice,
+    pub request: ColorChoice,
+    pub answer: ColorChoice,
+    pub selection: ColorChoice,
+}
+
+impl SessionColors {
+    pub fn brick(&self, event: &crate::data::Event) -> Option<Color> {
+        use crate::data::{Io, Kind};
+
+        match event.kind {
+            Kind::Question => self.request,
+            Kind::Answer => self.answer,
+            _ if event.io == Io::Read => self.input,
+            _ => self.output,
+        }
+        .color()
+    }
+
+    pub fn background(&self) -> Option<Color> {
+        if matches!(
+            self.background,
+            ColorChoice::Black | ColorChoice::DarkGray | ColorChoice::White
+        ) {
+            return self.background.color();
+        }
+        let Color::Rgb(r, g, b) = self.background.color()? else {
+            return None;
+        };
+        Some(Color::Rgb(r / 5, g / 5, b / 5))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum BrickWeight {
+    #[default]
+    Auto,
+    Regular,
+    Bold,
+}
+
+impl BrickWeight {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Regular,
+            Self::Regular => Self::Bold,
+            Self::Bold => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Regular => "Regular",
+            Self::Bold => "Bold",
+        }
+    }
+
+    pub fn is_bold(self, auto: bool) -> bool {
+        match self {
+            Self::Auto => auto,
+            Self::Regular => false,
+            Self::Bold => true,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn preferences_path() -> Option<std::path::PathBuf> {
+    use std::env::var_os;
+    use std::path::PathBuf;
+
+    let directory = if cfg!(windows) {
+        var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        var_os("XDG_CONFIG_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }?;
+    Some(directory.join("gevh").join("appearance.conf"))
+}
+
+#[allow(dead_code)]
+pub fn save_preferences(path: &std::path::Path, settings: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().expect("preferences path has a parent"))?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temporary, settings)?;
+    std::fs::rename(temporary, path)
+}

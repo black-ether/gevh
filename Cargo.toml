@@ -1,0 +1,38 @@
+[package]
+name = "gevh"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Throwaway visual prototype of the Session (fake data, no production wiring)"
+# Two binaries here: the demo and the headless bench. `cargo run` means the demo.
+default-run = "gevh"
+
+# Pins copied from gev-editor. Do not bump without asking.
+[dependencies]
+ratatui = { version = "=0.30.2", default-features = false, features = [
+    "crossterm",
+    "crossterm_0_29",
+    "layout-cache",
+    "underline-color",
+    "unstable-rendered-line-info",
+] }
+crossterm = "=0.29.0"
+unicode-width = "=0.2.3"
+# Approved addition: the same pty layer herdr uses, so the real-shell tab works on Unix (forkpty)
+# and Windows (ConPTY). This is the only new dependency.
+portable-pty = "0.9.0"
+# Parses the pty's raw output into a screen. Lighter than herdr's ghostty-vt: pure Rust, no FFI.
+vt100 = "0.18.1"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+debug = false

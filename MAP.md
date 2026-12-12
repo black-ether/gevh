@@ -1,0 +1,70 @@
+## Repo map — gevh
+
+Verified against the local source on 2026-12-12. Commit/branch unavailable: this directory has no Git metadata. Refresh when the repository's structure or contracts change.
+
+### What this repo is
+
+One standalone Rust package, `gevh`, with two binaries and no library or Cargo workspace. `gevh` is the interactive Session TUI; `bench` renders the same application headlessly. Both build into `target/`. Event streams and model answers are synthetic; shell tabs run real processes. There is no integration with `gev`, `gev-editor`, or `gev-ai`.
+
+### The map
+
+#### Application (`src/`)
+
+`src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links after drawing because ratatui filters escapes from cells.
+
+`src/app.rs` — `App` state and behavior: session clock, automatic/manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines.
+
+`src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
+
+`src/data.rs` — synthetic `Session`/`Event` model, deterministic generation, question/answer fixtures, and real demo files seeded under `<tempdir>/gevh-demo/`. Events are arrival-ordered; running/finished status is derived from the clock rather than mutated state.
+
+`src/layout.rs` — tile sizes and cached uniform-grid geometry (`Flow`), visible-slice lookup, and row navigation. Cache inputs are count, width, size, and glyph mode; preserve visible-only drawing for stress sessions.
+
+`src/bsp.rs` — pane tree, focus/neighbors, split/close/resize geometry, divider rectangles, and tree preferences. `Horizontal` divides width (side by side); `Vertical` divides height (stacked). Ratio belongs to the first child; reserve one divider cell and give the remaining space to the children without gaps.
+
+`src/pty.rs` — `portable-pty` child lifecycle, background output reader, synchronized `vt100` parser, screen snapshots, input, scrollback, resize, and terminal replies. Handles ConPTY cursor-report requests; dropping a tab kills and waits for its child.
+
+`src/shell.rs` — launching-shell detection through parent processes, installed-shell discovery, labels, and fallback executable selection. PTY creation uses this module; Bash starts in interactive login mode.
+
+`src/answer.rs` — Markdown (`pulldown-cmark`) and static HTML to styled terminal lines. Attributes remain inert: model-output links/resources are not opened or executed.
+
+`src/shortcuts.rs` — default bindings, scoped key resolution, settings search/rebinding, and shortcut serialization.
+
+`src/appearance.rs` — palettes, configurable Session colors/text weight, platform config path, and shared temporary-file/rename preference writer.
+
+`src/metrics.rs` — background system sampling every five seconds; platform implementations for CPU, RAM, GPU, disk, and network. Unavailable readings remain optional.
+
+`src/bin/bench.rs` — `TestBackend` render timing, `--widths` diagnostics, and `--dump` text/color-buffer captures. Includes application modules using `#[path = "../…"]`; changes to those modules compile into both binaries.
+
+#### Repository support
+
+`Cargo.toml`, `Cargo.lock` — package/dependencies; `default-run = "gevh"`. Rust 1.88+ required. Ask before changing dependency pins copied from `gev-editor`.
+
+`tools/drive_pty.py` — Unix terminal interaction harness using `pyte`; exercises behavior absent from headless rendering.
+
+`tools/idle_cpu.py` — Linux `/proc` CPU measurement through a PTY. `tools/dump_image.py` converts benchmark color dumps to PNG using Pillow and a Linux font path.
+
+`docs/` — captured frames, benchmark output, and glyph-width measurements; treat as recorded evidence, not current behavior specifications.
+
+`README.md`, `AGENTS.md` — usage/design background and editing rules. Some README claims are stale (dependencies, persistence, earlier pane arrangements); confirm behavior in source. There is no `src/term.rs` despite the AGENTS description.
+
+`target/`, `chrome-headless-shell/`, `temp/`, `.exe/` — local build/tool/scratch material, not additional Cargo components. No CI configuration or separate integration-test directory is present.
+
+### Cross-module contracts
+
+**Preferences.** `main` owns disk I/O; `App`, BSP, and shortcuts serialize their respective state. Files are `appearance.conf`, `shortcuts.conf`, and `layout.conf` under the platform config directory's `gevh/` (`APPDATA`, macOS Application Support, or XDG config/`~/.config`). Appearance can fall back to legacy `gev-pro/appearance.conf`. Layout saves tree/focus and non-shell tab state; it does not restore running shells.
+
+**Rendering and input.** `main → App/ui`; UI consumes BSP/Flow geometry and records hit targets for App input. PTY output updates the emulator off-thread and signals the application; the renderer consumes snapshots. Preserve wide-cell continuation handling when changing PTY rendering.
+
+### Binary footprint
+
+Measured 2026-12-12 from existing Windows release artifacts (both last built 2026-12-12; not rebuilt for this measurement). On-disk executable size only, excluding PDBs, build caches, and runtime memory:
+
+| Binary | Bytes | MiB |
+|---|---:|---:|
+| `target/release/gevh.exe` | 1,563,136 | 1.491 |
+| `target/release/bench.exe` | 975,872 | 0.931 |
+
+### Checks
+
+Run from the root: `cargo build --release`, `cargo test`, and `cargo fmt -- --check` (`cargo fmt` after Rust edits). Tests live inline in source; `cargo test --bin gevh bsp::` focuses on pane geometry. For input/rendering edits, verify resize, tab focus, and mouse hit-testing in a real terminal; on Unix use `python tools/drive_pty.py target/release/gevh`. For performance edits, compare `cargo run --release --bin bench` before/after; use `-- --widths` for glyph diagnostics.

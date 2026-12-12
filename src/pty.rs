@@ -1,0 +1,371 @@
+//! A shell backed by a PTY, read through a background thread and parsed by `vt100`.
+//!
+//! This is the `portable-pty` half of what herdr does. It is **not** as faithful as herdr: herdr
+//! embeds `ghostty-vt`, a full terminal model with scrollback and wide-cell correctness. Here the
+//! emulator is `vt100`, which handles cursor addressing, colours, alt-screen entry/exit and basic
+//! SGR, but not everything a modern shell throws at it. The honest summary is: simple commands,
+//! prompts, ANSI colour and most TUIs work; exotic features degrade.
+
+use std::io::{Read, Write};
+use std::sync::mpsc::{self, Receiver, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
+
+#[derive(Default)]
+struct TerminalReplies {
+    bytes: Vec<u8>,
+}
+
+impl vt100::Callbacks for TerminalReplies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        prefix: Option<u8>,
+        intermediate: Option<u8>,
+        params: &[&[u16]],
+        command: char,
+    ) {
+        // ConPTY sends CSI 6 n and waits for a cursor report before it accepts keyboard input.
+        if prefix.is_none() && intermediate.is_none() && params == [&[6][..]] && command == 'n' {
+            let (row, col) = screen.cursor_position();
+            let (_, cols) = screen.size();
+            let col = col.min(cols.get() - 1);
+            let _ = write!(self.bytes, "\x1b[{};{}R", row + 1, col + 1);
+        }
+    }
+}
+
+pub struct PtyTab {
+    pub(crate) owner: Option<crate::bsp::PaneId>,
+    /// Title shown in the tab bar, e.g. `sh`.
+    pub title: String,
+    parser: Arc<Mutex<vt100::Parser<TerminalReplies>>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    rx: Receiver<()>,
+    /// Last size we resized the pty to, so we only call `resize` when it actually changed.
+    size: (u16, u16),
+    /// Set when the child exits, so the tab can say so instead of looking frozen.
+    pub exit: Option<String>,
+}
+
+impl PtyTab {
+    /// Tab title: the shell's basename, e.g. `sh`, `bash`, `zsh`.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn spawn(cols: u16, rows: u16, shell: &std::path::Path) -> std::io::Result<Self> {
+        let pty = portable_pty::native_pty_system();
+        let size = PtySize {
+            rows: rows.max(1),
+            cols: cols.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = pty.openpty(size).map_err(io_err)?;
+
+        let title = crate::shell::label(shell).into_owned();
+        let mut cmd = CommandBuilder::new(shell);
+        // Login mode loads Bash profiles and Git for Windows' shell initialization.
+        if title.eq_ignore_ascii_case("bash") {
+            cmd.args(["--login", "-i"]);
+        }
+        // Inherit everything, including TERM/COLORTERM, so the shell behaves as it would in the
+        // terminal that launched us. portable-pty copies the environment by default; this is
+        // explicit so the intent is visible.
+        cmd.env(
+            "TERM",
+            std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
+        );
+        if let Ok(cwd) = std::env::current_dir() {
+            cmd.cwd(cwd);
+        }
+        // A bash-style prompt string leaks into `sh`, which prints `\w $` literally. Clearing
+        // PS1 lets the shell fall back to its own default prompt instead.
+        if matches!(title.as_str(), "sh" | "dash" | "ash") {
+            cmd.env("PS1", "");
+            cmd.env_remove("PROMPT_COMMAND");
+        }
+
+        let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+        // The slave must be dropped on this side, or EOF never arrives when the child exits.
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(io_err)?));
+
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+            nz(size.rows),
+            nz(size.cols),
+            2000,
+            TerminalReplies::default(),
+        )));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let parser_for_thread = Arc::clone(&parser);
+        let writer_for_thread = Arc::clone(&writer);
+        thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let Ok(mut parser) = parser_for_thread.lock() else {
+                            break;
+                        };
+                        parser.process(&buf[..n]);
+                        let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
+                        drop(parser);
+                        if !replies.is_empty() {
+                            let Ok(mut writer) = writer_for_thread.lock() else {
+                                break;
+                            };
+                            if writer
+                                .write_all(&replies)
+                                .and_then(|()| writer.flush())
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        if matches!(tx.try_send(()), Err(TrySendError::Disconnected(()))) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            owner: None,
+            title,
+            parser,
+            writer,
+            master: pair.master,
+            child,
+            rx,
+            size: (size.cols, size.rows),
+            exit: None,
+        })
+    }
+
+    /// Ends the shell. Closing a tab must not leave an orphan holding the pty open.
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// True if the child has exited.
+    pub fn exited(&mut self) -> bool {
+        if self.exit.is_some() {
+            return true;
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.exit = Some(format!("exited: {status}"));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drains anything the reader thread produced. Returns true if new bytes arrived, which is the
+    /// app's cue to redraw. The parser itself is fed by the reader thread, so this only needs to
+    /// notice that the *next* frame would look different.
+    pub fn pump(&mut self) -> bool {
+        self.rx.try_recv().is_ok()
+    }
+
+    /// Resize the pty. Cheap when unchanged; this is called every frame.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if self.size == (cols, rows) {
+            return;
+        }
+        if let Ok(mut p) = self.parser.lock() {
+            p.set_size(nz(rows), nz(cols));
+        }
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        self.size = (cols, rows);
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.scroll_to(0);
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.write_all(bytes);
+            let _ = writer.flush();
+        }
+    }
+
+    pub fn scroll(&mut self, rows: isize) {
+        if let Ok(mut parser) = self.parser.lock() {
+            let screen = parser.screen_mut();
+            screen.set_scrollback(screen.scrollback().saturating_add_signed(rows));
+        }
+    }
+
+    pub fn scroll_to(&mut self, offset: u16) {
+        if let Ok(mut parser) = self.parser.lock() {
+            parser.screen_mut().set_scrollback(usize::from(offset));
+        }
+    }
+
+    /// The visible screen as rows of cells, so the renderer can restyle them with the app's own
+    /// styles instead of trusting the pty to have drawn a background.
+    pub fn screen_snapshot(&self) -> ScreenSnapshot {
+        let Ok(parser) = self.parser.lock() else {
+            return ScreenSnapshot::default();
+        };
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get(), cols.get());
+        let mut out = Vec::with_capacity(rows as usize);
+        for r in 0..rows {
+            let mut line = Vec::with_capacity(cols as usize);
+            for c in 0..cols {
+                match screen.cell(r, c) {
+                    Some(cell) => {
+                        let mut text = cell.contents().to_string();
+                        if text.is_empty() {
+                            text.push(' ');
+                        }
+                        let mut modifiers = ratatui::style::Modifier::empty();
+                        if cell.bold() {
+                            modifiers |= ratatui::style::Modifier::BOLD;
+                        }
+                        if cell.italic() {
+                            modifiers |= ratatui::style::Modifier::ITALIC;
+                        }
+                        if cell.underline() {
+                            modifiers |= ratatui::style::Modifier::UNDERLINED;
+                        }
+                        if cell.inverse() {
+                            modifiers |= ratatui::style::Modifier::REVERSED;
+                        }
+                        line.push(Cell {
+                            text,
+                            fg: conv(cell.fgcolor()),
+                            bg: Some(conv(cell.bgcolor())),
+                            modifiers,
+                            wide: cell.is_wide(),
+                            wide_cont: cell.is_wide_continuation(),
+                        });
+                    }
+                    None => line.push(Cell::blank()),
+                }
+            }
+            out.push(line);
+        }
+        let cursor = (screen.scrollback() == 0 && !screen.hide_cursor()).then(|| {
+            let (row, col) = screen.cursor_position();
+            (col.min(cols - 1), row)
+        });
+        ScreenSnapshot {
+            lines: out,
+            cursor,
+            scrollback: screen.scrollback() as u16,
+            history: screen.scrollback_len() as u16,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ScreenSnapshot {
+    pub lines: Vec<Vec<Cell>>,
+    pub cursor: Option<(u16, u16)>,
+    pub scrollback: u16,
+    pub history: u16,
+}
+
+impl Drop for PtyTab {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// One screen cell, already resolved to a ratatui colour.
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub text: String,
+    pub fg: ratatui::style::Color,
+    pub bg: Option<ratatui::style::Color>,
+    pub modifiers: ratatui::style::Modifier,
+    pub wide: bool,
+    pub wide_cont: bool,
+}
+
+impl Cell {
+    fn blank() -> Self {
+        Self {
+            text: " ".to_string(),
+            fg: ratatui::style::Color::Reset,
+            bg: None,
+            modifiers: ratatui::style::Modifier::empty(),
+            wide: false,
+            wide_cont: false,
+        }
+    }
+}
+
+fn conv(c: vt100::Color) -> ratatui::style::Color {
+    use ratatui::style::Color as R;
+    match c {
+        vt100::Color::Default => R::Reset,
+        vt100::Color::Idx(i) => match i {
+            0 => R::Black,
+            1 => R::Red,
+            2 => R::Green,
+            3 => R::Yellow,
+            4 => R::Blue,
+            5 => R::Magenta,
+            6 => R::Cyan,
+            7 => R::Gray,
+            8 => R::DarkGray,
+            9 => R::LightRed,
+            10 => R::LightGreen,
+            11 => R::LightYellow,
+            12 => R::LightBlue,
+            13 => R::LightMagenta,
+            14 => R::LightCyan,
+            15 => R::White,
+            n => R::Indexed(n),
+        },
+        vt100::Color::Rgb(r, g, b) => R::Rgb(r, g, b),
+    }
+}
+
+/// vt100 0.18 takes `NonZeroU16` dimensions; rows and cols are already clamped to >= 1.
+fn nz(v: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(v.max(1)).expect("clamped to at least 1")
+}
+
+fn io_err(e: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::other(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_the_current_cursor_position_for_a_split_query() {
+        let mut parser =
+            vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalReplies::default());
+        parser.process(b"\x1b[3;4H\x1b[6");
+        assert!(parser.callbacks().bytes.is_empty());
+        parser.process(b"n\x1b[1;80Hx\x1b[6n");
+        assert_eq!(parser.callbacks().bytes, b"\x1b[3;4R\x1b[1;80R");
+    }
+}

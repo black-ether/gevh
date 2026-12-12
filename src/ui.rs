@@ -1,0 +1,1827 @@
+//! Drawing only. Every brick draws itself straight into the frame buffer and records its rect
+//! in `hits` so the next mouse event can hit-test against exactly what is on screen.
+
+use crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::app::{App, Glyphs, HitRects, Mode, Scrollbar, SettingsPage};
+use crate::appearance::{BrickWeight, Palette};
+use crate::data::{Event, Io, Status};
+use crate::layout::Size;
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let palette = app.theme.palette();
+    frame
+        .buffer_mut()
+        .set_style(area, Style::new().fg(Color::White).bg(palette.background));
+    let mut hits = HitRects::default();
+
+    if area.width < 40 || area.height < 12 {
+        frame.render_widget(
+            Paragraph::new("terminal too small — resize to at least 40x12")
+                .style(Style::new().fg(Color::Red)),
+            area,
+        );
+        if app.settings_open {
+            draw_settings(frame, app);
+        }
+        if let Some(prompt) = &app.custom_shell {
+            draw_custom_shell(frame, prompt, &palette, " Shell executable path ");
+        }
+        if app.confirm_quit {
+            draw_quit_confirmation(frame, app);
+        }
+        app.hits = hits;
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(u16::from(app.show_top_bar)),
+            Constraint::Min(6), // the BSP tree: wall pane + whatever was split off it
+            Constraint::Length(u16::from(app.show_shortcut_hints)),
+            Constraint::Length(u16::from(app.show_bottom_bar)),
+        ])
+        .split(area);
+
+    if app.show_top_bar {
+        let button_width = 3.min(chunks[0].width);
+        let header = Rect {
+            width: chunks[0].width - button_width,
+            ..chunks[0]
+        };
+        draw_header(frame, app, header);
+        let button = Rect::new(header.right(), chunks[0].y, button_width, 1);
+        frame.render_widget(
+            Paragraph::new(" 🗔 ").style(Style::new().fg(palette.accent).bg(palette.surface)),
+            button,
+        );
+        hits.layout_button = Some(button);
+    }
+    let tree_area = chunks[1];
+
+    // Each pane records its own hit rectangles before the dividers are drawn.
+    for p in app.layout.panes(tree_area) {
+        let focused = p.id == app.layout.focus();
+        draw_pane(frame, app, p.id, p.area, focused, &mut hits);
+    }
+    let max_detail_scroll = hits
+        .detail_scrollbars
+        .iter()
+        .map(|bar| bar.max_scroll)
+        .max()
+        .unwrap_or(0);
+    app.detail_scroll = app.detail_scroll.min(max_detail_scroll);
+    hits.dividers = app.layout.dividers(tree_area);
+    for d in &hits.dividers {
+        // The line itself: a dim rule, brighter while it is being dragged.
+        let style = Style::new().fg(palette.muted).bg(palette.background);
+        frame
+            .buffer_mut()
+            .set_style(d.line, Style::new().bg(palette.background));
+        frame.buffer_mut().set_stringn(
+            d.line.x,
+            d.line.y,
+            if d.dir == crate::bsp::Dir::Horizontal {
+                "│"
+            } else {
+                "─"
+            },
+            d.line.width as usize,
+            style,
+        );
+        // Fill the rest of a horizontal-ruled line (it is one row, many columns).
+        for x in d.line.x..d.line.x + d.line.width {
+            frame.buffer_mut().set_stringn(
+                x,
+                d.line.y,
+                if d.dir == crate::bsp::Dir::Horizontal {
+                    "│"
+                } else {
+                    "─"
+                },
+                1,
+                style,
+            );
+        }
+    }
+    if app.show_shortcut_hints {
+        draw_keys(frame, app, chunks[2]);
+    }
+    if app.show_bottom_bar {
+        draw_stats(frame, app, chunks[3], &hits);
+    }
+    if app.settings_open {
+        draw_settings(frame, app);
+        hits.file_links.clear();
+    }
+    if let Some((id, anchor)) = app.tab_menu {
+        let height = crate::app::TAB_TYPES.len() as u16 + 2;
+        let width = 18;
+        let shell_width = 22;
+        let x = anchor.x.min(area.right() - width - shell_width);
+        let y = anchor.bottom().min(area.bottom() - height);
+        if hits.pane_rects.iter().any(|(pane, _)| *pane == id) {
+            let popup = Rect::new(x, y, width, height);
+            let rows = crate::app::TAB_TYPES
+                .iter()
+                .enumerate()
+                .map(|(i, (label, _))| Line::from(format!(" {} {label}", i + 1)))
+                .collect::<Vec<_>>();
+            frame.render_widget(Clear, popup);
+            frame.render_widget(
+                Paragraph::new(rows)
+                    .block(Block::bordered().title(" Tab type "))
+                    .style(Style::new().fg(Color::White).bg(palette.surface)),
+                popup,
+            );
+            hits.tab_menu = Some(popup);
+            let trigger = Rect::new(popup.right() - 4, y + crate::app::SHELL_MENU_ROW, 3, 1);
+            frame.buffer_mut().set_stringn(
+                trigger.x,
+                trigger.y,
+                if app.shell_menu.is_some() {
+                    " ◀ "
+                } else {
+                    " ▸ "
+                },
+                trigger.width.into(),
+                Style::new().fg(palette.accent).bg(palette.surface),
+            );
+            hits.shell_menu_trigger = Some(trigger);
+            if let Some(menu) = &app.shell_menu {
+                let count = (menu.choices.len() + 1).min(usize::from(area.height - 2));
+                let first = (menu.selected + 1).saturating_sub(count);
+                let height = count as u16 + 2;
+                let shell_popup = Rect::new(
+                    popup.right(),
+                    (trigger.y - 1).min(area.bottom() - height),
+                    shell_width,
+                    height,
+                );
+                let rows = menu
+                    .choices
+                    .iter()
+                    .map(|path| crate::shell::label(path))
+                    .chain(std::iter::once("Custom…".into()))
+                    .enumerate()
+                    .skip(first)
+                    .take(count)
+                    .map(|(index, label)| {
+                        let line = Line::from(format!(" {label}"));
+                        if index == menu.selected {
+                            line.style(Style::new().fg(palette.background).bg(palette.accent))
+                        } else {
+                            line
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                frame.render_widget(Clear, shell_popup);
+                frame.render_widget(
+                    Paragraph::new(rows)
+                        .block(Block::bordered().title(" Detected shells "))
+                        .style(Style::new().fg(Color::White).bg(palette.surface)),
+                    shell_popup,
+                );
+                hits.shell_menu = Some((shell_popup, first));
+            }
+            hits.file_links.clear();
+        }
+    }
+    if let Some(prompt) = &app.custom_shell {
+        draw_custom_shell(frame, prompt, &palette, " Shell executable path ");
+        hits.file_links.clear();
+    }
+    if app.confirm_quit {
+        draw_quit_confirmation(frame, app);
+    }
+    if let Some(selected) = app.layout_menu {
+        let labels = app.layout_labels();
+        let count = labels.len().min(usize::from(area.height.saturating_sub(3)));
+        let first = (selected + 1).saturating_sub(count);
+        let width = 30.min(area.width);
+        let popup = Rect::new(area.right() - width, area.y + 1, width, count as u16 + 2);
+        let rows = labels
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(count)
+            .map(|(i, label)| {
+                let line = Line::from(format!(" {label}"));
+                if i == selected {
+                    line.style(Style::new().fg(palette.background).bg(palette.accent))
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(rows)
+                .block(Block::bordered().title(" Layout presets "))
+                .style(Style::new().fg(Color::White).bg(palette.surface)),
+            popup,
+        );
+        hits.layout_menu = Some((popup, first));
+        hits.file_links.clear();
+    }
+    if let Some(prompt) = &app.layout_name {
+        draw_custom_shell(
+            frame,
+            prompt,
+            &palette,
+            " Save layout (existing name replaces) ",
+        );
+        hits.file_links.clear();
+    }
+    app.hits = hits;
+}
+
+fn draw_custom_shell(
+    frame: &mut Frame,
+    prompt: &crate::app::CustomShell,
+    palette: &Palette,
+    title: &str,
+) {
+    let screen = frame.area();
+    let width = screen.width.min(70);
+    let height = screen.height.min(6);
+    if width < 3 || height < 3 {
+        return;
+    }
+    let popup = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let style = Style::new().fg(Color::White).bg(palette.surface);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Block::bordered().title(title).style(style), popup);
+    let field_width = usize::from(width - 2);
+    let caret = prompt.input.cursor;
+    let mut offset = 0;
+    let before = prompt.input.text[..caret]
+        .iter()
+        .rev()
+        .take_while(|c| {
+            let next = offset + c.width().unwrap_or(0);
+            if next >= field_width {
+                return false;
+            }
+            offset = next;
+            true
+        })
+        .count();
+    let visible: String = prompt.input.text[caret - before..].iter().collect();
+    let field = Rect::new(popup.x + 1, popup.y + 1, width - 2, 1);
+    frame.render_widget(Paragraph::new(visible).style(style), field);
+    frame.set_cursor_position((field.x + offset as u16, field.y));
+    if height >= 4 {
+        let hints = Rect::new(field.x, field.y + 1, field.width, 1);
+        frame.render_widget(
+            Paragraph::new("Enter to accept · Esc to cancel").style(style.fg(palette.muted)),
+            hints,
+        );
+    }
+    if let Some(error) = &prompt.error {
+        let lines = height.saturating_sub(4);
+        if lines > 0 {
+            frame.render_widget(
+                Paragraph::new(error.as_str())
+                    .style(style.fg(Color::LightRed))
+                    .wrap(Wrap { trim: true }),
+                Rect::new(field.x, field.y + 2, field.width, lines),
+            );
+        }
+    }
+}
+
+fn draw_quit_confirmation(frame: &mut Frame, app: &App) {
+    let screen = frame.area();
+    let width = screen.width.min(40);
+    let height = screen.height.min(3);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let palette = app.theme.palette();
+    let prompt = Paragraph::new("Quit? Enter/Y yes · N/Esc cancel")
+        .style(Style::new().fg(Color::White).bg(palette.surface));
+    frame.render_widget(Clear, area);
+    if width == 40 && height == 3 {
+        frame.render_widget(prompt.block(Block::bordered()), area);
+    } else {
+        frame.render_widget(prompt.wrap(Wrap { trim: true }), area);
+    }
+}
+
+fn draw_settings(frame: &mut Frame, app: &App) {
+    let screen = frame.area();
+    let width = screen.width.min(66);
+    let height = screen.height.min(match app.settings_page {
+        SettingsPage::Shortcuts => 20,
+        SettingsPage::Display | SettingsPage::Theme => 8,
+        SettingsPage::Session => 12,
+    });
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let palette = app.theme.palette();
+    let (title, lines) = match app.settings_page {
+        SettingsPage::Shortcuts => shortcut_settings(app, height, &palette),
+        SettingsPage::Display => {
+            let lines = [
+                ("1 Top bar", app.show_top_bar),
+                ("2 Bottom bar", app.show_bottom_bar),
+                ("3 Shortcut hint bar", app.show_shortcut_hints),
+            ]
+            .into_iter()
+            .map(|(label, shown)| {
+                let state = if shown { "Shown" } else { "Hidden" };
+                Line::from(format!(" {label:<22} {state}"))
+            })
+            .chain(settings_navigation())
+            .collect();
+            (" Settings / Display ".into(), lines)
+        }
+        SettingsPage::Theme => {
+            let lines = [
+                Line::from(format!(" 1 Color theme           {}", app.theme.label())),
+                Line::from(vec![
+                    Span::raw(" Preview "),
+                    Span::styled(" Surface ", Style::new().bg(palette.background)),
+                    Span::styled(" Accent ", Style::new().fg(Color::Black).bg(palette.accent)),
+                    Span::styled(" Link ", Style::new().fg(palette.link)),
+                ]),
+            ]
+            .into_iter()
+            .chain(settings_navigation())
+            .collect();
+            (" Settings / Theme ".into(), lines)
+        }
+        SettingsPage::Session => {
+            let colors = &app.session_colors;
+            let color_row = |label: &str, name: &str, color: Option<Color>| {
+                Line::from(vec![
+                    Span::raw(format!(" {label:<21} ")),
+                    Span::styled("  ", Style::new().bg(color.unwrap_or(palette.surface))),
+                    Span::raw(format!(" {name}")),
+                ])
+            };
+            let lines = [
+                color_row(
+                    "1 Input context",
+                    colors.input.label(),
+                    colors.input.color(),
+                ),
+                Line::from(format!(
+                    " {:<21}   {}",
+                    "2 Brick text weight",
+                    app.brick_weight.label()
+                )),
+                color_row(
+                    "3 Output context",
+                    colors.output.label(),
+                    colors.output.color(),
+                ),
+                color_row(
+                    "4 Session background",
+                    colors.background.label(),
+                    colors.background(),
+                ),
+                color_row(
+                    "5 Request bricks",
+                    colors.request.label(),
+                    colors.request.color(),
+                ),
+                color_row(
+                    "6 Answer bricks",
+                    colors.answer.label(),
+                    colors.answer.color(),
+                ),
+                color_row(
+                    "7 Selection highlight",
+                    colors.selection.label(),
+                    Some(colors.selection.color().unwrap_or(palette.accent)),
+                ),
+            ]
+            .into_iter()
+            .chain(settings_navigation())
+            .collect();
+            (" Settings / Session ".into(), lines)
+        }
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::bordered()
+                    .title(title)
+                    .border_style(Style::new().fg(palette.border)),
+            )
+            .style(Style::new().fg(Color::White).bg(palette.surface)),
+        area,
+    );
+}
+
+fn settings_navigation() -> [Line<'static>; 2] {
+    [
+        Line::from(" Number keys change values"),
+        Line::from(" Tab/Shift+Tab switch · Esc close"),
+    ]
+}
+
+fn shortcut_settings<'a>(app: &'a App, height: u16, palette: &Palette) -> (String, Vec<Line<'a>>) {
+    let editor = &app.shortcuts;
+    let matches = editor.matches();
+    let selected = matches.iter().position(|&index| index == editor.selected);
+    let visible = height.saturating_sub(6) as usize;
+    let start = selected
+        .unwrap_or_default()
+        .saturating_sub(visible / 2)
+        .min(matches.len().saturating_sub(visible));
+    let search_cursor = if editor.searching { "▏" } else { "" };
+    let mut lines = vec![Line::from(format!(
+        " Search: {}{search_cursor}",
+        editor.query
+    ))];
+    for &index in matches.iter().skip(start).take(visible) {
+        let binding = &editor.bindings[index];
+        let text = format!(" {:<32} {}", binding.label, binding.key.label());
+        let style = if index == editor.selected {
+            Style::new().fg(Color::Black).bg(palette.accent)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(text, style));
+    }
+    if matches.is_empty() {
+        lines.push(Line::from(" No shortcuts found"));
+    }
+    lines.push(Line::from(if editor.capturing {
+        " Press the new shortcut · Esc cancel"
+    } else if editor.searching {
+        " Enter show results · Esc clear search"
+    } else {
+        " / Search · ↑/↓ Select · Enter change · Del restore · Esc close"
+    }));
+    lines.push(Line::from(
+        if !editor.searching && !editor.capturing && editor.message.is_empty() {
+            " Tab Display · Shift+Tab Session"
+        } else {
+            editor.message
+        },
+    ));
+    let title = format!(
+        " Settings / Keyboard shortcuts ({}/{}) ",
+        selected.map_or(0, |position| position + 1),
+        matches.len()
+    );
+    (title, lines)
+}
+
+/// Emoji mode goes to a plain black board and drops the block fills entirely: the glyphs carry the
+/// whole picture, so the wall is only as wide as the glyphs themselves.
+const BOARD_BG_EMOJI: Color = Color::Rgb(0, 0, 0);
+
+fn board_bg(glyphs: Glyphs, surface: Color) -> Color {
+    match glyphs {
+        Glyphs::Text => surface,
+        Glyphs::Emoji => BOARD_BG_EMOJI,
+    }
+}
+
+/// Ink for the glyph when there is no block behind it (emoji mode).
+fn glyph_ink(ev: &Event, st: Status) -> Color {
+    let input = matches!(ev.io, Io::Read);
+    match st {
+        Status::Failed => Color::Rgb(240, 110, 110),
+        Status::Cancelled => Color::Rgb(120, 124, 140),
+        Status::Running => Color::Rgb(255, 236, 150),
+        _ if input => Color::Rgb(150, 190, 255),
+        _ => Color::Rgb(255, 236, 170),
+    }
+}
+
+/// Mixes `c` toward `toward` by `t` (0..=1).
+fn tint(c: Color, toward: Color, t: f32) -> Color {
+    match (c, toward) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            Color::Rgb(m(r1, r2), m(g1, g2), m(b1, b2))
+        }
+        (c, _) => c,
+    }
+}
+
+fn is_light(color: Color) -> bool {
+    match color {
+        Color::Rgb(r, g, b) => {
+            299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) >= 125_000
+        }
+        _ => false,
+    }
+}
+
+/// Block fill. Two families by direction, deliberately close in shade so the board reads as one
+/// surface: inputs sit darker, outputs lighter. `t` is 0.0 for the palest and 1.0 for the deepest.
+fn block_fill(input: bool, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    if input {
+        // dark slate -> deeper navy
+        Color::Rgb(lerp(72, 52), lerp(78, 60), lerp(98, 92))
+    } else {
+        // pale lavender -> warm cream
+        Color::Rgb(lerp(206, 232), lerp(203, 228), lerp(224, 198))
+    }
+}
+
+fn status_color(st: Status) -> Color {
+    match st {
+        Status::Running => Color::Rgb(120, 180, 255),
+        Status::Completed => Color::Rgb(120, 200, 140),
+        Status::Failed => Color::Rgb(240, 110, 110),
+        Status::Cancelled => Color::Rgb(170, 160, 190),
+    }
+}
+
+fn format_rate(bytes: u64, compact: bool) -> String {
+    let units = if compact {
+        ["", "K", "M", "G", "T", "P", "E"]
+    } else {
+        ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    };
+    let mut rate = bytes as f64;
+    let mut unit = units.iter();
+    let mut suffix = unit.next().unwrap();
+    while rate >= 1024.0 {
+        rate /= 1024.0;
+        suffix = unit.next().unwrap();
+    }
+    if compact || bytes < 1024 || rate >= 10.0 {
+        format!("{rate:.0}{suffix}")
+    } else {
+        format!("{rate:.1}{suffix}")
+    }
+}
+
+fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let metrics = app.system_metrics;
+    let usage = |value: Option<u8>| value.map_or("—".into(), |value| format!("{value}%"));
+    let width = usize::from(area.width);
+    let indicators = |compact| {
+        let rates = |value: Option<(u64, u64)>, first_label, second_label| {
+            value.map_or("—".into(), |(first, second)| {
+                let first = format_rate(first, compact);
+                let second = format_rate(second, compact);
+                if compact {
+                    format!("{first_label}{first}{second_label}{second}/s")
+                } else {
+                    format!("{first_label}{first}/s {second_label}{second}/s")
+                }
+            })
+        };
+        let separator = if compact { " " } else { " · " };
+        let usage_space = if compact { "" } else { " " };
+        let base = [
+            format!("CPU{usage_space}{}", usage(metrics.cpu)),
+            format!("RAM{usage_space}{}", usage(metrics.ram)),
+            format!("Disk {}", rates(metrics.disk, "R", "W")),
+        ]
+        .join(separator);
+        let network = rates(metrics.network, "↓", "↑");
+        let primary = format!("{base}{separator}Net {network}");
+        let all = metrics.gpu.map_or_else(
+            || primary.clone(),
+            |gpu| format!("{base}{separator}GPU{usage_space}{gpu}%{separator}Net {network}"),
+        );
+        (primary, all)
+    };
+
+    let (full, full_with_gpu) = indicators(false);
+    let (compact, compact_with_gpu) = indicators(true);
+    let text = [&full_with_gpu, &compact_with_gpu, &full, &compact]
+        .into_iter()
+        .find(|text| text.width() <= width)
+        .unwrap_or(&compact);
+    f.render_widget(Paragraph::new(trunc(text, width)), area);
+}
+
+/// Draws the wall and returns the inner (scrollable content) rect.
+///
+/// Tiles are solid filled blocks on a dark board. Only those intersecting the viewport are
+/// touched: the flow keeps them in draw order, so a binary search finds the visible slice.
+/// The wall inside a pane: the pane supplies the border and the title row, so this draws only the
+/// board. Rolling window, scrolling, selection and hit rects behave exactly as in `draw_wall`.
+fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRects) {
+    let palette = app.theme.palette();
+    let bg = app
+        .session_colors
+        .background()
+        .unwrap_or_else(|| board_bg(app.glyphs, palette.surface));
+    frame.buffer_mut().set_style(area, Style::new().bg(bg));
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    app.refresh_layout(area.width);
+    let window_h = app.wall_window_h(area.height);
+    let scroll = app.scroll_rows(window_h);
+    hits.wall_scroll = scroll;
+    hits.wall = area;
+
+    let tile_h = app.size.tile_h();
+    let now = app.clock_ms;
+    let sel = app.sel;
+    let glyphs = app.glyphs;
+    let visible: Vec<(usize, u16, u16, u16)> = app
+        .flow
+        .visible(scroll, window_h)
+        .iter()
+        .map(|b| (b.ev, b.x, b.y, b.w))
+        .collect();
+    let glyph_list: Vec<String> = visible
+        .iter()
+        .map(|(ev, ..)| app.tile_glyph(&app.session.events[*ev]))
+        .collect();
+    let current = app.current_running();
+    let animate = app.animate;
+    let buf = frame.buffer_mut();
+    for ((ev_idx, bx, by, bw), glyph) in visible.into_iter().zip(glyph_list) {
+        let ev = &app.session.events[ev_idx];
+        let full_y = area.y as i32 + by as i32 - scroll as i32;
+        if full_y + tile_h as i32 <= area.y as i32 || full_y >= area.bottom() as i32 {
+            continue;
+        }
+        let top = full_y.max(area.y as i32) as u16;
+        let bottom = (full_y + tile_h as i32).min(area.bottom() as i32) as u16;
+        let vis = Rect::new(area.x + bx, top, bw, bottom.saturating_sub(top)).intersection(area);
+        if vis.width == 0 || vis.height == 0 {
+            continue;
+        }
+        hits.blocks.push((
+            ev_idx,
+            Rect::new(area.x + bx, top, bw, bottom.saturating_sub(top)),
+        ));
+        draw_tile(
+            buf,
+            ev,
+            ev.status_at(now),
+            vis,
+            sel == Some(ev_idx),
+            current == Some(ev_idx),
+            app.size,
+            glyphs,
+            animate,
+            now,
+            &glyph,
+            ev.tokens > crate::data::EXPENSIVE_TOKENS,
+            palette.accent,
+            app.session_colors.selection.color(),
+            bg,
+            app.session_colors.brick(ev),
+            app.brick_weight,
+        );
+    }
+}
+
+/// One block.
+///
+/// Shade: inputs are dark, outputs light. The shade step inside a family is age/status, never
+/// read/write on its own, so the two families stay visually distinct.
+/// The live node is the only block with a border (white ring); everything else is borderless.
+#[allow(clippy::too_many_arguments)]
+fn draw_tile(
+    buf: &mut Buffer,
+    ev: &Event,
+    st: Status,
+    rect: Rect,
+    selected: bool,
+    is_current: bool,
+    size: Size,
+    glyphs: Glyphs,
+    animate: bool,
+    now: u64,
+    glyph: &str,
+    expensive: bool,
+    accent: Color,
+    selection_color: Option<Color>,
+    board_bg: Color,
+    brick_color: Option<Color>,
+    weight: BrickWeight,
+) {
+    let input = matches!(ev.io, Io::Read);
+    // Depth within the family: failed reads sit at the deep end, cancelled at the pale end.
+    let t = match st {
+        Status::Failed => 0.9,
+        Status::Cancelled => 0.45,
+        Status::Running => {
+            if animate && (now / 320).is_multiple_of(2) {
+                0.1
+            } else {
+                0.35
+            }
+        }
+        Status::Completed => 0.2,
+    };
+    let emoji = glyphs == Glyphs::Emoji;
+    let mut fill = if let Some(color) = brick_color {
+        tint(color, Color::Rgb(35, 41, 60), t * 0.45)
+    } else if emoji {
+        board_bg
+    } else {
+        block_fill(input, t)
+    };
+    // A compact block has no gutter to ring, so the live node and the selection are marked on the
+    // block itself: the live one goes to full-contrast ink, the selected one takes an accent tint.
+    // The live node is the one block that flips to near-white, so it is findable in a glance at
+    // any size. (At the large size it also gets the gutter ring.)
+    let compact_live = is_current && size == Size::Small && !emoji;
+    if compact_live {
+        fill = brick_color.map_or(Color::Rgb(248, 250, 255), |color| {
+            tint(color, Color::Rgb(255, 255, 255), 0.3)
+        });
+    }
+    let custom_selection = selection_color.filter(|_| selected);
+    if let Some(highlight) = custom_selection {
+        fill = if emoji && brick_color.is_none() {
+            highlight
+        } else {
+            tint(fill, highlight, 0.85)
+        };
+    } else if selected && (!emoji || brick_color.is_some()) {
+        fill = tint(fill, accent, 0.45);
+    }
+    buf.set_style(rect, Style::new().bg(fill));
+
+    // Glyph: dark ink on the light blocks, light ink on the dark ones.
+    let ink = if input {
+        Color::Rgb(190, 198, 222)
+    } else {
+        Color::Rgb(58, 62, 96)
+    };
+    if rect.width > 0 && rect.height > 0 {
+        let gw = match glyphs {
+            Glyphs::Text => 1,
+            Glyphs::Emoji => UnicodeWidthStr::width(glyph) as u16,
+        }
+        .min(rect.width);
+        // Centre by leftover space rather than dividing by two, so a 1-cell glyph in a 2-cell
+        // block sits flush rather than drifting a cell to the right.
+        let gx = rect.x + (rect.width - gw) / 2;
+        let gy = rect.y + (rect.height - 1) / 2;
+        let ink = if brick_color.is_some() || custom_selection.is_some() {
+            if is_light(fill) {
+                Color::Rgb(20, 22, 30)
+            } else {
+                Color::White
+            }
+        } else if emoji && is_light(board_bg) {
+            tint(glyph_ink(ev, st), Color::Rgb(0, 0, 0), 0.62)
+        } else if emoji {
+            glyph_ink(ev, st)
+        } else if compact_live {
+            Color::Rgb(38, 42, 62)
+        } else {
+            ink
+        };
+        let mut style = Style::new().fg(ink).bg(fill);
+        if weight.is_bold(compact_live) {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if st == Status::Cancelled && !compact_live {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        // Expensive events: > 10M mock tokens blinks rapidly and underlines, on top of whatever
+        // the block already looks like. Blink is a cell attribute, so it costs no extra space.
+        if expensive {
+            if brick_color.is_none() && custom_selection.is_none() {
+                let warning = if emoji && is_light(board_bg) {
+                    Color::Rgb(112, 77, 0)
+                } else {
+                    Color::Rgb(255, 232, 120)
+                };
+                style = style.fg(warning);
+            }
+            style = style.add_modifier(Modifier::RAPID_BLINK | Modifier::UNDERLINED);
+        }
+        // Emoji go in cell by cell, never through `set_stringn`. A 2-cell glyph there wipes its
+        // continuation cell with `reset()` — symbol *and* style — which punches a dark notch out
+        // of the block. Writing the symbol and then re-applying the fill keeps the block solid.
+        if gw > 1 && UnicodeWidthStr::width(glyph) > 1 {
+            let mut cx = gx;
+            for ch in glyph.chars() {
+                if cx >= rect.right() {
+                    break;
+                }
+                buf[(cx, gy)].set_symbol(&ch.to_string()).set_style(style);
+                cx += 1;
+            }
+            for dx in gx..cx {
+                buf[(dx, gy)].set_style(Style::new().bg(fill));
+            }
+        } else {
+            buf.set_stringn(gx, gy, glyph, gw as usize, style);
+        }
+    }
+}
+
+/// A real pty tab: blit the emulator's screen cell by cell.
+///
+/// Cells are written individually rather than through `set_stringn`, for the same reason the emoji
+/// blocks are: a wide glyph occupies two cells and `set_stringn` would let the second one be
+/// overwritten by the next character. `vt100` tells us which cells are wide, so the continuation
+/// cell is written as a blank with the same style and skipped over.
+fn draw_pty_tab(
+    f: &mut Frame,
+    tab: &mut crate::pty::PtyTab,
+    mut body: Rect,
+    bg: Color,
+    focused: bool,
+    palette: Palette,
+) -> Option<(Rect, Rect, u16)> {
+    // Reserve the gutter even before there is history so output cannot change the PTY width.
+    let track = (body.width > 1).then(|| {
+        body.width -= 1;
+        Rect::new(body.right(), body.y, 1, body.height)
+    });
+    // Only the focused view can resize the PTY when several panes show the same tab.
+    let exited = tab.exited();
+    if focused && !exited {
+        tab.resize(body.width, body.height);
+    }
+    let crate::pty::ScreenSnapshot {
+        lines,
+        cursor,
+        scrollback,
+        history,
+    } = tab.screen_snapshot();
+    for (r, line) in lines.iter().enumerate().take(body.height as usize) {
+        let y = body.y + r as u16;
+        let mut x = body.x;
+        for cell in line.iter() {
+            if x >= body.right() || (cell.wide && x + 1 >= body.right()) {
+                break;
+            }
+            if cell.wide_cont {
+                x += 1;
+                continue;
+            }
+            let mut style = Style::new().fg(cell.fg).add_modifier(cell.modifiers);
+            if let Some(c) = cell.bg {
+                // `Reset` would punch a hole through the panel's own black, so treat it as none.
+                if c != Color::Reset {
+                    style = style.bg(c);
+                } else {
+                    style = style.bg(bg);
+                }
+            } else {
+                style = style.bg(bg);
+            }
+            f.buffer_mut().set_stringn(x, y, &cell.text, 2, style);
+            x += if cell.wide { 2 } else { 1 };
+        }
+    }
+    // Fill the rest of the body so old content does not show through.
+    for r in lines.len()..body.height as usize {
+        let y = body.y + r as u16;
+        f.buffer_mut()
+            .set_style(Rect::new(body.x, y, body.width, 1), Style::new().bg(bg));
+    }
+    if exited && scrollback == 0 {
+        let msg = tab.exit.as_deref().unwrap_or_default();
+        let row = Rect::new(body.x, body.y, body.width, 1);
+        f.render_widget(Clear, row);
+        f.buffer_mut().set_stringn(
+            body.x,
+            body.y,
+            format!(" {msg}"),
+            body.width as usize,
+            Style::new().fg(Color::Rgb(240, 110, 110)).bg(bg),
+        );
+    }
+    if focused && !exited {
+        if let Some((mut col, row)) =
+            cursor.filter(|&(col, row)| col < body.width && row < body.height)
+        {
+            // Draw the caret in the buffer so host cursor movement during a repaint stays hidden.
+            if lines[row as usize][col as usize].wide_cont {
+                col = col.saturating_sub(1);
+            }
+            if let Some(cell) = f.buffer_mut().cell_mut((body.x + col, body.y + row)) {
+                cell.modifier.toggle(Modifier::REVERSED);
+            }
+        }
+    }
+    track.filter(|_| history > 0).map(|track| {
+        let thumb = draw_scrollbar(
+            f,
+            track,
+            history,
+            history.saturating_sub(scrollback),
+            palette,
+            bg,
+        );
+        (track, thumb, history)
+    })
+}
+
+fn draw_scrollbar(
+    f: &mut Frame,
+    track: Rect,
+    max_scroll: u16,
+    scroll: u16,
+    palette: Palette,
+    bg: Color,
+) -> Rect {
+    let viewport = u32::from(track.height);
+    let max = u32::from(max_scroll);
+    let thumb_height = (viewport * viewport / (viewport + max)).max(1) as u16;
+    let travel = u32::from(track.height - thumb_height);
+    let offset = ((u32::from(scroll.min(max_scroll)) * travel + max / 2) / max) as u16;
+    let thumb = Rect::new(track.x, track.y + offset, 1, thumb_height);
+    let buf = f.buffer_mut();
+    for row in track.y..track.bottom() {
+        let (symbol, color) = if (thumb.y..thumb.bottom()).contains(&row) {
+            ("█", palette.accent)
+        } else {
+            ("│", palette.muted)
+        };
+        buf.set_string(track.x, row, symbol, Style::new().fg(color).bg(bg));
+    }
+    thumb
+}
+
+/// 12_345_678 -> "12.3M". Tokens are mock data; the point is the order of magnitude.
+fn short_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.0}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// `file://` URL for a local path. Forward slashes and percent-encoding of the characters that
+/// actually break a URL; plenty of terminals accept the raw path, but a correct URL costs little.
+fn file_url(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let norm = if norm.starts_with('/') {
+        norm
+    } else {
+        format!("/{norm}")
+    };
+    let mut out = String::from("file://");
+    for ch in norm.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '"' => out.push_str("%22"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '%' => out.push_str("%25"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn shorten(s: &str, max: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(3);
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > keep {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    format!("…{out}")
+}
+
+fn st_label(st: Status) -> &'static str {
+    match st {
+        Status::Running => "running",
+        Status::Completed => "done",
+        Status::Failed => "failed",
+        Status::Cancelled => "cancelled",
+    }
+}
+
+/// Draws one panel pane: its tab strip, then its content. The pane's own kind decides what the tab
+/// strip highlights, so two panes can show different things at once.
+fn draw_pane(
+    f: &mut Frame,
+    app: &mut App,
+    id: crate::bsp::PaneId,
+    area: Rect,
+    focused: bool,
+    hits: &mut HitRects,
+) {
+    let palette = app.theme.palette();
+    let term_bg = palette.background;
+    hits.pane_rects.push((id, area));
+    let kind_is_wall = matches!(
+        app.kind_in(id),
+        crate::app::pane::Kind::Wall | crate::app::pane::Kind::SessionTab(_)
+    );
+    if area.height < 2 || area.width < 8 {
+        return;
+    }
+
+    let pane_bg = if kind_is_wall {
+        app.session_colors.background().unwrap_or(palette.surface)
+    } else {
+        term_bg
+    };
+    let light_pane = is_light(pane_bg);
+    let border_fg = match (light_pane, focused) {
+        (true, true) => Color::Rgb(40, 46, 62),
+        (true, false) => Color::Rgb(112, 119, 134),
+        (false, true) => palette.border,
+        (false, false) => palette.raised,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(border_fg))
+        .style(Style::new().bg(pane_bg));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    use crate::app::pane::Kind;
+    let kind = app.kind_in(id);
+    if inner.is_empty() {
+        return;
+    }
+    let mut x = inner.x;
+    let session_label = match inner.width {
+        0..=1 => "",
+        2..=7 => "S",
+        8..=11 => "Session",
+        _ => " Session ",
+    };
+    let session_tabs = app.extra_session_tabs(id);
+    let first_extra = match kind {
+        Kind::SessionTab(i) => session_tabs
+            .iter()
+            .position(|&tab| tab == i)
+            .filter(|&position| {
+                (position + 1).saturating_mul(5) > usize::from(inner.width.saturating_sub(13))
+            })
+            .unwrap_or_default(),
+        _ => 0,
+    };
+    let pinned = [
+        (Some(Kind::Wall), session_label.to_owned()),
+        (None, "+".to_owned()),
+    ];
+    let extra = session_tabs
+        .iter()
+        .skip(first_extra)
+        .map(|&i| (Some(Kind::SessionTab(i)), format!(" S{} ", i + 1)));
+    let tabs = [
+        (Some(Kind::Detail), " D ".to_owned()),
+        (Some(Kind::Answer), " Feedback ".to_owned()),
+        (Some(Kind::System), " Request ".to_owned()),
+    ];
+    let shells = app
+        .shells
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| (Some(Kind::Shell(i)), format!(" {} ", tab.title())));
+    for (view, label) in pinned.into_iter().chain(extra).chain(tabs).chain(shells) {
+        if label.is_empty() || view.is_some_and(|kind| !app.tab_is_open(id, kind)) {
+            continue;
+        }
+        let active = view == Some(kind);
+        let w = UnicodeWidthStr::width(label.as_str()) as u16;
+        if x + w > inner.right() {
+            break;
+        }
+        let style = if active {
+            Style::new()
+                .fg(Color::Rgb(20, 22, 30))
+                .bg(palette.border)
+                .add_modifier(Modifier::BOLD)
+        } else if view.is_none() {
+            let accent = if light_pane {
+                tint(palette.accent, Color::Rgb(0, 0, 0), 0.62)
+            } else {
+                palette.accent
+            };
+            Style::new().fg(accent).add_modifier(Modifier::BOLD)
+        } else if light_pane {
+            Style::new().fg(border_fg)
+        } else if focused {
+            Style::new().fg(Color::Rgb(150, 158, 178))
+        } else {
+            Style::new().fg(Color::Rgb(88, 92, 108))
+        };
+        f.buffer_mut()
+            .set_stringn(x, inner.y, &label, w as usize, style);
+        let rect = Rect::new(x, inner.y, w, 1);
+        if let Some(view) = view {
+            hits.tabs.push((view, id, rect));
+        } else {
+            hits.add_session_tabs.push((id, rect));
+        }
+        x += w + u16::from(view != Some(Kind::Wall) || inner.width >= 12);
+    }
+    let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    if focused {
+        hits.panel = Some(body);
+    }
+    if body.height == 0 {
+        return;
+    }
+    match kind {
+        Kind::Wall | Kind::SessionTab(_) => {
+            let mut wall_hits = HitRects::default();
+            draw_wall_area(f, app, body, &mut wall_hits);
+            hits.wall_bodies.push(wall_hits.wall);
+            hits.blocks.extend(wall_hits.blocks);
+            if focused || hits.wall.height == 0 {
+                hits.wall = wall_hits.wall;
+                hits.wall_scroll = wall_hits.wall_scroll;
+            }
+        }
+        crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
+        crate::app::pane::Kind::Answer => draw_answer(f, app, body, term_bg),
+        crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
+        crate::app::pane::Kind::Shell(i) => {
+            if let Some(tab) = app.shells.get_mut(i) {
+                if let Some((track, thumb, max_scroll)) =
+                    draw_pty_tab(f, tab, body, term_bg, focused, palette)
+                {
+                    hits.shell_scrollbars.push((
+                        i,
+                        Scrollbar {
+                            pane: id,
+                            track,
+                            thumb,
+                            max_scroll,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn draw_answer(f: &mut Frame, app: &mut App, body: Rect, bg: Color) {
+    let Some(event) = app.answer_event() else {
+        f.render_widget(
+            Paragraph::new("Waiting for a question.")
+                .style(Style::new().fg(app.theme.palette().muted).bg(bg))
+                .wrap(Wrap { trim: false }),
+            body,
+        );
+        return;
+    };
+    let Some(question) = &event.question else {
+        return;
+    };
+    let source = match question.source {
+        crate::data::QuestionSource::Demo => "Demo question",
+        crate::data::QuestionSource::User => "Your question",
+    };
+    let label_style = Style::new().fg(app.theme.palette().link);
+    let mut lines = vec![
+        Line::styled(source, label_style),
+        Line::raw(trunc(&event.title, body.width as usize)),
+        Line::default(),
+    ];
+    if event.status_at(app.clock_ms) == Status::Running {
+        lines.push(Line::raw("Waiting for a reply…"));
+    } else {
+        lines.push(Line::styled("Prototype answer", label_style));
+        lines.extend(crate::answer::render(&question.answer));
+    }
+    let paragraph = Paragraph::new(lines)
+        .style(Style::new().fg(Color::Rgb(224, 229, 242)).bg(bg))
+        .wrap(Wrap { trim: false });
+    let max_scroll = paragraph
+        .line_count(body.width)
+        .saturating_sub(body.height as usize);
+    let scroll = (app.answer_scroll as usize).min(max_scroll) as u16;
+    app.answer_scroll = scroll;
+    f.render_widget(paragraph.scroll((scroll, 0)), body);
+}
+
+fn draw_system(f: &mut Frame, app: &App, body: Rect, bg: Color, focused: bool) {
+    let buf = f.buffer_mut();
+    let input_style = Style::new().fg(Color::Rgb(224, 229, 242)).bg(bg);
+    let prompt_style = Style::new().fg(app.theme.palette().link).bg(bg);
+    let x = body.x + 2;
+    let width = body.width.saturating_sub(2) as usize;
+    if width == 0 {
+        return;
+    }
+    buf.set_stringn(body.x, body.y, "› ", 2, prompt_style);
+    let caret = app.prompt.cursor;
+    let mut used = 0;
+    let start = app.prompt.text[..caret]
+        .iter()
+        .rev()
+        .take_while(|&&c| {
+            used += c.width().unwrap_or(0);
+            used < width
+        })
+        .count();
+    let start = caret - start;
+    let visible: String = app.prompt.text[start..].iter().collect();
+    let placeholder = visible.is_empty();
+    let text = if placeholder {
+        "Type a question"
+    } else {
+        visible.as_str()
+    };
+    let style = if placeholder {
+        Style::new().fg(app.theme.palette().muted).bg(bg)
+    } else {
+        input_style
+    };
+    buf.set_stringn(x, body.y, text, width, style);
+    if focused {
+        let col = app.prompt.text[start..caret]
+            .iter()
+            .map(|c| c.width().unwrap_or(0))
+            .sum::<usize>() as u16;
+        if let Some(cell) = buf.cell_mut((x + col, body.y)) {
+            cell.modifier.insert(Modifier::REVERSED);
+        }
+    }
+    if body.height > 1 {
+        buf.set_stringn(
+            body.x,
+            body.y + 1,
+            format!(
+                "{} to send",
+                app.shortcuts.hint(KeyCode::Enter, KeyModifiers::NONE)
+            ),
+            body.width as usize,
+            Style::new().fg(app.theme.palette().muted),
+        );
+    }
+}
+
+/// The `D` tab shows the selected event and its scrollable context.
+fn draw_detail_tab(
+    f: &mut Frame,
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    body: Rect,
+    bg: Color,
+    hits: &mut HitRects,
+) {
+    let placeholder_style = key_style(&app.theme.palette()).fg(Color::Rgb(151, 158, 176));
+    let actions = Line::from(vec![
+        Span::styled(" Edit ", placeholder_style),
+        Span::raw(" "),
+        Span::styled(" Clean ", placeholder_style),
+        Span::raw(" "),
+        Span::styled(" Restore ", placeholder_style),
+    ]);
+    f.render_widget(
+        Paragraph::new(actions),
+        Rect::new(body.x, body.y, body.width, 1),
+    );
+    if body.height == 1 {
+        return;
+    }
+    let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
+    let Some(ev_idx) = app.sel else {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    " no event selected",
+                    Style::new().fg(Color::Rgb(190, 196, 214)),
+                )),
+                Line::from(Span::styled(
+                    " click a block in the Session",
+                    Style::new().fg(app.theme.palette().muted),
+                )),
+            ])
+            .style(Style::new().bg(bg)),
+            body,
+        );
+        return;
+    };
+    let Some(ev) = app.events().get(ev_idx) else {
+        return;
+    };
+    let st = ev.status_at(app.clock_ms);
+    let buf = f.buffer_mut();
+    let mut x = body.x;
+    let y = body.y;
+
+    // Row 1: identity, status, direction, spend, elapsed.
+    let head = [
+        (
+            format!("#{} ", ev.id),
+            Style::new()
+                .fg(status_color(st))
+                .add_modifier(Modifier::BOLD),
+        ),
+        (
+            format!("{}  ", ev.title),
+            Style::new().fg(Color::Rgb(235, 238, 246)),
+        ),
+        (
+            format!("{} {}  ", st_label(st), ev.io.label()),
+            Style::new().fg(status_color(st)),
+        ),
+        (
+            format!(
+                "tokens {}{}  ",
+                short_tokens(ev.tokens),
+                if ev.tokens > crate::data::EXPENSIVE_TOKENS {
+                    " (!)"
+                } else {
+                    ""
+                }
+            ),
+            if ev.tokens > crate::data::EXPENSIVE_TOKENS {
+                Style::new()
+                    .fg(Color::Rgb(255, 232, 120))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::Rgb(205, 210, 220))
+            },
+        ),
+        (
+            format!(
+                "{:.1}s / {:.1}s  ",
+                (app.clock_ms.saturating_sub(ev.start_ms).min(ev.dur_ms)) as f64 / 1000.0,
+                ev.dur_ms as f64 / 1000.0
+            ),
+            Style::new().fg(app.theme.palette().muted),
+        ),
+    ];
+    for (text, style) in head {
+        if x >= body.right() {
+            break;
+        }
+        let room = body.right().saturating_sub(x) as usize;
+        x = buf.set_stringn(x, y, &text, room, style.bg(bg)).0;
+    }
+
+    // Row 2: the file link, drawn by hand so it can carry an OSC 8 hyperlink after the frame.
+    if body.height >= 3 {
+        let y2 = y + 1;
+        x = buf
+            .set_stringn(
+                body.x,
+                y2,
+                "file ",
+                body.width as usize,
+                Style::new().fg(app.theme.palette().muted).bg(bg),
+            )
+            .0;
+        if let Some(path) = &ev.file {
+            let room = body.right().saturating_sub(x + 2) as usize;
+            if room >= 8 {
+                let full = path.display().to_string();
+                let text = shorten(&full, room.min(56));
+                if text != "…" {
+                    let text_w = UnicodeWidthStr::width(text.as_str()) as u16;
+                    buf.set_stringn(
+                        x + 1,
+                        y2,
+                        "↗",
+                        1,
+                        Style::new().fg(app.theme.palette().link).bg(bg),
+                    );
+                    buf.set_stringn(
+                        x + 2,
+                        y2,
+                        &text,
+                        room,
+                        Style::new()
+                            .fg(app.theme.palette().link)
+                            .bg(bg)
+                            .add_modifier(Modifier::UNDERLINED),
+                    );
+                    hits.file_links.push(crate::app::FileLink {
+                        rect: Rect::new(x + 2, y2, text_w, 1),
+                        url: file_url(&full),
+                        text,
+                    });
+                }
+            } else {
+                buf.set_stringn(
+                    x,
+                    y2,
+                    "…",
+                    1,
+                    Style::new().fg(app.theme.palette().link).bg(bg),
+                );
+            }
+        } else {
+            buf.set_stringn(
+                x,
+                y2,
+                "(none)",
+                body.width.saturating_sub(x - body.x) as usize,
+                Style::new().fg(app.theme.palette().muted).bg(bg),
+            );
+        }
+    }
+
+    // Model context uses its own scroll position and never reads the model answer.
+    let mut out = Rect::new(
+        body.x,
+        body.y + 2,
+        body.width,
+        body.height.saturating_sub(2),
+    );
+    if out.height == 0 {
+        return;
+    }
+    let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Model context · {} lines · j/k scroll · G end · g top",
+            ev.output.len()
+        ),
+        Style::new().fg(app.theme.palette().muted).bg(bg),
+    )));
+    for l in &ev.output {
+        lines.push(Line::from(Span::styled(
+            l.clone(),
+            Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
+        )));
+    }
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .style(Style::new().bg(bg));
+    let viewport = usize::from(out.height);
+    let mut content_height = p.line_count(out.width);
+    if content_height > viewport && out.width > 1 {
+        out.width -= 1;
+        content_height = p.line_count(out.width);
+        let max_scroll = (content_height - viewport).min(usize::from(u16::MAX)) as u16;
+        let track = Rect::new(out.right(), out.y, 1, out.height);
+        if max_scroll > 0 {
+            let thumb = draw_scrollbar(
+                f,
+                track,
+                max_scroll,
+                app.detail_scroll,
+                app.theme.palette(),
+                bg,
+            );
+            hits.detail_scrollbars.push(Scrollbar {
+                pane,
+                track,
+                thumb,
+                max_scroll,
+            });
+        }
+    }
+    let scroll = usize::from(app.detail_scroll).min(content_height.saturating_sub(viewport));
+    f.render_widget(p.scroll((scroll as u16, 0)), out);
+}
+
+fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
+    use crate::app::pane::Kind;
+    use KeyCode::*;
+
+    let ctrl = KeyModifiers::CONTROL;
+    let alt = KeyModifiers::ALT;
+    let none = KeyModifiers::NONE;
+    let hint = |code, modifiers| app.shortcuts.hint(code, modifiers);
+    let mut hints = vec![
+        (hint(F(12), none), "Settings"),
+        (hint(Char('c'), ctrl), "Quit"),
+    ];
+
+    let kind = app.kind_in(app.layout.focus());
+    if !matches!(kind, Kind::Wall | Kind::SessionTab(_)) {
+        hints.push((hint(Esc, none), "Return to Session"));
+    }
+    if app.can_close_focused_tab() {
+        hints.push((hint(Char('w'), alt), "Close tab"));
+    }
+    match kind {
+        Kind::Shell(_) => {}
+        Kind::System => hints.push((hint(Enter, none), "Send")),
+        Kind::Answer => hints.push((
+            format!("{}/{}", hint(PageUp, none), hint(PageDown, none)),
+            "Scroll",
+        )),
+        Kind::Wall | Kind::SessionTab(_) | Kind::Detail => {
+            hints.push((hint(Enter, none), "Details"));
+        }
+    }
+
+    hints.extend([
+        (hint(Char('r'), ctrl), "New shell"),
+        (hint(Char('g'), ctrl), "Session"),
+        (hint(Char('l'), alt), "Vertical split"),
+        (hint(Char('j'), alt), "Horizontal split"),
+    ]);
+
+    let mut spans = Vec::new();
+    let mut remaining = usize::from(area.width);
+    for (binding, action) in hints {
+        let width = binding.width() + action.width() + 4;
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        spans.push(Span::styled(
+            format!(" {binding} "),
+            key_style(&app.theme.palette()),
+        ));
+        spans.push(Span::raw(format!(" {action} ")));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn key_style(palette: &Palette) -> Style {
+    Style::new()
+        .fg(Color::Rgb(220, 220, 235))
+        .bg(palette.raised)
+}
+
+fn draw_stats(f: &mut Frame, app: &App, area: Rect, hits: &HitRects) {
+    let glyphs = match app.glyphs {
+        Glyphs::Text => "text",
+        Glyphs::Emoji => "emoji",
+    };
+    let mode = match app.mode {
+        Mode::Live if app.animate => "live",
+        Mode::Live => "paused",
+        Mode::Stress if app.animate => "stress",
+        Mode::Stress => "stress paused",
+    };
+    let prefix = if app.status_msg.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ·", app.status_msg)
+    };
+    let text = format!(
+        " {glyphs} ·{prefix} {mode} · {} · {} events · t={:.1}s · {:.1} fps · frames {} · draw {:.2}ms (avg {:.2}ms) · process CPU {:.1}% · visible {}/{} · scroll {}/{} · wake: {}",
+        app.size.label(),
+        app.events().len(),
+        app.clock_ms as f64 / 1000.0,
+        app.fps,
+        app.frames,
+        app.draw_us_last as f64 / 1000.0,
+        app.draw_us_avg / 1000.0,
+        app.cpu_pct,
+        hits.blocks.len(),
+        app.arrived,
+        hits.wall_scroll,
+        app.max_scroll(hits.wall.height.max(1)),
+        match app.next_wakeup() {
+            Some(d) => format!("{}ms", d.as_millis()),
+            None => "none (idle)".to_string(),
+        }
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&text, area.width as usize),
+            Style::new().fg(app.theme.palette().muted),
+        )),
+        area,
+    );
+}
+
+fn trunc(s: &str, max: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw + 1 > max {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn display_settings_toggle_each_bar_and_reclaim_its_row() {
+        use crossterm::event::KeyEvent;
+
+        let mut app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
+        };
+
+        press(&mut app, KeyCode::F(12));
+        press(&mut app, KeyCode::Tab);
+        assert!(app.settings_page == SettingsPage::Display);
+
+        for key in ['1', '2', '3'] {
+            press(&mut app, KeyCode::Char(key));
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.settings_open);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(app.hits.pane_rects[0].1, Rect::new(0, 0, 80, 24));
+
+        for (key, y, height) in [('1', 1, 23), ('2', 1, 22), ('3', 1, 21)] {
+            press(&mut app, KeyCode::F(12));
+            press(&mut app, KeyCode::Char(key));
+            press(&mut app, KeyCode::Esc);
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            assert_eq!(app.hits.pane_rects[0].1, Rect::new(0, y, 80, height));
+        }
+    }
+
+    #[test]
+    fn theme_and_session_settings_update_the_rendered_wall() {
+        use crossterm::event::KeyEvent;
+
+        let mut app = App::new();
+        app.arrived = 1; // Seed a context brick for the rendering fixture.
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let initial_background = terminal.backend().buffer()[(79, 0)].bg;
+        let (_, context) = app.hits.blocks[0];
+        let position = (context.x + 1, context.y);
+        let initial_context = terminal.backend().buffer()[position].bg;
+        assert_eq!(app.events()[0].kind, crate::data::Kind::Context);
+
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
+        };
+        press(&mut app, KeyCode::F(12));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.theme.label(), "Ocean");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Esc);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_ne!(buffer[(79, 0)].bg, initial_background);
+        assert_ne!(buffer[position].bg, initial_context);
+        assert!(!buffer[position].modifier.contains(Modifier::BOLD));
+
+        press(&mut app, KeyCode::F(12));
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Esc);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().buffer()[position]
+            .modifier
+            .contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn custom_session_background_and_selection_are_visible_in_emoji_mode() {
+        use crossterm::event::KeyEvent;
+
+        let mut app = App::new();
+        app.arrived = 1; // Seed a context brick for the rendering fixture.
+        app.glyphs = Glyphs::Emoji;
+        app.sel = Some(0);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);
+        for _ in 0..7 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), 24);
+        }
+        for _ in 0..5 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE), 24);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 24);
+        assert_eq!(app.session_colors.background.label(), "White");
+        assert_eq!(app.session_colors.selection.label(), "Neon cyan");
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (_, brick) = app.hits.blocks[0];
+        assert!(!is_light(buffer[(0, 1)].fg));
+        assert_eq!(
+            buffer[(brick.x, brick.y)].bg,
+            app.session_colors.selection.color().unwrap()
+        );
+        assert_eq!(
+            buffer[(app.hits.wall.x, app.hits.wall.bottom() - 1)].bg,
+            app.session_colors.background().unwrap()
+        );
+    }
+
+    #[test]
+    fn layout_dropdown_mouse_and_keyboard_survive_resizing() {
+        use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let button = app.hits.layout_button.unwrap();
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: button.x + 1,
+                row: button.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            20,
+        );
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let (menu, _) = app.hits.layout_menu.unwrap();
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: menu.x + 1,
+                row: menu.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            20,
+        );
+        assert_eq!(app.layout.pane_count(), 2);
+        assert_eq!(app.layout.focus(), 0);
+        app.layout_menu = Some(0);
+        for (width, height) in [(40, 12), (100, 30)] {
+            terminal.resize(Rect::new(0, 0, width, height)).unwrap();
+            terminal.backend_mut().resize(width, height);
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let (menu, _) = app.hits.layout_menu.unwrap();
+            assert!(menu.right() <= width && menu.bottom() <= height);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 20);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        assert!(app.layout_menu.is_none());
+        assert_eq!(app.layout.pane_count(), 2);
+    }
+
+    #[test]
+    fn narrow_screen_shows_metrics_above_the_wall_and_glyph_mode_below() {
+        let mut app = App::new();
+        app.glyphs = Glyphs::Emoji;
+        app.system_metrics = crate::metrics::Metrics {
+            cpu: Some(100),
+            ram: Some(100),
+            gpu: Some(100),
+            disk: Some((8, 4)),
+            network: Some((2, 1)),
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = |terminal: &Terminal<TestBackend>, y| {
+            (0..40)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert_eq!(
+            row(&terminal, 0).split("🗔").next().unwrap().trim(),
+            "CPU100% RAM100% Disk R8W4/s Net ↓2↑1…"
+        );
+        assert!(row(&terminal, 11).starts_with(" emoji "));
+
+        terminal.resize(Rect::new(0, 0, 100, 12)).unwrap();
+        terminal.backend_mut().resize(100, 12);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let header: String = (0..100)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert_eq!(
+            header.split("🗔").next().unwrap().trim(),
+            "CPU 100% · RAM 100% · Disk R8B/s W4B/s · GPU 100% · Net ↓2B/s ↑1B/s"
+        );
+
+        app.glyphs = Glyphs::Text;
+        app.system_metrics = crate::metrics::Metrics::default();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!row(&terminal, 0).contains("GPU"));
+        assert!(row(&terminal, 11).starts_with(" text "));
+    }
+}

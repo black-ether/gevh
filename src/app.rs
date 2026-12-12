@@ -1,0 +1,3036 @@
+//! App state, input handling and the redraw schedule.
+//!
+//! The redraw rule lives here: `next_wakeup()` returns how long the event loop may block.
+//! `None` means "nothing can change until input arrives" — the loop then blocks with no timer,
+//! so an idle wall costs no redraws.
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+
+use crate::data::{self, Event, Question, QuestionSource, Session, Status};
+use crate::layout::{Flow, Size};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Live,
+    Stress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyphs {
+    Text,
+    Emoji,
+}
+
+pub const TAB_TYPES: [(&str, Option<pane::Kind>); 5] = [
+    ("Session", Some(pane::Kind::Wall)),
+    ("Details", Some(pane::Kind::Detail)),
+    ("Feedback", Some(pane::Kind::Answer)),
+    ("Request", Some(pane::Kind::System)),
+    ("Shell", None),
+];
+
+pub const SHELL_MENU_ROW: u16 = TAB_TYPES.len() as u16;
+
+pub struct ShellMenu {
+    pub choices: Vec<std::path::PathBuf>,
+    pub selected: usize,
+}
+
+#[derive(Default)]
+pub struct CustomShell {
+    pub input: PromptInput,
+    pub error: Option<String>,
+}
+
+/// Rects captured during the last draw. Clicks are resolved against these, same pattern as
+/// ai.outer_rect: the draw pass is the only source of truth for where things are.
+#[derive(Default, Clone)]
+pub struct HitRects {
+    pub layout_button: Option<Rect>,
+    pub layout_menu: Option<(Rect, usize)>,
+    pub wall: Rect,
+    pub wall_scroll: u16,
+    /// (event id, rect) for every tile drawn last frame.
+    pub blocks: Vec<(usize, Rect)>,
+    /// Clickable file links in visible detail panes.
+    pub file_links: Vec<FileLink>,
+    pub detail_scrollbars: Vec<Scrollbar>,
+    pub shell_scrollbars: Vec<(usize, Scrollbar)>,
+    /// (view, owning pane, rect) for each tab drawn last frame.
+    pub tabs: Vec<(pane::Kind, crate::bsp::PaneId, Rect)>,
+    pub tab_menu: Option<Rect>,
+    pub shell_menu_trigger: Option<Rect>,
+    pub shell_menu: Option<(Rect, usize)>,
+    pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
+    /// Divider lines between panes, for dragging.
+    pub dividers: Vec<crate::bsp::Divider>,
+    /// Which pane is at a given cell, so clicks and the wheel land in the pane under the pointer.
+    pub pane_rects: Vec<(crate::bsp::PaneId, Rect)>,
+    /// The focused pane's body, used as the initial size for new shells.
+    pub panel: Option<Rect>,
+    /// Visible wall pane bodies, used to recognize clicks on empty cells.
+    pub wall_bodies: Vec<Rect>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Scrollbar {
+    pub pane: crate::bsp::PaneId,
+    pub track: Rect,
+    pub thumb: Rect,
+    pub max_scroll: u16,
+}
+
+impl Scrollbar {
+    fn scroll_at(self, row: u16, grab_offset: u16) -> u16 {
+        let travel = u32::from((self.track.height - self.thumb.height).max(1));
+        let offset =
+            u32::from(row.saturating_sub(self.track.y).saturating_sub(grab_offset)).min(travel);
+        ((offset * u32::from(self.max_scroll) + travel / 2) / travel) as u16
+    }
+}
+
+/// Turns a crossterm key into the bytes a terminal would send. This is the part that makes a real
+/// shell usable: arrows are `ESC [ A`, Ctrl-A is `0x01`, Alt-x is `ESC x`.
+fn encode_key(key: KeyEvent, ctrl: bool, alt: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if alt {
+        out.push(0x1b);
+    }
+    match key.code {
+        KeyCode::Char(c) => {
+            if ctrl {
+                // Ctrl-A..Ctrl-Z and a few friends map to control bytes.
+                let lower = c.to_ascii_lowercase();
+                if lower.is_ascii_alphabetic() {
+                    out.push((lower as u8) - b'a' + 1);
+                } else if matches!(c, '[' | '@' | '\\' | ']' | '^' | '_') {
+                    out.push((c as u8) & 0x1f);
+                } else if c == ' ' {
+                    out.push(0);
+                } else {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        KeyCode::Enter => out.push(b'\r'),
+        KeyCode::Tab => out.push(b'\t'),
+        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        KeyCode::Backspace => out.push(0x7f),
+        KeyCode::Esc => out.push(0x1b),
+        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
+        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
+        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
+        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
+        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
+        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
+        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
+        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
+        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
+        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
+        KeyCode::F(n) => {
+            let seq: &[u8] = match n {
+                1 => b"\x1bOP",
+                2 => b"\x1bOQ",
+                3 => b"\x1bOR",
+                4 => b"\x1bOS",
+                5 => b"\x1b[15~",
+                6 => b"\x1b[17~",
+                7 => b"\x1b[18~",
+                8 => b"\x1b[19~",
+                9 => b"\x1b[20~",
+                10 => b"\x1b[21~",
+                11 => b"\x1b[23~",
+                12 => b"\x1b[24~",
+                _ => b"",
+            };
+            out.extend_from_slice(seq);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Where the detail pane's file link was drawn, plus what to emit for it.
+#[derive(Clone, Debug)]
+pub struct FileLink {
+    pub rect: Rect,
+    pub url: String,
+    /// The visible text, for the OSC 8 injection after the frame.
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct PromptInput {
+    pub text: Vec<char>,
+    pub cursor: usize,
+}
+
+impl PromptInput {
+    fn edit(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.text.insert(self.cursor, c);
+                self.cursor += 1;
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.text.remove(self.cursor);
+            }
+            KeyCode::Delete if self.cursor < self.text.len() => {
+                self.text.remove(self.cursor);
+            }
+            _ => {}
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let chars = text.chars().filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        });
+        let len = self.text.len();
+        self.text.splice(self.cursor..self.cursor, chars);
+        self.cursor += self.text.len() - len;
+    }
+}
+
+#[cfg(test)]
+const DEMO_QUESTION_AT_MS: u64 = 6500;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsPage {
+    #[default]
+    Shortcuts,
+    Display,
+    Theme,
+    Session,
+}
+
+impl SettingsPage {
+    fn adjacent(self, reverse: bool) -> Self {
+        const PAGES: [SettingsPage; 4] = [
+            SettingsPage::Shortcuts,
+            SettingsPage::Display,
+            SettingsPage::Theme,
+            SettingsPage::Session,
+        ];
+        PAGES[(self as usize + if reverse { PAGES.len() - 1 } else { 1 }) % PAGES.len()]
+    }
+}
+
+pub struct App {
+    pub session: Session,
+    pub mode: Mode,
+    pub glyphs: Glyphs,
+    /// Block size, cycled with `t`: 2x1 compact (default) or 4x2 board.
+    pub size: Size,
+    pub animate: bool,
+    /// Simulated session clock.
+    pub clock_ms: u64,
+    /// How many events of the session have "arrived" (they arrive in order).
+    pub arrived: usize,
+    pub sel: Option<usize>,
+    /// What each panel pane is showing, by pane id. Per-pane, so splitting can give the new pane a
+    /// shell while the first keeps the detail — or vice versa.
+    session_tabs: std::collections::HashMap<crate::bsp::PaneId, Vec<usize>>,
+    closed_tabs: std::collections::HashSet<(crate::bsp::PaneId, pane::Kind)>,
+    pub kinds: std::collections::HashMap<crate::bsp::PaneId, pane::Kind>,
+    /// BSP tree of panel panes, herdr style.
+    pub layout: crate::bsp::Layout,
+    /// The pane a mouse drag is currently resizing, plus where the drag started.
+    drag: Option<Drag>,
+    detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
+    shell_scroll_drag: Option<(crate::bsp::PaneId, usize, u16)>,
+    pub detail_scroll: u16,
+    pub answer_scroll: u16,
+    pub scroll: u16,
+    /// Keep the newest rows in view until the user scrolls up.
+    pub follow: bool,
+    /// The wall is a rolling window: this many block rows are shown at most, newest at the
+    /// bottom, older ones scrolling out of the top.
+    pub window_rows: u16,
+    pub hits: HitRects,
+    pub quit: bool,
+    pub confirm_quit: bool,
+    pub layout_menu: Option<usize>,
+    pub layout_name: Option<CustomShell>,
+    pub layout_presets: Vec<(String, String)>,
+    pub settings_open: bool,
+    pub tab_menu: Option<(crate::bsp::PaneId, Rect)>,
+    pub shell_menu: Option<ShellMenu>,
+    pub custom_shell: Option<CustomShell>,
+    pub settings_page: SettingsPage,
+    pub theme: crate::appearance::Theme,
+    pub session_colors: crate::appearance::SessionColors,
+    pub brick_weight: crate::appearance::BrickWeight,
+    pub show_top_bar: bool,
+    pub show_bottom_bar: bool,
+    pub show_shortcut_hints: bool,
+    pub shortcuts: crate::shortcuts::Shortcuts,
+    pub flow: Flow,
+
+    // timing / stats
+    last_tick: Instant,
+    pub frames: u64,
+    pub draw_us_last: u128,
+    pub draw_us_avg: f64,
+    pub fps_window_start: Instant,
+    pub fps_window_frames: u64,
+    pub fps: f64,
+    pub cpu_pct: f64,
+    pub system_metrics: crate::metrics::Metrics,
+    /// Transient message shown in the status line (e.g. the result of opening a link).
+    pub status_msg: String,
+    pub shells: Vec<crate::pty::PtyTab>,
+    pub prompt: PromptInput,
+    latest_question: Option<usize>,
+    demo_question_at: Option<u64>,
+    session_started: bool,
+    /// `clock_label()` as of the last tick, so a tick that does not change the displayed tenth of
+    /// a second is not treated as a screen change.
+    last_clock_label: u64,
+    /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
+    spinner_phase: u64,
+    /// Last known mouse position, so keys can be routed to the pane under the pointer even though
+    /// crossterm only reports the pointer when it moves.
+    pub pointer: Option<(u16, u16)>,
+    /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
+    /// kitty, iTerm2, WezTerm) make the link ctrl/cmd-clickable. Off with `--no-osc8`.
+    pub osc8: bool,
+    cpu_sample: (Instant, Duration),
+}
+
+impl App {
+    pub fn new() -> Self {
+        let session = Session::generate_live(0x5EED);
+        let mut app = Self {
+            session,
+            mode: Mode::Live,
+            glyphs: Glyphs::Text,
+            size: crate::layout::Size::Small,
+            animate: true,
+            clock_ms: 0,
+            arrived: 0,
+            sel: None,
+            // The wall is pane 0: same tree, same dividers, same drag-to-resize as everything else.
+            session_tabs: std::collections::HashMap::new(),
+            closed_tabs: std::collections::HashSet::new(),
+            kinds: std::collections::HashMap::from([(0, pane::Kind::Wall)]),
+            layout: crate::bsp::Layout::new(0),
+            drag: None,
+            detail_scroll_drag: None,
+            shell_scroll_drag: None,
+            detail_scroll: 0,
+            answer_scroll: 0,
+            scroll: 0,
+            follow: true,
+            window_rows: 5,
+            hits: HitRects::default(),
+            quit: false,
+            confirm_quit: false,
+            layout_menu: None,
+            layout_name: None,
+            layout_presets: Vec::new(),
+            settings_open: false,
+            tab_menu: None,
+            shell_menu: None,
+            custom_shell: None,
+            settings_page: SettingsPage::default(),
+            theme: crate::appearance::Theme::default(),
+            session_colors: crate::appearance::SessionColors::default(),
+            brick_weight: crate::appearance::BrickWeight::default(),
+            show_top_bar: true,
+            show_bottom_bar: true,
+            show_shortcut_hints: true,
+            shortcuts: crate::shortcuts::Shortcuts::new(),
+            flow: Flow::default(),
+            last_tick: Instant::now(),
+            frames: 0,
+            draw_us_last: 0,
+            draw_us_avg: 0.0,
+            fps_window_start: Instant::now(),
+            fps_window_frames: 0,
+            fps: 0.0,
+            cpu_pct: 0.0,
+            system_metrics: crate::metrics::Metrics::default(),
+            status_msg: String::new(),
+            osc8: true,
+            pointer: None,
+            last_clock_label: 0,
+            spinner_phase: 0,
+            shells: Vec::new(),
+            prompt: PromptInput::default(),
+            latest_question: None,
+            demo_question_at: None,
+            session_started: false,
+            cpu_sample: (Instant::now(), cpu_self()),
+        };
+        app.restart_session(app.mode);
+        app
+    }
+
+    pub fn restart_session(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.session = match mode {
+            Mode::Live => Session::generate_live(0x5EED),
+            Mode::Stress => Session::generate_stress(5000),
+        };
+        self.clock_ms = match mode {
+            Mode::Live => 0,
+            Mode::Stress => self.session.total_ms,
+        };
+        self.session_started = mode == Mode::Stress;
+        self.arrived = if self.session_started {
+            self.session.events.len()
+        } else {
+            0
+        };
+        self.latest_question = None;
+        self.demo_question_at = None;
+        self.sel = None;
+        self.scroll = 0;
+        self.follow = true;
+        self.detail_scroll = 0;
+        self.answer_scroll = 0;
+        self.flow.width = 0;
+        self.last_tick = Instant::now();
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.session.events[..self.arrived]
+    }
+
+    pub fn answer_event(&self) -> Option<&Event> {
+        self.sel
+            .and_then(|index| self.events().get(index))
+            .and_then(|event| {
+                if event.kind == data::Kind::Answer {
+                    let parent = event.parent?;
+                    self.events().iter().find(|request| request.id == parent)
+                } else {
+                    event.question.as_ref().map(|_| event)
+                }
+            })
+            .or_else(|| {
+                self.latest_question
+                    .and_then(|index| self.events().get(index))
+            })
+    }
+
+    fn submit_question(&mut self, prompt: String, question: Question) -> usize {
+        self.session_started = true;
+        self.last_tick = Instant::now();
+        self.demo_question_at = None;
+        let index = self
+            .session
+            .submit_question(self.clock_ms, prompt, question);
+        self.arrived = index + 1;
+        self.latest_question = Some(index);
+        index
+    }
+
+    fn submit_prompt(&mut self) {
+        let prompt = self.prompt.text.iter().collect::<String>();
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return;
+        }
+        self.prompt = PromptInput::default();
+        self.sel = Some(self.submit_question(
+            prompt.to_owned(),
+            Question {
+                source: QuestionSource::User,
+                answer: data::prototype_answer(),
+            },
+        ));
+        self.detail_scroll = 0;
+        self.answer_scroll = 0;
+        self.follow = true;
+    }
+
+    /// Glyph string for the status column. Text mode uses fixed-width ASCII/box glyphs;
+    /// emoji mode deliberately uses double-width emoji so width bugs show up in real terminals.
+    pub fn status_glyph(&self, st: Status, spin: usize) -> &'static str {
+        match (self.glyphs, st) {
+            (Glyphs::Text, Status::Running) => SPINNER_TEXT[spin % SPINNER_TEXT.len()],
+            (Glyphs::Text, Status::Completed) => "✓",
+            (Glyphs::Text, Status::Failed) => "✗",
+            (Glyphs::Text, Status::Cancelled) => "⊘",
+            (Glyphs::Emoji, Status::Running) => SPINNER_EMOJI[spin % SPINNER_EMOJI.len()],
+            (Glyphs::Emoji, Status::Completed) => "✅",
+            (Glyphs::Emoji, Status::Failed) => "❌",
+            (Glyphs::Emoji, Status::Cancelled) => "🚫",
+        }
+    }
+
+    pub fn tile_glyph(&self, ev: &Event) -> String {
+        let st = ev.status_at(self.clock_ms);
+        if st == Status::Running && !matches!(ev.kind, data::Kind::Context | data::Kind::Question) {
+            let spin = (self.clock_ms / 90) as usize;
+            return self.status_glyph(st, spin).to_string();
+        }
+        if st == Status::Failed {
+            return if self.glyphs == Glyphs::Text {
+                "✗".into()
+            } else {
+                "❌".into()
+            };
+        }
+        if self.glyphs == Glyphs::Text {
+            ev.glyph.to_string()
+        } else {
+            ev.kind.emoji().to_string()
+        }
+    }
+
+    pub fn refresh_layout(&mut self, width: u16) {
+        let glyphs = match self.glyphs {
+            Glyphs::Text => 1u8,
+            Glyphs::Emoji => 2u8,
+        };
+        if self.flow.width == width && self.flow.glyphs == glyphs && self.flow.count == self.arrived
+        {
+            return;
+        }
+        // Uniform blocks: layout depends only on how many events have arrived.
+        let mut flow = std::mem::take(&mut self.flow);
+        flow.recompute(self.arrived, width, self.size, glyphs);
+        self.flow = flow;
+    }
+
+    /// Height of the wall's content window, in rows: at most `window_rows` block rows, and never
+    /// taller than the area it is given.
+    pub fn wall_window_h(&self, area_h: u16) -> u16 {
+        let want = self.window_rows.saturating_mul(self.size.pitch());
+        want.min(area_h)
+    }
+
+    pub fn max_scroll(&self, viewport_h: u16) -> u16 {
+        let max = self.flow.rows.saturating_sub(viewport_h);
+        // Snap to whole rows so blocks are never clipped in half at the top edge.
+        max - max % self.size.pitch()
+    }
+
+    fn clamp_scroll(&mut self, viewport_h: u16) {
+        let max = self.max_scroll(viewport_h);
+        self.scroll = self.scroll.min(max);
+    }
+
+    /// Simulated time advance. Returns true when the visible state changed.
+    pub fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
+        self.last_tick += Duration::from_millis(elapsed_ms);
+        let term_changed = self.pump_shells();
+        self.advance_session(elapsed_ms) || term_changed
+    }
+
+    fn advance_session(&mut self, elapsed_ms: u64) -> bool {
+        if !self.session_started || elapsed_ms == 0 || self.clock_ms == self.session.total_ms {
+            return false;
+        }
+        let target = (self.clock_ms + elapsed_ms).min(self.session.total_ms);
+        let before_arrived = self.arrived;
+        let demo_at = self.demo_question_at.filter(|&at| target >= at);
+        if let Some(at) = demo_at {
+            self.clock_ms = at;
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(at, |time| time.as_nanos() as u64);
+            let (prompt, answer) = data::demo_question(seed);
+            self.submit_question(
+                prompt.into(),
+                Question {
+                    source: QuestionSource::Demo,
+                    answer,
+                },
+            );
+        }
+        self.clock_ms = target.min(self.session.total_ms);
+        while self.arrived < self.session.events.len()
+            && self.session.events[self.arrived].start_ms <= self.clock_ms
+        {
+            self.arrived += 1;
+        }
+        // Only these change what is on screen. The clock and the fps/cpu counters do not: repainting
+        // for them moved the host terminal's cursor every frame, which strobes a real shell's caret.
+        // While a real shell has focus, animation is a hazard rather than a nicety: every redraw
+        // repositions the host terminal's cursor, so a 90 ms spinner plus a header clock that
+        // ticks ten times a second makes the shell's caret flicker and steals it from where you
+        // are typing. Freeze both; the wall still repaints when a brick arrives or the pty speaks.
+        let quiet = self.kind_is_shell();
+        let phase = self.spinner_phase_at(self.clock_ms);
+        let phase_changed =
+            !quiet && self.animate && self.any_running() && phase != self.spinner_phase;
+        self.spinner_phase = phase;
+        let clock_changed = !quiet && self.clock_label() != self.last_clock_label;
+        self.last_clock_label = self.clock_label();
+        self.arrived != before_arrived || demo_at.is_some() || phase_changed || clock_changed
+    }
+
+    /// The spinner glyph only changes every 90 ms; comparing the phase rather than the clock means
+    /// a tick that does not cross a frame boundary is not a reason to redraw.
+    fn spinner_phase_at(&self, clock: u64) -> u64 {
+        clock / 90
+    }
+
+    /// The header's `t=24.0s`, at the precision it is actually shown (0.1 s).
+    fn clock_label(&self) -> u64 {
+        self.clock_ms / 100
+    }
+
+    /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
+    pub fn next_wakeup(&self) -> Option<Duration> {
+        if !self.session_started {
+            return None;
+        }
+        let mut next = [
+            self.session
+                .events
+                .get(self.arrived)
+                .map(|event| event.start_ms),
+            self.demo_question_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|at| Duration::from_millis(at.saturating_sub(self.clock_ms).max(1)));
+        // spinner: only while something is running and motion is allowed, and never while a real
+        // shell has focus (see `tick`).
+        if self.animate && self.any_running() && !self.kind_is_shell() {
+            let to_next_frame = 90 - (self.clock_ms % 90);
+            let d = Duration::from_millis(to_next_frame.max(1));
+            next = Some(next.map_or(d, |n| n.min(d)));
+        }
+        next
+    }
+
+    /// The "current" node: the newest event that is still running. This is the only block that
+    /// gets a border, so the board always has exactly one live position to look at.
+    pub fn current_running(&self) -> Option<usize> {
+        self.events()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.status_at(self.clock_ms) == Status::Running)
+            .map(|(i, _)| i)
+    }
+
+    pub fn pump_shells(&mut self) -> bool {
+        let mut changed = false;
+        for tab in &mut self.shells {
+            changed |= tab.pump();
+        }
+        changed
+    }
+
+    pub fn any_running(&self) -> bool {
+        self.events()
+            .iter()
+            .rev()
+            .take(64)
+            .any(|e| e.status_at(self.clock_ms) == Status::Running)
+    }
+
+    pub fn note_frame(&mut self, draw_time: Duration) {
+        self.frames += 1;
+        self.draw_us_last = draw_time.as_micros();
+        let n = self.frames as f64;
+        self.draw_us_avg = self.draw_us_avg * ((n - 1.0) / n) + draw_time.as_secs_f64() * 1e6 / n;
+        self.fps_window_frames += 1;
+        let elapsed = self.fps_window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            self.fps = self.fps_window_frames as f64 / elapsed.as_secs_f64();
+            self.fps_window_frames = 0;
+            self.fps_window_start = Instant::now();
+            let (since, cpu0) = self.cpu_sample;
+            let cpu1 = cpu_self();
+            let wall = since.elapsed().as_secs_f64().max(1e-9);
+            let delta = cpu1.saturating_sub(cpu0).as_secs_f64();
+            self.cpu_pct = (delta / wall) * 100.0;
+            self.cpu_sample = (Instant::now(), cpu1);
+        }
+    }
+
+    // ---- input ----
+
+    pub fn layout_preferences(&self) -> String {
+        let mut output = self.current_layout_preferences();
+        for (name, saved) in &self.layout_presets {
+            output.push_str(&format!("\n[preset {name}]\n{saved}"));
+        }
+        output
+    }
+
+    fn current_layout_preferences(&self) -> String {
+        use std::fmt::Write;
+
+        let mut output = self.layout.preferences();
+        output.push('\n');
+        for pane in self.layout.panes(ratatui::layout::Rect::default()) {
+            let id = pane.id;
+            let active = self
+                .kind_in(id)
+                .config_name()
+                .or_else(|| self.open_tabs(id).find_map(pane::Kind::config_name))
+                .unwrap_or_else(|| "detail".to_owned());
+            let extra = self
+                .extra_session_tabs(id)
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let hidden = [
+                pane::Kind::Wall,
+                pane::Kind::Detail,
+                pane::Kind::Answer,
+                pane::Kind::System,
+            ]
+            .into_iter()
+            .filter(|&kind| !self.tab_is_open(id, kind))
+            .filter_map(pane::Kind::config_name)
+            .filter(|name| name != &active)
+            .collect::<Vec<_>>()
+            .join(",");
+            writeln!(output, "{id}|{active}|{extra}|{hidden}").unwrap();
+        }
+        output
+    }
+
+    pub fn restore_layout(&mut self, saved: &str) -> Option<()> {
+        let normalized = saved.replace("\r\n", "\n");
+        let saved = normalized.as_str();
+        let mut sections = saved.split("\n[preset ");
+        let saved = sections.next()?;
+        let mut presets = Vec::new();
+        for section in sections {
+            let (name, body) = section.split_once("]\n")?;
+            if name.trim().is_empty() || name.contains(['[', ']', '\r', '\n']) {
+                return None;
+            }
+            let mut validation = App::new();
+            validation.restore_layout(body)?;
+            if presets.iter().any(|(existing, _)| existing == name) {
+                return None;
+            }
+            presets.push((name.to_owned(), body.to_owned()));
+        }
+        let (tree, tabs) = saved
+            .split_once("\n\n")
+            .or_else(|| saved.split_once("\r\n\r\n"))?;
+        let layout = crate::bsp::Layout::from_preferences(tree)?;
+        let panes = layout.panes(ratatui::layout::Rect::default());
+        let mut kinds = std::collections::HashMap::new();
+        let mut session_tabs = std::collections::HashMap::new();
+        let mut closed_tabs = std::collections::HashSet::new();
+        for line in tabs.lines() {
+            let mut fields = line.split('|');
+            let id = fields.next()?.parse().ok()?;
+            let active = pane::Kind::from_config(fields.next()?)?;
+            let extra = fields
+                .next()?
+                .split(',')
+                .filter(|field| !field.is_empty())
+                .map(str::parse)
+                .collect::<Result<Vec<usize>, _>>()
+                .ok()?;
+            if !panes.iter().any(|pane| pane.id == id)
+                || kinds.insert(id, active).is_some()
+                || extra.iter().any(|&tab| tab == 0 || tab == usize::MAX)
+                || extra.windows(2).any(|pair| pair[0] >= pair[1])
+                || matches!(active, pane::Kind::SessionTab(tab) if !extra.contains(&tab))
+            {
+                return None;
+            }
+            for name in fields.next()?.split(',').filter(|field| !field.is_empty()) {
+                let kind = pane::Kind::from_config(name)?;
+                if kind == active || matches!(kind, pane::Kind::SessionTab(_)) {
+                    return None;
+                }
+                closed_tabs.insert((id, kind));
+            }
+            if fields.next().is_some() {
+                return None;
+            }
+            session_tabs.insert(id, extra);
+        }
+        if kinds.len() != panes.len() {
+            return None;
+        }
+        self.layout_presets = presets;
+        self.layout = layout;
+        self.kinds = kinds;
+        self.session_tabs = session_tabs;
+        self.closed_tabs = closed_tabs;
+        Some(())
+    }
+
+    pub fn layout_labels(&self) -> Vec<String> {
+        ["Single", "Columns", "Rows", "Workspace"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(self.layout_presets.iter().map(|(name, _)| name.clone()))
+            .chain(std::iter::once("Save current as…".to_owned()))
+            .collect()
+    }
+
+    fn choose_layout(&mut self, index: usize) {
+        self.layout_menu = None;
+        if index == 4 + self.layout_presets.len() {
+            self.layout_name = Some(CustomShell::default());
+            return;
+        }
+        if index >= 4 {
+            if let Some((_, saved)) = self.layout_presets.get(index - 4) {
+                let saved = saved.clone();
+                let presets = self.layout_presets.clone();
+                self.restore_layout(&saved);
+                self.layout_presets = presets;
+            }
+        } else {
+            self.layout = crate::bsp::Layout::new(0);
+            self.kinds.clear();
+            self.kinds.insert(0, pane::Kind::Wall);
+            self.session_tabs.clear();
+            self.closed_tabs.clear();
+            match index {
+                1 | 2 => {
+                    let dir = if index == 1 {
+                        crate::bsp::Dir::Horizontal
+                    } else {
+                        crate::bsp::Dir::Vertical
+                    };
+                    if let Some(id) = self.layout.split(0, dir, 0.5) {
+                        self.set_kind_in(id, pane::Kind::Detail);
+                    }
+                    self.layout.set_focus(0);
+                }
+                3 => self.open_prompt_workspace(),
+                _ => {}
+            }
+        }
+        self.drag = None;
+        self.detail_scroll_drag = None;
+        self.shell_scroll_drag = None;
+        self.tab_menu = None;
+        self.shell_menu = None;
+    }
+
+    pub fn appearance_preferences(&self) -> String {
+        let colors = &self.session_colors;
+        format!(
+            "top={}\nbottom={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\n",
+            self.show_top_bar, self.show_bottom_bar, self.show_shortcut_hints,
+            self.theme.label(), self.brick_weight.label(), colors.background.label(),
+            colors.input.label(), colors.output.label(), colors.request.label(),
+            colors.answer.label(), colors.selection.label(),
+        )
+    }
+
+    pub fn restore_appearance(&mut self, saved: &str) {
+        use crate::appearance::{BrickWeight, ColorChoice, Theme};
+
+        let colors = &mut self.session_colors;
+        for (key, value) in saved.lines().filter_map(|line| line.split_once('=')) {
+            let (choice, palette) = match key {
+                "top" => {
+                    self.show_top_bar = value.parse().unwrap_or(self.show_top_bar);
+                    continue;
+                }
+                "bottom" => {
+                    self.show_bottom_bar = value.parse().unwrap_or(self.show_bottom_bar);
+                    continue;
+                }
+                "hints" => {
+                    self.show_shortcut_hints = value.parse().unwrap_or(self.show_shortcut_hints);
+                    continue;
+                }
+                "theme" => {
+                    if let Some(theme) = [Theme::Slate, Theme::Ocean, Theme::Forest, Theme::Plum]
+                        .into_iter()
+                        .find(|theme| theme.label() == value)
+                    {
+                        self.theme = theme;
+                    }
+                    continue;
+                }
+                "weight" => {
+                    if let Some(weight) =
+                        [BrickWeight::Auto, BrickWeight::Regular, BrickWeight::Bold]
+                            .into_iter()
+                            .find(|weight| weight.label() == value)
+                    {
+                        self.brick_weight = weight;
+                    }
+                    continue;
+                }
+                "background" => (&mut colors.background, ColorChoice::BACKGROUNDS),
+                "input" => (&mut colors.input, ColorChoice::BRICKS),
+                "output" => (&mut colors.output, ColorChoice::BRICKS),
+                "request" => (&mut colors.request, ColorChoice::BRICKS),
+                "answer" => (&mut colors.answer, ColorChoice::BRICKS),
+                "selection" => (&mut colors.selection, ColorChoice::HIGHLIGHTS),
+                _ => continue,
+            };
+            if let Some(preset) = palette.iter().find(|preset| preset.label() == value) {
+                *choice = *preset;
+            }
+        }
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        use crate::appearance::ColorChoice;
+        use SettingsPage::*;
+
+        if self.settings_page == Shortcuts && (self.shortcuts.searching || self.shortcuts.capturing)
+        {
+            self.settings_open = self.shortcuts.edit(key);
+            return;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Tab, KeyModifiers::NONE) => {
+                self.settings_page = self.settings_page.adjacent(false);
+                return;
+            }
+            (KeyCode::BackTab | KeyCode::Tab, KeyModifiers::SHIFT)
+            | (KeyCode::BackTab, KeyModifiers::NONE) => {
+                self.settings_page = self.settings_page.adjacent(true);
+                return;
+            }
+            _ => {}
+        }
+        if self.settings_page == Shortcuts {
+            self.settings_open = self.shortcuts.edit(key);
+            return;
+        }
+        if !key.modifiers.is_empty() {
+            return;
+        }
+        match (self.settings_page, key.code) {
+            (_, KeyCode::Esc) => self.settings_open = false,
+            (Display, KeyCode::Char('1')) => self.show_top_bar = !self.show_top_bar,
+            (Display, KeyCode::Char('2')) => self.show_bottom_bar = !self.show_bottom_bar,
+            (Display, KeyCode::Char('3')) => self.show_shortcut_hints = !self.show_shortcut_hints,
+            (Theme, KeyCode::Char('1')) => self.theme = self.theme.next(),
+            (Session, KeyCode::Char('1')) => {
+                self.session_colors.input = self.session_colors.input.next(ColorChoice::BRICKS)
+            }
+            (Session, KeyCode::Char('3')) => {
+                self.session_colors.output = self.session_colors.output.next(ColorChoice::BRICKS)
+            }
+            (Session, KeyCode::Char('4')) => {
+                self.session_colors.background = self
+                    .session_colors
+                    .background
+                    .next(ColorChoice::BACKGROUNDS)
+            }
+            (Session, KeyCode::Char('5')) => {
+                self.session_colors.request = self.session_colors.request.next(ColorChoice::BRICKS)
+            }
+            (Session, KeyCode::Char('6')) => {
+                self.session_colors.answer = self.session_colors.answer.next(ColorChoice::BRICKS)
+            }
+            (Session, KeyCode::Char('7')) => {
+                self.session_colors.selection =
+                    self.session_colors.selection.next(ColorChoice::HIGHLIGHTS)
+            }
+            (Session, KeyCode::Char('2')) => self.brick_weight = self.brick_weight.next(),
+            _ => {}
+        }
+    }
+
+    fn choose_tab_type(&mut self, index: usize) {
+        if let (Some((id, _)), Some((_, kind))) = (self.tab_menu.take(), TAB_TYPES.get(index)) {
+            self.layout.set_focus(id);
+            self.pointer = None;
+            if let Some(kind) = kind {
+                self.set_kind_in(id, *kind);
+            } else {
+                self.open_shell();
+            }
+        }
+    }
+
+    fn open_shell_menu(&mut self) {
+        self.shell_menu = Some(ShellMenu {
+            choices: crate::shell::detected(),
+            selected: 0,
+        });
+    }
+
+    fn choose_shell(&mut self, index: usize) {
+        let Some(menu) = &self.shell_menu else {
+            return;
+        };
+        if index == menu.choices.len() {
+            self.shell_menu = None;
+            self.custom_shell = Some(CustomShell::default());
+            return;
+        }
+        let Some(path) = menu.choices.get(index).cloned() else {
+            return;
+        };
+        if let Some((id, _)) = self.tab_menu.take() {
+            self.shell_menu = None;
+            self.layout.set_focus(id);
+            self.pointer = None;
+            self.open_shell_with(&path);
+        }
+    }
+
+    fn submit_custom_shell(&mut self, text: &str) -> std::io::Result<()> {
+        let text = text.trim();
+        let text = text
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .unwrap_or(text);
+        if text.is_empty() {
+            return Err(std::io::Error::other("Enter an executable path."));
+        }
+        let path = std::path::absolute(text)?;
+        if !path.metadata()?.is_file() {
+            return Err(std::io::Error::other("Choose an executable file."));
+        }
+        if let Some((id, _)) = self.tab_menu {
+            self.layout.set_focus(id);
+            self.pointer = None;
+        }
+        self.try_open_shell(&path)?;
+        self.tab_menu = None;
+        Ok(())
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent, viewport_h: u16) {
+        use crate::shortcuts::Scope;
+
+        if let Some(mut prompt) = self.custom_shell.take() {
+            match key.code {
+                KeyCode::Esc => self.tab_menu = None,
+                KeyCode::Enter => {
+                    let text = prompt.input.text.iter().collect::<String>();
+                    if let Err(error) = self.submit_custom_shell(&text) {
+                        prompt.error = Some(error.to_string());
+                        self.custom_shell = Some(prompt);
+                    }
+                }
+                _ => {
+                    prompt.input.edit(key);
+                    self.custom_shell = Some(prompt);
+                }
+            }
+            return;
+        }
+
+        if self.confirm_quit {
+            match (key.code, key.modifiers) {
+                (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE) => {
+                    self.confirm_quit = false;
+                    self.quit = true;
+                }
+                (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => {
+                    self.confirm_quit = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self
+            .shortcuts
+            .resolve(key, Scope::Global)
+            .is_some_and(|binding| binding.code == KeyCode::Char('c'))
+        {
+            self.confirm_quit = true;
+            return;
+        }
+
+        if let Some(mut prompt) = self.layout_name.take() {
+            match key.code {
+                KeyCode::Esc => return,
+                KeyCode::Enter => {
+                    let name: String = prompt.input.text.iter().collect();
+                    let name = name.trim();
+                    if name.is_empty() || name.contains(['[', ']', '\r', '\n']) {
+                        prompt.error = Some("Enter a name without [ or ].".into());
+                    } else {
+                        let saved = self.current_layout_preferences();
+                        if let Some((_, body)) = self
+                            .layout_presets
+                            .iter_mut()
+                            .find(|(label, _)| label == name)
+                        {
+                            *body = saved;
+                        } else {
+                            self.layout_presets.push((name.to_owned(), saved));
+                        }
+                        self.status_msg = format!("Saved layout: {name}");
+                        return;
+                    }
+                }
+                _ => prompt.input.edit(key),
+            }
+            self.layout_name = Some(prompt);
+            return;
+        }
+        if let Some(selected) = self.layout_menu {
+            match key.code {
+                KeyCode::Esc => self.layout_menu = None,
+                KeyCode::Up => self.layout_menu = Some(selected.saturating_sub(1)),
+                KeyCode::Down => {
+                    self.layout_menu = Some((selected + 1).min(self.layout_labels().len() - 1))
+                }
+                KeyCode::Enter => self.choose_layout(selected),
+                _ => {}
+            }
+            return;
+        }
+        if self.settings_open {
+            self.handle_settings_key(key);
+            return;
+        }
+        if self.tab_menu.is_some() {
+            if let Some(menu) = &mut self.shell_menu {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Left => self.shell_menu = None,
+                    KeyCode::Up => menu.selected = menu.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        menu.selected = (menu.selected + 1).min(menu.choices.len());
+                    }
+                    KeyCode::Enter => {
+                        let index = menu.selected;
+                        self.choose_shell(index);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match key.code {
+                KeyCode::Esc => self.tab_menu = None,
+                KeyCode::Right => self.open_shell_menu(),
+                KeyCode::Char(number @ '1'..='5') if key.modifiers.is_empty() => {
+                    self.choose_tab_type((number as u8 - b'1') as usize);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.shortcuts.resolve(key, Scope::Settings).is_some() {
+            self.settings_open = true;
+            self.drag = None;
+            self.detail_scroll_drag = None;
+            self.shell_scroll_drag = None;
+            return;
+        }
+
+        let global = self
+            .shortcuts
+            .resolve(key, Scope::Global)
+            .unwrap_or_else(|| KeyEvent::new(KeyCode::Null, KeyModifiers::NONE));
+        let ctrl = global.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = global.modifiers.contains(KeyModifiers::ALT);
+
+        if ctrl && alt {
+            use crate::bsp::Direction;
+            let direction = match global.code {
+                KeyCode::Left => Direction::Left,
+                KeyCode::Right => Direction::Right,
+                KeyCode::Up => Direction::Up,
+                KeyCode::Down => Direction::Down,
+                _ => unreachable!("only pane navigation uses Ctrl+Alt"),
+            };
+            if let Some(id) =
+                crate::bsp::neighbor(&self.hits.pane_rects, self.layout.focus(), direction)
+            {
+                self.layout.set_focus(id);
+                self.pointer = None;
+            }
+            return;
+        }
+
+        if global.code == KeyCode::Esc {
+            self.pointer = None;
+            self.drag = None;
+            self.detail_scroll_drag = None;
+            self.shell_scroll_drag = None;
+            if !matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_)) {
+                if let Some(id) = self
+                    .kinds
+                    .iter()
+                    .filter_map(|(&id, kind)| {
+                        matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_)).then_some(id)
+                    })
+                    .min()
+                {
+                    self.layout.set_focus(id);
+                } else {
+                    self.set_kind(pane::Kind::Wall);
+                }
+            }
+            return;
+        }
+
+        // Close the tab in the pane marked focused, even if the pointer has drifted away.
+        if global.code == KeyCode::Char('w') && alt {
+            self.close_focused_tab();
+            return;
+        }
+
+        // Ordinary shell input follows the pointer across panes.
+        self.sync_pointer_pane();
+        match global.code {
+            KeyCode::Char('r') if ctrl => {
+                self.open_shell();
+                return;
+            }
+            KeyCode::Char('w') if ctrl => {
+                self.close_focused_pane();
+                return;
+            }
+            // Splits. Ctrl-V and Ctrl-- were a mistake: same direction as Vim's `:vsplit` but the
+            // opposite of tmux's ctrl+b %, Ctrl-- needs three keys (ctrl+shift+-) on most layouts,
+            // and Windows Terminal maps ctrl+v to paste — a paste needs an explicit confirmation
+            // dialog, so Ctrl-V arrives late or not at all. Alt is a single modifier that no shell
+            // steals, and j/k/l/h mirror the vim directions that people already know.
+            KeyCode::Char('l') if alt => {
+                self.split_focused(crate::bsp::Dir::Horizontal);
+                return;
+            }
+            KeyCode::Char('j') if alt => {
+                self.split_focused(crate::bsp::Dir::Vertical);
+                return;
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.set_kind(pane::Kind::Wall);
+                return;
+            }
+            KeyCode::Char('d') if ctrl => {
+                self.set_kind(pane::Kind::Detail);
+                return;
+            }
+            KeyCode::Right if ctrl => {
+                self.next_tab();
+                return;
+            }
+            KeyCode::Left if ctrl => {
+                self.prev_tab();
+                return;
+            }
+            KeyCode::Up if alt => {
+                self.nudge_focused(-1);
+                return;
+            }
+            KeyCode::Down if alt => {
+                self.nudge_focused(1);
+                return;
+            }
+            _ => {}
+        }
+
+        if let pane::Kind::Shell(i) = self.kind() {
+            if let Some(tab) = self.shells.get_mut(i) {
+                tab.write(&encode_key(
+                    key,
+                    key.modifiers.contains(KeyModifiers::CONTROL),
+                    key.modifiers.contains(KeyModifiers::ALT),
+                ));
+            }
+            return;
+        }
+        if self.kind() == pane::Kind::System {
+            match self.shortcuts.resolve(key, Scope::Prompt) {
+                Some(binding) if binding.code == KeyCode::Enter => self.submit_prompt(),
+                Some(binding) => self.prompt.edit(binding),
+                None if matches!(key.code, KeyCode::Char(_)) => self.prompt.edit(key),
+                None => {}
+            }
+            return;
+        }
+        let Some(key) = self.shortcuts.resolve(key, Scope::Local) else {
+            return;
+        };
+        if self.kind() == pane::Kind::Answer {
+            let scroll = self.answer_scroll;
+            let next = match key.code {
+                KeyCode::Char('k') => Some(scroll.saturating_sub(1)),
+                KeyCode::Char('j') => Some(scroll.saturating_add(1)),
+                KeyCode::PageUp => Some(scroll.saturating_sub(viewport_h.max(1))),
+                KeyCode::PageDown => Some(scroll.saturating_add(viewport_h.max(1))),
+                KeyCode::Home => Some(0),
+                KeyCode::End => Some(u16::MAX),
+                _ => None,
+            };
+            if let Some(next) = next {
+                self.answer_scroll = next;
+                return;
+            }
+        }
+
+        match key.code {
+            KeyCode::Enter => {
+                // Show the detail of whatever is selected in *this* pane.
+                if self.sel.is_some() {
+                    self.set_kind(pane::Kind::Detail);
+                    self.detail_scroll = 0;
+                }
+            }
+            KeyCode::Char('o') => {
+                // Open the selected event's file, same target as clicking the link.
+                if let Some(ev) = self.sel.and_then(|i| self.events().get(i)) {
+                    if let Some(f) = ev.file.clone() {
+                        self.open_path(&f.display().to_string());
+                    } else {
+                        self.status_msg = "this event has no file".to_string();
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                self.animate = !self.animate;
+                self.last_tick = Instant::now();
+            }
+            KeyCode::Char('e') => {
+                self.glyphs = match self.glyphs {
+                    Glyphs::Text => Glyphs::Emoji,
+                    Glyphs::Emoji => Glyphs::Text,
+                };
+                self.flow.width = 0; // re-flow: emoji tiles are wider
+            }
+            KeyCode::Char('t') => {
+                // Cycle block size: this is the "how small can it go" control.
+                self.size = self.size.next();
+                self.flow.width = 0; // just a re-layout; simulated time is untouched
+            }
+            KeyCode::Char('s') => {
+                let next = match self.mode {
+                    Mode::Live => Mode::Stress,
+                    Mode::Stress => Mode::Live,
+                };
+                self.restart_session(next);
+            }
+            KeyCode::Char('r') => {
+                let m = self.mode;
+                self.restart_session(m);
+            }
+            KeyCode::Home if self.kind_is_detail() && self.sel.is_some() => {
+                self.detail_scroll = 0;
+            }
+            KeyCode::End if self.kind_is_detail() && self.sel.is_some() => {
+                self.detail_scroll = u16::MAX; // clamped at draw time
+            }
+            KeyCode::Home => {
+                self.follow = false;
+                self.scroll = 0;
+            }
+            KeyCode::End => {
+                self.follow = true;
+                self.scroll = self.max_scroll(viewport_h);
+            }
+            KeyCode::PageDown => {
+                self.follow = false;
+                self.scroll = self.scroll.saturating_add(viewport_h);
+                self.clamp_scroll(viewport_h);
+            }
+            KeyCode::PageUp => {
+                self.follow = false;
+                self.scroll = self.scroll.saturating_sub(viewport_h);
+            }
+            // With the detail pane open, up/down shortcuts scroll the output.
+            KeyCode::Char('j') if self.kind_is_detail() && self.sel.is_some() => {
+                self.detail_scroll = self.detail_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') if self.kind_is_detail() && self.sel.is_some() => {
+                self.scroll_detail_up(self.layout.focus(), 1);
+            }
+            KeyCode::Char('j') => self.move_sel(1, viewport_h),
+            KeyCode::Char('k') => self.move_sel(-1, viewport_h),
+            KeyCode::Right => self.move_sel_linear(1, viewport_h),
+            KeyCode::Left => self.move_sel_linear(-1, viewport_h),
+            _ => {
+                let _ = ctrl;
+            }
+        }
+    }
+
+    fn next_tab(&mut self) {
+        self.cycle_tab(false);
+    }
+
+    fn prev_tab(&mut self) {
+        self.cycle_tab(true);
+    }
+
+    fn cycle_tab(&mut self, reverse: bool) {
+        let tabs = self.open_tabs(self.layout.focus()).collect::<Vec<_>>();
+        let current = tabs
+            .iter()
+            .position(|&tab| tab == self.kind())
+            .unwrap_or_default();
+        let offset = if reverse { tabs.len() - 1 } else { 1 };
+        self.set_kind(tabs[(current + offset) % tabs.len()]);
+    }
+
+    fn open_tabs(&self, id: crate::bsp::PaneId) -> impl Iterator<Item = pane::Kind> + '_ {
+        use pane::Kind;
+        std::iter::once(Kind::Wall)
+            .chain(
+                self.extra_session_tabs(id)
+                    .iter()
+                    .copied()
+                    .map(Kind::SessionTab),
+            )
+            .chain([Kind::Detail, Kind::Answer, Kind::System])
+            .chain((0..self.shells.len()).map(Kind::Shell))
+            .filter(move |&tab| self.tab_is_open(id, tab))
+    }
+
+    pub fn can_close_focused_tab(&self) -> bool {
+        self.open_tabs(self.layout.focus())
+            .any(|tab| tab != self.kind())
+    }
+
+    pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
+        if let pane::Kind::Shell(index) = kind {
+            return self.shells.get(index).is_some_and(|shell| {
+                shell.owner.is_none_or(|owner| owner == id)
+                    && !self.closed_tabs.contains(&(id, kind))
+            });
+        }
+        !self.closed_tabs.contains(&(id, kind))
+    }
+
+    /// The focused pane's kind, defaulting to detail for a pane that has not been told otherwise.
+    pub fn kind(&self) -> pane::Kind {
+        self.kinds
+            .get(&self.layout.focus())
+            .copied()
+            .unwrap_or(pane::Kind::Detail)
+    }
+
+    pub fn extra_session_tabs(&self, id: crate::bsp::PaneId) -> &[usize] {
+        self.session_tabs
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn add_session_tab(&mut self, id: crate::bsp::PaneId) {
+        let tabs = self.session_tabs.entry(id).or_default();
+        let tab = tabs.last().copied().unwrap_or_default() + 1;
+        tabs.push(tab);
+        self.layout.set_focus(id);
+        self.set_kind_in(id, pane::Kind::SessionTab(tab));
+    }
+
+    /// The kind shown in a specific pane.
+    pub fn kind_in(&self, id: crate::bsp::PaneId) -> pane::Kind {
+        self.kinds.get(&id).copied().unwrap_or(pane::Kind::Detail)
+    }
+
+    pub fn set_kind_in(&mut self, id: crate::bsp::PaneId, kind: pane::Kind) {
+        self.closed_tabs.remove(&(id, kind));
+        self.kinds.insert(id, kind);
+    }
+
+    /// Sets the kind of the focused pane.
+    pub fn set_kind(&mut self, kind: pane::Kind) {
+        let id = self.layout.focus();
+        self.set_kind_in(id, kind);
+    }
+
+    pub fn kind_is_detail(&self) -> bool {
+        self.kind() == pane::Kind::Detail
+    }
+
+    pub fn kind_is_shell(&self) -> bool {
+        matches!(self.kind(), pane::Kind::Shell(_))
+    }
+
+    pub fn open_prompt_workspace(&mut self) {
+        use crate::bsp::Dir;
+
+        let wall = self.layout.focus();
+        if let Some(answer) = self.layout.split(wall, Dir::Horizontal, 0.60) {
+            self.set_kind_in(answer, pane::Kind::Answer);
+        }
+        if let Some(system) = self.layout.split(wall, Dir::Vertical, 0.64) {
+            self.set_kind_in(system, pane::Kind::System);
+        }
+        self.layout.set_focus(wall);
+    }
+
+    /// Grows or shrinks the focused pane by 2% along the axis of the split that encloses it.
+    fn nudge_focused(&mut self, sign: i32) {
+        let before = self.layout.ratio_of_focused();
+        // Work out the axis from the enclosing split, so one key pair serves both directions.
+        let dir = self.layout.focused_axis();
+        self.layout.nudge(dir, 0.02 * sign as f32);
+        if self.layout.ratio_of_focused() == before {
+            self.status_msg = "nothing to resize: split the pane first".to_string();
+        }
+    }
+
+    /// Splits the focused pane and opens a single real shell in the new pane.
+    pub fn split_focused(&mut self, dir: crate::bsp::Dir) {
+        if let Some(id) = self.layout.split(self.layout.focus(), dir, 0.62) {
+            use pane::Kind;
+            self.closed_tabs.extend(
+                [Kind::Wall, Kind::Detail, Kind::Answer, Kind::System]
+                    .into_iter()
+                    .chain((0..self.shells.len()).map(Kind::Shell))
+                    .map(|kind| (id, kind)),
+            );
+            // Ignore the previous pointer location until the next mouse event so the new
+            // pane keeps keyboard focus after a keyboard-driven split.
+            self.pointer = None;
+            self.status_msg = match dir {
+                crate::bsp::Dir::Horizontal => {
+                    "Vertical split (drag the line to resize)".to_string()
+                }
+                crate::bsp::Dir::Vertical => {
+                    "Horizontal split (drag the line to resize)".to_string()
+                }
+            };
+            match self.spawn_shell(&crate::shell::executable()) {
+                Ok(mut shell) => {
+                    shell.owner = Some(id);
+                    self.set_kind_in(id, Kind::Shell(self.shells.len()));
+                    self.shells.push(shell);
+                }
+                Err(error) => {
+                    self.set_kind_in(id, Kind::Detail);
+                    self.status_msg = format!("could not open shell: {error}");
+                }
+            }
+        }
+    }
+
+    /// Ctrl-W closes the focused pane or requests confirmation to quit.
+    fn close_focused_pane(&mut self) {
+        let focused = self.layout.focus();
+        if !self.layout.close(focused) {
+            self.confirm_quit = true;
+            return;
+        }
+        self.session_tabs.remove(&focused);
+        self.closed_tabs.retain(|(id, _)| *id != focused);
+        let active = self.kinds.remove(&focused);
+        for i in (0..self.shells.len()).rev() {
+            if self.shells[i].owner == Some(focused) || active == Some(pane::Kind::Shell(i)) {
+                self.remove_unused_shell(i);
+            }
+        }
+        self.pointer = None;
+    }
+
+    fn close_focused_tab(&mut self) {
+        use pane::Kind;
+        let kind = self.kind();
+        let id = self.layout.focus();
+        let Some(fallback) = self.open_tabs(id).find(|&tab| tab != kind) else {
+            return;
+        };
+        self.set_kind(fallback);
+        match kind {
+            Kind::SessionTab(tab) => {
+                if let Some(tabs) = self.session_tabs.get_mut(&id) {
+                    tabs.retain(|&open| open != tab);
+                }
+            }
+            Kind::Shell(index) => {
+                self.closed_tabs.insert((id, kind));
+                self.remove_unused_shell(index);
+            }
+            _ => {
+                self.closed_tabs.insert((id, kind));
+            }
+        }
+    }
+
+    fn remove_unused_shell(&mut self, index: usize) {
+        if self
+            .kinds
+            .values()
+            .any(|kind| *kind == pane::Kind::Shell(index))
+        {
+            return;
+        }
+        self.shells.remove(index);
+        self.closed_tabs = self
+            .closed_tabs
+            .drain()
+            .filter_map(|(id, kind)| match kind {
+                pane::Kind::Shell(other) if other == index => None,
+                pane::Kind::Shell(other) if other > index => {
+                    Some((id, pane::Kind::Shell(other - 1)))
+                }
+                _ => Some((id, kind)),
+            })
+            .collect();
+        for kind in self.kinds.values_mut() {
+            if let pane::Kind::Shell(other) = kind {
+                if *other > index {
+                    *other -= 1;
+                }
+            }
+        }
+    }
+
+    fn move_sel(&mut self, dir: i8, viewport_h: u16) {
+        let Some(cur) = self.sel else {
+            self.sel = if dir > 0 {
+                Some(0)
+            } else {
+                self.arrived.checked_sub(1)
+            };
+            self.ensure_visible(viewport_h);
+            return;
+        };
+        if let Some(next) = self.flow.neighbour(cur, dir) {
+            self.sel = Some(next);
+            self.detail_scroll = 0;
+            self.ensure_visible(viewport_h);
+        }
+    }
+
+    fn move_sel_linear(&mut self, dir: i8, viewport_h: u16) {
+        let Some(cur) = self.sel else {
+            self.sel = Some(0);
+            return;
+        };
+        let next = if dir > 0 {
+            (cur + 1).min(self.arrived.saturating_sub(1))
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.sel = Some(next);
+        self.detail_scroll = 0;
+        self.ensure_visible(viewport_h);
+    }
+
+    fn ensure_visible(&mut self, viewport_h: u16) {
+        let Some(ev) = self.sel else { return };
+        let Some(b) = self.flow.block(ev) else { return };
+        if b.y < self.scroll {
+            self.scroll = b.y;
+            self.follow = false;
+        } else if b.y + self.size.tile_h() > self.scroll + viewport_h {
+            self.scroll = (b.y + self.size.tile_h()).saturating_sub(viewport_h);
+            self.follow = self.follow && self.scroll >= self.max_scroll(viewport_h);
+        }
+        self.clamp_scroll(viewport_h);
+    }
+
+    fn scroll_detail_up(&mut self, pane: crate::bsp::PaneId, rows: u16) {
+        let max_scroll = self
+            .hits
+            .detail_scrollbars
+            .iter()
+            .find(|bar| bar.pane == pane)
+            .map_or(self.detail_scroll, |bar| bar.max_scroll);
+        self.detail_scroll = self.detail_scroll.min(max_scroll).saturating_sub(rows);
+    }
+
+    pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
+        if self.settings_open
+            || self.confirm_quit
+            || self.custom_shell.is_some()
+            || self.layout_name.is_some()
+        {
+            return;
+        }
+        let point = (m.column, m.row).into();
+        if m.kind == MouseEventKind::Down(MouseButton::Left)
+            && self
+                .hits
+                .layout_button
+                .is_some_and(|rect| rect.contains(point))
+        {
+            self.layout_menu = if self.layout_menu.is_some() {
+                None
+            } else {
+                Some(0)
+            };
+            self.tab_menu = None;
+            self.shell_menu = None;
+            return;
+        }
+        if self.layout_menu.is_some() {
+            if let Some((rect, first)) = self.hits.layout_menu {
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.layout_menu = Some(self.layout_menu.unwrap().saturating_sub(1))
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.layout_menu = Some(
+                            (self.layout_menu.unwrap() + 1).min(self.layout_labels().len() - 1),
+                        )
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if rect.contains(point)
+                            && m.row > rect.y
+                            && m.row < rect.bottom() - 1
+                            && m.column > rect.x
+                            && m.column < rect.right() - 1
+                        {
+                            self.choose_layout(first + usize::from(m.row - rect.y - 1));
+                        } else {
+                            self.layout_menu = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.tab_menu.is_some() {
+            let point = (m.column, m.row).into();
+            if let Some((popup, first)) = self
+                .hits
+                .shell_menu
+                .filter(|(area, _)| area.contains(point))
+            {
+                if let Some(menu) = &mut self.shell_menu {
+                    match m.kind {
+                        MouseEventKind::ScrollUp => menu.selected = menu.selected.saturating_sub(1),
+                        MouseEventKind::ScrollDown => {
+                            menu.selected = (menu.selected + 1).min(menu.choices.len());
+                        }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if m.row > popup.y
+                                && m.row < popup.bottom() - 1
+                                && m.column > popup.x
+                                && m.column < popup.right() - 1 =>
+                        {
+                            self.choose_shell(first + usize::from(m.row - popup.y - 1));
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            if !matches!(m.kind, MouseEventKind::Down(_)) {
+                return;
+            }
+            if m.kind == MouseEventKind::Down(MouseButton::Left)
+                && self
+                    .hits
+                    .shell_menu_trigger
+                    .is_some_and(|area| area.contains(point))
+            {
+                if self.shell_menu.is_some() {
+                    self.shell_menu = None;
+                } else {
+                    self.open_shell_menu();
+                }
+                return;
+            }
+            self.shell_menu = None;
+            if let Some(area) = self
+                .hits
+                .tab_menu
+                .filter(|area| area.contains((m.column, m.row).into()))
+            {
+                if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                    let row = usize::from(m.row - area.y);
+                    if row > 0 && row <= TAB_TYPES.len() {
+                        self.choose_tab_type(row - 1);
+                    }
+                }
+                return;
+            }
+            self.tab_menu = None;
+            if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                return;
+            }
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Right) {
+            if let Some(&(_, id, anchor)) = self
+                .hits
+                .tabs
+                .iter()
+                .find(|(_, _, rect)| rect.contains((m.column, m.row).into()))
+            {
+                self.layout.set_focus(id);
+                self.tab_menu = Some((id, anchor));
+            }
+            return;
+        }
+        self.pointer = Some((m.column, m.row));
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.detail_scroll_drag = None;
+                self.shell_scroll_drag = None;
+                let point = (m.column, m.row).into();
+                if let Some(&(index, bar)) = self
+                    .hits
+                    .shell_scrollbars
+                    .iter()
+                    .find(|(_, bar)| bar.track.contains(point))
+                {
+                    self.drag = None;
+                    let grab_offset = if bar.thumb.contains(point) {
+                        m.row - bar.thumb.y
+                    } else {
+                        let offset = bar.thumb.height / 2;
+                        if let Some(tab) = self.shells.get_mut(index) {
+                            tab.scroll_to(bar.max_scroll - bar.scroll_at(m.row, offset));
+                        }
+                        offset
+                    };
+                    self.shell_scroll_drag = Some((bar.pane, index, grab_offset));
+                    return;
+                }
+                if let Some(bar) = self
+                    .hits
+                    .detail_scrollbars
+                    .iter()
+                    .copied()
+                    .find(|bar| bar.track.contains(point))
+                {
+                    self.layout.set_focus(bar.pane);
+                    self.drag = None;
+                    let grab_offset = if bar.thumb.contains(point) {
+                        m.row - bar.thumb.y
+                    } else {
+                        let offset = bar.thumb.height / 2;
+                        self.detail_scroll = bar.scroll_at(m.row, offset);
+                        offset
+                    };
+                    self.detail_scroll_drag = Some((bar.pane, grab_offset));
+                    return;
+                }
+
+                // The file link in the detail pane is a real link: try to open it.
+                let position = (m.column, m.row).into();
+                if let Some(link) = self
+                    .hits
+                    .file_links
+                    .iter()
+                    .find(|link| link.rect.contains(position))
+                {
+                    let url = link.url.clone();
+                    self.open_path(&url);
+                    return;
+                }
+                if let Some(&(id, _)) = self
+                    .hits
+                    .add_session_tabs
+                    .iter()
+                    .find(|(_, rect)| rect.contains(position))
+                {
+                    if m.modifiers.contains(KeyModifiers::SHIFT) {
+                        self.closed_tabs.retain(|(owner, _)| *owner != id);
+                    } else {
+                        self.add_session_tab(id);
+                    }
+                    return;
+                }
+                // A divider line: start dragging it. This is hit first, so a drag on the border
+                // between two panes resizes them instead of selecting text in either.
+                if let Some(d) = self
+                    .hits
+                    .dividers
+                    .iter()
+                    .find(|d| grabs(d, m.column, m.row))
+                {
+                    // Read the ratio from the tree, not from the drawn divider: the drawn one is
+                    // from the last frame, so chaining drags would start from a stale value.
+                    let start_ratio = self.layout.ratio_of(d.split).unwrap_or(d.ratio);
+                    self.drag = Some(Drag {
+                        split: d.split,
+                        dir: d.dir,
+                        start: (m.column, m.row),
+                        start_ratio,
+                        parent: d.parent,
+                    });
+                    return;
+                }
+                if self
+                    .hits
+                    .wall_bodies
+                    .iter()
+                    .any(|rect| rect.contains(position))
+                {
+                    self.sel = self
+                        .hits
+                        .blocks
+                        .iter()
+                        .find(|(_, rect)| rect.contains(position))
+                        .map(|(event, _)| *event);
+                    self.detail_scroll = 0;
+                    self.answer_scroll = 0;
+                    return;
+                }
+
+                if let Some(id) = self.pane_at_hit(m.column, m.row) {
+                    self.layout.set_focus(id);
+                }
+                if let Some(&(kind, owner, _)) = self
+                    .hits
+                    .tabs
+                    .iter()
+                    .find(|(_, _, rect)| rect.contains(position))
+                {
+                    self.set_kind_in(owner, kind);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.over_tab_bar(m) {
+                    // Wheel over the tab bar is ignored: it is chrome, not content. Without this
+                    // a scroll while typing in a shell tab scrolled the detail tab behind it.
+                    return;
+                }
+                if let Some(id) = self.pane_at_hit(m.column, m.row) {
+                    match self.kind_in(id) {
+                        pane::Kind::Detail => {
+                            self.detail_scroll = self.detail_scroll.saturating_add(3)
+                        }
+                        pane::Kind::Answer => {
+                            self.answer_scroll = self.answer_scroll.saturating_add(3);
+                        }
+                        pane::Kind::Shell(i) => {
+                            if let Some(tab) = self.shells.get_mut(i) {
+                                tab.scroll(-3);
+                            }
+                        }
+                        pane::Kind::System => {}
+                        pane::Kind::Wall | pane::Kind::SessionTab(_) => {
+                            self.follow = false;
+                            self.scroll = self.scroll.saturating_add(3);
+                            self.clamp_scroll(viewport_h);
+                        }
+                    }
+                    return;
+                }
+                self.follow = false;
+                self.scroll = self.scroll.saturating_add(3);
+                self.clamp_scroll(viewport_h);
+            }
+            MouseEventKind::ScrollUp => {
+                if self.over_tab_bar(m) {
+                    return;
+                }
+                if let Some(id) = self.pane_at_hit(m.column, m.row) {
+                    match self.kind_in(id) {
+                        pane::Kind::Detail => self.scroll_detail_up(id, 3),
+                        pane::Kind::Answer => {
+                            self.answer_scroll = self.answer_scroll.saturating_sub(3);
+                        }
+                        pane::Kind::Shell(i) => {
+                            if let Some(tab) = self.shells.get_mut(i) {
+                                tab.scroll(3);
+                            }
+                        }
+                        pane::Kind::System => {}
+                        pane::Kind::Wall | pane::Kind::SessionTab(_) => {
+                            self.follow = false;
+                            self.scroll = self.scroll.saturating_sub(3);
+                        }
+                    }
+                    return;
+                }
+                self.follow = false;
+                self.scroll = self.scroll.saturating_sub(3);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((pane, index, grab_offset)) = self.shell_scroll_drag {
+                    if let Some((_, bar)) = self
+                        .hits
+                        .shell_scrollbars
+                        .iter()
+                        .find(|(shell, bar)| *shell == index && bar.pane == pane)
+                    {
+                        if let Some(tab) = self.shells.get_mut(index) {
+                            let scroll =
+                                bar.scroll_at(m.row, grab_offset.min(bar.thumb.height - 1));
+                            tab.scroll_to(bar.max_scroll - scroll);
+                        }
+                    }
+                    return;
+                }
+                if let Some((pane, grab_offset)) = self.detail_scroll_drag {
+                    if let Some(bar) = self
+                        .hits
+                        .detail_scrollbars
+                        .iter()
+                        .find(|bar| bar.pane == pane)
+                    {
+                        self.detail_scroll =
+                            bar.scroll_at(m.row, grab_offset.min(bar.thumb.height - 1));
+                    }
+                    return;
+                }
+
+                // Resize relative to where the drag started, so the grabbed line does not jump to
+                // the pointer. Ratio is clamped by the layout, which also keeps both panes usable.
+                if let Some(d) = self.drag {
+                    let (ratio, span, start_coord, now) = match d.dir {
+                        crate::bsp::Dir::Horizontal => (
+                            d.parent.width.saturating_sub(1),
+                            d.parent.width.saturating_sub(1),
+                            d.start.0,
+                            m.column,
+                        ),
+                        crate::bsp::Dir::Vertical => (
+                            d.parent.height.saturating_sub(1),
+                            d.parent.height.saturating_sub(1),
+                            d.start.1,
+                            m.row,
+                        ),
+                    };
+                    let _ = ratio;
+                    if span > 0 {
+                        let delta = (now as i32 - start_coord as i32) as f32 / span as f32;
+                        self.layout.set_ratio(d.split, d.start_ratio + delta);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.drag = None;
+                self.detail_scroll_drag = None;
+                self.shell_scroll_drag = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_shell(&self, shell: &std::path::Path) -> std::io::Result<crate::pty::PtyTab> {
+        let (cols, rows) = self
+            .hits
+            .panel
+            .map(|p| (p.width.saturating_sub(1), p.height))
+            .unwrap_or((79, 24));
+        crate::pty::PtyTab::spawn(cols, rows, shell)
+    }
+
+    fn open_shell(&mut self) {
+        self.open_shell_with(&crate::shell::executable());
+    }
+
+    fn open_shell_with(&mut self, shell: &std::path::Path) {
+        if let Err(e) = self.try_open_shell(shell) {
+            self.status_msg = format!("could not open shell: {e}");
+        }
+    }
+
+    fn try_open_shell(&mut self, shell: &std::path::Path) -> std::io::Result<()> {
+        let tab = self.spawn_shell(shell)?;
+        self.status_msg = format!("opened {}", tab.title());
+        self.set_kind(pane::Kind::Shell(self.shells.len()));
+        self.shells.push(tab);
+        Ok(())
+    }
+
+    fn sync_pointer_pane(&mut self) {
+        if let Some((col, row)) = self.pointer {
+            if let Some(id) = self.pane_at_hit(col, row) {
+                self.layout.set_focus(id);
+            }
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        if let Some(prompt) = &mut self.layout_name {
+            prompt.input.paste(text);
+            return;
+        }
+        if self.layout_menu.is_some() {
+            return;
+        }
+        if self.settings_open || self.confirm_quit {
+            return;
+        }
+        if let Some(prompt) = &mut self.custom_shell {
+            prompt.input.paste(text);
+            return;
+        }
+        self.sync_pointer_pane();
+        match self.kind() {
+            pane::Kind::System => self.prompt.paste(text),
+            pane::Kind::Shell(i) => {
+                if let Some(tab) = self.shells.get_mut(i) {
+                    tab.write(text.as_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Is the pointer over the tab bar row (panel chrome, not content)?
+    fn over_tab_bar(&self, m: MouseEvent) -> bool {
+        let position = (m.column, m.row).into();
+        self.hits.tabs.iter().any(|(_, _, r)| r.contains(position))
+            || self
+                .hits
+                .add_session_tabs
+                .iter()
+                .any(|(_, r)| r.contains(position))
+    }
+
+    /// Which pane contains this cell, if any.
+    fn pane_at_hit(&self, col: u16, row: u16) -> Option<crate::bsp::PaneId> {
+        self.hits
+            .pane_rects
+            .iter()
+            .find(|(_, r)| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
+            .map(|(id, _)| *id)
+    }
+
+    /// Opens a `file://` URL (or path) with the platform opener. Best effort: the result is shown
+    /// in the status line, and a failure is not fatal.
+    pub fn open_path(&mut self, target: &str) {
+        let url = if target.starts_with("file://") {
+            target.to_string()
+        } else {
+            format!("file://{}", target)
+        };
+        #[cfg(target_os = "windows")]
+        let launched = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let launched = std::process::Command::new("open").arg(&url).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let launched = std::process::Command::new("xdg-open").arg(&url).spawn();
+        self.status_msg = match launched {
+            Ok(_) => format!("opening {url}"),
+            Err(e) => format!("could not open {url}: {e}"),
+        };
+    }
+
+    /// Rows above the viewport in the wall, used by the draw pass.
+    pub fn scroll_rows(&self, viewport_h: u16) -> u16 {
+        let max = self.max_scroll(viewport_h);
+        let s = if self.follow {
+            max
+        } else {
+            self.scroll.min(max)
+        };
+        s - s % self.size.pitch()
+    }
+}
+
+const SPINNER_TEXT: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_EMOJI: &[&str] = &["🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙"];
+
+/// Self CPU time from /proc/self/stat (Linux). Returns zero elsewhere.
+pub fn cpu_self() -> Duration {
+    let Ok(s) = std::fs::read_to_string("/proc/self/stat") else {
+        return Duration::ZERO;
+    };
+    // Fields after the comm field (which may contain spaces): split on the last ')'.
+    let Some(rest) = s.rsplit_once(')').map(|(_, r)| r) else {
+        return Duration::ZERO;
+    };
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // rest[0] is state; utime is field 14 overall => index 11 here; stime => 12.
+    let utime: u64 = f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let stime: u64 = f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let hz = 100u64; // USER_HZ, universally 100 on Linux
+    Duration::from_millis((utime + stime) * 1000 / hz)
+}
+
+/// A panel pane: what it shows, and which shell tab backs it.
+pub mod pane {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    pub enum Kind {
+        /// The Session itself. It is a pane, so it can be split and resized like the rest.
+        Wall,
+        /// An additional Session view owned by this pane.
+        SessionTab(usize),
+        /// Detail for the selected event.
+        Detail,
+        /// The answer associated with the selected question, or the latest question.
+        Answer,
+        /// Compose a question for the model.
+        System,
+        /// A shell tab by index into `App::shells`.
+        Shell(usize),
+    }
+
+    impl Kind {
+        pub(super) fn config_name(self) -> Option<String> {
+            Some(
+                match self {
+                    Self::Wall => "session",
+                    Self::Detail => "detail",
+                    Self::Answer => "answer",
+                    Self::System => "system",
+                    Self::SessionTab(tab) => return Some(format!("session-{tab}")),
+                    Self::Shell(_) => return None,
+                }
+                .to_owned(),
+            )
+        }
+
+        pub(super) fn from_config(name: &str) -> Option<Self> {
+            Some(match name {
+                "session" => Self::Wall,
+                "detail" => Self::Detail,
+                "answer" => Self::Answer,
+                "system" => Self::System,
+                _ => Self::SessionTab(name.strip_prefix("session-")?.parse().ok()?),
+            })
+        }
+    }
+}
+
+/// Does a press at `(col, row)` grab this divider? The line is one cell wide, which is a very small
+/// mouse target, so a press within one cell of it counts — the same forgiveness a window border
+/// has. Ties go to the nearer side, and the divider is checked before panes, so it wins.
+fn grabs(d: &crate::bsp::Divider, col: u16, row: u16) -> bool {
+    let l = d.line;
+    let within_cols = col + 1 >= l.x && col <= l.x + l.width;
+    let within_rows = row + 1 >= l.y && row <= l.y + l.height;
+    within_cols && within_rows
+}
+
+/// An in-progress drag of a divider line.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    split: u32,
+    dir: crate::bsp::Dir,
+    /// Mouse position when the drag started, so ratio changes are relative, not absolute.
+    start: (u16, u16),
+    start_ratio: f32,
+    parent: ratatui::layout::Rect,
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn enter_accepts_quit_confirmation() {
+        let mut app = App::new();
+        app.confirm_quit = true;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        assert!(app.quit);
+        assert!(!app.confirm_quit);
+    }
+
+    #[test]
+    fn named_presets_round_trip_and_restore_geometry() {
+        let mut app = App::new();
+        app.choose_layout(1);
+        let columns = app.current_layout_preferences();
+        app.choose_layout(4);
+        app.handle_paste("My columns");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        app.choose_layout(0);
+        let saved = app.layout_preferences();
+        let mut reopened = App::new();
+        reopened.restore_layout(&saved).unwrap();
+        assert_eq!(reopened.layout_preferences(), saved);
+        reopened.choose_layout(4);
+        assert_eq!(reopened.current_layout_preferences(), columns);
+        assert_eq!(reopened.layout_presets.len(), 1);
+        for index in 0..4 {
+            reopened.choose_layout(index);
+            assert_eq!(reopened.layout.pane_count(), [1, 2, 2, 3][index]);
+        }
+    }
+
+    #[test]
+    fn layout_preferences_restore_splits_focus_and_panel_tabs() {
+        use crate::bsp::Dir;
+
+        let mut original = App::new();
+        original.open_prompt_workspace();
+        original.split_focused(Dir::Horizontal);
+        let focused = original.layout.focus();
+        original.nudge_focused(1);
+        original.set_kind(pane::Kind::Wall);
+        original.close_focused_tab();
+        original.add_session_tab(focused);
+        let saved = original.layout_preferences();
+
+        let path =
+            std::env::temp_dir().join(format!("gevh-layout-test-{}.conf", std::process::id()));
+        crate::appearance::save_preferences(&path, &saved).unwrap();
+        let mut reopened = App::new();
+        reopened
+            .restore_layout(&std::fs::read_to_string(&path).unwrap())
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(reopened.layout_preferences(), saved);
+        assert_eq!(reopened.layout.focus(), focused);
+        assert_eq!(reopened.kind(), pane::Kind::SessionTab(1));
+        assert!(!reopened.tab_is_open(focused, pane::Kind::Wall));
+        assert!(reopened.restore_layout("focus 0\npane 1\n").is_none());
+        assert_eq!(reopened.layout_preferences(), saved);
+        reopened.split_focused(Dir::Vertical);
+        assert_ne!(reopened.layout.focus(), focused);
+        assert_eq!(
+            reopened.layout.pane_count(),
+            original.layout.pane_count() + 1
+        );
+    }
+
+    /// Pane 0 must be the wall from the first frame and stay that way through every way a session
+    /// can be reset. This is the bug where the wall vanished and only the panes were left.
+    #[test]
+    fn the_wall_pane_survives_a_restart() {
+        let mut app = App::new();
+        assert_eq!(app.kind_in(0), pane::Kind::Wall, "fresh app shows the wall");
+        app.restart_session(Mode::Stress);
+        assert_eq!(
+            app.kind_in(0),
+            pane::Kind::Wall,
+            "stress mode keeps the wall"
+        );
+        app.restart_session(Mode::Live);
+        assert_eq!(
+            app.kind_in(0),
+            pane::Kind::Wall,
+            "restart by `r` keeps the wall"
+        );
+    }
+
+    #[test]
+    fn clicking_a_wall_node_updates_the_detail_pane_in_place() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new();
+        app.restart_session(Mode::Stress);
+        assert!(app.shells.is_empty());
+        let detail = app
+            .layout
+            .split(0, crate::bsp::Dir::Horizontal, 0.62)
+            .unwrap();
+        app.set_kind_in(detail, pane::Kind::Detail);
+        assert_eq!(app.layout.pane_count(), 2);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let (event, rect) = app.hits.blocks[0];
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            5,
+        );
+
+        assert_eq!(app.sel, Some(event));
+        assert_eq!(app.kind_in(0), pane::Kind::Wall);
+        assert_eq!(app.kind_in(detail), pane::Kind::Detail);
+        assert_eq!(app.layout.focus(), detail);
+        let marker = format!("#{} ", app.events()[event].id);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains(&marker));
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn simulation_waits_for_a_nonempty_request_and_resets_to_idle() {
+        let mut app = App::new();
+        assert!(app.events().is_empty());
+        assert!(app.next_wakeup().is_none());
+        assert!(!app.advance_session(60_000));
+        assert_eq!(app.clock_ms, 0);
+        app.set_kind(pane::Kind::System);
+        app.handle_paste("   ");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter, 20);
+        assert!(!app.session_started);
+        assert!(app.events().is_empty());
+        app.handle_paste("Explain this change");
+        app.handle_key(enter, 20);
+        assert!(app.session_started);
+        assert!(app.next_wakeup().is_some());
+        assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
+        app.advance_session(1000);
+        assert_eq!(app.events().last().unwrap().kind, data::Kind::Answer);
+        app.restart_session(Mode::Live);
+        assert!(app.events().is_empty());
+        assert!(!app.advance_session(60_000));
+        assert!(app.next_wakeup().is_none());
+    }
+
+    #[test]
+    fn demo_question_stops_context_and_reveals_its_answer() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
+
+        app.session_started = true;
+        app.demo_question_at = Some(DEMO_QUESTION_AT_MS);
+        app.advance_session(DEMO_QUESTION_AT_MS - 1);
+        assert_eq!(app.events()[0].status_at(app.clock_ms), Status::Running);
+        assert!(app.answer_event().is_none());
+
+        app.advance_session(1);
+        assert_eq!(app.events()[0].status_at(app.clock_ms), Status::Cancelled);
+        assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
+        let event = app.answer_event().unwrap();
+        let answer = event.question.as_ref().unwrap();
+        assert_eq!(answer.source, QuestionSource::Demo);
+        let delay = event.end_ms() - app.clock_ms;
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(terminal
+            .backend()
+            .to_string()
+            .contains("Waiting for a reply"));
+
+        app.advance_session(delay);
+        assert_eq!(app.events().last().unwrap().kind, data::Kind::Answer);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("Prototype answer"));
+        assert_eq!(app.kind_in(0), pane::Kind::Wall);
+        assert!(app.next_wakeup().is_none());
+    }
+
+    #[test]
+    fn overlapping_requests_keep_separate_answer_bricks() {
+        let mut app = App::new();
+        let submit = |app: &mut App, title: &str| {
+            app.submit_question(
+                title.into(),
+                Question {
+                    source: QuestionSource::User,
+                    answer: data::prototype_answer(),
+                },
+            )
+        };
+        let first = submit(&mut app, "First");
+        app.advance_session(100);
+        let second = submit(&mut app, "Second");
+        assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
+
+        app.advance_session(850);
+        app.sel = Some(app.arrived - 1);
+        let first_answer = app.events().last().unwrap();
+        assert_eq!(first_answer.kind, data::Kind::Answer);
+        assert_eq!(first_answer.parent, Some(app.events()[first].id));
+        assert_eq!(app.answer_event().unwrap().title, "First");
+
+        app.advance_session(100);
+        app.sel = Some(app.arrived - 1);
+        let second_answer = app.events().last().unwrap();
+        assert_eq!(second_answer.kind, data::Kind::Answer);
+        assert_eq!(second_answer.parent, Some(app.events()[second].id));
+        assert_eq!(app.answer_event().unwrap().title, "Second");
+    }
+
+    #[test]
+    fn system_prompt_adds_a_question_brick_and_keeps_the_editor_open() {
+        let mut app = App::new();
+        app.set_kind(pane::Kind::System);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter, 5);
+        assert!(app.answer_event().is_none());
+
+        app.handle_paste("What\nchanged?");
+        app.handle_key(enter, 5);
+        assert!(app.prompt.text.is_empty());
+        assert_eq!(app.kind(), pane::Kind::System);
+        assert!(app.demo_question_at.is_none());
+        let event = app.answer_event().unwrap();
+        assert_eq!(event.title, "What changed?");
+        assert_eq!(event.status_at(app.clock_ms), Status::Running);
+        assert_eq!(
+            event.question.as_ref().unwrap().source,
+            QuestionSource::User
+        );
+        assert_eq!(app.events().last().unwrap().id, event.id);
+    }
+
+    #[test]
+    fn detail_scrollbar_drags_to_both_ends_and_hides_when_content_fits() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        app.set_kind(pane::Kind::System);
+        app.handle_paste("What changed?");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 5);
+        app.advance_session(1000);
+        app.set_kind(pane::Kind::Detail);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        let bar = app.hits.detail_scrollbars[0];
+        assert_eq!(bar.thumb.y, bar.track.y);
+        assert_eq!(
+            terminal.backend().buffer()[(bar.thumb.x, bar.thumb.y)].symbol(),
+            "█"
+        );
+        let mut mouse = |kind, column, row| {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                5,
+            );
+        };
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            bar.thumb.x,
+            bar.thumb.bottom() - 1,
+        );
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            0,
+            bar.track.bottom(),
+        );
+        assert_eq!(app.detail_scroll, bar.max_scroll);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert_eq!(
+            app.hits.detail_scrollbars[0].thumb.bottom(),
+            bar.track.bottom()
+        );
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            5,
+        );
+        assert_eq!(app.detail_scroll, 0);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            5,
+        );
+        assert!(app.detail_scroll_drag.is_none());
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 100)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.hits.detail_scrollbars.is_empty());
+    }
+
+    #[test]
+    fn detail_shows_context_and_keeps_the_model_answer_in_a() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        app.set_kind(pane::Kind::System);
+        app.handle_paste("What changed?");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 5);
+        app.advance_session(1000);
+        app.set_kind(pane::Kind::Detail);
+        let detail = app.layout.focus();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        let (_, rect) = app
+            .hits
+            .pane_rects
+            .iter()
+            .find(|(id, _)| *id == detail)
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let context = (rect.y..rect.bottom())
+            .map(|y| {
+                (rect.x..rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(context.contains("Model context"));
+        assert!(context.contains("User prompt"));
+        assert!(context.contains("Edit"));
+        assert!(context.contains("Clean"));
+        assert!(context.contains("Restore"));
+        assert!(!context.contains("Prompt received"));
+        assert!(terminal.backend().to_string().contains("Prompt received"));
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn closing_the_last_pane_requires_quit_confirmation() {
+        let mut app = App::new();
+        assert_eq!(app.layout.pane_count(), 1);
+        app.close_focused_pane();
+        assert!(app.confirm_quit);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn tab_dropdown_changes_only_the_pane_that_owns_it() {
+        let mut app = App::new();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let other = app.layout.focus();
+        let other_kind = app.kind();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let (_, owner, tab) = *app
+            .hits
+            .tabs
+            .iter()
+            .find(|(_, id, _)| *id != other)
+            .unwrap();
+        let click = |button, column, row| MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click(MouseButton::Right, tab.x, tab.y), 10);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let menu = app.hits.tab_menu.unwrap();
+        app.handle_mouse(click(MouseButton::Left, menu.x + 1, menu.y + 3), 10);
+        assert_eq!(app.kind_in(owner), pane::Kind::Answer);
+        assert_eq!(app.kind_in(other), other_kind);
+        assert!(app.tab_menu.is_none());
+    }
+
+    #[test]
+    fn custom_shell_keeps_invalid_input_and_opens_a_corrected_path() {
+        let mut app = App::new();
+        let owner = app.layout.focus();
+        app.tab_menu = Some((owner, Rect::new(2, 2, 8, 1)));
+        app.open_shell_menu();
+        let custom_index = app.shell_menu.as_ref().unwrap().choices.len();
+        for _ in 0..custom_index {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10);
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter, 10);
+        app.handle_paste(".");
+        app.handle_key(enter, 10);
+        let prompt = app.custom_shell.as_ref().unwrap();
+        assert_eq!(prompt.input.text, ['.']);
+        assert!(prompt.error.is_some());
+        assert!(app.shells.is_empty());
+
+        #[cfg(windows)]
+        let shell = std::path::PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        #[cfg(not(windows))]
+        let shell = std::path::PathBuf::from("/bin/sh");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), 10);
+        app.handle_paste(&format!("\"{}\"", shell.display()));
+        app.handle_key(enter, 10);
+        assert!(app.custom_shell.is_none());
+        assert_eq!(app.kind_in(owner), pane::Kind::Shell(0));
+        assert_eq!(app.shells[0].title(), crate::shell::label(&shell));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_dropdown_opens_command_prompt_in_the_menu_pane() {
+        let mut app = App::new();
+        let owner = app.layout.focus();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let (_, _, tab) = app.hits.tabs[0];
+        let click = |button, column, row| MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click(MouseButton::Right, tab.x, tab.y), 10);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let trigger = app.hits.shell_menu_trigger.unwrap();
+        app.handle_mouse(click(MouseButton::Left, trigger.x, trigger.y), 10);
+        let menu = app.shell_menu.as_ref().unwrap();
+        let cmd = menu
+            .choices
+            .iter()
+            .position(|path| crate::shell::label(path).eq_ignore_ascii_case("cmd"))
+            .expect("Command Prompt should be detected on Windows");
+        for _ in 0..cmd {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10);
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let (popup, first) = app.hits.shell_menu.unwrap();
+        assert_eq!(popup.x, app.hits.tab_menu.unwrap().right());
+        app.handle_mouse(
+            click(
+                MouseButton::Left,
+                popup.x + 1,
+                popup.y + 1 + (cmd - first) as u16,
+            ),
+            10,
+        );
+        assert_eq!(
+            app.kind_in(owner),
+            pane::Kind::Shell(0),
+            "{}",
+            app.status_msg
+        );
+        assert!(app.shells[0].title().eq_ignore_ascii_case("cmd"));
+        assert!(app.tab_menu.is_none());
+        assert!(app.shell_menu.is_none());
+    }
+
+    #[test]
+    fn clicking_plus_adds_a_tab_and_keeps_plus_at_the_same_position() {
+        let mut app = App::new();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let (id, plus) = app.hits.add_session_tabs[0];
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: plus.x,
+            row: plus.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click, 5);
+        assert_eq!(app.kind_in(id), pane::Kind::SessionTab(1));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.hits.add_session_tabs[0], (id, plus));
+        app.handle_mouse(click, 5);
+        assert_eq!(app.kind_in(id), pane::Kind::SessionTab(2));
+        app.prev_tab();
+        assert_eq!(app.kind_in(id), pane::Kind::SessionTab(1));
+        app.close_focused_tab();
+        assert_eq!(app.extra_session_tabs(id), &[2]);
+        assert_eq!(app.layout.pane_count(), 1);
+    }
+
+    #[test]
+    fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
+        let mut app = App::new();
+        let close = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT);
+        let id = app.layout.focus();
+
+        app.handle_key(close, 5);
+        assert_eq!(app.kind(), pane::Kind::Detail);
+        assert!(!app.tab_is_open(id, pane::Kind::Wall));
+        assert_eq!(app.layout.pane_count(), 1);
+        assert!(!app.quit);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(!app
+            .hits
+            .tabs
+            .iter()
+            .any(|&(kind, _, _)| kind == pane::Kind::Wall));
+
+        app.handle_key(close, 5);
+        app.handle_key(close, 5);
+        app.handle_key(close, 5);
+        assert_eq!(app.kind(), pane::Kind::System);
+        assert!(app.tab_is_open(id, pane::Kind::System));
+        assert!(!app.can_close_focused_tab());
+    }
+
+    #[test]
+    fn closing_a_tab_returns_to_session_without_closing_its_pane() {
+        let mut app = App::new();
+        app.set_kind(pane::Kind::Detail);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
+        assert_eq!(app.kind(), pane::Kind::Wall);
+        assert_eq!(app.layout.pane_count(), 1);
+        assert!(!app.quit);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(!app
+            .hits
+            .tabs
+            .iter()
+            .any(|(tab, _, _)| *tab == pane::Kind::Detail));
+        app.next_tab();
+        assert_eq!(app.kind(), pane::Kind::Answer);
+
+        let (_, plus) = app.hits.add_session_tabs[0];
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: plus.x,
+                row: plus.y,
+                modifiers: KeyModifiers::SHIFT,
+            },
+            5,
+        );
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app
+            .hits
+            .tabs
+            .iter()
+            .any(|(tab, _, _)| *tab == pane::Kind::Detail));
+    }
+
+    #[test]
+    fn close_tab_targets_the_focused_pane_when_the_pointer_is_elsewhere() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let focused = app.layout.focus();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let (_, wall) = app
+            .hits
+            .pane_rects
+            .iter()
+            .find(|(id, _)| *id != focused)
+            .unwrap();
+        app.pointer = Some((wall.x, wall.y));
+
+        app.add_session_tab(focused);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
+        assert_eq!(app.layout.focus(), focused);
+        assert_eq!(app.kind_in(focused), pane::Kind::Shell(0));
+        assert!(app.extra_session_tabs(focused).is_empty());
+        assert_eq!(app.layout.pane_count(), 2);
+    }
+
+    /// The wall is closable like any other pane once there is more than one.
+    #[test]
+    fn the_wall_pane_can_be_closed_when_it_is_not_the_last() {
+        let mut app = App::new();
+        app.split_focused(crate::bsp::Dir::Vertical);
+        assert_eq!(app.layout.pane_count(), 2);
+        app.layout.set_focus(0);
+        assert_eq!(app.kind_in(0), pane::Kind::Wall);
+        app.close_focused_pane();
+        assert_eq!(app.layout.pane_count(), 1);
+        assert!(!app.quit, "one pane is left, so the app stays up");
+        assert!(
+            app.kinds.get(&0).is_none(),
+            "the wall's kind went with its pane"
+        );
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_c_prompts_in_a_shell_and_escape_cancels() {
+        let mut app = App::new();
+        app.set_kind(pane::Kind::Shell(0));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_c, 5);
+        assert!(app.confirm_quit);
+        assert!(!app.quit);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 5);
+        assert!(!app.confirm_quit);
+        assert_eq!(app.kind(), pane::Kind::Shell(0));
+        app.handle_key(ctrl_c, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 5);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn splitting_opens_one_real_shell_tab_in_the_new_pane() {
+        let mut app = App::new();
+        let original = app.layout.focus();
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), 5);
+        let split = app.layout.focus();
+        assert_ne!(split, original);
+        assert_eq!(app.kind(), pane::Kind::Shell(0), "{}", app.status_msg);
+        assert_eq!(
+            app.open_tabs(split).collect::<Vec<_>>(),
+            [pane::Kind::Shell(0)]
+        );
+        assert!(!app.tab_is_open(original, pane::Kind::Shell(0)));
+
+        app.set_kind(pane::Kind::Detail);
+        app.close_focused_pane();
+        assert!(app.shells.is_empty());
+    }
+
+    #[test]
+    fn directional_focus_follows_split_geometry_and_stops_at_edges() {
+        let mut app = App::new();
+        let left = app.layout.focus();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let top_right = app.layout.focus();
+        app.split_focused(crate::bsp::Dir::Vertical);
+        let bottom_right = app.layout.focus();
+        app.hits.pane_rects = app
+            .layout
+            .panes(Rect::new(0, 0, 81, 25))
+            .into_iter()
+            .map(|pane| (pane.id, pane.area))
+            .collect();
+
+        app.pointer = Some((0, 0));
+        for (arrow, expected) in [
+            (KeyCode::Up, top_right),
+            (KeyCode::Up, top_right),
+            (KeyCode::Down, bottom_right),
+            (KeyCode::Left, left),
+            (KeyCode::Right, top_right),
+        ] {
+            app.handle_key(
+                KeyEvent::new(arrow, KeyModifiers::CONTROL | KeyModifiers::ALT),
+                5,
+            );
+            assert_eq!(app.layout.focus(), expected);
+            assert!(app.pointer.is_none());
+        }
+    }
+
+    #[test]
+    fn escape_returns_to_session_from_every_auxiliary_panel() {
+        use pane::Kind;
+
+        let mut app = App::new();
+        let session = app.layout.focus();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let auxiliary = app.layout.focus();
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        for kind in [Kind::Detail, Kind::Answer, Kind::System, Kind::Shell(0)] {
+            app.layout.set_focus(auxiliary);
+            app.set_kind(kind);
+            app.handle_key(escape, 5);
+            assert_eq!(app.layout.focus(), session);
+            assert_eq!(app.kind_in(auxiliary), kind);
+        }
+
+        let mut app = App::new();
+        app.set_kind(Kind::System);
+        app.handle_key(escape, 5);
+        assert_eq!(app.kind(), Kind::Wall);
+    }
+
+    #[test]
+    fn j_and_k_scroll_detail_and_answer_without_changing_selection() {
+        use KeyCode::*;
+
+        let mut app = App::new();
+        app.sel = Some(0);
+        for kind in [pane::Kind::Detail, pane::Kind::Answer] {
+            app.set_kind(kind);
+            let scroll = |app: &App| match kind {
+                pane::Kind::Detail => app.detail_scroll,
+                _ => app.answer_scroll,
+            };
+            app.handle_key(KeyEvent::new(Char('j'), KeyModifiers::NONE), 5);
+            assert_eq!(scroll(&app), 1);
+            app.handle_key(KeyEvent::new(Char('k'), KeyModifiers::NONE), 5);
+            assert_eq!(scroll(&app), 0);
+            assert_eq!(app.sel, Some(0));
+        }
+    }
+
+    #[test]
+    fn appearance_preferences_survive_a_new_app() {
+        let path =
+            std::env::temp_dir().join(format!("gevh-appearance-test-{}.conf", std::process::id()));
+        let mut original = App::new();
+        crate::appearance::save_preferences(&path, &original.appearance_preferences()).unwrap();
+        original.show_top_bar = false;
+        original.show_shortcut_hints = false;
+        original.theme = crate::appearance::Theme::Ocean;
+        original.session_colors.background = crate::appearance::ColorChoice::White;
+        let expected = original.appearance_preferences();
+        crate::appearance::save_preferences(&path, &expected).unwrap();
+
+        let mut reopened = App::new();
+        reopened.restore_appearance(&std::fs::read_to_string(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(reopened.appearance_preferences(), expected);
+    }
+
+    #[test]
+    fn settings_rebinds_a_shortcut_and_rejects_duplicates() {
+        let mut app = App::new();
+        let settings_key = KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE);
+        app.handle_key(settings_key, 5);
+        assert!(app.settings_open);
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(press(KeyCode::Char('/')), 5);
+        for c in "QUIT".chars() {
+            app.handle_key(press(KeyCode::Char(c)), 5);
+        }
+        assert_eq!(app.shortcuts.matches(), vec![app.shortcuts.selected]);
+        assert_eq!(app.shortcuts.bindings[app.shortcuts.selected].label, "Quit");
+        app.handle_key(press(KeyCode::Enter), 5);
+        app.handle_key(press(KeyCode::Enter), 5);
+        app.handle_key(press(KeyCode::F(12)), 5);
+        assert!(app.shortcuts.capturing);
+        assert!(!app.shortcuts.message.is_empty());
+
+        app.handle_key(press(KeyCode::F(6)), 5);
+        app.handle_key(press(KeyCode::Esc), 5);
+        app.handle_key(press(KeyCode::Char('q')), 5);
+        assert!(!app.quit);
+        app.handle_key(press(KeyCode::F(6)), 5);
+        assert!(app.confirm_quit);
+        app.handle_key(press(KeyCode::Char('y')), 5);
+        assert!(app.quit);
+        assert_eq!(
+            app.shortcuts
+                .hint(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            "F6"
+        );
+
+        let path =
+            std::env::temp_dir().join(format!("gevh-shortcuts-test-{}.conf", std::process::id()));
+        crate::appearance::save_preferences(&path, &app.shortcuts.preferences()).unwrap();
+        let mut reopened = App::new();
+        reopened
+            .shortcuts
+            .restore_preferences(&std::fs::read_to_string(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        reopened.handle_key(press(KeyCode::Char('q')), 5);
+        assert!(!reopened.quit);
+        reopened.handle_key(press(KeyCode::F(6)), 5);
+        assert!(reopened.confirm_quit);
+        reopened.handle_key(press(KeyCode::Char('y')), 5);
+        assert!(reopened.quit);
+    }
+}
