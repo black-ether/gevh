@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-12 through native pane-aware text selection. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-12 through bounded post-consolidation cleanup. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -14,7 +14,7 @@ One standalone Rust package, `gevh`, with a shared library, two binaries, and no
 
 `src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
 
-`src/app.rs` — `App` state and behavior: session clock, automatic/manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines.
+`src/app.rs` — `App` state and behavior: session clock, manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines.
 
 `src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
 
@@ -48,9 +48,9 @@ One standalone Rust package, `gevh`, with a shared library, two binaries, and no
 
 `tools/idle_cpu.py` — Linux `/proc` CPU measurement through a PTY. `tools/dump_image.py` converts benchmark color dumps to PNG using Pillow and a Linux font path.
 
-`docs/` — captured frames, benchmark output, and glyph-width measurements; treat as recorded evidence, not current behavior specifications.
+Historical `docs/` captures are deleted in the current working tree. Generate fresh captures with `bench --dump` and diagnostics with `bench --widths`; these remain supported.
 
-`README.md`, `AGENTS.md` — usage/design background and editing rules. Some README claims are stale (dependencies, persistence, earlier pane arrangements); confirm behavior in source. There is no `src/term.rs` despite the AGENTS description.
+`README.md`, `AGENTS.md` — usage/design background and editing rules. Historical measurement sections describe their original measurement environments.
 
 `target/`, `chrome-headless-shell/`, `temp/`, `.exe/` — local build/tool/scratch material, not additional Cargo components. No CI configuration or separate integration-test directory is present.
 

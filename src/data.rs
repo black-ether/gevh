@@ -576,6 +576,7 @@ impl Session {
     }
 }
 
+#[cfg(test)]
 pub fn demo_question(seed: u64) -> (&'static str, Answer) {
     match Rng(seed).range(0, 3) {
         0 => (

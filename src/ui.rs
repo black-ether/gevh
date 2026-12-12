@@ -81,18 +81,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame
             .buffer_mut()
             .set_style(d.line, Style::new().bg(palette.background));
-        frame.buffer_mut().set_stringn(
-            d.line.x,
-            d.line.y,
-            if d.dir == crate::bsp::Dir::Horizontal {
-                "│"
-            } else {
-                "─"
-            },
-            d.line.width as usize,
-            style,
-        );
-        // Fill the rest of a horizontal-ruled line (it is one row, many columns).
         for x in d.line.x..d.line.x + d.line.width {
             frame.buffer_mut().set_stringn(
                 x,
@@ -655,12 +643,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(trunc(text, width)), area);
 }
 
-/// Draws the wall and returns the inner (scrollable content) rect.
+/// Draws the wall and records its scrollable content rectangle.
 ///
 /// Tiles are solid filled blocks on a dark board. Only those intersecting the viewport are
 /// touched: the flow keeps them in draw order, so a binary search finds the visible slice.
 /// The wall inside a pane: the pane supplies the border and the title row, so this draws only the
-/// board. Rolling window, scrolling, selection and hit rects behave exactly as in `draw_wall`.
+/// board and records the visible tiles for hit testing.
 fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRects) {
     let palette = app.theme.palette();
     let bg = app

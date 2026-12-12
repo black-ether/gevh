@@ -14,15 +14,16 @@ That is the whole command. The package has two binaries (the demo and a headless
 `default-run = "gevh"` in `Cargo.toml` makes plain `cargo run` start the demo:
 
 ```sh
-cargo run --release                # live context demo with an automatic question
+cargo run --release                # live context demo; submit a request to start
 cargo run --release -- --stress    # 5,000 events, everything already finished
 cargo run --release --bin bench    # headless render-cost numbers (see Measurements)
 cargo run --release -- --help      # usage, no terminal needed
 ```
 
 Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are copied from
-`gev-editor` and are exact: `ratatui =00.30.2` (`crossterm_0_29`), `crossterm =0.29.0`,
-`unicode-width =0.2.3`. No other dependencies. Verified in `Cargo.lock`.
+`gev-editor` and are exact: `ratatui =0.30.2` (`crossterm_0_29`), `crossterm =0.29.0`,
+`unicode-width =0.2.3`. Additional dependencies provide PTYs (`portable-pty`), terminal parsing (`vt100`), Markdown rendering
+(`pulldown-cmark`), and Windows system APIs (`windows-sys`). See `Cargo.toml` and `Cargo.lock`.
 
 ### Keys (also on screen)
 
@@ -69,16 +70,11 @@ Display, Theme, and Session options apply immediately and are restored on restar
 
 ### Questions and answers
 
-On a wide terminal the demo opens with `System` below the Session and `[A]` on the right. In a
-compact terminal you can select these views from the tab strip. The live demo gathers context
-for about six seconds, then posts a random question as a `?` brick and stops gathering context.
-An `a` brick appears when the response is ready. Select either brick to see the associated
-response in `[A]`.
-
-Click inside `System`, type a question, and press `Enter` to submit it as a new brick. You can
-submit before the automatic question to end context gathering early. `[A]` shows the latest
-response or the response for the question brick you click. It renders Markdown and static HTML
-as styled terminal text. Responses are local prototype content.
+Use the tab strip to open Request and Feedback views, or split panes to keep them visible together.
+The live demo waits for a nonempty request. Click inside Request, type a question, and press
+`Enter` to start synthetic context gathering. An answer brick appears when the local prototype
+response is ready. Feedback shows the latest response or the response associated with a selected
+question or answer brick. It renders Markdown and static HTML as styled terminal text.
 
 `D` shows the selected event's model context and the prompt associated with a question brick.
 Edit, Clean, and Restore are placeholders for context editing.
@@ -275,8 +271,7 @@ What it costs and what it does not do:
   pane used to call `term.select()`, so the last pane drawn silently retargeted every keystroke.
 - **Keys are encoded by hand** (`encode_key` in `src/app.rs`): arrows `ESC[A`, `Ctrl-A` → `0x01`,
   `Alt-x` → `ESC x`, `Backspace` → `0x7f`, F1–F12. Enhanced keyboard reporting
-  (`DISAMBIGUATE_ESCAPE_CODES`) is pushed only while a real shell has focus and popped on exit, so
-  the host terminal's key reporting is not changed for the Session.
+  is not enabled; the host terminal's key reporting is left unchanged.
 - **Global single-letter keys stop working while a real shell has focus** — plain `d`/`q` used to be
   eaten while typing `RED`, which is exactly the kind of bug a real terminal exposes immediately.
   Use `Ctrl-R`, `Ctrl-W`, `Ctrl-D`, and `Ctrl-←`/`Ctrl-→` for pane and tab management.
@@ -358,7 +353,8 @@ What this buys and costs:
   emoji mode is for: seeing exactly how a terminal lays out double-width glyphs.
 - The shade cue for read/write is gone in this mode; it is the diagnostic view, not the readable one.
 - In the PNG captures the emoji render as boxes only because DejaVu Mono has no emoji coverage. In
-  a real terminal they render properly — see `docs/frame-emoji.png` vs the text captures.
+  a real terminal their appearance depends on the terminal font. Use `bench --dump --emoji`
+  to generate a current capture.
 
 ## The `D` tab: jumping to a local file
 
@@ -445,8 +441,7 @@ performance ceiling: a frame costs 0.1–0.4 ms, so the Session could redraw ~25
 - **A detail pane next to a growing terminal is the wrong shape.** The first version had detail as
   its own vertical chunk; as soon as the terminal earned more height the two fought over the same
   rows and the layout had to guess. Making detail a tab removed the argument — one panel, one
-  height, and the tab bar says what is in it. The cost is that you cannot watch the detail and type
-  at the same time, which is a real loss for a "wall + console" idea.
+  height, and the tab bar says what is in it. Independent panes now let you watch Detail while typing in a Shell or Request pane.
 - **Bricks are not stable across a resize.** Inserting one event re-flows everything downstream of
   it, so a brick visibly jumps rows when a neighbour arrives. Fine for a wall that reads as a ticker;
   wrong if a user expects to find a brick where they left it. This is the biggest thing that would
@@ -509,7 +504,8 @@ one-cell/two-cell split above predicts:
 
 ## Not done (deliberately)
 
-This prototype uses synthetic session events and keeps its state in memory. The PTY driver and CPU
+This prototype keeps synthetic session events in memory; appearance, shortcuts, and layout preferences
+are saved to disk. The PTY driver and CPU
 measurement scripts live in `tools/`.
 
 ## Selecting pane text

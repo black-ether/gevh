@@ -218,9 +218,6 @@ impl PromptInput {
     }
 }
 
-#[cfg(test)]
-const DEMO_QUESTION_AT_MS: u64 = 6500;
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum SettingsPage {
     #[default]
@@ -296,7 +293,7 @@ pub struct App {
     pub session: Session,
     pub mode: Mode,
     pub glyphs: Glyphs,
-    /// Block size, cycled with `t`: 2x1 compact (default) or 4x2 board.
+    /// Block size, cycled with `t`: 3x1 compact (default) or 4x2 board.
     pub size: Size,
     pub animate: bool,
     /// Simulated session clock.
@@ -350,8 +347,8 @@ pub struct App {
     pub frames: u64,
     pub draw_us_last: u128,
     pub draw_us_avg: f64,
-    pub fps_window_start: Instant,
-    pub fps_window_frames: u64,
+    fps_window_start: Instant,
+    fps_window_frames: u64,
     pub fps: f64,
     pub cpu_pct: f64,
     pub system_metrics: crate::metrics::Metrics,
@@ -360,9 +357,8 @@ pub struct App {
     // IDs increase monotonically, so key order is tab creation order.
     pub shells: BTreeMap<ShellId, crate::pty::PtyTab>,
     next_shell_id: u64,
-    pub prompt: PromptInput,
+    pub(crate) prompt: PromptInput,
     latest_question: Option<usize>,
-    demo_question_at: Option<u64>,
     session_started: bool,
     /// `clock_label()` as of the last tick, so a tick that does not change the displayed tenth of
     /// a second is not treated as a screen change.
@@ -448,7 +444,6 @@ impl App {
             next_shell_id: 0,
             prompt: PromptInput::default(),
             latest_question: None,
-            demo_question_at: None,
             session_started: false,
             cpu_sample: (Instant::now(), cpu_self()),
         };
@@ -474,7 +469,6 @@ impl App {
             0
         };
         self.latest_question = None;
-        self.demo_question_at = None;
         self.sel = None;
         self.scroll = 0;
         self.follow = true;
@@ -559,7 +553,6 @@ impl App {
     fn submit_question(&mut self, prompt: String, question: Question) -> usize {
         self.session_started = true;
         self.last_tick = Instant::now();
-        self.demo_question_at = None;
         let index = self
             .session
             .submit_question(self.clock_ms, prompt, question);
@@ -674,21 +667,6 @@ impl App {
         let pin_finished = self
             .next_pinned_completion()
             .is_some_and(|end| end <= target);
-        let demo_at = self.demo_question_at.filter(|&at| target >= at);
-        if let Some(at) = demo_at {
-            self.clock_ms = at;
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(at, |time| time.as_nanos() as u64);
-            let (prompt, answer) = data::demo_question(seed);
-            self.submit_question(
-                prompt.into(),
-                Question {
-                    source: QuestionSource::Demo,
-                    answer,
-                },
-            );
-        }
         self.clock_ms = target.min(self.session.total_ms);
         while self.arrived < self.session.events.len()
             && self.session.events[self.arrived].start_ms <= self.clock_ms
@@ -708,11 +686,7 @@ impl App {
         self.spinner_phase = phase;
         let clock_changed = !quiet && self.clock_label() != self.last_clock_label;
         self.last_clock_label = self.clock_label();
-        self.arrived != before_arrived
-            || demo_at.is_some()
-            || phase_changed
-            || clock_changed
-            || pin_finished
+        self.arrived != before_arrived || phase_changed || clock_changed || pin_finished
     }
 
     /// The spinner glyph only changes every 90 ms; comparing the phase rather than the clock means
@@ -736,7 +710,6 @@ impl App {
                 .events
                 .get(self.arrived)
                 .map(|event| event.start_ms),
-            self.demo_question_at,
             self.next_pinned_completion().map(|end| {
                 if self.kind_is_shell() {
                     end
@@ -2757,12 +2730,19 @@ mod question_tests {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
 
         app.session_started = true;
-        app.demo_question_at = Some(DEMO_QUESTION_AT_MS);
-        app.advance_session(DEMO_QUESTION_AT_MS - 1);
+        app.advance_session(6499);
         assert_eq!(app.events()[0].status_at(app.clock_ms), Status::Running);
         assert!(app.answer_event().is_none());
 
         app.advance_session(1);
+        let (prompt, answer) = data::demo_question(0x5EED);
+        app.submit_question(
+            prompt.into(),
+            Question {
+                source: QuestionSource::Demo,
+                answer,
+            },
+        );
         assert_eq!(app.events()[0].status_at(app.clock_ms), Status::Cancelled);
         assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
         let event = app.answer_event().unwrap();
@@ -2827,7 +2807,6 @@ mod question_tests {
         app.handle_key(enter, 5);
         assert!(app.prompt.text.is_empty());
         assert_eq!(app.kind(), pane::Kind::System);
-        assert!(app.demo_question_at.is_none());
         let event = app.answer_event().unwrap();
         assert_eq!(event.title, "What changed?");
         assert_eq!(event.status_at(app.clock_ms), Status::Running);
