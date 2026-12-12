@@ -1,0 +1,397 @@
+//! Read-only semantic views of session evidence. See docs/SEMANTIC-ACTIVITY.md.
+use super::{Activity, Evidence, Kind, Link, Observation, Occurrence, Session};
+use serde::Serialize;
+use serde_json::Value;
+use std::time::Duration;
+
+mod tools;
+pub use tools::*;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Serialize)]
+pub struct SemanticActivity<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub status: Status,
+    pub timing: Timing<'a>,
+    pub content: Content<'a>,
+}
+
+/// The discriminant is the category. No UI types or native event names are required.
+#[derive(Debug, Serialize)]
+#[serde(tag = "category", content = "body")]
+pub enum Content<'a> {
+    Message(Message<'a>),
+    Model(Model<'a>),
+    Tool(Tool<'a>),
+    Shell(Shell<'a>),
+    Files(Files<'a>),
+    Generic(Generic<'a>),
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+pub enum Status {
+    Unknown,
+    Running,
+    Incomplete,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct Timing<'a> {
+    pub first_observed: Option<&'a str>,
+    pub last_observed: Option<&'a str>,
+    pub started_at_ms: Option<u64>,
+    pub completed_at_ms: Option<u64>,
+    pub duration: Option<Duration>,
+    pub first_token: Option<Duration>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct Tokens {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached_input: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub total: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Model<'a> {
+    pub name: Option<&'a str>,
+    pub usage: Option<Tokens>,
+    /// Messages recorded in the request itself, excluding inferred context.
+    pub inputs: Vec<Message<'a>>,
+    pub outputs: Vec<Message<'a>>,
+    pub reasoning: Vec<Text<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Message<'a> {
+    pub role: Role,
+    pub body: Text<'a>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+pub enum Role {
+    BaseInstructions,
+    System,
+    Developer,
+    User,
+    Commentary,
+    FinalAnswer,
+    Assistant,
+    Other,
+}
+
+/// One occurrence, including unavailable text and inferred round membership.
+#[derive(Debug, Serialize)]
+pub struct Text<'a> {
+    pub line: usize,
+    pub content_id: Option<&'a str>,
+    pub evidence: Evidence,
+    pub parts: Option<Vec<&'a str>>,
+}
+
+#[derive(Debug, Serialize)]
+pub enum Generic<'a> {
+    Retrieval {
+        query: Option<&'a str>,
+        result: Option<Text<'a>>,
+    },
+    Compaction {
+        previous_window: Option<&'a str>,
+        window: Option<&'a str>,
+    },
+    Child {
+        thread: Option<&'a str>,
+    },
+}
+
+impl Session {
+    pub fn semantic(&self) -> impl Iterator<Item = SemanticActivity<'_>> {
+        self.execution().map(|a| self.project(a))
+    }
+
+    pub fn semantic_activity(&self, id: &str) -> Option<SemanticActivity<'_>> {
+        self.resolve(id).map(|a| self.project(a))
+    }
+
+    fn value<'a>(&'a self, o: &Occurrence) -> Option<&'a Value> {
+        self.content.get(o.content_id.as_ref()?)
+    }
+
+    fn text<'a>(&'a self, o: &'a Occurrence) -> Text<'a> {
+        let parts = self.value(o).and_then(|v| {
+            let parts: Vec<_> = items(v).filter_map(text_part).collect();
+            (!parts.is_empty()).then_some(parts)
+        });
+        Text {
+            line: o.line,
+            content_id: o.content_id.as_deref(),
+            evidence: o.evidence,
+            parts,
+        }
+    }
+
+    fn message<'a>(&'a self, o: &'a Occurrence) -> Message<'a> {
+        let role = match o.role.as_str() {
+            "base instructions" => Role::BaseInstructions,
+            "system" => Role::System,
+            "developer" => Role::Developer,
+            "user" => Role::User,
+            "assistant" => match o.phase.as_deref() {
+                Some("commentary") => Role::Commentary,
+                Some("final_answer") => Role::FinalAnswer,
+                _ => Role::Assistant,
+            },
+            _ => Role::Other,
+        };
+        Message {
+            role,
+            body: self.text(o),
+        }
+    }
+
+    fn model<'a>(&'a self, a: &'a Activity) -> Model<'a> {
+        // The reducer creates a round for every model activity.
+        let round = a.round.as_ref().expect("model round");
+        let mut model = Model {
+            name: a
+                .records
+                .iter()
+                .rev()
+                .find_map(|r| r.native.get("model")?.as_str()),
+            usage: round.usage.as_ref().map(tokens),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            reasoning: Vec::new(),
+        };
+        if a.records.iter().any(|r| r.event == "request_start") {
+            model
+                .inputs
+                .extend(round.inputs.iter().map(|o| self.message(o)));
+        }
+        for o in &round.outputs {
+            match o.role.as_str() {
+                "reasoning" => model.reasoning.push(self.text(o)),
+                "assistant" => model.outputs.push(self.message(o)),
+                // Calls are separate tool activities, linked to this round.
+                _ => {}
+            }
+        }
+        model
+    }
+
+    fn project<'a>(&'a self, a: &'a Activity) -> SemanticActivity<'a> {
+        let detail = a.details.last();
+        let value = detail.and_then(|o| self.value(o)).unwrap_or(&Value::Null);
+        let (label, content) = match a.kind {
+            Kind::Instruction | Kind::User | Kind::Assistant => {
+                let m = self.message(detail.expect("message occurrence"));
+                let label = match m.role {
+                    Role::BaseInstructions => "Base instructions",
+                    Role::System => "System instructions",
+                    Role::Developer => "Developer instructions",
+                    Role::User => "User message",
+                    Role::Commentary => "Commentary",
+                    Role::FinalAnswer => "Final answer",
+                    Role::Assistant => "Assistant message",
+                    Role::Other => "Message",
+                };
+                (label, Content::Message(m))
+            }
+            Kind::Model => ("Model inference", Content::Model(self.model(a))),
+            Kind::Tool => {
+                let tool = self.tool(a);
+                (tool.name.unwrap_or("Tool"), Content::Tool(tool))
+            }
+            Kind::Command => ("Shell command", Content::Shell(shell(a, value))),
+            Kind::FileChange => ("File change", Content::Files(files(value))),
+            Kind::Retrieval => (
+                "Retrieval",
+                Content::Generic(Generic::Retrieval {
+                    query: a
+                        .records
+                        .iter()
+                        .rev()
+                        .find_map(|r| r.native.get("need")?["raw"].as_str()),
+                    result: detail.map(|o| self.text(o)),
+                }),
+            ),
+            Kind::Compaction => (
+                "Context compaction",
+                Content::Generic(Generic::Compaction {
+                    previous_window: a.links.iter().rev().find_map(|link| match link {
+                        Link::ReplacesWindow(id) => Some(id.as_str()),
+                        _ => None,
+                    }),
+                    window: a
+                        .records
+                        .iter()
+                        .rev()
+                        .find_map(|r| r.native.get("window_id")?.as_str()),
+                }),
+            ),
+            Kind::Child => (
+                "Child activity",
+                Content::Generic(Generic::Child {
+                    thread: a.links.iter().rev().find_map(|link| match link {
+                        Link::UnresolvedThread(id) => Some(id.as_str()),
+                        _ => None,
+                    }),
+                }),
+            ),
+        };
+        SemanticActivity {
+            id: &a.id,
+            label,
+            status: status(a),
+            timing: timing(a),
+            content,
+        }
+    }
+}
+
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array()
+        .map_or_else(|| std::slice::from_ref(v), Vec::as_slice)
+        .iter()
+}
+
+fn text_part(v: &Value) -> Option<&str> {
+    match v["type"].as_str() {
+        Some("input_text" | "output_text" | "text" | "summary_text" | "reasoning_text") => {
+            v["text"].as_str()
+        }
+        None => v.as_str().or_else(|| v["text"].as_str()),
+        _ => None,
+    }
+}
+
+fn tokens(v: &Value) -> Tokens {
+    let count = |a: &str, b: &str| v[a].as_u64().or_else(|| v[b].as_u64());
+    Tokens {
+        input: count("input_tokens", "prompt_tokens"),
+        output: count("output_tokens", "completion_tokens"),
+        cached_input: count("cached_input_tokens", "cached_tokens")
+            .or_else(|| v["prompt_tokens_details"]["cached_tokens"].as_u64()),
+        cache_write: v["cache_write_input_tokens"].as_u64(),
+        reasoning: count("reasoning_output_tokens", "reasoning_tokens")
+            .or_else(|| v["completion_tokens_details"]["reasoning_tokens"].as_u64()),
+        total: v["total_tokens"].as_u64(),
+    }
+}
+
+// Model observations also include constituent messages and calls. Their status
+// and timing belong to those activities, never to the enclosing model request.
+fn own(a: &Activity) -> impl DoubleEndedIterator<Item = &Observation> {
+    a.records.iter().filter(|r| {
+        a.kind != Kind::Model
+            || matches!(
+                r.event.as_str(),
+                "request_start" | "request_end" | "token_usage_record"
+            )
+    })
+}
+
+fn duration(r: &Observation) -> Option<Duration> {
+    if let Some(ms) = r.duration_ms {
+        return Some(Duration::from_millis(ms));
+    }
+    let d = r.native.get("duration")?;
+    let ns = d["nanos"].as_u64()?;
+    if ns >= 1_000_000_000 {
+        return None;
+    }
+    Some(Duration::new(d["secs"].as_u64()?, ns as u32))
+}
+
+fn timing(a: &Activity) -> Timing<'_> {
+    let ms = |key: &str| own(a).rev().find_map(|r| r.native.get(key)?.as_u64());
+    Timing {
+        first_observed: a.records.first().and_then(|r| r.observed_at.as_deref()),
+        last_observed: a.records.last().and_then(|r| r.observed_at.as_deref()),
+        started_at_ms: ms("started_at_ms"),
+        completed_at_ms: ms("completed_at_ms"),
+        duration: own(a).rev().find_map(duration),
+        first_token: ms("time_to_first_token_ms").map(Duration::from_millis),
+    }
+}
+
+fn outcome(v: &Value) -> Option<Status> {
+    use Status::*;
+    match v.as_str() {
+        Some("cancelled" | "canceled" | "aborted" | "interrupted") => Some(Cancelled),
+        Some("failed" | "error" | "timeout" | "timed_out") => Some(Failed),
+        Some("running" | "in_progress") => Some(Running),
+        Some("partial" | "incomplete") => Some(Incomplete),
+        Some("completed" | "success" | "succeeded") => Some(Completed),
+        _ => match v.as_u64()? {
+            200..=299 => Some(Completed),
+            400..=599 => Some(Failed),
+            _ => None,
+        },
+    }
+}
+
+fn status(a: &Activity) -> Status {
+    use Status::*;
+    let missing = a
+        .gaps
+        .iter()
+        .any(|g| matches!(g.as_str(), "missing result" | "missing call"))
+        || a.round.as_ref().is_some_and(|r| {
+            r.gaps.iter().any(|g| {
+                matches!(
+                    g.as_str(),
+                    "missing request_end"
+                        | "unconfirmed response boundary"
+                        | "response items unavailable"
+                )
+            })
+        });
+    // A delayed call record must not overwrite its result's outcome.
+    let result = |r: &&Observation| a.kind == Kind::Tool && r.event.ends_with("_output");
+    let results = own(a).rev().filter(result);
+    let others = own(a).rev().filter(|r| !result(r));
+    for r in results.chain(others) {
+        let get = |k: &str| r.native.get(k).and_then(outcome);
+        let states = [get("outcome"), get("status")];
+        if let Some(failure) = states
+            .into_iter()
+            .flatten()
+            .find(|s| matches!(s, Failed | Cancelled))
+        {
+            return failure;
+        }
+        let code = r.native.get("exit_code").and_then(Value::as_i64);
+        if a.kind == Kind::Command && code.is_some_and(|c| c != 0) {
+            return Failed;
+        }
+        if r.native.get("partial").and_then(Value::as_bool) == Some(true) || missing {
+            return Incomplete;
+        }
+        if let Some(status) = states.into_iter().flatten().next() {
+            if status == Completed
+                && a.kind == Kind::Tool
+                && !a.records.iter().any(|r| r.event.ends_with("_output"))
+            {
+                return Unknown;
+            }
+            return status;
+        }
+        if a.kind == Kind::Command && code == Some(0) {
+            return Completed;
+        }
+    }
+    if missing {
+        Incomplete
+    } else {
+        Unknown
+    }
+}

@@ -1,0 +1,3 @@
+- 2026-12-13 [G1]: Prior fidelity and presentation tasks remain awaiting evaluation. Exclude the existing changes to .gitignore, AGENTS.md, docs, app.rs, data.rs, shortcuts.rs and two untracked zip files. No remote is configured.
+- 2026-12-13 [G1]: Matched the reference using the earlier counts for completed turns, commands and reasoning. Structured execution chunks occur inside tool result text blocks. The reference lacks file changes, so also use a supplemental local capture.
+- 2026-12-13 [G1]: A result-first regression reproduced a late completed call hiding a partial result. Result observations now take precedence over calls. Raw shell stdout remains literal even when it resembles a JSON tool result.

@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-13 through imported session fidelity. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-13 through semantic activity normalization. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -41,6 +41,8 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 `src/metrics.rs` — background system sampling every five seconds; platform implementations for CPU, RAM, GPU, disk, and network. Unavailable readings remain optional.
 
 `src/session/` — public headless ingestion. `mod.rs` frames bytes and provides open snapshots and finalized imports. `gev.rs` and `codex.rs` reduce records into the shared model and projections in `model.rs`. Library tests replay `tests/fixtures/`.
+
+`src/session/semantic.rs` and `semantic/tools.rs` — [typed semantic views](docs/SEMANTIC-ACTIVITY.md) over the same session evidence. `Session::semantic` projects activities in observation order and `semantic_activity` reprojects one stable ID. Independent of the renderer and the inspector JSON format.
 
 `src/bin/inspect/main.rs` — thin JSON CLI for the [session library](docs/SESSION-IMPORT.md). No application state or rendering dependency.
 

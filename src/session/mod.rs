@@ -1,6 +1,7 @@
 mod codex;
 mod gev;
 mod model;
+pub mod semantic;
 #[cfg(test)]
 mod tests;
 pub use model::*;
