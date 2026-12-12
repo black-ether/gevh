@@ -778,7 +778,15 @@ impl App {
         self.kinds = kinds;
         self.session_tabs = session_tabs;
         self.closed_tabs = closed_tabs;
+        self.discard_pane_shells();
         Some(())
+    }
+
+    fn discard_pane_shells(&mut self) {
+        // A replacement creates new panes, even when their numeric IDs match the old ones.
+        // Shared shells remain available through the new tab lists.
+        self.shells.retain(|shell| shell.owner.is_none());
+        self.shell_scroll_drag = None;
     }
 
     pub fn layout_labels(&self) -> Vec<String> {
@@ -800,7 +808,9 @@ impl App {
             if let Some((_, saved)) = self.layout_presets.get(index - 4) {
                 let saved = saved.clone();
                 let presets = self.layout_presets.clone();
-                self.restore_layout(&saved);
+                if self.restore_layout(&saved).is_none() {
+                    return;
+                }
                 self.layout_presets = presets;
             }
         } else {
@@ -809,6 +819,7 @@ impl App {
             self.kinds.insert(0, pane::Kind::Wall);
             self.session_tabs.clear();
             self.closed_tabs.clear();
+            self.discard_pane_shells();
             match index {
                 1 | 2 => {
                     let dir = if index == 1 {
@@ -2213,6 +2224,69 @@ struct Drag {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn built_in_layout_replacement_releases_pane_shells_and_keeps_shared_shells() {
+        use pane::Kind;
+
+        let mut app = App::new();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let owner = app.layout.focus();
+        assert_eq!(app.kind(), Kind::Shell(0), "{}", app.status_msg);
+        app.try_open_shell(&crate::shell::executable()).unwrap();
+        app.set_kind(Kind::Detail);
+        assert!(app.tab_is_open(owner, Kind::Shell(0)));
+
+        app.choose_layout(0);
+        assert_eq!(app.shells.len(), 1);
+        assert!(app.tab_is_open(0, Kind::Shell(0)));
+        assert!(app.shells[0].owner.is_none());
+        assert!(!app.shells[0].exited());
+        app.set_kind(Kind::Shell(0));
+        app.close_focused_tab();
+        assert!(app.shells.is_empty());
+    }
+
+    #[test]
+    fn saved_layout_replacement_releases_shells_even_when_it_reuses_pane_ids() {
+        use pane::Kind;
+
+        let mut app = App::new();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let owner = app.layout.focus();
+        assert_eq!(app.kind(), Kind::Shell(0), "{}", app.status_msg);
+        let saved = app.current_layout_preferences();
+        app.layout_presets.push(("Split".to_owned(), saved.clone()));
+
+        app.choose_layout(4);
+        assert_eq!(app.layout.focus(), owner);
+        assert_eq!(app.current_layout_preferences(), saved);
+        assert_eq!(app.layout_presets.len(), 1);
+        assert!(app.shells.is_empty());
+        assert!(!app.tab_is_open(owner, Kind::Shell(0)));
+    }
+
+    #[test]
+    fn rejected_layout_replacement_preserves_pane_shells() {
+        use pane::Kind;
+
+        let mut app = App::new();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let owner = app.layout.focus();
+        assert_eq!(app.kind(), Kind::Shell(0), "{}", app.status_msg);
+        let saved = app.layout_preferences();
+
+        assert!(app.restore_layout(&format!("{saved}invalid\n")).is_none());
+        assert!(app
+            .restore_layout(&format!("{saved}\n[preset Bad]\ninvalid\n"))
+            .is_none());
+        assert_eq!(app.layout_preferences(), saved);
+        assert_eq!(app.layout.focus(), owner);
+        assert_eq!(app.kind(), Kind::Shell(0));
+        assert_eq!(app.shells.len(), 1);
+        assert_eq!(app.shells[0].owner, Some(owner));
+        assert!(!app.shells[0].exited());
+    }
 
     #[test]
     fn enter_accepts_quit_confirmation() {
