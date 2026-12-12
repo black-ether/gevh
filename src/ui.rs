@@ -48,7 +48,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .constraints([
             Constraint::Length(u16::from(app.show_top_bar)),
             Constraint::Min(6), // the BSP tree: wall pane + whatever was split off it
-            Constraint::Length(u16::from(!app.status_msg.is_empty())),
             Constraint::Length(u16::from(app.show_shortcut_hints)),
             Constraint::Length(u16::from(app.show_bottom_bar)),
         ])
@@ -96,18 +95,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             );
         }
     }
-    if !app.status_msg.is_empty() {
-        frame.render_widget(
-            Paragraph::new(trunc(&app.status_msg, usize::from(chunks[2].width)))
-                .style(Style::new().fg(palette.muted)),
-            chunks[2],
-        );
-    }
     if app.show_shortcut_hints {
-        draw_keys(frame, app, chunks[3]);
+        draw_keys(frame, app, chunks[2]);
     }
     if app.show_bottom_bar {
-        draw_bottom_bar(frame, app, chunks[4], &mut hits);
+        draw_bottom_bar(frame, app, chunks[3], &mut hits);
     }
     if app.settings_open {
         draw_settings(frame, app);
@@ -1746,30 +1738,28 @@ mod tests {
     use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
-    fn status_feedback_is_separate_from_bottom_controls_and_reclaims_its_row() {
+    fn actions_do_not_add_a_status_row_above_bottom_controls() {
+        use crossterm::event::KeyEvent;
         for width in [40, 80] {
             let mut app = App::new();
             let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            // A resize attempt without a split previously generated a status message.
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 8);
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            let original = app.hits.pane_rects[0].1;
-            app.status_msg = "Could not save layout: permission denied".into();
-            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let pane = app.hits.pane_rects[0].1;
+            assert_eq!(pane, Rect::new(0, 1, width, 9));
             let row = |terminal: &Terminal<TestBackend>, y| -> String {
                 (0..width)
                     .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                     .collect()
             };
-            assert!(row(&terminal, 9).starts_with("Could not save layout:"));
+            assert!(row(&terminal, 10).contains("Settings"));
             assert!(row(&terminal, 11).contains("Ollama"));
-            assert!(!row(&terminal, 11).contains("Could not"));
-            assert_eq!(app.hits.pane_rects[0].1.height, original.height - 1);
+            assert!(!terminal.backend().to_string().contains("nothing to resize"));
             app.show_bottom_bar = false;
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            assert!(row(&terminal, 10).starts_with("Could not save layout:"));
-            app.status_msg.clear();
-            app.show_bottom_bar = true;
-            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            assert_eq!(app.hits.pane_rects[0].1, original);
+            assert_eq!(app.hits.pane_rects[0].1.height, 10);
+            assert!(app.hits.bottom_buttons.is_empty());
         }
     }
 

@@ -366,8 +366,8 @@ open it:
    tiles, so the click target is exactly the text on screen.
 2. **`o`** with the event selected.
 
-Both call the OS opener (`cmd /C start`, `open`, `xdg-open`) with a proper `file://` URL, and the
-result appears in the status line (`opening file://…` or the error).
+Both call the OS opener (`cmd /C start`, `open`, `xdg-open`) with a proper `file://` URL.
+Opening is best effort, without a status line.
 
 **OSC 8 caveat, and why it is emitted after the frame.** ratatui 0.30 filters control characters
 out of the cell buffer (`set_stringn` drops anything matching `char::is_control`), so a raw

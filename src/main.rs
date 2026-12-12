@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
 
     // Real files so the detail pane's file:// link has somewhere to go.
-    let workspace = seed_workspace();
+    seed_workspace();
     let mut app = App::new();
     let preferences = preferences_path();
     let shortcut_preferences = preferences
@@ -70,11 +70,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.restore_appearance(&saved);
     }
     app.osc8 = !no_osc8;
-    app.status_msg = format!("demo files in {}", workspace.display());
     if let Some(path) = &shortcut_preferences {
-        match load_or_create_preferences(path, &app.shortcuts.preferences()) {
-            Ok(saved) => app.shortcuts.restore_preferences(&saved),
-            Err(error) => app.status_msg = format!("Could not load shortcuts: {error}"),
+        if let Ok(saved) = load_or_create_preferences(path, &app.shortcuts.preferences()) {
+            app.shortcuts.restore_preferences(&saved);
         }
     }
     if stress {
@@ -87,13 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.open_prompt_workspace();
     }
     if let Some(path) = &layout_preferences {
-        match load_or_create_preferences(path, &app.layout_preferences()) {
-            Ok(saved) => {
-                if app.restore_layout(&saved).is_none() {
-                    app.status_msg = "Invalid layout.conf; using the default layout".to_owned();
-                }
-            }
-            Err(error) => app.status_msg = format!("Could not load layout: {error}"),
+        if let Ok(saved) = load_or_create_preferences(path, &app.layout_preferences()) {
+            app.restore_layout(&saved);
         }
     }
 
@@ -189,13 +182,10 @@ where
             dirty = false;
             if let Some(text) = app.take_selection_copy() {
                 use crossterm::clipboard::CopyToClipboard;
-                if let Err(error) = crossterm::execute!(
+                let _ = crossterm::execute!(
                     terminal.backend_mut(),
                     CopyToClipboard::to_clipboard_from(text)
-                ) {
-                    app.status_msg = format!("Could not send clipboard copy: {error}");
-                    dirty = true;
-                }
+                );
             }
             // ratatui strips escape sequences from cells. Attach the hyperlink after drawing.
             if app.osc8 {
@@ -252,17 +242,13 @@ where
                     if let (Some(before), Some(path)) = (before, preferences) {
                         let after = app.appearance_preferences();
                         if before != after {
-                            if let Err(error) = save_preferences(path, &after) {
-                                app.status_msg = format!("Could not save appearance: {error}");
-                            }
+                            let _ = save_preferences(path, &after);
                         }
                     }
                     if let Some((path, before)) = shortcuts_before {
                         let after = app.shortcuts.preferences();
                         if before != after {
-                            if let Err(error) = save_preferences(path, &after) {
-                                app.status_msg = format!("Could not save shortcuts: {error}");
-                            }
+                            let _ = save_preferences(path, &after);
                         }
                     }
                     dirty = true;
@@ -290,11 +276,8 @@ where
                 (check_layout, layout_preferences, &mut saved_layout)
             {
                 let current = app.layout_preferences();
-                if current != *saved {
-                    match save_preferences(path, &current) {
-                        Ok(()) => *saved = current,
-                        Err(error) => app.status_msg = format!("Could not save layout: {error}"),
-                    }
+                if current != *saved && save_preferences(path, &current).is_ok() {
+                    *saved = current;
                 }
             }
             let _ = io::stdout().flush();

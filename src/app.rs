@@ -365,8 +365,6 @@ pub struct App {
 
     last_tick: Instant,
     pub system_metrics: crate::metrics::Metrics,
-    /// Transient message shown in the status line (e.g. the result of opening a link).
-    pub status_msg: String,
     // IDs increase monotonically, so key order is tab creation order.
     pub shells: BTreeMap<ShellId, crate::pty::PtyTab>,
     next_shell_id: u64,
@@ -439,7 +437,6 @@ impl App {
             flow: Flow::default(),
             last_tick: Instant::now(),
             system_metrics: crate::metrics::Metrics::default(),
-            status_msg: String::new(),
             osc8: true,
             pointer: None,
             spinner_phase: 0,
@@ -1222,7 +1219,6 @@ impl App {
                         } else {
                             self.layout_presets.push((name.to_owned(), saved));
                         }
-                        self.status_msg = format!("Saved layout: {name}");
                         return;
                     }
                 }
@@ -1443,8 +1439,6 @@ impl App {
                 if let Some(ev) = event {
                     if let Some(f) = ev.file.clone() {
                         self.open_path(&f.display().to_string());
-                    } else {
-                        self.status_msg = "this event has no file".to_string();
                     }
                 }
             }
@@ -1618,13 +1612,9 @@ impl App {
 
     /// Grows or shrinks the focused pane by 2% along the axis of the split that encloses it.
     fn nudge_focused(&mut self, sign: i32) {
-        let before = self.layout.ratio_of_focused();
         // Work out the axis from the enclosing split, so one key pair serves both directions.
         let dir = self.layout.focused_axis();
         self.layout.nudge(dir, 0.02 * sign as f32);
-        if self.layout.ratio_of_focused() == before {
-            self.status_msg = "nothing to resize: split the pane first".to_string();
-        }
     }
 
     /// Splits the focused pane and opens a single real shell in the new pane.
@@ -1640,24 +1630,13 @@ impl App {
             // Ignore the previous pointer location until the next mouse event so the new
             // pane keeps keyboard focus after a keyboard-driven split.
             self.pointer = None;
-            self.status_msg = match dir {
-                crate::bsp::Dir::Horizontal => {
-                    "Vertical split (drag the line to resize)".to_string()
-                }
-                crate::bsp::Dir::Vertical => {
-                    "Horizontal split (drag the line to resize)".to_string()
-                }
-            };
             match self.spawn_shell(&crate::shell::executable()) {
                 Ok(mut shell) => {
                     shell.owner = Some(id);
                     let shell_id = self.insert_shell(shell);
                     self.set_kind_in(id, Kind::Shell(shell_id));
                 }
-                Err(error) => {
-                    self.set_kind_in(id, Kind::Detail);
-                    self.status_msg = format!("could not open shell: {error}");
-                }
+                Err(_) => self.set_kind_in(id, Kind::Detail),
             }
         }
     }
@@ -2274,7 +2253,7 @@ impl App {
     #[cfg(test)]
     fn focused_shell_id(&self) -> ShellId {
         let pane::Kind::Shell(shell_id) = self.kind() else {
-            panic!("expected a shell in the focused pane: {}", self.status_msg);
+            panic!("expected a shell in the focused pane");
         };
         assert!(self.shells.contains_key(&shell_id));
         shell_id
@@ -2285,14 +2264,11 @@ impl App {
     }
 
     fn open_shell_with(&mut self, shell: &std::path::Path) {
-        if let Err(e) = self.try_open_shell(shell) {
-            self.status_msg = format!("could not open shell: {e}");
-        }
+        let _ = self.try_open_shell(shell);
     }
 
     fn try_open_shell(&mut self, shell: &std::path::Path) -> std::io::Result<()> {
         let tab = self.spawn_shell(shell)?;
-        self.status_msg = format!("opened {}", tab.title());
         let shell_id = self.insert_shell(tab);
         self.set_kind(pane::Kind::Shell(shell_id));
         Ok(())
@@ -2354,8 +2330,7 @@ impl App {
             .map(|(id, _)| *id)
     }
 
-    /// Opens a `file://` URL (or path) with the platform opener. Best effort: the result is shown
-    /// in the status line, and a failure is not fatal.
+    /// Opens a `file://` URL (or path) with the platform opener on a best-effort basis.
     pub fn open_path(&mut self, target: &str) {
         let url = if target.starts_with("file://") {
             target.to_string()
@@ -2363,17 +2338,13 @@ impl App {
             format!("file://{}", target)
         };
         #[cfg(target_os = "windows")]
-        let launched = std::process::Command::new("cmd")
+        let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", &url])
             .spawn();
         #[cfg(target_os = "macos")]
-        let launched = std::process::Command::new("open").arg(&url).spawn();
+        let _ = std::process::Command::new("open").arg(&url).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]
-        let launched = std::process::Command::new("xdg-open").arg(&url).spawn();
-        self.status_msg = match launched {
-            Ok(_) => format!("opening {url}"),
-            Err(e) => format!("could not open {url}: {e}"),
-        };
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
     }
 
     /// Rows above the viewport in the wall, used by the draw pass.
