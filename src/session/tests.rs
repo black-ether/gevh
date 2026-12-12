@@ -176,3 +176,54 @@ fn claude_logical_message_delta() {
     assert_eq!(items[2]["occurrence"]["evidence"], "Unavailable");
     assert!(items[2]["content"].is_null());
 }
+
+#[test]
+fn byte_replay_matches_offline() {
+    for (adapter, file) in [
+        ("gev", "gev/direct/events.jsonl"),
+        ("gev", "gev/need/events.jsonl"),
+        ("gev", "broken.jsonl"),
+        ("codex", "codex.jsonl"),
+        ("codex", "window.jsonl"),
+    ] {
+        let path = Path::new("tests/fixtures").join(file);
+        let mut reader = Ingestor::new(adapter, &path).unwrap();
+        for b in std::fs::read(&path).unwrap() {
+            reader.push(&[b]);
+        }
+        let got = reader.finish();
+        let expected = import(adapter, &path).unwrap();
+        assert_eq!(got.content, expected.content);
+        assert_eq!(
+            serde_json::to_value(got).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+}
+
+#[test]
+fn open_stream_waits_for_delimiter_or_finish() {
+    let mut reader = Ingestor::new("gev", Path::new("tests/fixtures/broken.jsonl")).unwrap();
+    for b in r#"{"kind":"request_start","request_id":"字"}"#.bytes() {
+        reader.push(&[b]);
+        assert!(reader.snapshot().activities.is_empty());
+    }
+    reader.push(b"\r\ninvalid\n{");
+    reader.push(b"");
+    let s = reader.snapshot();
+    assert_eq!(s.activities[0].records[0].native["request_id"], "字");
+    assert!(!s
+        .context(1)
+        .unwrap()
+        .gaps
+        .contains(&"missing request_end".into()));
+    assert_eq!(s.diagnostics.len(), 1);
+    assert_eq!(s.diagnostics[0].0, 2);
+    let s = reader.finish();
+    assert_eq!(s.diagnostics[1].0, 3);
+    assert!(s
+        .context(1)
+        .unwrap()
+        .gaps
+        .contains(&"missing request_end".into()));
+}

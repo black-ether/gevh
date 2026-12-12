@@ -1,0 +1,1 @@
+- 2026-12-13 [G1]: Existing unrelated working tree edits excluded. No remote configured.
