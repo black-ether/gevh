@@ -94,8 +94,103 @@ fn occurrence(lines: &mut Vec<String>, s: &Session, label: &str, o: &Occurrence)
     }
 }
 
+fn timestamp(raw: &str) -> String {
+    let Some(t) = raw.parse::<i64>().ok().and_then(|ms| {
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+    }) else {
+        return raw.to_owned();
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} UTC",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.millisecond()
+    )
+}
+
+fn elapsed(ms: u128) -> String {
+    match ms {
+        0..=999 => format!("{ms} ms"),
+        1000..=59999 => format!("{}.{:03} s", ms / 1000, ms % 1000),
+        _ => format!("{} min {}.{:03} s", ms / 60000, ms / 1000 % 60, ms % 1000),
+    }
+}
+
+fn duration(record: &crate::session::Observation) -> Option<String> {
+    if let Some(ms) = record.duration_ms {
+        return Some(elapsed(ms.into()));
+    }
+    let d = record.native.get("duration")?;
+    let secs = u128::from(d["secs"].as_u64()?);
+    let nanos = d["nanos"].as_u64()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    if secs == 0 && (1..1_000_000).contains(&nanos) {
+        return Some("<1 ms".into());
+    }
+    Some(elapsed(secs * 1000 + u128::from(nanos / 1_000_000)))
+}
+
 pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<String> {
-    let mut lines = vec![format!("ID {}", a.id)];
+    let mut lines = Vec::new();
+    for o in &a.details {
+        let label = if o.role.ends_with("_output") || o.role == "result" {
+            "Output"
+        } else {
+            "Input"
+        };
+        occurrence(&mut lines, s, label, o);
+    }
+    if let Some(round) = &a.round {
+        for o in &round.outputs {
+            occurrence(&mut lines, s, "Output", o)
+        }
+    }
+    for r in &a.records {
+        if let Some(code) = r.native.get("exit_code").filter(|v| !v.is_null()) {
+            lines.push(format!("Exit code {code}"))
+        }
+        let time = r
+            .observed_at
+            .as_deref()
+            .map(timestamp)
+            .unwrap_or_else(|| "unknown".into());
+        let duration = duration(r).unwrap_or_else(|| "unknown".into());
+        lines.push(format!("{} · {time} · duration {duration}", r.event));
+        for key in ["started_at_ms", "completed_at_ms"] {
+            if let Some(ms) = r.native.get(key).and_then(|v| v.as_i64()) {
+                lines.push(format!(
+                    "{} {}",
+                    if key == "started_at_ms" {
+                        "Started"
+                    } else {
+                        "Completed"
+                    },
+                    timestamp(&ms.to_string())
+                ));
+            }
+        }
+    }
+    let usage = a.round.as_ref().and_then(|r| r.usage.as_ref());
+    lines.push(usage.map_or_else(
+        || "Tokens: unknown for this activity".into(),
+        |v| format!("Round tokens: {v}"),
+    ));
+    for gap in a.gaps.iter().chain(a.round.iter().flat_map(|r| &r.gaps)) {
+        lines.push(format!("Gap: {gap}"));
+    }
+    if let Some(round) = &a.round {
+        for o in &round.inputs {
+            occurrence(&mut lines, s, "Input", o)
+        }
+    }
+    lines.push("Metadata".into());
+    lines.push(format!("Activity ID {}", a.id));
     if let Some(turn) = &a.turn {
         lines.push(format!("Turn {turn}"))
     }
@@ -110,7 +205,11 @@ pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<String> {
                 .filter(|x| x.round.is_some())
                 .count()
                 + 1;
-            lines.push(format!("Model round {number} · {}", item.id));
+            if item.id == a.id {
+                lines.push(format!("Model round {number}"));
+            } else {
+                lines.push(format!("Model round {number} · {}", item.id));
+            }
             if let Some(response) = &round.response_id {
                 lines.push(format!("Response {response}"))
             }
@@ -122,24 +221,16 @@ pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<String> {
             .find_map(parent)
             .and_then(|(id, _)| s.resolve(id));
     }
-    let usage = a.round.as_ref().and_then(|r| r.usage.as_ref());
-    lines.push(usage.map_or_else(
-        || "Tokens: unknown for this activity".into(),
-        |v| format!("Round tokens: {v}"),
-    ));
     for r in &a.records {
-        let time = r.observed_at.as_deref().unwrap_or("unknown");
-        let duration = r
-            .duration_ms
-            .map(|ms| format!("{ms} ms"))
-            .or_else(|| r.native.get("duration").map(ToString::to_string))
-            .unwrap_or_else(|| "unknown".into());
-        lines.push(format!(
-            "Recorded · line {} · {} · {time} · duration {duration}",
-            r.line, r.event
-        ));
+        lines.push(format!("Recorded · line {} · {}", r.line, r.event));
+        if let Some(raw) = &r.observed_at {
+            lines.push(format!("  observed_at = {raw}"))
+        }
+        if let Some(ms) = r.duration_ms {
+            lines.push(format!("  duration_ms = {ms}"))
+        }
         for (key, value) in &r.native {
-            if key != "duration" && !value.is_null() {
+            if !value.is_null() {
                 lines.push(format!("  {key} = {value}"))
             }
         }
@@ -161,25 +252,6 @@ pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<String> {
             }
         }
     }
-    for gap in a.gaps.iter().chain(a.round.iter().flat_map(|r| &r.gaps)) {
-        lines.push(format!("Gap: {gap}"));
-    }
-    for o in &a.details {
-        let label = if o.role.ends_with("_output") || o.role == "result" {
-            "Output"
-        } else {
-            "Input"
-        };
-        occurrence(&mut lines, s, label, o);
-    }
-    if let Some(round) = &a.round {
-        for o in &round.outputs {
-            occurrence(&mut lines, s, "Output", o)
-        }
-        for o in &round.inputs {
-            occurrence(&mut lines, s, "Input", o)
-        }
-    }
     for (line, msg) in &s.diagnostics {
         lines.push(format!("Session diagnostic · line {line}: {msg}"))
     }
@@ -194,6 +266,30 @@ pub(crate) fn detail(s: &Session, a: &Activity) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn content_and_readable_times_precede_raw_metadata() {
+        let mut s = import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        let tool = s
+            .activities
+            .iter_mut()
+            .find(|a| a.kind == Kind::Tool)
+            .unwrap();
+        tool.records[0].observed_at = Some("1797076103295".into());
+        tool.records[0].duration_ms = Some(62340);
+        let a = s.execution().find(|a| a.kind == Kind::Tool).unwrap();
+        let text = detail(&s, a).join("\n");
+        assert!(text.find("sample output 24").unwrap() < text.find(&a.id).unwrap());
+        assert!(
+            text.contains("1 min 2.340 s")
+                && text.contains("2026-12-12 11:48:23.295 UTC")
+                && text.contains("1797076103295"),
+            "{text}"
+        );
+        let command = s.execution().find(|a| a.kind == Kind::Command).unwrap();
+        let text = detail(&s, command).join("\n");
+        assert!(text.contains("2.052 s") && text.contains("1797076103295"));
+    }
+
     use super::*;
     use crate::session::import;
     use std::path::Path;

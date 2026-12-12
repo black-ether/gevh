@@ -826,8 +826,9 @@ impl App {
         output.push('\n');
         for pane in self.layout.panes(ratatui::layout::Rect::default()) {
             let id = pane.id;
+            // A read-only fallback must not replace the user's demo tab on resize.
             let active = self
-                .kind_in(id)
+                .configured_kind(id)
                 .config_name()
                 .or_else(|| self.open_tabs(id).find_map(pane::Kind::config_name))
                 .unwrap_or_else(|| "detail".to_owned());
@@ -844,7 +845,7 @@ impl App {
                 pane::Kind::System,
             ]
             .into_iter()
-            .filter(|&kind| !self.tab_is_open(id, kind))
+            .filter(|&kind| self.closed_tabs.contains(&(id, kind)))
             .filter_map(pane::Kind::config_name)
             .filter(|name| name != &active)
             .collect::<Vec<_>>()
@@ -888,9 +889,6 @@ impl App {
             let mut fields = line.split('|');
             let id = fields.next()?.parse().ok()?;
             let active = pane::Kind::from_config(fields.next()?)?;
-            if !self.supports_tab(active) {
-                return None;
-            }
             let extra = fields
                 .next()?
                 .split(',')
@@ -1215,10 +1213,15 @@ impl App {
                 KeyCode::Esc => self.bottom_menu = None,
                 KeyCode::Up => self.bottom_menu = Some((field, selected.saturating_sub(1))),
                 KeyCode::Down => {
-                    self.bottom_menu = Some((field, (selected + 1).min(field.options().len() - 1)));
+                    self.bottom_menu = Some((
+                        field,
+                        (selected + 1).min(self.bottom_options(field).len() - 1),
+                    ));
                 }
                 KeyCode::Enter => {
-                    self.bottom_values[field as usize] = selected;
+                    if self.imported.is_none() {
+                        self.bottom_values[field as usize] = selected;
+                    }
                     self.bottom_menu = None;
                 }
                 _ => {}
@@ -1604,6 +1607,14 @@ impl App {
             .any(|tab| tab != self.kind())
     }
 
+    pub(crate) fn bottom_options(&self, field: BottomField) -> &'static [&'static str] {
+        if self.imported.is_some() {
+            &["Read only"]
+        } else {
+            field.options()
+        }
+    }
+
     fn supports_tab(&self, kind: pane::Kind) -> bool {
         self.imported.is_none() || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
     }
@@ -1615,15 +1626,14 @@ impl App {
                     && !self.closed_tabs.contains(&(id, kind))
             });
         }
-        self.supports_tab(kind) && !self.closed_tabs.contains(&(id, kind))
+        self.supports_tab(kind)
+            && (!self.closed_tabs.contains(&(id, kind))
+                || (!self.supports_tab(self.configured_kind(id)) && self.kind_in(id) == kind))
     }
 
     /// The focused pane's kind, defaulting to detail for a pane that has not been told otherwise.
     pub fn kind(&self) -> pane::Kind {
-        self.kinds
-            .get(&self.layout.focus())
-            .copied()
-            .unwrap_or(pane::Kind::Detail)
+        self.kind_in(self.layout.focus())
     }
 
     pub fn extra_session_tabs(&self, id: crate::bsp::PaneId) -> &[usize] {
@@ -1643,6 +1653,17 @@ impl App {
 
     /// The kind shown in a specific pane.
     pub fn kind_in(&self, id: crate::bsp::PaneId) -> pane::Kind {
+        let active = self.configured_kind(id);
+        if self.supports_tab(active) {
+            active
+        } else if !self.closed_tabs.contains(&(id, pane::Kind::Detail)) {
+            pane::Kind::Detail
+        } else {
+            pane::Kind::Wall
+        }
+    }
+
+    fn configured_kind(&self, id: crate::bsp::PaneId) -> pane::Kind {
         self.kinds.get(&id).copied().unwrap_or(pane::Kind::Detail)
     }
 
@@ -1920,7 +1941,8 @@ impl App {
         if let Some((field, _)) = self.bottom_menu {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 if let Some(rect) = self.hits.bottom_popup.filter(|rect| rect.contains(point)) {
-                    if m.row > rect.y
+                    if self.imported.is_none()
+                        && m.row > rect.y
                         && m.row < rect.bottom() - 1
                         && m.column > rect.x
                         && m.column < rect.right() - 1
@@ -2515,6 +2537,29 @@ struct Drag {
 
 #[cfg(test)]
 mod layout_tests {
+    #[test]
+    fn imported_layout_keeps_demo_tabs_and_presets_across_resize() {
+        use pane::Kind;
+        let mut demo = App::new();
+        demo.open_prompt_workspace();
+        let preset = demo.layout_preferences();
+        demo.layout_presets.push(("demo".into(), preset));
+        let saved = demo.layout_preferences();
+        let mut imported = App::from_session(crate::session::Session::default());
+        imported.restore_layout(&saved).unwrap();
+        assert_eq!(imported.layout_preferences(), saved);
+        assert_eq!(imported.kind_in(1), Kind::Detail);
+        assert_eq!(imported.kind_in(2), Kind::Detail);
+        assert!(!imported.tab_is_open(2, Kind::System));
+        imported.nudge_focused(1);
+        let changed = imported.layout_preferences();
+        assert_ne!(changed, saved);
+        demo.restore_layout(&changed).unwrap();
+        assert_eq!(demo.kind_in(1), Kind::Answer);
+        assert_eq!(demo.kind_in(2), Kind::System);
+        assert_eq!(demo.layout_preferences(), changed);
+    }
+
     use super::*;
 
     #[test]
@@ -3019,14 +3064,19 @@ mod viewport_tests {
         app.pointer = None;
         key(&mut app, KeyCode::Enter);
         frame(&mut app, &mut terminal);
-        let id = app.imported.as_ref().unwrap().activities[i].id.clone();
-        assert!(body_text(&app, &terminal, 0).contains(&id[..18]));
+        let session = app.imported.as_ref().unwrap();
+        let id = session.activities[i].id.clone();
+        assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
+        assert!(crate::execution::detail(session, &session.activities[i])
+            .join("\n")
+            .contains(&id));
         key(&mut app, KeyCode::Char('p'));
         app.sel = Some(3);
         app.imported.as_mut().unwrap().activities.swap(i, 4);
         frame(&mut app, &mut terminal);
         assert_eq!(app.detail_event_index(0), Some(4));
-        assert!(body_text(&app, &terminal, 0).contains(&id[..18]));
+        assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
+        assert_eq!(app.imported.as_ref().unwrap().activities[4].id, id);
         key(&mut app, KeyCode::Char('p'));
         assert_eq!(app.detail_event_index(0), Some(3));
         assert!(app.hits.file_links.is_empty());

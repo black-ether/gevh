@@ -19,7 +19,7 @@
 
 - First implementation — Headless gev and Codex import, Execution and round Context implemented. [Contract, fixtures and Windows verification](docs/SESSION-IMPORT.md). Accepted for the documented offline fixtures only. Live observation remains open.
 - Incremental ingestion — Accepted after focused verification of stable IDs, delayed correlation and replay in `gevh::session`. See the [append contract](docs/SESSION-IMPORT.md#append-api).
-- Real-data Execution wall — Implemented for explicit local snapshots. One brick per normalized activity in observed order. Detail follows selection or pins by full activity ID. Missing timing and usage stay unknown. Commands retain their own outcomes. Imported sessions save layouts separately and omit demo prompts and selectors.
+- Real-data Execution wall — Implemented for explicit local snapshots. One brick per normalized activity in observed order. Detail follows selection or pins by full activity ID. Missing timing and usage stay unknown. Commands retain their own outcomes. Both modes share `layout.conf` and preserve the Detail toolbar and bottom selectors. Imported dropdowns are read-only. A valid `execution-layout.conf` seeds a missing shared layout and remains untouched. Imported Detail shows content and results first, with UTC epoch times and full identifiers in metadata.
 - Deferred — Interactive Context inspection, filesystem monitoring, Claude reader, profile and session discovery and runtime control.
 
 ## Trying the Execution wall

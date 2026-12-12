@@ -148,13 +148,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shortcut_preferences = preferences
         .as_ref()
         .map(|path| path.with_file_name("shortcuts.conf"));
-    let layout_preferences = preferences.as_ref().map(|path| {
-        path.with_file_name(if imported {
-            "execution-layout.conf"
-        } else {
-            "layout.conf"
-        })
-    });
+    let layout_preferences = preferences
+        .as_ref()
+        .map(|path| path.with_file_name("layout.conf"));
     if let Some(saved) = preferences.as_ref().and_then(|path| {
         std::fs::read_to_string(path)
             .or_else(|error| {
@@ -187,9 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.open_prompt_workspace();
     }
     if let Some(path) = &layout_preferences {
-        if let Ok(saved) = load_or_create_preferences(path, &app.layout_preferences()) {
-            app.restore_layout(&saved);
-        }
+        restore_workspace(&mut app, path);
     }
 
     let res = run(
@@ -203,6 +197,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::restore();
     res
+}
+
+fn restore_workspace(app: &mut App, path: &std::path::Path) {
+    // Prefer the shared workspace. Never overwrite or remove the old imported file.
+    if matches!(path.try_exists(), Ok(false)) {
+        if let Ok(legacy) = std::fs::read_to_string(path.with_file_name("execution-layout.conf")) {
+            // The old imported writer always marked both demo-only tabs closed.
+            let normalized = legacy
+                .replace("\r\n", "\n")
+                .replace("|answer,system\n", "|\n")
+                .replace(",answer,system\n", "\n");
+            app.restore_layout(&normalized);
+        }
+    }
+    if let Ok(saved) = load_or_create_preferences(path, &app.layout_preferences()) {
+        app.restore_layout(&saved);
+    }
 }
 
 fn load_or_create_preferences(path: &std::path::Path, defaults: &str) -> io::Result<String> {
@@ -226,6 +237,32 @@ fn load_or_create_preferences(path: &std::path::Path, defaults: &str) -> io::Res
         }
         result => result,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_layout_only_seeds_a_missing_shared_workspace() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("gevh-layout-upgrade-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("layout.conf");
+    let legacy = dir.join("execution-layout.conf");
+    let mut app = App::from_session(gevh::session::Session::default());
+    app.open_prompt_workspace();
+    let expected = app.layout_preferences();
+    let old = expected.replace("||\n", "||answer,system\n");
+    std::fs::write(&legacy, &old)?;
+    let mut demo = App::new();
+    restore_workspace(&mut demo, &path);
+    assert_eq!(demo.layout_preferences(), expected);
+    assert_eq!(std::fs::read_to_string(&path)?, expected);
+    let shared = App::new().layout_preferences();
+    std::fs::write(&path, &shared)?;
+    restore_workspace(&mut app, &path);
+    assert_eq!(app.layout_preferences(), shared);
+    assert_eq!(std::fs::read_to_string(&legacy)?, old);
+    std::fs::remove_file(path)?;
+    std::fs::remove_file(legacy)?;
+    std::fs::remove_dir(dir)
 }
 
 #[cfg(test)]

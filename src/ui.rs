@@ -1383,21 +1383,13 @@ fn draw_detail_tab(
     if event_index.is_some() {
         hits.detail_pin_buttons.push((pane, button));
     }
-    let actions = if app.imported.is_some() {
-        Line::from(if pinned {
-            " Pinned · Execution"
-        } else {
-            " Follow · Execution"
-        })
-    } else {
-        Line::from(vec![
-            Span::styled(" Edit ", placeholder_style),
-            Span::raw(" "),
-            Span::styled(" Clean ", placeholder_style),
-            Span::raw(" "),
-            Span::styled(" Restore ", placeholder_style),
-        ])
-    };
+    let actions = Line::from(vec![
+        Span::styled(" Edit ", placeholder_style),
+        Span::raw(" "),
+        Span::styled(" Clean ", placeholder_style),
+        Span::raw(" "),
+        Span::styled(" Restore ", placeholder_style),
+    ]);
     f.render_widget(
         Paragraph::new(actions),
         Rect::new(body.x, body.y, body.width - pin_width, 1),
@@ -1715,30 +1707,39 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         area,
     );
     let mut x = area.x + glyphs.len() as u16;
-    if let Some(s) = &app.imported {
-        let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
-        let position = app.sel.map_or(0, |i| i + 1);
-        let label = format!(
-            " {adapter} · Execution · {position}/{} · read only · {} diagnostics",
-            app.arrived,
-            s.diagnostics.len()
-        );
-        f.render_widget(
-            Paragraph::new(label).style(Style::new().fg(palette.muted)),
-            Rect::new(x, area.y, area.right().saturating_sub(x), 1),
-        );
-        return;
-    }
-    for (field, label) in [
-        (BottomField::Provider, "Provider"),
-        (BottomField::Model, "Model"),
-        (BottomField::Profile, "Profile"),
+    let position = app
+        .imported
+        .as_ref()
+        .map(|_| format!("{}/{}", app.sel.map_or(0, |i| i + 1), app.arrived));
+    let available = area
+        .right()
+        .saturating_sub(x)
+        .saturating_sub(position.as_ref().map_or(0, |p| p.len() as u16));
+    for (field, label, short, tiny) in [
+        (BottomField::Provider, "Provider", "Prv", "P"),
+        (BottomField::Model, "Model", "Mdl", "M"),
+        (BottomField::Profile, "Profile", "Prf", "Pf"),
     ] {
-        let value = field.options()[app.bottom_values[field as usize]];
-        let text = if area.width >= 60 {
-            format!(" {label}: {value} ▾ ")
+        let text = if let Some(status) = &position {
+            let text = match available {
+                47.. => format!(" {label}: -- ▾ "),
+                35.. => format!(" {label} ▾ "),
+                24.. => format!(" {short} ▾ "),
+                _ => format!("{tiny}▾"),
+            };
+            if x.saturating_add(text.width() as u16)
+                >= area.right().saturating_sub(status.len() as u16)
+            {
+                break;
+            }
+            text
         } else {
-            format!(" {value} ▾ ")
+            let value = field.options()[app.bottom_values[field as usize]];
+            if area.width >= 60 {
+                format!(" {label}: {value} ▾ ")
+            } else {
+                format!(" {value} ▾ ")
+            }
         };
         let rect = Rect::new(
             x,
@@ -1750,6 +1751,28 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         hits.bottom_buttons.push((field, rect));
         x = rect.right() + 1;
     }
+    if let (Some(s), Some(position)) = (&app.imported, position) {
+        let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
+        let count = s.diagnostics.len();
+        let free = area.right().saturating_sub(x);
+        let labels = [
+            format!("{adapter} · Execution · {position} · read only · {count} diagnostics"),
+            format!("{adapter} · {position} · {count} diag"),
+            format!("{adapter} {position}"),
+            position,
+        ];
+        if let Some(label) = labels
+            .iter()
+            .find(|label| label.width() <= usize::from(free))
+        {
+            f.render_widget(
+                Paragraph::new(label.as_str())
+                    .right_aligned()
+                    .style(Style::new().fg(palette.muted)),
+                Rect::new(x, area.y, free, 1),
+            );
+        }
+    }
     if let Some((field, selected)) = app.bottom_menu {
         let Some((_, anchor)) = hits
             .bottom_buttons
@@ -1758,7 +1781,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         else {
             return;
         };
-        let options = field.options();
+        let options = app.bottom_options(field);
         let width = 12;
         let height = options.len() as u16 + 2;
         let popup = Rect::new(
@@ -1812,6 +1835,48 @@ fn trunc(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_workspace_retains_controls_and_status() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let s = crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+            .unwrap();
+        let mut app = App::from_session(s);
+        app.open_prompt_workspace();
+        for width in [120, 80, 60, 40, 24, 12] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let row: String = (0..width)
+                .map(|x| terminal.backend().buffer()[(x, 17)].symbol())
+                .collect();
+            assert!(!row.contains("Ollama") && !row.contains("p1"));
+            if width >= 40 {
+                assert_eq!(app.hits.bottom_buttons.len(), 3);
+                assert!(row.contains("1/147"), "{row}");
+            }
+            if width >= 60 {
+                for name in ["Provider", "Model", "Profile"] {
+                    assert!(row.contains(name), "{row}")
+                }
+            }
+            if width == 120 {
+                assert!(row.trim_end().ends_with("0 diagnostics"), "{row}");
+                let screen = terminal.backend().to_string();
+                for name in ["Edit", "Clean", "Restore"] {
+                    assert!(screen.contains(name))
+                }
+                assert!(!screen.contains("Follow · Execution"));
+                app.bottom_menu = Some((crate::app::BottomField::Provider, 0));
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                assert!(terminal.backend().to_string().contains("Read only"));
+                for code in [KeyCode::Down, KeyCode::Enter] {
+                    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 8)
+                }
+                assert_eq!(app.bottom_values, [0; 3]);
+                assert_eq!(app.sel, Some(0));
+            }
+        }
+    }
+
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 

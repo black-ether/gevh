@@ -2,8 +2,8 @@
 id: execution-wall
 status: awaiting-evaluation
 base: e8a439d
-revision: 1
-requests: [R1]
+revision: 2
+requests: [R1, R2]
 evaluation: pending
 related: [session-ingestion]
 ---
@@ -13,7 +13,7 @@ related: [session-ingestion]
 Scope: Explicit local imports in the interactive Execution wall and Detail.
 Out of scope: Context UI, discovery, live updates and runtime control.
 Assumptions: One immutable finalized session per invocation.
-Done when: Both fixtures navigate with accurate identities, outcomes, evidence and inert content, demo and workspace behavior remain available and Windows checks pass.
+Done when: Both fixtures navigate with accurate identities, outcomes, evidence and inert content, both sources preserve the workspace layout and controls and Windows checks pass.
 
 # Plan
 
@@ -25,10 +25,15 @@ Done when: Both fixtures navigate with accurate identities, outcomes, evidence a
   - [x] S2: Exercise both adapters, selection, pinning, navigation, layout and shell compatibility.
   - [x] S3: Verify Windows targets, release build and documentation.
 
+- [x] G3 (R2): Restore workspace compatibility and improve imported Detail | tests: gevh 103 pass (local)
+  - [x] S1: Reproduce layout divergence and test shared preferences and safe legacy fallback.
+  - [x] S2: Restore toolbar and dropdowns and prioritize readable content over raw metadata.
+  - [x] S3: Verify interactive relaunch, regression tests, formatting, lint and release build.
+
 # Close-out
 
-Outcome: Done-when met locally. Independent evaluation pending.
-Verified: Windows gevh 100 pass (local, 98 library, 2 main, 0 bench, 0 inspect). Clean staged source 99 pass (local, excludes one pre-existing test). Formatting, strict all-target Clippy and release build passed. Windows ConPTY release smoke passed for Codex and gev with keyboard, mouse, resize and pin. Unsupported and mismatched adapters rejected before terminal setup.
+Outcome: R1 and R2 met locally. Visualization provisionally accepted. Independent evaluation pending.
+Verified: Windows gevh 103 pass (local staged source, 100 library, 3 main, 0 bench, 0 inspect). Working tree 104 pass (local including one pre-existing test). Formatting, strict all-target Clippy and release build passed. Windows ConPTY release launches verified demo resize, Codex restore and resize, gev reopen and demo reopen with normal exits. Regression tests cover controls, layout fallback, legacy preferences, pins, content and timing.
 Not verified: Other platforms, private rollouts, end-to-end system clipboard receipt or remote CI. No Git remote or CI configuration.
-Deviations: Imported sessions use execution-layout.conf to preserve demo layout preferences.
-Left over: Static snapshots only. Status and relationships depend on available evidence. Layout restoration can start on Detail. Select Session to return to the wall.
+Deviations: G3 supersedes the G2 separate layout file. Existing shared preferences win. Legacy files remain untouched.
+Left over: Static snapshots only. Imported configuration and editing remain placeholders. Saved demo-only panes show Detail or Session during import.

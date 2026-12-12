@@ -1,2 +1,4 @@
 - 2026-12-13 [G1]: Pre-existing unstaged edits in app, data, shortcuts, AGENTS.md, .gitignore and deleted docs remain outside group commits. No Git remote configured.
 - 2026-12-13 [G2]: Imported workspaces share a separate layout file. A sequential ConPTY test restored the previous two Detail panes on the second launch. With fresh preferences per fixture, both passed the same mouse and keyboard checks.
+- 2026-12-13 [G3]: R2 reopens G2 for UI compatibility corrections, revision 2. Preserve unrelated edits including unstaged app.rs changes. Shared layout takes precedence over the legacy imported file.
+- 2026-12-13 [G3]: ConPTY reproduced separate three-pane demo and two-pane imported trees. The old loader also rejected a workspace or preset with active Feedback or Request. With shared preferences the demo split changed from 64% to 66%, Codex adjusted it to 68%, and gev and the demo reopened that layout. Confirmed Ctrl+C exits with Enter in isolated APPDATA.

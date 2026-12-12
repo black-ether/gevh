@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-13 through the imported Execution wall. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-13 through the Execution wall compatibility corrections. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -16,7 +16,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/app.rs` — `App` state and behavior: session clock, manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines and elapsed-time refreshes for visible running Details. Removed bottom-bar diagnostics have no frame timing or self CPU sampler.
 
-`src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. In imported mode the bottom bar identifies the adapter, position and diagnostic count. Only Session, Detail and shell tabs are available. Demo bottom controls show glyph mode and provider/model/profile selectors, with shortcut hints above and no separate status row. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
+`src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. Both modes show the same Detail toolbar and bottom selectors. Imported dropdowns are read-only, with session status aligned right as space permits. Imports support Session, Detail and shell tabs. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
 
 `src/selection.rs` — pane- and view-owned visible text ranges. Validates ranges against the current rendered glyphs, highlights wide glyphs as units, and extracts rows without pane chrome or scrollbar gutters.
 
@@ -62,7 +62,7 @@ Historical `docs/` captures are deleted in the current working tree. Generate fr
 
 ### Cross-module contracts
 
-**Preferences.** `main` owns disk I/O; `App`, BSP, and shortcuts serialize their respective state. Files are `appearance.conf`, `shortcuts.conf`, demo `layout.conf` and imported `execution-layout.conf` under the platform config directory's `gevh/` (`APPDATA`, macOS Application Support, or XDG config/`~/.config`). Appearance can fall back to legacy `gev-pro/appearance.conf`. Layout saves tree/focus and non-shell tab state; it does not restore running shells.
+**Preferences.** `main` owns disk I/O; `App`, BSP, and shortcuts serialize their respective state. Files are `appearance.conf`, `shortcuts.conf`, shared `layout.conf` under the platform config directory's `gevh/` (`APPDATA`, macOS Application Support, or XDG config/`~/.config`). Appearance can fall back to legacy `gev-pro/appearance.conf`. When the shared file is missing, a valid legacy `execution-layout.conf` can seed it without changing the original. Layout saves tree, focus and non-shell tabs. Imports temporarily display Detail or Session in place of demo-only tabs. Pins and selections stay local to each launch.
 
 **Shell identity and ownership.** `App` stores PTYs in a `BTreeMap<ShellId, PtyTab>` keyed by monotonically assigned, workspace-local IDs. Key iteration gives creation order. Pane selections, closed-tab markers and UI hit targets use the same IDs. Closing a pane releases its owned shells, including hidden ones. Closing a shared shell tab or its selecting pane releases the shell when no remaining pane selects it. Validated layout replacement resets pane state, drops pane-owned PTYs, and retains shared PTYs under their existing IDs. Pane closure and layout replacement invalidate cached input targets tied to the old geometry.
 
