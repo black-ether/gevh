@@ -781,20 +781,23 @@ impl App {
         if kinds.len() != panes.len() {
             return None;
         }
-        self.layout_presets = presets;
-        self.layout = layout;
+        self.replace_layout(layout);
         self.kinds = kinds;
         self.session_tabs = session_tabs;
         self.closed_tabs = closed_tabs;
-        self.discard_pane_shells();
+        self.layout_presets = presets;
         Some(())
     }
 
-    fn discard_pane_shells(&mut self) {
+    fn replace_layout(&mut self, layout: crate::bsp::Layout) {
         // A replacement creates new panes, even when their numeric IDs match the old ones.
         // Shared shells remain available through the new tab lists.
+        self.layout = layout;
+        self.kinds.clear();
+        self.session_tabs.clear();
+        self.closed_tabs.clear();
         self.shells.retain(|_, shell| shell.owner.is_none());
-        self.shell_scroll_drag = None;
+        self.invalidate_pane_geometry();
     }
 
     pub fn layout_labels(&self) -> Vec<String> {
@@ -816,18 +819,13 @@ impl App {
             if let Some((_, saved)) = self.layout_presets.get(index - 4) {
                 let saved = saved.clone();
                 let presets = self.layout_presets.clone();
-                if self.restore_layout(&saved).is_none() {
-                    return;
+                if self.restore_layout(&saved).is_some() {
+                    self.layout_presets = presets;
                 }
-                self.layout_presets = presets;
             }
         } else {
-            self.layout = crate::bsp::Layout::new(0);
-            self.kinds.clear();
+            self.replace_layout(crate::bsp::Layout::new(0));
             self.kinds.insert(0, pane::Kind::Wall);
-            self.session_tabs.clear();
-            self.closed_tabs.clear();
-            self.discard_pane_shells();
             match index {
                 1 | 2 => {
                     let dir = if index == 1 {
@@ -844,11 +842,6 @@ impl App {
                 _ => {}
             }
         }
-        self.drag = None;
-        self.detail_scroll_drag = None;
-        self.shell_scroll_drag = None;
-        self.tab_menu = None;
-        self.shell_menu = None;
     }
 
     pub fn appearance_preferences(&self) -> String {
@@ -1559,7 +1552,19 @@ impl App {
         for shell_id in shells_to_close {
             self.remove_unused_shell(shell_id);
         }
+        self.invalidate_pane_geometry();
+    }
+
+    fn invalidate_pane_geometry(&mut self) {
+        // A removed split can move every surviving pane, and a new layout can reuse IDs.
+        self.hits = HitRects::default();
         self.pointer = None;
+        self.drag = None;
+        self.detail_scroll_drag = None;
+        self.shell_scroll_drag = None;
+        self.tab_menu = None;
+        self.shell_menu = None;
+        self.custom_shell = None;
     }
 
     fn close_focused_tab(&mut self) {
@@ -1570,20 +1575,26 @@ impl App {
             return;
         };
         self.set_kind(fallback);
-        match kind {
-            Kind::SessionTab(tab) => {
-                if let Some(tabs) = self.session_tabs.get_mut(&id) {
-                    tabs.retain(|&open| open != tab);
-                }
+        if let Kind::SessionTab(tab) = kind {
+            if let Some(tabs) = self.session_tabs.get_mut(&id) {
+                tabs.retain(|&open| open != tab);
             }
-            Kind::Shell(shell_id) => {
-                self.closed_tabs.insert((id, kind));
-                self.remove_unused_shell(shell_id);
-            }
-            _ => {
-                self.closed_tabs.insert((id, kind));
-            }
+        } else {
+            self.closed_tabs.insert((id, kind));
         }
+        if let Kind::Shell(shell_id) = kind {
+            if self
+                .shell_scroll_drag
+                .is_some_and(|(pane, shell, _)| pane == id && shell == shell_id)
+            {
+                self.shell_scroll_drag = None;
+            }
+            self.remove_unused_shell(shell_id);
+        }
+        if kind == Kind::Detail && self.detail_scroll_drag.is_some_and(|(pane, _)| pane == id) {
+            self.detail_scroll_drag = None;
+        }
+        self.hits = HitRects::default();
     }
 
     fn remove_unused_shell(&mut self, shell_id: ShellId) {
@@ -1593,6 +1604,12 @@ impl App {
         }
         self.shells.remove(&shell_id);
         self.closed_tabs.retain(|&(_, kind)| kind != shell_kind);
+        if self
+            .shell_scroll_drag
+            .is_some_and(|(_, shell, _)| shell == shell_id)
+        {
+            self.shell_scroll_drag = None;
+        }
     }
 
     fn move_sel(&mut self, dir: i8, viewport_h: u16) {
@@ -2298,6 +2315,11 @@ mod layout_tests {
         let owner = app.layout.focus();
         let owned = app.focused_shell_id();
         let saved = app.layout_preferences();
+        let area = Rect::new(0, 0, 80, 20);
+        app.hits.add_session_tabs.push((owner, area));
+        app.tab_menu = Some((owner, area));
+        app.shell_scroll_drag = Some((owner, owned, 0));
+        app.pointer = Some((0, 0));
 
         assert!(app.restore_layout(&format!("{saved}invalid\n")).is_none());
         assert!(app
@@ -2309,6 +2331,41 @@ mod layout_tests {
         assert_eq!(app.shells.len(), 1);
         assert_eq!(app.shells[&owned].owner, Some(owner));
         assert!(!app.shells.get_mut(&owned).unwrap().exited());
+        assert_eq!(app.hits.add_session_tabs, [(owner, area)]);
+        assert_eq!(app.tab_menu, Some((owner, area)));
+        assert_eq!(app.shell_scroll_drag, Some((owner, owned, 0)));
+        assert_eq!(app.pointer, Some((0, 0)));
+    }
+
+    #[test]
+    fn direct_restore_clears_input_targets_even_when_pane_ids_are_reused() {
+        let mut app = App::new();
+        app.choose_layout(1);
+        let pane = app.layout.focus();
+        let area = Rect::new(2, 2, 8, 1);
+        let saved = app.layout_preferences();
+        app.hits.add_session_tabs.push((pane, area));
+        app.tab_menu = Some((pane, area));
+        app.detail_scroll_drag = Some((pane, 0));
+        app.pointer = Some((area.x, area.y));
+
+        app.restore_layout(&saved).unwrap();
+
+        assert_eq!(app.layout.focus(), pane);
+        assert!(app.tab_menu.is_none());
+        assert!(app.detail_scroll_drag.is_none());
+        assert!(app.pointer.is_none());
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: area.x,
+                row: area.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            10,
+        );
+        assert_eq!(app.kind(), pane::Kind::Wall);
+        assert!(app.extra_session_tabs(pane).is_empty());
     }
 
     #[test]
@@ -3064,8 +3121,10 @@ mod shell_identity_tests {
             .unwrap();
         app.set_kind_in(other, shared);
         app.layout.set_focus(original);
+        app.shell_scroll_drag = Some((original, shared_id, 0));
         app.close_focused_tab();
 
+        assert!(app.shell_scroll_drag.is_none());
         assert!(!app.tab_is_open(original, shared));
         assert_eq!(app.kind_in(other), shared);
         assert!(app.tab_is_open(other, shared));
@@ -3083,6 +3142,57 @@ mod shell_identity_tests {
         app.close_focused_tab();
         assert!(!app.shells.contains_key(&shared_id));
         assert!(!app.closed_tabs.iter().any(|&(_, kind)| kind == shared));
+    }
+
+    #[test]
+    fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_shell() {
+        for selected_elsewhere in [false, true] {
+            let mut app = App::new();
+            let survivor = open_shared_shell(&mut app);
+            app.split_focused(crate::bsp::Dir::Horizontal);
+            let pane = app.layout.focus();
+            let owned = app.focused_shell_id();
+            app.add_session_tab(pane);
+            let shared = open_shared_shell(&mut app);
+            if selected_elsewhere {
+                app.set_kind_in(0, Kind::Shell(shared));
+            }
+            let area = Rect::new(50, 2, 8, 1);
+            app.hits.add_session_tabs.push((pane, area));
+            app.hits.tabs.push((Kind::Shell(shared), pane, area));
+            app.shell_scroll_drag = Some((pane, shared, 0));
+            app.tab_menu = Some((pane, area));
+
+            app.close_focused_pane();
+
+            assert_eq!(app.layout.focus(), 0);
+            assert!(!app.kinds.contains_key(&pane));
+            assert!(!app.session_tabs.contains_key(&pane));
+            assert!(!app.closed_tabs.iter().any(|&(id, _)| id == pane));
+            assert!(!app.shells.contains_key(&owned));
+            assert!(app.shell_scroll_drag.is_none());
+            assert!(app.tab_menu.is_none());
+            assert!(app.hits.tabs.is_empty());
+            let expected = if selected_elsewhere {
+                assert_eq!(app.kind(), Kind::Shell(shared));
+                vec![survivor, shared]
+            } else {
+                assert_eq!(app.kind(), Kind::Shell(survivor));
+                vec![survivor]
+            };
+            assert_eq!(app.shells.keys().copied().collect::<Vec<_>>(), expected);
+            assert_eq!(open_shell_tabs(&app, 0), expected);
+            app.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: area.x,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                10,
+            );
+            assert!(!app.session_tabs.contains_key(&pane));
+        }
     }
 }
 
