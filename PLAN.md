@@ -13,4 +13,4 @@
 
 # Feature development
 
-- Native pane-aware text selection — Implemented for Shell, Detail, Feedback, and Request. Copy uses OSC 52. Selection is limited to the visible viewport. Terminal-native Shift+drag remains available.
+- Native pane-aware text selection — Implemented for Shell, Detail, Feedback, and Request. Mouse release and Ctrl+C with an active selection copy through OSC 52. The configurable global quit binding applies when no selection is active. Selection is limited to the visible viewport. Terminal-native Shift+drag remains available.

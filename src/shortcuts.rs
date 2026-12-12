@@ -272,6 +272,11 @@ impl Shortcuts {
             .label()
     }
 
+    pub fn is_bound(&self, key: KeyEvent) -> bool {
+        let chord = Chord::from_key(key);
+        self.bindings.iter().any(|binding| binding.key == chord)
+    }
+
     pub fn resolve(&self, key: KeyEvent, scope: Scope) -> Option<KeyEvent> {
         let chord = Chord::from_key(key);
         self.bindings

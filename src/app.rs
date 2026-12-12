@@ -1186,22 +1186,17 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, viewport_h: u16) {
-        if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-            && matches!(key.code, KeyCode::Char('c' | 'C'))
-            && !self.settings_open
-            && !self.confirm_quit
-            && self.custom_shell.is_none()
-            && self.layout_name.is_none()
-            && self.layout_menu.is_none()
-            && self.tab_menu.is_none()
-        {
-            self.copy_selection = self.selection.is_some();
-            return;
-        }
         let had_selection = self
             .selection
             .as_ref()
             .is_some_and(crate::selection::Selection::is_active);
+        let copy_chord = key.modifiers == KeyModifiers::CONTROL
+            || (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                && !self.shortcuts.is_bound(key));
+        if had_selection && matches!(key.code, KeyCode::Char('c' | 'C')) && copy_chord {
+            self.copy_selection = true;
+            return;
+        }
         self.clear_text_selection();
         if had_selection && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             return;
@@ -1245,22 +1240,6 @@ impl App {
             .resolve(key, Scope::Global)
             .is_some_and(|binding| binding.code == KeyCode::Char('c'))
         {
-            // The default quit binding is also the terminal's interrupt key.
-            if key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('c' | 'C'))
-                && !self.settings_open
-                && self.layout_name.is_none()
-                && self.layout_menu.is_none()
-                && self.tab_menu.is_none()
-            {
-                self.sync_pointer_pane();
-                if let pane::Kind::Shell(id) = self.kind() {
-                    if let Some(tab) = self.shells.get_mut(&id).filter(|tab| tab.exit.is_none()) {
-                        tab.write(&encode_key(key, true, false));
-                        return;
-                    }
-                }
-            }
             self.confirm_quit = true;
             return;
         }
@@ -2258,11 +2237,16 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(selection) = &mut self.selection {
-                    if selection.dragging
-                        && (m.modifiers.contains(KeyModifiers::SHIFT)
-                            || !selection.finish((m.column, m.row)))
+                if let Some(selection) = self
+                    .selection
+                    .as_mut()
+                    .filter(|selection| selection.dragging)
+                {
+                    if !m.modifiers.contains(KeyModifiers::SHIFT)
+                        && selection.finish((m.column, m.row))
                     {
+                        self.copy_selection = true;
+                    } else {
                         self.clear_text_selection();
                     }
                 }
@@ -3139,27 +3123,41 @@ mod viewport_tests {
                 neighbor.x,
                 neighbor.y,
             );
+            frame(&mut app, &mut terminal);
+            assert!(app.take_selection_copy().is_none());
             mouse(
                 &mut app,
                 MouseEventKind::Up(MouseButton::Left),
                 neighbor.x,
                 neighbor.y,
             );
-            app.handle_key(
-                KeyEvent::new(
-                    KeyCode::Char('C'),
-                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-                ),
-                2,
-            );
             frame(&mut app, &mut terminal);
-            let copied = app.take_selection_copy().unwrap();
+            let copied = app.take_selection_copy().unwrap().to_owned();
             assert!(copied.starts_with("Waiting for a question."));
             assert!(!copied.contains("NEIGHBOR"));
             assert_eq!(app.selection.as_ref().unwrap().area.pane, origin);
-            key(&mut app, KeyCode::Esc);
+            assert!(terminal.backend().buffer()[(source.x, source.y)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED));
+
+            let shifted_copy = KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            );
+            app.handle_key(shifted_copy, 2);
+            frame(&mut app, &mut terminal);
+            assert_eq!(app.take_selection_copy(), Some(copied.as_str()));
+
+            if dir == Dir::Horizontal {
+                key(&mut app, KeyCode::Esc);
+                assert_eq!(app.kind_in(origin), Kind::Answer);
+            } else {
+                app.shortcuts.restore_preferences("F12 = Ctrl+Shift+c\n");
+                app.handle_key(shifted_copy, 2);
+                assert!(app.settings_open);
+                assert!(app.take_selection_copy().is_none());
+            }
             assert!(app.selection.is_none());
-            assert_eq!(app.kind_in(origin), Kind::Answer);
         }
     }
 
@@ -3281,13 +3279,6 @@ mod viewport_tests {
 
         select(&mut app, &mut terminal);
         app.sel = Some(1);
-        app.handle_key(
-            KeyEvent::new(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ),
-            2,
-        );
         frame(&mut app, &mut terminal);
         assert!(app.selection.is_none());
         assert!(app.take_selection_copy().is_none());
@@ -3838,7 +3829,7 @@ mod shell_identity_tests {
     }
 
     #[test]
-    fn text_selection_preserves_live_shell_interrupt_routing() {
+    fn text_selection_copies_with_ctrl_c_then_restores_global_quit() {
         let mut app = App::new();
         let id = open_shared_shell(&mut app);
         let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 20)).unwrap();
@@ -3851,16 +3842,26 @@ mod shell_identity_tests {
         #[cfg(not(windows))]
         let command = "i=0; while [ $i -lt 60 ]; do echo SELECTION_TEST; i=$((i+1)); done";
         app.handle_paste(command);
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter, 20);
+        app.handle_paste("echo SELECTION_DONE");
+        app.handle_key(enter, 20);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let tab = app.shells.get_mut(&id).unwrap();
-            tab.scroll_to(1);
             let screen = tab.screen_snapshot();
-            if screen.scrollback == 1 && screen.history >= 30 {
+            if screen.lines.iter().any(|line| {
+                let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
+                text.trim() == "SELECTION_DONE"
+            }) {
+                assert!(screen.history >= 30);
+                tab.scroll_to(1);
                 break;
             }
-            assert!(Instant::now() < deadline, "shell did not fill scrollback");
+            assert!(
+                Instant::now() < deadline,
+                "shell did not finish writing scrollback"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -3882,13 +3883,43 @@ mod shell_identity_tests {
             );
             render(&mut terminal, &mut app);
         }
-        assert_eq!(app.selection.as_ref().unwrap().text(), Some("SELECT"));
+        assert_eq!(app.take_selection_copy(), Some("SELECT"));
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_c, 20);
+        render(&mut terminal, &mut app);
+        assert_eq!(app.take_selection_copy(), Some("SELECT"));
+        assert!(!app.confirm_quit);
+        assert!(app.selection.as_ref().unwrap().is_active());
+
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: rect.x + 10,
+                    row: rect.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                20,
+            );
+        }
+        render(&mut terminal, &mut app);
+        assert!(app.selection.is_none());
+        assert!(app.take_selection_copy().is_none());
+        app.handle_key(ctrl_c, 20);
+        assert!(app.confirm_quit);
+        assert!(app.shells[&id].screen_snapshot().scrollback > 0);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20);
+
+        app.shortcuts.restore_preferences("Ctrl+c = F6\n");
+        app.handle_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE), 20);
+        assert!(app.confirm_quit);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20);
         assert_eq!(encode_key(ctrl_c, true, false), [0x03]);
         app.handle_key(ctrl_c, 20);
         assert!(!app.confirm_quit);
-        assert!(app.selection.is_none());
-        assert!(app.take_selection_copy().is_none());
         // PtyTab::write returns the shell to the live viewport before sending input.
         assert_eq!(app.shells[&id].screen_snapshot().scrollback, 0);
     }
