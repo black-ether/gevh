@@ -28,7 +28,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 
 | key | action |
 |---|---|
-| `Ctrl+C` | open the quit prompt from any pane |
+| `Ctrl+C` | interrupt a live shell or open the quit prompt in other views |
 | `Alt-L` | vertical split, with panes side by side |
 | `Alt-J` | horizontal split, with panes stacked |
 | `Alt-↑` / `Alt-↓` | resize the focused pane by 2% (works even while a shell has focus) |
@@ -511,3 +511,16 @@ one-cell/two-cell split above predicts:
 
 This prototype uses synthetic session events and keeps its state in memory. The PTY driver and CPU
 measurement scripts live in `tools/`.
+
+## Selecting pane text
+
+Drag with the left mouse button in Shell, Detail, Feedback, or the Request input row. The selection stays inside the pane where the drag started. Press `Ctrl+Shift+C` to copy and `Esc` to clear the selection. `Shift+drag` is still handled by the outer terminal. The Session brick wall is excluded.
+
+Copy uses OSC 52 over the active terminal connection. The terminal must allow OSC 52 clipboard writes and pass `Ctrl+Shift+C` through with its modifiers intact. Multiplexers must forward clipboard writes, and terminals that ignore OSC 52 (including macOS Terminal.app) need a different terminal or terminal-native copy. gevh receives no clipboard acknowledgement. The copied text uses visible screen rows, including wraps, and trims trailing spaces from each row. Scrolling, resizing, and visible content changes can clear the selection.
+
+### Manual Windows check
+
+1. In Windows Terminal, enable OSC 52 clipboard writes in the profile's Terminal Emulation settings. Unbind Windows Terminal's own `Ctrl+Shift+C` Copy action so gevh receives the chord.
+2. Run `cargo run --release`. Open two adjacent Shell panes with `Ctrl+R` and `Alt+L`, and print a different marker in each with `echo`. Use `Alt+J` to try stacked panes too.
+3. Start a drag on one marker and release over the neighboring pane. Press `Ctrl+Shift+C` and paste into Notepad. Verify only text from the originating pane appears. Repeat from the other pane and drag backward across two rows.
+4. Check that `Esc` clears the highlight, `Ctrl+C` interrupts a running shell command, and the divider still resizes the panes.

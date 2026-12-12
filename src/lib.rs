@@ -8,6 +8,7 @@ mod data;
 mod layout;
 mod metrics;
 mod pty;
+mod selection;
 mod shell;
 mod shortcuts;
 mod ui;

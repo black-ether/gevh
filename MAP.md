@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-12 through H4. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-12 through native pane-aware text selection. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -12,11 +12,13 @@ One standalone Rust package, `gevh`, with a shared library, two binaries, and no
 
 `src/lib.rs` — declares the shared application modules once. The modules are private and selected types and functions are re-exported for the two entry points. Shared inline tests run in the library target.
 
-`src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links after drawing because ratatui filters escapes from cells.
+`src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
 
 `src/app.rs` — `App` state and behavior: session clock, automatic/manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines.
 
 `src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
+
+`src/selection.rs` — pane- and view-owned visible text ranges. Validates ranges against the current rendered glyphs, highlights wide glyphs as units, and extracts rows without pane chrome or scrollbar gutters.
 
 `src/data.rs` — synthetic `Session`/`Event` model, deterministic generation, question/answer fixtures, and real demo files seeded under `<tempdir>/gevh-demo/`. Events are arrival-ordered; running/finished status is derived from the clock rather than mutated state.
 
@@ -60,7 +62,7 @@ One standalone Rust package, `gevh`, with a shared library, two binaries, and no
 
 **Detail and Answer viewports.** Session selection is shared. Detail tabs follow it by default, or bind to a live Session event by ID with `p` or the Pin control. Each pane owns its Detail and Answer scroll geometry. Tab switching preserves it, and closing the owning tab or pane discards it. Layout replacement and session restart clear pins, and layout files retain the same format. Session input uses the receiving pane’s dimensions with the shared Flow cache and shared scroll position.
 
-**Rendering and input.** `main → App/ui`; UI consumes BSP/Flow geometry and records hit targets for App input. PTY output updates the emulator off-thread and signals the application; the renderer consumes snapshots. Preserve wide-cell continuation handling when changing PTY rendering.
+**Rendering and input.** `main → App/ui`; UI consumes BSP/Flow geometry and records hit targets for App input. PTY output updates the emulator off-thread and signals the application; the renderer consumes snapshots. Preserve wide-cell continuation handling when changing PTY rendering. Shell, Detail, Feedback, and Request register selectable content rectangles alongside control hit targets. App routes controls first and snapshots rendered glyphs only during a selection. Clipboard requests are serviced after render revalidation.
 
 ### Binary footprint
 

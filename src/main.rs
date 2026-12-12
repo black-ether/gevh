@@ -189,6 +189,16 @@ where
             terminal.draw(|f| draw(f, app))?;
             app.note_frame(t0.elapsed());
             dirty = false;
+            if let Some(text) = app.take_selection_copy() {
+                use crossterm::clipboard::CopyToClipboard;
+                if let Err(error) = crossterm::execute!(
+                    terminal.backend_mut(),
+                    CopyToClipboard::to_clipboard_from(text)
+                ) {
+                    app.status_msg = format!("Could not send clipboard copy: {error}");
+                    dirty = true;
+                }
+            }
             // ratatui strips escape sequences from cells. Attach the hyperlink after drawing.
             if app.osc8 {
                 for link in &app.hits.file_links {
@@ -272,6 +282,7 @@ where
                     dirty = true;
                 }
                 Event::Resize(_, _) => {
+                    app.clear_text_selection();
                     app.flow.width = 0; // force re-flow
                     dirty = true;
                 }

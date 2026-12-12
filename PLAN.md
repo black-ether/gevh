@@ -10,4 +10,7 @@
 - H6 — Modal input routing and tab enumeration.
 - H7 — Dead code, minor duplication and documentation cleanup.
 - H2 — Benchmark correctness, deferred until structural consolidation is complete. Preserve the synthetic rendering benchmark and visual fixtures in the meantime.
-- Deferred feature — Native pane-aware text selection and clipboard support. Terminal Shift+drag selection currently crosses pane boundaries.
+
+# Feature development
+
+- Native pane-aware text selection — Implemented for Shell, Detail, Feedback, and Request. Copy uses OSC 52. Selection is limited to the visible viewport. Terminal-native Shift+drag remains available.

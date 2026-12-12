@@ -38,6 +38,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if app.confirm_quit {
             draw_quit_confirmation(frame, app);
         }
+        app.clear_text_selection();
         app.hits = hits;
         return;
     }
@@ -234,6 +235,45 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             " Save layout (existing name replaces) ",
         );
         hits.file_links.clear();
+    }
+    if let Some(selection) = &mut app.selection {
+        if app.settings_open
+            || app.tab_menu.is_some()
+            || app.layout_menu.is_some()
+            || app.layout_name.is_some()
+            || app.custom_shell.is_some()
+            || app.confirm_quit
+            || !hits.text_areas.contains(&selection.area)
+            || !selection.render(frame.buffer_mut())
+        {
+            app.clear_text_selection();
+        } else if selection.is_active() && app.osc8 {
+            // main reprints OSC 8 links outside ratatui. Carry the selection styling
+            // into that pass so it does not overwrite a highlight crossing a link.
+            for link in &mut hits.file_links {
+                let buf = frame.buffer_mut();
+                let mut text = String::new();
+                let mut reversed = false;
+                let mut x = link.rect.x;
+                while x < link.rect.right() {
+                    let cell = &buf[(x, link.rect.y)];
+                    let next = cell.modifier.contains(Modifier::REVERSED);
+                    if next != reversed {
+                        text.push_str(if next { "\x1b[7m" } else { "\x1b[27m" });
+                        reversed = next;
+                    }
+                    let symbol = cell.symbol();
+                    text.push_str(symbol);
+                    x += symbol.width().max(1) as u16;
+                }
+                if reversed {
+                    text.push_str("\x1b[27m");
+                }
+                if text.contains('\x1b') {
+                    link.text = text;
+                }
+            }
+        }
     }
     app.hits = hits;
 }
@@ -1147,6 +1187,12 @@ fn draw_pane(
     if body.height == 0 {
         return;
     }
+    let content = match kind {
+        Kind::Detail => Rect::new(body.x, body.y + 1, body.width, body.height - 1),
+        Kind::System => Rect::new(body.x + 2, body.y, body.width - 2, 1),
+        Kind::Shell(_) => Rect::new(body.x, body.y, body.width - 1, body.height),
+        _ => body,
+    };
     match kind {
         Kind::Wall | Kind::SessionTab(_) => {
             let mut wall_hits = HitRects::default();
@@ -1179,6 +1225,22 @@ fn draw_pane(
                 }
             }
         }
+    }
+    if !kind_is_wall
+        && !content.is_empty()
+        && !matches!(kind, Kind::Shell(shell) if !app.shells.contains_key(&shell))
+    {
+        let gutter = hits
+            .detail_scrollbars
+            .last()
+            .filter(|bar| bar.pane == id)
+            .map(|bar| bar.track);
+        hits.text_areas.push(crate::selection::TextArea {
+            pane: id,
+            kind,
+            rect: content,
+            gutter,
+        });
     }
 }
 

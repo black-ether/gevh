@@ -54,6 +54,7 @@ pub struct ShellId(u64);
 /// ai.outer_rect: the draw pass is the only source of truth for where things are.
 #[derive(Default, Clone)]
 pub struct HitRects {
+    pub(crate) text_areas: Vec<crate::selection::TextArea>,
     pub layout_button: Option<Rect>,
     pub layout_menu: Option<(Rect, usize)>,
     pub wall: Rect,
@@ -323,6 +324,8 @@ pub struct App {
     /// bottom, older ones scrolling out of the top.
     pub window_rows: u16,
     pub hits: HitRects,
+    pub(crate) selection: Option<crate::selection::Selection>,
+    copy_selection: bool,
     pub quit: bool,
     pub confirm_quit: bool,
     pub layout_menu: Option<usize>,
@@ -407,6 +410,8 @@ impl App {
             follow: true,
             window_rows: 5,
             hits: HitRects::default(),
+            selection: None,
+            copy_selection: false,
             quit: false,
             confirm_quit: false,
             layout_menu: None,
@@ -452,6 +457,7 @@ impl App {
     }
 
     pub fn restart_session(&mut self, mode: Mode) {
+        self.clear_text_selection();
         self.mode = mode;
         self.session = match mode {
             Mode::Live => Session::generate_live(0x5EED),
@@ -1166,7 +1172,41 @@ impl App {
         Ok(())
     }
 
+    pub fn clear_text_selection(&mut self) {
+        self.selection = None;
+        self.copy_selection = false;
+    }
+
+    /// Clipboard I/O follows the next draw so it uses the revalidated visible range.
+    pub fn take_selection_copy(&mut self) -> Option<&str> {
+        if std::mem::take(&mut self.copy_selection) {
+            return self.selection.as_ref()?.text();
+        }
+        None
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent, viewport_h: u16) {
+        if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+            && !self.settings_open
+            && !self.confirm_quit
+            && self.custom_shell.is_none()
+            && self.layout_name.is_none()
+            && self.layout_menu.is_none()
+            && self.tab_menu.is_none()
+        {
+            self.copy_selection = self.selection.is_some();
+            return;
+        }
+        let had_selection = self
+            .selection
+            .as_ref()
+            .is_some_and(crate::selection::Selection::is_active);
+        self.clear_text_selection();
+        if had_selection && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            return;
+        }
+
         use crate::shortcuts::Scope;
 
         if let Some(mut prompt) = self.custom_shell.take() {
@@ -1205,6 +1245,22 @@ impl App {
             .resolve(key, Scope::Global)
             .is_some_and(|binding| binding.code == KeyCode::Char('c'))
         {
+            // The default quit binding is also the terminal's interrupt key.
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
+                && !self.settings_open
+                && self.layout_name.is_none()
+                && self.layout_menu.is_none()
+                && self.tab_menu.is_none()
+            {
+                self.sync_pointer_pane();
+                if let pane::Kind::Shell(id) = self.kind() {
+                    if let Some(tab) = self.shells.get_mut(&id).filter(|tab| tab.exit.is_none()) {
+                        tab.write(&encode_key(key, true, false));
+                        return;
+                    }
+                }
+            }
             self.confirm_quit = true;
             return;
         }
@@ -1584,6 +1640,13 @@ impl App {
     }
 
     pub fn set_kind_in(&mut self, id: crate::bsp::PaneId, kind: pane::Kind) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.area.pane == id && selection.area.kind != kind)
+        {
+            self.clear_text_selection();
+        }
         self.closed_tabs.remove(&(id, kind));
         self.kinds.insert(id, kind);
         if kind != pane::Kind::Detail && self.detail_scroll_drag.is_some_and(|(pane, _)| pane == id)
@@ -1689,6 +1752,7 @@ impl App {
     }
 
     fn invalidate_pane_geometry(&mut self) {
+        self.clear_text_selection();
         // A removed split can move every surviving pane, and a new layout can reuse IDs.
         self.hits = HitRects::default();
         self.pointer = None;
@@ -1818,6 +1882,12 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
+        if matches!(
+            m.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.clear_text_selection();
+        }
         if self.settings_open
             || self.confirm_quit
             || self.custom_shell.is_some()
@@ -2066,6 +2136,15 @@ impl App {
                     if !matches!(kind, pane::Kind::Shell(_)) || self.tab_is_open(owner, kind) {
                         self.set_kind_in(owner, kind);
                     }
+                    return;
+                }
+                if !m.modifiers.contains(KeyModifiers::SHIFT) {
+                    if let Some(area) = self.hits.text_areas.iter().copied().find(|area| {
+                        area.rect.contains(position) && self.kind_in(area.pane) == area.kind
+                    }) {
+                        self.selection =
+                            Some(crate::selection::Selection::new(area, (m.column, m.row)));
+                    }
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -2119,6 +2198,12 @@ impl App {
                 self.scroll_session_wheel(self.layout.focus(), viewport_h, -3);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(selection) = &mut self.selection {
+                    if selection.dragging && !m.modifiers.contains(KeyModifiers::SHIFT) {
+                        selection.extend((m.column, m.row));
+                    }
+                    return;
+                }
                 if let Some((pane, shell_id, grab_offset)) = self.shell_scroll_drag {
                     if let Some((_, bar)) = self
                         .hits
@@ -2173,6 +2258,14 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(selection) = &mut self.selection {
+                    if selection.dragging
+                        && (m.modifiers.contains(KeyModifiers::SHIFT)
+                            || !selection.finish((m.column, m.row)))
+                    {
+                        self.clear_text_selection();
+                    }
+                }
                 self.drag = None;
                 self.detail_scroll_drag = None;
                 self.shell_scroll_drag = None;
@@ -2236,6 +2329,7 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        self.clear_text_selection();
         if let Some(prompt) = &mut self.layout_name {
             prompt.input.paste(text);
             return;
@@ -3008,6 +3102,207 @@ mod viewport_tests {
     }
 
     #[test]
+    fn text_selection_stays_in_its_pane_in_both_split_directions() {
+        for dir in [Dir::Horizontal, Dir::Vertical] {
+            let mut app = app_with_events(4);
+            let origin = app.layout.focus();
+            let other = app.layout.split(origin, dir, 0.59).unwrap();
+            app.set_kind_in(origin, Kind::Answer);
+            app.set_kind_in(other, Kind::System);
+            app.handle_paste("NEIGHBOR");
+            let mut terminal = Terminal::new(TestBackend::new(95, 26)).unwrap();
+            frame(&mut app, &mut terminal);
+            let source = app
+                .hits
+                .text_areas
+                .iter()
+                .find(|a| a.pane == origin)
+                .unwrap()
+                .rect;
+            let neighbor = app
+                .hits
+                .text_areas
+                .iter()
+                .find(|a| a.pane == other)
+                .unwrap()
+                .rect;
+            mouse(
+                &mut app,
+                MouseEventKind::Down(MouseButton::Left),
+                source.x,
+                source.y,
+            );
+            frame(&mut app, &mut terminal);
+            mouse(
+                &mut app,
+                MouseEventKind::Drag(MouseButton::Left),
+                neighbor.x,
+                neighbor.y,
+            );
+            mouse(
+                &mut app,
+                MouseEventKind::Up(MouseButton::Left),
+                neighbor.x,
+                neighbor.y,
+            );
+            app.handle_key(
+                KeyEvent::new(
+                    KeyCode::Char('C'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                2,
+            );
+            frame(&mut app, &mut terminal);
+            let copied = app.take_selection_copy().unwrap();
+            assert!(copied.starts_with("Waiting for a question."));
+            assert!(!copied.contains("NEIGHBOR"));
+            assert_eq!(app.selection.as_ref().unwrap().area.pane, origin);
+            key(&mut app, KeyCode::Esc);
+            assert!(app.selection.is_none());
+            assert_eq!(app.kind_in(origin), Kind::Answer);
+        }
+    }
+
+    #[test]
+    fn text_selection_yields_to_controls_and_shift_drag() {
+        let mut app = app_with_events(4);
+        let (origin, _) = two_panes(&mut app, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        frame(&mut app, &mut terminal);
+        let scrollbar = app.hits.detail_scrollbars[0];
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            scrollbar.track.x,
+            scrollbar.thumb.y,
+        );
+        assert!(app.detail_scroll_drag.is_some());
+        assert!(app.selection.is_none());
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            scrollbar.track.x,
+            scrollbar.thumb.y,
+        );
+
+        let divider = app.hits.dividers[0].line;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            divider.x,
+            divider.y,
+        );
+        assert!(app.drag.is_some());
+        assert!(app.selection.is_none());
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            divider.x,
+            divider.y,
+        );
+
+        let tab = app
+            .hits
+            .tabs
+            .iter()
+            .find(|&&(kind, pane, _)| kind == Kind::System && pane == origin)
+            .unwrap()
+            .2;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            tab.x,
+            tab.y,
+        );
+        assert_eq!(app.kind_in(origin), Kind::System);
+        assert!(app.selection.is_none());
+        frame(&mut app, &mut terminal);
+
+        let request = app
+            .hits
+            .text_areas
+            .iter()
+            .find(|area| area.pane == origin)
+            .unwrap()
+            .rect;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: request.x,
+                    row: request.y,
+                    modifiers: KeyModifiers::SHIFT,
+                },
+                2,
+            );
+        }
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn text_selection_invalidates_before_copy_after_view_changes() {
+        let mut app = app_with_events(4);
+        let (origin, _) = two_panes(&mut app, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        let select = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            frame(app, terminal);
+            let rect = app
+                .hits
+                .text_areas
+                .iter()
+                .find(|area| area.pane == origin)
+                .unwrap()
+                .rect;
+            mouse(app, MouseEventKind::Down(MouseButton::Left), rect.x, rect.y);
+            frame(app, terminal);
+            mouse(
+                app,
+                MouseEventKind::Drag(MouseButton::Left),
+                rect.x + 8,
+                rect.y + 2,
+            );
+            mouse(
+                app,
+                MouseEventKind::Up(MouseButton::Left),
+                rect.x + 8,
+                rect.y + 2,
+            );
+            frame(app, terminal);
+            assert!(app.selection.as_ref().unwrap().text().is_some());
+            rect
+        };
+        let rect = select(&mut app, &mut terminal);
+        mouse(&mut app, MouseEventKind::ScrollDown, rect.x, rect.y);
+        assert!(app.selection.is_none());
+
+        select(&mut app, &mut terminal);
+        app.sel = Some(1);
+        app.handle_key(
+            KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            2,
+        );
+        frame(&mut app, &mut terminal);
+        assert!(app.selection.is_none());
+        assert!(app.take_selection_copy().is_none());
+
+        select(&mut app, &mut terminal);
+        terminal.backend_mut().resize(90, 24);
+        frame(&mut app, &mut terminal);
+        assert!(app.selection.is_none());
+
+        select(&mut app, &mut terminal);
+        app.close_focused_pane();
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
     fn detail_input_and_scrollbars_use_the_receiving_panes_geometry() {
         let mut app = app_with_events(2);
         let (left, right) = two_panes(&mut app, Kind::Detail);
@@ -3522,6 +3817,7 @@ mod close_tests {
 mod shell_identity_tests {
     use super::*;
     use pane::Kind;
+    use ratatui::backend::TestBackend;
 
     fn open_shared_shell(app: &mut App) -> ShellId {
         #[cfg(windows)]
@@ -3539,6 +3835,62 @@ mod shell_identity_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn text_selection_preserves_live_shell_interrupt_routing() {
+        let mut app = App::new();
+        let id = open_shared_shell(&mut app);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 20)).unwrap();
+        let render = |terminal: &mut ratatui::Terminal<TestBackend>, app: &mut App| {
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        };
+        render(&mut terminal, &mut app);
+        #[cfg(windows)]
+        let command = "for /L %i in (1,1,60) do @echo SELECTION_TEST";
+        #[cfg(not(windows))]
+        let command = "i=0; while [ $i -lt 60 ]; do echo SELECTION_TEST; i=$((i+1)); done";
+        app.handle_paste(command);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let tab = app.shells.get_mut(&id).unwrap();
+            tab.scroll_to(1);
+            let screen = tab.screen_snapshot();
+            if screen.scrollback == 1 && screen.history >= 30 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell did not fill scrollback");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        render(&mut terminal, &mut app);
+        let rect = app.hits.text_areas[0].rect;
+        for (kind, column) in [
+            (MouseEventKind::Down(MouseButton::Left), rect.x),
+            (MouseEventKind::Drag(MouseButton::Left), rect.x + 5),
+            (MouseEventKind::Up(MouseButton::Left), rect.x + 5),
+        ] {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column,
+                    row: rect.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                20,
+            );
+            render(&mut terminal, &mut app);
+        }
+        assert_eq!(app.selection.as_ref().unwrap().text(), Some("SELECT"));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(encode_key(ctrl_c, true, false), [0x03]);
+        app.handle_key(ctrl_c, 20);
+        assert!(!app.confirm_quit);
+        assert!(app.selection.is_none());
+        assert!(app.take_selection_copy().is_none());
+        // PtyTab::write returns the shell to the live viewport before sending input.
+        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 0);
     }
 
     #[test]
