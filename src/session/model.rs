@@ -40,6 +40,9 @@ pub struct Round {
 
 #[derive(Serialize, PartialEq, Debug)]
 pub enum Kind {
+    Instruction,
+    User,
+    Assistant,
     Model,
     Tool,
     Retrieval,
@@ -90,6 +93,8 @@ pub struct Session {
     pub activities: Vec<Activity>,
     #[serde(skip)]
     pub content: BTreeMap<String, Value>,
+    #[serde(skip)]
+    pub raw_records: BTreeMap<usize, Value>,
 }
 
 impl Session {

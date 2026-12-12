@@ -75,7 +75,7 @@ fn rollout_calls_commands_and_rounds() {
     let s = load("codex", "codex.jsonl");
     assert!(s.diagnostics.is_empty());
     assert_eq!(s.turns.len(), 1);
-    assert_eq!(s.activities.len(), 147);
+    assert_eq!(s.activities.len(), 169);
     let tools: Vec<_> = s.execution().filter(|a| a.kind == Kind::Tool).collect();
     assert_eq!(tools.len(), 41);
     assert!(tools
@@ -125,8 +125,8 @@ fn bounded_history() {
 #[test]
 fn replacement_child_usage_revision_and_open_tail() {
     let s = load("codex", "window.jsonl");
-    assert!(matches!(&s.activities[0].links[0],Link::ReplacesWindow(w) if w=="original"));
-    assert!(matches!(&s.activities[1].links[0],Link::UnresolvedThread(t) if t=="child"));
+    assert!(matches!(&s.activities[1].links[0],Link::ReplacesWindow(w) if w=="original"));
+    assert!(matches!(&s.activities[2].links[0],Link::UnresolvedThread(t) if t=="child"));
     let r = s.context(1).unwrap();
     assert_eq!(r.window.as_deref(), Some("next"));
     assert_eq!(r.inputs.len(), 1);
@@ -135,8 +135,8 @@ fn replacement_child_usage_revision_and_open_tail() {
         "summary"
     );
     assert_eq!(r.usage.as_ref().unwrap()["input_tokens"], 4);
-    assert_eq!(s.activities[2].gaps, ["missing result"]);
-    assert_eq!(s.activities[4].gaps, ["missing call"]);
+    assert_eq!(s.activities[3].gaps, ["missing result"]);
+    assert_eq!(s.activities[5].gaps, ["missing call"]);
     assert!(s.context(2).unwrap().usage.is_none());
     assert!(s.context(3).is_none());
 }
@@ -300,7 +300,7 @@ fn early_usage_late_result_and_revision() {
         json!({"type":"token_usage_record","payload":{"response_id":"id14","usage":{"input_tokens":9}}}),
     );
     let s = reader.finish();
-    assert_eq!(s.activities.len(), 2);
+    assert_eq!(s.activities.len(), 3);
     assert_eq!(
         s.execution()
             .find(|a| a.id == pinned)

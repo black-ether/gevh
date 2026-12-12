@@ -1421,10 +1421,15 @@ fn draw_detail_tab(
         let a = &s.activities[index];
         let status = crate::execution::status(a);
         let mut lines = vec![Line::styled(
-            format!("#{} {:?} · {}", index + 1, a.kind, st_label(status)),
+            format!(
+                "#{} {} · {}",
+                index + 1,
+                crate::execution::clean(crate::execution::label(a)),
+                st_label(status)
+            ),
             Style::new().fg(status_color(status)).bold(),
         )];
-        lines.extend(crate::execution::detail(s, a).into_iter().map(Line::raw));
+        lines.extend(crate::execution::detail(s, a));
         draw_detail_text(
             f,
             (&mut app.details.entry(pane).or_default().viewport, palette),
@@ -1851,7 +1856,7 @@ mod tests {
             assert!(!row.contains("Ollama") && !row.contains("p1"));
             if width >= 40 {
                 assert_eq!(app.hits.bottom_buttons.len(), 3);
-                assert!(row.contains("1/147"), "{row}");
+                assert!(row.contains("1/169"), "{row}");
             }
             if width >= 60 {
                 for name in ["Provider", "Model", "Profile"] {

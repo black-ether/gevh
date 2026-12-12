@@ -96,7 +96,7 @@ fn session_arguments_and_sources() {
     }
     for (args, n) in [
         ("--session gev tests/fixtures/gev/direct/events.jsonl", 1),
-        ("--no-osc8 --session codex tests/fixtures/codex.jsonl", 147),
+        ("--no-osc8 --session codex tests/fixtures/codex.jsonl", 169),
     ] {
         assert_eq!(
             parse(args)

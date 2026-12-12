@@ -110,10 +110,15 @@ impl Ingestor {
         let n = self.line;
         let s = &mut self.session;
         match serde_json::from_slice::<Value>(&self.tail) {
-            Ok(row) if row.is_object() => match &mut self.codex {
-                None => gev::read(s, &self.path, n, &row),
-                Some(state) => state.read(s, n, &row),
-            },
+            Ok(row) if row.is_object() => {
+                match &mut self.codex {
+                    None => gev::read(s, &self.path, n, &row),
+                    Some(state) => state.read(s, n, &row),
+                }
+                if row["type"] != "world_state" {
+                    s.raw_records.insert(n, row);
+                }
+            }
             _ => s.diagnostics.push((n, "malformed record".into())),
         }
         self.tail.clear();

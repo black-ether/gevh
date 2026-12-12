@@ -1,0 +1,2 @@
+- 2026-12-13 [G1]: The earlier Execution wall remains awaiting evaluation. This follow-up covers the expanded done criteria in a linked folder. Existing worktree changes in .gitignore, AGENTS.md, docs, app.rs, data.rs and shortcuts.rs predate this task.
+- 2026-12-13 [G1]: R3 clarifies the four-turn coverage and evidence checks. Repeated representations of a single source message do not warrant extra conversational bricks.

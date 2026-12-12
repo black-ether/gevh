@@ -8,6 +8,7 @@ pub struct State {
     // Index into append-only activities. A usage-first round can still accept output.
     current: Option<usize>,
     compaction: usize,
+    base_instructions: Option<usize>,
 }
 
 fn item(s: &mut Session, n: usize, p: &Value) -> Occurrence {
@@ -18,6 +19,7 @@ fn item(s: &mut Session, n: usize, p: &Value) -> Occurrence {
         "reasoning" if p["summary"].as_array().is_some_and(|v| !v.is_empty()) => {
             p["summary"].clone()
         }
+        "reasoning" => p["content"].clone(),
         "function_call" | "custom_tool_call" => {
             serde_json::json!({"name":p["name"],"arguments":p["arguments"],"input":p["input"],"call_id":p["call_id"]})
         }
@@ -254,6 +256,21 @@ impl State {
                 s.session_id = id(&p["session_id"]);
                 s.thread_id = id(&p["id"]);
                 s.records.push(obs("session_meta"));
+                let base = &p["base_instructions"];
+                if let Some(text) = base.as_str().or_else(|| base["text"].as_str()) {
+                    if !text.is_empty() {
+                        let o = s.item(n, "base instructions", text.into());
+                        self.base_instructions = Some(s.activities.len());
+                        s.activity(
+                            Kind::Instruction,
+                            None,
+                            key(&Value::Null, n),
+                            obs("session_meta"),
+                        )
+                        .details
+                        .push(o);
+                    }
+                }
             }
             "turn_context" | "event_msg"
                 if row["type"] == "turn_context"
@@ -366,12 +383,23 @@ impl State {
                     }
                 }
 
+                let details = match kind {
+                    Kind::Command => Some(s.item(n, "command", serde_json::json!({
+                        "command": i["command"], "cwd": i["cwd"], "output": i["aggregated_output"],
+                        "parsed_cmd": i["parsed_cmd"]
+                    }))),
+                    Kind::FileChange => Some(s.item(n, "file change", serde_json::json!({
+                        "changes": i["changes"], "stdout": i["stdout"], "stderr": i["stderr"]
+                    }))),
+                    _ => None,
+                };
                 let a = s.activity(
                     kind,
                     id(&p["turn_id"]).or_else(|| self.turn.clone()),
                     key(&i["id"], n),
                     record,
                 );
+                a.details.extend(details);
                 a.links.extend(parent);
                 if let Some(thread) = child {
                     a.links.push(Link::UnresolvedThread(thread))
@@ -390,6 +418,44 @@ impl State {
                     self.window = window;
                 }
                 let mut o = item(s, n, p);
+                o.reference = seq.map(|v| format!("history:{v}"));
+                let mut message = None;
+                if !historical && k == "message" {
+                    let kind = match o.role.as_str() {
+                        "system" | "developer" => Some(Kind::Instruction),
+                        "user" => Some(Kind::User),
+                        "assistant" => Some(Kind::Assistant),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let base = self.base_instructions.filter(|&i| {
+                            o.role == "developer"
+                                && p["content"].as_array().is_some_and(|parts| {
+                                    parts.len() == 1
+                                        && s.activities[i].details[0]
+                                            .content_id
+                                            .as_ref()
+                                            .and_then(|id| s.content.get(id))
+                                            == parts[0].get("text")
+                                })
+                        });
+                        if let Some(i) = base {
+                            self.base_instructions = None;
+                            s.activities[i].records.push(obs(k));
+                        } else {
+                            let message_turn = turn
+                                .clone()
+                                .or_else(|| {
+                                    id(&p["internal_chat_message_metadata_passthrough"]["turn_id"])
+                                })
+                                .or_else(|| self.turn.clone());
+                            message = Some(s.activities.len());
+                            s.activity(kind, message_turn, key(&Value::Null, n), obs(k))
+                                .details
+                                .push(o.clone());
+                        }
+                    }
+                }
                 let mut tool = None;
                 if call || result {
                     let scope = if call {
@@ -434,6 +500,19 @@ impl State {
                         return;
                     };
                     historical |= s.activities[i].records[0].line <= self.compaction;
+                    if let Some(j) = message {
+                        let parent = s.activities[i].id.clone();
+                        let evidence = s.activities[i]
+                            .round
+                            .as_ref()
+                            .unwrap()
+                            .outputs
+                            .last()
+                            .map_or(Evidence::Unavailable, |output| output.evidence);
+                        s.activities[j]
+                            .links
+                            .push(Link::Parent { parent, evidence });
+                    }
                     if let Some(t) = tool {
                         let evidence = if id(&p["response_id"])
                             .or_else(|| id(&meta["response_id"]))
@@ -468,7 +547,6 @@ impl State {
                     {
                         self.current = None
                     }
-                    o.reference = seq.map(|v| format!("history:{v}"));
                     self.history.push((seq, o))
                 }
             }

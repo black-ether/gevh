@@ -65,6 +65,6 @@ A `Link::Parent` points from tool to model or command to tool. A response ID on 
 |---|---:|---:|---:|---|
 | gev direct | 1 | 1 | 1 | 2 recorded |
 | gev NEED | 1 | 2 | 3 | 2 then 4 recorded, including two retransmissions |
-| Codex gevh development | 1 | 42 | 147 | 2,259 inferred, 421 unavailable |
+| Codex gevh development | 1 | 42 | 169 | 2,259 inferred, 421 unavailable |
 
 The two loopback captures have no provider usage. The 305-row Codex fixture replaces identifiers and text and omits private fields. The original and sanitized rollout agree on counts across all rounds, including 41 paired tools, 58 commands and six file changes. Unavailable positions include opaque reasoning, additional tools and configuration. Counts include repeated occurrences. The separate synthetic window and damaged-record fixtures exercise edge cases and are excluded from totals.

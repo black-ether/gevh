@@ -3045,20 +3045,27 @@ mod viewport_tests {
             crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
                 .unwrap();
         let mut app = App::from_session(session);
-        assert_eq!(app.arrived, 147);
+        assert_eq!(app.arrived, 169);
         assert_eq!(app.next_wakeup(), None);
         assert!(app.events().is_empty());
         let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
         frame(&mut app, &mut terminal);
-        for i in 1..147 {
+        for i in 1..app.arrived {
             key(&mut app, KeyCode::Right);
             assert_eq!(app.sel, Some(i));
         }
         frame(&mut app, &mut terminal);
-        assert!(app.scroll > 0 && app.hits.blocks.iter().any(|(i, _)| *i == 146));
+        assert!(app.scroll > 0 && app.hits.blocks.iter().any(|(i, _)| *i == app.arrived - 1));
         key(&mut app, KeyCode::Home);
         frame(&mut app, &mut terminal);
-        let (i, area) = app.hits.blocks[1];
+        let (i, area) = *app
+            .hits
+            .blocks
+            .iter()
+            .find(|(i, _)| {
+                app.imported.as_ref().unwrap().activities[*i].kind == crate::session::Kind::Tool
+            })
+            .unwrap();
         click(&mut app, area);
         assert_eq!(app.sel, Some(i));
         app.pointer = None;
@@ -3068,8 +3075,8 @@ mod viewport_tests {
         let id = session.activities[i].id.clone();
         assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
         assert!(crate::execution::detail(session, &session.activities[i])
-            .join("\n")
-            .contains(&id));
+            .iter()
+            .any(|line| line.to_string().contains(&id)));
         key(&mut app, KeyCode::Char('p'));
         app.sel = Some(3);
         app.imported.as_mut().unwrap().activities.swap(i, 4);

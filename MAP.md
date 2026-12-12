@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-13 through the Execution wall compatibility corrections. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-13 through imported session fidelity. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -22,7 +22,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/data.rs` — synthetic `Session`/`Event` model, deterministic generation, question/answer fixtures, and real demo files seeded under `<tempdir>/gevh-demo/`. Events are arrival-ordered; running/finished status is derived from the clock rather than mutated state.
 
-`src/execution.rs` — maps finalized session activities to wall categories, statuses and inert Detail text. App keeps the snapshot separate from demo events and resolves imported pins by full activity ID.
+`src/execution.rs` — maps finalized conversation and execution activities to wall categories, statuses and structured, inert Detail. Model Detail shows visible reasoning and usage. Source records, identifiers and evidence follow the primary content. App keeps the snapshot separate from demo events and resolves imported pins by full activity ID.
 
 `src/layout.rs` — tile sizes and cached uniform-grid geometry (`Flow`), visible-slice lookup, and row navigation. Cache inputs are count, width, size, and glyph mode; preserve visible-only drawing for stress sessions.
 
