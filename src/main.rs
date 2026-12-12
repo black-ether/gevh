@@ -3,18 +3,6 @@
 //! Not wired into gev / gev-editor / gev-ai. Fake data only (`src/data.rs`).
 //! Run: `cargo run --release` from the crate directory.
 
-mod answer;
-mod app;
-mod appearance;
-mod bsp;
-mod data;
-mod layout;
-mod metrics;
-mod pty;
-mod shell;
-mod shortcuts;
-mod ui;
-
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
@@ -25,7 +13,10 @@ use crossterm::event::{
 use crossterm::execute;
 use ratatui::Terminal;
 
-use app::{App, Mode};
+use gevh::{
+    draw, preferences_path, save_preferences, seed_workspace, start_metrics, App, Mode,
+    SettingsPage,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--help" || a == "-h") {
@@ -53,9 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
 
     // Real files so the detail pane's file:// link has somewhere to go.
-    let workspace = data::seed_workspace();
+    let workspace = seed_workspace();
     let mut app = App::new();
-    let preferences = appearance::preferences_path();
+    let preferences = preferences_path();
     let shortcut_preferences = preferences
         .as_ref()
         .map(|path| path.with_file_name("shortcuts.conf"));
@@ -122,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn load_or_create_preferences(path: &std::path::Path, defaults: &str) -> io::Result<String> {
     match std::fs::read_to_string(path) {
         Ok(saved) if saved.trim().is_empty() => {
-            appearance::save_preferences(path, defaults)?;
+            save_preferences(path, defaults)?;
             Ok(defaults.to_owned())
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -147,7 +138,7 @@ fn load_or_create_preferences(path: &std::path::Path, defaults: &str) -> io::Res
 fn first_launch_creates_the_shortcut_file_and_later_launches_preserve_it() -> io::Result<()> {
     let directory = std::env::temp_dir().join(format!("gevh-first-launch-{}", std::process::id()));
     let path = directory.join("shortcuts.conf");
-    let defaults = shortcuts::Shortcuts::new().preferences();
+    let defaults = App::new().shortcuts.preferences();
     assert!(defaults.contains("Ctrl+c = Ctrl+c\n"));
     assert_eq!(load_or_create_preferences(&path, &defaults)?, defaults);
     assert_eq!(std::fs::read_to_string(&path)?, defaults);
@@ -173,7 +164,7 @@ fn run<B: ratatui::backend::Backend + io::Write>(
 where
     B::Error: std::error::Error + 'static,
 {
-    let samples = metrics::start();
+    let samples = start_metrics();
     let refresh_interval = Duration::from_millis(250);
     let mut next_refresh = Instant::now();
     // How often to look for pty output while a real shell tab is open.
@@ -195,7 +186,7 @@ where
         }
         if dirty {
             let t0 = Instant::now();
-            terminal.draw(|f| ui::draw(f, app))?;
+            terminal.draw(|f| draw(f, app))?;
             app.note_frame(t0.elapsed());
             dirty = false;
             // ratatui strips escape sequences from cells. Attach the hyperlink after drawing.
@@ -246,14 +237,14 @@ where
                     let before = app.settings_open.then(|| app.appearance_preferences());
                     let shortcuts_before = shortcut_preferences
                         .filter(|_| {
-                            app.settings_open && app.settings_page == app::SettingsPage::Shortcuts
+                            app.settings_open && app.settings_page == SettingsPage::Shortcuts
                         })
                         .map(|path| (path, app.shortcuts.preferences()));
                     app.handle_key(k, h);
                     if let (Some(before), Some(path)) = (before, preferences) {
                         let after = app.appearance_preferences();
                         if before != after {
-                            if let Err(error) = appearance::save_preferences(path, &after) {
+                            if let Err(error) = save_preferences(path, &after) {
                                 app.status_msg = format!("Could not save appearance: {error}");
                             }
                         }
@@ -261,7 +252,7 @@ where
                     if let Some((path, before)) = shortcuts_before {
                         let after = app.shortcuts.preferences();
                         if before != after {
-                            if let Err(error) = appearance::save_preferences(path, &after) {
+                            if let Err(error) = save_preferences(path, &after) {
                                 app.status_msg = format!("Could not save shortcuts: {error}");
                             }
                         }
@@ -291,7 +282,7 @@ where
             {
                 let current = app.layout_preferences();
                 if current != *saved {
-                    match appearance::save_preferences(path, &current) {
+                    match save_preferences(path, &current) {
                         Ok(()) => *saved = current,
                         Err(error) => app.status_msg = format!("Could not save layout: {error}"),
                     }

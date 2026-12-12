@@ -1,0 +1,21 @@
+//! Shared application state and rendering for the interactive demo and headless benchmark.
+
+mod answer;
+mod app;
+mod appearance;
+mod bsp;
+mod data;
+mod layout;
+mod metrics;
+mod pty;
+mod shell;
+mod shortcuts;
+mod ui;
+
+pub use app::{pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage};
+pub use appearance::{preferences_path, save_preferences};
+pub use bsp::Dir;
+pub use data::seed_workspace;
+pub use layout::Size;
+pub use metrics::start as start_metrics;
+pub use ui::draw;

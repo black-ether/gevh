@@ -112,7 +112,6 @@ const MIN_W: u16 = 14;
 const MIN_H: u16 = 4;
 
 impl Layout {
-    #[allow(dead_code)] // Used by the interactive binary.
     pub fn preferences(&self) -> String {
         use std::fmt::Write;
 
@@ -142,7 +141,6 @@ impl Layout {
         output
     }
 
-    #[allow(dead_code)] // Used by the interactive binary.
     pub fn from_preferences(saved: &str) -> Option<Self> {
         use std::collections::HashSet;
 
@@ -370,8 +368,8 @@ impl Layout {
 
     /// The pane whose rectangle contains `(col, row)`. Used by the tests; the app resolves clicks
     /// against rects recorded at draw time instead.
-    #[allow(dead_code)]
-    pub fn pane_at(&self, area: Rect, col: u16, row: u16) -> Option<PaneId> {
+    #[cfg(test)]
+    fn pane_at(&self, area: Rect, col: u16, row: u16) -> Option<PaneId> {
         self.panes(area)
             .into_iter()
             .find(|p| {

@@ -3,8 +3,8 @@
 - H1 — Workspace and shell ownership
   - H1.1 — Implemented. Built-in and saved layout replacements release the old panes’ shells, including when a preset reuses pane IDs. Shared shells stay available, and invalid restores preserve the workspace. Three live-PTY regression tests cover these paths on Windows.
   - H1.2 — Implemented. Monotonic `ShellId` keys in a `BTreeMap` preserve creation order and remove shell index repair from tab and pane closure.
-  - H1.3 — Implemented. Built-in and saved layouts share a reset path, pane closure clears invalid input targets through the same cleanup, and tab closure detaches the closed tab before releasing an unselected shell. Ownership stays in `App` because these operations already coordinate tab and input state there.
-- H3 — Shared library and binary module consolidation.
+  - H1.3 — Provisionally accepted. Built-in and saved layouts share a reset path, pane closure clears invalid input targets through the same cleanup, and tab closure detaches the closed tab before releasing an unselected shell. Ownership stays in `App` because these operations already coordinate tab and input state there.
+- H3 — Implemented. Both binaries use the package library in `src/lib.rs`. Shared inline tests run once in the library, and entry-point responsibilities stay in the binaries.
 - H4 — Viewport ownership and rendering side effects.
 - H5 — Layout parsing and validation.
 - H6 — Modal input routing and tab enumeration.

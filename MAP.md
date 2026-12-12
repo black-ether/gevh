@@ -1,14 +1,16 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-12 through H1.3. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-12 through H3. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
-One standalone Rust package, `gevh`, with two binaries and no library or Cargo workspace. `gevh` is the interactive Session TUI; `bench` renders the same application headlessly. Both build into `target/`. Event streams and model answers are synthetic; shell tabs run real processes. There is no integration with `gev`, `gev-editor`, or `gev-ai`.
+One standalone Rust package, `gevh`, with a shared library, two binaries, and no Cargo workspace. `gevh` is the interactive Session TUI; `bench` renders the same application headlessly. Both build into `target/`. Event streams and model answers are synthetic; shell tabs run real processes. There is no integration with `gev`, `gev-editor`, or `gev-ai`.
 
 ### The map
 
 #### Application (`src/`)
+
+`src/lib.rs` — declares the shared application modules once. The modules are private and selected types and functions are re-exported for the two entry points. Shared inline tests run in the library target.
 
 `src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links after drawing because ratatui filters escapes from cells.
 
@@ -34,7 +36,7 @@ One standalone Rust package, `gevh`, with two binaries and no library or Cargo w
 
 `src/metrics.rs` — background system sampling every five seconds; platform implementations for CPU, RAM, GPU, disk, and network. Unavailable readings remain optional.
 
-`src/bin/bench.rs` — `TestBackend` render timing, `--widths` diagnostics, and `--dump` text/color-buffer captures. Includes application modules using `#[path = "../…"]`; changes to those modules compile into both binaries.
+`src/bin/bench.rs` — `TestBackend` render timing, `--widths` diagnostics, and `--dump` text/color-buffer captures. Uses the shared library for application state and rendering.
 
 #### Repository support
 
@@ -60,13 +62,13 @@ One standalone Rust package, `gevh`, with two binaries and no library or Cargo w
 
 ### Binary footprint
 
-Measured 2026-12-12 from existing Windows release artifacts (both last built 2026-12-12; not rebuilt for this measurement). On-disk executable size only, excluding PDBs, build caches, and runtime memory:
+Measured on Windows on 2026-12-12 with `cargo build --release` before and after H3, both with the same pre-existing worktree edits. Sizes are executable bytes on disk.
 
-| Binary | Bytes | MiB |
-|---|---:|---:|
-| `target/release/gevh.exe` | 1,563,136 | 1.491 |
-| `target/release/bench.exe` | 975,872 | 0.931 |
+| Binary | Before H3 | After H3 | Change |
+|---|---:|---:|---:|
+| `gevh.exe` | 1,620,992 | 1,645,056 | +24,064 (+1.5%) |
+| `bench.exe` | 987,136 | 999,424 | +12,288 (+1.2%) |
 
 ### Checks
 
-Run from the root: `cargo build --release`, `cargo test`, and `cargo fmt -- --check` (`cargo fmt` after Rust edits). Tests live inline in source; `cargo test --bin gevh bsp::` focuses on pane geometry. For input/rendering edits, verify resize, tab focus, and mouse hit-testing in a real terminal; on Unix use `python tools/drive_pty.py target/release/gevh`. For performance edits, compare `cargo run --release --bin bench` before/after; use `-- --widths` for glyph diagnostics.
+Run from the root: `cargo build --release`, `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt -- --check` (`cargo fmt` after Rust edits). Tests live inline in source; `cargo test --lib bsp::` focuses on pane geometry. For input/rendering edits, verify resize, tab focus, and mouse hit-testing in a real terminal; on Unix use `python tools/drive_pty.py target/release/gevh`. For performance edits, compare `cargo run --release --bin bench` before/after; use `-- --widths` for glyph diagnostics.

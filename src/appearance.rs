@@ -276,7 +276,6 @@ impl BrickWeight {
     }
 }
 
-#[allow(dead_code)]
 pub fn preferences_path() -> Option<std::path::PathBuf> {
     use std::env::var_os;
     use std::path::PathBuf;
@@ -294,7 +293,6 @@ pub fn preferences_path() -> Option<std::path::PathBuf> {
     Some(directory.join("gevh").join("appearance.conf"))
 }
 
-#[allow(dead_code)]
 pub fn save_preferences(path: &std::path::Path, settings: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().expect("preferences path has a parent"))?;
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));

@@ -1,0 +1,1 @@
+- 2026-12-12 [G1]: H1.3 is provisionally accepted. Prior task trailers match the ticked groups. The app/data edits, instructions, ignore changes and docs deletions predate H3. The worktree already contains the requested contains_key assertion; stage that assertion independently of the other app edits. No Git remote is configured.

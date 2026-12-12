@@ -153,7 +153,6 @@ pub struct Shortcuts {
 }
 
 impl Shortcuts {
-    #[allow(dead_code)] // Used by the interactive binary.
     pub fn preferences(&self) -> String {
         let mut settings = String::new();
         for binding in &self.bindings {
@@ -167,7 +166,6 @@ impl Shortcuts {
         settings
     }
 
-    #[allow(dead_code)] // Used by the interactive binary.
     pub fn restore_preferences(&mut self, settings: &str) {
         let mut keys: Vec<_> = self
             .bindings

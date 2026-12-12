@@ -323,6 +323,12 @@ pub struct App {
     cpu_sample: (Instant, Duration),
 }
 
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl App {
     pub fn new() -> Self {
         let session = Session::generate_live(0x5EED);
@@ -2997,7 +3003,7 @@ mod close_tests {
         assert_eq!(app.layout.pane_count(), 1);
         assert!(!app.quit, "one pane is left, so the app stays up");
         assert!(
-            app.kinds.get(&0).is_none(),
+            !app.kinds.contains_key(&0),
             "the wall's kind went with its pane"
         );
     }

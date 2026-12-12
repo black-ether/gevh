@@ -8,37 +8,7 @@ use std::time::Instant;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
-#[path = "../answer.rs"]
-mod answer;
-#[path = "../app.rs"]
-#[allow(dead_code)]
-mod app;
-#[path = "../appearance.rs"]
-mod appearance;
-#[path = "../bsp.rs"]
-#[allow(dead_code)]
-mod bsp;
-#[path = "../data.rs"]
-#[allow(dead_code)]
-mod data;
-#[path = "../layout.rs"]
-#[allow(dead_code)]
-mod layout;
-#[path = "../metrics.rs"]
-#[allow(dead_code)]
-mod metrics;
-#[path = "../pty.rs"]
-#[allow(dead_code)]
-mod pty;
-#[path = "../shell.rs"]
-#[allow(dead_code)]
-mod shell;
-#[path = "../shortcuts.rs"]
-mod shortcuts;
-#[path = "../ui.rs"]
-mod ui;
-
-use app::{pane, App, Mode};
+use gevh::{draw, App, Dir, Glyphs, Mode, PaneKind, Size};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,9 +27,9 @@ fn main() {
             w: val("--w").and_then(|v| v.parse().ok()).unwrap_or(120),
             h: val("--h").and_then(|v| v.parse().ok()).unwrap_or(34),
             glyphs: if args.iter().any(|a| a == "--emoji") {
-                app::Glyphs::Emoji
+                Glyphs::Emoji
             } else {
-                app::Glyphs::Text
+                Glyphs::Text
             },
             select: val("--select").and_then(|v| v.parse().ok()),
             detail: args.iter().any(|a| a == "--detail"),
@@ -72,9 +42,9 @@ fn main() {
             scroll: val("--scroll").and_then(|v| v.parse().ok()),
             stress: args.iter().any(|a| a == "--stress"),
             size: if args.iter().any(|a| a == "--large") {
-                layout::Size::Large
+                Size::Large
             } else {
-                layout::Size::Small
+                Size::Small
             },
             clock: val("--clock")
                 .and_then(|v| v.parse().ok())
@@ -105,13 +75,13 @@ fn bench(app: &mut App, mode: Mode) {
     for (w, h) in [(80u16, 24u16), (120, 40), (200, 60)] {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         // warm up: first draw pays the layout cost
-        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
         let mut times = Vec::new();
         for _ in 0..120 {
             // move the clock so spinners/layout cache do real work
             app.clock_ms = app.clock_ms.wrapping_add(16);
             let t = Instant::now();
-            terminal.draw(|f| ui::draw(f, app)).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
             times.push(t.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -135,10 +105,10 @@ fn bench(app: &mut App, mode: Mode) {
 }
 
 struct DumpOpts {
-    size: layout::Size,
+    size: Size,
     w: u16,
     h: u16,
-    glyphs: app::Glyphs,
+    glyphs: Glyphs,
     select: Option<usize>,
     detail: bool,
     /// `--split h` / `--split v`: build a two-pane layout in the dump, for screenshots.
@@ -169,15 +139,15 @@ fn dump_frames(opts: DumpOpts) {
     app.sel = opts.select;
     // `--detail` selects an event and shows its detail tab; the tab itself always exists.
     // Pane 0 is the wall; `--detail` splits a second pane for the detail view.
-    app.set_kind(pane::Kind::Wall);
+    app.set_kind(PaneKind::Wall);
     if opts.detail && app.sel.is_none() {
         app.sel = Some(0);
     }
     if let Some(dir) = &opts.split {
         let dir = if dir.starts_with('v') {
-            bsp::Dir::Vertical
+            Dir::Vertical
         } else {
-            bsp::Dir::Horizontal
+            Dir::Horizontal
         };
         let target = app.layout.focus();
         app.layout.split(target, dir, 0.55);
@@ -188,7 +158,7 @@ fn dump_frames(opts: DumpOpts) {
         app.scroll = s;
     }
     let mut terminal = Terminal::new(TestBackend::new(opts.w, opts.h)).unwrap();
-    terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
     let buf = terminal.backend().buffer().clone();
     if std::env::var_os("DUMP_COLORS").is_some() {
         // One line per cell: symbol, fg, bg. Fed to tools/dump_image.py so the picture can be
