@@ -12,7 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Glyphs, HitRects, Scrollbar, SettingsPage};
 use crate::appearance::{BrickWeight, Palette};
-use crate::data::{Event, Io, Status};
+use crate::data::{Io, Status};
 use crate::layout::Size;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -527,8 +527,8 @@ fn board_bg(glyphs: Glyphs, surface: Color) -> Color {
 }
 
 /// Ink for the glyph when there is no block behind it (emoji mode).
-fn glyph_ink(ev: &Event, st: Status) -> Color {
-    let input = matches!(ev.io, Io::Read);
+fn glyph_ink(io: Io, st: Status) -> Color {
+    let input = matches!(io, Io::Read);
     match st {
         Status::Failed => Color::Rgb(240, 110, 110),
         Status::Cancelled => Color::Rgb(120, 124, 140),
@@ -576,6 +576,7 @@ fn status_color(st: Status) -> Color {
     match st {
         Status::Running => Color::Rgb(120, 180, 255),
         Status::Completed => Color::Rgb(120, 200, 140),
+        Status::Unknown | Status::Incomplete => Color::Rgb(236, 190, 100),
         Status::Failed => Color::Rgb(240, 110, 110),
         Status::Cancelled => Color::Rgb(170, 160, 190),
     }
@@ -676,15 +677,32 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
         .iter()
         .map(|b| (b.ev, b.x, b.y, b.w))
         .collect();
-    let glyph_list: Vec<String> = visible
-        .iter()
-        .map(|(ev, ..)| app.tile_glyph(&app.session.events[*ev]))
-        .collect();
     let current = app.current_running();
     let animate = app.animate;
     let buf = frame.buffer_mut();
-    for ((ev_idx, bx, by, bw), glyph) in visible.into_iter().zip(glyph_list) {
-        let ev = &app.session.events[ev_idx];
+    for (ev_idx, bx, by, bw) in visible {
+        let (kind, io, status, glyph, expensive) = if let Some(s) = &app.imported {
+            let a = &s.activities[ev_idx];
+            let (kind, io) = crate::execution::category(a);
+            let status = crate::execution::status(a);
+            let glyph = match status {
+                Status::Failed | Status::Cancelled | Status::Incomplete => {
+                    app.status_glyph(status, 0).to_owned()
+                }
+                _ if glyphs == Glyphs::Text => kind.glyph().to_string(),
+                _ => kind.emoji().to_string(),
+            };
+            (kind, io, status, glyph, false)
+        } else {
+            let ev = &app.session.events[ev_idx];
+            (
+                ev.kind,
+                ev.io,
+                ev.status_at(now),
+                app.tile_glyph(ev),
+                ev.tokens > crate::data::EXPENSIVE_TOKENS,
+            )
+        };
         let full_y = area.y as i32 + by as i32 - scroll as i32;
         if full_y + tile_h as i32 <= area.y as i32 || full_y >= area.bottom() as i32 {
             continue;
@@ -701,8 +719,8 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
         ));
         draw_tile(
             buf,
-            ev,
-            ev.status_at(now),
+            io,
+            status,
             vis,
             sel == Some(ev_idx),
             current == Some(ev_idx),
@@ -711,11 +729,11 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
             animate,
             now,
             &glyph,
-            ev.tokens > crate::data::EXPENSIVE_TOKENS,
+            expensive,
             palette.accent,
             app.session_colors.selection.color(),
             bg,
-            app.session_colors.brick(ev),
+            app.session_colors.brick(kind, io),
             app.brick_weight,
         );
     }
@@ -729,7 +747,7 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
 #[allow(clippy::too_many_arguments)]
 fn draw_tile(
     buf: &mut Buffer,
-    ev: &Event,
+    io: Io,
     st: Status,
     rect: Rect,
     selected: bool,
@@ -746,7 +764,7 @@ fn draw_tile(
     brick_color: Option<Color>,
     weight: BrickWeight,
 ) {
-    let input = matches!(ev.io, Io::Read);
+    let input = matches!(io, Io::Read);
     // Depth within the family: failed reads sit at the deep end, cancelled at the pale end.
     let t = match st {
         Status::Failed => 0.9,
@@ -759,6 +777,7 @@ fn draw_tile(
             }
         }
         Status::Completed => 0.2,
+        Status::Unknown | Status::Incomplete => 0.55,
     };
     let emoji = glyphs == Glyphs::Emoji;
     let mut fill = if let Some(color) = brick_color {
@@ -813,9 +832,9 @@ fn draw_tile(
                 Color::White
             }
         } else if emoji && is_light(board_bg) {
-            tint(glyph_ink(ev, st), Color::Rgb(0, 0, 0), 0.62)
+            tint(glyph_ink(io, st), Color::Rgb(0, 0, 0), 0.62)
         } else if emoji {
-            glyph_ink(ev, st)
+            glyph_ink(io, st)
         } else if compact_live {
             Color::Rgb(38, 42, 62)
         } else {
@@ -1044,6 +1063,8 @@ fn st_label(st: Status) -> &'static str {
     match st {
         Status::Running => "running",
         Status::Completed => "done",
+        Status::Unknown => "unknown",
+        Status::Incomplete => "incomplete",
         Status::Failed => "failed",
         Status::Cancelled => "cancelled",
     }
@@ -1361,13 +1382,21 @@ fn draw_detail_tab(
     if event_index.is_some() {
         hits.detail_pin_buttons.push((pane, button));
     }
-    let actions = Line::from(vec![
-        Span::styled(" Edit ", placeholder_style),
-        Span::raw(" "),
-        Span::styled(" Clean ", placeholder_style),
-        Span::raw(" "),
-        Span::styled(" Restore ", placeholder_style),
-    ]);
+    let actions = if app.imported.is_some() {
+        Line::from(if pinned {
+            " Pinned · Execution"
+        } else {
+            " Follow · Execution"
+        })
+    } else {
+        Line::from(vec![
+            Span::styled(" Edit ", placeholder_style),
+            Span::raw(" "),
+            Span::styled(" Clean ", placeholder_style),
+            Span::raw(" "),
+            Span::styled(" Restore ", placeholder_style),
+        ])
+    };
     f.render_widget(
         Paragraph::new(actions),
         Rect::new(body.x, body.y, body.width - pin_width, 1),
@@ -1395,6 +1424,25 @@ fn draw_detail_tab(
         );
         return;
     };
+    if let Some(s) = &app.imported {
+        let a = &s.activities[index];
+        let status = crate::execution::status(a);
+        let mut lines = vec![Line::styled(
+            format!("#{} {:?} · {}", index + 1, a.kind, st_label(status)),
+            Style::new().fg(status_color(status)).bold(),
+        )];
+        lines.extend(crate::execution::detail(s, a).into_iter().map(Line::raw));
+        draw_detail_text(
+            f,
+            (&mut app.details.entry(pane).or_default().viewport, palette),
+            pane,
+            body,
+            bg,
+            hits,
+            lines,
+        );
+        return;
+    }
     let ev = &app.session.events[index];
     let st = ev.status_at(app.clock_ms);
     let buf = f.buffer_mut();
@@ -1515,7 +1563,7 @@ fn draw_detail_tab(
     }
 
     // Model context uses its own scroll position and never reads the model answer.
-    let mut out = Rect::new(
+    let out = Rect::new(
         body.x,
         body.y + 2,
         body.width,
@@ -1539,6 +1587,26 @@ fn draw_detail_tab(
             Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
         )));
     }
+    draw_detail_text(
+        f,
+        (&mut app.details.entry(pane).or_default().viewport, palette),
+        pane,
+        out,
+        bg,
+        hits,
+        lines,
+    );
+}
+
+fn draw_detail_text(
+    f: &mut Frame,
+    (viewport_state, palette): (&mut crate::app::TextViewport, Palette),
+    pane: crate::bsp::PaneId,
+    mut out: Rect,
+    bg: Color,
+    hits: &mut HitRects,
+    lines: Vec<Line>,
+) {
     let p = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .style(Style::new().bg(bg));
@@ -1550,12 +1618,7 @@ fn draw_detail_tab(
         content_height = p.line_count(out.width);
     }
     let max_scroll = content_height.saturating_sub(viewport);
-    let scroll = app
-        .details
-        .entry(pane)
-        .or_default()
-        .viewport
-        .fit(out.height, max_scroll);
+    let scroll = viewport_state.fit(out.height, max_scroll);
     if show_bar && max_scroll > 0 {
         let track = Rect::new(out.right(), out.y, 1, out.height);
         let max_scroll = max_scroll.min(usize::from(u16::MAX)) as u16;

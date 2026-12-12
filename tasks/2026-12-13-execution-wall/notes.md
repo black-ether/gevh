@@ -1,0 +1,1 @@
+- 2026-12-13 [G1]: Pre-existing unstaged edits in app, data, shortcuts, AGENTS.md, .gitignore and deleted docs remain outside group commits. No Git remote configured.

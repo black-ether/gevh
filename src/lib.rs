@@ -5,6 +5,7 @@ mod app;
 mod appearance;
 mod bsp;
 mod data;
+mod execution;
 mod layout;
 mod metrics;
 mod pty;

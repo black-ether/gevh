@@ -216,13 +216,13 @@ pub struct SessionColors {
 }
 
 impl SessionColors {
-    pub fn brick(&self, event: &crate::data::Event) -> Option<Color> {
+    pub fn brick(&self, kind: crate::data::Kind, io: crate::data::Io) -> Option<Color> {
         use crate::data::{Io, Kind};
 
-        match event.kind {
+        match kind {
             Kind::Question => self.request,
             Kind::Answer => self.answer,
-            _ if event.io == Io::Read => self.input,
+            _ if io == Io::Read => self.input,
             _ => self.output,
         }
         .color()

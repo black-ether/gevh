@@ -258,16 +258,22 @@ impl SettingsPage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DetailId {
+    Demo(u64),
+    Imported(String),
+}
+
 #[derive(Default)]
 pub(crate) struct TextViewport {
-    event: Option<u64>,
+    event: Option<DetailId>,
     scroll: u16,
     page: u16,
     max_scroll: u16,
 }
 
 impl TextViewport {
-    pub(crate) fn show(&mut self, event: Option<u64>) {
+    pub(crate) fn show(&mut self, event: Option<DetailId>) {
         if self.event != event {
             *self = Self {
                 event,
@@ -304,12 +310,13 @@ impl TextViewport {
 
 #[derive(Default)]
 pub(crate) struct DetailView {
-    pub(crate) pinned: Option<u64>,
+    pub(crate) pinned: Option<DetailId>,
     pub(crate) viewport: TextViewport,
 }
 
 pub struct App {
     pub session: Session,
+    pub(crate) imported: Option<crate::session::Session>,
     pub mode: Mode,
     pub glyphs: Glyphs,
     /// Block size, cycled with `t`: 3x1 compact (default) or 4x2 board.
@@ -389,9 +396,21 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
-        let session = Session::generate_live(0x5EED);
+        Self::workspace(None)
+    }
+
+    pub fn from_session(session: crate::session::Session) -> Self {
+        Self::workspace(Some(session))
+    }
+
+    fn workspace(imported: Option<crate::session::Session>) -> Self {
+        let session = Session {
+            events: vec![],
+            total_ms: 0,
+        };
         let mut app = Self {
             session,
+            imported,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             size: crate::layout::Size::Small,
@@ -446,11 +465,20 @@ impl App {
             latest_question: None,
             session_started: false,
         };
-        app.restart_session(app.mode);
+        if let Some(s) = &app.imported {
+            app.arrived = s.activities.len();
+            app.sel = (app.arrived > 0).then_some(0);
+            app.follow = false;
+        } else {
+            app.restart_session(app.mode);
+        }
         app
     }
 
     pub fn restart_session(&mut self, mode: Mode) {
+        if self.imported.is_some() {
+            return;
+        }
         self.clear_text_selection();
         self.mode = mode;
         self.session = match mode {
@@ -479,12 +507,26 @@ impl App {
     }
 
     pub fn events(&self) -> &[Event] {
+        if self.imported.is_some() {
+            return &[];
+        }
         &self.session.events[..self.arrived]
     }
 
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
-        if let Some(pinned) = self.details.get(&pane).and_then(|view| view.pinned) {
-            self.events().iter().position(|event| event.id == pinned)
+        if let Some(pinned) = self
+            .details
+            .get(&pane)
+            .and_then(|view| view.pinned.as_ref())
+        {
+            match pinned {
+                DetailId::Demo(id) => self.events().iter().position(|e| e.id == *id),
+                DetailId::Imported(id) => self
+                    .imported
+                    .as_ref()?
+                    .execution()
+                    .position(|a| a.id == *id),
+            }
         } else {
             self.sel.filter(|&index| index < self.arrived)
         }
@@ -492,17 +534,26 @@ impl App {
 
     fn detail_event(&self, pane: crate::bsp::PaneId) -> Option<&Event> {
         self.detail_event_index(pane)
-            .map(|index| &self.events()[index])
+            .and_then(|index| self.events().get(index))
+    }
+
+    fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailId> {
+        let i = self.detail_event_index(pane)?;
+        if let Some(s) = &self.imported {
+            Some(DetailId::Imported(s.activities[i].id.clone()))
+        } else {
+            Some(DetailId::Demo(self.events()[i].id))
+        }
     }
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
-        let mut event = self.detail_event(pane).map(|event| event.id);
+        let mut event = self.detail_id(pane);
         if event.is_none() {
             // A pin whose event disappeared becomes a Follow view.
             if let Some(view) = self.details.get_mut(&pane) {
                 view.pinned = None;
             }
-            event = self.detail_event(pane).map(|event| event.id);
+            event = self.detail_id(pane);
         }
         let view = self.details.entry(pane).or_default();
         view.viewport.show(event);
@@ -519,14 +570,14 @@ impl App {
         view.pinned = if view.pinned.is_some() {
             None
         } else {
-            view.viewport.event
+            view.viewport.event.clone()
         };
         self.prepare_detail(pane);
         self.detail_scroll_drag = None;
     }
 
     pub(crate) fn answer_viewport(&mut self, pane: crate::bsp::PaneId) -> &mut TextViewport {
-        let event = self.answer_event().map(|event| event.id);
+        let event = self.answer_event().map(|event| DetailId::Demo(event.id));
         let viewport = self.answers.entry(pane).or_default();
         viewport.show(event);
         viewport
@@ -581,6 +632,8 @@ impl App {
     /// emoji mode deliberately uses double-width emoji so width bugs show up in real terminals.
     pub fn status_glyph(&self, st: Status, spin: usize) -> &'static str {
         match (self.glyphs, st) {
+            (_, Status::Incomplete) => "…",
+            (_, Status::Unknown) => "?",
             (Glyphs::Text, Status::Running) => SPINNER_TEXT[spin % SPINNER_TEXT.len()],
             (Glyphs::Text, Status::Completed) => "✓",
             (Glyphs::Text, Status::Failed) => "✗",
@@ -1392,6 +1445,9 @@ impl App {
             return;
         }
         if self.kind() == pane::Kind::System {
+            if self.imported.is_some() {
+                return;
+            }
             match self.shortcuts.resolve(key, Scope::Prompt) {
                 Some(binding) if binding.code == KeyCode::Enter => self.submit_prompt(),
                 Some(binding) => self.prompt.edit(binding),
@@ -2300,7 +2356,7 @@ impl App {
         }
         self.sync_pointer_pane();
         match self.kind() {
-            pane::Kind::System => self.prompt.paste(text),
+            pane::Kind::System if self.imported.is_none() => self.prompt.paste(text),
             pane::Kind::Shell(shell_id) => {
                 if let Some(tab) = self.shells.get_mut(&shell_id) {
                     tab.write(text.as_bytes());
@@ -3411,7 +3467,7 @@ mod viewport_tests {
         key(&mut app, KeyCode::Char('p'));
         let saved = app.layout_preferences();
         assert!(app.restore_layout("invalid").is_none());
-        assert_eq!(app.details[&left].pinned, Some(1));
+        assert_eq!(app.details[&left].pinned, Some(DetailId::Demo(1)));
         app.restore_layout(&saved).unwrap();
         assert!(app.details.is_empty());
         assert!(app.hits.detail_pin_buttons.is_empty());
@@ -3426,7 +3482,7 @@ mod viewport_tests {
         app.set_kind(Kind::Detail);
         app.sel = Some(1);
         key(&mut app, KeyCode::Char('p'));
-        assert_eq!(app.details[&pane].pinned, Some(1));
+        assert_eq!(app.details[&pane].pinned, Some(DetailId::Demo(1)));
         app.session.events.swap(0, 1);
         app.sel = Some(1);
         assert_eq!(app.detail_event(pane).unwrap().id, 1);

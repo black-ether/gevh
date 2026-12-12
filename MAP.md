@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-13 through incremental ingestion. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-13 through Execution projection. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -21,6 +21,8 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 `src/selection.rs` — pane- and view-owned visible text ranges. Validates ranges against the current rendered glyphs, highlights wide glyphs as units, and extracts rows without pane chrome or scrollbar gutters.
 
 `src/data.rs` — synthetic `Session`/`Event` model, deterministic generation, question/answer fixtures, and real demo files seeded under `<tempdir>/gevh-demo/`. Events are arrival-ordered; running/finished status is derived from the clock rather than mutated state.
+
+`src/execution.rs` — maps finalized session activities to wall categories, statuses and inert Detail text. App keeps the snapshot separate from demo events and resolves imported pins by full activity ID.
 
 `src/layout.rs` — tile sizes and cached uniform-grid geometry (`Flow`), visible-slice lookup, and row navigation. Cache inputs are count, width, size, and glyph mode; preserve visible-only drawing for stress sessions.
 

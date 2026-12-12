@@ -142,6 +142,8 @@ pub struct Event {
 /// Derived status, computed from the clock. Not stored on the event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    Unknown,
+    Incomplete,
     Running,
     Completed,
     Failed,
