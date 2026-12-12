@@ -1,0 +1,2 @@
+- 2026-12-12 [G1]: Follow-up to bottom-bar, which remains awaiting evaluation. Existing dirty source/docs/instruction edits are preserved outside this commit. G1 trailers match the prior bottom-bar task. No Git remote is configured.
+- 2026-12-12 [G1]: Detail elapsed time remains visible and needs 100 ms updates; restricted redraws to visible running Details, including follow and pinned views. Regression checks prove clock-only redraws stop and feedback renders separately. Test results include pre-existing source edits, which remain outside the commit.

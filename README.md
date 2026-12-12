@@ -258,8 +258,8 @@ What it costs and what it does not do:
   repainted unconditionally, and with a real shell focused that was ~10 KB/s of terminal traffic
   and 300 cursor moves a second: the shell's caret strobed and looked like it was ignoring
   keystrokes. Now `tick()` reports whether anything *visible* changed (a brick arrived, a pty byte
-  landed, the displayed tenth-of-a-second or the spinner phase moved), and everything else —
-  fps/cpu counters, the clock, bare mouse movement — does not repaint. Measured: 10 frame draws
+  landed, a visible Detail elapsed time or the spinner phase moved), and bare clock changes or
+  mouse movement do not repaint. Bottom-bar frame/FPS/draw-time/process-CPU collection is removed. Measured: 10 frame draws
   over 5 idle seconds with a real shell focused, down from ~300; keystroke echo latency 1 ms.
 - **Animation is suppressed while a real shell has focus.** Every redraw repositions the host
   terminal's cursor, so a 90 ms spinner next to a caret is a fight the caret loses. None of the
@@ -416,7 +416,7 @@ Without an open shell tab, the event loop waits on input and session updates.
 
 Idle with nothing animating writes **zero bytes to the terminal** (verified over a 5 s window in
 stress mode: 0 bytes emitted). With animation on, redraws are timer-driven at the spinner cadence
-(90 ms), which the on-screen counter reports as ~9–14 fps. That is the spinner cadence, not a
+(90 ms), previously reported by the removed on-screen counter as ~9–14 fps. That is the spinner cadence, not a
 performance ceiling: a frame costs 0.1–0.4 ms, so the Session could redraw ~250× faster than it does.
 
 ## What looked good

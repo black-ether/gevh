@@ -185,9 +185,7 @@ where
             }
         }
         if dirty {
-            let t0 = Instant::now();
             terminal.draw(|f| draw(f, app))?;
-            app.note_frame(t0.elapsed());
             dirty = false;
             if let Some(text) = app.take_selection_copy() {
                 use crossterm::clipboard::CopyToClipboard;

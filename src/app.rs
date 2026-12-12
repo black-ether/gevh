@@ -363,15 +363,7 @@ pub struct App {
     pub shortcuts: crate::shortcuts::Shortcuts,
     pub flow: Flow,
 
-    // timing / stats
     last_tick: Instant,
-    pub frames: u64,
-    pub draw_us_last: u128,
-    pub draw_us_avg: f64,
-    fps_window_start: Instant,
-    fps_window_frames: u64,
-    pub fps: f64,
-    pub cpu_pct: f64,
     pub system_metrics: crate::metrics::Metrics,
     /// Transient message shown in the status line (e.g. the result of opening a link).
     pub status_msg: String,
@@ -381,9 +373,6 @@ pub struct App {
     pub(crate) prompt: PromptInput,
     latest_question: Option<usize>,
     session_started: bool,
-    /// `clock_label()` as of the last tick, so a tick that does not change the displayed tenth of
-    /// a second is not treated as a screen change.
-    last_clock_label: u64,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
     spinner_phase: u64,
     /// Last known mouse position, so keys can be routed to the pane under the pointer even though
@@ -392,7 +381,6 @@ pub struct App {
     /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
     /// kitty, iTerm2, WezTerm) make the link ctrl/cmd-clickable. Off with `--no-osc8`.
     pub osc8: bool,
-    cpu_sample: (Instant, Duration),
 }
 
 impl Default for App {
@@ -450,25 +438,16 @@ impl App {
             shortcuts: crate::shortcuts::Shortcuts::new(),
             flow: Flow::default(),
             last_tick: Instant::now(),
-            frames: 0,
-            draw_us_last: 0,
-            draw_us_avg: 0.0,
-            fps_window_start: Instant::now(),
-            fps_window_frames: 0,
-            fps: 0.0,
-            cpu_pct: 0.0,
             system_metrics: crate::metrics::Metrics::default(),
             status_msg: String::new(),
             osc8: true,
             pointer: None,
-            last_clock_label: 0,
             spinner_phase: 0,
             shells: BTreeMap::new(),
             next_shell_id: 0,
             prompt: PromptInput::default(),
             latest_question: None,
             session_started: false,
-            cpu_sample: (Instant::now(), cpu_self()),
         };
         app.restart_session(app.mode);
         app
@@ -687,40 +666,30 @@ impl App {
         }
         let target = (self.clock_ms + elapsed_ms).min(self.session.total_ms);
         let before_arrived = self.arrived;
-        let pin_finished = self
-            .next_pinned_completion()
-            .is_some_and(|end| end <= target);
+        let detail_end = self.next_detail_completion();
+        let detail_finished = detail_end.is_some_and(|end| end <= target);
+        let previous_clock = self.clock_ms;
         self.clock_ms = target.min(self.session.total_ms);
         while self.arrived < self.session.events.len()
             && self.session.events[self.arrived].start_ms <= self.clock_ms
         {
             self.arrived += 1;
         }
-        // Only these change what is on screen. The clock and the fps/cpu counters do not: repainting
-        // for them moved the host terminal's cursor every frame, which strobes a real shell's caret.
-        // While a real shell has focus, animation is a hazard rather than a nicety: every redraw
-        // repositions the host terminal's cursor, so a 90 ms spinner plus a header clock that
-        // ticks ten times a second makes the shell's caret flicker and steals it from where you
-        // are typing. Freeze both; the wall still repaints when a brick arrives or the pty speaks.
+        // Avoid animation-driven redraws while typing in a shell.
         let quiet = self.kind_is_shell();
         let phase = self.spinner_phase_at(self.clock_ms);
         let phase_changed =
             !quiet && self.animate && self.any_running() && phase != self.spinner_phase;
         self.spinner_phase = phase;
-        let clock_changed = !quiet && self.clock_label() != self.last_clock_label;
-        self.last_clock_label = self.clock_label();
-        self.arrived != before_arrived || phase_changed || clock_changed || pin_finished
+        let detail_changed =
+            !quiet && detail_end.is_some() && previous_clock / 100 != self.clock_ms / 100;
+        self.arrived != before_arrived || phase_changed || detail_changed || detail_finished
     }
 
     /// The spinner glyph only changes every 90 ms; comparing the phase rather than the clock means
     /// a tick that does not cross a frame boundary is not a reason to redraw.
     fn spinner_phase_at(&self, clock: u64) -> u64 {
         clock / 90
-    }
-
-    /// The header's `t=24.0s`, at the precision it is actually shown (0.1 s).
-    fn clock_label(&self) -> u64 {
-        self.clock_ms / 100
     }
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
@@ -733,7 +702,7 @@ impl App {
                 .events
                 .get(self.arrived)
                 .map(|event| event.start_ms),
-            self.next_pinned_completion().map(|end| {
+            self.next_detail_completion().map(|end| {
                 if self.kind_is_shell() {
                     end
                 } else {
@@ -755,12 +724,10 @@ impl App {
         next
     }
 
-    fn next_pinned_completion(&self) -> Option<u64> {
-        self.details
+    fn next_detail_completion(&self) -> Option<u64> {
+        self.kinds
             .iter()
-            .filter(|(pane, view)| {
-                view.pinned.is_some() && self.kind_in(**pane) == pane::Kind::Detail
-            })
+            .filter(|(_, kind)| **kind == pane::Kind::Detail)
             .filter_map(|(&pane, _)| self.detail_event(pane))
             .filter(|event| event.status_at(self.clock_ms) == Status::Running)
             .map(Event::end_ms)
@@ -792,26 +759,6 @@ impl App {
             .rev()
             .take(64)
             .any(|e| e.status_at(self.clock_ms) == Status::Running)
-    }
-
-    pub fn note_frame(&mut self, draw_time: Duration) {
-        self.frames += 1;
-        self.draw_us_last = draw_time.as_micros();
-        let n = self.frames as f64;
-        self.draw_us_avg = self.draw_us_avg * ((n - 1.0) / n) + draw_time.as_secs_f64() * 1e6 / n;
-        self.fps_window_frames += 1;
-        let elapsed = self.fps_window_start.elapsed();
-        if elapsed >= Duration::from_secs(1) {
-            self.fps = self.fps_window_frames as f64 / elapsed.as_secs_f64();
-            self.fps_window_frames = 0;
-            self.fps_window_start = Instant::now();
-            let (since, cpu0) = self.cpu_sample;
-            let cpu1 = cpu_self();
-            let wall = since.elapsed().as_secs_f64().max(1e-9);
-            let delta = cpu1.saturating_sub(cpu0).as_secs_f64();
-            self.cpu_pct = (delta / wall) * 100.0;
-            self.cpu_sample = (Instant::now(), cpu1);
-        }
     }
 
     // ---- input ----
@@ -2444,23 +2391,6 @@ impl App {
 const SPINNER_TEXT: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_EMOJI: &[&str] = &["🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙"];
 
-/// Self CPU time from /proc/self/stat (Linux). Returns zero elsewhere.
-pub fn cpu_self() -> Duration {
-    let Ok(s) = std::fs::read_to_string("/proc/self/stat") else {
-        return Duration::ZERO;
-    };
-    // Fields after the comm field (which may contain spaces): split on the last ')'.
-    let Some(rest) = s.rsplit_once(')').map(|(_, r)| r) else {
-        return Duration::ZERO;
-    };
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    // rest[0] is state; utime is field 14 overall => index 11 here; stime => 12.
-    let utime: u64 = f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let stime: u64 = f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let hz = 100u64; // USER_HZ, universally 100 on Linux
-    Duration::from_millis((utime + stime) * 1000 / hz)
-}
-
 /// A panel pane: what it shows, and which shell tab backs it.
 pub mod pane {
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -3414,6 +3344,36 @@ mod viewport_tests {
         assert_ne!(bar(&app, left).track.height, left_bar.track.height);
         assert_eq!(bar(&app, right).thumb, right_thumb);
         assert_eq!(app.details[&right].viewport.scroll, right_bar.max_scroll);
+    }
+
+    #[test]
+    fn clock_redraws_only_when_a_running_detail_is_visible() {
+        let mut app = app_with_events(1);
+        app.session_started = true;
+        app.animate = false;
+        app.clock_ms = 0;
+        app.session.total_ms = 2000;
+        app.session.events[0].start_ms = 0;
+        app.session.events[0].dur_ms = 1000;
+        app.kinds.clear();
+        assert!(!app.advance_session(100));
+        assert_eq!(app.next_wakeup(), None);
+
+        app.set_kind(Kind::Detail);
+        assert_eq!(app.next_wakeup(), Some(Duration::from_millis(100)));
+        assert!(app.advance_session(100));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        frame(&mut app, &mut terminal);
+        let pane = app.layout.focus();
+        assert!(body_text(&app, &terminal, pane).contains("0.2s"));
+
+        app.set_kind(Kind::Wall);
+        assert!(!app.advance_session(100));
+        assert_eq!(app.next_wakeup(), None);
+        app.set_kind(Kind::Detail);
+        assert!(app.advance_session(700));
+        assert_eq!(app.next_wakeup(), None);
+        assert!(!app.advance_session(100));
     }
 
     #[test]

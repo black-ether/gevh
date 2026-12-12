@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-12 through bounded post-consolidation cleanup. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-12 through bottom-bar metric cleanup. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -14,9 +14,9 @@ One standalone Rust package, `gevh`, with a shared library, two binaries, and no
 
 `src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
 
-`src/app.rs` — `App` state and behavior: session clock, manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines.
+`src/app.rs` — `App` state and behavior: session clock, manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines and elapsed-time refreshes for visible running Details. Removed bottom-bar diagnostics have no frame timing or self CPU sampler.
 
-`src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
+`src/ui.rs` — full-frame rendering: BSP panes, tile board, tabs, detail/answer/prompt views, PTY cells, settings, menus, and scrollbars. Bottom controls show glyph mode and provider/model/profile selectors; nonempty status/error feedback gets a separate row above the controls. Rebuilds `App::hits` each frame; mouse handling must use these recorded rectangles rather than independently reconstructing geometry.
 
 `src/selection.rs` — pane- and view-owned visible text ranges. Validates ranges against the current rendered glyphs, highlights wide glyphs as units, and extracts rows without pane chrome or scrollbar gutters.
 
