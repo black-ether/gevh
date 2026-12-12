@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-12. Commit/branch unavailable: this directory has no Git metadata. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-12 through H1.2. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -53,6 +53,8 @@ One standalone Rust package, `gevh`, with two binaries and no library or Cargo w
 ### Cross-module contracts
 
 **Preferences.** `main` owns disk I/O; `App`, BSP, and shortcuts serialize their respective state. Files are `appearance.conf`, `shortcuts.conf`, and `layout.conf` under the platform config directory's `gevh/` (`APPDATA`, macOS Application Support, or XDG config/`~/.config`). Appearance can fall back to legacy `gev-pro/appearance.conf`. Layout saves tree/focus and non-shell tab state; it does not restore running shells.
+
+**Shell identity and ownership.** `App` stores PTYs in a `BTreeMap<ShellId, PtyTab>` keyed by monotonically assigned, workspace-local IDs. Key iteration gives creation order. Pane selections, closed-tab markers and UI hit targets use the same IDs. Layout replacement drops pane-owned PTYs, retains shared PTYs under their existing IDs, and leaves the allocator in place.
 
 **Rendering and input.** `main → App/ui`; UI consumes BSP/Flow geometry and records hit targets for App input. PTY output updates the emulator off-thread and signals the application; the renderer consumes snapshots. Preserve wide-cell continuation handling when changing PTY rendering.
 

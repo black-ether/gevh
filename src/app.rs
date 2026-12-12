@@ -4,6 +4,7 @@
 //! `None` means "nothing can change until input arrives" — the loop then blocks with no timer,
 //! so an idle wall costs no redraws.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -45,6 +46,10 @@ pub struct CustomShell {
     pub error: Option<String>,
 }
 
+/// Identifies a shell for the lifetime of this workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ShellId(u64);
+
 /// Rects captured during the last draw. Clicks are resolved against these, same pattern as
 /// ai.outer_rect: the draw pass is the only source of truth for where things are.
 #[derive(Default, Clone)]
@@ -58,7 +63,7 @@ pub struct HitRects {
     /// Clickable file links in visible detail panes.
     pub file_links: Vec<FileLink>,
     pub detail_scrollbars: Vec<Scrollbar>,
-    pub shell_scrollbars: Vec<(usize, Scrollbar)>,
+    pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
     /// (view, owning pane, rect) for each tab drawn last frame.
     pub tabs: Vec<(pane::Kind, crate::bsp::PaneId, Rect)>,
     pub tab_menu: Option<Rect>,
@@ -256,7 +261,7 @@ pub struct App {
     /// The pane a mouse drag is currently resizing, plus where the drag started.
     drag: Option<Drag>,
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
-    shell_scroll_drag: Option<(crate::bsp::PaneId, usize, u16)>,
+    shell_scroll_drag: Option<(crate::bsp::PaneId, ShellId, u16)>,
     pub detail_scroll: u16,
     pub answer_scroll: u16,
     pub scroll: u16,
@@ -297,7 +302,9 @@ pub struct App {
     pub system_metrics: crate::metrics::Metrics,
     /// Transient message shown in the status line (e.g. the result of opening a link).
     pub status_msg: String,
-    pub shells: Vec<crate::pty::PtyTab>,
+    // IDs increase monotonically, so key order is tab creation order.
+    pub shells: BTreeMap<ShellId, crate::pty::PtyTab>,
+    next_shell_id: u64,
     pub prompt: PromptInput,
     latest_question: Option<usize>,
     demo_question_at: Option<u64>,
@@ -374,7 +381,8 @@ impl App {
             pointer: None,
             last_clock_label: 0,
             spinner_phase: 0,
-            shells: Vec::new(),
+            shells: BTreeMap::new(),
+            next_shell_id: 0,
             prompt: PromptInput::default(),
             latest_question: None,
             demo_question_at: None,
@@ -634,7 +642,7 @@ impl App {
 
     pub fn pump_shells(&mut self) -> bool {
         let mut changed = false;
-        for tab in &mut self.shells {
+        for tab in self.shells.values_mut() {
             changed |= tab.pump();
         }
         changed
@@ -785,7 +793,7 @@ impl App {
     fn discard_pane_shells(&mut self) {
         // A replacement creates new panes, even when their numeric IDs match the old ones.
         // Shared shells remain available through the new tab lists.
-        self.shells.retain(|shell| shell.owner.is_none());
+        self.shells.retain(|_, shell| shell.owner.is_none());
         self.shell_scroll_drag = None;
     }
 
@@ -1252,8 +1260,8 @@ impl App {
             _ => {}
         }
 
-        if let pane::Kind::Shell(i) = self.kind() {
-            if let Some(tab) = self.shells.get_mut(i) {
+        if let pane::Kind::Shell(shell_id) = self.kind() {
+            if let Some(tab) = self.shells.get_mut(&shell_id) {
                 tab.write(&encode_key(
                     key,
                     key.modifiers.contains(KeyModifiers::CONTROL),
@@ -1404,7 +1412,7 @@ impl App {
                     .map(Kind::SessionTab),
             )
             .chain([Kind::Detail, Kind::Answer, Kind::System])
-            .chain((0..self.shells.len()).map(Kind::Shell))
+            .chain(self.shells.keys().copied().map(Kind::Shell))
             .filter(move |&tab| self.tab_is_open(id, tab))
     }
 
@@ -1414,8 +1422,8 @@ impl App {
     }
 
     pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
-        if let pane::Kind::Shell(index) = kind {
-            return self.shells.get(index).is_some_and(|shell| {
+        if let pane::Kind::Shell(shell_id) = kind {
+            return self.shells.get(&shell_id).is_some_and(|shell| {
                 shell.owner.is_none_or(|owner| owner == id)
                     && !self.closed_tabs.contains(&(id, kind))
             });
@@ -1501,7 +1509,7 @@ impl App {
             self.closed_tabs.extend(
                 [Kind::Wall, Kind::Detail, Kind::Answer, Kind::System]
                     .into_iter()
-                    .chain((0..self.shells.len()).map(Kind::Shell))
+                    .chain(self.shells.keys().copied().map(Kind::Shell))
                     .map(|kind| (id, kind)),
             );
             // Ignore the previous pointer location until the next mouse event so the new
@@ -1518,8 +1526,8 @@ impl App {
             match self.spawn_shell(&crate::shell::executable()) {
                 Ok(mut shell) => {
                     shell.owner = Some(id);
-                    self.set_kind_in(id, Kind::Shell(self.shells.len()));
-                    self.shells.push(shell);
+                    let shell_id = self.insert_shell(shell);
+                    self.set_kind_in(id, Kind::Shell(shell_id));
                 }
                 Err(error) => {
                     self.set_kind_in(id, Kind::Detail);
@@ -1539,10 +1547,17 @@ impl App {
         self.session_tabs.remove(&focused);
         self.closed_tabs.retain(|(id, _)| *id != focused);
         let active = self.kinds.remove(&focused);
-        for i in (0..self.shells.len()).rev() {
-            if self.shells[i].owner == Some(focused) || active == Some(pane::Kind::Shell(i)) {
-                self.remove_unused_shell(i);
-            }
+        let shells_to_close: Vec<_> = self
+            .shells
+            .iter()
+            .rev()
+            .filter_map(|(&shell_id, shell)| {
+                (shell.owner == Some(focused) || active == Some(pane::Kind::Shell(shell_id)))
+                    .then_some(shell_id)
+            })
+            .collect();
+        for shell_id in shells_to_close {
+            self.remove_unused_shell(shell_id);
         }
         self.pointer = None;
     }
@@ -1561,9 +1576,9 @@ impl App {
                     tabs.retain(|&open| open != tab);
                 }
             }
-            Kind::Shell(index) => {
+            Kind::Shell(shell_id) => {
                 self.closed_tabs.insert((id, kind));
-                self.remove_unused_shell(index);
+                self.remove_unused_shell(shell_id);
             }
             _ => {
                 self.closed_tabs.insert((id, kind));
@@ -1571,33 +1586,13 @@ impl App {
         }
     }
 
-    fn remove_unused_shell(&mut self, index: usize) {
-        if self
-            .kinds
-            .values()
-            .any(|kind| *kind == pane::Kind::Shell(index))
-        {
+    fn remove_unused_shell(&mut self, shell_id: ShellId) {
+        let shell_kind = pane::Kind::Shell(shell_id);
+        if self.kinds.values().any(|&kind| kind == shell_kind) {
             return;
         }
-        self.shells.remove(index);
-        self.closed_tabs = self
-            .closed_tabs
-            .drain()
-            .filter_map(|(id, kind)| match kind {
-                pane::Kind::Shell(other) if other == index => None,
-                pane::Kind::Shell(other) if other > index => {
-                    Some((id, pane::Kind::Shell(other - 1)))
-                }
-                _ => Some((id, kind)),
-            })
-            .collect();
-        for kind in self.kinds.values_mut() {
-            if let pane::Kind::Shell(other) = kind {
-                if *other > index {
-                    *other -= 1;
-                }
-            }
-        }
+        self.shells.remove(&shell_id);
+        self.closed_tabs.retain(|&(_, kind)| kind != shell_kind);
     }
 
     fn move_sel(&mut self, dir: i8, viewport_h: u16) {
@@ -1786,7 +1781,7 @@ impl App {
                 self.detail_scroll_drag = None;
                 self.shell_scroll_drag = None;
                 let point = (m.column, m.row).into();
-                if let Some(&(index, bar)) = self
+                if let Some(&(shell_id, bar)) = self
                     .hits
                     .shell_scrollbars
                     .iter()
@@ -1797,12 +1792,12 @@ impl App {
                         m.row - bar.thumb.y
                     } else {
                         let offset = bar.thumb.height / 2;
-                        if let Some(tab) = self.shells.get_mut(index) {
+                        if let Some(tab) = self.shells.get_mut(&shell_id) {
                             tab.scroll_to(bar.max_scroll - bar.scroll_at(m.row, offset));
                         }
                         offset
                     };
-                    self.shell_scroll_drag = Some((bar.pane, index, grab_offset));
+                    self.shell_scroll_drag = Some((bar.pane, shell_id, grab_offset));
                     return;
                 }
                 if let Some(bar) = self
@@ -1896,7 +1891,9 @@ impl App {
                     .iter()
                     .find(|(_, _, rect)| rect.contains(position))
                 {
-                    self.set_kind_in(owner, kind);
+                    if !matches!(kind, pane::Kind::Shell(_)) || self.tab_is_open(owner, kind) {
+                        self.set_kind_in(owner, kind);
+                    }
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -1913,8 +1910,8 @@ impl App {
                         pane::Kind::Answer => {
                             self.answer_scroll = self.answer_scroll.saturating_add(3);
                         }
-                        pane::Kind::Shell(i) => {
-                            if let Some(tab) = self.shells.get_mut(i) {
+                        pane::Kind::Shell(shell_id) => {
+                            if let Some(tab) = self.shells.get_mut(&shell_id) {
                                 tab.scroll(-3);
                             }
                         }
@@ -1941,8 +1938,8 @@ impl App {
                         pane::Kind::Answer => {
                             self.answer_scroll = self.answer_scroll.saturating_sub(3);
                         }
-                        pane::Kind::Shell(i) => {
-                            if let Some(tab) = self.shells.get_mut(i) {
+                        pane::Kind::Shell(shell_id) => {
+                            if let Some(tab) = self.shells.get_mut(&shell_id) {
                                 tab.scroll(3);
                             }
                         }
@@ -1958,14 +1955,14 @@ impl App {
                 self.scroll = self.scroll.saturating_sub(3);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some((pane, index, grab_offset)) = self.shell_scroll_drag {
+                if let Some((pane, shell_id, grab_offset)) = self.shell_scroll_drag {
                     if let Some((_, bar)) = self
                         .hits
                         .shell_scrollbars
                         .iter()
-                        .find(|(shell, bar)| *shell == index && bar.pane == pane)
+                        .find(|(shell, bar)| *shell == shell_id && bar.pane == pane)
                     {
-                        if let Some(tab) = self.shells.get_mut(index) {
+                        if let Some(tab) = self.shells.get_mut(&shell_id) {
                             let scroll =
                                 bar.scroll_at(m.row, grab_offset.min(bar.thumb.height - 1));
                             tab.scroll_to(bar.max_scroll - scroll);
@@ -2028,6 +2025,25 @@ impl App {
         crate::pty::PtyTab::spawn(cols, rows, shell)
     }
 
+    fn insert_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
+        let id = ShellId(self.next_shell_id);
+        self.next_shell_id = self
+            .next_shell_id
+            .checked_add(1)
+            .expect("shell ID exhausted");
+        self.shells.insert(id, tab);
+        id
+    }
+
+    #[cfg(test)]
+    fn focused_shell_id(&self) -> ShellId {
+        let pane::Kind::Shell(shell_id) = self.kind() else {
+            panic!("expected a shell in the focused pane: {}", self.status_msg);
+        };
+        assert!(self.shells.contains_key(&shell_id));
+        shell_id
+    }
+
     fn open_shell(&mut self) {
         self.open_shell_with(&crate::shell::executable());
     }
@@ -2041,8 +2057,8 @@ impl App {
     fn try_open_shell(&mut self, shell: &std::path::Path) -> std::io::Result<()> {
         let tab = self.spawn_shell(shell)?;
         self.status_msg = format!("opened {}", tab.title());
-        self.set_kind(pane::Kind::Shell(self.shells.len()));
-        self.shells.push(tab);
+        let shell_id = self.insert_shell(tab);
+        self.set_kind(pane::Kind::Shell(shell_id));
         Ok(())
     }
 
@@ -2072,8 +2088,8 @@ impl App {
         self.sync_pointer_pane();
         match self.kind() {
             pane::Kind::System => self.prompt.paste(text),
-            pane::Kind::Shell(i) => {
-                if let Some(tab) = self.shells.get_mut(i) {
+            pane::Kind::Shell(shell_id) => {
+                if let Some(tab) = self.shells.get_mut(&shell_id) {
                     tab.write(text.as_bytes());
                 }
             }
@@ -2169,8 +2185,8 @@ pub mod pane {
         Answer,
         /// Compose a question for the model.
         System,
-        /// A shell tab by index into `App::shells`.
-        Shell(usize),
+        /// A shell tab by its stable identity.
+        Shell(super::ShellId),
     }
 
     impl Kind {
@@ -2232,17 +2248,18 @@ mod layout_tests {
         let mut app = App::new();
         app.split_focused(crate::bsp::Dir::Horizontal);
         let owner = app.layout.focus();
-        assert_eq!(app.kind(), Kind::Shell(0), "{}", app.status_msg);
+        let owned = app.focused_shell_id();
         app.try_open_shell(&crate::shell::executable()).unwrap();
+        let shared = app.focused_shell_id();
         app.set_kind(Kind::Detail);
-        assert!(app.tab_is_open(owner, Kind::Shell(0)));
+        assert!(app.tab_is_open(owner, Kind::Shell(owned)));
 
         app.choose_layout(0);
-        assert_eq!(app.shells.len(), 1);
-        assert!(app.tab_is_open(0, Kind::Shell(0)));
-        assert!(app.shells[0].owner.is_none());
-        assert!(!app.shells[0].exited());
-        app.set_kind(Kind::Shell(0));
+        assert_eq!(app.shells.keys().copied().collect::<Vec<_>>(), [shared]);
+        assert!(app.tab_is_open(0, Kind::Shell(shared)));
+        assert!(app.shells[&shared].owner.is_none());
+        assert!(!app.shells.get_mut(&shared).unwrap().exited());
+        app.set_kind(Kind::Shell(shared));
         app.close_focused_tab();
         assert!(app.shells.is_empty());
     }
@@ -2254,7 +2271,10 @@ mod layout_tests {
         let mut app = App::new();
         app.split_focused(crate::bsp::Dir::Horizontal);
         let owner = app.layout.focus();
-        assert_eq!(app.kind(), Kind::Shell(0), "{}", app.status_msg);
+        let owned = app.focused_shell_id();
+        app.try_open_shell(&crate::shell::executable()).unwrap();
+        let shared = app.focused_shell_id();
+        app.set_kind(Kind::Shell(owned));
         let saved = app.current_layout_preferences();
         app.layout_presets.push(("Split".to_owned(), saved.clone()));
 
@@ -2262,8 +2282,11 @@ mod layout_tests {
         assert_eq!(app.layout.focus(), owner);
         assert_eq!(app.current_layout_preferences(), saved);
         assert_eq!(app.layout_presets.len(), 1);
-        assert!(app.shells.is_empty());
-        assert!(!app.tab_is_open(owner, Kind::Shell(0)));
+        assert_eq!(app.shells.keys().copied().collect::<Vec<_>>(), [shared]);
+        assert!(app.tab_is_open(owner, Kind::Shell(shared)));
+        assert!(!app.tab_is_open(owner, Kind::Shell(owned)));
+        app.try_open_shell(&crate::shell::executable()).unwrap();
+        assert!(app.focused_shell_id() > shared);
     }
 
     #[test]
@@ -2273,7 +2296,7 @@ mod layout_tests {
         let mut app = App::new();
         app.split_focused(crate::bsp::Dir::Horizontal);
         let owner = app.layout.focus();
-        assert_eq!(app.kind(), Kind::Shell(0), "{}", app.status_msg);
+        let owned = app.focused_shell_id();
         let saved = app.layout_preferences();
 
         assert!(app.restore_layout(&format!("{saved}invalid\n")).is_none());
@@ -2282,10 +2305,10 @@ mod layout_tests {
             .is_none());
         assert_eq!(app.layout_preferences(), saved);
         assert_eq!(app.layout.focus(), owner);
-        assert_eq!(app.kind(), Kind::Shell(0));
+        assert_eq!(app.kind(), Kind::Shell(owned));
         assert_eq!(app.shells.len(), 1);
-        assert_eq!(app.shells[0].owner, Some(owner));
-        assert!(!app.shells[0].exited());
+        assert_eq!(app.shells[&owned].owner, Some(owner));
+        assert!(!app.shells.get_mut(&owned).unwrap().exited());
     }
 
     #[test]
@@ -2716,8 +2739,9 @@ mod close_tests {
         app.handle_paste(&format!("\"{}\"", shell.display()));
         app.handle_key(enter, 10);
         assert!(app.custom_shell.is_none());
-        assert_eq!(app.kind_in(owner), pane::Kind::Shell(0));
-        assert_eq!(app.shells[0].title(), crate::shell::label(&shell));
+        let shell_id = app.focused_shell_id();
+        assert_eq!(app.layout.focus(), owner);
+        assert_eq!(app.shells[&shell_id].title(), crate::shell::label(&shell));
     }
 
     #[cfg(windows)]
@@ -2765,13 +2789,9 @@ mod close_tests {
             ),
             10,
         );
-        assert_eq!(
-            app.kind_in(owner),
-            pane::Kind::Shell(0),
-            "{}",
-            app.status_msg
-        );
-        assert!(app.shells[0].title().eq_ignore_ascii_case("cmd"));
+        let shell_id = app.focused_shell_id();
+        assert_eq!(app.layout.focus(), owner);
+        assert!(app.shells[&shell_id].title().eq_ignore_ascii_case("cmd"));
         assert!(app.tab_menu.is_none());
         assert!(app.shell_menu.is_none());
     }
@@ -2887,6 +2907,7 @@ mod close_tests {
         let mut app = App::new();
         app.split_focused(crate::bsp::Dir::Horizontal);
         let focused = app.layout.focus();
+        let shell = pane::Kind::Shell(app.focused_shell_id());
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -2902,7 +2923,7 @@ mod close_tests {
         app.add_session_tab(focused);
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
         assert_eq!(app.layout.focus(), focused);
-        assert_eq!(app.kind_in(focused), pane::Kind::Shell(0));
+        assert_eq!(app.kind_in(focused), shell);
         assert!(app.extra_session_tabs(focused).is_empty());
         assert_eq!(app.layout.pane_count(), 2);
     }
@@ -2926,20 +2947,161 @@ mod close_tests {
 }
 
 #[cfg(test)]
+mod shell_identity_tests {
+    use super::*;
+    use pane::Kind;
+
+    fn open_shared_shell(app: &mut App) -> ShellId {
+        #[cfg(windows)]
+        let shell = std::path::PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        #[cfg(not(windows))]
+        let shell = std::path::PathBuf::from("/bin/sh");
+        app.try_open_shell(&shell).unwrap();
+        app.focused_shell_id()
+    }
+
+    fn open_shell_tabs(app: &App, pane: crate::bsp::PaneId) -> Vec<ShellId> {
+        app.open_tabs(pane)
+            .filter_map(|kind| match kind {
+                Kind::Shell(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
+        let mut app = App::new();
+        let original = app.layout.focus();
+        let first = open_shared_shell(&mut app);
+        let survivor = open_shared_shell(&mut app);
+        let middle = open_shared_shell(&mut app);
+        let last = open_shared_shell(&mut app);
+        let other = app
+            .layout
+            .split(original, crate::bsp::Dir::Horizontal, 0.5)
+            .unwrap();
+        app.set_kind_in(other, Kind::Shell(survivor));
+        app.layout.set_focus(original);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 28)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let drawn = app
+            .hits
+            .tabs
+            .iter()
+            .filter_map(|&(kind, pane, rect)| match kind {
+                Kind::Shell(id) if pane == original => Some((id, rect)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            drawn.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            [first, survivor, middle, last]
+        );
+
+        for (removed, expected) in [
+            (first, &[survivor, middle, last][..]),
+            (middle, &[survivor, last][..]),
+            (last, &[survivor][..]),
+        ] {
+            app.set_kind(Kind::Shell(removed));
+            app.close_focused_tab();
+            assert_eq!(open_shell_tabs(&app, original), expected);
+            assert_eq!(app.kind_in(other), Kind::Shell(survivor));
+            assert!(!app.shells.contains_key(&removed));
+        }
+
+        let new_shell = open_shared_shell(&mut app);
+        assert!(new_shell > last);
+        assert_eq!(open_shell_tabs(&app, original), [survivor, new_shell]);
+        let stale_rect = drawn[0].1;
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: stale_rect.x,
+                row: stale_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            10,
+        );
+        assert_eq!(app.kind_in(original), Kind::Shell(new_shell));
+
+        app.pointer = None;
+        app.layout.set_focus(other);
+        app.handle_paste("echo H12_ROUTED");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
+        let has_output = |id| {
+            app.shells[&id].screen_snapshot().lines.iter().any(|line| {
+                let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
+                text.trim() == "H12_ROUTED"
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !has_output(survivor) {
+            assert!(
+                Instant::now() < deadline,
+                "surviving shell did not receive input"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!has_output(new_shell));
+    }
+
+    #[test]
+    fn shared_selection_and_closed_markers_survive_unrelated_removal() {
+        let mut app = App::new();
+        let original = app.layout.focus();
+        let earlier = open_shared_shell(&mut app);
+        let shared_id = open_shared_shell(&mut app);
+        let shared = Kind::Shell(shared_id);
+        let other = app
+            .layout
+            .split(original, crate::bsp::Dir::Horizontal, 0.5)
+            .unwrap();
+        app.set_kind_in(other, shared);
+        app.layout.set_focus(original);
+        app.close_focused_tab();
+
+        assert!(!app.tab_is_open(original, shared));
+        assert_eq!(app.kind_in(other), shared);
+        assert!(app.tab_is_open(other, shared));
+
+        app.set_kind(Kind::Shell(earlier));
+        app.close_focused_tab();
+        assert!(app.closed_tabs.contains(&(original, shared)));
+        assert!(!app.tab_is_open(original, shared));
+        assert_eq!(app.kind_in(other), shared);
+
+        app.layout.set_focus(other);
+        app.set_kind(Kind::Detail);
+        assert!(app.tab_is_open(other, shared));
+        app.set_kind(shared);
+        app.close_focused_tab();
+        assert!(!app.shells.contains_key(&shared_id));
+        assert!(!app.closed_tabs.iter().any(|&(_, kind)| kind == shared));
+    }
+}
+
+#[cfg(test)]
 mod shortcut_tests {
     use super::*;
 
     #[test]
     fn ctrl_c_prompts_in_a_shell_and_escape_cancels() {
         let mut app = App::new();
-        app.set_kind(pane::Kind::Shell(0));
+        let shell = pane::Kind::Shell(ShellId(0));
+        app.set_kind(shell);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         app.handle_key(ctrl_c, 5);
         assert!(app.confirm_quit);
         assert!(!app.quit);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 5);
         assert!(!app.confirm_quit);
-        assert_eq!(app.kind(), pane::Kind::Shell(0));
+        assert_eq!(app.kind(), shell);
         app.handle_key(ctrl_c, 5);
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 5);
         assert!(app.quit);
@@ -2952,12 +3114,9 @@ mod shortcut_tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), 5);
         let split = app.layout.focus();
         assert_ne!(split, original);
-        assert_eq!(app.kind(), pane::Kind::Shell(0), "{}", app.status_msg);
-        assert_eq!(
-            app.open_tabs(split).collect::<Vec<_>>(),
-            [pane::Kind::Shell(0)]
-        );
-        assert!(!app.tab_is_open(original, pane::Kind::Shell(0)));
+        let shell = pane::Kind::Shell(app.focused_shell_id());
+        assert_eq!(app.open_tabs(split).collect::<Vec<_>>(), [shell]);
+        assert!(!app.tab_is_open(original, shell));
 
         app.set_kind(pane::Kind::Detail);
         app.close_focused_pane();
@@ -3005,7 +3164,8 @@ mod shortcut_tests {
         app.split_focused(crate::bsp::Dir::Horizontal);
         let auxiliary = app.layout.focus();
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        for kind in [Kind::Detail, Kind::Answer, Kind::System, Kind::Shell(0)] {
+        let shell = Kind::Shell(app.focused_shell_id());
+        for kind in [Kind::Detail, Kind::Answer, Kind::System, shell] {
             app.layout.set_focus(auxiliary);
             app.set_kind(kind);
             app.handle_key(escape, 5);

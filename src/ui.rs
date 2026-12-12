@@ -1107,8 +1107,7 @@ fn draw_pane(
     let shells = app
         .shells
         .iter()
-        .enumerate()
-        .map(|(i, tab)| (Some(Kind::Shell(i)), format!(" {} ", tab.title())));
+        .map(|(&shell_id, tab)| (Some(Kind::Shell(shell_id)), format!(" {} ", tab.title())));
     for (view, label) in pinned.into_iter().chain(extra).chain(tabs).chain(shells) {
         if label.is_empty() || view.is_some_and(|kind| !app.tab_is_open(id, kind)) {
             continue;
@@ -1168,13 +1167,13 @@ fn draw_pane(
         crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
         crate::app::pane::Kind::Answer => draw_answer(f, app, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
-        crate::app::pane::Kind::Shell(i) => {
-            if let Some(tab) = app.shells.get_mut(i) {
+        crate::app::pane::Kind::Shell(shell_id) => {
+            if let Some(tab) = app.shells.get_mut(&shell_id) {
                 if let Some((track, thumb, max_scroll)) =
                     draw_pty_tab(f, tab, body, term_bg, focused, palette)
                 {
                     hits.shell_scrollbars.push((
-                        i,
+                        shell_id,
                         Scrollbar {
                             pane: id,
                             track,
