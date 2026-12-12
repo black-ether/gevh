@@ -1,0 +1,1 @@
+- 2026-12-12 [G1]: The initial worktree contained user edits in src/app.rs, src/data.rs, AGENTS.md and .gitignore, plus deletions under docs/. Keep these outside both commits. The repository has no configured remote.
