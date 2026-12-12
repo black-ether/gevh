@@ -1,1 +1,2 @@
 - 2026-12-13 [G1]: Existing unrelated working tree edits excluded. No remote configured.
+- 2026-12-13 [G2]: First-line Codex round IDs survive response confirmation. Conservative ambiguity handling preserves unresolved rows. Reordered replay probes are defensive tests, not producer guarantees.

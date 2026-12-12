@@ -18,4 +18,5 @@
 # Multi-harness sessions
 
 - First implementation — Headless gev and Codex import, Execution and round Context implemented. [Contract, fixtures and Windows verification](docs/SESSION-IMPORT.md). Accepted for the documented offline fixtures only. Live observation remains open.
-- Deferred — Claude reader, profile and session discovery, interactive integration and runtime control.
+- Incremental ingestion — Implemented in `gevh::session`. Open snapshots, stable IDs, delayed correlation and parent evidence await independent evaluation. See the [append contract](docs/SESSION-IMPORT.md#append-api).
+- Deferred — Filesystem monitoring, imported Detail bindings, Claude reader, profile and session discovery, interactive integration and runtime control.

@@ -14,19 +14,50 @@ cargo run --quiet --bin inspect -- codex tests/fixtures/window.jsonl 1
 
 ## Contract
 
-One read-only snapshot represents a session with an optional thread and optional turn IDs. A turn may span several model rounds. Each round is a model activity. Other activity kinds cover correlated tools, retrievals, commands, file changes, compaction and child work. Execution follows first observation in file order. A response boundary can appear after its tool call. Session and turn observations are separate from activity counts.
+One read-only source represents a session with an optional thread and optional turn IDs. A turn may span several model rounds. Each round is a model activity. Other activity kinds cover correlated tools, retrievals, commands, file changes, compaction and child work. Execution follows first observation in file order. A response boundary can appear after its tool call. Session and turn observations are separate from activity counts.
 
-An activity ID hashes adapter and canonical path, known session and thread, turn, kind and native key (line fallback). It survives reimport at that location. Moving the file changes scope. Native references use one-based lines and optional producer ordinals. Timestamps describe observations. Missing closure, usage or timing carries no implication of success, failure or zero cost.
+An activity ID hashes adapter and canonical path, session, thread and turn known at creation, kind and native key (line fallback). Codex model activities always use their first observed line. A native response ID enriches the existing round in place. Appending records never renames, removes or merges exposed activities. Save the activity ID and use `Session::resolve` after appends. Status, usage and completion do not participate. Replaying the same bytes at the same path preserves IDs. Moving or rewriting the source or comparing with the older snapshot importer has no such guarantee. Native references use one-based lines and optional producer ordinals. Timestamps describe observations. Missing closure, usage or timing carries no implication of success, failure or zero cost.
 
 Context contains ordered inputs and outputs. The round ID, direction and array position identify an occurrence. Equal compact JSON values share a SHA-256 content key within the snapshot. Equality alone establishes no causal link. Occurrences keep role, source line, phase, status and evidence. Recorded means directly observed, HashVerified means a reconstructed logical message matched its digest, Inferred marks sequence-based membership, and Unavailable preserves a gap. Inspect round gaps even when every visible item has content. Usage belongs to the round.
 
+## Append API
+
+```rust
+use gevh::session::{Ingestor, import};
+use std::path::Path;
+
+fn replay(path: &Path) -> std::io::Result<()> {
+    let mut stream = Ingestor::new("codex", path)?;
+    for chunk in std::fs::read(path)?.chunks(4096) {
+        stream.push(chunk);
+        let open = stream.snapshot();
+        let _count = open.execution().count();
+    }
+    let closed = stream.finish();
+    assert_eq!(closed.projection(None), import("codex", path)?.projection(None));
+    Ok(())
+}
+```
+
+Pass an existing source path and either `gev` or `codex`. Supply newly appended bytes exactly once, starting at offset zero. The caller owns reads and offsets. LF delimits rows, including CRLF. An empty push or temporary EOF does nothing. The reader buffers a trailing fragment, even valid JSON or split UTF-8. A malformed delimited row produces a line diagnostic immediately. Only consuming `finish` parses a nonempty unterminated tail and marks missing counterparts and incomplete rounds. `snapshot` borrows the current session without flushing, cloning or replaying it. Save IDs or owned projections before the next mutable call.
+
+Offline import streams through this same API. Equivalent results assume identical bytes, source scope and unchanged gev sidecars available at record time. There is no sidecar retry, file watching, rotation handling, persistence, selection binding or runtime control. Start a fresh reader for a replaced source. Memory grows with retained history, round inputs, content and the unfinished line. Lookups scan activities.
+
 ## Built-in readers
 
-The inspector passes JSONL objects with line numbers to a selected reader and finalizes open work at EOF. Readers own correlation, sidecar resolution and native interpretation. The model and projections consume normalized activities and occurrences. Unknown or malformed rows retain diagnostic locations. Payloads are data and are never executed.
+The library passes JSONL objects with line numbers to a selected reader. The offline inspector treats EOF as final. Readers own correlation, sidecar resolution and native interpretation. The model and projections consume normalized activities and occurrences. Unknown or malformed rows retain diagnostic locations. Payloads are data and are never executed.
 
 - gev pairs request events within turns and links NEED retrievals to requests. Only plain filenames beneath the adjacent payloads directory are accepted. Logged request hashes are checked when present. Context shows submitted message content and assembled response text. The audit copies omit the local log directory and retain original sidecar bytes.
-- Codex pairs calls and results by turn and call ID. Command outcomes remain independent. Usage rows identify response boundaries. A repeat updates that response, while cumulative counters and token-count mirrors are ignored. Output membership follows nearby items and sampling bounds. Unmatched output can form an unconfirmed round. Missing sequence metadata limits reconstruction. Compaction replaces history. Child references remain unresolved. Neither the outbound envelope nor a dispatch time is established.
+- Codex uses native call and response IDs, constrained by supplied turns. A unique match can receive a result or usage revision even after turn completion or compaction. Later usage replaces the accounting value. Token-count mirrors are ignored. The outbound envelope and dispatch time remain unknown.
 - The Claude compatibility test retains a prefix and checks compact sorted JSON against an independent SHA-256 value. An unmatched tail reference stays in position. This verifies logical content only. There is no Claude reader.
+
+## Codex correlation and relationships
+
+A model activity appears at first output or usage. Explicit response IDs take precedence. Without a shared ID, pairing is inferred from a unique compatible unaccounted round or an open usage-first boundary and nearby output with a common sampling cutoff. Both Execution and Context expose `response_id`. Reordered tests exercise defensive behavior and establish no producer ordering guarantee. Missing IDs and cutoffs can make distinct responses indistinguishable.
+
+Compaction replaces input history and clears the current grouping. Known prior calls and responses can still receive updates without inserting old items into replacement history. Unknown records tagged for another window and ambiguous native matches retain the original row in session records under `native.unresolved` with a line diagnostic. Without window tags or identifying relationships, chronology can be the only evidence. Old input snapshots are not reconstructed retroactively.
+
+A `Link::Parent` points from tool to model or command to tool. A response ID on a call or an explicit matching command call reference gives Recorded evidence. Grouped output and a single open tool in the same turn and window give Inferred evidence. Multiple open tools without a reference leave a command unlinked with a diagnostic. Commands retain their independent status and timing. An explicit command reference with no known call stays unresolved. Child thread references remain external.
 
 ## Windows sample results
 

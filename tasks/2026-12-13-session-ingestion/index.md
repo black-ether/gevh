@@ -1,6 +1,6 @@
 ---
 id: session-ingestion
-status: active
+status: awaiting-evaluation
 base: f22445d
 revision: 1
 requests: [R1]
@@ -20,6 +20,15 @@ Done when: Open prefixes retain identities and evidence, late data resolves cons
 - [x] G1 (R1): Share byte ingestion and explicit finalization | tests: gevh 85 pass (local)
   - [x] S1: Move readers and projections into the library and delegate inspect.
   - [x] S2: Test byte replay, temporary EOF and malformed tails and update the map.
-- [ ] G2 (R1): Preserve round identities and correlate late records and relationships
+- [x] G2 (R1): Preserve round identities and correlate late records and relationships | tests: gevh 94 pass (local)
+  - [x] S1: Replay fixture prefixes and add late, ambiguous and compaction regressions.
+  - [x] S2: Materialize durable rounds and link tools and commands with evidence.
+  - [x] S3: Update the contract and plan and run Windows verification.
 
 # Close-out
+
+Outcome: Done-when met locally. Independent evaluation pending.
+Verified: Windows working tree gevh 94 pass (local, 93 library including 18 session tests, 1 main, 0 bench, 0 inspect). Includes a pre-existing user test. Formatting, strict all-target Clippy, release build and release inspector fixture checks passed.
+Not verified: Other platforms, clean checkout and remote CI. No remote configured.
+Deviations: None. In-place response enrichment avoids merges and aliases.
+Left over: Missing identifiers can limit inference. No sidecar retry, rotation handling, monitoring or interactive bindings.

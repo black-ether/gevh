@@ -5,8 +5,9 @@ pub struct State {
     turn: Option<String>,
     window: Option<String>,
     history: Vec<(Option<u64>, Occurrence)>,
-    pending: Vec<Occurrence>,
-    bound: Option<u64>,
+    // Index into append-only activities. A usage-first round can still accept output.
+    current: Option<usize>,
+    compaction: usize,
 }
 
 fn item(s: &mut Session, n: usize, p: &Value) -> Occurrence {
@@ -29,59 +30,202 @@ fn item(s: &mut Session, n: usize, p: &Value) -> Occurrence {
     o
 }
 
+fn unresolved(s: &mut Session, mut obs: Observation, row: &Value, why: &str) {
+    s.diagnostics.push((obs.line, why.into()));
+    obs.native.insert("unresolved".into(), row.clone());
+    s.records.push(obs);
+}
+
+// Missing turn IDs are wildcards only for a unique native match.
+fn unique(mut candidates: impl Iterator<Item = usize>) -> Result<Option<usize>, ()> {
+    let first = candidates.next();
+    if candidates.next().is_some() {
+        Err(())
+    } else {
+        Ok(first)
+    }
+}
+
+fn lookup(
+    s: &Session,
+    kind: Kind,
+    turn: &Option<String>,
+    field: &str,
+    value: &str,
+) -> Result<Option<usize>, ()> {
+    unique(
+        s.activities
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                a.kind == kind
+                    && (turn.is_none() || a.turn.is_none() || &a.turn == turn)
+                    && a.records
+                        .iter()
+                        .any(|o| o.native.get(field).and_then(id).as_deref() == Some(value))
+            })
+            .map(|(i, _)| i),
+    )
+}
+
 impl State {
-    fn response(&mut self, s: &mut Session, obs: Observation, p: &Value) {
+    fn round(
+        &mut self,
+        s: &mut Session,
+        row: &Value,
+        mut obs: Observation,
+        output: Option<Occurrence>,
+    ) -> Option<usize> {
         let n = obs.line;
-        let turn = id(&p["turn_id"]).or_else(|| self.turn.clone());
-        let a = s.activity(Kind::Model, turn, key(&p["response_id"], n), obs);
-        let r = a.round.as_mut().unwrap();
-        if p["usage"].is_object() {
-            r.usage = Some(p["usage"].clone())
-        }
-        // A repeated response updates accounting without consuming later output.
-        if a.records.len() > 1 {
-            return;
-        }
-        r.window = self.window.clone();
-        r.gaps
-            .push("partial history only, outbound envelope unavailable".into());
-        if p["response_id"].is_null() {
-            r.gaps.push("unconfirmed response boundary".into())
-        }
-        // Exclude output and tool results beyond the observed sampling cutoff.
-        if let Some(bound) = self.bound.take() {
-            r.sampled_through = Some(bound);
-            if self.history.iter().any(|(seq, _)| seq.is_none()) {
-                r.gaps.push("items without sequence excluded".into())
-            }
-            for (seq, o) in &self.history {
-                if seq.is_some_and(|v| v <= bound) {
-                    let mut input = o.clone();
-                    if input.content_id.is_some() {
-                        input.evidence = Evidence::Inferred
-                    }
-                    r.inputs.push(input)
+        let usage = output.is_none();
+        let p = &row["payload"];
+        let meta = &row["metadata"];
+        let turn = id(&p["turn_id"]).or_else(|| id(&meta["turn_id"]));
+        let window = id(&p["window_id"]).or_else(|| id(&meta["window_id"]));
+        let response = id(&p["response_id"]).or_else(|| id(&meta["response_id"]));
+        let bound = meta["sampled_through_sequence"].as_u64();
+        let mut target = None;
+        if let Some(key) = &response {
+            obs.native.insert("response_id".into(), key.clone().into());
+            match lookup(s, Kind::Model, &turn, "response_id", key) {
+                Ok(found) => target = found,
+                Err(()) => {
+                    unresolved(s, obs, row, "ambiguous response");
+                    return None;
                 }
             }
+        }
+        if let Some(i) = target {
+            let r = s.activities[i].round.as_ref().unwrap();
+            if window.is_some() && r.window.is_some() && window != r.window {
+                unresolved(s, obs, row, "conflicting response window");
+                return None;
+            }
         } else {
-            r.gaps.push("sample boundary unavailable".into())
+            if window.is_some() && self.window.is_some() && window != self.window {
+                unresolved(s, obs, row, "unresolved window");
+                return None;
+            }
+            if self.window.is_none() {
+                self.window = window.clone()
+            }
+            let compatible = |a: &Activity| {
+                let Some(r) = &a.round else { return false };
+                a.records[0].line > self.compaction
+                    && (turn.is_none() || a.turn.is_none() || turn == a.turn)
+                    && (bound.is_none()
+                        || r.sampled_through.is_none()
+                        || bound == r.sampled_through)
+                    && (response.is_none() || r.response_id.is_none())
+            };
+            if usage {
+                // Only an unaccounted output is eligible for a new response boundary.
+                match unique(
+                    s.activities
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| {
+                            compatible(a)
+                                && !a.records.iter().any(|o| o.event == "token_usage_record")
+                        })
+                        .map(|(i, _)| i),
+                ) {
+                    Ok(found) => target = found,
+                    Err(()) => {
+                        unresolved(s, obs, row, "ambiguous output for usage");
+                        return None;
+                    }
+                }
+            } else if let Some(i) = self.current.filter(|&i| compatible(&s.activities[i])) {
+                let r = s.activities[i].round.as_ref().unwrap();
+                if r.outputs.is_empty()
+                    && s.execution().any(|a| {
+                        compatible(a)
+                            && a.turn == s.activities[i].turn
+                            && a.round.as_ref().is_some_and(|other| {
+                                other.outputs.is_empty() && other.response_id != r.response_id
+                            })
+                    })
+                {
+                    unresolved(s, obs, row, "ambiguous usage for output");
+                    return None;
+                }
+                if r.outputs.is_empty() || r.sampled_through == bound {
+                    target = Some(i)
+                }
+            }
         }
-        r.outputs = std::mem::take(&mut self.pending);
-        if r.outputs.is_empty() {
-            r.gaps.push("response items unavailable".into())
+        let i = if let Some(i) = target {
+            s.activities[i].records.push(obs);
+            i
+        } else {
+            let i = s.activities.len();
+            let a = s.activity(
+                Kind::Model,
+                turn.clone().or_else(|| self.turn.clone()),
+                format!("line:{n}"),
+                obs,
+            );
+            let r = a.round.as_mut().unwrap();
+            r.window = window.or_else(|| self.window.clone());
+            r.gaps
+                .push("partial history only, outbound envelope unavailable".into());
+            i
+        };
+        let a = &mut s.activities[i];
+        if a.turn.is_none() {
+            a.turn = turn
         }
+        let r = a.round.as_mut().unwrap();
+        let explicit = response.is_some();
+        if explicit {
+            r.response_id = response
+        }
+        if usage {
+            if p["usage"].is_object() {
+                r.usage = Some(p["usage"].clone())
+            }
+            // Siblings can follow accounting when they share a sampling cutoff.
+            if target.is_none() && (self.turn.is_none() || self.turn == a.turn) {
+                self.current = Some(i);
+            } else if self.current == Some(i)
+                && !r.outputs.is_empty()
+                && r.sampled_through.is_none()
+            {
+                self.current = None;
+            }
+        } else if let Some(mut o) = output {
+            if r.outputs.is_empty() {
+                r.sampled_through = bound;
+                if a.records[0].line <= self.compaction {
+                    r.gaps.push("prior history unavailable".into());
+                } else if let Some(bound) = bound {
+                    for (seq, item) in &self.history {
+                        if seq.is_some_and(|v| v <= bound) {
+                            let mut input = item.clone();
+                            if input.content_id.is_some() {
+                                input.evidence = Evidence::Inferred
+                            }
+                            r.inputs.push(input)
+                        }
+                    }
+                    if self.history.iter().any(|(seq, _)| seq.is_none()) {
+                        r.gaps.push("items without sequence excluded".into())
+                    }
+                } else {
+                    r.gaps.push("sample boundary unavailable".into())
+                }
+            }
+            if o.content_id.is_some() && !explicit {
+                o.evidence = Evidence::Inferred
+            }
+            r.outputs.push(o);
+            if target.is_none() && (self.turn.is_none() || self.turn == a.turn) {
+                self.current = Some(i)
+            }
+        }
+        Some(i)
     }
-
-    fn flush(&mut self, s: &mut Session) {
-        if let Some(first) = self.pending.first() {
-            self.response(
-                s,
-                observe(first.line, &Value::Null, &Value::Null, "unmatched output"),
-                &Value::Null,
-            )
-        }
-    }
-
     pub fn read(&mut self, s: &mut Session, n: usize, row: &Value) {
         let p = &row["payload"];
         let k = p["type"].as_str().unwrap_or("");
@@ -122,15 +266,20 @@ impl State {
                 };
                 let end = matches!(event, "task_complete" | "turn_aborted");
                 let turn = id(&p["turn_id"]);
-                if end || turn != self.turn {
-                    self.flush(s)
+                let closes_current = end && (turn.is_none() || turn == self.turn);
+                if closes_current || (!end && turn != self.turn) {
+                    self.current = None
                 }
                 if let Some(t) = &turn {
                     s.turns.entry(t.clone()).or_default().push(obs(event))
                 } else {
                     s.diagnostics.push((n, "missing turn".into()))
                 }
-                self.turn = if end { None } else { turn };
+                if closes_current {
+                    self.turn = None
+                } else if !end {
+                    self.turn = turn
+                }
             }
             "event_msg" if k == "item_completed" => {
                 let i = &p["item"];
@@ -153,38 +302,155 @@ impl State {
                         record.native.insert(field.into(), value.into());
                     }
                 }
+                let turn = id(&p["turn_id"]);
+                let mut parent = None;
+                if kind == Kind::Command {
+                    let window = id(&p["window_id"])
+                        .or_else(|| id(&i["window_id"]))
+                        .or_else(|| id(&row["metadata"]["window_id"]));
+                    if let Some(w) = &window {
+                        record.native.insert("window_id".into(), w.clone().into());
+                    }
+                    let historical =
+                        window.is_some() && self.window.is_some() && window != self.window;
+                    let explicit = [
+                        &i["parent_call_id"],
+                        &i["parent_tool_call_id"],
+                        &p["parent_tool_call_id"],
+                        &i["call_id"],
+                        &p["call_id"],
+                        &p["parent_call_id"],
+                    ]
+                    .into_iter()
+                    .find_map(id);
+                    let candidate = if let Some(key) = explicit {
+                        record
+                            .native
+                            .insert("parent_call_id".into(), key.clone().into());
+                        lookup(s, Kind::Tool, &turn, "call_id", &key)
+                            .and_then(|v| {
+                                v.filter(|&j| {
+                                    !historical
+                                        || s.activities[j].records[0].line <= self.compaction
+                                })
+                                .ok_or(())
+                            })
+                            .map(|i| Some((i, Evidence::Recorded)))
+                    } else if historical {
+                        Err(())
+                    } else {
+                        let scope = turn.clone().or_else(|| self.turn.clone());
+                        unique(
+                            s.activities
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, a)| {
+                                    a.kind == Kind::Tool
+                                        && a.turn == scope
+                                        && a.records[0].line > self.compaction
+                                        && !a.records.iter().any(|r| r.event.ends_with("_output"))
+                                })
+                                .map(|(j, _)| j),
+                        )
+                        .map(|v| v.map(|i| (i, Evidence::Inferred)))
+                    };
+                    match candidate {
+                        Ok(Some((j, evidence))) => {
+                            parent = Some(Link::Parent {
+                                parent: s.activities[j].id.clone(),
+                                evidence,
+                            })
+                        }
+                        Err(()) => s.diagnostics.push((n, "unresolved command parent".into())),
+                        _ => (),
+                    }
+                }
+
                 let a = s.activity(
                     kind,
                     id(&p["turn_id"]).or_else(|| self.turn.clone()),
                     key(&i["id"], n),
                     record,
                 );
+                a.links.extend(parent);
                 if let Some(thread) = child {
                     a.links.push(Link::UnresolvedThread(thread))
                 }
             }
             "response_item" => {
-                let mut o = item(s, n, p);
                 let meta = &row["metadata"];
                 let seq = meta["history_sequence"].as_u64();
                 let call = matches!(k, "custom_tool_call" | "function_call");
                 let result = matches!(k, "custom_tool_call_output" | "function_call_output");
+                let turn = id(&p["turn_id"]).or_else(|| id(&meta["turn_id"]));
+                let window = id(&p["window_id"]).or_else(|| id(&meta["window_id"]));
+                let mut historical =
+                    window.is_some() && self.window.is_some() && window != self.window;
+                if self.window.is_none() && self.compaction == 0 {
+                    self.window = window;
+                }
+                let mut o = item(s, n, p);
+                let mut tool = None;
                 if call || result {
-                    let a =
-                        s.activity(Kind::Tool, self.turn.clone(), key(&p["call_id"], n), obs(k));
-                    a.details.push(o.clone());
+                    let scope = if call {
+                        turn.clone().or_else(|| self.turn.clone())
+                    } else {
+                        turn.clone()
+                    };
+                    let found = id(&p["call_id"])
+                        .map(|key| lookup(s, Kind::Tool, &scope, "call_id", &key))
+                        .unwrap_or(Ok(None));
+                    let i = match found {
+                        Err(()) => {
+                            unresolved(s, obs(k), row, "ambiguous call");
+                            return;
+                        }
+                        Ok(Some(i)) => {
+                            let a = &mut s.activities[i];
+                            historical |= a.records[0].line <= self.compaction;
+                            a.records.push(obs(k));
+                            i
+                        }
+                        Ok(None) if historical => {
+                            unresolved(s, obs(k), row, "unknown prior call");
+                            return;
+                        }
+                        Ok(None) => {
+                            let i = s.activities.len();
+                            s.activity(
+                                Kind::Tool,
+                                scope.or_else(|| self.turn.clone()),
+                                key(&p["call_id"], n),
+                                obs(k),
+                            );
+                            i
+                        }
+                    };
+                    s.activities[i].details.push(o.clone());
+                    tool = Some(i);
                 }
                 if call || k == "reasoning" || (k == "message" && p["role"] == "assistant") {
-                    let bound = meta["sampled_through_sequence"].as_u64();
-                    if !self.pending.is_empty() && bound != self.bound {
-                        self.flush(s)
+                    let Some(i) = self.round(s, row, obs(k), Some(o.clone())) else {
+                        return;
+                    };
+                    historical |= s.activities[i].records[0].line <= self.compaction;
+                    if let Some(t) = tool {
+                        let evidence = if id(&p["response_id"])
+                            .or_else(|| id(&meta["response_id"]))
+                            .is_some()
+                        {
+                            Evidence::Recorded
+                        } else {
+                            Evidence::Inferred
+                        };
+                        let parent = s.activities[i].id.clone();
+                        s.activities[t]
+                            .links
+                            .push(Link::Parent { parent, evidence });
                     }
-                    self.bound = bound;
-                    let mut output = o.clone();
-                    if output.content_id.is_some() {
-                        output.evidence = Evidence::Inferred
-                    }
-                    self.pending.push(output);
+                } else if historical && !result {
+                    unresolved(s, obs(k), row, "prior window item");
+                    return;
                 } else if !result
                     && !matches!(
                         k,
@@ -194,12 +460,36 @@ impl State {
                     s.diagnostics
                         .push((n, format!("unknown response item {k}")))
                 }
-                o.reference = seq.map(|v| format!("history:{v}"));
-                self.history.push((seq, o))
+                if !historical {
+                    if result
+                        && self.current.is_some_and(|i| {
+                            s.activities[i].round.as_ref().unwrap().usage.is_some()
+                        })
+                    {
+                        self.current = None
+                    }
+                    o.reference = seq.map(|v| format!("history:{v}"));
+                    self.history.push((seq, o))
+                }
             }
-            "token_usage_record" => self.response(s, obs("token_usage_record"), p),
+            "token_usage_record" => {
+                self.round(s, row, obs("token_usage_record"), None);
+            }
             "compacted" => {
-                self.flush(s);
+                self.current = None;
+                if let Some(old) = id(&p["previous_window_id"]) {
+                    for a in s
+                        .activities
+                        .iter_mut()
+                        .rev()
+                        .take_while(|a| a.records[0].line > self.compaction)
+                    {
+                        if let Some(r) = &mut a.round {
+                            r.window.get_or_insert_with(|| old.clone());
+                        }
+                    }
+                }
+                self.compaction = n;
                 self.history.clear();
                 self.window = id(&p["window_id"]);
                 if let Some(items) = p["replacement_history"].as_array() {
@@ -227,8 +517,15 @@ impl State {
         }
     }
     pub fn finish(&mut self, s: &mut Session) {
-        self.flush(s);
         for a in &mut s.activities {
+            if let Some(r) = &mut a.round {
+                if r.response_id.is_none() {
+                    r.gaps.push("unconfirmed response boundary".into())
+                }
+                if r.outputs.is_empty() {
+                    r.gaps.push("response items unavailable".into())
+                }
+            }
             if a.kind == Kind::Tool {
                 for result in [false, true] {
                     if !a

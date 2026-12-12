@@ -3,14 +3,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
 pub enum Evidence {
     Recorded,
-    #[allow(dead_code)] // Exercised by the Claude compatibility example.
+
     HashVerified,
     Inferred,
     Unavailable,
@@ -29,6 +29,7 @@ pub struct Occurrence {
 
 #[derive(Serialize, Default)]
 pub struct Round {
+    pub response_id: Option<String>,
     pub inputs: Vec<Occurrence>,
     pub outputs: Vec<Occurrence>,
     pub gaps: Vec<String>,
@@ -50,6 +51,7 @@ pub enum Kind {
 
 #[derive(Serialize)]
 pub enum Link {
+    Parent { parent: String, evidence: Evidence },
     RequestedBy(String),
     UnresolvedThread(String),
     ReplacesWindow(String),
@@ -92,7 +94,7 @@ pub struct Session {
 
 impl Session {
     // All keys are local to the enclosing source, session and optional thread.
-    pub fn item(&mut self, line: usize, role: &str, value: Value) -> Occurrence {
+    pub(super) fn item(&mut self, line: usize, role: &str, value: Value) -> Occurrence {
         let mut item = Occurrence {
             line,
             role: role.into(),
@@ -110,7 +112,7 @@ impl Session {
         }
         item
     }
-    pub fn activity_id(&self, kind: &Kind, turn: &Option<String>, key: &str) -> String {
+    pub(super) fn activity_id(&self, kind: &Kind, turn: &Option<String>, key: &str) -> String {
         let tuple = serde_json::json!([
             self.source,
             self.session_id,
@@ -122,7 +124,7 @@ impl Session {
         digest(&serde_json::to_vec(&tuple).unwrap())
     }
 
-    pub fn activity(
+    pub(super) fn activity(
         &mut self,
         kind: Kind,
         turn: Option<String>,
@@ -151,6 +153,9 @@ impl Session {
         let a = &mut self.activities[index];
         a.records.push(record);
         a
+    }
+    pub fn resolve(&self, id: &str) -> Option<&Activity> {
+        self.activities.iter().find(|a| a.id == id)
     }
     pub fn execution(&self) -> impl Iterator<Item = &Activity> {
         self.activities.iter()
@@ -184,7 +189,7 @@ impl Session {
             let a = self.execution().filter(|a| a.round.is_some()).nth(n - 1)?;
             view["context"] = json!({
                 "round":n, "id":a.id, "turn":a.turn, "records":a.records,
-                "window":r.window, "sampled_through":r.sampled_through, "usage":r.usage, "gaps":r.gaps,
+                "response_id":r.response_id, "window":r.window, "sampled_through":r.sampled_through, "usage":r.usage, "gaps":r.gaps,
                 "inputs":self.expand(&r.inputs), "outputs":self.expand(&r.outputs)
             });
         } else {
@@ -200,6 +205,7 @@ impl Session {
                 if let Some(r) = &a.round {
                     n += 1;
                     row["round"] = json!(n);
+                    row["response_id"] = json!(r.response_id);
                     row["usage"] = json!(r.usage);
                     row["coverage_gaps"] = json!(r.gaps);
                     row["outputs"] = self.expand(&r.outputs);

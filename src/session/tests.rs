@@ -227,3 +227,297 @@ fn open_stream_waits_for_delimiter_or_finish() {
         .gaps
         .contains(&"missing request_end".into()));
 }
+
+fn stream() -> Ingestor {
+    Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap()
+}
+fn send(reader: &mut Ingestor, row: Value) {
+    reader.push(format!("{row}\n").as_bytes())
+}
+fn fixture() -> Vec<Value> {
+    include_str!("../../tests/fixtures/codex.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn prefix_ids_and_inferred_nesting() {
+    let mut reader = stream();
+    let mut ids = vec![];
+    for (i, line) in include_bytes!("../../tests/fixtures/codex.jsonl")
+        .split_inclusive(|b| *b == b'\n')
+        .enumerate()
+    {
+        reader.push(line);
+        let s = reader.snapshot();
+        for key in &ids {
+            assert!(s.activities.iter().any(|a| &a.id == key))
+        }
+        ids = s.execution().map(|a| a.id.clone()).collect();
+        if i == 16 {
+            assert_eq!(s.context(1).unwrap().outputs.len(), 2);
+            assert!(s.context(1).unwrap().usage.is_none());
+            assert_eq!(s.projection(None), reader.snapshot().projection(None));
+        }
+    }
+    let s = reader.finish();
+    let tool = s.execution().find(|a| a.kind == Kind::Tool).unwrap();
+    let command = s.execution().find(|a| a.kind == Kind::Command).unwrap();
+    let model = s.execution().find(|a| a.kind == Kind::Model).unwrap();
+    assert_eq!(model.records.last().unwrap().native["response_id"], "id14");
+    assert!(serde_json::to_string(&tool.links)
+        .unwrap()
+        .contains(&model.id));
+    assert!(serde_json::to_string(&command.links)
+        .unwrap()
+        .contains(&tool.id));
+    assert!(serde_json::to_string(&command.links)
+        .unwrap()
+        .contains("Inferred"));
+}
+
+#[test]
+fn early_usage_late_result_and_revision() {
+    let rows = fixture();
+    let mut reader = stream();
+    for i in [0, 1, 17, 15, 16, 304] {
+        send(&mut reader, rows[i].clone())
+    }
+    let s = reader.snapshot();
+    assert_eq!(s.context(1).unwrap().outputs.len(), 2);
+    assert!(s.context(2).is_none());
+    let tool = s.execution().find(|a| a.kind == Kind::Tool).unwrap();
+    assert!(tool.gaps.is_empty());
+    let pinned = tool.id.clone();
+    send(
+        &mut reader,
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"other"}}),
+    );
+    send(&mut reader, rows[23].clone());
+    send(
+        &mut reader,
+        json!({"type":"token_usage_record","payload":{"response_id":"id14","usage":{"input_tokens":9}}}),
+    );
+    let s = reader.finish();
+    assert_eq!(s.activities.len(), 2);
+    assert_eq!(
+        s.execution()
+            .find(|a| a.id == pinned)
+            .unwrap()
+            .records
+            .len(),
+        2
+    );
+    assert_eq!(
+        s.context(1).unwrap().usage.as_ref().unwrap()["input_tokens"],
+        9
+    );
+}
+
+#[test]
+fn old_window_cannot_take_new_output() {
+    let mut reader = stream();
+    send(
+        &mut reader,
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"assistant","content":"old"}}),
+    );
+    send(
+        &mut reader,
+        json!({"type":"compacted","payload":{"previous_window_id":"old","window_id":"new","replacement_history":[]}}),
+    );
+    send(
+        &mut reader,
+        json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","content":"new"}}),
+    );
+    send(
+        &mut reader,
+        json!({"type":"token_usage_record","payload":{"response_id":"late","window_id":"old","usage":{"input_tokens":8}}}),
+    );
+    send(
+        &mut reader,
+        json!({"type":"response_item","metadata":{"window_id":"old","history_sequence":2},"payload":{"type":"message","role":"user","content":"late"}}),
+    );
+    send(
+        &mut reader,
+        json!({"type":"token_usage_record","payload":{"response_id":"fresh","window_id":"new","usage":{"input_tokens":2}}}),
+    );
+    let s = reader.finish();
+    assert_eq!(
+        s.context(2).unwrap().usage.as_ref().unwrap()["input_tokens"],
+        2
+    );
+    assert!(s.context(3).is_none());
+    assert!(!s.diagnostics.is_empty());
+}
+
+#[test]
+fn recorded_parents_and_ambiguous_calls() {
+    let mut reader = stream();
+    for turn in ["a", "b"] {
+        send(
+            &mut reader,
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}}),
+        );
+        send(
+            &mut reader,
+            json!({"type":"response_item","payload":{"type":"function_call","response_id":turn,"turn_id":turn,"call_id":"shared"}}),
+        );
+        send(
+            &mut reader,
+            json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":turn,"item":{"type":"CommandExecution","id":"cmd","call_id":"shared"}}}),
+        );
+    }
+    send(
+        &mut reader,
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"shared","output":"detached"}}),
+    );
+    let s = reader.finish();
+    assert_eq!(
+        s.records[0].native["unresolved"]["payload"]["output"],
+        "detached"
+    );
+    assert_eq!(s.diagnostics[0].0, 7);
+    for a in s.execution().filter(|a| a.kind != Kind::Model) {
+        let [Link::Parent {
+            parent,
+            evidence: Evidence::Recorded,
+        }] = a.links.as_slice()
+        else {
+            panic!()
+        };
+        let parent = s.resolve(parent).unwrap();
+        assert_eq!(parent.turn, a.turn);
+        assert_eq!(
+            parent.kind,
+            if a.kind == Kind::Tool {
+                Kind::Model
+            } else {
+                Kind::Tool
+            }
+        );
+    }
+}
+
+#[test]
+fn ambiguous_usage_before_output_is_not_a_parent() {
+    let mut reader = stream();
+    for r in ["a", "b"] {
+        send(
+            &mut reader,
+            json!({"type":"token_usage_record","payload":{"response_id":r,"usage":{"input_tokens":1}}}),
+        );
+    }
+    send(
+        &mut reader,
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"unknown"}}),
+    );
+    let s = reader.finish();
+    assert!(s.context(1).unwrap().outputs.is_empty());
+    assert!(s.context(2).unwrap().outputs.is_empty());
+    assert!(!s.diagnostics.is_empty());
+}
+
+#[test]
+fn delayed_old_result_and_accounting_do_not_cross_compaction() {
+    let mut reader = stream();
+    let rows = fixture();
+    for i in [0, 1, 16, 17] {
+        send(&mut reader, rows[i].clone())
+    }
+    send(
+        &mut reader,
+        json!({"type":"compacted","payload":{"window_id":"next","previous_window_id":"old","replacement_history":[]}}),
+    );
+    send(&mut reader, rows[23].clone());
+    send(
+        &mut reader,
+        json!({"type":"token_usage_record","payload":{"response_id":"id14","window_id":"old","usage":{"input_tokens":1}}}),
+    );
+    send(&mut reader, rows[25].clone());
+    let s = reader.finish();
+    assert_eq!(
+        s.context(1).unwrap().usage.as_ref().unwrap()["input_tokens"],
+        1
+    );
+    assert!(s.context(2).unwrap().inputs.is_empty());
+    assert!(s
+        .execution()
+        .find(|a| a.kind == Kind::Tool)
+        .unwrap()
+        .gaps
+        .is_empty());
+}
+
+#[test]
+fn accounting_between_items_with_one_sampling_boundary() {
+    let rows = fixture();
+    let mut reader = stream();
+    for i in [0, 1, 15, 17, 16, 23, 25, 26] {
+        send(&mut reader, rows[i].clone())
+    }
+    let s = reader.finish();
+    assert_eq!(s.context(1).unwrap().outputs.len(), 2);
+    assert_eq!(s.context(2).unwrap().outputs[0].line, 7);
+    assert!(s.context(3).is_none());
+}
+
+#[test]
+fn late_usage_does_not_steal_the_next_provisional_round() {
+    let rows = fixture();
+    let mut reader = stream();
+    for i in [0, 1, 15, 16, 17, 23, 25] {
+        send(&mut reader, rows[i].clone())
+    }
+    let pinned = reader
+        .snapshot()
+        .execution()
+        .filter(|a| a.kind == Kind::Model)
+        .nth(1)
+        .unwrap()
+        .id
+        .clone();
+    send(
+        &mut reader,
+        json!({"type":"token_usage_record","payload":{"response_id":"id14","usage":{"input_tokens":1}}}),
+    );
+    send(&mut reader, rows[26].clone());
+    let s = reader.finish();
+    assert_eq!(
+        s.context(1).unwrap().usage.as_ref().unwrap()["input_tokens"],
+        1
+    );
+    assert_eq!(
+        s.resolve(&pinned)
+            .unwrap()
+            .round
+            .as_ref()
+            .unwrap()
+            .response_id
+            .as_deref(),
+        Some("id23")
+    );
+    assert!(s.context(3).is_none());
+}
+
+#[test]
+fn stale_command_cannot_infer_a_new_window_parent() {
+    let mut reader = stream();
+    send(
+        &mut reader,
+        json!({"type":"compacted","payload":{"window_id":"new","previous_window_id":"old","replacement_history":[]}}),
+    );
+    send(
+        &mut reader,
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"new-call"}}),
+    );
+    send(
+        &mut reader,
+        json!({"type":"event_msg","payload":{"type":"item_completed","window_id":"old","item":{"type":"CommandExecution","id":"late"}}}),
+    );
+    let s = reader.finish();
+    let cmd = s.execution().find(|a| a.kind == Kind::Command).unwrap();
+    assert!(cmd.links.is_empty());
+    assert_eq!(cmd.records[0].native["window_id"], "old");
+    assert_eq!(s.diagnostics[0].0, 3);
+}
