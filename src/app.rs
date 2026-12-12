@@ -2968,6 +2968,9 @@ mod viewport_tests {
             .find(|(pane, _)| *pane == right)
             .unwrap()
             .1;
+        let toolbar = terminal.backend().buffer();
+        assert_eq!(toolbar[(button.x, button.y)].symbol(), "");
+        assert_eq!(toolbar[(button.x + 1, button.y)].symbol(), "│");
         click(&mut app, button);
         assert_eq!(app.layout.focus(), right);
         let second_brick = app
@@ -2981,7 +2984,10 @@ mod viewport_tests {
         frame(&mut app, &mut terminal);
         assert!(body_text(&app, &terminal, left).contains("Brick 1"));
         assert!(body_text(&app, &terminal, right).contains("Brick 0"));
-        assert!(body_text(&app, &terminal, right).contains("Pinned"));
+        assert_eq!(
+            terminal.backend().buffer()[(button.x, button.y)].fg,
+            app.theme.palette().accent
+        );
 
         // Focus the right pane through its actual tab hit target, then use the pin shortcut.
         let detail_tab = app
@@ -2995,7 +3001,10 @@ mod viewport_tests {
         key(&mut app, KeyCode::Char('p'));
         frame(&mut app, &mut terminal);
         assert!(body_text(&app, &terminal, right).contains("Brick 1"));
-        assert!(!body_text(&app, &terminal, right).contains("Pinned"));
+        assert_ne!(
+            terminal.backend().buffer()[(button.x, button.y)].fg,
+            app.theme.palette().accent
+        );
     }
 
     #[test]

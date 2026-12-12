@@ -1,10 +1,10 @@
 ---
 id: h3
-status: awaiting-evaluation
+status: done
 base: 80e3e05
 revision: 1
 requests: [R1]
-evaluation: pending
+evaluation: not-needed
 related: [h1-3]
 ---
 
@@ -30,4 +30,5 @@ Done when: Both entry points use the library, the requested Windows checks and s
 - Verified: Windows release sizes with the same worktree edits grew from 1,620,992 to 1,645,056 bytes for gevh and from 987,136 to 999,424 bytes for bench. These small changes are consistent with changed cross-crate code generation.
 - Not verified: Other platforms and remote CI. No Git remote is configured.
 - Deviations: None.
-- Left over: Independent evaluation of the shared-library boundary. Benchmark correctness and viewport ownership remain deferred.
+- Left over: Benchmark correctness remains deferred. Viewport ownership was completed in H4.
+- Acceptance: User approved and requested archival on 2026-12-12.

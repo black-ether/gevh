@@ -1296,7 +1296,9 @@ fn draw_detail_tab(
     let event_index = app.detail_event_index(pane);
     let palette = app.theme.palette();
     let placeholder_style = key_style(&palette).fg(Color::Rgb(151, 158, 176));
-    let pin_label = if pinned { " Pinned " } else { " Pin " };
+    let pin_label = "";
+    let pin_width = (pin_label.width() as u16).min(body.width);
+    let button = Rect::new(body.right() - pin_width, body.y, pin_width, 1);
     let pin_style = if pinned {
         key_style(&palette)
             .fg(palette.accent)
@@ -1307,14 +1309,9 @@ fn draw_detail_tab(
         placeholder_style
     };
     if event_index.is_some() {
-        hits.detail_pin_buttons.push((
-            pane,
-            Rect::new(body.x, body.y, body.width.min(pin_label.width() as u16), 1),
-        ));
+        hits.detail_pin_buttons.push((pane, button));
     }
     let actions = Line::from(vec![
-        Span::styled(pin_label, pin_style),
-        Span::raw(" "),
         Span::styled(" Edit ", placeholder_style),
         Span::raw(" "),
         Span::styled(" Clean ", placeholder_style),
@@ -1323,8 +1320,9 @@ fn draw_detail_tab(
     ]);
     f.render_widget(
         Paragraph::new(actions),
-        Rect::new(body.x, body.y, body.width, 1),
+        Rect::new(body.x, body.y, body.width - pin_width, 1),
     );
+    f.render_widget(Paragraph::new(Span::styled(pin_label, pin_style)), button);
     if body.height == 1 {
         app.details.entry(pane).or_default().viewport.fit(0, 0);
         return;
