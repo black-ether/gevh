@@ -1,16 +1,16 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-12 through status-line removal. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-13 through the headless session foundation. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
-One standalone Rust package, `gevh`, with a shared library, two binaries, and no Cargo workspace. `gevh` is the interactive Session TUI; `bench` renders the same application headlessly. Both build into `target/`. Event streams and model answers are synthetic; shell tabs run real processes. There is no integration with `gev`, `gev-editor`, or `gev-ai`.
+One standalone Rust package, `gevh`, with a shared library, three binaries, and no Cargo workspace. `gevh` is the interactive Session TUI; `bench` renders the same application headlessly. A separate `inspect` binary reads local snapshots. All build into `target/`. Demo event streams and model answers are synthetic; shell tabs run real processes. There is no runtime integration with `gev`, `gev-editor`, or `gev-ai`.
 
 ### The map
 
 #### Application (`src/`)
 
-`src/lib.rs` — declares the shared application modules once. The modules are private and selected types and functions are re-exported for the two entry points. Shared inline tests run in the library target.
+`src/lib.rs` — declares the shared application modules once. The modules are private and selected types and functions are re-exported for the demo and bench. Shared inline tests run in the library target.
 
 `src/main.rs` — demo entry point: CLI flags, terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
 
@@ -37,6 +37,8 @@ One standalone Rust package, `gevh`, with a shared library, two binaries, and no
 `src/appearance.rs` — palettes, configurable Session colors/text weight, platform config path, and shared temporary-file/rename preference writer.
 
 `src/metrics.rs` — background system sampling every five seconds; platform implementations for CPU, RAM, GPU, disk, and network. Unavailable readings remain optional.
+
+`src/bin/inspect/` — independent headless session inspector. `main.rs` reads local JSONL, `gev.rs` and `codex.rs` interpret snapshots, and `model.rs` projects Execution and Context. `tests.rs` uses `tests/fixtures/`. See [contract and commands](docs/SESSION-IMPORT.md). No application state or rendering dependency.
 
 `src/bin/bench.rs` — `TestBackend` render timing, `--widths` diagnostics, and `--dump` text/color-buffer captures. Uses the shared library for application state and rendering.
 

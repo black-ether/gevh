@@ -1,0 +1,130 @@
+use super::*;
+
+// Accept only a plain filename inside this capture's payloads directory.
+fn payload(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let file = name.strip_prefix("payloads/")?;
+    if file.starts_with('.')
+        || !file
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    {
+        return None;
+    }
+    let root = path.parent()?.canonicalize().ok()?;
+    let target = root.join(name).canonicalize().ok()?;
+    if target.parent()? != root.join("payloads") || !target.is_file() {
+        return None;
+    }
+    std::fs::read(target).ok()
+}
+
+pub fn read(s: &mut Session, path: &Path, n: usize, p: &Value) {
+    let event = p["kind"].as_str().unwrap_or_default();
+    if let Some(session) = id(&p["session_id"]) {
+        if s.session_id.get_or_insert(session.clone()) != &session {
+            s.diagnostics.push((n, "foreign session".into()));
+            return;
+        }
+    }
+    let turn = id(&p["turn_id"]);
+    let mut obs = observe(n, p, p, event);
+    let request = key(&p["request_id"], n);
+    match event {
+        "session_start" | "session_end" => s.records.push(obs),
+        "turn_start" | "turn_end" => {
+            if let Some(t) = turn {
+                s.turns.entry(t).or_default().push(obs)
+            } else {
+                s.diagnostics.push((n, "missing turn".into()))
+            }
+        }
+        "request_start" | "request_end" | "retrieval" => {
+            let end = event == "request_end";
+            let field = if end { "response" } else { "payload" };
+            let name = p[field].as_str().unwrap_or_default();
+            obs.native.insert(field.into(), p[field].clone());
+            let bytes = payload(path, name)
+                .filter(|b| p["sha256"].as_str().is_none_or(|hash| digest(b) == hash));
+            if event == "retrieval" {
+                obs.native.insert("need".into(), p["need"].clone());
+                let item = s.item(
+                    n,
+                    "result",
+                    bytes.and_then(|b| String::from_utf8(b).ok()).into(),
+                );
+                let parent = s.activity_id(&Kind::Model, &turn, &request);
+                let a = s.activity(Kind::Retrieval, turn, key(&p["retrieval_id"], n), obs);
+                if p["request_id"].is_null() {
+                    a.gaps.push("missing request link".into())
+                } else {
+                    a.links.push(Link::RequestedBy(parent))
+                }
+                a.details.push(item);
+                return;
+            }
+            let body = bytes
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .unwrap_or_default();
+            let items = if end {
+                obs.native.insert("partial".into(), body["partial"].clone());
+                vec![s.item(n, "assistant", body["content"].clone())]
+            } else if let Some(messages) = body["messages"].as_array() {
+                messages
+                    .iter()
+                    .map(|m| {
+                        s.item(
+                            n,
+                            m["role"].as_str().unwrap_or("unknown"),
+                            m["content"].clone(),
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![s.item(n, "unknown", Value::Null)]
+            };
+            let r = s
+                .activity(Kind::Model, turn, request, obs)
+                .round
+                .as_mut()
+                .unwrap();
+            if items.iter().any(|i| i.content_id.is_none()) {
+                r.gaps
+                    .push(format!("missing, malformed or mismatched {field}"))
+            }
+            if p["redacted"] == true {
+                r.gaps.push("redacted payload".into())
+            }
+            if end {
+                r.outputs = items;
+                if p["usage"].is_object() {
+                    r.usage = Some(p["usage"].clone())
+                }
+            } else {
+                r.inputs = items
+            }
+        }
+        _ => s.diagnostics.push((n, format!("unknown {event}"))),
+    }
+}
+pub fn finish(s: &mut Session) {
+    let models: Vec<_> = s
+        .execution()
+        .filter(|a| a.round.is_some())
+        .map(|a| a.id.clone())
+        .collect();
+    for a in &mut s.activities {
+        if a.links
+            .iter()
+            .any(|l| matches!(l,Link::RequestedBy(id) if !models.contains(id)))
+        {
+            a.gaps.push("unresolved request".into());
+        }
+        if let Some(r) = &mut a.round {
+            for event in ["request_start", "request_end"] {
+                if !a.records.iter().any(|o| o.event == event) {
+                    r.gaps.push(format!("missing {event}"))
+                }
+            }
+        }
+    }
+}

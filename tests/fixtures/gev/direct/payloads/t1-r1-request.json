@@ -1,0 +1,1 @@
+{"messages":[{"content":"","role":"system"},{"content":"sample question","role":"user"}],"model":"fixture","stream":true,"stream_options":{"include_usage":true}}

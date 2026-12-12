@@ -1,0 +1,5 @@
+{"kind":"request_start","turn_id":1,"request_id":1,"payload":"payloads/../broken.jsonl"}
+broken
+{"kind":"new_version"}
+{"kind":"request_end","turn_id":2,"request_id":1,"usage":{"prompt_tokens":4}}
+{"kind":"retrieval","request_id":2,"turn_id":1}

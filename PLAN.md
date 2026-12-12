@@ -14,3 +14,8 @@
 # Feature development
 
 - Native pane-aware text selection — Implemented for Shell, Detail, Feedback, and Request. Mouse release and Ctrl+C with an active selection copy through OSC 52. The configurable global quit binding applies when no selection is active. Selection is limited to the visible viewport. Terminal-native Shift+drag remains available.
+
+# Multi-harness sessions
+
+- First implementation — Headless gev and Codex import, Execution and round Context implemented. [Contract, fixtures and Windows verification](docs/SESSION-IMPORT.md). Awaiting independent evaluation.
+- Deferred — Claude reader, profile and session discovery, interactive integration and runtime control.

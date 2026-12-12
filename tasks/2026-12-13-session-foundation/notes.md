@@ -1,0 +1,1 @@
+- 2026-12-13 [G1]: No git remote configured. Existing tracked changes and three awaiting-evaluation tasks excluded.

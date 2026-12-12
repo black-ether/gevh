@@ -1,0 +1,9 @@
+{"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"old"}}
+{"type":"compacted","payload":{"previous_window_id":"original","window_id":"next","replacement_history":[{"type":"message","role":"user","content":"summary"}],"replacement_history_metadata":[{"history_sequence":2}]}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Agent","agent_thread_id":"child"}}}
+{"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":2},"payload":{"type":"function_call","call_id":"open","name":"sample","arguments":"{}"}}
+{"type":"token_usage_record","payload":{"response_id":"one","usage":{"input_tokens":3}}}
+{"type":"token_usage_record","payload":{"response_id":"one","usage":{"input_tokens":4}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":4}}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"orphan","output":"text"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":"unfinished"}}
