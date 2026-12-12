@@ -1,0 +1,2 @@
+- 2026-12-12 [G1]: Pre-existing edits in .gitignore, AGENTS.md, src/app.rs, src/data.rs, src/shortcuts.rs and docs deletions are excluded. No remote is configured. Existing group trailers match their task records.
+- 2026-12-12 [G1]: All eight previously open tasks marked done and archived per R2. The bottom UI change awaits fresh-session evaluation; no sub-agent was started. Local build/test evidence includes the pre-existing source edits, which remain outside this commit.

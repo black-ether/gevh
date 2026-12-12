@@ -1,6 +1,6 @@
 ---
 id: cleanup
-status: awaiting-evaluation
+status: done
 base: baa1ba1
 revision: 1
 requests: [R1]

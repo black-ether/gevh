@@ -1,6 +1,6 @@
 ---
 id: session-data-audit
-status: active
+status: done
 base: 47f9803
 revision: 2
 requests: [R1, R2]

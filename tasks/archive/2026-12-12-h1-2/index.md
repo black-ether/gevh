@@ -1,6 +1,6 @@
 ---
 id: h1-2
-status: awaiting-evaluation
+status: done
 base: 72fbee6
 revision: 1
 requests: [R1]

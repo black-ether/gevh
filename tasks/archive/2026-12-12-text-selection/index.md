@@ -1,6 +1,6 @@
 ---
 id: text-selection
-status: awaiting-evaluation
+status: done
 base: b079bb1
 revision: 1
 requests: [R1]

@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Glyphs, HitRects, Mode, Scrollbar, SettingsPage};
+use crate::app::{App, Glyphs, HitRects, Scrollbar, SettingsPage};
 use crate::appearance::{BrickWeight, Palette};
 use crate::data::{Event, Io, Status};
 use crate::layout::Size;
@@ -99,7 +99,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_keys(frame, app, chunks[2]);
     }
     if app.show_bottom_bar {
-        draw_stats(frame, app, chunks[3], &hits);
+        draw_stats(frame, app, chunks[3], &mut hits);
     }
     if app.settings_open {
         draw_settings(frame, app);
@@ -1639,48 +1639,79 @@ fn key_style(palette: &Palette) -> Style {
         .bg(palette.raised)
 }
 
-fn draw_stats(f: &mut Frame, app: &App, area: Rect, hits: &HitRects) {
+fn draw_stats(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
+    use crate::app::BottomField;
+    let palette = app.theme.palette();
     let glyphs = match app.glyphs {
-        Glyphs::Text => "text",
-        Glyphs::Emoji => "emoji",
+        Glyphs::Text => " text ",
+        Glyphs::Emoji => " emoji ",
     };
-    let mode = match app.mode {
-        Mode::Live if app.animate => "live",
-        Mode::Live => "paused",
-        Mode::Stress if app.animate => "stress",
-        Mode::Stress => "stress paused",
-    };
-    let prefix = if app.status_msg.is_empty() {
-        String::new()
-    } else {
-        format!(" {} ·", app.status_msg)
-    };
-    let text = format!(
-        " {glyphs} ·{prefix} {mode} · {} · {} events · t={:.1}s · {:.1} fps · frames {} · draw {:.2}ms (avg {:.2}ms) · process CPU {:.1}% · visible {}/{} · scroll {}/{} · wake: {}",
-        app.size.label(),
-        app.events().len(),
-        app.clock_ms as f64 / 1000.0,
-        app.fps,
-        app.frames,
-        app.draw_us_last as f64 / 1000.0,
-        app.draw_us_avg / 1000.0,
-        app.cpu_pct,
-        hits.blocks.len(),
-        app.arrived,
-        hits.wall_scroll,
-        hits.wall_max_scroll,
-        match app.next_wakeup() {
-            Some(d) => format!("{}ms", d.as_millis()),
-            None => "none (idle)".to_string(),
-        }
-    );
     f.render_widget(
-        Paragraph::new(Span::styled(
-            trunc(&text, area.width as usize),
-            Style::new().fg(app.theme.palette().muted),
-        )),
+        Paragraph::new(glyphs).style(Style::new().fg(palette.muted)),
         area,
     );
+    let mut x = area.x + glyphs.len() as u16;
+    for (field, label) in [
+        (BottomField::Provider, "Provider"),
+        (BottomField::Model, "Model"),
+        (BottomField::Profile, "Profile"),
+    ] {
+        let value = field.options()[app.bottom_values[field as usize]];
+        let text = if area.width >= 60 {
+            format!(" {label}: {value} ▾ ")
+        } else {
+            format!(" {value} ▾ ")
+        };
+        let rect = Rect::new(
+            x,
+            area.y,
+            (text.width() as u16).min(area.right().saturating_sub(x)),
+            1,
+        );
+        f.render_widget(Paragraph::new(text).style(key_style(&palette)), rect);
+        hits.bottom_buttons.push((field, rect));
+        x = rect.right() + 1;
+    }
+    if let Some((field, selected)) = app.bottom_menu {
+        let Some((_, anchor)) = hits
+            .bottom_buttons
+            .iter()
+            .find(|(button, _)| *button == field)
+        else {
+            return;
+        };
+        let options = field.options();
+        let width = 12;
+        let height = options.len() as u16 + 2;
+        let popup = Rect::new(
+            anchor.x.min(area.right().saturating_sub(width)),
+            area.y.saturating_sub(height),
+            width,
+            height,
+        );
+        let rows: Vec<Line> = options
+            .iter()
+            .enumerate()
+            .map(|(i, option)| {
+                Line::styled(
+                    format!(" {option}"),
+                    if i == selected {
+                        key_style(&palette)
+                    } else {
+                        Style::new().fg(Color::White)
+                    },
+                )
+            })
+            .collect();
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(rows)
+                .block(Block::bordered())
+                .style(Style::new().bg(palette.surface)),
+            popup,
+        );
+        hits.bottom_popup = Some(popup);
+    }
 }
 
 fn trunc(s: &str, max: usize) -> String {
@@ -1705,6 +1736,101 @@ fn trunc(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn bottom_bar_has_only_glyph_mode_and_three_dropdowns_at_supported_widths() {
+        for width in [40, 60, 120] {
+            let mut app = App::new();
+            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let text: String = (0..width)
+                .map(|x| terminal.backend().buffer()[(x, 11)].symbol())
+                .collect();
+            assert!(text.starts_with(" text "));
+            for value in ["Ollama", "--", "p1"] {
+                assert!(text.contains(value), "{text}");
+            }
+            for metric in [
+                "events", "fps", "frames", "draw", "CPU", "scroll", "wake", "live",
+            ] {
+                assert!(!text.contains(metric), "{text}");
+            }
+            assert_eq!(app.hits.bottom_buttons.len(), 3);
+            for (_, rect) in &app.hits.bottom_buttons {
+                assert!(rect.width > 0 && rect.right() <= width);
+            }
+            if width >= 60 {
+                for label in ["Provider:", "Model:", "Profile:"] {
+                    assert!(text.contains(label));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_dropdowns_select_with_mouse_and_keyboard_and_dismiss() {
+        use crate::app::BottomField;
+        use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let click = |app: &mut App, x, y| {
+            app.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                8,
+            )
+        };
+        for (index, field) in [
+            BottomField::Provider,
+            BottomField::Model,
+            BottomField::Profile,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let button = app.hits.bottom_buttons[index].1;
+            click(&mut app, button.x, button.y);
+            assert_eq!(app.bottom_menu, Some((field, 0)));
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let popup = app.hits.bottom_popup.unwrap();
+            let last = field.options().len() - 1;
+            click(&mut app, popup.x + 1, popup.y + 1 + last as u16);
+            assert_eq!(app.bottom_values[index], last);
+            assert!(app.bottom_menu.is_none());
+            click(&mut app, button.x, button.y);
+            for _ in 0..4 {
+                app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 8);
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 8);
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 8);
+            assert_eq!(app.bottom_values[index], 1.min(last));
+            click(&mut app, button.x, button.y);
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 8);
+            assert!(app.bottom_menu.is_none());
+            click(&mut app, button.x, button.y);
+            click(&mut app, 0, 1);
+            assert!(app.bottom_menu.is_none());
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let button = app.hits.bottom_buttons[2].1;
+        click(&mut app, button.x, button.y);
+        terminal.resize(Rect::new(0, 0, 40, 12)).unwrap();
+        terminal.backend_mut().resize(40, 12);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let popup = app.hits.bottom_popup.unwrap();
+        assert!(popup.right() <= 40 && popup.bottom() <= 11);
+        click(&mut app, popup.x + 1, popup.y + 2);
+        assert_eq!(app.bottom_values[2], 1);
+        app.show_bottom_bar = false;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(app.hits.bottom_buttons.is_empty());
+        assert!(app.hits.bottom_popup.is_none());
+    }
 
     #[test]
     fn display_settings_toggle_each_bar_and_reclaim_its_row() {

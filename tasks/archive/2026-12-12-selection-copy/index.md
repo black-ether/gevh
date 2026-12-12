@@ -1,6 +1,6 @@
 ---
 id: selection-copy
-status: awaiting-evaluation
+status: done
 base: 0402a73
 revision: 1
 requests: [R1]

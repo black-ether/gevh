@@ -25,6 +25,23 @@ pub enum Glyphs {
     Emoji,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BottomField {
+    Provider,
+    Model,
+    Profile,
+}
+
+impl BottomField {
+    pub(crate) fn options(self) -> &'static [&'static str] {
+        match self {
+            Self::Provider => &["Ollama", "OpenAI"],
+            Self::Model => &["--"],
+            Self::Profile => &["p1", "p2", "p3"],
+        }
+    }
+}
+
 pub const TAB_TYPES: [(&str, Option<pane::Kind>); 5] = [
     ("Session", Some(pane::Kind::Wall)),
     ("Details", Some(pane::Kind::Detail)),
@@ -55,6 +72,8 @@ pub struct ShellId(u64);
 #[derive(Default, Clone)]
 pub struct HitRects {
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
+    pub(crate) bottom_buttons: Vec<(BottomField, Rect)>,
+    pub(crate) bottom_popup: Option<Rect>,
     pub layout_button: Option<Rect>,
     pub layout_menu: Option<(Rect, usize)>,
     pub wall: Rect,
@@ -325,6 +344,8 @@ pub struct App {
     copy_selection: bool,
     pub quit: bool,
     pub confirm_quit: bool,
+    pub(crate) bottom_values: [usize; 3],
+    pub(crate) bottom_menu: Option<(BottomField, usize)>,
     pub layout_menu: Option<usize>,
     pub layout_name: Option<CustomShell>,
     pub layout_presets: Vec<(String, String)>,
@@ -410,6 +431,8 @@ impl App {
             copy_selection: false,
             quit: false,
             confirm_quit: false,
+            bottom_values: [0; 3],
+            bottom_menu: None,
             layout_menu: None,
             layout_name: None,
             layout_presets: Vec::new(),
@@ -1175,6 +1198,22 @@ impl App {
             return;
         }
 
+        if let Some((field, selected)) = self.bottom_menu {
+            match key.code {
+                KeyCode::Esc => self.bottom_menu = None,
+                KeyCode::Up => self.bottom_menu = Some((field, selected.saturating_sub(1))),
+                KeyCode::Down => {
+                    self.bottom_menu = Some((field, (selected + 1).min(field.options().len() - 1)));
+                }
+                KeyCode::Enter => {
+                    self.bottom_values[field as usize] = selected;
+                    self.bottom_menu = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         use crate::shortcuts::Scope;
 
         if let Some(mut prompt) = self.custom_shell.take() {
@@ -1848,6 +1887,41 @@ impl App {
             return;
         }
         let point = (m.column, m.row).into();
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some((field, _)) = self
+                .hits
+                .bottom_buttons
+                .iter()
+                .find(|(_, rect)| rect.contains(point))
+            {
+                let field = *field;
+                self.bottom_menu = if self.bottom_menu.is_some_and(|(open, _)| open == field) {
+                    None
+                } else {
+                    Some((field, self.bottom_values[field as usize]))
+                };
+                self.layout_menu = None;
+                self.tab_menu = None;
+                self.shell_menu = None;
+                return;
+            }
+        }
+        if let Some((field, _)) = self.bottom_menu {
+            if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                if let Some(rect) = self.hits.bottom_popup.filter(|rect| rect.contains(point)) {
+                    if m.row > rect.y
+                        && m.row < rect.bottom() - 1
+                        && m.column > rect.x
+                        && m.column < rect.right() - 1
+                    {
+                        self.bottom_values[field as usize] = usize::from(m.row - rect.y - 1);
+                    }
+                }
+                self.bottom_menu = None;
+            }
+            return;
+        }
+
         if m.kind == MouseEventKind::Down(MouseButton::Left)
             && self
                 .hits
@@ -2291,7 +2365,7 @@ impl App {
             prompt.input.paste(text);
             return;
         }
-        if self.layout_menu.is_some() {
+        if self.layout_menu.is_some() || self.bottom_menu.is_some() {
             return;
         }
         if self.settings_open || self.confirm_quit {
