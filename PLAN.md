@@ -17,5 +17,5 @@
 
 # Multi-harness sessions
 
-- First implementation — Headless gev and Codex import, Execution and round Context implemented. [Contract, fixtures and Windows verification](docs/SESSION-IMPORT.md). Awaiting independent evaluation.
+- First implementation — Headless gev and Codex import, Execution and round Context implemented. [Contract, fixtures and Windows verification](docs/SESSION-IMPORT.md). Accepted for the documented offline fixtures only. Live observation remains open.
 - Deferred — Claude reader, profile and session discovery, interactive integration and runtime control.

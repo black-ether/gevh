@@ -1,10 +1,10 @@
 ---
 id: session-foundation
-status: awaiting-evaluation
+status: done
 base: 5458e0c
 revision: 1
 requests: [R1]
-evaluation: pending
+evaluation: complete
 related: []
 ---
 
@@ -28,4 +28,4 @@ Outcome: Done-when met. Three snapshots yielded 151 activities and 45 model roun
 Verified: gevh 82 pass (local Windows isolated index, 74 library, 1 main, 7 inspect, 0 bench). Working tree 83 pass (local) including one pre-existing test. Clippy all targets and formatting passed. Original and sanitized Codex projections agree on counts.
 Not verified: Other platforms and remote CI. No remote configured.
 Deviations: None.
-Left over: Independent evaluation. Codex context remains partial. Compaction and unresolved child edges exercised separately.
+Left over: Live ingestion remains a follow-up. Codex context remains partial, and nested command parent links plus imported Details pin binding need a later implementation task.
