@@ -73,13 +73,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let focused = p.id == app.layout.focus();
         draw_pane(frame, app, p.id, p.area, focused, &mut hits);
     }
-    let max_detail_scroll = hits
-        .detail_scrollbars
-        .iter()
-        .map(|bar| bar.max_scroll)
-        .max()
-        .unwrap_or(0);
-    app.detail_scroll = app.detail_scroll.min(max_detail_scroll);
     hits.dividers = app.layout.dividers(tree_area);
     for d in &hits.dividers {
         // The line itself: a dim rule, brighter while it is being dragged.
@@ -642,6 +635,7 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     let window_h = app.wall_window_h(area.height);
     let scroll = app.scroll_rows(window_h);
     hits.wall_scroll = scroll;
+    hits.wall_max_scroll = app.max_scroll(window_h);
     hits.wall = area;
 
     let tile_h = app.size.tile_h();
@@ -1157,15 +1151,16 @@ fn draw_pane(
         Kind::Wall | Kind::SessionTab(_) => {
             let mut wall_hits = HitRects::default();
             draw_wall_area(f, app, body, &mut wall_hits);
-            hits.wall_bodies.push(wall_hits.wall);
+            hits.wall_bodies.push((id, wall_hits.wall));
             hits.blocks.extend(wall_hits.blocks);
             if focused || hits.wall.height == 0 {
                 hits.wall = wall_hits.wall;
                 hits.wall_scroll = wall_hits.wall_scroll;
+                hits.wall_max_scroll = wall_hits.wall_max_scroll;
             }
         }
         crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
-        crate::app::pane::Kind::Answer => draw_answer(f, app, body, term_bg),
+        crate::app::pane::Kind::Answer => draw_answer(f, app, id, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
         crate::app::pane::Kind::Shell(shell_id) => {
             if let Some(tab) = app.shells.get_mut(&shell_id) {
@@ -1187,7 +1182,8 @@ fn draw_pane(
     }
 }
 
-fn draw_answer(f: &mut Frame, app: &mut App, body: Rect, bg: Color) {
+fn draw_answer(f: &mut Frame, app: &mut App, pane: crate::bsp::PaneId, body: Rect, bg: Color) {
+    app.answer_viewport(pane);
     let Some(event) = app.answer_event() else {
         f.render_widget(
             Paragraph::new("Waiting for a question.")
@@ -1222,8 +1218,11 @@ fn draw_answer(f: &mut Frame, app: &mut App, body: Rect, bg: Color) {
     let max_scroll = paragraph
         .line_count(body.width)
         .saturating_sub(body.height as usize);
-    let scroll = (app.answer_scroll as usize).min(max_scroll) as u16;
-    app.answer_scroll = scroll;
+    let scroll = app
+        .answers
+        .entry(pane)
+        .or_default()
+        .fit(body.height, max_scroll);
     f.render_widget(paragraph.scroll((scroll, 0)), body);
 }
 
@@ -1284,7 +1283,7 @@ fn draw_system(f: &mut Frame, app: &App, body: Rect, bg: Color, focused: bool) {
     }
 }
 
-/// The `D` tab shows the selected event and its scrollable context.
+/// The `D` tab shows its bound event and scrollable context.
 fn draw_detail_tab(
     f: &mut Frame,
     app: &mut App,
@@ -1293,8 +1292,29 @@ fn draw_detail_tab(
     bg: Color,
     hits: &mut HitRects,
 ) {
-    let placeholder_style = key_style(&app.theme.palette()).fg(Color::Rgb(151, 158, 176));
+    let pinned = app.prepare_detail(pane).pinned.is_some();
+    let event_index = app.detail_event_index(pane);
+    let palette = app.theme.palette();
+    let placeholder_style = key_style(&palette).fg(Color::Rgb(151, 158, 176));
+    let pin_label = if pinned { " Pinned " } else { " Pin " };
+    let pin_style = if pinned {
+        key_style(&palette)
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else if event_index.is_some() {
+        key_style(&palette)
+    } else {
+        placeholder_style
+    };
+    if event_index.is_some() {
+        hits.detail_pin_buttons.push((
+            pane,
+            Rect::new(body.x, body.y, body.width.min(pin_label.width() as u16), 1),
+        ));
+    }
     let actions = Line::from(vec![
+        Span::styled(pin_label, pin_style),
+        Span::raw(" "),
         Span::styled(" Edit ", placeholder_style),
         Span::raw(" "),
         Span::styled(" Clean ", placeholder_style),
@@ -1306,10 +1326,11 @@ fn draw_detail_tab(
         Rect::new(body.x, body.y, body.width, 1),
     );
     if body.height == 1 {
+        app.details.entry(pane).or_default().viewport.fit(0, 0);
         return;
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
-    let Some(ev_idx) = app.sel else {
+    let Some(index) = event_index else {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
@@ -1326,9 +1347,7 @@ fn draw_detail_tab(
         );
         return;
     };
-    let Some(ev) = app.events().get(ev_idx) else {
-        return;
-    };
+    let ev = &app.session.events[index];
     let st = ev.status_at(app.clock_ms);
     let buf = f.buffer_mut();
     let mut x = body.x;
@@ -1455,19 +1474,20 @@ fn draw_detail_tab(
         body.height.saturating_sub(2),
     );
     if out.height == 0 {
+        app.details.entry(pane).or_default().viewport.fit(0, 0);
         return;
     }
     let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
     lines.push(Line::from(Span::styled(
         format!(
-            "Model context · {} lines · j/k scroll · G end · g top",
+            "Model context · {} lines · j/k scroll · Home/End",
             ev.output.len()
         ),
         Style::new().fg(app.theme.palette().muted).bg(bg),
     )));
     for l in &ev.output {
         lines.push(Line::from(Span::styled(
-            l.clone(),
+            l.as_str(),
             Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
         )));
     }
@@ -1476,30 +1496,30 @@ fn draw_detail_tab(
         .style(Style::new().bg(bg));
     let viewport = usize::from(out.height);
     let mut content_height = p.line_count(out.width);
-    if content_height > viewport && out.width > 1 {
+    let show_bar = content_height > viewport && out.width > 1;
+    if show_bar {
         out.width -= 1;
         content_height = p.line_count(out.width);
-        let max_scroll = (content_height - viewport).min(usize::from(u16::MAX)) as u16;
-        let track = Rect::new(out.right(), out.y, 1, out.height);
-        if max_scroll > 0 {
-            let thumb = draw_scrollbar(
-                f,
-                track,
-                max_scroll,
-                app.detail_scroll,
-                app.theme.palette(),
-                bg,
-            );
-            hits.detail_scrollbars.push(Scrollbar {
-                pane,
-                track,
-                thumb,
-                max_scroll,
-            });
-        }
     }
-    let scroll = usize::from(app.detail_scroll).min(content_height.saturating_sub(viewport));
-    f.render_widget(p.scroll((scroll as u16, 0)), out);
+    let max_scroll = content_height.saturating_sub(viewport);
+    let scroll = app
+        .details
+        .entry(pane)
+        .or_default()
+        .viewport
+        .fit(out.height, max_scroll);
+    if show_bar && max_scroll > 0 {
+        let track = Rect::new(out.right(), out.y, 1, out.height);
+        let max_scroll = max_scroll.min(usize::from(u16::MAX)) as u16;
+        let thumb = draw_scrollbar(f, track, max_scroll, scroll, palette, bg);
+        hits.detail_scrollbars.push(Scrollbar {
+            pane,
+            track,
+            thumb,
+            max_scroll,
+        });
+    }
+    f.render_widget(p.scroll((scroll, 0)), out);
 }
 
 fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
@@ -1529,7 +1549,14 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
             format!("{}/{}", hint(PageUp, none), hint(PageDown, none)),
             "Scroll",
         )),
-        Kind::Wall | Kind::SessionTab(_) | Kind::Detail => {
+        Kind::Detail => {
+            let pinned = app
+                .details
+                .get(&app.layout.focus())
+                .is_some_and(|view| view.pinned.is_some());
+            hints.push((hint(Char('p'), none), if pinned { "Unpin" } else { "Pin" }));
+        }
+        Kind::Wall | Kind::SessionTab(_) => {
             hints.push((hint(Enter, none), "Details"));
         }
     }
@@ -1593,7 +1620,7 @@ fn draw_stats(f: &mut Frame, app: &App, area: Rect, hits: &HitRects) {
         hits.blocks.len(),
         app.arrived,
         hits.wall_scroll,
-        app.max_scroll(hits.wall.height.max(1)),
+        hits.wall_max_scroll,
         match app.next_wakeup() {
             Some(d) => format!("{}ms", d.as_millis()),
             None => "none (idle)".to_string(),

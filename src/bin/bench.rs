@@ -152,7 +152,9 @@ fn dump_frames(opts: DumpOpts) {
         let target = app.layout.focus();
         app.layout.split(target, dir, 0.55);
     }
-    app.detail_scroll = opts.detail_scroll;
+    if app.kind() == PaneKind::Detail {
+        app.set_detail_scroll(app.layout.focus(), opts.detail_scroll);
+    }
     if let Some(s) = opts.scroll {
         app.follow = false;
         app.scroll = s;

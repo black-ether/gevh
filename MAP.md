@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-12 through H3. Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-12 through H4. Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
@@ -57,6 +57,8 @@ One standalone Rust package, `gevh`, with a shared library, two binaries, and no
 **Preferences.** `main` owns disk I/O; `App`, BSP, and shortcuts serialize their respective state. Files are `appearance.conf`, `shortcuts.conf`, and `layout.conf` under the platform config directory's `gevh/` (`APPDATA`, macOS Application Support, or XDG config/`~/.config`). Appearance can fall back to legacy `gev-pro/appearance.conf`. Layout saves tree/focus and non-shell tab state; it does not restore running shells.
 
 **Shell identity and ownership.** `App` stores PTYs in a `BTreeMap<ShellId, PtyTab>` keyed by monotonically assigned, workspace-local IDs. Key iteration gives creation order. Pane selections, closed-tab markers and UI hit targets use the same IDs. Closing a pane releases its owned shells, including hidden ones. Closing a shared shell tab or its selecting pane releases the shell when no remaining pane selects it. Validated layout replacement resets pane state, drops pane-owned PTYs, and retains shared PTYs under their existing IDs. Pane closure and layout replacement invalidate cached input targets tied to the old geometry.
+
+**Detail and Answer viewports.** Session selection is shared. Detail tabs follow it by default, or bind to a live Session event by ID with `p` or the Pin control. Each pane owns its Detail and Answer scroll geometry. Tab switching preserves it, and closing the owning tab or pane discards it. Layout replacement and session restart clear pins, and layout files retain the same format. Session input uses the receiving pane’s dimensions with the shared Flow cache and shared scroll position.
 
 **Rendering and input.** `main → App/ui`; UI consumes BSP/Flow geometry and records hit targets for App input. PTY output updates the emulator off-thread and signals the application; the renderer consumes snapshots. Preserve wide-cell continuation handling when changing PTY rendering.
 

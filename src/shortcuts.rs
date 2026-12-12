@@ -226,6 +226,7 @@ impl Shortcuts {
             (Prompt, "Delete after cursor", Delete, N),
             (Global, "Quit", Char('c'), C),
             (Local, "Open event file", Char('o'), N),
+            (Local, "Pin / unpin Detail", Char('p'), N),
             (Local, "Toggle animation", Char('a'), N),
             (Local, "Toggle glyphs", Char('e'), N),
             (Local, "Cycle tile size", Char('t'), N),
