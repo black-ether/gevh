@@ -155,6 +155,7 @@ fn encode_key(key: KeyEvent, ctrl: bool, alt: bool) -> Vec<u8> {
         KeyCode::Enter => out.push(b'\r'),
         KeyCode::Tab => out.push(b'\t'),
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        KeyCode::Backspace if ctrl && !alt => out.push(0x17), // Ctrl-W, backward word erase
         KeyCode::Backspace => out.push(0x7f),
         KeyCode::Esc => out.push(0x1b),
         KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
@@ -221,6 +222,17 @@ impl PromptInput {
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace if key.modifiers == KeyModifiers::CONTROL => {
+                let mut before = self.text[..self.cursor]
+                    .iter()
+                    .rev()
+                    .skip_while(|c| c.is_whitespace());
+                let start = before
+                    .find(|c| c.is_whitespace())
+                    .map_or(0, |_| before.count() + 1);
+                self.text.drain(start..self.cursor);
+                self.cursor = start;
+            }
             KeyCode::Backspace if self.cursor > 0 => {
                 self.cursor -= 1;
                 self.text.remove(self.cursor);
@@ -1086,7 +1098,10 @@ impl App {
         let index = self
             .session
             .submit_question(self.clock_ms, prompt, question);
-        self.arrived = index + 1;
+        self.arrived = self
+            .session
+            .events
+            .partition_point(|event| event.start_ms <= self.clock_ms);
         self.latest_question = Some(index);
         index
     }
@@ -3649,7 +3664,7 @@ mod question_tests {
         assert!(app.session_started);
         assert!(app.next_wakeup().is_some());
         assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
-        app.advance_session(1000);
+        app.advance_session(15_000);
         assert_eq!(app.events().last().unwrap().kind, data::Kind::Answer);
         app.restart_session(Mode::Live);
         assert!(app.events().is_empty());
@@ -3682,14 +3697,13 @@ mod question_tests {
         let event = app.answer_event().unwrap();
         let answer = event.question.as_ref().unwrap();
         assert_eq!(answer.source, QuestionSource::Demo);
-        let delay = event.end_ms() - app.clock_ms;
+        let remaining = event.end_ms() - app.clock_ms;
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         assert!(terminal
             .backend()
             .to_string()
             .contains("Waiting for a reply"));
-
-        app.advance_session(delay);
+        app.advance_session(remaining);
         assert_eq!(app.events().last().unwrap().kind, data::Kind::Answer);
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         assert!(terminal.backend().to_string().contains("Prototype answer"));
@@ -3710,23 +3724,57 @@ mod question_tests {
             )
         };
         let first = submit(&mut app, "First");
-        app.advance_session(100);
+        app.advance_session(200);
         let second = submit(&mut app, "Second");
+        for request in [first, second] {
+            let event = &app.session.events[request];
+            let id = event.id;
+            let contexts: Vec<_> = app
+                .session
+                .events
+                .iter()
+                .filter(|event| event.parent == Some(id) && event.kind == data::Kind::Context)
+                .collect();
+            assert!((9..=15).contains(&contexts.len()));
+            assert!(contexts
+                .windows(2)
+                .all(|pair| pair[0].start_ms < pair[1].start_ms));
+            assert!(contexts
+                .iter()
+                .all(|context| context.start_ms > event.start_ms
+                    && context.dur_ms > 0
+                    && context.end_ms() <= event.end_ms()));
+        }
         assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
+        app.advance_session(15_000);
+        for request in [first, second] {
+            let id = app.events()[request].id;
+            let answer = app
+                .events()
+                .iter()
+                .position(|event| event.parent == Some(id) && event.kind == data::Kind::Answer)
+                .unwrap();
+            app.sel = Some(answer);
+            assert_eq!(app.answer_event().unwrap().id, id);
+        }
+        assert!(app.next_wakeup().is_none());
+    }
 
-        app.advance_session(850);
-        app.sel = Some(app.arrived - 1);
-        let first_answer = app.events().last().unwrap();
-        assert_eq!(first_answer.kind, data::Kind::Answer);
-        assert_eq!(first_answer.parent, Some(app.events()[first].id));
-        assert_eq!(app.answer_event().unwrap().title, "First");
-
-        app.advance_session(100);
-        app.sel = Some(app.arrived - 1);
-        let second_answer = app.events().last().unwrap();
-        assert_eq!(second_answer.kind, data::Kind::Answer);
-        assert_eq!(second_answer.parent, Some(app.events()[second].id));
-        assert_eq!(app.answer_event().unwrap().title, "Second");
+    #[test]
+    fn ctrl_backspace_deletes_the_previous_request_word_and_encodes_shell_erase() {
+        let mut app = App::new();
+        app.set_kind(pane::Kind::System);
+        app.handle_paste("first café  tail");
+        app.prompt.cursor = "first café  ".chars().count();
+        let erase_word = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+        app.handle_key(erase_word, 5);
+        assert_eq!(app.prompt.text.iter().collect::<String>(), "first tail");
+        assert_eq!(app.prompt.cursor, 6);
+        app.handle_key(erase_word, 5);
+        app.handle_key(erase_word, 5);
+        assert_eq!(app.prompt.text.iter().collect::<String>(), "tail");
+        assert_eq!(app.prompt.cursor, 0);
+        assert_eq!(encode_key(erase_word, true, false), [0x17]);
     }
 
     #[test]
@@ -3758,7 +3806,7 @@ mod question_tests {
         app.set_kind(pane::Kind::System);
         app.handle_paste("What changed?");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 5);
-        app.advance_session(1000);
+        app.advance_session(15_000);
         app.set_kind(pane::Kind::Detail);
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 16)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
@@ -3830,7 +3878,7 @@ mod question_tests {
         app.set_kind(pane::Kind::System);
         app.handle_paste("What changed?");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 5);
-        app.advance_session(1000);
+        app.advance_session(15_000);
         app.set_kind(pane::Kind::Detail);
         let detail = app.layout.focus();
         let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();

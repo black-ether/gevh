@@ -500,10 +500,19 @@ impl Session {
             .events
             .partition_point(|event| event.start_ms <= now_ms);
         let mut pending = self.events.split_off(arrived);
-        pending.retain(|event| event.kind == Kind::Answer);
-        // A question ends context gathering. Earlier questions continue to their own answer.
+        pending.retain(|event| {
+            event.parent.is_some_and(|parent| {
+                self.events
+                    .iter()
+                    .any(|request| request.id == parent && request.question.is_some())
+            })
+        });
+        // Stop ambient gathering; earlier requests keep their own scheduled work.
         for event in &mut self.events {
-            if event.question.is_none() && event.status_at(now_ms) == Status::Running {
+            if event.question.is_none()
+                && event.parent.is_none()
+                && event.status_at(now_ms) == Status::Running
+            {
                 event.dur_ms = now_ms - event.start_ms;
                 event.outcome = Outcome::Cancelled;
                 if event.kind == Kind::Context {
@@ -546,7 +555,7 @@ impl Session {
             io: Io::Read,
             outcome: Outcome::Completed,
             start_ms: now_ms,
-            dur_ms: 950,
+            dur_ms: 0,
             title: prompt,
             glyph: Kind::Question.glyph(),
             file: None,
@@ -554,12 +563,39 @@ impl Session {
             output,
             question: Some(question),
         };
-        let answer_at = event.end_ms();
+        let mut answer_at = now_ms;
         self.events.push(event);
-        // Existing answers have the same delay and are already ordered by arrival.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(id, |time| time.as_nanos() as u64 ^ id);
+        let mut rng = Rng(seed);
+        let count = rng.range(9, 15) as u64;
+        let mut arrival = now_ms;
+        for offset in 1..=count {
+            arrival += rng.range(120, 650) as u64;
+            let mut context = Event {
+                id: id + offset,
+                parent: Some(id),
+                kind: Kind::Context,
+                io: Io::Read,
+                outcome: Outcome::Completed,
+                start_ms: arrival,
+                dur_ms: rng.range(180, 1_100) as u64,
+                title: rng.pick(TITLES).0.to_owned(),
+                glyph: Kind::Context.glyph(),
+                file: file_for(Kind::ReadFile, &mut rng),
+                tokens: tokens_for(&mut rng),
+                output: Vec::new(),
+                question: None,
+            };
+            answer_at = answer_at.max(context.end_ms());
+            context.output = fake_output(&context, &mut rng);
+            self.events.push(context);
+        }
+        self.events[arrived].dur_ms = answer_at - now_ms;
         self.events.extend(pending);
         self.events.push(Event {
-            id: id + 1,
+            id: id + count + 1,
             parent: Some(id),
             kind: Kind::Answer,
             io: Io::Write,
@@ -573,7 +609,8 @@ impl Session {
             output: vec!["Open [A] to read the model answer.".into()],
             question: None,
         });
-        self.total_ms = answer_at;
+        self.events[arrived + 1..].sort_by_key(|event| event.start_ms);
+        self.total_ms = self.events.last().unwrap().end_ms();
         arrived
     }
 }

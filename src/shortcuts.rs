@@ -223,6 +223,7 @@ impl Shortcuts {
             (Global, "Return to Session", Esc, N),
             (Shared, "Submit prompt / Show details", Enter, N),
             (Prompt, "Delete before cursor", Backspace, N),
+            (Prompt, "Delete word before cursor", Backspace, C),
             (Prompt, "Delete after cursor", Delete, N),
             (Global, "Quit", Char('c'), C),
             (Local, "Open event file", Char('o'), N),
