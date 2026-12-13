@@ -24,16 +24,20 @@ fn key(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::from(code), 5);
 }
 
-fn click(app: &mut App, rect: Rect) {
+fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
     app.handle_mouse(
         MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: rect.x,
-            row: rect.y,
+            kind,
+            column,
+            row,
             modifiers: KeyModifiers::NONE,
         },
         5,
     );
+}
+
+fn click(app: &mut App, rect: Rect) {
+    mouse(app, MouseEventKind::Down(MouseButton::Left), rect.x, rect.y);
 }
 
 fn toggle(app: &mut App) {
@@ -416,6 +420,119 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
     assert_eq!(reopened.size, Size::Compact);
     reopened.toggle_wall();
     assert_eq!(reopened.size, Size::Large);
+}
+
+#[test]
+fn middle_drag_follows_both_axes_in_whole_tiles_and_releases_at_every_size() {
+    use MouseButton::Middle;
+    use MouseEventKind::{Down, Drag, Up};
+    let mut app = App::from_session(load("codex.jsonl"));
+    app.toggle_wall();
+    for size in Size::ALL {
+        app.size = size;
+        app.left = 0;
+        app.scroll = 0;
+        render(&mut app, 64, 24);
+        let wall = app.hits.wall;
+        let (x, y) = (wall.x + 30, wall.y + 13);
+        let (dx, dy) = (size.stride() as u16, size.pitch());
+        let pitch = usize::from(dy);
+        mouse(&mut app, Down(Middle), x, y);
+        // Real terminals can send a separate move for each cell.
+        for i in 1..=dx {
+            mouse(&mut app, Drag(Middle), x - i, y);
+        }
+        assert_eq!((app.left, app.scroll), (1, 0));
+        let frame = render(&mut app, 64, 24);
+        assert_eq!(app.hits.blocks[0].0, 1);
+        assert_eq!(frame.buffer()[(wall.x + 1, wall.y)].symbol(), "1");
+        for i in 1..=dy {
+            mouse(&mut app, Drag(Middle), x - dx, y - i);
+        }
+        assert_eq!((app.left, app.scroll), (1, pitch));
+        mouse(&mut app, Drag(Middle), x - 3 * dx, y - 3 * dy);
+        assert_eq!((app.left, app.scroll), (3, 3 * pitch));
+        mouse(&mut app, Drag(Middle), x - 2 * dx, y - 3 * dy);
+        assert_eq!((app.left, app.scroll), (2, 3 * pitch));
+        mouse(&mut app, Drag(Middle), x - 2 * dx, y - 2 * dy);
+        assert_eq!((app.left, app.scroll), (2, 2 * pitch));
+        mouse(&mut app, Drag(Middle), x + 5, y + 5);
+        assert_eq!((app.left, app.scroll), (0, 0));
+        mouse(&mut app, Drag(Middle), x + 5 - dx, y + 5 - dy);
+        assert_eq!((app.left, app.scroll), (1, pitch));
+        mouse(&mut app, Up(Middle), 0, 0);
+        mouse(&mut app, Drag(Middle), x, y);
+        assert_eq!((app.left, app.scroll), (1, pitch));
+        let right = app.flow.longest - usize::from(app.flow.per_row);
+        app.left = right - 1;
+        key(&mut app, KeyCode::End);
+        mouse(&mut app, Down(Middle), x, y);
+        mouse(&mut app, Drag(Middle), 0, 0);
+        assert_eq!(app.left, right);
+        assert!(app.follow);
+        let bottom = app.max_scroll(wall.height);
+        mouse(&mut app, Drag(Middle), dx, dy);
+        mouse(&mut app, Up(Middle), dx, dy);
+        assert_eq!((app.left, app.scroll), (right - 1, bottom - pitch));
+        assert!(!app.follow);
+        assert_eq!(app.sel, Some(0));
+    }
+}
+
+#[test]
+fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
+    use MouseButton::Middle;
+    use MouseEventKind::{Down, Drag, Up};
+    let mut app = App::from_session(load("codex.jsonl"));
+    app.open_prompt_workspace();
+    let shift = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT), 5);
+    render(&mut app, 128, 26);
+    let wall = app.hits.wall;
+    let selected = app.sel;
+    mouse(&mut app, Down(Middle), wall.x + 12, wall.y + 5);
+    mouse(&mut app, Drag(Middle), wall.x, wall.y);
+    mouse(&mut app, Up(Middle), wall.x, wall.y);
+    shift(&mut app, KeyCode::Right);
+    assert_eq!((app.sel, app.left, app.scroll), (selected, 0, 0));
+    toggle(&mut app);
+    render(&mut app, 128, 26);
+    let (detail, pin) = app.hits.detail_pin_buttons[0];
+    click(&mut app, pin);
+    let pinned = app.details[&detail].pinned.clone().unwrap();
+    let area = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == detail)
+        .unwrap()
+        .rect;
+    mouse(&mut app, Down(Middle), area.x + 10, area.y + 3);
+    mouse(&mut app, Drag(Middle), wall.x, wall.y);
+    mouse(&mut app, Up(Middle), area.x, area.y);
+    shift(&mut app, KeyCode::Right);
+    assert_eq!((app.sel, app.left, app.scroll), (Some(0), 0, 0));
+    mouse(&mut app, MouseEventKind::Moved, wall.x + 5, wall.y);
+    shift(&mut app, KeyCode::Right);
+    shift(&mut app, KeyCode::Right);
+    shift(&mut app, KeyCode::Left);
+    assert_eq!((app.sel, app.left), (Some(0), 3));
+    // Resize before a new frame, while old hits still contain the selection.
+    render(&mut app, 100, 18);
+    key(&mut app, KeyCode::Left);
+    assert_eq!((app.sel, app.left), (Some(0), 3));
+    key(&mut app, KeyCode::Right);
+    assert_eq!((app.sel, app.left), (Some(1), 1));
+    render(&mut app, 100, 18);
+    let wall = app.hits.wall;
+    mouse(&mut app, Down(Middle), wall.x + 10, wall.y + 5);
+    mouse(&mut app, Drag(Middle), wall.x, wall.y);
+    mouse(&mut app, Up(Middle), wall.x, wall.y);
+    let frame = render(&mut app, 100, 18);
+    assert_eq!((app.sel, app.left, app.scroll), (Some(1), 4, 5));
+    assert!(frame.to_string().contains("Round 01"));
+    key(&mut app, KeyCode::Char('j'));
+    assert_eq!((app.left, app.scroll), (1, 1));
+    assert_eq!(app.details[&detail].pinned.as_ref(), Some(&pinned));
 }
 
 #[test]

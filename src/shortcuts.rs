@@ -240,6 +240,8 @@ impl Shortcuts {
             (Shared, "End / End of prompt", End, N),
             (Shared, "Previous event / Cursor left", Left, N),
             (Shared, "Next event / Cursor right", Right, N),
+            (Local, "Pan Context left", Left, KeyModifiers::SHIFT),
+            (Local, "Pan Context right", Right, KeyModifiers::SHIFT),
         ]
         .into_iter()
         .map(|(scope, label, code, modifiers)| {

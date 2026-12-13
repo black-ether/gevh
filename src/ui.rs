@@ -662,7 +662,11 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     let window_h = app.wall_window_h(area.height);
     // Keep a visible selection on screen through reflow, without undoing
     // a manual pan away from it or disengaging Follow.
-    if reflow && !app.follow && app.hits.blocks.iter().any(|(i, _)| Some(*i) == app.sel) {
+    if reflow
+        && !app.follow
+        && !(app.in_context && app.context_panned)
+        && app.hits.blocks.iter().any(|(i, _)| Some(*i) == app.sel)
+    {
         app.ensure_visible(window_h);
     }
     let scroll = app.scroll_rows(window_h);

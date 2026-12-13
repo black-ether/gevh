@@ -275,6 +275,28 @@ struct SavedWall {
     follow: bool,
 }
 
+const PAN_STEP: isize = 3;
+
+struct ContextDrag {
+    pane: crate::bsp::PaneId,
+    x: u16,
+    y: u16,
+}
+
+// Retain partial tile movement between events. Discard overshoot at either
+// edge so reversing direction immediately moves the content back.
+fn drag_axis(anchor: &mut u16, cursor: u16, stride: usize, start: usize, max: usize) -> usize {
+    let delta = *anchor as isize - cursor as isize;
+    let stride = stride as isize;
+    let next = start.saturating_add_signed(delta / stride).min(max);
+    *anchor = if (next == 0 && delta < 0) || (next == max && delta > 0) {
+        cursor
+    } else {
+        (cursor as isize + delta % stride) as u16
+    };
+    next
+}
+
 #[derive(Default)]
 pub(crate) struct TextViewport {
     pub(crate) metadata: bool,
@@ -342,6 +364,8 @@ pub struct App {
     /// Size follows the active mode. Context scrolls in whole occurrences.
     other_size: Size,
     pub(crate) left: usize,
+    pub(crate) context_panned: bool,
+    context_drag: Option<ContextDrag>,
     pub size: Size,
     pub animate: bool,
     /// Simulated session clock.
@@ -444,6 +468,8 @@ impl App {
             size: Size::default(),
             other_size: Size::default(),
             left: 0,
+            context_panned: false,
+            context_drag: None,
             animate: true,
             clock_ms: 0,
             arrived: 0,
@@ -581,6 +607,7 @@ impl App {
             follow: self.follow,
         };
         let previous = self.other_wall.replace(saved);
+        self.context_drag = None;
         self.in_context = !self.in_context;
         std::mem::swap(&mut self.size, &mut self.other_size);
         self.hits.blocks.clear();
@@ -1593,6 +1620,7 @@ impl App {
         }
         if self.shortcuts.resolve(key, Scope::Settings).is_some() {
             self.settings_open = true;
+            self.context_drag = None;
             self.drag = None;
             self.detail_scroll_drag = None;
             self.shell_scroll_drag = None;
@@ -1626,6 +1654,7 @@ impl App {
 
         if global.code == KeyCode::Esc {
             self.pointer = None;
+            self.context_drag = None;
             self.drag = None;
             self.detail_scroll_drag = None;
             self.shell_scroll_drag = None;
@@ -1729,6 +1758,17 @@ impl App {
             return;
         };
         let pane = self.layout.focus();
+        if key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            if self.in_context
+                && matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_))
+            {
+                self.session_input_geometry(pane, viewport_h);
+                self.pan_horizontal(key.code == KeyCode::Right);
+            }
+            return;
+        }
         match self.kind() {
             pane::Kind::Detail => {
                 if self.imported.is_some() && key.code == KeyCode::Enter {
@@ -2129,14 +2169,20 @@ impl App {
         } else {
             cur.saturating_sub(1)
         };
+        if self.in_context && self.context_panned && cur == next {
+            return;
+        }
         self.sel = Some(next);
         self.ensure_visible(viewport_h);
     }
 
+    fn max_left(&self) -> usize {
+        self.flow.longest.saturating_sub(self.flow.per_row.into())
+    }
+
     pub(crate) fn left_column(&self) -> usize {
         if self.in_context {
-            self.left
-                .min(self.flow.longest.saturating_sub(self.flow.per_row.into()))
+            self.left.min(self.max_left())
         } else {
             0
         }
@@ -2146,6 +2192,7 @@ impl App {
         let Some(ev) = self.sel else { return };
         let Some(b) = self.flow.block(ev) else { return };
         if self.in_context {
+            self.context_panned = false;
             let column = b.x / self.size.stride();
             let last_offset = usize::from(self.flow.per_row.saturating_sub(1));
             let left = self.left_column();
@@ -2188,7 +2235,58 @@ impl App {
         self.clamp_scroll(height);
     }
 
+    fn pan_horizontal(&mut self, right: bool) {
+        let step = if right { PAN_STEP } else { -PAN_STEP };
+        let left = self.left_column();
+        self.left = left.saturating_add_signed(step).min(self.max_left());
+        self.context_panned |= self.left != left;
+    }
+
+    fn drag_context(&mut self, column: u16, row: u16, viewport_h: u16) {
+        let Some(mut drag) = self.context_drag.take() else {
+            return;
+        };
+        if !self.hits.wall_bodies.iter().any(|(id, _)| *id == drag.pane)
+            || !matches!(
+                self.kind_in(drag.pane),
+                pane::Kind::Wall | pane::Kind::SessionTab(_)
+            )
+        {
+            return;
+        }
+        let height = self.session_input_geometry(drag.pane, viewport_h);
+        let left = self.left_column();
+        let top = self.scroll_rows(height);
+        let pitch = usize::from(self.size.pitch());
+        self.left = drag_axis(
+            &mut drag.x,
+            column,
+            self.size.stride(),
+            left,
+            self.max_left(),
+        );
+        let next = drag_axis(
+            &mut drag.y,
+            row,
+            pitch,
+            top / pitch,
+            self.max_scroll(height) / pitch,
+        ) * pitch;
+        if next != top {
+            self.follow = false;
+            self.scroll = next;
+        }
+        self.context_panned |= self.left != left || next != top;
+        self.context_drag = Some(drag);
+    }
+
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
+        if matches!(
+            m.kind,
+            MouseEventKind::Down(_) | MouseEventKind::Up(MouseButton::Middle)
+        ) {
+            self.context_drag = None;
+        }
         if matches!(
             m.kind,
             MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -2356,25 +2454,43 @@ impl App {
             return;
         }
         self.pointer = Some((m.column, m.row));
+        let wall = self
+            .hits
+            .wall_bodies
+            .iter()
+            .find(|(id, r)| {
+                r.contains(point)
+                    && matches!(
+                        self.kind_in(*id),
+                        pane::Kind::Wall | pane::Kind::SessionTab(_)
+                    )
+            })
+            .map(|&(id, _)| id);
         if self.in_context {
+            if m.kind == MouseEventKind::Drag(MouseButton::Middle) {
+                self.drag_context(m.column, m.row, viewport_h);
+                return;
+            }
             let shift = m.modifiers.contains(KeyModifiers::SHIFT);
-            let step = match m.kind {
-                MouseEventKind::ScrollLeft => -3,
-                MouseEventKind::ScrollRight => 3,
-                MouseEventKind::ScrollUp if shift => -3,
-                MouseEventKind::ScrollDown if shift => 3,
-                _ => 0,
-            };
-            if step != 0 {
-                if let Some(&(pane, _)) = self
-                    .hits
-                    .wall_bodies
-                    .iter()
-                    .find(|(_, r)| r.contains((m.column, m.row).into()))
-                {
+            if let Some(pane) = wall {
+                let right = match m.kind {
+                    MouseEventKind::Down(MouseButton::Middle) => {
+                        self.context_drag = Some(ContextDrag {
+                            pane,
+                            x: m.column,
+                            y: m.row,
+                        });
+                        return;
+                    }
+                    MouseEventKind::ScrollLeft => Some(false),
+                    MouseEventKind::ScrollRight => Some(true),
+                    MouseEventKind::ScrollUp if shift => Some(false),
+                    MouseEventKind::ScrollDown if shift => Some(true),
+                    _ => None,
+                };
+                if let Some(right) = right {
                     self.session_input_geometry(pane, viewport_h);
-                    self.left = self.left_column().saturating_add_signed(step);
-                    self.left = self.left_column();
+                    self.pan_horizontal(right);
                     return;
                 }
             }
@@ -2510,13 +2626,10 @@ impl App {
                     });
                     return;
                 }
-                if self.hits.wall_bodies.iter().any(|(pane, rect)| {
-                    rect.contains(position)
-                        && matches!(
-                            self.kind_in(*pane),
-                            pane::Kind::Wall | pane::Kind::SessionTab(_)
-                        )
-                }) {
+                if wall.is_some() {
+                    if self.in_context {
+                        self.context_panned = false;
+                    }
                     self.sel = self
                         .hits
                         .blocks
