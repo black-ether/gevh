@@ -939,12 +939,6 @@ fn draw_execution_tile(
         if selected {
             if tile.heat.is_none() {
                 ink = highlight;
-            } else {
-                style = style.underline_color(if is_light(bg) {
-                    Color::Black
-                } else {
-                    Color::White
-                });
             }
             style = style.bold().underlined();
         }
@@ -1015,7 +1009,9 @@ fn draw_execution_tile(
     // Apply the fill last, including the continuation cell of wide glyphs.
     let mut background = Style::new().bg(fill);
     if selected && tile.heat.is_some() {
-        background = background.fg(ink).underlined().underline_color(ink);
+        // Let the underline follow the foreground, including on padding cells.
+        // ConPTY interprets Crossterm's SGR 58;2;8;9;13 as conceal and other attributes.
+        background = background.fg(ink).underlined();
     }
     buf.set_style(rect, background);
 }
@@ -2492,7 +2488,8 @@ mod tests {
                         assert_eq!(cell.fg, crate::appearance::HEAT[0]);
                     }
                     assert!(cell.modifier.contains(Modifier::UNDERLINED));
-                    assert_ne!(cell.underline_color, cell.bg);
+                    assert_eq!(cell.underline_color, Color::Reset);
+                    assert_ne!(cell.fg, cell.bg);
                 }
             }
         }
