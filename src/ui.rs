@@ -459,7 +459,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
                     "8 Execution colors", colors.profile
                 )),
                 Line::from(legend),
-                Line::from(" Some dots use inferred response intervals, not exact durations."),
+                Line::from(" Duration uses neutral selection and may include response estimates."),
             ]
             .into_iter()
             .chain(settings_navigation())
@@ -927,7 +927,11 @@ fn draw_execution_tile(
         )
     };
     let selected = app.sel == Some(index);
-    let highlight = app.session_colors.execution_selection();
+    let highlight = if tile.heat.is_some() {
+        palette.duration_selection()
+    } else {
+        app.session_colors.execution_selection()
+    };
     let status = tile.status;
     let y = rect.y + (rect.height - 1) / 2;
     let mut style = Style::new();
@@ -937,14 +941,18 @@ fn draw_execution_tile(
     let Some((kind, tone)) = tile.brick else {
         let x = rect.x + (rect.width - 1) / 2;
         let mut ink = color(Tone::Medium);
-        if selected {
-            if tile.heat.is_none() {
+        if selected && tile.heat.is_some() {
+            // Only the dot and any outcome mark occupy the boundary.
+            ink = palette.background;
+            style = style.bold().bg(highlight);
+        } else {
+            if selected {
                 ink = highlight;
+                style = style.bold().underlined();
             }
-            style = style.bold().underlined();
-        }
-        if is_light(bg) {
-            ink = tint(ink, palette.background, 0.55);
+            if is_light(bg) {
+                ink = tint(ink, palette.background, 0.55);
+            }
         }
         if tile.expensive {
             style = style.add_modifier(Modifier::RAPID_BLINK | Modifier::UNDERLINED);
@@ -965,16 +973,15 @@ fn draw_execution_tile(
             _ => return,
         };
         if x + 1 < rect.right() {
-            buf[(x + 1, y)].set_symbol(mark).set_fg(ink);
+            buf[(x + 1, y)]
+                .set_symbol(mark)
+                .set_fg(ink)
+                .set_bg(style.bg.unwrap_or(bg));
         }
         return;
     };
 
-    let fill = if selected && tile.heat.is_none() {
-        highlight
-    } else {
-        color(tone)
-    };
+    let fill = if selected { highlight } else { color(tone) };
     use crate::session::Evidence;
     let glyph = match status {
         _ if tile.evidence == Some(Evidence::Unavailable) => "×".into(),
@@ -1008,13 +1015,7 @@ fn draw_execution_tile(
         }
     }
     // Apply the fill last, including the continuation cell of wide glyphs.
-    let mut background = Style::new().bg(fill);
-    if selected && tile.heat.is_some() {
-        // Let the underline follow the foreground, including on padding cells.
-        // ConPTY interprets Crossterm's SGR 58;2;8;9;13 as conceal and other attributes.
-        background = background.fg(ink).underlined();
-    }
-    buf.set_style(rect, background);
+    buf.set_style(rect, Style::new().bg(fill));
 }
 
 /// One synthetic demo block.
@@ -2483,12 +2484,22 @@ mod tests {
                     let pos = (r.x + (r.width - 1) / 2, r.y + (r.height - 1) / 2);
                     let cell = &term.backend().buffer()[pos];
                     assert_eq!(cell.symbol(), plain[pos].symbol());
-                    assert_eq!(cell.bg, plain[pos].bg);
-                    assert_eq!(cell.fg, plain[pos].fg);
+                    let palette = app.theme.palette();
+                    assert_eq!(cell.bg, palette.duration_selection());
+                    assert_eq!(cell.fg, palette.background);
+                    assert_ne!(cell.bg, plain[pos].bg);
                     if index == 0 {
-                        assert_eq!(cell.fg, crate::appearance::HEAT[0]);
+                        assert_eq!(plain[pos].fg, crate::appearance::HEAT[0]);
+                        assert_eq!(
+                            term.backend().buffer()[(r.x, r.y)].bg,
+                            if r.x == pos.0 {
+                                cell.bg
+                            } else {
+                                plain[(r.x, r.y)].bg
+                            }
+                        );
                     }
-                    assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                    assert!(!cell.modifier.contains(Modifier::UNDERLINED));
                     assert_eq!(cell.underline_color, Color::Reset);
                     assert_ne!(cell.fg, cell.bg);
                 }
@@ -2500,6 +2511,53 @@ mod tests {
         app.session_colors.profile = ColorProfile::Rounds;
         term.draw(|f| draw(f, &mut app)).unwrap();
         assert_eq!(term.backend().buffer(), &context);
+    }
+
+    #[test]
+    fn duration_selected_dot_keeps_independent_detail_color_and_outcome() {
+        let mut reader = crate::session::Ingestor::new(
+            "codex",
+            std::path::Path::new("tests/fixtures/codex.jsonl"),
+        )
+        .unwrap();
+        for outcome in ["failed", "cancelled"] {
+            let row = serde_json::json!({"type":"token_usage_record","payload":{"response_id":outcome,"outcome":outcome,"duration_ms":42,"usage":{}}});
+            reader.push(format!("{row}\n").as_bytes());
+        }
+        let mut app = App::from_session(reader.finish());
+        app.restore_appearance("color_profile=Duration");
+        app.open_prompt_workspace();
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        for size in Size::ALL {
+            app.size = size;
+            for (index, micro, mark) in [(0, "⊗", "✗"), (1, "⊘", "⊘")] {
+                app.sel = Some(index);
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let r = app.hits.blocks[index].1;
+                let x = r.x + (r.width - 1) / 2;
+                assert_eq!(
+                    buf[(x, r.y)].symbol(),
+                    if size == Size::Micro { micro } else { "●" }
+                );
+                if size != Size::Micro {
+                    assert_eq!(buf[(x + 1, r.y)].symbol(), mark);
+                    assert_eq!(
+                        buf[(x + 1, r.y)].bg,
+                        app.theme.palette().duration_selection()
+                    );
+                }
+                let other = app.hits.blocks[1 - index].1;
+                assert_eq!(
+                    buf[(other.x + (other.width - 1) / 2, other.y)].fg,
+                    crate::appearance::HEAT[0]
+                );
+                assert!(buf
+                    .content
+                    .iter()
+                    .any(|c| c.symbol() == "D" && c.fg == crate::appearance::HEAT[0]));
+            }
+        }
     }
 
     #[test]
@@ -2521,6 +2579,10 @@ mod tests {
         }
         for theme in [Theme::Slate, Theme::Ocean, Theme::Forest, Theme::Plum] {
             let p = theme.palette();
+            assert!(
+                (luminance(p.duration_selection()) + 0.05) / (luminance(p.background) + 0.05)
+                    > 15.0
+            );
             for group in 0..5 {
                 let tones =
                     [Tone::Input, Tone::Medium, Tone::Output].map(|tone| p.interval(group, tone));

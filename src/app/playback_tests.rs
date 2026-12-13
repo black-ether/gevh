@@ -183,9 +183,17 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     }
     app.toggle_wall();
     frame(&mut app, 100);
+    // A shell has no destination. Live and the saved pan survive the switch.
+    app.sel = app
+        .wall_ids
+        .iter()
+        .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
+    assert!(app.sel.is_some());
     app.toggle_wall();
     frame(&mut app, 80);
     assert_eq!((app.left, app.scroll), (left, 3));
+    assert_eq!(app.sel.map(|i| app.slot_id(i)), selected);
+    assert!(app.details[&pane].live);
 
     let mut reader =
         crate::session::Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))

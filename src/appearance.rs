@@ -27,6 +27,10 @@ pub(crate) enum Tone {
 }
 
 impl Palette {
+    pub(crate) fn duration_selection(&self) -> Color {
+        tint(Color::Rgb(255, 255, 255), self.surface, 0.03)
+    }
+
     pub(crate) fn interval(&self, group: usize, tone: Tone) -> Color {
         use Color::Rgb;
         const HUES: [Color; 5] = [

@@ -43,6 +43,8 @@ fn duration_selection_diffs_do_not_leak_attributes_in_conpty() {
     let ansi = String::from_utf8(bytes).unwrap();
     assert!(ansi.contains("\x1b[4m") && ansi.contains("\x1b[24m"));
     assert!(ansi.contains("38;2;") && ansi.contains("48;2;"));
+    assert!(ansi.contains("48;2;248;248;249m")); // Slate's neutral Duration fill.
+    assert!(!ansi.contains("\x1b[8m"));
     // ConPTY reads the parameters of 58;2;8;9;13 and 58;5;15 as
     // independent attributes, including conceal (8) and blink (5).
     assert!(!ansi.contains("\x1b[58;"));

@@ -9,7 +9,9 @@ Started: 2026-12-13T20:09:34+08:00
 - [x] G2. Map and reveal reliable selections across modes without changing independent state or pins.
   - Where: `src/context.rs`, `src/app.rs`, `src/ui.rs`. Pins resolve by round ID, source line and ordinal within the source record.
   - Evidence: All 24 Context tests passed, including retained results, identical messages, replacement copies, command fallback, late round reveal and density preferences.
-- [ ] G3. Show neutral Duration selection and verify real and simulated rendering.
+- [x] G3. Show neutral Duration selection and verify real and simulated rendering.
+  - Where: `src/appearance.rs`, `src/ui.rs`, `tests/duration_terminal.rs`, `src/app/playback_tests.rs`. Use bright neutral fill with theme ink, restricted to the dot and outcome cells at inference boundaries.
+  - Evidence: Six Duration tests, the incremental Crossterm test and eight playback UI tests including the reference passed. A previous Live pan assertion assumed every switch restored scroll even for mapped targets. It now tests an unmapped command alongside the separate reveal tests. Interactive Windows ConPTY exited normally after six profile toggles, density navigation, mouse input and two resizes. Captured neutral fill, no SGR 58, conceal or blink.
 - [ ] G4. Show selected activity and round progress with playback-safe counts and clocks.
 - [ ] Verify fixtures and reference, update milestone and examples, run formatting, strict Clippy and a clean suite.
 
