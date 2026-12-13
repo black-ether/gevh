@@ -1770,7 +1770,7 @@ fn draw_detail_tab(
             execution::title(view),
             Status::from(view.status),
             None,
-            execution::timing(view),
+            execution::timing(view, app.in_context),
             execution::target(&view.content),
         )
     } else {
@@ -2005,6 +2005,15 @@ fn draw_detail_tab(
             }
             if let Some(metrics) = body_timing {
                 lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
+            }
+            if !app.in_context {
+                lines.insert(
+                    0,
+                    Line::styled(
+                        crate::execution::duration_line(&view),
+                        Style::new().fg(palette.muted),
+                    ),
+                );
             }
             lines
         };
@@ -2635,9 +2644,17 @@ mod tests {
                     .collect::<Vec<_>>();
                 let screen = rows.join("\n");
                 assert!(rows[1].contains(title), "{screen}");
+                assert!(!rows[1].contains(" ms"));
+                assert!(rows[3].starts_with("Duration · "), "{screen}");
                 assert!(screen.contains("first\nsecond"), "{screen}");
                 assert_eq!(screen.matches("42 ms").count(), 1);
                 if index == 1 {
+                    assert!(
+                        screen
+                            .replace('\n', " ")
+                            .contains("Duration · 1.500 s · Inferred wrapper"),
+                        "{screen}"
+                    );
                     assert!(screen.contains("Call item · completed"));
                     assert!(screen.contains("Script completed · 1.500 s"));
                     assert!(!screen.contains("Output:") && !screen.contains("Wall time"));
@@ -2646,7 +2663,8 @@ mod tests {
                     assert!(screen.replace('\n', " ").contains("9 original tokens"));
                 } else {
                     assert!(screen.contains("$ check"));
-                    assert!(rows[if width == 84 { 1 } else { 3 }].contains("exit 1  42 ms"));
+                    assert!(rows[3].contains("Duration · 42 ms · Recorded"));
+                    assert!(screen.contains("exit 1"));
                 }
             }
         }

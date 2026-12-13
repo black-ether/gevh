@@ -633,15 +633,30 @@ fn occurrence_metadata(lines: &mut Vec<String>, o: &Occurrence) {
     }
 }
 
-pub(crate) fn timing(view: &SemanticActivity<'_>) -> String {
+pub(crate) fn duration_line(view: &SemanticActivity<'_>) -> String {
+    use semantic::DurationSource::*;
+    let Some((duration, source)) = view.duration() else {
+        return "Duration · Unavailable".into();
+    };
+    let label = match source {
+        Recorded => "Recorded",
+        Timestamps => "From timestamps",
+        InferredWrapper => "Inferred wrapper",
+    };
+    format!("Duration · {} · {label}", elapsed(duration))
+}
+
+pub(crate) fn timing(view: &SemanticActivity<'_>, context: bool) -> String {
     let mut parts = vec![];
     if let Content::Shell(shell) = &view.content {
         if let Some(code) = shell.exit_code {
             parts.push(format!("exit {code}"));
         }
     }
-    if let Some(d) = view.timing.duration {
-        parts.push(elapsed(d));
+    if context {
+        if let Some(d) = view.timing.duration {
+            parts.push(elapsed(d));
+        }
     }
     if let Some(d) = view.timing.first_token {
         parts.push(format!("first token {}", elapsed(d)));
@@ -1127,6 +1142,30 @@ mod tests {
     }
 
     #[test]
+    fn recorded_tool_duration_leaves_wrapper_and_chunk_independent() {
+        let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        for payload in [
+            json!({"type":"custom_tool_call","name":"exec","call_id":"x","input":"run()"}),
+            json!({"type":"custom_tool_call_output","call_id":"x","duration_ms":42817,"output":[
+                {"type":"input_text","text":"Script completed\nWall time 1.5 seconds\nOutput:\n"},
+                {"type":"input_text","text":json!({"chunk_id":"abc","exit_code":0,"output":"ok","original_token_count":1,"wall_time_seconds":0.132}).to_string()}
+            ]}),
+        ] {
+            reader.push(
+                format!("{}\n", json!({"type":"response_item","payload":payload})).as_bytes(),
+            );
+        }
+        let s = reader.finish();
+        assert_eq!(
+            duration_line(&view(&s, &s.activities[0])),
+            "Duration · 42.817 s · Recorded"
+        );
+        let body = primary(&s, 0);
+        assert!(body.contains("Script completed · 1.500 s"));
+        assert!(body.contains("Execution 1 · exit 0 · 132 ms"));
+    }
+
+    #[test]
     fn nested_results_preserve_execution_boundaries_and_literal_data() {
         let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
         let literal = r#"{"output":"literal","exit_code":9}"#;
@@ -1147,7 +1186,8 @@ mod tests {
         let s = reader.finish();
         let tool = view(&s, &s.activities[0]);
         assert_eq!(Status::from(tool.status), Status::Unknown);
-        assert_eq!(timing(&tool), "");
+        assert_eq!(timing(&tool, false), "");
+        assert_eq!(duration_line(&tool), "Duration · Unavailable");
         let text = primary(&s, 0);
         assert!(text.contains(script));
         assert!(text.contains("Starting\nExecution 1 · 0 ms · 1 original tokens · Inferred\nChunk  running\nSession  73"));
@@ -1179,7 +1219,8 @@ mod tests {
         let s = reader.finish();
         let shell = view(&s, &s.activities[0]);
         assert_eq!(Status::from(shell.status), Status::Completed);
-        assert_eq!(timing(&shell), "exit 0  <1 ms");
+        assert_eq!(timing(&shell, false), "exit 0");
+        assert_eq!(duration_line(&shell), "Duration · <1 ms · Recorded");
         let text = primary(&s, 0);
         assert!(text.contains("$ first\n  second\nShell  pwsh.exe"));
         assert!(text.ends_with(literal));
@@ -1222,7 +1263,8 @@ mod tests {
         let s = reader.finish();
         let model = view(&s, &s.activities[1]);
         assert_eq!(Status::from(model.status), Status::Unknown);
-        assert_eq!(timing(&model), "");
+        assert_eq!(timing(&model, false), "");
+        assert_eq!(duration_line(&model), "Duration · Unavailable");
         assert_eq!(primary(&s, 0), "Checking data");
         assert!(detail(&s, &s.activities[0])
             .join("\n")
