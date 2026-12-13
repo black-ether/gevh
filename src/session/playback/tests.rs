@@ -279,3 +279,43 @@ fn playback_reveals_only_observed_content_and_flushes_at_eof() {
     assert!(p.age(7).is_none());
     assert!(s.is_some());
 }
+#[test]
+fn response_timing_waits_for_native_endpoints_at_every_speed() {
+    use crate::session::semantic::{Content, TimingGap};
+    let bytes=br#"{"timestamp":1000,"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"start"}}
+{"timestamp":2000,"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"reasoning"}}
+{"timestamp":4000,"type":"token_usage_record","payload":{"response_id":"r","usage":{}}}
+"#;
+    let t = Instant::now();
+    for speed in SPEEDS {
+        let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        let (mut p, session) = Playback::prepare("codex", reader, bytes.to_vec());
+        let mut s = Some(session);
+        while p.speed() != speed {
+            p.control(if p.speed() < speed { Faster } else { Slower }, t, &mut s);
+        }
+        start(&mut p, &mut s, t);
+        assert!(p.open().unwrap().context(1).is_none());
+        let step = Duration::from_secs(1).div_f64(speed);
+        assert!(p.advance(t + step, &mut s));
+        let model = p.open().unwrap().semantic().nth(1).unwrap();
+        let Content::Model(m) = model.content else {
+            panic!()
+        };
+        let timing = m.response_timing.unwrap();
+        assert_eq!(timing.first_output.elapsed, Ok(Duration::from_secs(1)));
+        assert_eq!(timing.accounting.observation, None);
+        assert_eq!(timing.accounting.elapsed, Err(TimingGap::MissingEndpoint));
+        let id = model.id.to_owned();
+        assert!(p.advance(t + step * 3, &mut s));
+        let model = s.as_ref().unwrap().semantic_activity(&id).unwrap();
+        assert_eq!(model.duration(), None);
+        let Content::Model(m) = model.content else {
+            panic!()
+        };
+        assert_eq!(
+            m.response_timing.unwrap().accounting.elapsed,
+            Ok(Duration::from_secs(3))
+        );
+    }
+}

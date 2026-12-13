@@ -4,6 +4,8 @@ use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
 
+mod response;
+pub use response::*;
 mod tools;
 pub use tools::*;
 #[cfg(test)]
@@ -92,6 +94,8 @@ pub struct Tokens {
 
 #[derive(Debug, Serialize)]
 pub struct Model<'a> {
+    /// Sampled-history timing is independent of the request's own duration.
+    pub response_timing: Option<Box<ResponseTiming<'a>>>,
     /// Boundary evidence is independent of request status and capture gaps.
     pub response_recorded: bool,
     pub missing_outputs: bool,
@@ -197,6 +201,7 @@ impl Session {
         // The reducer creates a round for every model activity.
         let round = a.round.as_ref().expect("model round");
         let mut model = Model {
+            response_timing: response::project(self, a, round).map(Box::new),
             response_recorded: round.response_id.is_some()
                 || round.usage.is_some()
                 || a.records.iter().any(|r| r.event == "request_end"),

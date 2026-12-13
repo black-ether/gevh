@@ -48,7 +48,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/session/playback.rs` — caches native lines and gev payloads at load time and feeds due bytes to a fresh Ingestor. `App::snapshot` exposes the current open snapshot or the finalized session. The normal tick and wakeup path schedules bounded batches using Instant. Global playback buttons route through HitRects and App::playback_control. Each Detail can independently follow the latest explicit activity or observation by ID. The playback interaction tests live in `src/app/playback_tests.rs`.
 
-`src/session/semantic.rs` and `semantic/tools.rs` — [typed semantic views](docs/SEMANTIC-ACTIVITY.md) over the same session evidence. `Session::semantic` projects activities in observation order and `semantic_activity` reprojects one stable ID. Independent of the renderer and the inspector JSON format.
+`src/session/semantic.rs` with `semantic/tools.rs` and `semantic/response.rs` — [typed semantic views](docs/SEMANTIC-ACTIVITY.md) over the same session evidence. `Session::semantic` projects activities in observation order and `semantic_activity` reprojects one stable ID. Model response timing joins sampled round members to native observations in the current snapshot. It qualifies accounting gaps separately from activity duration. Independent of the renderer and the inspector JSON format.
 
 `src/bin/inspect/main.rs` — thin JSON CLI for the [session library](docs/SESSION-IMPORT.md). No application state or rendering dependency.
 
