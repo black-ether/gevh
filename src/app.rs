@@ -359,6 +359,8 @@ pub struct App {
     pub(crate) playback: Option<Playback>,
     pub(crate) ascii_playback: bool,
     live_id: Option<DetailId>,
+    pub(crate) reveal_rate: u32,
+    pub(crate) detail_frame: Option<Instant>,
     // Selection and hit testing use slots in this projection, never evidence offsets.
     pub(crate) wall_ids: Vec<String>,
     pub(crate) wall_groups: Vec<usize>,
@@ -519,7 +521,8 @@ impl App {
             self.sync_wall();
             true
         } else {
-            false
+            self.detail_frame.is_some_and(|deadline| now >= deadline)
+                && self.playback.as_ref().is_some_and(Playback::playing)
         }
     }
 
@@ -535,6 +538,12 @@ impl App {
             ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
             live_id: None,
+            reveal_rate: std::env::var("GEVH_REVEAL_CPS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(60),
+            detail_frame: None,
             wall_ids: Vec::new(),
             wall_groups: Vec::new(),
             wall_anchor: None,
@@ -743,7 +752,14 @@ impl App {
                 (
                     crate::session::semantic::status(a)
                         == crate::session::semantic::Status::Running,
-                    a.records.last().map(|r| r.line),
+                    // Accounting can update the dot just milliseconds after a
+                    // call or answer. Keep its content visible in Live.
+                    a.records
+                        .iter()
+                        .rev()
+                        .find(|r| r.event != "token_usage_record")
+                        .or_else(|| a.records.first())
+                        .map(|r| r.line),
                     a.round.is_none(),
                 )
             })
@@ -1117,7 +1133,11 @@ impl App {
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
         if let Some(player) = &self.playback {
-            return player.wakeup(Instant::now());
+            let now = Instant::now();
+            let next = player.wakeup(now)?;
+            return Some(self.detail_frame.map_or(next, |deadline| {
+                next.min(deadline.saturating_duration_since(now))
+            }));
         }
         if !self.session_started {
             return None;

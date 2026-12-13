@@ -146,6 +146,16 @@ impl Playback {
         }
     }
 
+    pub fn age(&self, line: usize) -> Option<Duration> {
+        self.reader.as_ref()?;
+        let record = self.records.get(line.checked_sub(1)?)?;
+        self.elapsed.checked_sub(record.at)
+    }
+
+    pub fn frame_deadline(&self) -> Option<Instant> {
+        self.last.map(|at| at + Duration::from_millis(33))
+    }
+
     pub fn wakeup(&self, now: Instant) -> Option<Duration> {
         let last = self.last?;
         let remaining = self.records[self.cursor].at.saturating_sub(self.elapsed);

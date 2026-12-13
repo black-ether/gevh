@@ -474,6 +474,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "time",
+ "unicode-segmentation",
  "unicode-width",
  "vt100",
  "windows-sys 0.61.2",

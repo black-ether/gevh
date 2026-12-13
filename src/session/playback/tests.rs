@@ -179,3 +179,80 @@ fn private_reference() {
     );
     check_capture("codex", &path);
 }
+
+#[test]
+fn playback_reveals_only_observed_content_and_flushes_at_eof() {
+    use serde_json::json;
+    let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut bytes = vec![];
+    for row in [
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","duration_ms":1200,"time_to_first_token_ms":200,"content":"**abcdefghij**"}}),
+        json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"summary"}]}}),
+        json!({"type":"response_item","payload":{"type":"reasoning","encrypted_content":"opaque"}}),
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"x","name":"read","arguments":"{\"path\":\"PLAN.md\"}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"x","output":"1234567890123456result"}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":["sh","-c","command"],"aggregated_output":"1234567890123456shell"}}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","changes":{"path":{"type":"update","diff":"+first\n-second\n+third"}}}}}),
+        json!({"type":"world_state"}),
+    ] {
+        bytes.extend(format!("{row}\n").bytes());
+    }
+    let (mut p, s) = Playback::prepare("codex", reader, bytes);
+    let mut s = Some(s);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    start(&mut p, &mut s, t);
+    let detail = |p: &Playback, line| {
+        let session = p.open().unwrap();
+        let a = session
+            .execution()
+            .filter(|a| a.records.iter().any(|r| r.line == line))
+            .min_by_key(|a| a.round.is_some())
+            .unwrap();
+        let view = session.semantic_activity(&a.id).unwrap();
+        let (lines, pending) = crate::execution::playback_detail(
+            session,
+            &view,
+            &crate::appearance::Theme::default().palette(),
+            Some(p),
+            2,
+        );
+        (
+            lines
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            pending,
+        )
+    };
+    assert_eq!(detail(&p, 1), ("a".into(), true));
+    p.advance(at(500), &mut s);
+    assert_eq!(detail(&p, 1), ("abcdef".into(), true));
+    let (reasoning, pending) = detail(&p, 2);
+    assert!(
+        pending
+            && reasoning.contains("Visible reasoning")
+            && !reasoning.contains("summary")
+            && !reasoning.contains("opaque"),
+        "{reasoning}"
+    );
+    p.advance(at(750), &mut s);
+    let (call, pending) = detail(&p, 4);
+    assert!(pending && !call.contains("PLAN.md") && !call.contains("Result"));
+    p.advance(at(1000), &mut s);
+    assert_eq!(detail(&p, 1), ("abcdefghij".into(), false));
+    let (result, pending) = detail(&p, 4);
+    assert!(pending && result.ends_with("1234567890123456"), "{result}");
+    p.advance(at(1250), &mut s);
+    assert!(detail(&p, 4).0.ends_with("result"));
+    assert!(detail(&p, 6).0.ends_with("1234567890123456"));
+    p.advance(at(1500), &mut s);
+    assert!(detail(&p, 6).0.ends_with("shell"));
+    assert!(detail(&p, 7).0.ends_with("+first"));
+    p.advance(at(1565), &mut s);
+    assert!(detail(&p, 7).0.ends_with("-second"));
+    p.advance(at(1750), &mut s);
+    assert!(p.age(7).is_none());
+    assert!(s.is_some());
+}

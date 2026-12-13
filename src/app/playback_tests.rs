@@ -202,3 +202,61 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
         .unwrap();
     assert_eq!(app.live_id, Some(DetailId::Imported(active.id.clone())));
 }
+
+#[test]
+fn playback_animation_clock_pause_speed_and_accounting() {
+    let mut app = load("codex.jsonl");
+    app.open_prompt_workspace();
+    app.reveal_rate = 10;
+    frame(&mut app, 120);
+    let (pane, live) = app.hits.live_buttons[0];
+    click(&mut app, live);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    app.control_at(Toggle, t);
+    app.advance_playback(at(7067));
+    let first = frame(&mut app, 120);
+    assert!(
+        first.contains("Progress") && !first.contains("example 16"),
+        "{first}"
+    );
+    assert_eq!(app.detail_frame, Some(at(7100)));
+    assert!(!app.advance_playback(at(7099)));
+    assert!(app.advance_playback(at(7100)));
+    app.control_at(Toggle, at(7367));
+    let paused = frame(&mut app, 120);
+    assert!(
+        paused.contains("exam") && !paused.contains("examp"),
+        "{paused}"
+    );
+    assert_eq!(app.next_wakeup(), None);
+    assert!(!app.advance_playback(at(9000)));
+    assert_eq!(frame(&mut app, 120), paused);
+    app.control_at(Faster, at(9000));
+    app.control_at(Toggle, at(9000));
+    app.advance_playback(at(9150));
+    let partial = frame(&mut app, 120);
+    assert!(
+        partial.contains("example") && !partial.contains("example 16"),
+        "{partial}"
+    );
+    app.advance_playback(at(9300));
+    assert!(frame(&mut app, 120).contains("example 16"));
+    assert_eq!(app.detail_frame, None);
+    app.control_at(Reset, at(9300));
+    app.advance_playback(at(9978));
+    let tool = app.detail_id(pane).unwrap();
+    assert!(app.context.references.is_empty());
+    assert_eq!(app.snapshot().unwrap().raw_records.keys().last(), Some(&17));
+    let before = frame(&mut app, 120);
+    assert!(!before.contains("sample input 17"));
+    app.advance_playback(at(9997));
+    assert_eq!(app.context.references[0].1, 21065);
+    assert_eq!(app.detail_id(pane), Some(tool));
+    assert!(app.detail_frame.is_some());
+    let after = frame(&mut app, 120);
+    assert!(after.contains("example_tool"));
+    assert!(!after.contains("sample input 17"));
+    app.advance_playback(at(11400));
+    assert!(frame(&mut app, 120).contains("sample input 17"));
+}

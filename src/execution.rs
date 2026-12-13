@@ -11,6 +11,9 @@ use ratatui::{
 };
 use std::time::Duration;
 
+mod reveal;
+use reveal::{Reveal, Unit};
+
 pub(crate) fn clean(line: &str) -> String {
     line.replace('\t', "    ")
         .chars()
@@ -116,9 +119,16 @@ fn text(lines: &mut Vec<String>, value: &str) {
 struct Body<'a> {
     lines: Vec<Line<'static>>,
     palette: &'a Palette,
+    reveal: Option<Reveal<'a>>,
 }
 
 impl Body<'_> {
+    fn animate(&mut self, start: usize, record: usize, unit: Unit) {
+        if let Some(reveal) = &mut self.reveal {
+            reveal.apply(&mut self.lines, start, record, unit);
+        }
+    }
+
     fn section(&mut self, title: &str) {
         if !self.lines.is_empty() {
             self.lines.push(Line::default());
@@ -164,6 +174,7 @@ impl Body<'_> {
             self.plain("(empty)");
             return;
         }
+        let start = self.lines.len();
         if matches!(message.role, Role::FinalAnswer | Role::Assistant) {
             let md = parts
                 .join("\n")
@@ -177,6 +188,12 @@ impl Body<'_> {
             for part in parts {
                 self.plain(part);
             }
+        }
+        if matches!(
+            message.role,
+            Role::Commentary | Role::FinalAnswer | Role::Assistant
+        ) {
+            self.animate(start, message.body.line, Unit::Text);
         }
     }
 
@@ -215,9 +232,11 @@ impl Body<'_> {
         for reasoning in &model.reasoning {
             if let Some(parts) = &reasoning.parts {
                 self.section("Visible reasoning");
+                let start = self.lines.len();
                 for part in parts {
                     self.plain(part);
                 }
+                self.animate(start, reasoning.line, Unit::Text);
             } else {
                 self.plain("Reasoning text unavailable from the source");
             }
@@ -256,9 +275,10 @@ impl Body<'_> {
         }
     }
 
-    fn shell(&mut self, shell: &semantic::Shell<'_>) {
+    fn shell(&mut self, shell: &semantic::Shell<'_>, record: usize) {
         if let Some(cmd) = &shell.command {
             self.section("Command");
+            let start = self.lines.len();
             if let Some(script) = shell.script {
                 self.command(script);
             } else {
@@ -267,6 +287,7 @@ impl Body<'_> {
                     Command::Argv(args) => self.command(&argv(args)),
                 }
             }
+            self.animate(start, record, Unit::Text);
         }
         if let Some(name) = shell.shell {
             self.field("Shell", name);
@@ -279,7 +300,9 @@ impl Body<'_> {
         }
         if let Some(output) = &shell.output {
             self.section("Output");
+            let start = self.lines.len();
             self.parts(output);
+            self.animate(start, record, Unit::Output);
         }
     }
 
@@ -292,6 +315,7 @@ impl Body<'_> {
                 continue;
             };
             self.section("Input");
+            let start = self.lines.len();
             match args {
                 Data::Text(script) => self.output(script),
                 Data::Object(fields) if !fields.is_empty() => {
@@ -305,6 +329,7 @@ impl Body<'_> {
                 }
                 other => self.plain(&serde_json::to_string_pretty(other).unwrap()),
             }
+            self.animate(start, call.line, Unit::Text);
         }
         for result in &tool.results {
             self.section("Result");
@@ -321,7 +346,9 @@ impl Body<'_> {
                 ));
             }
             if let Some(parts) = &result.parts {
+                let start = self.lines.len();
                 self.parts(parts);
+                self.animate(start, result.line, Unit::Output);
             } else {
                 self.plain("Content unavailable");
             }
@@ -371,7 +398,7 @@ impl Body<'_> {
         self.plain(if value.is_empty() { "(empty)" } else { value });
     }
 
-    fn files(&mut self, files: &semantic::Files<'_>) {
+    fn files(&mut self, files: &semantic::Files<'_>, record: usize) {
         if let Some(changes) = &files.changes {
             if changes.is_empty() {
                 self.plain("No file changes");
@@ -389,6 +416,7 @@ impl Body<'_> {
                 if let Some(dest) = change.destination {
                     self.field("Destination", dest);
                 }
+                let start = self.lines.len();
                 if let Some(diff) = change.diff {
                     for line in diff.lines() {
                         let color = match line.chars().next() {
@@ -404,12 +432,15 @@ impl Body<'_> {
                 if let Some(content) = change.content {
                     self.output(content);
                 }
+                self.animate(start, record, Unit::Lines);
             }
         }
         for (title, value) in [("Output", files.stdout), ("Error output", files.stderr)] {
             if let Some(text) = value {
                 self.section(title);
+                let start = self.lines.len();
                 self.output(text);
+                self.animate(start, record, Unit::Output);
             }
         }
     }
@@ -424,9 +455,11 @@ impl Body<'_> {
                 if let Some(result) = result {
                     self.section("Result");
                     if let Some(parts) = &result.parts {
+                        let start = self.lines.len();
                         for part in parts {
                             self.plain(part);
                         }
+                        self.animate(start, result.line, Unit::Output);
                     } else {
                         self.plain("Content unavailable");
                     }
@@ -621,22 +654,43 @@ pub(crate) fn detail(
     view: &SemanticActivity<'_>,
     palette: &Palette,
 ) -> Vec<Line<'static>> {
+    playback_detail(s, view, palette, None, 0).0
+}
+
+pub(crate) fn playback_detail(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+) -> (Vec<Line<'static>>, bool) {
+    let record = || {
+        s.resolve(view.id)
+            .and_then(|a| a.records.last())
+            .map_or(0, |r| r.line)
+    };
     let mut body = Body {
         lines: vec![],
         palette,
+        reveal: player.map(|player| Reveal {
+            player,
+            rate,
+            pending: false,
+            activity: s.resolve(view.id).expect("activity from current snapshot"),
+        }),
     };
     match &view.content {
         Content::Message(message) => body.message(message),
         Content::Model(model) => body.model(s, view.id, model),
         Content::Tool(tool) => body.tool(tool),
-        Content::Shell(shell) => body.shell(shell),
-        Content::Files(files) => body.files(files),
+        Content::Shell(shell) => body.shell(shell, record()),
+        Content::Files(files) => body.files(files, record()),
         Content::Generic(generic) => body.generic(generic),
     }
     if body.lines.is_empty() {
         body.plain("No content recorded")
     }
-    body.lines
+    (body.lines, body.reveal.is_some_and(|r| r.pending))
 }
 
 pub(crate) fn input_detail(
@@ -651,6 +705,7 @@ pub(crate) fn input_detail(
     let mut body = Body {
         lines: vec![],
         palette,
+        reveal: None,
     };
     body.metrics(format!(
         "Round {:02} · input {} · {} · line {}",

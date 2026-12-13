@@ -16,6 +16,7 @@ use crate::data::{Io, Status};
 use crate::layout::Size;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.detail_frame = None;
     let area = frame.area();
     let palette = app.theme.palette();
     frame
@@ -1722,6 +1723,15 @@ fn draw_detail_tab(
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
     let Some(index) = event_index else {
+        if app.playback.is_some() && (pinned || app.details[&pane].live) {
+            let wait = if pinned {
+                "Waiting for pinned item"
+            } else {
+                "Waiting for activity"
+            };
+            f.render_widget(Paragraph::new(wait).style(placeholder_style), body);
+            return;
+        }
         if pinned {
             f.render_widget(
                 Paragraph::new("Pinned input unavailable in this snapshot"),
@@ -1964,12 +1974,20 @@ fn draw_detail_tab(
         return;
     }
     if let Some((s, view)) = imported {
+        let mut pending = false;
         let lines = if let Some(i) = input {
             crate::execution::input_detail(s, i, &view, &palette, expanded)
         } else if expanded {
             crate::execution::metadata(s, s.resolve(view.id).unwrap())
         } else {
-            let mut lines = crate::execution::detail(s, &view, &palette);
+            let (mut lines, unfinished) = crate::execution::playback_detail(
+                s,
+                &view,
+                &palette,
+                app.playback.as_ref(),
+                app.reveal_rate,
+            );
+            pending = unfinished;
             if app.in_context {
                 if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
                     let n = app.wall_groups[index] + 1;
@@ -1990,6 +2008,9 @@ fn draw_detail_tab(
             }
             lines
         };
+        if pending {
+            app.detail_frame = app.playback.as_ref().and_then(|p| p.frame_deadline());
+        }
         draw_detail_text(
             f,
             (&mut app.details.entry(pane).or_default().viewport, palette),

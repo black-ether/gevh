@@ -347,8 +347,12 @@ where
             poll_for.min(poll_real)
         };
         let input_ready = event::poll(poll_for)?;
-        // Advance before input so a newly submitted prompt gets its full response delay.
-        dirty |= app.tick();
+        // Imported clicks must refer to the frame the user saw, even if a
+        // new record would move a tile or change the Live file link.
+        let defer_tick = input_ready && app.snapshot().is_some();
+        if !defer_tick {
+            dirty |= app.tick();
+        }
         if input_ready {
             let ev = event::read()?;
             // Save divider changes on mouse release, and skip events that only move the pointer.
@@ -414,6 +418,9 @@ where
                 }
             }
             let _ = io::stdout().flush();
+        }
+        if defer_tick {
+            dirty |= app.tick();
         }
     }
     Ok(())

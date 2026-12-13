@@ -22,6 +22,7 @@ ratatui = { version = "=0.30.2", default-features = false, features = [
 ] }
 crossterm = { version = "=0.29.0", features = ["osc52"] }
 unicode-width = "=0.2.3"
+unicode-segmentation = "1.14.0"
 # Approved addition: the same pty layer herdr uses, so the real-shell tab works on Unix (forkpty)
 # and Windows (ConPTY). This is the only new dependency.
 portable-pty = "0.9.0"
