@@ -21,6 +21,7 @@ use gevh::{
 #[derive(Default)]
 struct Options {
     stress: bool,
+    gev: Option<std::path::PathBuf>,
     no_osc8: bool,
     source: Option<(String, std::path::PathBuf)>,
 }
@@ -32,6 +33,9 @@ impl Options {
             match arg.to_str() {
                 Some("--stress" | "-s") => options.stress = true,
                 Some("--no-osc8") => options.no_osc8 = true,
+                Some("--gev") if options.gev.is_none() => {
+                    options.gev = Some(args.next().ok_or("expected --gev FILE")?.into())
+                }
                 Some("--session") if options.source.is_none() => {
                     let adapter = args.next().ok_or("expected --session codex|gev FILE")?;
                     if adapter != "codex" && adapter != "gev" {
@@ -43,6 +47,9 @@ impl Options {
                 _ => return Err("unexpected argument, see gevh --help"),
             }
         }
+        if options.gev.is_some() && (options.stress || options.source.is_some()) {
+            return Err("--gev requires a separate workspace");
+        }
         if options.stress && options.source.is_some() {
             return Err("--stress cannot be combined with --session");
         }
@@ -50,6 +57,9 @@ impl Options {
     }
 
     fn load(&self) -> io::Result<Option<App>> {
+        if self.gev.is_some() {
+            return Ok(Some(App::from_session(Default::default())));
+        }
         let Some((adapter, path)) = &self.source else {
             return Ok(None);
         };
@@ -108,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
              Headless render bench: cargo run --release --bin bench"
         );
@@ -141,6 +151,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|path| path.with_file_name("shortcuts.conf"));
     let layout_preferences = preferences
+        .as_ref()
+        .filter(|_| options.gev.is_none())
         .as_ref()
         .map(|path| path.with_file_name("layout.conf"));
     if let Some(saved) = preferences.as_ref().and_then(|path| {
@@ -178,6 +190,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         restore_workspace(&mut app, path);
     }
 
+    if let Some(path) = options.gev {
+        if let Err(error) = app.launch_gev(&path) {
+            execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
+            ratatui::restore();
+            return Err(error.into());
+        }
+    }
     let res = run(
         &mut terminal,
         &mut app,

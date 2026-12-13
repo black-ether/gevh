@@ -160,3 +160,39 @@ pub fn finish(s: &mut Session) {
         }
     }
 }
+
+pub(crate) fn recording(root: &Path) -> io::Result<Option<PathBuf>> {
+    let mut found = None;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let file = entry.path().join("events.jsonl");
+        match file.symlink_metadata() {
+            Ok(m)
+                if m.is_file()
+                    && file.canonicalize()?.parent().and_then(Path::parent)
+                        == Some(root.canonicalize()?.as_path()) =>
+            {
+                if found.replace(file).is_some() {
+                    return Err(io::Error::other("ambiguous gev recording"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            _ => return Err(io::Error::other("invalid gev recording")),
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn ended(session: &Session) -> bool {
+    session.records.last().is_some_and(|o| {
+        o.event == "session_end"
+            && session
+                .raw_records
+                .last_key_value()
+                .is_some_and(|(&line, _)| line == o.line)
+    })
+}

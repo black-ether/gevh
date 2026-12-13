@@ -59,6 +59,15 @@ impl PtyTab {
     }
 
     pub fn spawn(cols: u16, rows: u16, shell: &std::path::Path) -> std::io::Result<Self> {
+        Self::spawn_command(cols, rows, shell, CommandBuilder::new(shell))
+    }
+
+    pub(crate) fn spawn_command(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        mut cmd: CommandBuilder,
+    ) -> std::io::Result<Self> {
         let pty = portable_pty::native_pty_system();
         let size = PtySize {
             rows: rows.max(1),
@@ -69,7 +78,7 @@ impl PtyTab {
         let pair = pty.openpty(size).map_err(io_err)?;
 
         let title = crate::shell::label(shell).into_owned();
-        let mut cmd = CommandBuilder::new(shell);
+
         // Login mode loads Bash profiles and Git for Windows' shell initialization.
         if title.eq_ignore_ascii_case("bash") {
             cmd.args(["--login", "-i"]);

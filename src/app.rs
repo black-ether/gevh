@@ -377,6 +377,7 @@ pub(crate) struct DetailView {
 }
 
 pub struct App {
+    pub(crate) managed: Option<managed::Managed>,
     pub session: Session,
     pub(crate) imported: Option<crate::session::Session>,
     pub(crate) playback: Option<Playback>,
@@ -624,6 +625,7 @@ impl App {
             session,
             imported,
             playback: None,
+            managed: None,
             timeline_drag: None,
             ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
@@ -1209,7 +1211,7 @@ impl App {
         let now = Instant::now();
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         self.last_tick += Duration::from_millis(elapsed_ms);
-        let term_changed = self.pump_shells();
+        let term_changed = self.pump_shells() | self.poll_managed();
         self.advance_playback(now) || self.advance_session(elapsed_ms) || term_changed
     }
 
@@ -1247,6 +1249,9 @@ impl App {
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
+        if self.managed.as_ref().is_some_and(|m| m.reader.is_some()) {
+            return Some(Duration::from_millis(50));
+        }
         if self.timeline_drag.is_some() {
             return None;
         }
@@ -5411,3 +5416,5 @@ mod shortcut_tests {
         assert!(reopened.quit);
     }
 }
+
+mod managed;

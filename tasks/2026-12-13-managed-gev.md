@@ -8,7 +8,9 @@ Started: 2026-12-13T22:47:26+08:00
 - [x] Shared live recording reader
   - Where: src/session/live.rs, Ingestor::feed and gev::pending
   - Evidence: cargo test --target-dir target/live-check --lib session::live passed both tests including split UTF-8, delayed payloads, static equivalence and changed files. Archived loose task files, leaving prior untracked work uncommitted.
-- [ ] Managed gev launch and automatic attachment
+- [x] Managed gev launch and automatic attachment
+  - Where: src/main.rs, app/managed.rs, pty.rs, session/gev.rs. Verified cli/src/extensions.rs dispatch and inheritance, tui/src/app/ai_panel.rs bootstrap, ai/src/ailog.rs payload order, flush, cancellation and Drop in neighboring gev.
+  - Evidence: installed_gev passed on Windows with installed gev.exe, resize, a, automatic session_start, Esc then q, session_end and reader release. No inference.
 - [ ] Live presentation and verification
 
 ## Original prompt
