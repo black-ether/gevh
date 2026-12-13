@@ -34,7 +34,7 @@ The wall shows a generating model before its linked message or call when they fi
 - `status` is Unknown, Running, Incomplete, Completed, Failed or Cancelled. Explicit failure or cancellation takes priority over success on the same record. A nonzero shell exit means failure. Explicit partial responses and finalized missing boundaries or counterparts can indicate Incomplete. A model inherits no status from its output messages or calls.
 - `Model.response_recorded` reflects a response ID, usage or gev request end. With unknown status the header shows “Response recorded”. `Model.missing_outputs` reports missing items separately after finalization. Metadata retains all gaps, including unavailable outbound envelopes. Explicit gev outcomes and timing come from request records.
 - `Call.status` describes the call item. The results list records arrival. An explicit result outcome determines tool status independently of script completion and child exits. With a result and unknown status the header shows “Result recorded”.
-- `timing` separates first and last observation timestamps from explicit start and completion epoch milliseconds. Duration and time to first token are optional Rust durations. Recorded milliseconds and seconds plus nanoseconds are supported. Missing values stay absent, even when two observation timestamps are available.
+- `timing` separates first and last observation timestamps from explicit start and completion epoch milliseconds. Duration and time to first token are optional Rust durations. Recorded milliseconds and seconds plus nanoseconds are supported. `SemanticActivity::duration()` returns an optional duration and `DurationSource`. It prefers the recorded duration, then checked explicit activity boundaries, then a unique recognized wrapper. Only matching gev request start and end events can supply request boundaries from record timestamps. Other observation gaps remain ineligible.
 - `None` means unavailable or unrecognized. Zero and empty strings are recorded values. Empty occurrence lists mean no matching occurrences have been observed. Check the evidence for unsupported fields and coverage gaps. Serialized projections can contain private data.
 
 ## Content
@@ -126,7 +126,7 @@ row 2  missing email
 1 error
 ```
 
-The shell activity owns its exit code and duration. When the header is too narrow, these metrics move together to the first line of the body.
+The shell activity owns its exit code and duration. Imported Execution Detail keeps exit and first-token metrics in the header when space allows. The first line below the controls shows [qualified duration](ACTIVITY-DURATION.md) for every activity. Context inputs and Metadata retain their own layouts.
 
 ```text
 #5 Shell command  failed  exit 1  42 ms
