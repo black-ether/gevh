@@ -5,7 +5,7 @@
 1. Start `gevh` with no source flag. Press Alt-L or Alt-J to split out a shell. A shell tab opened with Ctrl-R also works. Keep Session visible for the status.
 2. Run `gev open Cargo.toml` from the repository. Press `a` and look for **Monitoring**. No request is necessary. The editor extension must inherit its environment.
 3. While the attached terminal has focus, Escape and Ctrl+C reach that terminal. Use Ctrl+Alt+arrow to change focus. Check that the Session and Detail views have no recorded transport. For activity checks use only a local offline provider.
-4. Press Escape to leave AI and `q` to quit the unchanged editor. Check **Session ended**, inspect the snapshot, then repeat step 2 in the same shell. Escape at the idle prompt should focus Session again.
+4. Press Escape to leave AI and `q` to quit the unchanged editor. Check **Session ended**, inspect the snapshot, then repeat step 2 in the same shell. Escape at the idle prompt stays in the shell. Use Ctrl+G to show Session.
 
 ### Environment and privacy
 

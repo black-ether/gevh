@@ -71,6 +71,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         hits.layout_button = Some(button);
     }
     let tree_area = chunks[1];
+    hits.tree = Some((tree_area, app.chrome()));
 
     // Each pane records its own hit rectangles before the dividers are drawn.
     for p in app.layout.panes(tree_area) {
@@ -1551,6 +1552,7 @@ fn draw_pane(
     if body.height == 0 {
         return;
     }
+    hits.bodies.push((id, kind, body));
     let content = match kind {
         Kind::Detail => Rect::new(body.x, body.y + 1, body.width, body.height - 1),
         Kind::System => Rect::new(body.x + 2, body.y, body.width - 2, 1),
@@ -2185,14 +2187,15 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
     let alt = KeyModifiers::ALT;
     let none = KeyModifiers::NONE;
     let hint = |code, modifiers| app.shortcuts.hint(code, modifiers);
-    let mut hints = vec![
-        (hint(F(12), none), "Settings"),
-        (hint(Char('c'), ctrl), "Quit"),
-    ];
-
+    let mut hints = vec![(hint(F(12), none), "Settings")];
     let kind = app.kind_in(app.layout.focus());
-    if !matches!(kind, Kind::Wall | Kind::SessionTab(_)) {
-        hints.push((hint(Esc, none), "Return to Session"));
+    if matches!(kind, Kind::Shell(_)) {
+        hints.push((hint(Char('g'), ctrl), "Show Session"));
+    } else {
+        hints.push((hint(Char('c'), ctrl), "Quit"));
+        if !matches!(kind, Kind::Wall | Kind::SessionTab(_)) {
+            hints.push((hint(Esc, none), "Return to Session"));
+        }
     }
     if app.can_close_focused_tab() {
         hints.push((hint(Char('w'), alt), "Close tab"));

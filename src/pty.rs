@@ -99,7 +99,6 @@ pub(crate) fn pane_environment(cmd: &mut CommandBuilder) -> io::Result<Option<Pa
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
     pub(crate) seen: std::collections::HashSet<PathBuf>,
-    pub(crate) direct: bool,
     pub(crate) owner: Option<crate::bsp::PaneId>,
     /// Title shown in the tab bar, e.g. `sh`.
     pub title: String,
@@ -218,7 +217,6 @@ impl PtyTab {
             owner: None,
             recording_root: None,
             seen: Default::default(),
-            direct: false,
             title,
             parser,
             writer,

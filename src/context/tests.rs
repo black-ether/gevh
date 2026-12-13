@@ -207,7 +207,6 @@ fn selection_scroll_follow_and_pin_are_independent() {
     assert!(frame(&mut app).to_string().contains("Content ID"));
     click(&mut app, metadata);
     app.layout.set_focus(0);
-    app.pointer = None;
     app.sel = Some(app.context.rows[1].dot);
     let text = frame(&mut app).to_string();
     assert!(
@@ -595,6 +594,8 @@ fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
     shift(&mut app, KeyCode::Right);
     assert_eq!((app.sel, app.left, app.scroll), (Some(0), 0, 0));
     mouse(&mut app, MouseEventKind::Moved, wall.x + 5, wall.y);
+    assert_eq!(app.layout.focus(), detail);
+    app.layout.set_focus(app.hits.wall_bodies[0].0);
     shift(&mut app, KeyCode::Right);
     shift(&mut app, KeyCode::Right);
     shift(&mut app, KeyCode::Left);
@@ -721,7 +722,6 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
                 assert_eq!(app.sel, Some(i));
             }
             assert_eq!(app.details[&pane].pinned.as_ref(), Some(&pinned));
-            app.pointer = None;
             app.layout.set_focus(0);
             key(&mut app, KeyCode::End);
             render(&mut app, 128, 26);

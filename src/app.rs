@@ -70,6 +70,8 @@ pub struct ShellId(u64);
 /// ai.outer_rect: the draw pass is the only source of truth for where things are.
 #[derive(Default, Clone)]
 pub struct HitRects {
+    pub(crate) tree: Option<(Rect, [bool; 4])>,
+    pub(crate) bodies: Vec<(crate::bsp::PaneId, pane::Kind, Rect)>,
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
     pub(crate) timeline_toggle: Option<Rect>,
     pub(crate) timeline_track: Option<Rect>,
@@ -476,9 +478,6 @@ pub struct App {
     session_started: bool,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
     spinner_phase: u64,
-    /// Last known mouse position, so keys can be routed to the pane under the pointer even though
-    /// crossterm only reports the pointer when it moves.
-    pub pointer: Option<(u16, u16)>,
     /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
     /// kitty, iTerm2, WezTerm) make the link ctrl/cmd-clickable. Off with `--no-osc8`.
     pub osc8: bool,
@@ -710,7 +709,6 @@ impl App {
             last_tick: Instant::now(),
             system_metrics: crate::metrics::Metrics::default(),
             osc8: true,
-            pointer: None,
             spinner_phase: 0,
             shells: BTreeMap::new(),
             next_shell_id: 0,
@@ -1695,7 +1693,6 @@ impl App {
             (self.tab_menu.take(), self.tab_types().get(index))
         {
             self.layout.set_focus(id);
-            self.pointer = None;
             if let Some(kind) = kind {
                 self.set_kind_in(id, *kind);
             } else {
@@ -1726,7 +1723,6 @@ impl App {
         if let Some((id, _)) = self.tab_menu.take() {
             self.shell_menu = None;
             self.layout.set_focus(id);
-            self.pointer = None;
             self.open_shell_with(&path);
         }
     }
@@ -1746,7 +1742,6 @@ impl App {
         }
         if let Some((id, _)) = self.tab_menu {
             self.layout.set_focus(id);
-            self.pointer = None;
         }
         self.try_open_shell(&path)?;
         self.tab_menu = None;
@@ -1779,7 +1774,11 @@ impl App {
             return;
         }
         self.clear_text_selection();
-        if had_selection && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if had_selection
+            && !self.kind_is_shell()
+            && key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+        {
             return;
         }
 
@@ -1837,17 +1836,20 @@ impl App {
             }
             return;
         }
-        if self.managed_input()
-            && key.code == KeyCode::Char('c')
-            && key.modifiers == KeyModifiers::CONTROL
+        // Physical interrupt and Escape belong to the focused terminal even
+        // before discovery or after a recording ends. Modal controls win.
+        if self.kind_is_shell()
+            && self.layout_menu.is_none()
             && !self.settings_open
             && self.layout_name.is_none()
             && self.tab_menu.is_none()
-            && self.shell_menu.is_none()
+            && matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL)
+                    | (KeyCode::Esc, KeyModifiers::NONE)
+            )
         {
-            if let pane::Kind::Shell(id) = self.kind() {
-                self.shells.get_mut(&id).unwrap().write(&[3]);
-            }
+            self.send_terminal_key(key);
             return;
         }
         if self
@@ -1957,13 +1959,11 @@ impl App {
                 crate::bsp::neighbor(&self.hits.pane_rects, self.layout.focus(), direction)
             {
                 self.layout.set_focus(id);
-                self.pointer = None;
             }
             return;
         }
 
-        if global.code == KeyCode::Esc && !self.managed_input() {
-            self.pointer = None;
+        if global.code == KeyCode::Esc {
             self.context_drag = None;
             self.drag = None;
             self.detail_scroll_drag = None;
@@ -1991,8 +1991,6 @@ impl App {
             return;
         }
 
-        // Ordinary shell input follows the pointer across panes.
-        self.sync_pointer_pane();
         match global.code {
             KeyCode::Char('r') if ctrl => {
                 self.open_shell();
@@ -2042,14 +2040,8 @@ impl App {
             _ => {}
         }
 
-        if let pane::Kind::Shell(shell_id) = self.kind() {
-            if let Some(tab) = self.shells.get_mut(&shell_id) {
-                tab.write(&encode_key(
-                    key,
-                    key.modifiers.contains(KeyModifiers::CONTROL),
-                    key.modifiers.contains(KeyModifiers::ALT),
-                ));
-            }
+        if self.kind_is_shell() {
+            self.send_terminal_key(key);
             return;
         }
         if self.kind() == pane::Kind::System {
@@ -2290,6 +2282,12 @@ impl App {
         {
             self.clear_text_selection();
         }
+        if self
+            .shell_scroll_drag
+            .is_some_and(|(owner, shell, _)| owner == id && kind != pane::Kind::Shell(shell))
+        {
+            self.shell_scroll_drag = None;
+        }
         self.closed_tabs.remove(&(id, kind));
         self.kinds.insert(id, kind);
         if kind != pane::Kind::Detail && self.detail_scroll_drag.is_some_and(|(pane, _)| pane == id)
@@ -2345,9 +2343,6 @@ impl App {
                     .chain(self.shells.keys().copied().map(Kind::Shell))
                     .map(|kind| (id, kind)),
             );
-            // Ignore the previous pointer location until the next mouse event so the new
-            // pane keeps keyboard focus after a keyboard-driven split.
-            self.pointer = None;
             match self.spawn_shell(&crate::shell::executable()) {
                 Ok(mut shell) => {
                     shell.owner = Some(id);
@@ -2390,7 +2385,6 @@ impl App {
         self.clear_text_selection();
         // A removed split can move every surviving pane, and a new layout can reuse IDs.
         self.hits = HitRects::default();
-        self.pointer = None;
         self.drag = None;
         self.detail_scroll_drag = None;
         self.shell_scroll_drag = None;
@@ -2633,6 +2627,11 @@ impl App {
         {
             return;
         }
+        if !matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+            && !self.current_geometry()
+        {
+            return;
+        }
         let point = (m.column, m.row).into();
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             if self.hits.timeline_toggle.is_some_and(|r| r.contains(point)) {
@@ -2816,19 +2815,15 @@ impl App {
             }
             return;
         }
-        self.pointer = Some((m.column, m.row));
-        let wall = self
+        let target = self
             .hits
-            .wall_bodies
+            .bodies
             .iter()
-            .find(|(id, r)| {
-                r.contains(point)
-                    && matches!(
-                        self.kind_in(*id),
-                        pane::Kind::Wall | pane::Kind::SessionTab(_)
-                    )
-            })
-            .map(|&(id, _)| id);
+            .copied()
+            .find(|&(pane, kind, rect)| rect.contains(point) && self.kind_in(pane) == kind);
+        let wall = target.and_then(|(id, kind, _)| {
+            matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_)).then_some(id)
+        });
         if self.in_context {
             if m.kind == MouseEventKind::Drag(MouseButton::Middle) {
                 self.drag_context(m.column, m.row, viewport_h);
@@ -2860,6 +2855,7 @@ impl App {
         }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
                 self.detail_scroll_drag = None;
                 self.shell_scroll_drag = None;
                 let point = (m.column, m.row).into();
@@ -2870,7 +2866,6 @@ impl App {
                     .find(|(_, r, _)| r.contains(point))
                 {
                     self.layout.set_focus(pane);
-                    self.pointer = None;
                     self.size = size;
                     return;
                 }
@@ -2881,7 +2876,6 @@ impl App {
                     .find(|(_, r)| r.contains(point))
                 {
                     self.layout.set_focus(pane);
-                    self.pointer = None;
                     self.toggle_wall();
                     return;
                 }
@@ -2996,6 +2990,9 @@ impl App {
                     });
                     return;
                 }
+                if let Some((id, _, _)) = target {
+                    self.layout.set_focus(id);
+                }
                 if wall.is_some() {
                     if self.in_context {
                         self.context_panned = false;
@@ -3009,9 +3006,6 @@ impl App {
                     return;
                 }
 
-                if let Some(id) = self.pane_at_hit(m.column, m.row) {
-                    self.layout.set_focus(id);
-                }
                 if let Some(&(kind, owner, _)) = self
                     .hits
                     .tabs
@@ -3019,6 +3013,7 @@ impl App {
                     .find(|(_, _, rect)| rect.contains(position))
                 {
                     if !matches!(kind, pane::Kind::Shell(_)) || self.tab_is_open(owner, kind) {
+                        self.layout.set_focus(owner);
                         self.set_kind_in(owner, kind);
                     }
                     return;
@@ -3032,55 +3027,26 @@ impl App {
                     }
                 }
             }
-            MouseEventKind::ScrollDown => {
-                if self.over_tab_bar(m) {
-                    // Wheel over the tab bar is ignored: it is chrome, not content. Without this
-                    // a scroll while typing in a shell tab scrolled the detail tab behind it.
-                    return;
-                }
-                if let Some(id) = self.pane_at_hit(m.column, m.row) {
-                    match self.kind_in(id) {
-                        pane::Kind::Detail => self.prepare_detail(id).viewport.scroll_by(3),
-                        pane::Kind::Answer => {
-                            self.answer_viewport(id).scroll_by(3);
-                        }
-                        pane::Kind::Shell(shell_id) => {
-                            if let Some(tab) = self.shells.get_mut(&shell_id) {
-                                tab.scroll(-3);
-                            }
-                        }
-                        pane::Kind::System => {}
-                        pane::Kind::Wall | pane::Kind::SessionTab(_) => {
-                            self.scroll_session_wheel(id, viewport_h, 3);
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let Some((id, kind, _)) = target else { return };
+                let rows = if m.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                match kind {
+                    pane::Kind::Detail => self.prepare_detail(id).viewport.scroll_by(rows),
+                    pane::Kind::Answer => self.answer_viewport(id).scroll_by(rows),
+                    pane::Kind::Shell(shell) => {
+                        if let Some(tab) = self.shells.get_mut(&shell) {
+                            tab.scroll(-isize::from(rows));
                         }
                     }
-                    return;
-                }
-                self.scroll_session_wheel(self.layout.focus(), viewport_h, 3);
-            }
-            MouseEventKind::ScrollUp => {
-                if self.over_tab_bar(m) {
-                    return;
-                }
-                if let Some(id) = self.pane_at_hit(m.column, m.row) {
-                    match self.kind_in(id) {
-                        pane::Kind::Detail => self.prepare_detail(id).viewport.scroll_by(-3),
-                        pane::Kind::Answer => {
-                            self.answer_viewport(id).scroll_by(-3);
-                        }
-                        pane::Kind::Shell(shell_id) => {
-                            if let Some(tab) = self.shells.get_mut(&shell_id) {
-                                tab.scroll(3);
-                            }
-                        }
-                        pane::Kind::System => {}
-                        pane::Kind::Wall | pane::Kind::SessionTab(_) => {
-                            self.scroll_session_wheel(id, viewport_h, -3);
-                        }
+                    pane::Kind::System => {}
+                    pane::Kind::Wall | pane::Kind::SessionTab(_) => {
+                        self.scroll_session_wheel(id, viewport_h, rows)
                     }
-                    return;
                 }
-                self.scroll_session_wheel(self.layout.focus(), viewport_h, -3);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(selection) = &mut self.selection {
@@ -3215,10 +3181,14 @@ impl App {
         Ok(())
     }
 
-    fn sync_pointer_pane(&mut self) {
-        if let Some((col, row)) = self.pointer {
-            if let Some(id) = self.pane_at_hit(col, row) {
-                self.layout.set_focus(id);
+    fn send_terminal_key(&mut self, key: KeyEvent) {
+        if let pane::Kind::Shell(shell_id) = self.kind() {
+            if let Some(tab) = self.shells.get_mut(&shell_id) {
+                tab.write(&encode_key(
+                    key,
+                    key.modifiers.contains(KeyModifiers::CONTROL),
+                    key.modifiers.contains(KeyModifiers::ALT),
+                ));
             }
         }
     }
@@ -3229,7 +3199,10 @@ impl App {
             prompt.input.paste(text);
             return;
         }
-        if self.layout_menu.is_some() || self.bottom_menu.is_some() {
+        if self.layout_menu.is_some()
+            || self.bottom_menu.is_some()
+            || self.tab_menu.is_some() && self.custom_shell.is_none()
+        {
             return;
         }
         if self.settings_open || self.confirm_quit {
@@ -3239,7 +3212,6 @@ impl App {
             prompt.input.paste(text);
             return;
         }
-        self.sync_pointer_pane();
         match self.kind() {
             pane::Kind::System if self.snapshot().is_none() => self.prompt.paste(text),
             pane::Kind::Shell(shell_id) => {
@@ -3251,34 +3223,30 @@ impl App {
         }
     }
 
-    /// Is the pointer over the tab bar row (panel chrome, not content)?
-    fn over_tab_bar(&self, m: MouseEvent) -> bool {
-        let position = (m.column, m.row).into();
-        self.hits.tabs.iter().any(|(_, _, r)| r.contains(position))
-            || self
-                .hits
-                .size_buttons
-                .iter()
-                .any(|(_, r, _)| r.contains(position))
-            || self
-                .hits
-                .mode_buttons
-                .iter()
-                .any(|(_, r)| r.contains(position))
-            || self
-                .hits
-                .add_session_tabs
-                .iter()
-                .any(|(_, r)| r.contains(position))
+    pub(crate) fn chrome(&self) -> [bool; 4] {
+        [
+            self.show_top_bar,
+            self.show_shortcut_hints,
+            self.playback.is_some() && self.show_timeline,
+            self.show_bottom_bar,
+        ]
     }
 
-    /// Which pane contains this cell, if any.
-    fn pane_at_hit(&self, col: u16, row: u16) -> Option<crate::bsp::PaneId> {
-        self.hits
-            .pane_rects
-            .iter()
-            .find(|(_, r)| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
-            .map(|(id, _)| *id)
+    fn current_geometry(&self) -> bool {
+        self.hits.tree.is_none_or(|(area, chrome)| {
+            chrome == self.chrome()
+                && self
+                    .layout
+                    .panes(area)
+                    .into_iter()
+                    .map(|p| (p.id, p.area))
+                    .eq(self.hits.pane_rects.iter().copied())
+                && self
+                    .hits
+                    .bodies
+                    .iter()
+                    .all(|&(id, kind, _)| self.kind_in(id) == kind)
+        })
     }
 
     /// Opens a `file://` URL (or path) with the platform opener on a best-effort basis.
@@ -3467,7 +3435,6 @@ mod layout_tests {
         app.hits.add_session_tabs.push((owner, area));
         app.tab_menu = Some((owner, area));
         app.shell_scroll_drag = Some((owner, owned, 0));
-        app.pointer = Some((0, 0));
 
         assert!(app.restore_layout(&format!("{saved}invalid\n")).is_none());
         assert!(app
@@ -3482,7 +3449,6 @@ mod layout_tests {
         assert_eq!(app.hits.add_session_tabs, [(owner, area)]);
         assert_eq!(app.tab_menu, Some((owner, area)));
         assert_eq!(app.shell_scroll_drag, Some((owner, owned, 0)));
-        assert_eq!(app.pointer, Some((0, 0)));
     }
 
     #[test]
@@ -3495,14 +3461,12 @@ mod layout_tests {
         app.hits.add_session_tabs.push((pane, area));
         app.tab_menu = Some((pane, area));
         app.detail_scroll_drag = Some((pane, 0));
-        app.pointer = Some((area.x, area.y));
 
         app.restore_layout(&saved).unwrap();
 
         assert_eq!(app.layout.focus(), pane);
         assert!(app.tab_menu.is_none());
         assert!(app.detail_scroll_drag.is_none());
-        assert!(app.pointer.is_none());
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -3634,7 +3598,7 @@ mod layout_tests {
         assert_eq!(app.sel, Some(event));
         assert_eq!(app.kind_in(0), pane::Kind::Wall);
         assert_eq!(app.kind_in(detail), pane::Kind::Detail);
-        assert_eq!(app.layout.focus(), detail);
+        assert_eq!(app.layout.focus(), 0);
         let marker = format!("#{} ", app.events()[event].id);
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         assert!(terminal.backend().to_string().contains(&marker));
@@ -4000,7 +3964,6 @@ mod viewport_tests {
             .unwrap();
         click(&mut app, area);
         assert_eq!(app.sel, Some(i));
-        app.pointer = None;
         key(&mut app, KeyCode::Enter);
         frame(&mut app, &mut terminal);
         let session = app.imported.as_ref().unwrap();
@@ -4051,7 +4014,6 @@ mod viewport_tests {
             "●"
         );
         click(&mut app, dot); // Padding still belongs to the dot.
-        app.pointer = None;
         frame(&mut app, &mut terminal);
         assert_eq!(app.sel, Some(2));
         assert!(body_text(&app, &terminal, detail).contains("#3 Model inference  done"));
@@ -4140,7 +4102,6 @@ mod viewport_tests {
         frame(&mut app, &mut terminal);
         assert!(!body_text(&app, &terminal, detail).contains("Parent · Recorded"));
         app.layout.set_focus(0);
-        app.pointer = None;
         for code in ['s', 'r', 'o'] {
             key(&mut app, KeyCode::Char(code))
         }
@@ -4527,7 +4488,8 @@ mod viewport_tests {
         );
         assert_eq!(app.details[&right].viewport.scroll, 3);
         key(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.details[&right].viewport.scroll, 4);
+        assert_eq!(app.layout.focus(), left);
+        assert_eq!(app.details[&right].viewport.scroll, 3);
         key(&mut app, KeyCode::Char('k'));
         assert_eq!(app.details[&right].viewport.scroll, 3);
         assert_eq!(app.sel, Some(0));
@@ -4718,6 +4680,51 @@ mod viewport_tests {
         app.set_kind(Kind::Answer);
         frame(&mut app, &mut terminal);
         assert_eq!(app.answers[&right].scroll, scroll);
+    }
+
+    #[test]
+    fn wheel_ignores_chrome_and_never_retargets_keyboard() {
+        let mut app = app_with_events(120);
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let below = app.layout.split(right, Dir::Vertical, 0.5).unwrap();
+        app.set_kind_in(below, Kind::System);
+        app.layout.set_focus(left);
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        frame(&mut app, &mut terminal);
+        let mut edges = vec![(0, 0), (99, 27)];
+        for d in &app.hits.dividers {
+            edges.push((d.line.x, d.line.y));
+            edges.push((d.line.right() - 1, d.line.bottom() - 1));
+        }
+        for (_, r) in &app.hits.pane_rects {
+            edges.extend([
+                (r.x, r.y),
+                (r.right() - 1, r.bottom() - 1),
+                (r.right() - 2, r.y + 1),
+            ]);
+        }
+        app.follow = true;
+        for (x, y) in edges {
+            mouse(&mut app, MouseEventKind::ScrollUp, x, y);
+            assert!(app.follow, "{x},{y}");
+        }
+        let r = app
+            .hits
+            .text_areas
+            .iter()
+            .find(|a| a.pane == below)
+            .unwrap()
+            .rect;
+        mouse(&mut app, MouseEventKind::ScrollDown, r.x, r.y);
+        app.handle_paste("ignored");
+        assert_eq!(app.layout.focus(), left);
+        app.set_kind_in(below, Kind::Wall);
+        mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
+        assert!(app.follow);
+        frame(&mut app, &mut terminal);
+        mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
+        assert!(!app.follow);
+        assert_eq!(app.layout.focus(), left);
     }
 
     #[test]
@@ -4970,6 +4977,9 @@ mod close_tests {
         app.next_tab();
         assert_eq!(app.kind(), pane::Kind::Answer);
 
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
         let (_, plus) = app.hits.add_session_tabs[0];
         app.handle_mouse(
             MouseEvent {
@@ -5009,7 +5019,15 @@ mod close_tests {
             .iter()
             .find(|(id, _)| *id != focused)
             .unwrap();
-        app.pointer = Some((wall.x, wall.y));
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: wall.x,
+                row: wall.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            5,
+        );
 
         app.add_session_tab(focused);
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
@@ -5062,7 +5080,7 @@ mod shell_identity_tests {
     }
 
     #[test]
-    fn text_selection_copies_with_ctrl_c_then_restores_global_quit() {
+    fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
         let mut app = App::new();
         let id = open_shared_shell(&mut app);
         let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 20)).unwrap();
@@ -5142,8 +5160,8 @@ mod shell_identity_tests {
         assert!(app.selection.is_none());
         assert!(app.take_selection_copy().is_none());
         app.handle_key(ctrl_c, 20);
-        assert!(app.confirm_quit);
-        assert!(app.shells[&id].screen_snapshot().scrollback > 0);
+        assert!(!app.confirm_quit);
+        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 0);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20);
 
         app.shortcuts.restore_preferences("Ctrl+c = F6\n");
@@ -5218,7 +5236,6 @@ mod shell_identity_tests {
         );
         assert_eq!(app.kind_in(original), Kind::Shell(new_shell));
 
-        app.pointer = None;
         app.layout.set_focus(other);
         app.handle_paste("echo H12_ROUTED");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
@@ -5332,18 +5349,20 @@ mod shortcut_tests {
     use super::*;
 
     #[test]
-    fn ctrl_c_prompts_in_a_shell_and_escape_cancels() {
+    fn shell_owns_interrupt_and_escape_until_ctrl_g() {
         let mut app = App::new();
         let shell = pane::Kind::Shell(ShellId(0));
         app.set_kind(shell);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         app.handle_key(ctrl_c, 5);
-        assert!(app.confirm_quit);
+        assert!(!app.confirm_quit);
         assert!(!app.quit);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 5);
         assert!(!app.confirm_quit);
         assert_eq!(app.kind(), shell);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL), 5);
         app.handle_key(ctrl_c, 5);
+        assert!(app.confirm_quit);
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 5);
         assert!(app.quit);
     }
@@ -5379,7 +5398,6 @@ mod shortcut_tests {
             .map(|pane| (pane.id, pane.area))
             .collect();
 
-        app.pointer = Some((0, 0));
         for (arrow, expected) in [
             (KeyCode::Up, top_right),
             (KeyCode::Up, top_right),
@@ -5392,7 +5410,6 @@ mod shortcut_tests {
                 5,
             );
             assert_eq!(app.layout.focus(), expected);
-            assert!(app.pointer.is_none());
         }
     }
 
@@ -5405,8 +5422,7 @@ mod shortcut_tests {
         app.split_focused(crate::bsp::Dir::Horizontal);
         let auxiliary = app.layout.focus();
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        let shell = Kind::Shell(app.focused_shell_id());
-        for kind in [Kind::Detail, Kind::Answer, Kind::System, shell] {
+        for kind in [Kind::Detail, Kind::Answer, Kind::System] {
             app.layout.set_focus(auxiliary);
             app.set_kind(kind);
             app.handle_key(escape, 5);

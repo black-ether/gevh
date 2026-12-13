@@ -66,20 +66,6 @@ impl Binding {
 }
 
 impl App {
-    pub(super) fn managed_input(&self) -> bool {
-        let pane::Kind::Shell(id) = self.kind() else {
-            return false;
-        };
-        self.shells.get(&id).is_some_and(|tab| {
-            tab.exit.is_none()
-                && (tab.direct
-                    || self
-                        .managed
-                        .as_ref()
-                        .is_some_and(|m| m.shell == id && m.reader.is_some()))
-        })
-    }
-
     pub fn launch_gev(&mut self, path: &Path) -> io::Result<()> {
         if self.managed.is_some() || self.playback.is_some() || self.imported.is_none() {
             return Err(io::Error::other("expected a free session workspace"));
@@ -100,7 +86,6 @@ impl App {
     fn attach_gev(&mut self, command: CommandBuilder, root: PathBuf) -> io::Result<()> {
         let mut tab = PtyTab::spawn_command(100, 30, Path::new("gev"), command)?;
         tab.recording_root = Some(root);
-        tab.direct = true;
         let pane = self
             .layout
             .split(self.layout.focus(), Dir::Vertical, 0.4)
@@ -477,7 +462,7 @@ mod tests {
             thread::sleep(Duration::from_millis(500));
         }
         key(&mut app, KeyCode::Esc);
-        assert_eq!(app.kind(), pane::Kind::Wall);
+        assert_eq!(app.kind(), pane::Kind::Shell(id));
         app.shells.get_mut(&id).unwrap().write(b"exit\r");
         until(&mut app, |a| a.shells[&id].exit.is_some());
     }

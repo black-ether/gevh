@@ -417,6 +417,7 @@ where
                 }
                 Event::Resize(_, _) => {
                     app.clear_text_selection();
+                    app.hits = Default::default();
                     app.flow.width = 0; // force re-flow
                     dirty = true;
                 }

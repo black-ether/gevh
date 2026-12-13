@@ -32,7 +32,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 
 | key | action |
 |---|---|
-| `Ctrl+C` | copy an active selection, send interrupt to a focused attached editor, or open the quit prompt |
+| `Ctrl+C` | copy an active selection, send interrupt to a focused terminal, or open the quit prompt |
 | `Alt-L` | vertical split, with panes side by side |
 | `Alt-J` | horizontal split, with panes stacked |
 | `Alt-↑` / `Alt-↓` | resize the focused pane by 2% (works even while a shell has focus) |
@@ -49,7 +49,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 | `←` / `→` and `k` / `j` | select brick (up/down move by Session row, left/right by arrival order) |
 | `Enter` | show the `D` detail tab for the selection |
 | `o` | open the selected event's file with the OS opener |
-| `Esc` | return to the Session from any panel |
+| `Esc` | send Escape to a focused terminal, otherwise return to Session |
 | `j`/`k` | on the `D` tab: scroll the fake context a line at a time |
 | `Home` / `End` | jump to top / follow the newest |
 | `PgUp` / `PgDn` | scroll the Session |
@@ -59,7 +59,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 | `s` | toggle stress mode (5,000 bricks) |
 | `r` | restart the session |
 | mouse click | select a tile and update the detail view. Click the `↗ path` link to open the file. |
-| wheel | scroll the Session, or the detail output when the pointer is over it |
+| wheel | scroll the content under the pointer without moving keyboard focus |
 
 ### Settings
 
@@ -267,8 +267,8 @@ What it costs and what it does not do:
 - **Keyboard enhancement was removed.** `PushKeyboardEnhancementFlags` changes how the host encodes
   keys, which is a bad pairing with a hand-written encoder that only understands plain xterm
   sequences; on some terminals it is another source of "keys do nothing".
-- **Keys go to the shell in the pane under the pointer**, not to a global "active tab" — drawing a
-  pane used to call `term.select()`, so the last pane drawn silently retargeted every keystroke.
+- **Keyboard and paste follow pane focus.** Click content or a tab, or use Ctrl+Alt+arrow.
+  Moving the pointer and scrolling leave focus alone. Borders, tab rows and dividers do not scroll Session.
 - **Keys are encoded by hand** (`encode_key` in `src/app.rs`): arrows `ESC[A`, `Ctrl-A` → `0x01`,
   `Alt-x` → `ESC x`, `Backspace` → `0x7f`, F1–F12. Enhanced keyboard reporting
   is not enabled; the host terminal's key reporting is left unchanged.
@@ -518,11 +518,12 @@ Copy uses OSC 52 over the active terminal connection. The terminal must allow OS
 
 ### Interrupting an embedded shell
 
-By default, `Ctrl+C` opens gevh's quit prompt when there is no text selection, including in Shell. To use `Ctrl+C` for shell interrupts, open Settings with `F12`, switch to Shortcuts with `Tab`, and rebind **Quit** to an unused key such as `F6`. Clear the selection with `Esc` if needed, focus Shell, and press `Ctrl+C` to send the interrupt.
+In a terminal, plain Escape clears the highlight and reaches the child. Ctrl+C without a selection interrupts the child, regardless of recording status. To quit, press Ctrl+G to show Session, then Ctrl+C and Enter. You can also rebind Quit to F6. F12 and global shortcuts remain reserved, including Ctrl+R/W/G/D (which can shadow history search, word erase, cancel and EOF), Ctrl+Left/Right, Ctrl+Alt+arrows and Alt+W/L/J/Up/Down. Rebind conflicting actions in Settings. Keep plain Escape and Ctrl+C free for terminal use.
+
 
 ### Manual Windows check
 
 1. In Windows Terminal, enable OSC 52 clipboard writes in the profile's Terminal Emulation settings.
 2. Run `cargo run --release`. Open two adjacent Shell panes with `Ctrl+R` and `Alt+L`, and print a different marker in each with `echo`. Use `Alt+J` to try stacked panes too.
 3. Start a drag on one marker and release over the neighboring pane. Paste into Notepad immediately after release. Press `Ctrl+C` while the selection is still highlighted and paste again. Verify only text from the originating pane appears. Repeat from the other pane and drag backward across two rows.
-4. Check that `Esc` clears the highlight, `Ctrl+C` opens the quit prompt in Shell after clearing the selection, and the divider still resizes the panes.
+4. Check that `Esc` clears the highlight, `Ctrl+C` interrupts a running shell command after clearing the selection, and the divider still resizes the panes.
