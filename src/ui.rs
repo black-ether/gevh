@@ -1180,6 +1180,7 @@ fn draw_pty_tab(
     mut body: Rect,
     bg: Color,
     focused: bool,
+    resize: bool,
     palette: Palette,
 ) -> Option<(Rect, Rect, u16)> {
     // Reserve the gutter even before there is history so output cannot change the PTY width.
@@ -1187,9 +1188,9 @@ fn draw_pty_tab(
         body.width -= 1;
         Rect::new(body.right(), body.y, 1, body.height)
     });
-    // Only the focused view can resize the PTY when several panes show the same tab.
+    // Each visible PTY has one sizing view.
     let exited = tab.exited();
-    if focused && !exited {
+    if resize && !exited {
         tab.resize(body.width, body.height);
     }
     let crate::pty::ScreenSnapshot {
@@ -1575,9 +1576,15 @@ fn draw_pane(
         crate::app::pane::Kind::Answer => draw_answer(f, app, id, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
         crate::app::pane::Kind::Shell(shell_id) => {
+            let resize = focused
+                || (app.kind() != kind
+                    && !hits
+                        .bodies
+                        .iter()
+                        .any(|&(pane, k, _)| pane != id && k == kind));
             if let Some(tab) = app.shells.get_mut(&shell_id) {
                 if let Some((track, thumb, max_scroll)) =
-                    draw_pty_tab(f, tab, body, term_bg, focused, palette)
+                    draw_pty_tab(f, tab, body, term_bg, focused, resize, palette)
                 {
                     hits.shell_scrollbars.push((
                         shell_id,
@@ -2189,9 +2196,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
     let hint = |code, modifiers| app.shortcuts.hint(code, modifiers);
     let mut hints = vec![(hint(F(12), none), "Settings")];
     let kind = app.kind_in(app.layout.focus());
-    if matches!(kind, Kind::Shell(_)) {
-        hints.push((hint(Char('g'), ctrl), "Show Session"));
-    } else {
+    if !matches!(kind, Kind::Shell(_)) {
         hints.push((hint(Char('c'), ctrl), "Quit"));
         if !matches!(kind, Kind::Wall | Kind::SessionTab(_)) {
             hints.push((hint(Esc, none), "Return to Session"));

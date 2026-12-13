@@ -6,6 +6,8 @@
 //! SGR, but not everything a modern shell throws at it. The honest summary is: simple commands,
 //! prompts, ANSI colour and most TUIs work; exotic features degrade.
 
+mod input;
+
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -15,6 +17,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 
 #[derive(Default)]
 struct TerminalReplies {
+    alternate_scroll: bool,
     bytes: Vec<u8>,
 }
 
@@ -27,6 +30,13 @@ impl vt100::Callbacks for TerminalReplies {
         params: &[&[u16]],
         command: char,
     ) {
+        if prefix == Some(b'?')
+            && intermediate.is_none()
+            && matches!(command, 'h' | 'l')
+            && params.contains(&&[1007][..])
+        {
+            self.alternate_scroll = command == 'h';
+        }
         // ConPTY sends CSI 6 n and waits for a cursor report before it accepts keyboard input.
         if prefix.is_none() && intermediate.is_none() && params == [&[6][..]] && command == 'n' {
             let (row, col) = screen.cursor_position();

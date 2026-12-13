@@ -226,7 +226,7 @@ right of **Shell** to choose a detected shell. You can also press Right to open 
 then use Up/Down and Enter. Choosing a shell opens a fresh tab and switches the pane to it.
 Choose **Custom…** to type or paste the path to an executable, such as your Python interpreter.
 Press Enter to open it or Esc to cancel.
-Use the mouse wheel or drag the scrollbar on the right to review shell output. Each tab
+The wheel sends one report per event to a mouse-enabled child. With alternate screen and explicit alternate scroll it sends one cursor key. Otherwise the wheel scrolls host history by three lines. Drag the right scrollbar to review history. Paste is bracketed when the child requests it. Each tab
 keeps up to 2,000 lines of scrollback and returns to the live view when you type.
 
 Each new tab starts a shell in a PTY with the app's working directory and environment. gevh
@@ -252,7 +252,7 @@ What it costs and what it does not do:
 - **Two dependencies added** (both approved): `portable-pty 0.9.0` (UNIX `forkpty` / Windows
   ConPTY) and `vt100 0.18.1` (pure-Rust emulator). Herdr vendors a *patched* `portable-pty` and
   embeds `ghostty-vt` through C FFI; `vt100` is the lighter stand-in and is visibly less faithful —
-  bounded scrollback, no mouse reporting to the child, no OSC 52, imperfect wide-cell
+  bounded scrollback, no child OSC 52, imperfect wide-cell
   handling on some sequences.
 - **The loop only repaints when something changed.** That sounds obvious, but the first version
   repainted unconditionally, and with a real shell focused that was ~10 KB/s of terminal traffic
@@ -269,7 +269,7 @@ What it costs and what it does not do:
   sequences; on some terminals it is another source of "keys do nothing".
 - **Keyboard and paste follow pane focus.** Click content or a tab, or use Ctrl+Alt+arrow.
   Moving the pointer and scrolling leave focus alone. Borders, tab rows and dividers do not scroll Session.
-- **Keys are encoded by hand** (`encode_key` in `src/app.rs`): arrows `ESC[A`, `Ctrl-A` → `0x01`,
+- **Keys are encoded by hand** (`src/pty/input.rs`): Up uses `ESC[A` or application `ESCOA`, `Ctrl-A` → `0x01`,
   `Alt-x` → `ESC x`, `Backspace` → `0x7f`, F1–F12. Enhanced keyboard reporting
   is not enabled; the host terminal's key reporting is left unchanged.
 - **Global single-letter keys stop working while a real shell has focus** — plain `d`/`q` used to be
@@ -512,7 +512,7 @@ measurement scripts live in `tools/`.
 
 ## Selecting pane text
 
-Drag with the left mouse button in Shell, Detail, Feedback, or the Request input row. The selection stays inside the pane where the drag started. Release the mouse button to copy and keep the highlight. With a selection active, `Ctrl+C` copies it again. `Ctrl+Shift+C` also copies if the chord is unassigned in Shortcuts. Press `Esc` or click elsewhere to clear the selection. `Shift+drag` is still handled by the outer terminal. The Session brick wall is excluded.
+Drag with the left mouse button in Shell, Detail, Feedback, or the Request input row. The selection stays inside the pane where the drag started. Release the mouse button to copy and keep the highlight. With a selection active, `Ctrl+C` copies it again. `Ctrl+Shift+C` also copies if the chord is unassigned in Shortcuts. Press `Esc` or click elsewhere to clear the selection. In Shell, use Shift+left drag to select when a child requests mouse events. Some outer terminals intercept this gesture for their own selection. The Session brick wall is excluded.
 
 Copy uses OSC 52 over the active terminal connection. The terminal must allow OSC 52 clipboard writes. Multiplexers must forward clipboard writes, and terminals that ignore OSC 52 (including macOS Terminal.app) need a different terminal or terminal-native copy. gevh receives no clipboard acknowledgement. The copied text uses visible screen rows, including wraps, and trims trailing spaces from each row. Scrolling, resizing, and visible content changes can clear the selection.
 

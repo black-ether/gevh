@@ -127,72 +127,6 @@ impl Scrollbar {
     }
 }
 
-/// Turns a crossterm key into the bytes a terminal would send. This is the part that makes a real
-/// shell usable: arrows are `ESC [ A`, Ctrl-A is `0x01`, Alt-x is `ESC x`.
-fn encode_key(key: KeyEvent, ctrl: bool, alt: bool) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    if alt {
-        out.push(0x1b);
-    }
-    match key.code {
-        KeyCode::Char(c) => {
-            if ctrl {
-                // Ctrl-A..Ctrl-Z and a few friends map to control bytes.
-                let lower = c.to_ascii_lowercase();
-                if lower.is_ascii_alphabetic() {
-                    out.push((lower as u8) - b'a' + 1);
-                } else if matches!(c, '[' | '@' | '\\' | ']' | '^' | '_') {
-                    out.push((c as u8) & 0x1f);
-                } else if c == ' ' {
-                    out.push(0);
-                } else {
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                }
-            } else {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
-        }
-        KeyCode::Enter => out.push(b'\r'),
-        KeyCode::Tab => out.push(b'\t'),
-        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
-        KeyCode::Backspace if ctrl && !alt => out.push(0x17), // Ctrl-W, backward word erase
-        KeyCode::Backspace => out.push(0x7f),
-        KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
-        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
-        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
-        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
-        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
-        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
-        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
-        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
-        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
-        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
-        KeyCode::F(n) => {
-            let seq: &[u8] = match n {
-                1 => b"\x1bOP",
-                2 => b"\x1bOQ",
-                3 => b"\x1bOR",
-                4 => b"\x1bOS",
-                5 => b"\x1b[15~",
-                6 => b"\x1b[17~",
-                7 => b"\x1b[18~",
-                8 => b"\x1b[19~",
-                9 => b"\x1b[20~",
-                10 => b"\x1b[21~",
-                11 => b"\x1b[23~",
-                12 => b"\x1b[24~",
-                _ => b"",
-            };
-            out.extend_from_slice(seq);
-        }
-        _ => {}
-    }
-    out
-}
-
 /// Where the detail pane's file link was drawn, plus what to emit for it.
 #[derive(Clone, Debug)]
 pub struct FileLink {
@@ -434,6 +368,7 @@ pub struct App {
     /// The pane a mouse drag is currently resizing, plus where the drag started.
     drag: Option<Drag>,
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
+    child_drag: Option<(crate::bsp::PaneId, ShellId, MouseButton)>,
     shell_scroll_drag: Option<(crate::bsp::PaneId, ShellId, u16)>,
     pub(crate) details: std::collections::HashMap<crate::bsp::PaneId, DetailView>,
     pub(crate) answers: std::collections::HashMap<crate::bsp::PaneId, TextViewport>,
@@ -676,6 +611,7 @@ impl App {
             layout: crate::bsp::Layout::new(0),
             drag: None,
             detail_scroll_drag: None,
+            child_drag: None,
             shell_scroll_drag: None,
             details: Default::default(),
             answers: Default::default(),
@@ -2288,6 +2224,12 @@ impl App {
         {
             self.shell_scroll_drag = None;
         }
+        if self
+            .child_drag
+            .is_some_and(|(pane, shell, _)| pane == id && kind != pane::Kind::Shell(shell))
+        {
+            self.child_drag = None;
+        }
         self.closed_tabs.remove(&(id, kind));
         self.kinds.insert(id, kind);
         if kind != pane::Kind::Detail && self.detail_scroll_drag.is_some_and(|(pane, _)| pane == id)
@@ -2383,6 +2325,7 @@ impl App {
 
     fn invalidate_pane_geometry(&mut self) {
         self.clear_text_selection();
+        self.child_drag = None;
         // A removed split can move every surviving pane, and a new layout can reuse IDs.
         self.hits = HitRects::default();
         self.drag = None;
@@ -2590,7 +2533,51 @@ impl App {
         self.context_drag = Some(drag);
     }
 
+    // A held button stays with the original tab, even across focus changes.
+    fn child_gesture(&mut self, m: MouseEvent) -> bool {
+        match m.kind {
+            MouseEventKind::Down(_) => {
+                self.child_drag = None;
+                false
+            }
+            MouseEventKind::Drag(b) | MouseEventKind::Up(b) => {
+                let Some((pane, shell, button)) = self.child_drag else {
+                    return false;
+                };
+                if button != b {
+                    return true;
+                }
+                if matches!(m.kind, MouseEventKind::Up(_)) {
+                    self.child_drag = None;
+                }
+                if self.kind_in(pane) == pane::Kind::Shell(shell) && self.current_geometry() {
+                    if let Some(area) = self
+                        .hits
+                        .text_areas
+                        .iter()
+                        .find(|a| a.pane == pane && a.kind == pane::Kind::Shell(shell))
+                    {
+                        self.send_mouse(shell, area.rect, m);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn send_mouse(&mut self, shell: ShellId, rect: Rect, m: MouseEvent) -> bool {
+        let x = m.column.saturating_sub(rect.x).min(rect.width - 1);
+        let y = m.row.saturating_sub(rect.y).min(rect.height - 1);
+        self.shells
+            .get_mut(&shell)
+            .is_some_and(|tab| tab.mouse(m.kind, m.modifiers, x, y))
+    }
+
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
+        if self.child_gesture(m) {
+            return;
+        }
         if let Some(mut drag) = self.timeline_drag.take() {
             match m.kind {
                 // A new press can also end a drag if the release was lost.
@@ -2803,6 +2790,36 @@ impl App {
                 return;
             }
         }
+        let target = self
+            .hits
+            .bodies
+            .iter()
+            .copied()
+            .find(|&(pane, kind, rect)| rect.contains(point) && self.kind_in(pane) == kind);
+        if let Some((pane, pane::Kind::Shell(shell), _)) = target {
+            if let Some(area) = self
+                .hits
+                .text_areas
+                .iter()
+                .copied()
+                .find(|a| a.pane == pane && a.rect.contains(point))
+            {
+                let select = matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+                    && m.modifiers.contains(KeyModifiers::SHIFT);
+                if matches!(m.kind, MouseEventKind::Down(_)) {
+                    self.layout.set_focus(pane);
+                }
+                if !select
+                    && !matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+                    && self.send_mouse(shell, area.rect, m)
+                {
+                    if let MouseEventKind::Down(button) = m.kind {
+                        self.child_drag = Some((pane, shell, button));
+                    }
+                    return;
+                }
+            }
+        }
         if m.kind == MouseEventKind::Down(MouseButton::Right) {
             if let Some(&(_, id, anchor)) = self
                 .hits
@@ -2815,12 +2832,6 @@ impl App {
             }
             return;
         }
-        let target = self
-            .hits
-            .bodies
-            .iter()
-            .copied()
-            .find(|&(pane, kind, rect)| rect.contains(point) && self.kind_in(pane) == kind);
         let wall = target.and_then(|(id, kind, _)| {
             matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_)).then_some(id)
         });
@@ -3018,7 +3029,9 @@ impl App {
                     }
                     return;
                 }
-                if !m.modifiers.contains(KeyModifiers::SHIFT) {
+                if !m.modifiers.contains(KeyModifiers::SHIFT)
+                    || matches!(target, Some((_, pane::Kind::Shell(_), _)))
+                {
                     if let Some(area) = self.hits.text_areas.iter().copied().find(|area| {
                         area.rect.contains(position) && self.kind_in(area.pane) == area.kind
                     }) {
@@ -3050,7 +3063,7 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(selection) = &mut self.selection {
-                    if selection.dragging && !m.modifiers.contains(KeyModifiers::SHIFT) {
+                    if selection.dragging {
                         selection.extend((m.column, m.row));
                     }
                     return;
@@ -3114,9 +3127,7 @@ impl App {
                     .as_mut()
                     .filter(|selection| selection.dragging)
                 {
-                    if !m.modifiers.contains(KeyModifiers::SHIFT)
-                        && selection.finish((m.column, m.row))
-                    {
+                    if selection.finish((m.column, m.row)) {
                         self.copy_selection = true;
                     } else {
                         self.clear_text_selection();
@@ -3184,11 +3195,7 @@ impl App {
     fn send_terminal_key(&mut self, key: KeyEvent) {
         if let pane::Kind::Shell(shell_id) = self.kind() {
             if let Some(tab) = self.shells.get_mut(&shell_id) {
-                tab.write(&encode_key(
-                    key,
-                    key.modifiers.contains(KeyModifiers::CONTROL),
-                    key.modifiers.contains(KeyModifiers::ALT),
-                ));
+                tab.key(key);
             }
         }
     }
@@ -3216,7 +3223,7 @@ impl App {
             pane::Kind::System if self.snapshot().is_none() => self.prompt.paste(text),
             pane::Kind::Shell(shell_id) => {
                 if let Some(tab) = self.shells.get_mut(&shell_id) {
-                    tab.write(text.as_bytes());
+                    tab.paste(text);
                 }
             }
             _ => {}
@@ -3738,7 +3745,6 @@ mod question_tests {
         app.handle_key(erase_word, 5);
         assert_eq!(app.prompt.text.iter().collect::<String>(), "tail");
         assert_eq!(app.prompt.cursor, 0);
-        assert_eq!(encode_key(erase_word, true, false), [0x17]);
     }
 
     #[test]
@@ -5168,7 +5174,6 @@ mod shell_identity_tests {
         app.handle_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE), 20);
         assert!(app.confirm_quit);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20);
-        assert_eq!(encode_key(ctrl_c, true, false), [0x03]);
         app.handle_key(ctrl_c, 20);
         assert!(!app.confirm_quit);
         // PtyTab::write returns the shell to the live viewport before sending input.

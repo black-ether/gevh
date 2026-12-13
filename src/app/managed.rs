@@ -316,6 +316,121 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Python 3 on PATH and a VT-capable native PTY"]
+    fn terminal_input_bytes() {
+        use crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind::*};
+        use ratatui::{backend::TestBackend, Terminal};
+        use std::io::Write;
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let other = app.layout.focus();
+        let pane = app.layout.split(other, Dir::Horizontal, 0.5).unwrap();
+        let root = crate::pty::launch_root().unwrap();
+        let path = root.join("bytes");
+        let mut cmd = CommandBuilder::new(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        });
+        cmd.args([
+            "-c",
+            r#"import sys,os
+if os.name=='nt':
+ import ctypes
+ k=ctypes.windll.kernel32
+ assert k.SetConsoleMode(k.GetStdHandle(-10),512)
+ assert k.SetConsoleMode(k.GetStdHandle(-11),7)
+else:
+ import tty
+ tty.setraw(0)
+with open(sys.argv[1],'wb',buffering=0) as out:
+ print('\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1hREADY',flush=True)
+ while True:
+  data=os.read(0,1024)
+  if not data:break
+  out.write(data)
+"#,
+        ]);
+        cmd.arg(&path);
+        let mut tab = PtyTab::spawn_command(100, 30, Path::new("python"), cmd).unwrap();
+        tab.recording_root = Some(root.clone());
+        let id = app.insert_shell(tab);
+        app.set_kind_in(pane, pane::Kind::Shell(id));
+        app.layout.set_focus(pane);
+        until(&mut app, |a| {
+            a.shells[&id].screen_snapshot().lines.iter().any(|l| {
+                l.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .contains("READY")
+            })
+        });
+        let mut term = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        term.draw(|f| crate::draw(f, &mut app)).unwrap();
+        let rect = app
+            .hits
+            .text_areas
+            .iter()
+            .find(|a| a.pane == pane)
+            .unwrap()
+            .rect;
+        let mouse = |a: &mut App, kind, x, y| {
+            a.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                20,
+            )
+        };
+        app.layout.set_focus(other);
+        mouse(&mut app, ScrollUp, rect.x + 1, rect.y);
+        assert_eq!(app.layout.focus(), other);
+        mouse(&mut app, Down(Left), rect.x, rect.y);
+        assert_eq!(app.layout.focus(), pane);
+        app.layout.set_focus(other);
+        mouse(&mut app, Drag(Left), 0, rect.y + 1);
+        mouse(&mut app, Up(Left), 0, rect.y + 2);
+        app.layout.set_focus(pane);
+        let key = |a: &mut App, code| a.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 20);
+        key(&mut app, KeyCode::Up);
+        app.handle_paste("foo\nbar");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 20);
+        assert!(!app.confirm_quit);
+        key(&mut app, KeyCode::Esc);
+        let log = recording(&root, "child");
+        until(&mut app, |a| {
+            a.managed
+                .as_ref()
+                .is_some_and(|m| m.state == State::Following)
+        });
+        key(&mut app, KeyCode::Esc);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(log)
+            .unwrap()
+            .write_all(b"{\"kind\":\"session_end\"}\n")
+            .unwrap();
+        until(&mut app, |a| {
+            a.managed.as_ref().unwrap().state == State::Ended
+        });
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Char('z'));
+        let expected=b"\x1b[<64;2;1M\x1b[<0;1;1M\x1b[<32;1;2M\x1b[<0;1;3m\x1bOA\x1b[200~foo\nbar\x1b[201~\x03\x1b\x1b\x1bz";
+        for _ in 0..100 {
+            if std::fs::read(&path).unwrap().ends_with(b"z") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn sequential_and_disconnected() {
         use std::io::Write;
         let mut app = App::new();

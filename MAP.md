@@ -34,6 +34,8 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/pty.rs` — `portable-pty` child lifecycle, background output reader, synchronized `vt100` parser, screen snapshots, input, scrollback, resize, and terminal replies. Assigns child-only GEVH_PANE_ID and private gev logging roots when unconfigured. Handles ConPTY cursor-report requests; dropping a tab kills and waits for its child.
 
+`src/pty/input.rs` — PtyTab reads the current parser modes, encodes keys, paste and mouse reports and decides whether a wheel event needs host scrollback. App captures gestures by pane, shell and button, clamps them to visible content and reserves Shift+left drag for selection.
+
 `src/shell.rs` — launching-shell detection through parent processes, installed-shell discovery, labels, and fallback executable selection. PTY creation uses this module; Bash starts in interactive login mode.
 
 `src/answer.rs` — Markdown (`pulldown-cmark`) and static HTML to styled terminal lines. Attributes remain inert: model-output links/resources are not opened or executed.
