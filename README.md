@@ -1,6 +1,6 @@
 # gevh (gev harness) — Session prototype
 
-The prototype supports a synthetic demo and read-only session recordings. It does not launch a harness.
+Run `cargo run --release -- --gev Cargo.toml` to open an existing file in a managed gev pane. This runs `gev open Cargo.toml` with a private logging directory. The installed gev-editor extension needs environment inheritance. Press `a` in the editor to start logging. No model request is required to check attachment. The logs may include document text and prompts. See [managed gev](docs/SESSION-IMPORT.md#managed-gev) for storage, lifecycle and acceptance checks.
 
 For a local Codex or gev recording, open `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Static inspection opens first. Use the timeline above the bottom bar to play or seek. Enable Live in Detail to follow newly observed activities. See the [rendered examples and manual guide](docs/playback/README.md).
 

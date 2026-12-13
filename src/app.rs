@@ -1818,6 +1818,19 @@ impl App {
             }
             return;
         }
+        if self.managed_input()
+            && key.code == KeyCode::Char('c')
+            && key.modifiers == KeyModifiers::CONTROL
+            && !self.settings_open
+            && self.layout_name.is_none()
+            && self.tab_menu.is_none()
+            && self.shell_menu.is_none()
+        {
+            if let pane::Kind::Shell(id) = self.kind() {
+                self.shells.get_mut(&id).unwrap().write(&[3]);
+            }
+            return;
+        }
         if self
             .shortcuts
             .resolve(key, Scope::Global)
@@ -1930,7 +1943,7 @@ impl App {
             return;
         }
 
-        if global.code == KeyCode::Esc {
+        if global.code == KeyCode::Esc && !self.managed_input() {
             self.pointer = None;
             self.context_drag = None;
             self.drag = None;

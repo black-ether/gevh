@@ -89,7 +89,7 @@ impl Stream {
                 self.retry = None;
             }
         }
-        let n = self.input.feed(&self.pending, true);
+        let n = self.input.feed(&self.pending, !exiting);
         self.pending.drain(..n);
         if !self.pending.is_empty() {
             self.retry.get_or_insert_with(Instant::now);
@@ -110,7 +110,7 @@ type Slot = Arc<Mutex<Option<Update>>>;
 
 pub struct Reader {
     slot: Slot,
-    finish: mpsc::Sender<()>,
+    finish: Option<mpsc::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -127,7 +127,7 @@ impl Reader {
             .name("recording".into())
             .spawn(move || {
                 let publish = |update| *out.lock().unwrap() = Some(update);
-                let run = || -> io::Result<()> {
+                let mut run = || -> io::Result<()> {
                     let mut stream = None;
                     let mut exiting = false;
                     let mut delay = Duration::ZERO;
@@ -169,19 +169,20 @@ impl Reader {
                         }
                     }
                 };
-                let mut run = run;
                 if let Err(e) = run() {
                     publish(Update::Error(e))
                 }
             })?;
         Ok(Self {
             slot,
-            finish,
+            finish: Some(finish),
             worker: Some(worker),
         })
     }
     pub fn finish(&self) {
-        let _ = self.finish.send(());
+        if let Some(tx) = &self.finish {
+            let _ = tx.send(());
+        }
     }
     pub fn take(&self) -> Option<Update> {
         self.slot.try_lock().ok()?.take()
@@ -190,8 +191,7 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let (tx, _) = mpsc::channel();
-        self.finish = tx;
+        self.finish.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -247,6 +247,46 @@ mod tests {
             serde_json::to_value(expected).unwrap()
         );
     }
+    #[test]
+    fn cancel_and_read_failure() {
+        let path = fixture("failure");
+        std::fs::write(&path, b"{}\n").unwrap();
+        let start = || {
+            let file = path.clone();
+            Reader::start("gev", move || Ok(Some(file.clone()))).unwrap()
+        };
+        let wait = |r: &Reader| {
+            for _ in 0..200 {
+                if let Some(update) = r.take() {
+                    return update;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("reader timed out")
+        };
+        let r = start();
+        assert!(matches!(wait(&r), Update::Snapshot(_)));
+        drop(r);
+        let r = start();
+        assert!(matches!(wait(&r), Update::Snapshot(_)));
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        assert!(matches!(wait(&r), Update::Error(_)));
+    }
+
+    #[test]
+    #[ignore = "manual idle resource measurement"]
+    fn idle_probe() {
+        let path = std::path::PathBuf::from("tests/fixtures/gev/direct/events.jsonl");
+        thread::sleep(Duration::from_secs(2));
+        let r = Reader::start("gev", move || Ok(Some(path.clone()))).unwrap();
+        thread::sleep(Duration::from_secs(10));
+        assert!(matches!(r.take(), Some(Update::Snapshot(_))));
+        let start = Instant::now();
+        drop(r);
+        eprintln!("reader shutdown {:?}", start.elapsed());
+        thread::sleep(Duration::from_secs(2));
+    }
+
     #[test]
     fn changed_file() {
         for replace in [true, false] {

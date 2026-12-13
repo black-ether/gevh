@@ -1743,12 +1743,12 @@ fn draw_detail_tab(
         let live = Rect::new(button.x - width - 1, body.y, width, 1);
         let style = if app.details[&pane].live {
             key_style(&palette).fg(palette.accent).bold().reversed()
-        } else if app.playback.is_some() {
+        } else if app.playback.is_some() || app.managed.is_some() {
             key_style(&palette)
         } else {
             placeholder_style
         };
-        if app.playback.is_some() {
+        if app.playback.is_some() || app.managed.is_some() {
             hits.live_buttons.push((pane, live));
         }
         f.render_widget(Paragraph::new("Live").centered().style(style), live);
@@ -1772,6 +1772,13 @@ fn draw_detail_tab(
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
     let Some(index) = event_index else {
+        if let Some(live) = &app.managed {
+            f.render_widget(
+                Paragraph::new(live.status.as_str()).style(placeholder_style),
+                body,
+            );
+            return;
+        }
         if app.playback.is_some() && (pinned || app.details[&pane].live) {
             let wait = if pinned {
                 "Waiting for pinned item"
@@ -2073,13 +2080,22 @@ fn draw_detail_tab(
             }
             lines
         };
-        let progress = crate::execution::session_progress(
-            app.playback.as_ref(),
-            s.resolve(view.id).unwrap(),
-            index + 1,
-            app.wall_ids.len(),
-            out.width.saturating_sub(1),
-        );
+        let progress = if let Some(live) = &app.managed {
+            vec![format!(
+                "Observed · {}/{} · {}s elapsed",
+                index + 1,
+                app.wall_ids.len(),
+                live.seconds
+            )]
+        } else {
+            crate::execution::session_progress(
+                app.playback.as_ref(),
+                s.resolve(view.id).unwrap(),
+                index + 1,
+                app.wall_ids.len(),
+                out.width.saturating_sub(1),
+            )
+        };
         lines.splice(
             progress_row..progress_row,
             progress
@@ -2347,9 +2363,17 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     if app.playback.is_some() && !app.show_timeline {
         area.width -= timeline_toggle(f, app, area, hits).width;
     }
-    let position = app
-        .snapshot()
-        .map(|_| format!("{}/{}", app.sel.map_or(0, |i| i + 1), app.arrived));
+    let position = if let Some(live) = &app.managed {
+        Some(format!(
+            "gev · {} · {} observed · {}s elapsed",
+            live.status,
+            app.wall_ids.len(),
+            live.seconds
+        ))
+    } else {
+        app.snapshot()
+            .map(|_| format!("{}/{}", app.sel.map_or(0, |i| i + 1), app.arrived))
+    };
     let available = area
         .right()
         .saturating_sub(x)
@@ -2403,6 +2427,15 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         } else {
             "Execution"
         };
+        if app.managed.is_some() {
+            f.render_widget(
+                Paragraph::new(position)
+                    .right_aligned()
+                    .style(Style::new().fg(palette.accent)),
+                Rect::new(x, area.y, free, 1),
+            );
+            return;
+        }
         let labels = [
             format!("{adapter} · {mode} · {position} · read only · {count} diagnostics"),
             format!("{adapter} · {position} · {count} diag"),

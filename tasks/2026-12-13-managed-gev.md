@@ -1,7 +1,18 @@
+- Outcome: Done locally, awaiting manual acceptance.
+- What changed: Archived tasks and added `gevh --gev FILE` for one interactive `gev open FILE` session in the existing PTY and Session panes.
+- How: Press `a` to start logging under `<temp>/gevh-<pid>-<ns>/<stamp>-<id>/events.jsonl` with adjacent `payloads/`. The reader follows appends, drains on exit and distinguishes explicit completion from interruption or recording errors.
+- Left over: Windows verified without paid requests. Real inference, Unix and five private-rollout checks remain unverified. The editor must inherit its environment.
+- Binary size: 2,331,136 → 2,409,472 bytes with `cargo build --release` on Windows.
+
+Observed latency was 149–168 ms. A 5,000-record burst took 204–205 ms with PTY responses in 21–38 ms. The idle reader used about 0.2% of one core and 128 KiB additional private memory. Its thread and handles were released. Formatting, strict Clippy, 205 clean-suite tests and the installed editor smoke test passed.
+
+For [manual acceptance](../docs/SESSION-IMPORT.md#manual-acceptance), run `gevh --gev Cargo.toml`, press `a`, and check Monitoring. Use an offline provider to check a turn. Press Escape then `q` to verify Session ended.
+
 # Managed gev
 
 Agent: Codex
 Started: 2026-12-13T22:47:26+08:00
+Completed: 2026-12-13T23:13:47+08:00
 
 ## Plan and requirements
 
@@ -11,7 +22,13 @@ Started: 2026-12-13T22:47:26+08:00
 - [x] Managed gev launch and automatic attachment
   - Where: src/main.rs, app/managed.rs, pty.rs, session/gev.rs. Verified cli/src/extensions.rs dispatch and inheritance, tui/src/app/ai_panel.rs bootstrap, ai/src/ailog.rs payload order, flush, cancellation and Drop in neighboring gev.
   - Evidence: installed_gev passed on Windows with installed gev.exe, resize, a, automatic session_start, Esc then q, session_end and reader release. No inference.
-- [ ] Live presentation and verification
+- [x] Live presentation and verification
+  - Where: src/ui.rs, app/managed.rs, App::handle_key, README.md, PLAN.md, MAP.md and docs/SESSION-IMPORT.md
+  - Evidence: cargo fmt --check and cargo clippy --target-dir target/live-check --all-targets -- -D warnings passed. Fresh cargo test --target-dir target/managed-final --locked passed 205 with 7 ignored. Installed gev and idle_probe ran separately. Five private rollout checks skipped. The Escape focus regression failed before the key routing fix and passed afterwards, including the real editor via App::handle_key.
+  - Measurements: Windows debug growing_pty, 16 ms tick sampling. Two runs observed app snapshots 149–168 ms after request_end append. 5,000 turn events (170,000 bytes) took 204–205 ms while terminal echo returned in 21–38 ms. This exercises batching, not 5,000 distinct rendered model activities. The test also checks the final read, open Context, stable pin and selection, duration, static parity and nonzero exit with a partial tail.
+  - Idle: isolated debug idle_probe with direct fixture. Over 8 seconds CPU advanced 15.625 ms and private bytes stayed at 1,130,496 (+128 KiB from baseline). Working set grew by 1.64 MiB from cold start and stayed flat while attached. Dropping the reader took 0.354 ms. Threads went 5 → 6 → 5, handles 69 → 71 → 69. Private bytes after shutdown were 1,064,960. This excludes editor, rendering and inference.
+  - Remaining limits: one editor, three-second sidecar retry, snapshots and indexes grow with session history, same-file truncation and regrowth between polls may escape detection. Local recordings remain in OS temp. No gev changes or paid inference. Existing workspace changes excluded from commits, including two previously untracked files moved to tasks/archive.
+
 
 ## Original prompt
 

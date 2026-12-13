@@ -1,6 +1,6 @@
 mod codex;
 pub(crate) mod gev;
-pub mod live;
+pub(crate) mod live;
 mod model;
 pub(crate) mod playback;
 pub mod semantic;
@@ -128,11 +128,17 @@ impl Ingestor {
         let s = &mut self.session;
         match serde_json::from_slice::<Value>(&self.tail) {
             Ok(row) if row.is_object() => {
-                if defer && self.codex.is_none() && gev::pending(&self.path, &row) {
-                    return false;
-                }
                 match &mut self.codex {
-                    None => gev::read(s, &self.path, self.sidecars.as_deref(), n, &row),
+                    None => {
+                        let payload = match &self.sidecars {
+                            Some(cache) => cache.get(&n).cloned(),
+                            None => gev::sidecar(&self.path, &row),
+                        };
+                        if defer && gev::pending(&row, payload.as_deref()) {
+                            return false;
+                        }
+                        gev::read(s, payload, n, &row);
+                    }
                     Some(state) => state.read(s, n, &row),
                 }
                 if row["type"] != "world_state" {

@@ -78,6 +78,9 @@ fn session_arguments_and_sources() {
     let parse = |s: &str| Options::parse(s.split_whitespace().map(Into::into));
     assert!(parse("").unwrap().load().unwrap().is_none());
     for invalid in [
+        "--gev",
+        "--gev file --stress",
+        "--gev file --session gev file",
         "--session",
         "--session codex",
         "--session other file",
@@ -153,7 +156,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layout_preferences = preferences
         .as_ref()
         .filter(|_| options.gev.is_none())
-        .as_ref()
         .map(|path| path.with_file_name("layout.conf"));
     if let Some(saved) = preferences.as_ref().and_then(|path| {
         std::fs::read_to_string(path)

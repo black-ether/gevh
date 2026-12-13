@@ -18,37 +18,32 @@ fn payload(path: &Path, name: &str) -> Option<Vec<u8>> {
     std::fs::read(target).ok()
 }
 
-pub(super) fn sidecar(path: &Path, p: &Value) -> Option<Vec<u8>> {
+fn reference(p: &Value) -> Option<&str> {
     let field = match p["kind"].as_str()? {
         "request_end" => "response",
         "request_start" | "retrieval" => "payload",
         _ => return None,
     };
-    payload(path, p[field].as_str()?)
+    p[field].as_str()
 }
 
-pub(super) fn pending(path: &Path, row: &Value) -> bool {
-    let field = match row["kind"].as_str() {
-        Some("request_start" | "retrieval") => "payload",
-        Some("request_end") => "response",
-        _ => return false,
-    };
-    row[field].is_string()
-        && sidecar(path, row).is_none_or(|bytes| {
+pub(super) fn sidecar(path: &Path, p: &Value) -> Option<Vec<u8>> {
+    payload(path, reference(p)?)
+}
+
+// A live writer may still be publishing this payload. Validate the exact
+// bytes that will be reduced, without reopening the sidecar.
+pub(super) fn pending(row: &Value, bytes: Option<&[u8]>) -> bool {
+    reference(row).is_some()
+        && bytes.is_none_or(|bytes| {
             row["sha256"]
                 .as_str()
-                .is_some_and(|hash| digest(&bytes) != hash)
-                || (row["kind"] != "retrieval" && serde_json::from_slice::<Value>(&bytes).is_err())
+                .is_some_and(|hash| digest(bytes) != hash)
+                || (row["kind"] != "retrieval" && serde_json::from_slice::<Value>(bytes).is_err())
         })
 }
 
-pub fn read(
-    s: &mut Session,
-    path: &Path,
-    cached: Option<&std::collections::BTreeMap<usize, Vec<u8>>>,
-    n: usize,
-    p: &Value,
-) {
+pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value) {
     let event = p["kind"].as_str().unwrap_or_default();
     if let Some(session) = id(&p["session_id"]) {
         if s.session_id.get_or_insert(session.clone()) != &session {
@@ -72,11 +67,7 @@ pub fn read(
             let end = event == "request_end";
             let field = if end { "response" } else { "payload" };
             obs.native.insert(field.into(), p[field].clone());
-            let bytes = match cached {
-                Some(c) => c.get(&n).cloned(),
-                None => sidecar(path, p),
-            }
-            .filter(|b| p["sha256"].as_str().is_none_or(|hash| digest(b) == hash));
+            let bytes = bytes.filter(|b| p["sha256"].as_str().is_none_or(|hash| digest(b) == hash));
             if event == "retrieval" {
                 obs.native.insert("need".into(), p["need"].clone());
                 let item = s.item(

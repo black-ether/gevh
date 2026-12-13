@@ -37,6 +37,16 @@ fn launch_root() -> io::Result<PathBuf> {
 }
 
 impl App {
+    pub(super) fn managed_input(&self) -> bool {
+        self.managed.as_ref().is_some_and(|m| {
+            self.kind() == pane::Kind::Shell(m.shell)
+                && self
+                    .shells
+                    .get(&m.shell)
+                    .is_some_and(|tab| tab.exit.is_none())
+        })
+    }
+
     pub fn launch_gev(&mut self, path: &Path) -> io::Result<()> {
         if self.managed.is_some() || self.playback.is_some() || self.imported.is_none() {
             return Err(io::Error::other("expected a free session workspace"));
@@ -49,6 +59,10 @@ impl App {
         command.arg("open");
         command.arg(std::path::absolute(path)?);
         command.env("GEV_AI_LOG_DIR", &root);
+        self.attach_gev(command, root)
+    }
+
+    fn attach_gev(&mut self, command: CommandBuilder, root: PathBuf) -> io::Result<()> {
         let mut tab = PtyTab::spawn_command(100, 30, Path::new("gev"), command)?;
         let reader = Reader::start("gev", move || gev::recording(&root))?;
         let pane = self
@@ -128,7 +142,142 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::{thread, time::Duration};
+    fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !ready(app) {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "{}",
+                app.managed.as_ref().unwrap().status
+            );
+            thread::sleep(Duration::from_millis(16));
+            app.tick();
+        }
+    }
+
+    #[test]
+    fn growing_pty() {
+        use ratatui::{backend::TestBackend, Terminal};
+        use std::{fs, io::Write};
+        for complete in [true, false] {
+            let mut app = App::from_session(Default::default());
+            app.open_prompt_workspace();
+            let root = launch_root().unwrap();
+            let dir = root.join("child");
+            #[cfg(windows)]
+            let cmd = {
+                let mut c = CommandBuilder::new("cmd.exe");
+                c.args(["/d", "/q"]);
+                c
+            };
+            #[cfg(unix)]
+            let cmd = CommandBuilder::new("/bin/sh");
+            app.attach_gev(cmd, root).unwrap();
+            let id = app.managed.as_ref().unwrap().shell;
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 32);
+            assert_eq!(app.kind(), pane::Kind::Shell(id));
+            let mut term = Terminal::new(TestBackend::new(160, 55)).unwrap();
+            term.draw(|f| crate::draw(f, &mut app)).unwrap();
+            assert!(term.backend().to_string().contains("Waiting for recording"));
+            assert!(app.hits.timeline_track.is_none() && app.hits.playback_buttons.is_empty());
+            let detail = app.hits.live_buttons[0].0;
+            app.toggle_live(detail);
+            let base = Path::new("tests/fixtures/gev/direct");
+            let log = fs::read_to_string(base.join("events.jsonl")).unwrap();
+            let split = log.find("{\"duration_ms\"").unwrap();
+            fs::create_dir_all(dir.join("payloads")).unwrap();
+            for name in ["t1-r1-request.json", "t1-r1-response.json"] {
+                fs::copy(
+                    base.join("payloads").join(name),
+                    dir.join("payloads").join(name),
+                )
+                .unwrap();
+            }
+            let path = dir.join("events.jsonl");
+            let mut file = fs::File::create(&path).unwrap();
+            file.write_all(&log.as_bytes()[..split]).unwrap();
+            until(&mut app, |a| a.wall_ids.len() == 1);
+            let first = app.detail_id(detail).unwrap();
+            app.toggle_detail_pin(detail);
+            app.toggle_wall();
+            assert_eq!(app.context.rows.len(), 1);
+            assert_eq!(app.context.count, 3);
+            let selected = app.sel;
+            let started = Instant::now();
+            file.write_all(
+                log[split..]
+                    .split_inclusive('\n')
+                    .next()
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+            until(&mut app, |a| {
+                a.snapshot().unwrap().activities[0].records.len() == 2
+            });
+            eprintln!("result observed in {:?}", started.elapsed());
+            assert_eq!(app.sel, selected);
+            assert_eq!(app.detail_id(detail), Some(first.clone()));
+            assert_eq!(
+                app.snapshot()
+                    .unwrap()
+                    .semantic()
+                    .next()
+                    .unwrap()
+                    .duration()
+                    .unwrap()
+                    .0,
+                Duration::from_millis(3)
+            );
+            term.draw(|f| crate::draw(f, &mut app)).unwrap();
+            assert!(term.backend().to_string().contains("Observed"));
+            app.toggle_wall();
+            if complete {
+                let suffix = log[split..].split_once('\n').unwrap().1;
+                file.write_all(suffix.as_bytes()).unwrap();
+            } else {
+                let burst = "{\"kind\":\"turn_start\",\"turn_id\":1}\n".repeat(5000);
+                let start = Instant::now();
+                file.write_all(burst.as_bytes()).unwrap();
+                app.shells.get_mut(&id).unwrap().write(b"echo PTY_READY\r");
+                until(&mut app, |a| {
+                    a.shells[&id].screen_snapshot().lines.iter().any(|row| {
+                        row.iter()
+                            .map(|c| c.text.as_str())
+                            .collect::<String>()
+                            .trim()
+                            == "PTY_READY"
+                    })
+                });
+                eprintln!("PTY response {:?}", start.elapsed());
+                until(&mut app, |a| {
+                    a.snapshot().unwrap().raw_records.len() == 5004
+                });
+                eprintln!("{} burst bytes observed {:?}", burst.len(), start.elapsed());
+                file.write_all(b"{").unwrap();
+            }
+            app.shells
+                .get_mut(&id)
+                .unwrap()
+                .write(if complete { b"exit\r" } else { b"exit 7\r" });
+            until(&mut app, |a| a.managed.as_ref().unwrap().reader.is_none());
+            assert_eq!(app.detail_id(detail), Some(first));
+            let status = &app.managed.as_ref().unwrap().status;
+            if complete {
+                assert_eq!(status, "Session ended");
+                let expected = crate::session::import("gev", &path).unwrap();
+                assert_eq!(
+                    serde_json::to_value(app.snapshot().unwrap()).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+            } else {
+                assert!(status.starts_with("Disconnected"))
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires installed gev with environment-enabled editor"]
     fn installed_gev() {
@@ -148,7 +297,7 @@ mod tests {
         };
         thread::sleep(Duration::from_millis(900));
         app.shells.get_mut(&id).unwrap().resize(95, 32);
-        app.shells.get_mut(&id).unwrap().write(b"a");
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 32);
         wait(&mut app, true);
         let m = app.managed.as_ref().unwrap();
         if m.status != "Monitoring" {
@@ -163,9 +312,9 @@ mod tests {
         }
         assert_eq!(m.status, "Monitoring");
         assert_eq!(app.snapshot().unwrap().records[0].event, "session_start");
-        app.shells.get_mut(&id).unwrap().write(b"\x1b");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 32);
         thread::sleep(Duration::from_millis(300));
-        app.shells.get_mut(&id).unwrap().write(b"q");
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 32);
         wait(&mut app, false);
         assert_eq!(app.managed.as_ref().unwrap().status, "Session ended");
         assert!(app.managed.as_ref().unwrap().reader.is_none());

@@ -18,7 +18,7 @@ Heatmap eligibility is a separate check for the [Duration profile](DURATION-PROF
 | `broken.jsonl` | 2 | 0 | 0 | 0 | 0 |
 | **Total** | **98** | **3** | **86** | **86** | **85** |
 
-All coverage counts agree with the accepted investigation, including 88 potential heatmap entries when the three exact durations are included. A local comparison checked all 45 ledger entries against production semantic output for cutoff, input, first and last projected output, accounting line, elapsed time and eligibility. The implementation uses the projected endpoint described in the investigation. In the private sample, 41 first-output times increased by 1–14 ms and the median increased from 4.2295 s to 4.236 s. The accounting times matched throughout. [Accepted investigation and ledger](../tasks/2026-12-13-response-intervals.md)
+All coverage counts agree with the accepted investigation, including 88 potential heatmap entries when the three exact durations are included. A local comparison checked all 45 ledger entries against production semantic output for cutoff, input, first and last projected output, accounting line, elapsed time and eligibility. The implementation uses the projected endpoint described in the investigation. In the private sample, 41 first-output times increased by 1–14 ms and the median increased from 4.2295 s to 4.236 s. The accounting times matched throughout. [Accepted investigation and ledger](../tasks/archive/2026-12-13-response-intervals.md)
 
 | Private round | Input | First projected output | Accounting | To first output | To accounting | Qualification |
 |---|---:|---:|---:|---:|---:|---|

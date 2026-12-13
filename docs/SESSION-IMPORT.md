@@ -1,5 +1,25 @@
 # Local session inspection
 
+## Managed gev
+
+From a terminal with gev on PATH, run `gevh --gev Cargo.toml` or substitute another existing file. Use a wide terminal so Session, Detail and the editor are visible together. The launch uses a temporary layout and preserves saved pane arrangements. The editor needs to be registered with environment inheritance enabled. The gev extension launcher clears the environment for installations without this permission. gevh leaves registration, provider settings and the parent environment alone.
+
+### Manual acceptance
+
+1. Check **Waiting for recording**, focus the gev pane and press `a`. Opening the AI panel should change the bottom bar to **Monitoring** without sending a request. Resize the pane and type in the panel. Idle time should leave it connected.
+2. For an end-to-end inference check, use an already configured offline provider. Ask a short question, switch between Execution and Context, and pin the first model activity with `p` in Detail. Check that its response and duration update in place. Use **Live** to follow a second request. Switch profiles and densities. There should be no timeline. The elapsed counter measures time since launch, including the wait for logging.
+3. Press Escape in the editor to leave the panel and `q` to quit an unchanged file. The final snapshot should remain inspectable with **Session ended**. Escape and Ctrl+C go to the running editor when focused. Use Ctrl+Alt+arrow to move focus to Session before using Ctrl+C to quit gevh.
+
+### Recording and lifecycle
+
+`gev open <absolute-file>` starts the registered editor and waits for it. Only that PTY command receives the new `GEV_AI_LOG_DIR`. The directory is created exclusively under the OS temporary directory as `gevh-<pid>-<nanoseconds>`. On panel open, gev creates `<stamp>-<session-id>/events.jsonl` and sibling `payloads/`. See the editor’s research logging notice for the local path. These files can contain sensitive input, document content and answers. They remain on disk subject to normal temporary-directory cleanup.
+
+The adapter looks only one directory below this launch root and rejects ambiguous candidates. Once attached, the reader follows one open file by identity and offset. It polls every 150 ms, draining bursts in 64 KiB batches on a worker. Ingestor holds partial bytes until newline. The logger writes referenced sidecars first, then writes and flushes each event. For late or incomplete sidecars the live path retries in order for up to three seconds, then uses ordinary missing-evidence handling. Exit drains remaining bytes immediately. Only the newest changed snapshot waits for the UI. Session cloning and wall reindexing still scale with accumulated history.
+
+Cancelled requests can have partial responses and cancelled request or turn outcomes. Cancellation alone leaves monitoring active. Normal logger shutdown emits `session_end`. Process exit triggers a final read and Ingestor finalization. A missing end marker, malformed record or unfinished line leaves the recording disconnected. Read errors, observed shrinkage and replacement stop the reader. A truncate and regrow past the old offset between polls on the same file can escape detection. An exit before logging starts reports a recording error. Closing the whole workspace cancels the worker.
+
+## Recorded files
+
 Run from the repository root. Omit the final number for Execution. Supply a one-based model round for Context. Output is JSON and can contain private input, tool data and local paths when used with your own files.
 
 ```powershell
