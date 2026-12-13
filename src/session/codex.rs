@@ -71,6 +71,22 @@ fn lookup(
 }
 
 impl State {
+    // A late output may precede every intervening user item in sampled history.
+    // Missing sequence evidence cannot establish which side it belongs to.
+    fn sampled_user_since(&self, line: usize, bound: Option<u64>) -> Option<bool> {
+        let mut sampled = Some(false);
+        for (seq, item) in self.history.iter().rev().take_while(|(_, o)| o.line > line) {
+            if item.role == "user" {
+                match seq.zip(bound) {
+                    Some((seq, cutoff)) if seq <= cutoff => return Some(true),
+                    Some(_) => (),
+                    None => sampled = None,
+                }
+            }
+        }
+        sampled
+    }
+
     fn round(
         &mut self,
         s: &mut Session,
@@ -140,19 +156,25 @@ impl State {
                 }
             } else if let Some(i) = self.current.filter(|&i| compatible(&s.activities[i])) {
                 let r = s.activities[i].round.as_ref().unwrap();
-                if r.outputs.is_empty()
-                    && s.execution().any(|a| {
-                        compatible(a)
-                            && a.turn == s.activities[i].turn
-                            && a.round.as_ref().is_some_and(|other| {
-                                other.outputs.is_empty() && other.response_id != r.response_id
-                            })
-                    })
-                {
-                    unresolved(s, obs, row, "ambiguous usage for output");
-                    return None;
-                }
-                if r.outputs.is_empty() || r.sampled_through == bound {
+                if r.outputs.is_empty() {
+                    let crossed = |a: &Activity| self.sampled_user_since(a.records[0].line, bound);
+                    let competing = || {
+                        s.execution().any(|a| {
+                            a.id != s.activities[i].id
+                                && compatible(a)
+                                && a.round.as_ref().unwrap().outputs.is_empty()
+                                && crossed(a) != Some(true)
+                        })
+                    };
+                    match crossed(&s.activities[i]) {
+                        Some(true) => (), // Anchor a new provisional round on this output.
+                        Some(false) if !competing() => target = Some(i),
+                        _ => {
+                            unresolved(s, obs, row, "ambiguous usage for output");
+                            return None;
+                        }
+                    }
+                } else if r.sampled_through == bound {
                     target = Some(i)
                 }
             }

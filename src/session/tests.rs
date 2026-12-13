@@ -278,6 +278,98 @@ fn prefix_ids_and_inferred_nesting() {
 }
 
 #[test]
+fn usage_first_cannot_claim_a_newly_sampled_user_group() {
+    let rows = [
+        json!({"type":"token_usage_record","payload":{"response_id":"old","usage":{"output_tokens":1}}}),
+        json!({"type":"response_item","metadata":{"history_sequence":25},"payload":{"type":"message","role":"user","content":"next"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":26,"sampled_through_sequence":25},"payload":{"type":"reasoning","summary":["why"]}}),
+        json!({"type":"response_item","metadata":{"history_sequence":27,"sampled_through_sequence":25},"payload":{"type":"message","role":"assistant","content":"checking"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":28,"sampled_through_sequence":25},"payload":{"type":"custom_tool_call","name":"exec","call_id":"c"}}),
+        json!({"type":"token_usage_record","payload":{"response_id":"new","usage":{"output_tokens":189}}}),
+    ];
+    let mut r = stream();
+    let mut ids = Vec::new();
+    let mut bytes = Vec::new();
+    for row in rows {
+        bytes.extend(format!("{row}\n").bytes());
+        send(&mut r, row);
+        let s = r.snapshot();
+        assert!(s.context(1).unwrap().outputs.is_empty());
+        assert!(s.activities.iter().map(|a| &a.id).take(ids.len()).eq(&ids));
+        ids = s.execution().map(|a| a.id.clone()).collect();
+    }
+    let s = r.finish();
+    let mut once = stream();
+    once.push(&bytes);
+    assert_eq!(s.projection(None), once.finish().projection(None));
+    let new = s.context(2).unwrap();
+    assert_eq!(new.response_id.as_deref(), Some("new"));
+    assert_eq!(new.inputs[0].line, 2);
+    assert_eq!(
+        new.outputs.iter().map(|o| o.line).collect::<Vec<_>>(),
+        [3, 4, 5]
+    );
+    assert!(new.outputs.iter().all(|o| o.evidence == Evidence::Inferred));
+    for a in &s.activities[3..] {
+        assert!(matches!(&a.links[0], Link::Parent{parent,..} if parent == &ids[2]));
+    }
+}
+
+#[test]
+fn late_outputs_respect_cutoffs_exact_ids_and_uncertain_user_sequences() {
+    for (seq, bound, response, expected) in [
+        (Some(8), Some(7), None, Some(1)),
+        (Some(8), Some(8), None, Some(2)),
+        (Some(8), Some(9), Some("old"), Some(1)),
+        (None, Some(8), None, None),
+        (Some(8), None, None, None),
+    ] {
+        let mut r = stream();
+        send(
+            &mut r,
+            json!({"type":"token_usage_record","payload":{"response_id":"old","usage":{}}}),
+        );
+        for sequence in [seq, Some(9)] {
+            send(
+                &mut r,
+                json!({"type":"response_item","metadata":{"history_sequence":sequence},"payload":{"type":"message","role":"user","content":"input"}}),
+            );
+        }
+        send(
+            &mut r,
+            json!({"type":"response_item","metadata":{"sampled_through_sequence":bound},"payload":{"type":"message","role":"assistant","response_id":response,"content":"late"}}),
+        );
+        let s = r.finish();
+        if let Some(round) = expected {
+            let output = &s.context(round).unwrap().outputs[0];
+            assert_eq!(output.line, 4);
+            assert_eq!(output.evidence == Evidence::Recorded, response.is_some());
+        } else {
+            assert!(s.activities.last().unwrap().links.is_empty());
+            assert_eq!(s.diagnostics[0].0, 4);
+        }
+    }
+}
+
+#[test]
+fn earlier_usage_is_ineligible_when_a_fresh_usage_precedes_the_output() {
+    let mut r = stream();
+    for row in [
+        json!({"type":"token_usage_record","payload":{"response_id":"old","usage":{}}}),
+        json!({"type":"response_item","metadata":{"history_sequence":8},"payload":{"type":"message","role":"user","content":"next"}}),
+        json!({"type":"token_usage_record","payload":{"response_id":"fresh","usage":{}}}),
+        json!({"type":"response_item","metadata":{"sampled_through_sequence":8},"payload":{"type":"message","role":"assistant","content":"first"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":10},"payload":{"type":"message","role":"user","content":"later"}}),
+        json!({"type":"response_item","metadata":{"sampled_through_sequence":8},"payload":{"type":"message","role":"assistant","content":"sibling"}}),
+    ] {
+        send(&mut r, row);
+    }
+    let s = r.finish();
+    assert!(s.context(1).unwrap().outputs.is_empty());
+    assert_eq!(s.context(2).unwrap().outputs.len(), 2);
+}
+
+#[test]
 fn early_usage_late_result_and_revision() {
     let rows = fixture();
     let mut reader = stream();
