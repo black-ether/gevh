@@ -1,7 +1,12 @@
-# Playback timeline
+- **Outcome** — Done locally and ready for manual visual acceptance.
+- **What changed** — Recorded sessions now have a collapsible timeline with millisecond clocks, drag preview and bidirectional seeking. Playback continues while collapsed.
+- **How** — Formatting, strict Clippy, all 205 clean Windows tests and ConPTY checks passed. Median EOF-to-midpoint seeks took 2.96 ms on Codex, 0.013–0.079 ms on gev and 12.93 ms on the private recording. [Rendered examples, timings and manual checks](../docs/playback/README.md#rendered-examples)
+- **Left over** — Please check the appearance in your terminal. Narrow layouts omit the total clock. Measurements supported keeping prefix replay without checkpoints. Existing workspace edits are intact.
+- **Binary size** — 2,324,992 → 2,331,136 bytes on Windows.
 
 Agent: Codex
 Started: 2026-12-13T20:43:59+08:00
+Completed: 2026-12-13T20:58:39+08:00
 
 ## Plan
 
@@ -20,8 +25,12 @@ Started: 2026-12-13T20:43:59+08:00
 - [x] G2 — Equivalent ingestion, stable walls and Detail, no future evidence or stale reveals
   - Where: `App::seek`, selection movement, `Playback::age` and existing `sync_wall` in the same files.
   - Evidence: Six fixtures matched independent incremental ingestion. Focused tests compare rendered Execution and Context cells in both profiles, pinned inputs and activities, Live targets, progress and reveal behavior. The empty Execution navigation test failed before the guard and passed afterward. All 26 initial playback checks passed including private runs, then 16 ordinary app playback tests passed with the extra cell comparison.
-- [ ] G3 — Fixture and private latency, rendered examples, terminal and shell checks
-- [ ] G3 — Update plan, map and playback guide, run formatting, strict Clippy and a clean suite
+- [x] G3 — Fixture and private latency, rendered examples, terminal and shell checks
+  - Where: `measure_seek_latency` and `rendered_playback_states` in `src/app/playback_tests.rs`, [playback guide](../docs/playback/README.md#seek-latency).
+  - Evidence: Release benchmark, 30 measured cycles per recording after warm-up. EOF to midpoint median / p95 in ms was 2.959 / 4.823 for Codex, 0.029 / 0.086 for direct, 0.079 / 0.112 for NEED, 0.013 / 0.037 for broken and 12.928 / 16.601 for the private reference. No checkpoints needed. Seven public fixture renders. Release binary under Windows ConPTY at 112×24 showed the preview at 00:04:27:921 before the wall changed, moved forward to 00:08:55:842 and reached both boundaries. At 2× the clock advanced while collapsed. An isolated configuration reopened collapsed and expanded again. Both launches exited normally with no resize events. The real shell test also verified echo during playback.
+- [x] G3 — Update plan, map and playback guide, run formatting, strict Clippy and a clean suite
+  - Where: `PLAN.md`, `MAP.md`, `README.md`, `docs/playback/`. Local implementation commits `670e643` and `ad9d85a`.
+  - Evidence: `cargo fmt --all -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings` and `cargo test --offline --locked --all-targets -- --include-ignored` with GEVH_REFERENCE passed in a fresh Windows export of ad9d85a. The first source-only export omitted PLAN.md, causing two file-link checks to fail. A full export with a fresh build directory passed 201 library, three application and one integration test. No harness, monitoring, paid requests or remote publication. Release size measured in the workspace with the same pre-existing edits using `cargo build --release --bin gevh`.
 - [ ] Manual visual acceptance by the user
 
 ## Original request

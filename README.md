@@ -2,7 +2,7 @@
 
 The prototype supports a synthetic demo and read-only session recordings. It does not launch a harness.
 
-For a local Codex or gev recording, open `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Static inspection opens first. Use the global playback controls and enable Live in Detail. See the [rendered examples and manual guide](docs/playback/README.md).
+For a local Codex or gev recording, open `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Static inspection opens first. Use the timeline above the bottom bar to play or seek. Enable Live in Detail to follow newly observed activities. See the [rendered examples and manual guide](docs/playback/README.md).
 
 ## Run it
 
