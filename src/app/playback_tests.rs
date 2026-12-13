@@ -1,0 +1,204 @@
+use super::*;
+use crate::session::Kind;
+use ratatui::{backend::TestBackend, Terminal};
+use PlaybackAction::*;
+
+fn load(name: &str) -> App {
+    App::load_recording("codex", &std::path::Path::new("tests/fixtures").join(name)).unwrap()
+}
+
+fn frame(app: &mut App, width: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..24)
+        .map(|y| {
+            (0..width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn click(app: &mut App, r: Rect) {
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        8,
+    );
+}
+
+fn button(app: &App, action: PlaybackAction) -> Rect {
+    app.hits
+        .playback_buttons
+        .iter()
+        .find(|(a, _)| *a == action)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn global_controls_across_splits_resize_and_replaced_tabs() {
+    for ascii in [false, true] {
+        let mut app = load("context-window.jsonl");
+        app.ascii_playback = ascii;
+        app.open_prompt_workspace();
+        for width in [40, 60, 80, 120] {
+            let text = frame(&mut app, width);
+            let bar = text.lines().last().unwrap();
+            assert_eq!(app.hits.bottom_buttons.len(), 3, "{bar}");
+            assert_eq!(app.hits.playback_buttons.len(), 4);
+            assert!(bar.contains("1.0"));
+            assert!(bar.contains(if ascii { ">" } else { "" }), "{bar}");
+            let toggle = button(&app, Toggle);
+            click(&mut app, toggle);
+            let text = frame(&mut app, width);
+            assert!(text
+                .lines()
+                .last()
+                .unwrap()
+                .contains(if ascii { "||" } else { "" }));
+            assert_eq!(toggle, button(&app, Toggle));
+            click(&mut app, toggle);
+            assert_eq!(app.next_wakeup(), None);
+            let faster = button(&app, Faster);
+            click(&mut app, faster);
+            assert!(frame(&mut app, width)
+                .lines()
+                .last()
+                .unwrap()
+                .contains("2.0"));
+            let reset = button(&app, Reset);
+            click(&mut app, reset);
+            assert_eq!(app.playback.as_ref().unwrap().speed(), 1.);
+            app.set_kind(pane::Kind::Detail);
+            app.layout
+                .split(app.layout.focus(), crate::bsp::Dir::Horizontal, 0.5)
+                .unwrap();
+            frame(&mut app, width);
+            assert_eq!(toggle, button(&app, Toggle));
+        }
+    }
+    let mut demo = App::new();
+    frame(&mut demo, 80);
+    assert!(demo.hits.playback_buttons.is_empty());
+}
+
+#[test]
+fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
+    let mut app = load("context-window.jsonl");
+    app.open_prompt_workspace();
+    frame(&mut app, 160);
+    let (pane, live) = app.hits.live_buttons[0];
+    click(&mut app, live);
+    let t = Instant::now();
+    app.control_at(Toggle, t);
+    assert_eq!(app.arrived, 1);
+    assert!(app.context.rows.is_empty());
+    app.advance_playback(t + Duration::from_millis(500));
+    let tool = app
+        .snapshot()
+        .unwrap()
+        .execution()
+        .find(|a| a.kind == Kind::Tool)
+        .unwrap();
+    assert_eq!(tool.details.len(), 1);
+    let id = DetailId::Imported(tool.id.clone());
+    assert_eq!(app.detail_id(pane), Some(id.clone()));
+    app.toggle_wall();
+    assert_eq!(app.detail_id(pane), Some(id.clone()));
+    assert!(app.detail_input(pane).is_none());
+    frame(&mut app, 160);
+    assert_eq!(app.hits.file_links.len(), 1);
+    app.advance_playback(t + Duration::from_millis(750));
+    assert_eq!(app.detail_id(pane), Some(id.clone()));
+    assert_eq!(
+        app.snapshot()
+            .unwrap()
+            .execution()
+            .find(|a| a.kind == Kind::Tool)
+            .unwrap()
+            .details
+            .len(),
+        2
+    );
+    frame(&mut app, 160);
+    let pin = app.hits.detail_pin_buttons[0].1;
+    click(&mut app, pin);
+    assert!(!app.details[&pane].live);
+    app.advance_playback(t + Duration::from_secs(4));
+    assert_eq!(app.detail_id(pane), Some(id.clone()));
+    app.control_at(Toggle, t + Duration::from_secs(5));
+    frame(&mut app, 160);
+    assert_eq!(app.details[&pane].pinned, Some(id.clone()));
+    assert!(app.detail_event_index(pane).is_none());
+    app.advance_playback(t + Duration::from_millis(5600));
+    assert_eq!(app.detail_id(pane), Some(id));
+    frame(&mut app, 160);
+    click(&mut app, live);
+    assert!(app.details[&pane].pinned.is_none() && app.details[&pane].live);
+    click(&mut app, live);
+    assert!(!app.details[&pane].live);
+    assert!(app.detail_input(pane).is_some());
+}
+
+#[test]
+fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
+    let mut app = load("codex.jsonl");
+    app.open_prompt_workspace();
+    app.toggle_wall();
+    app.size = Size::Micro;
+    frame(&mut app, 80);
+    let (pane, live) = app.hits.live_buttons[0];
+    click(&mut app, live);
+    let t = Instant::now();
+    app.control_at(Toggle, t);
+    let mut steps = 0;
+    while app.playback.as_ref().unwrap().playing() {
+        steps += 1;
+        app.advance_playback(t + Duration::from_millis(steps * 250));
+        if app.context.rows.len() > 18 {
+            break;
+        }
+    }
+    frame(&mut app, 80);
+    app.pan_horizontal(true);
+    let left = app.left;
+    assert!(left > 0);
+    let selected = app.sel.map(|i| app.slot_id(i));
+    app.scroll = 3;
+    for step in 1..=10 {
+        app.advance_playback(t + Duration::from_millis((steps + step) * 250));
+        frame(&mut app, 80);
+        assert_eq!((app.left, app.scroll), (left, 3));
+        assert_eq!(app.sel.map(|i| app.slot_id(i)), selected);
+        assert!(app.details[&pane].live);
+    }
+    app.toggle_wall();
+    frame(&mut app, 100);
+    app.toggle_wall();
+    frame(&mut app, 80);
+    assert_eq!((app.left, app.scroll), (left, 3));
+
+    let mut reader =
+        crate::session::Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+            .unwrap();
+    reader.push(br#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"active","status":"running"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"later"}}
+"#);
+    let app = App::from_session(reader.finish());
+    let active = app
+        .snapshot()
+        .unwrap()
+        .execution()
+        .find(|a| a.kind == Kind::Assistant)
+        .unwrap();
+    assert_eq!(app.live_id, Some(DetailId::Imported(active.id.clone())));
+}

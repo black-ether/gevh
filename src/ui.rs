@@ -1687,6 +1687,23 @@ fn draw_detail_tab(
     if pinned || event_index.is_some() {
         hits.detail_pin_buttons.push((pane, button));
     }
+    let mut actions_end = button.x;
+    if app.snapshot().is_some() && body.width >= pin_width + 5 {
+        let width = if body.width >= 34 { 6 } else { 4 };
+        let live = Rect::new(button.x - width - 1, body.y, width, 1);
+        let style = if app.details[&pane].live {
+            key_style(&palette).fg(palette.accent).bold().reversed()
+        } else if app.playback.is_some() {
+            key_style(&palette)
+        } else {
+            placeholder_style
+        };
+        if app.playback.is_some() {
+            hits.live_buttons.push((pane, live));
+        }
+        f.render_widget(Paragraph::new("Live").centered().style(style), live);
+        actions_end = live.x;
+    }
     let actions = Line::from(vec![
         Span::styled(" Edit ", placeholder_style),
         Span::raw(" "),
@@ -1696,7 +1713,7 @@ fn draw_detail_tab(
     ]);
     f.render_widget(
         Paragraph::new(actions),
-        Rect::new(body.x, body.y, body.width - pin_width, 1),
+        Rect::new(body.x, body.y, actions_end - body.x, 1),
     );
     f.render_widget(Paragraph::new(Span::styled(pin_label, pin_style)), button);
     if body.height == 1 {
@@ -2114,6 +2131,53 @@ fn key_style(palette: &Palette) -> Style {
         .bg(palette.raised)
 }
 
+fn draw_playback(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) -> u16 {
+    use crate::PlaybackAction::*;
+    let player = app.playback.as_ref();
+    let speed = player.map_or(1., |p| p.speed());
+    let playing = player.is_some_and(|p| p.playing());
+    let icons = ["", "", "", ""];
+    let ascii = app.ascii_playback || icons.iter().any(|s| s.width() != 1);
+    let icons = if ascii { ["<", ">", "||", "+"] } else { icons };
+    let label = if speed == 0.25 {
+        "0.25".into()
+    } else {
+        format!("{speed:.1}")
+    };
+    let (icon, number, gap) = match area.width {
+        74.. => (3, 6, 1),
+        48.. => (2, 5, 0),
+        _ => (1, 4, 0),
+    };
+    let middle = if ascii { icon.max(2) } else { icon };
+    let width = icon * 2 + middle + number + 4 * gap;
+    if area.width < width {
+        return 0;
+    }
+    let palette = app.theme.palette();
+    let mut x = area.x;
+    for (action, text, size, enabled) in [
+        (Slower, icons[0], icon, speed > 0.25),
+        (Toggle, icons[if playing { 2 } else { 1 }], middle, true),
+        (Faster, icons[3], icon, speed < 32.),
+        (Reset, label.as_str(), number, true),
+    ] {
+        let rect = Rect::new(x, area.y, size, 1);
+        let mut style = key_style(&palette);
+        if player.is_some() && enabled {
+            hits.playback_buttons.push((action, rect));
+            if action == Toggle && playing {
+                style = style.fg(palette.accent);
+            }
+        } else {
+            style = style.fg(palette.muted).dim();
+        }
+        f.render_widget(Paragraph::new(text).centered().style(style), rect);
+        x = rect.right() + gap;
+    }
+    width
+}
+
 fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     use crate::app::BottomField;
     let palette = app.theme.palette();
@@ -2126,6 +2190,8 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         area,
     );
     let mut x = area.x + glyphs.len() as u16;
+    let controls = Rect::new(x, area.y, area.right().saturating_sub(x), 1);
+    x += draw_playback(f, app, controls, hits);
     let position = app
         .snapshot()
         .map(|_| format!("{}/{}", app.sel.map_or(0, |i| i + 1), app.arrived));
@@ -2140,9 +2206,9 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     ] {
         let text = if let Some(status) = &position {
             let text = match available {
-                47.. => format!(" {label}: -- ▾ "),
-                35.. => format!(" {label} ▾ "),
-                24.. => format!(" {short} ▾ "),
+                44.. => format!("{label}: -- ▾"),
+                32.. => format!("{label} ▾"),
+                22.. => format!("{short} ▾"),
                 _ => format!("{tiny}▾"),
             };
             if x.saturating_add(text.width() as u16)
@@ -2153,8 +2219,12 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
             text
         } else {
             let value = field.options()[app.bottom_values[field as usize]];
-            if area.width >= 60 {
+            if available >= 54 {
                 format!(" {label}: {value} ▾ ")
+            } else if area.width >= 60 {
+                format!("{label}:{value}▾")
+            } else if available < 27 {
+                format!("{value}▾")
             } else {
                 format!(" {value} ▾ ")
             }

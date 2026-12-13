@@ -13,6 +13,10 @@ fn start(p: &mut Playback, s: &mut Option<Session>, t: Instant) {
 
 #[test]
 fn interval_sources_ties_and_bounded_backlog() {
+    for value in [serde_json::json!(1234), serde_json::json!("1234")] {
+        let observed = timestamp(&serde_json::json!({"ts":value})).unwrap();
+        assert_eq!(observed.unix_timestamp_nanos(), 1_234_000_000);
+    }
     let reader = Ingestor::new("codex", Path::new("tests/fixtures/window.jsonl")).unwrap();
     let mut bytes = br#"{"timestamp":"2024-01-01T00:00:00Z"}
 {"ts":"2024-01-01T01:00:00+01:00"}

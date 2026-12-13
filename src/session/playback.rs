@@ -41,8 +41,21 @@ pub(crate) struct Playback {
 }
 
 fn timestamp(row: &Value) -> Option<OffsetDateTime> {
-    let stamp = row["timestamp"].as_str().or_else(|| row["ts"].as_str())?;
-    OffsetDateTime::parse(stamp, &Rfc3339).ok()
+    let stamp = if row["timestamp"].is_null() {
+        &row["ts"]
+    } else {
+        &row["timestamp"]
+    };
+    if let Some(raw) = stamp.as_str() {
+        if let Ok(observed) = OffsetDateTime::parse(raw, &Rfc3339) {
+            return Some(observed);
+        }
+    }
+    // Match the inspector's epoch-millisecond convention.
+    let ms = stamp
+        .as_i64()
+        .or_else(|| stamp.as_str()?.parse::<i64>().ok())?;
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
 }
 
 impl Playback {

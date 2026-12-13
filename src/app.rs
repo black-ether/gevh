@@ -71,6 +71,8 @@ pub struct ShellId(u64);
 #[derive(Default, Clone)]
 pub struct HitRects {
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
+    pub(crate) playback_buttons: Vec<(PlaybackAction, Rect)>,
+    pub(crate) live_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) bottom_buttons: Vec<(BottomField, Rect)>,
     pub(crate) bottom_popup: Option<Rect>,
     pub layout_button: Option<Rect>,
@@ -346,6 +348,7 @@ impl TextViewport {
 
 #[derive(Default)]
 pub(crate) struct DetailView {
+    pub(crate) live: bool,
     pub(crate) pinned: Option<DetailId>,
     pub(crate) viewport: TextViewport,
 }
@@ -354,6 +357,8 @@ pub struct App {
     pub session: Session,
     pub(crate) imported: Option<crate::session::Session>,
     pub(crate) playback: Option<Playback>,
+    pub(crate) ascii_playback: bool,
+    live_id: Option<DetailId>,
     // Selection and hit testing use slots in this projection, never evidence offsets.
     pub(crate) wall_ids: Vec<String>,
     pub(crate) wall_groups: Vec<usize>,
@@ -527,6 +532,9 @@ impl App {
             session,
             imported,
             playback: None,
+            ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
+                || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
+            live_id: None,
             wall_ids: Vec::new(),
             wall_groups: Vec::new(),
             wall_anchor: None,
@@ -725,6 +733,21 @@ impl App {
                 slot
             })
             .unzip();
+        self.live_id = self
+            .snapshot()
+            .unwrap()
+            .execution()
+            .max_by_key(|a| {
+                // A message or tool and its model can share an observation.
+                // Prefer the owner of the actual content on ties.
+                (
+                    crate::session::semantic::status(a)
+                        == crate::session::semantic::Status::Running,
+                    a.records.last().map(|r| r.line),
+                    a.round.is_none(),
+                )
+            })
+            .map(|a| DetailId::Imported(a.id.clone()));
         self.context = context;
         self.arrived = if self.in_context {
             self.context.count
@@ -772,7 +795,12 @@ impl App {
     // Detail indices refer to demo events or Execution activities, even when
     // following an input. An input's owner is its model, never a similar tile.
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
-        if self.details.get(&pane).is_none_or(|v| v.pinned.is_none()) && !self.in_context {
+        if self
+            .details
+            .get(&pane)
+            .is_none_or(|v| !v.live && v.pinned.is_none())
+            && !self.in_context
+        {
             return self.sel.filter(|&i| i < self.arrived);
         }
         match self.detail_id(pane)? {
@@ -791,6 +819,9 @@ impl App {
     }
 
     fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailId> {
+        if self.details.get(&pane).is_some_and(|v| v.live) {
+            return self.live_id.clone();
+        }
         if let Some(id) = self.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
             return match id {
                 DetailId::Demo(i) if !self.events().iter().any(|e| e.id == *i) => None,
@@ -816,7 +847,7 @@ impl App {
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
         let mut event = self.detail_id(pane);
-        if event.is_none() {
+        if event.is_none() && self.playback.is_none() {
             // A pin whose event disappeared becomes a Follow view.
             if let Some(view) = self.details.get_mut(&pane) {
                 view.pinned = None;
@@ -865,8 +896,20 @@ impl App {
         self.open_path(&crate::ui::file_url(&path.to_string_lossy()));
     }
 
+    fn toggle_live(&mut self, pane: crate::bsp::PaneId) {
+        let view = self.details.entry(pane).or_default();
+        view.live = !view.live;
+        view.pinned = None;
+        self.prepare_detail(pane);
+        self.detail_scroll_drag = None;
+    }
+
     fn toggle_detail_pin(&mut self, pane: crate::bsp::PaneId) {
         let view = self.prepare_detail(pane);
+        if view.viewport.event.is_none() && view.pinned.is_none() {
+            return;
+        }
+        view.live = false;
         view.pinned = if view.pinned.is_some() {
             None
         } else {
@@ -2370,6 +2413,19 @@ impl App {
         }
         let point = (m.column, m.row).into();
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some(&(action, _)) = self
+                .hits
+                .playback_buttons
+                .iter()
+                .find(|(_, r)| r.contains(point))
+            {
+                self.bottom_menu = None;
+                self.layout_menu = None;
+                self.tab_menu = None;
+                self.shell_menu = None;
+                self.playback_control(action);
+                return;
+            }
             if let Some((field, _)) = self
                 .hits
                 .bottom_buttons
@@ -2607,6 +2663,13 @@ impl App {
                         offset
                     };
                     self.shell_scroll_drag = Some((bar.pane, shell_id, grab_offset));
+                    return;
+                }
+                if let Some(&(pane, _)) = self.hits.live_buttons.iter().find(|(pane, rect)| {
+                    rect.contains(point) && self.kind_in(*pane) == pane::Kind::Detail
+                }) {
+                    self.layout.set_focus(pane);
+                    self.toggle_live(pane);
                     return;
                 }
                 if let Some(&(pane, _)) =
@@ -3565,6 +3628,9 @@ mod question_tests {
         assert!(terminal.backend().to_string().contains("Prompt received"));
     }
 }
+
+#[cfg(test)]
+mod playback_tests;
 
 #[cfg(test)]
 mod viewport_tests {
