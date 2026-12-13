@@ -28,6 +28,7 @@
 - Context panning and latest input indicator — Accepted after manual visual verification. [Milestone](tasks/2026-12-13-context-pan.md).
 - Recorded-session playback and Live Detail — Implemented locally. The global controls replay native observations through the Ingestor. Live follows activity IDs in either mode and Detail simulates streaming from recorded content. Awaiting manual visual acceptance and independent evaluation. [Milestone](tasks/2026-12-13-playback.md) and [rendered states and manual checks](docs/playback/README.md).
 - Activity duration — Implemented locally and awaiting evaluation. Imported Execution Detail shows the activity’s duration and its source. [Milestone](tasks/2026-12-13-duration.md) and [coverage, threshold recommendations and rendered examples](docs/ACTIVITY-DURATION.md). Color and configuration remain deferred.
+- Model response intervals — Implemented locally and ready for evaluation. Imported Execution Detail shows sampled input-to-accounting and first projected output intervals with native observation times. A provisional accounting-gap check qualifies future heatmap use. [Milestone](tasks/2026-12-13-model-timing.md) and [coverage and rendered Detail](docs/MODEL-RESPONSE-TIMING.md).
 - Deferred — Clickable related-activity navigation after correctness evaluation, filesystem monitoring, Claude reader, profile and session discovery and runtime control.
 
 ## Trying the Session walls

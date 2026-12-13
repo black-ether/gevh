@@ -1,3 +1,9 @@
+ - Outcome — Done in three local commits and ready for evaluation.
+ - What changed — Imported Execution Detail shows inferred response intervals, native observation times and timing uncertainty. [Coverage and rendered examples](../docs/MODEL-RESPONSE-TIMING.md)
+ - How — Matched all 45 private ledger rounds. Of these, 44 have intervals and 43 qualify for future heatmap use. Formatting, strict Clippy, 180 clean Windows tests and three private checks passed.
+ - Left over — The implementation uses projected outputs. This moved 41 private first-output times later by up to 14 ms. The one-second gap threshold remains provisional. Manual terminal review and other platforms are unverified.
+ - Binary size — 2,266,624 → 2,304,512 bytes on Windows, an increase of 37,888 bytes.
+
 ## Checklist
 
 - [x] Infer optional model intervals from the sampled history and correlated observations with provenance, uncertainty and separate heatmap eligibility.
@@ -9,8 +15,11 @@
 - [x] Show timing in imported Execution Detail and preserve full evidence in Metadata.
   - Where — `execution::execution_timing`, `response_metadata` and `ui::draw_detail_tab` in `src/execution.rs` and `src/ui.rs`.
   - Evidence — 15 imported and 14 Execution tests passed. The 84- and 36-column render test checks estimates, a gap warning, an accounting-only round, item bounds and full offset precision. The narrow assertion initially counted the scrollbar as timestamp text. It now ignores scrollbar cells.
-- [ ] Check all 45 private rounds and fixtures, compare identities and Context, document renders and update the milestone.
-- [ ] Run focused tests, formatting, strict Clippy and one clean local suite.
+- [x] Check all 45 private rounds and fixtures, compare identities and Context, document renders and update the milestone.
+  - Where — [Coverage and rendered Detail](../docs/MODEL-RESPONSE-TIMING.md), [semantic contract](../docs/SEMANTIC-ACTIVITY.md) and [milestone](../PLAN.md).
+  - Evidence — Matched all 45 ledger rows for accounting. Verified 86 inferred intervals and 85 eligible fallbacks across 98 rounds. Seven imports matched incremental semantic output. Comparison with `86ec337` matched Execution, all Context projections, IDs, activity durations and native timing fields.
+- [x] Run focused tests, formatting, strict Clippy and one clean local suite.
+  - Evidence — A full Git archive of `11024cf` passed formatting, strict all-target Clippy and 180 clean Windows tests. All three opt-in private checks also passed. The offline release build used `cargo build --offline --locked --release --bin gevh` for both measurements. No paid requests.
 
 ## Plan
 
