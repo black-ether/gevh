@@ -284,7 +284,7 @@ impl PtyTab {
         self.size = (cols, rows);
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
+    fn write(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -295,7 +295,7 @@ impl PtyTab {
         }
     }
 
-    pub fn scroll(&mut self, rows: isize) {
+    fn scroll(&mut self, rows: isize) {
         if let Ok(mut parser) = self.parser.lock() {
             let screen = parser.screen_mut();
             screen.set_scrollback(screen.scrollback().saturating_add_signed(rows));

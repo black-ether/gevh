@@ -1705,7 +1705,11 @@ impl App {
         let copy_chord = key.modifiers == KeyModifiers::CONTROL
             || (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
                 && !self.shortcuts.is_bound(key));
-        if had_selection && matches!(key.code, KeyCode::Char('c' | 'C')) && copy_chord {
+        if had_selection
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+            && copy_chord
+            && self.selection.as_ref().and_then(|s| s.text()).is_some()
+        {
             self.copy_selection = true;
             return;
         }
@@ -2575,6 +2579,11 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            self.drag = None;
+            self.shell_scroll_drag = None;
+            self.detail_scroll_drag = None;
+        }
         if self.child_gesture(m) {
             return;
         }
@@ -2866,9 +2875,6 @@ impl App {
         }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.drag = None;
-                self.detail_scroll_drag = None;
-                self.shell_scroll_drag = None;
                 let point = (m.column, m.row).into();
                 if let Some(&(pane, _, size)) = self
                     .hits
@@ -3050,9 +3056,11 @@ impl App {
                 match kind {
                     pane::Kind::Detail => self.prepare_detail(id).viewport.scroll_by(rows),
                     pane::Kind::Answer => self.answer_viewport(id).scroll_by(rows),
+                    // Content wheels are resolved inside PtyTab. Only the
+                    // scrollbar gutter can reach this branch.
                     pane::Kind::Shell(shell) => {
                         if let Some(tab) = self.shells.get_mut(&shell) {
-                            tab.scroll(-isize::from(rows));
+                            tab.history_wheel(m.kind);
                         }
                     }
                     pane::Kind::System => {}
@@ -4731,6 +4739,29 @@ mod viewport_tests {
         mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
         assert!(!app.follow);
         assert_eq!(app.layout.focus(), left);
+
+        // Do not trust a previous frame between changing a ratio and drawing.
+        app.follow = true;
+        app.layout.nudge(Dir::Horizontal, 0.2);
+        mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
+        assert!(app.follow);
+        let mut resized = Terminal::new(TestBackend::new(132, 42)).unwrap();
+        frame(&mut app, &mut resized);
+        let body = app
+            .hits
+            .wall_bodies
+            .iter()
+            .find(|(id, _)| *id == below)
+            .unwrap()
+            .1;
+        mouse(
+            &mut app,
+            MouseEventKind::ScrollUp,
+            body.right() - 1,
+            body.bottom() - 1,
+        );
+        assert!(!app.follow);
+        assert_eq!(app.flow.width, body.width);
     }
 
     #[test]

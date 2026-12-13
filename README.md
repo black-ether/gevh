@@ -226,7 +226,7 @@ right of **Shell** to choose a detected shell. You can also press Right to open 
 then use Up/Down and Enter. Choosing a shell opens a fresh tab and switches the pane to it.
 Choose **Custom…** to type or paste the path to an executable, such as your Python interpreter.
 Press Enter to open it or Esc to cancel.
-The wheel sends one report per event to a mouse-enabled child. With alternate screen and explicit alternate scroll it sends one cursor key. Otherwise the wheel scrolls host history by three lines. Drag the right scrollbar to review history. Paste is bracketed when the child requests it. Each tab
+See [terminal input and Windows acceptance](docs/TERMINAL.md). The wheel sends one report per event to a mouse-enabled child. With alternate screen and explicit alternate scroll it sends one cursor key. Otherwise the wheel scrolls host history by three lines. Drag the right scrollbar to review history. Paste is bracketed when the child requests it. Each tab
 keeps up to 2,000 lines of scrollback and returns to the live view when you type.
 
 Each new tab starts a shell in a PTY with the app's working directory and environment. gevh

@@ -385,6 +385,24 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 20,
             )
         };
+        // Neither chrome nor a selection override should write a single byte.
+        mouse(&mut app, ScrollUp, rect.right(), rect.y);
+        mouse(&mut app, ScrollDown, rect.x, rect.y - 1);
+        for (kind, x) in [(Down(Left), 0), (Drag(Left), 4), (Up(Left), 4)] {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: rect.x + x,
+                    row: rect.y,
+                    modifiers: KeyModifiers::SHIFT,
+                },
+                20,
+            );
+            term.draw(|f| crate::draw(f, &mut app)).unwrap();
+        }
+        assert_eq!(app.take_selection_copy(), Some("READY"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 20);
+        assert_eq!(app.take_selection_copy(), Some("READY"));
         app.layout.set_focus(other);
         mouse(&mut app, ScrollUp, rect.x + 1, rect.y);
         assert_eq!(app.layout.focus(), other);
@@ -578,7 +596,8 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         }
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.kind(), pane::Kind::Shell(id));
-        app.shells.get_mut(&id).unwrap().write(b"exit\r");
+        app.handle_paste("exit");
+        key(&mut app, KeyCode::Enter);
         until(&mut app, |a| a.shells[&id].exit.is_some());
     }
 
@@ -666,7 +685,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 let burst = "{\"kind\":\"turn_start\",\"turn_id\":1}\n".repeat(5000);
                 let start = Instant::now();
                 file.write_all(burst.as_bytes()).unwrap();
-                app.shells.get_mut(&id).unwrap().write(b"echo PTY_READY\r");
+                app.shells.get_mut(&id).unwrap().paste("echo PTY_READY\r");
                 until(&mut app, |a| {
                     a.shells[&id].screen_snapshot().lines.iter().any(|row| {
                         row.iter()
@@ -686,7 +705,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             app.shells
                 .get_mut(&id)
                 .unwrap()
-                .write(if complete { b"exit\r" } else { b"exit 7\r" });
+                .paste(if complete { "exit\r" } else { "exit 7\r" });
             until(&mut app, |a| a.managed.as_ref().unwrap().reader.is_none());
             assert_eq!(app.detail_id(detail), Some(first));
             let status = &app.managed.as_ref().unwrap().status;

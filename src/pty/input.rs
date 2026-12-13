@@ -118,11 +118,21 @@ impl PtyTab {
     pub(crate) fn paste(&mut self, text: &str) {
         self.write(&self.modes().paste(text));
     }
-    pub(crate) fn mouse(&mut self, event: Mouse, mods: KeyModifiers, x: u16, y: u16) -> bool {
-        if self.exit.is_some() {
-            return false;
+    pub(crate) fn history_wheel(&mut self, event: Mouse) {
+        match event {
+            Mouse::ScrollUp => self.scroll(3),
+            Mouse::ScrollDown => self.scroll(-3),
+            _ => {}
         }
-        let modes = self.modes();
+    }
+
+    /// True if this event belongs to the terminal, including host scrollback.
+    pub(crate) fn mouse(&mut self, event: Mouse, mods: KeyModifiers, x: u16, y: u16) -> bool {
+        let modes = if self.exit.is_some() {
+            Modes::default()
+        } else {
+            self.modes()
+        };
         if let Some(bytes) =
             modes.mouse(event, mods, x.min(self.size.0 - 1), y.min(self.size.1 - 1))
         {
@@ -130,7 +140,13 @@ impl PtyTab {
             return true;
         }
         // Never turn an unrepresentable mouse coordinate into a host wheel action.
-        modes.tracking != Tracking::None && matches!(event, Mouse::ScrollUp | Mouse::ScrollDown)
+        if matches!(event, Mouse::ScrollUp | Mouse::ScrollDown) {
+            if modes.tracking == Tracking::None {
+                self.history_wheel(event);
+            }
+            return true;
+        }
+        false
     }
 }
 /// Turns a crossterm key into the bytes a terminal would send. This is the part that makes a real

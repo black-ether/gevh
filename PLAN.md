@@ -13,7 +13,9 @@
 
 # Feature development
 
-- Native pane-aware text selection — Implemented for Shell, Detail, Feedback, and Request. Mouse release and Ctrl+C with an active selection copy through OSC 52. The configurable global quit binding applies when no selection is active. Selection is limited to the visible viewport. Terminal-native Shift+drag remains available.
+- T1 — Implemented, pending manual acceptance. [Terminal input and Windows checks](docs/TERMINAL.md) cover focus, pane hit-testing, negotiated input and the stock ConPTY limits.
+
+- Native pane-aware text selection — Implemented for Shell, Detail, Feedback, and Request. Mouse release and Ctrl+C with an active selection copy through OSC 52. A focused terminal receives Ctrl+C without a selection. Ctrl+G shows Session for workspace shortcuts. Selection is limited to the visible viewport. Shift+left drag selects terminal text when the outer terminal delivers it.
 
 # Multi-harness sessions
 
