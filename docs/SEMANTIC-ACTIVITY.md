@@ -127,7 +127,7 @@ row 2  missing email
 1 error
 ```
 
-The shell activity owns its exit code and duration. Imported Execution Detail keeps exit and first-token metrics in the header when space allows. The first line below the controls shows [qualified duration](ACTIVITY-DURATION.md) for every activity. Model observation intervals and readable native timestamps follow the duration row when applicable. Metadata preserves full source precision, clock offsets and explicit start and completion fields.
+The shell activity owns its exit code and duration. Imported Execution Detail keeps exit and first-token metrics in the header when space allows. The first line below the controls shows [qualified duration](ACTIVITY-DURATION.md), a [model response estimate](DURATION-PROFILE.md) with its UTC endpoints, or an unavailable indication. Metadata preserves full source precision, clock offsets and explicit start and completion fields.
 
 ```text
 #5 Shell command  failed  exit 1  42 ms

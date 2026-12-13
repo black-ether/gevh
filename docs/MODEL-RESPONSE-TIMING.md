@@ -4,7 +4,7 @@ The response interval runs from the latest eligible sampled input observation to
 
 The estimate uses the current snapshot’s round membership, sampling cutoff and source records. Replaced history supplies context. A fresh input observation in the active window is required. An unknown newer input, ambiguous call or accounting ownership, or reversed clocks can leave an interval unavailable. An accounting-first round can gain both intervals after its output arrives. If output timing is missing, the accounting interval may still be measurable.
 
-Heatmap eligibility is a separate check for future use. The fallback requires usable accounting and sufficiently consistent output evidence. Accounting observed more than one second after the last output produces a warning and excludes the fallback. This threshold is provisional. Late or competing output evidence can also disqualify an otherwise measurable interval.
+Heatmap eligibility is a separate check for the [Duration profile](DURATION-PROFILE.md). The fallback requires usable accounting and sufficiently consistent output evidence. Accounting observed more than one second after the last output produces a warning and excludes the fallback. This threshold is provisional. Late or competing output evidence can also disqualify an otherwise measurable interval.
 
 ## Coverage in the production implementation
 
@@ -27,7 +27,9 @@ All coverage counts agree with the accepted investigation, including 88 potentia
 | 38 | 312 | 315 | 316 | 5.425 s | 35.929 s | Excluded. Accounting followed the only output by 30.504 s |
 | 39 | 318 | 321 | 325 | 1.876 s | 45.119 s | Eligible. Long output span and a 51 ms accounting gap |
 
-## Rendered Detail examples
+## Historical Detail examples before G2
+
+See the [current rendered timing rows](DURATION-PROFILE.md) for the compact layout.
 
 Timing rows from Ratatui’s test backend use a synthetic capture. The selected model shows both intervals and the accounting delay in an 84-column pane.
 

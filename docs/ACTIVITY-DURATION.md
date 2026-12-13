@@ -4,7 +4,7 @@ Across six fixtures and one private Codex recording, **167 of 368 activities** h
 
 ## Evidence and scope
 
-`SemanticActivity::duration()` uses the current snapshot. Recorded milliseconds or a valid seconds/nanoseconds pair take precedence, including zero. Next come explicit start and completion times for the same activity. Reversed bounds fail. A single recognized script wrapper can supply an inferred fallback. The first body row below the fixed controls shows the result. Playback speed, observation intervals and text reveal do not affect it.
+`SemanticActivity::duration()` uses the current snapshot. Recorded milliseconds or a valid seconds/nanoseconds pair take precedence, including zero. Next come explicit start and completion times for the same activity. Reversed bounds fail. A single recognized script wrapper can supply an inferred fallback. The first body row shows this result when available. Model dots can otherwise show a [qualified response estimate](DURATION-PROFILE.md). Playback speed, observation intervals and text reveal do not affect it.
 
 - **Model inference.** gev recorded three request durations. A matched request start/end pair can also supply boundaries. Codex usage rows lack request boundaries. Turn totals, reasoning item times, output times and time to first token cannot establish model duration.
 - **Progress and final answers.** Codex emitted separate completed message items with millisecond bounds. The adapter previously discarded these. It joins by native ID and role in either arrival order, rejecting conflicting turns and duplicate identities. All 16 progress messages and five final answers across both Codex samples had matching evidence. This measures the message item only. User completion IDs did not match user activities.
@@ -53,7 +53,7 @@ Band counts run left to right through **0–500 ms**, **>500 ms–2 s**, **>2–
 
 Start with **500 ms, 2 s, 5 s, 15 s and 30 s**. The combined counts in those six bands are **8, 90, 34, 27, 4 and 4**. The 2 s and 5 s boundaries sit near the Codex samples’ medians and upper quartiles. The 500 ms boundary separates brief file and retrieval work. Above 15 s, only eight observations remain. Keep a single band above 30 s until longer recordings justify splitting at 60 s. Reserve a distinct unavailable state and keep recorded zero in the shortest band. No thresholds or colors are implemented.
 
-## Rendered Detail excerpts
+## Historical Detail excerpts before G2
 
 These 84-column TestBackend captures use synthetic data from `imported_exec_and_shell_keep_independent_metrics_across_resize`. The toolbar and trailing blank rows are omitted. The same test checks wrapping at 36 columns.
 

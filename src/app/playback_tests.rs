@@ -364,3 +364,45 @@ fn private_reference_walls_and_live_detail() {
     assert!(frames > 10);
     println!("{frames} private playback frames");
 }
+
+#[test]
+fn duration_colors_follow_incremental_snapshots() {
+    use crate::appearance::{HEAT, UNTIMED};
+    let mut app = load("codex.jsonl");
+    app.restore_appearance("color_profile=Duration");
+    let mut now = Instant::now();
+    app.control_at(Toggle, now);
+    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    let mut seen = [false; 3];
+    while let Some(delay) = app.playback.as_ref().unwrap().wakeup(now) {
+        now += delay;
+        app.advance_playback(now);
+        app.sel = None;
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        for &(index, r) in &app.hits.blocks {
+            let v = app
+                .snapshot()
+                .unwrap()
+                .semantic_activity(&app.wall_ids[index])
+                .unwrap();
+            let d = crate::execution::heat_duration(&v);
+            let expected = app.session_colors.thresholds.color(d);
+            let cell = &buf[(r.x + (r.width - 1) / 2, r.y + (r.height - 1) / 2)];
+            if let crate::session::semantic::Content::Model(m) = v.content {
+                assert_eq!(cell.fg, expected);
+                if m.response_timing.is_some_and(|t| t.heatmap_eligible()) {
+                    assert!(HEAT.contains(&expected));
+                    seen[0] = true;
+                }
+            } else {
+                assert_eq!(cell.bg, expected);
+                seen[if expected == UNTIMED { 1 } else { 2 }] = true;
+            }
+        }
+        if seen.iter().all(|x| *x) {
+            break;
+        }
+    }
+    assert_eq!(seen, [true; 3]);
+}

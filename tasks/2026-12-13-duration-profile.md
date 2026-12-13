@@ -1,6 +1,13 @@
+- Outcome — Done locally in three commits. Ready for manual visual acceptance.
+- What changed — F12 → Session → 8 switches between Rounds and Duration. Detail leads with color-matched timing. [Rendered comparison](../docs/duration-profile.svg) and [configuration](../docs/DURATION-PROFILE.md).
+- How — Reused semantic timing and eligibility. Formatting, strict Clippy, 183 clean Windows tests and three private checks passed.
+- Left over — Manual terminal review and other platforms remain unverified. I kept the Detail timing color in both profiles. Unrelated edits were preserved. No paid requests.
+- Binary size — 2,304,512 → 2,306,048 bytes on Windows with cargo build --release --bin gevh.
+
 # Duration profile
 
 Agent: Codex
+Completed: 2026-12-13T19:10:49+08:00
 Started: 2026-12-13T19:00:36+08:00
 
 ## Plan
@@ -15,7 +22,10 @@ Started: 2026-12-13T19:00:36+08:00
 - [x] G2 compact timing, endpoints, uncertainty and Metadata
   - Where: src/execution.rs and src/ui.rs
   - Evidence: 15 imported_ and 13 execution::tests passed. Updated one old assertion to check the missing-sample reason in Metadata.
-- [ ] G3 rendered examples, private checks and regression suite
+- [x] G3 rendered examples, private checks and regression suite
+  - Where: src/app/playback_tests.rs, docs/DURATION-PROFILE.md and docs/duration-profile.svg
+  - Evidence: Captured all 171 cells after increasing the test viewport from five to seven rows. Matched the colors of dots 1, 7, 27, 38 and 39 to Detail and checked the UTC endpoints against the rollout. The comparison includes a recorded shell and inferred wrapper.
+  - Clean export of d74ac95 plus the playback regression passed cargo fmt --all -- --check, cargo clippy --offline --locked --all-targets --quiet -- -D warnings, cargo test --offline --locked --lib --quiet -- --ignored (3 private), then cargo test --offline --locked --all-targets --quiet (180 library and 3 main, including controls, Metadata, Follow, Live and pins).
 
 ## Original prompt
 

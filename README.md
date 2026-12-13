@@ -281,6 +281,8 @@ What it costs and what it does not do:
 
 Execution and the demo wrap left to right. In Context, hold the middle mouse button and drag to pan, or use `Shift+Left` and `Shift+Right` to move three occurrences. Round numbers stay fixed horizontally. A count with `→` in the [token footer](docs/context-wall/README.md#input-token-references) marks the latest recorded input whose dot is beyond the right edge. Use `t` or the Session toolbar to change brick size. Execution and Context remember their sizes independently in `appearance.conf`.
 
+For imported Execution, use F12 → Session → 8 to switch between Rounds and Duration. See [color thresholds and rendered examples](docs/DURATION-PROFILE.md).
+
 | size | block | gutter | notes |
 |---|---|---|---|
 | `1x1` Micro | 1 cell × 1 row | none | wide glyphs fall back to their text equivalents |
