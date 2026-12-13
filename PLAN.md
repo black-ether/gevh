@@ -32,7 +32,7 @@
 - Duration profile and compact Execution timing — Accepted after the [terminal rendering correction](tasks/archive/2026-12-13-duration-terminal.md). [Rendered comparison and settings](docs/DURATION-PROFILE.md) · [Milestone](tasks/archive/2026-12-13-duration-profile.md)
 - Timing fallback, selection continuity and session progress — Accepted after manual verification. [Milestone](tasks/archive/2026-12-13-timing-selection-progress.md) · [Rendered examples and checks](docs/DURATION-PROFILE.md#manual-acceptance)
 - Collapsible playback timeline and seeking — Accepted for recorded sessions. The full-width timeline previews elapsed time during a drag and installs the corresponding Ingestor snapshot on release. [Milestone](tasks/archive/2026-12-13-playback-timeline.md) · [Rendered examples, measurements and checks](docs/playback/README.md#rendered-examples)
-- Managed gev — Implemented locally, awaiting manual acceptance. [Task](tasks/2026-12-13-managed-gev.md) and [launch and lifecycle](docs/SESSION-IMPORT.md#managed-gev).
+- Managed gev — Accepted. [Task](tasks/archive/2026-12-13-managed-gev.md) and [launch and lifecycle](docs/SESSION-IMPORT.md#managed-gev).
 - Deferred — Clickable related-activity navigation after correctness evaluation, general recording discovery, Claude reader, profile and session discovery and runtime control.
 
 ## Trying the Session walls

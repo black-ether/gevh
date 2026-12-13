@@ -32,7 +32,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/bsp.rs` — pane tree, focus/neighbors, split/close/resize geometry, divider rectangles, and tree preferences. `Horizontal` divides width (side by side); `Vertical` divides height (stacked). Ratio belongs to the first child; reserve one divider cell and give the remaining space to the children without gaps.
 
-`src/pty.rs` — `portable-pty` child lifecycle, background output reader, synchronized `vt100` parser, screen snapshots, input, scrollback, resize, and terminal replies. Handles ConPTY cursor-report requests; dropping a tab kills and waits for its child.
+`src/pty.rs` — `portable-pty` child lifecycle, background output reader, synchronized `vt100` parser, screen snapshots, input, scrollback, resize, and terminal replies. Assigns child-only GEVH_PANE_ID and private gev logging roots when unconfigured. Handles ConPTY cursor-report requests; dropping a tab kills and waits for its child.
 
 `src/shell.rs` — launching-shell detection through parent processes, installed-shell discovery, labels, and fallback executable selection. PTY creation uses this module; Bash starts in interactive login mode.
 
@@ -46,7 +46,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/session/` — public headless ingestion. `mod.rs` frames bytes and provides open snapshots and finalized imports. `gev.rs` and `codex.rs` reduce records into the shared model and projections in `model.rs`. Codex pairs message completion evidence with message activities by native ID and role. `semantic::SemanticActivity::duration` qualifies recorded, timestamp-derived and wrapper timing. Library tests replay `tests/fixtures/`.
 
-`src/app/managed.rs` binds the --gev launch root, PTY ShellId and reader lifetime. The gev adapter resolves only that root’s direct session directory.
+`src/app/managed.rs` owns the live binding (PTY ShellId, harness, native ID, explicit path and reader lifecycle). The gev adapter resolves only that root’s direct session directory.
 
 `src/session/live.rs` polls one resolved file on a worker. Append batches go through Ingestor, with sidecar readiness delegated to gev. Only the latest changed snapshot waits for the UI.
 

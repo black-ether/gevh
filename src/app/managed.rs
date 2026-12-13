@@ -11,29 +11,50 @@ use portable_pty::CommandBuilder;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub(crate) struct Managed {
     shell: ShellId,
     pub(super) reader: Option<Reader>,
+    harness: &'static str,
+    native_id: Option<String>,
+    path: Option<PathBuf>,
     draining: bool,
+    next_scan: Instant,
     pub(crate) status: String,
     start: Instant,
     pub(crate) seconds: u64,
 }
 
-fn launch_root() -> io::Result<PathBuf> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("gevh-{}-{stamp}", std::process::id()));
-    let builder = &mut std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    builder.create(&root)?;
-    Ok(root)
+impl Managed {
+    fn waiting(shell: ShellId, harness: &'static str) -> Self {
+        Self {
+            shell,
+            harness,
+            native_id: None,
+            path: None,
+            reader: None,
+            draining: false,
+            next_scan: Instant::now(),
+            status: "Waiting for recording".into(),
+            start: Instant::now(),
+            seconds: 0,
+        }
+    }
+
+    // Explicit registration needs no directory resolver.
+    fn attach(&mut self, path: PathBuf) -> io::Result<()> {
+        if self.path.is_some() {
+            return Err(io::Error::other("already attached"));
+        }
+        let source = path.clone();
+        self.reader = Some(Reader::start(self.harness, move || {
+            Ok(Some(source.clone()))
+        })?);
+        self.path = Some(path);
+        Ok(())
+    }
 }
 
 impl App {
@@ -54,17 +75,19 @@ impl App {
         if !path.is_file() {
             return Err(io::Error::other("expected an existing file for gev open"));
         }
-        let root = launch_root()?;
+
         let mut command = CommandBuilder::new(if cfg!(windows) { "gev.exe" } else { "gev" });
         command.arg("open");
         command.arg(std::path::absolute(path)?);
-        command.env("GEV_AI_LOG_DIR", &root);
+        let root = crate::pty::pane_environment(&mut command)?.ok_or_else(|| {
+            io::Error::other("existing gev logging configuration prevents private attachment")
+        })?;
         self.attach_gev(command, root)
     }
 
     fn attach_gev(&mut self, command: CommandBuilder, root: PathBuf) -> io::Result<()> {
         let mut tab = PtyTab::spawn_command(100, 30, Path::new("gev"), command)?;
-        let reader = Reader::start("gev", move || gev::recording(&root))?;
+        tab.recording_root = Some(root);
         let pane = self
             .layout
             .split(self.layout.focus(), Dir::Vertical, 0.4)
@@ -73,14 +96,7 @@ impl App {
         let shell = self.insert_shell(tab);
         self.set_kind_in(pane, pane::Kind::Shell(shell));
         self.layout.set_focus(pane);
-        self.managed = Some(Managed {
-            shell,
-            reader: Some(reader),
-            draining: false,
-            status: "Waiting for recording".into(),
-            start: Instant::now(),
-            seconds: 0,
-        });
+        self.managed = Some(Managed::waiting(shell, "gev"));
         Ok(())
     }
 
@@ -88,6 +104,23 @@ impl App {
         let Some(m) = &mut self.managed else {
             return false;
         };
+        if m.path.is_none() && m.status == "Waiting for recording" && Instant::now() >= m.next_scan
+        {
+            m.next_scan = Instant::now() + Duration::from_millis(250);
+            let result = match self.shells.get_mut(&m.shell) {
+                Some(tab) => match gev::recording(tab.recording_root.as_ref().unwrap()) {
+                    Ok(Some(path)) => m.attach(path),
+                    Ok(None) if !tab.exited() => return false,
+                    Ok(None) => Err(io::Error::other("exited without recording")),
+                    Err(e) => Err(e),
+                },
+                None => Err(io::Error::other("pane closed")),
+            };
+            if let Err(e) = result {
+                m.status = format!("Recording error · {e}");
+                return true;
+            }
+        }
         let Some(reader) = &m.reader else {
             return false;
         };
@@ -133,6 +166,7 @@ impl App {
                 return true;
             }
         };
+        m.native_id.clone_from(&session.session_id);
         self.imported = Some(session);
         self.sync_wall();
         true
@@ -164,7 +198,7 @@ mod tests {
         for complete in [true, false] {
             let mut app = App::from_session(Default::default());
             app.open_prompt_workspace();
-            let root = launch_root().unwrap();
+            let root = crate::pty::launch_root().unwrap();
             let dir = root.join("child");
             #[cfg(windows)]
             let cmd = {
@@ -290,7 +324,8 @@ mod tests {
                 thread::sleep(Duration::from_millis(30));
                 app.tick();
                 let m = app.managed.as_ref().unwrap();
-                if m.reader.is_none() || (monitor && m.status == "Monitoring") {
+                if (m.path.is_some() && m.reader.is_none()) || (monitor && m.status == "Monitoring")
+                {
                     break;
                 }
             }

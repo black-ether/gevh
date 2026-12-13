@@ -37,7 +37,66 @@ impl vt100::Callbacks for TerminalReplies {
     }
 }
 
+use std::{
+    io,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) fn launch_root() -> io::Result<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("gevh-{}-{stamp}", std::process::id()));
+    let builder = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    builder.create(&root)?;
+    Ok(root)
+}
+
+// Mirror gev-ai paths::config_dir_with. Avoid injecting an environment
+// override when ai.toml may already specify a destination.
+fn configured(cmd: &CommandBuilder) -> bool {
+    let get = |key: &str| cmd.get_env(key).filter(|v| !v.is_empty());
+    if get("GEV_AI_LOG_DIR").is_some() {
+        return true;
+    }
+    let dir = get("GEV_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+        get("HOME")
+            .or_else(|| get("USERPROFILE"))
+            .map(PathBuf::from)
+            .or_else(|| {
+                let mut home = get("HOMEDRIVE")?.to_owned();
+                home.push(get("HOMEPATH")?);
+                Some(home.into())
+            })
+            .map(|h| h.join(".config/gev"))
+    });
+    let Some(dir) = dir else { return false };
+    match std::fs::read_to_string(dir.join("ai.toml")) {
+        Ok(text) => text.lines().any(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#')
+                && (line.contains("log_dir") || line.starts_with('"') && line.contains('\\'))
+        }),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+pub(crate) fn pane_environment(cmd: &mut CommandBuilder) -> io::Result<Option<PathBuf>> {
+    let root = launch_root()?;
+    cmd.env("GEVH_PANE_ID", root.file_name().unwrap());
+    if configured(cmd) {
+        return Ok(None);
+    }
+    cmd.env("GEV_AI_LOG_DIR", &root);
+    Ok(Some(root))
+}
+
 pub struct PtyTab {
+    pub(crate) recording_root: Option<PathBuf>,
     pub(crate) owner: Option<crate::bsp::PaneId>,
     /// Title shown in the tab bar, e.g. `sh`.
     pub title: String,
@@ -59,7 +118,11 @@ impl PtyTab {
     }
 
     pub fn spawn(cols: u16, rows: u16, shell: &std::path::Path) -> std::io::Result<Self> {
-        Self::spawn_command(cols, rows, shell, CommandBuilder::new(shell))
+        let mut command = CommandBuilder::new(shell);
+        let root = pane_environment(&mut command)?;
+        let mut tab = Self::spawn_command(cols, rows, shell, command)?;
+        tab.recording_root = root;
+        Ok(tab)
     }
 
     pub(crate) fn spawn_command(
@@ -150,6 +213,7 @@ impl PtyTab {
 
         Ok(Self {
             owner: None,
+            recording_root: None,
             title,
             parser,
             writer,
@@ -376,5 +440,29 @@ mod tests {
         assert!(parser.callbacks().bytes.is_empty());
         parser.process(b"n\x1b[1;80Hx\x1b[6n");
         assert_eq!(parser.callbacks().bytes, b"\x1b[3;4R\x1b[1;80R");
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+    #[test]
+    fn isolated_and_preserves_destinations() {
+        let home = launch_root().unwrap();
+        let mut command = CommandBuilder::new("shell");
+        command.env_remove("GEV_AI_LOG_DIR");
+        command.env("GEV_CONFIG_DIR", &home);
+        let mut other = command.clone();
+        let a = pane_environment(&mut command).unwrap().unwrap();
+        let b = pane_environment(&mut other).unwrap().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(command.get_env("GEVH_PANE_ID"), a.file_name());
+        assert_eq!(command.get_env("GEV_AI_LOG_DIR"), Some(a.as_os_str()));
+        assert!(pane_environment(&mut command).unwrap().is_none());
+        assert_eq!(command.get_env("GEV_AI_LOG_DIR"), Some(a.as_os_str()));
+        other.env_remove("GEV_AI_LOG_DIR");
+        std::fs::write(home.join("ai.toml"), "log_dir = 'custom'").unwrap();
+        assert!(pane_environment(&mut other).unwrap().is_none());
+        assert!(other.get_env("GEV_AI_LOG_DIR").is_none());
     }
 }
