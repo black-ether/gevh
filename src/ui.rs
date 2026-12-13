@@ -651,8 +651,14 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     if area.height == 0 || area.width == 0 {
         return;
     }
+    let reflow = app.flow.size != app.size || !app.hits.wall_bodies.iter().any(|(_, r)| *r == area);
     app.refresh_layout(area.width);
     let window_h = app.wall_window_h(area.height);
+    // Keep a visible selection on screen through reflow, without undoing
+    // a manual pan away from it or disengaging Follow.
+    if reflow && !app.follow && app.hits.blocks.iter().any(|(i, _)| Some(*i) == app.sel) {
+        app.ensure_visible(window_h);
+    }
     let scroll = app.scroll_rows(window_h);
     hits.wall_scroll = scroll;
     hits.wall_max_scroll = app.max_scroll(window_h);
@@ -674,103 +680,100 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
             Style::new().fg(palette.muted),
         );
     }
-    for block in app.flow.visible(scroll, window_h) {
-        let (ev_idx, bx, bw) = (block.ev, block.x, block.w);
-        let top = area.y + (block.y - scroll) as u16;
+    let pitch = usize::from(app.size.pitch());
+    let left = app.left_column();
+    let margin = app.flow.margin;
+    let first = scroll / pitch;
+    let height = usize::from(window_h).div_ceil(pitch);
+    for n in first..first + height {
+        let y = n * pitch;
+        let top = area.y + (y - scroll) as u16;
         let bottom = top.saturating_add(tile_h).min(area.bottom());
-        let vis = Rect::new(area.x + bx, top, bw, bottom.saturating_sub(top)).intersection(area);
-        if vis.width == 0 || vis.height == 0 {
-            continue;
+        let row = app.flow.visible(y, 1);
+        if row.is_empty() {
+            break;
         }
-        hits.blocks.push((
-            ev_idx,
-            Rect::new(area.x + bx, top, bw, bottom.saturating_sub(top)),
-        ));
-        if let Some(session) = &app.imported {
-            let tile = if app.in_context {
-                let (n, row) = app.context.locate(ev_idx);
-                let round = row.round(session);
-                let margin = app.context.margin(area.width, app.size.dims().0);
-                if bx == margin {
-                    let continuation = row.start != ev_idx;
-                    let mark = if continuation {
-                        "↳"
-                    } else if round.gaps.is_empty() {
-                        " "
+        if app.in_context {
+            // Short rounds can be completely off screen. Keep their numbers.
+            let digits = usize::from(margin.saturating_sub(1));
+            let ink = if is_light(bg) {
+                palette.background
+            } else {
+                palette.accent
+            };
+            buf.set_stringn(
+                area.x,
+                top,
+                format!("{:0digits$}", n + 1),
+                margin.into(),
+                Style::new().fg(ink),
+            );
+        }
+        for block in row.iter().skip(left).take(app.flow.per_row.into()) {
+            let ev_idx = block.ev;
+            let x = area.x + margin + (block.x - left * app.size.stride()) as u16;
+            let vis = Rect::new(x, top, block.w, bottom - top);
+            hits.blocks.push((ev_idx, vis));
+            if let Some(session) = &app.imported {
+                let tile = if app.in_context {
+                    let row = &app.context.rows[n];
+                    let round = row.round(session);
+                    if let Some(input) = app.context.input(session, ev_idx) {
+                        WallTile {
+                            group: input.origin,
+                            brick: Some(crate::execution::input_brick(input.item)),
+                            evidence: Some(input.item.evidence),
+                            status: Status::Unknown,
+                            expensive: false,
+                        }
                     } else {
-                        "!"
-                    };
-                    let digits = usize::from(margin.saturating_sub(2).max(2));
-                    let ink = if is_light(bg) {
-                        palette.background
-                    } else if continuation {
-                        palette.muted
-                    } else {
-                        palette.accent
-                    };
-                    buf.set_stringn(
-                        area.x,
-                        top,
-                        format!("{:0digits$}{mark}", n + 1),
-                        margin.into(),
-                        Style::new().fg(ink),
-                    );
-                }
-                if let Some(input) = app.context.input(session, ev_idx) {
-                    WallTile {
-                        group: input.origin,
-                        brick: Some(crate::execution::input_brick(input.item)),
-                        evidence: Some(input.item.evidence),
-                        status: Status::Unknown,
-                        expensive: false,
+                        WallTile {
+                            group: Some(n),
+                            brick: None,
+                            evidence: None,
+                            status: crate::session::semantic::status(row.model(session)).into(),
+                            expensive: round
+                                .usage
+                                .as_ref()
+                                .and_then(|u| crate::session::semantic::tokens(u).total)
+                                .is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS),
+                        }
                     }
                 } else {
+                    let view = session.semantic_activity(&app.wall_ids[ev_idx]).unwrap();
                     WallTile {
-                        group: Some(n),
-                        brick: None,
+                        group: Some(app.wall_groups[ev_idx]),
+                        brick: crate::execution::brick(&view.content),
                         evidence: None,
-                        status: crate::session::semantic::status(row.model(session)).into(),
-                        expensive: round
-                            .usage
-                            .as_ref()
-                            .and_then(|u| crate::session::semantic::tokens(u).total)
-                            .is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS),
-                    }
-                }
-            } else {
-                let view = session.semantic_activity(&app.wall_ids[ev_idx]).unwrap();
-                WallTile {
-                    group: Some(app.wall_groups[ev_idx]),
-                    brick: crate::execution::brick(&view.content),
-                    evidence: None,
-                    status: view.status.into(),
-                    expensive: matches!(&view.content, crate::session::semantic::Content::Model(m)
+                        status: view.status.into(),
+                        expensive: matches!(&view.content, crate::session::semantic::Content::Model(m)
                         if m.usage.as_ref().and_then(|u| u.total).is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS)),
-                }
-            };
-            draw_execution_tile(buf, app, &palette, vis, ev_idx, tile, bg);
-            continue;
+                    }
+                };
+                draw_execution_tile(buf, app, &palette, vis, ev_idx, tile, bg);
+                continue;
+            }
+            let ev = &app.session.events[ev_idx];
+            draw_tile(
+                buf,
+                ev.io,
+                ev.status_at(now),
+                vis,
+                sel == Some(ev_idx),
+                current == Some(ev_idx),
+                app.size,
+                glyphs,
+                animate,
+                now,
+                &app.tile_glyph(ev),
+                ev.tokens > crate::data::EXPENSIVE_TOKENS,
+                palette.accent,
+                app.session_colors.selection.color(),
+                bg,
+                app.session_colors.brick(ev.kind, ev.io),
+                app.brick_weight,
+            );
         }
-        let ev = &app.session.events[ev_idx];
-        draw_tile(
-            buf,
-            ev.io,
-            ev.status_at(now),
-            vis,
-            sel == Some(ev_idx),
-            current == Some(ev_idx),
-            app.size,
-            glyphs,
-            animate,
-            now,
-            &app.tile_glyph(ev),
-            ev.tokens > crate::data::EXPENSIVE_TOKENS,
-            palette.accent,
-            app.session_colors.selection.color(),
-            bg,
-            app.session_colors.brick(ev.kind, ev.io),
-            app.brick_weight,
-        );
     }
 }
 
@@ -818,7 +821,14 @@ fn draw_execution_tile(
         if tile.expensive {
             style = style.add_modifier(Modifier::RAPID_BLINK | Modifier::UNDERLINED);
         }
-        buf[(x, y)].set_symbol("●").set_style(style.fg(ink));
+        // At one cell combine the boundary and its outcome in one circle.
+        let dot = match (rect.width, status) {
+            (1, Status::Failed) => "⊗",
+            (1, Status::Cancelled) => "⊘",
+            (1, Status::Incomplete) => "◌",
+            _ => "●",
+        };
+        buf[(x, y)].set_symbol(dot).set_style(style.fg(ink));
         // Keep the boundary visible even when the request failed or was cancelled.
         let mark = match status {
             Status::Failed => "✗",
@@ -837,10 +847,9 @@ fn draw_execution_tile(
     let glyph = match status {
         _ if tile.evidence == Some(Evidence::Unavailable) => "×".into(),
         Status::Failed | Status::Cancelled | Status::Incomplete => {
-            app.status_glyph(status, 0).to_owned()
+            app.status_glyph(status, 0).into()
         }
-        _ if app.glyphs == Glyphs::Text => kind.glyph().to_string(),
-        _ => kind.emoji().to_string(),
+        _ => app.kind_glyph(kind, kind.glyph()),
     };
     let width = (glyph.width() as u16).min(rect.width);
     let x = rect.x + (rect.width - width) / 2;
@@ -857,6 +866,13 @@ fn draw_execution_tile(
     } {
         if x + width < rect.right() {
             buf[(rect.right() - 1, y)].set_symbol(mark).set_fg(ink);
+        } else {
+            let modifier = if tile.evidence == Some(Evidence::Inferred) {
+                Modifier::ITALIC
+            } else {
+                Modifier::UNDERLINED
+            };
+            buf[(x, y)].set_style(Style::new().add_modifier(modifier));
         }
     }
     // Apply the fill last, including the continuation cell of wide glyphs.
@@ -915,7 +931,7 @@ fn draw_tile(
     // block itself: the live one goes to full-contrast ink, the selected one takes an accent tint.
     // The live node is the one block that flips to near-white, so it is findable in a glance at
     // any size. (At the large size it also gets the gutter ring.)
-    let compact_live = is_current && size == Size::Small && !emoji;
+    let compact_live = is_current && size != Size::Large && !emoji;
     if compact_live {
         fill = brick_color.map_or(Color::Rgb(248, 250, 255), |color| {
             tint(color, Color::Rgb(255, 255, 255), 0.3)
@@ -928,7 +944,7 @@ fn draw_tile(
         } else {
             tint(fill, highlight, 0.85)
         };
-    } else if selected && (!emoji || brick_color.is_some()) {
+    } else if selected && (!emoji || brick_color.is_some() || size == Size::Micro) {
         fill = tint(fill, accent, 0.45);
     }
     buf.set_style(rect, Style::new().bg(fill));
@@ -1313,40 +1329,74 @@ fn draw_pane(
         }
         x += w + u16::from(view != Some(Kind::Wall) || inner.width >= 12);
     }
-    if kind_is_wall && app.imported.is_some() {
-        // Keep tab hit rectangles intact, even with many open shell tabs.
+    if kind_is_wall {
+        // Use the existing border when tabs occupy the toolbar.
         let free = inner.right().saturating_sub(x);
-        let y = if free >= 5 { inner.y } else { area.y };
+        let imported = app.imported.is_some();
+        let needed = if imported { 11 } else { 5 };
+        let y = if free >= needed { inner.y } else { area.y };
         let room = if y == inner.y { free } else { inner.width };
-        let (left, right) = match room {
-            19.. => ("Execution", "Context"),
-            10.. => ("Exec", "Ctx"),
-            _ => ("E", "C"),
-        };
-        let width = (left.len() + right.len() + 3) as u16;
-        let button = Rect::new(inner.right() - width, y, width, 1);
-        let active = Style::new()
-            .fg(if light_pane {
-                palette.background
-            } else {
-                palette.accent
-            })
-            .bold()
-            .underlined();
-        let inactive = Style::new().fg(if light_pane {
-            border_fg
+        let ink = if light_pane {
+            palette.background
         } else {
-            palette.border
-        });
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(left, if app.in_context { inactive } else { active }),
-                Span::styled(" / ", inactive),
-                Span::styled(right, if app.in_context { active } else { inactive }),
-            ])),
-            button,
-        );
-        hits.mode_buttons.push((id, button));
+            palette.accent
+        };
+        let (w, h, _) = app.size.dims();
+        let label = if room >= needed + 2 {
+            format!("− {w}×{h} +")
+        } else {
+            format!("−{w}×{h}+")
+        };
+        let width = label.width() as u16;
+        let start = inner.right() - width;
+        f.buffer_mut()
+            .set_stringn(start, y, label, width.into(), Style::new().fg(ink).bold());
+        for (x, size) in [
+            (start, app.size.smaller()),
+            (inner.right() - 1, app.size.larger()),
+        ] {
+            if let Some(size) = size {
+                hits.size_buttons.push((id, Rect::new(x, y, 1, 1), size));
+            } else {
+                f.buffer_mut()[(x, y)].set_fg(palette.muted);
+            }
+        }
+        if imported {
+            let (right_edge, y, room) = if room >= needed {
+                (start - 1, y, room - width - 1)
+            } else {
+                (inner.right(), area.bottom() - 1, inner.width)
+            };
+            let (left, right) = match room {
+                19.. => ("Execution", "Context"),
+                10.. => ("Exec", "Ctx"),
+                _ => ("E", "C"),
+            };
+            let width = (left.len() + right.len() + 3) as u16;
+            let button = Rect::new(right_edge - width, y, width, 1);
+            let active = Style::new()
+                .fg(if light_pane {
+                    palette.background
+                } else {
+                    palette.accent
+                })
+                .bold()
+                .underlined();
+            let inactive = Style::new().fg(if light_pane {
+                border_fg
+            } else {
+                palette.border
+            });
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(left, if app.in_context { inactive } else { active }),
+                    Span::styled(" / ", inactive),
+                    Span::styled(right, if app.in_context { active } else { inactive }),
+                ])),
+                button,
+            );
+            hits.mode_buttons.push((id, button));
+        }
     }
     let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
     if focused {
@@ -2223,6 +2273,21 @@ mod tests {
             }
             previous = cells;
         }
+        for size in Size::ALL {
+            app.size = size;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            for (i, micro, suffix) in [(3, "⊗", "✗"), (4, "⊘", "⊘")] {
+                let r = app.hits.blocks[i].1;
+                let x = r.x + (r.width - 1) / 2;
+                let buf = terminal.backend().buffer();
+                if size == Size::Micro {
+                    assert_eq!(buf[(x, r.y)].symbol(), micro);
+                } else {
+                    assert_eq!(buf[(x, r.y)].symbol(), "●");
+                    assert_eq!(buf[(x + 1, r.y)].symbol(), suffix);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2265,7 +2330,8 @@ mod tests {
         let mut app = App::from_session(session);
         let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
         app.restore_appearance("selection=Green\ninput=Lavender\n");
-        for (size, glyphs) in [(Size::Small, Glyphs::Text), (Size::Large, Glyphs::Emoji)] {
+        for size in Size::ALL {
+            let glyphs = Glyphs::Emoji;
             app.size = size;
             app.glyphs = glyphs;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -2276,7 +2342,7 @@ mod tests {
                 for x in rect.left()..rect.right() {
                     let c = &buf[(x, y)];
                     assert_eq!(c.bg, bg);
-                    if (x, y) == (rect.x + 1, rect.y) {
+                    if (x, y) == (rect.x + (rect.width - 1) / 2, rect.y) {
                         assert_eq!(c.symbol(), "●");
                         assert_eq!(Some(c.fg), app.session_colors.selection.color());
                         assert!(c.modifier.contains(Modifier::UNDERLINED));
@@ -2289,7 +2355,7 @@ mod tests {
             let dot = app.hits.blocks[2].1;
             assert_eq!(
                 buf[(retrieval.x, retrieval.y)].bg,
-                buf[(dot.x + 1, dot.y)].fg
+                buf[(dot.x + (dot.width - 1) / 2, dot.y)].fg
             );
         }
     }

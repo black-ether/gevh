@@ -26,7 +26,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/context.rs` — [Context wall](docs/context-wall/README.md) row ranges point into the shared `Round.inputs` arrays. The index tracks history membership and compaction lines. `App::sync_wall` installs both indexes with the snapshot. `ui::draw_wall_area` looks up visible slots and reuses the Execution palette and dot renderer. For the selected input, `Session::semantic_input` and `execution::input_detail` reuse message and tool formatting. Fixture and interaction tests live in `src/context/tests.rs`.
 
-`src/layout.rs` — tile sizes and cached geometry (`Flow`), visible-slice lookup and row navigation. Execution and the demo use a single grid. Context uses a number column and one wrapping grid per round. Width, count, glyph mode, size, mode switches or changed round lengths invalidate geometry. Vertical offsets use `usize` until clipped to the terminal.
+`src/layout.rs` — four tile sizes and cached geometry (`Flow`), visible-slice lookup and row navigation. Execution and the demo use a single grid. Context uses a fixed number column and one unwrapped row per round. Horizontal scrolling is measured in occurrences. Width, count, glyph mode, size, mode switches or changed round lengths invalidate geometry. Both axes use `usize` until clipped to the terminal.
 
 `src/bsp.rs` — pane tree, focus/neighbors, split/close/resize geometry, divider rectangles, and tree preferences. `Horizontal` divides width (side by side); `Vertical` divides height (stacked). Ratio belongs to the first child; reserve one divider cell and give the remaining space to the children without gaps.
 

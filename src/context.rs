@@ -62,7 +62,7 @@ impl Context {
 
     pub fn margin(&self, width: u16, tile: u16) -> u16 {
         let digits = self.rows.len().max(10).ilog10() as u16 + 1;
-        (digits + 2).min(width.saturating_sub(tile))
+        (digits + 1).min(width.saturating_sub(tile))
     }
 
     pub fn locate(&self, slot: usize) -> (usize, &Row) {

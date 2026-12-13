@@ -107,7 +107,7 @@ fn origin_uses_observation_and_compaction_instead_of_text_identity() {
     assert_eq!(fill(7), p.interval(1, Tone::Input));
     assert_eq!(fill(14), p.interval(2, Tone::Output));
     assert_eq!(fill(17), p.interval(3, Tone::Input));
-    assert!(screen.to_string().contains("04!"));
+    assert!(screen.to_string().contains("04 "));
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent(
 }
 
 #[test]
-fn wrapped_selection_scroll_follow_and_pin_are_independent() {
+fn selection_scroll_follow_and_pin_are_independent() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.open_prompt_workspace();
     let frame = |a: &mut App| render(a, 120, 26);
@@ -215,20 +215,24 @@ fn wrapped_selection_scroll_follow_and_pin_are_independent() {
     toggle(&mut app);
     frame(&mut app);
     assert_eq!((app.sel, app.scroll), context);
-    for size in [Size::Small, Size::Large] {
+    for size in Size::ALL {
         app.size = size;
         render(&mut app, 48, 16);
         key(&mut app, KeyCode::End);
         let screen = render(&mut app, 48, 16);
         assert!(
-            screen.to_string().contains("42↳"),
+            screen.to_string().contains("42 "),
             "{:?} {:?} {} {}",
             app.kind(),
             size,
             app.scroll,
             screen
         );
-        assert_eq!(app.hits.blocks.last().unwrap().0, app.arrived - 1);
+        assert_eq!(
+            app.hits.blocks.last().unwrap().1.y,
+            app.hits.wall.y
+                + ((app.hits.wall.height + size.dims().2) / size.pitch() - 1) * size.pitch()
+        );
         assert!(app
             .hits
             .blocks
@@ -239,12 +243,13 @@ fn wrapped_selection_scroll_follow_and_pin_are_independent() {
 }
 
 #[test]
-fn long_context_has_no_sixteen_bit_slot_or_height_limit() {
+fn long_context_has_no_sixteen_bit_slot_or_width_limit() {
     let mut flow = crate::layout::Flow::default();
-    flow.recompute_rows(70002, 8, Size::Large, 1, 4, [70000, 2]);
-    assert_eq!(flow.rows, 210006);
-    assert_eq!(flow.neighbour(70000, -1), Some(69999));
-    assert_eq!(flow.visible(210003, 3)[0].ev, 70001);
+    flow.recompute_rows(70002, 8, Size::Large, 1, Some(4), [70000, 2]);
+    assert_eq!(flow.rows, 6);
+    assert_eq!(flow.block(69999).unwrap().x, 349995);
+    assert_eq!(flow.neighbour(70000, -1), Some(0));
+    assert_eq!(flow.visible(3, 3)[0].ev, 70000);
 }
 
 #[test]
@@ -322,12 +327,13 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
 }
 
 #[test]
-fn every_wrapped_slot_is_selectable_at_both_sizes() {
+fn every_unwrapped_slot_is_selectable_at_all_sizes() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.toggle_wall();
-    for size in [Size::Small, Size::Large] {
+    for size in Size::ALL {
         app.size = size;
         app.sel = Some(0);
+        app.left = 0;
         app.scroll = 0;
         render(&mut app, 40, 12);
         let first = app.flow.blocks.as_ptr();
@@ -338,6 +344,11 @@ fn every_wrapped_slot_is_selectable_at_both_sizes() {
             assert_eq!(app.sel, Some(i));
             let top = app.scroll_rows(app.hits.wall.height);
             let b = app.flow.block(i).unwrap();
+            let column = b.x / size.stride();
+            assert!(
+                (app.left_column()..app.left_column() + usize::from(app.flow.per_row))
+                    .contains(&column)
+            );
             assert!(
                 b.y >= top
                     && b.y + usize::from(size.tile_h()) <= top + usize::from(app.hits.wall.height)
@@ -346,7 +357,10 @@ fn every_wrapped_slot_is_selectable_at_both_sizes() {
         let screen = render(&mut app, 40, 12);
         assert_eq!(first, app.flow.blocks.as_ptr());
         let r = app.hits.blocks.last().unwrap().1;
-        assert_eq!(screen.buffer()[(r.x + 1, r.y)].symbol(), "●");
+        assert_eq!(
+            screen.buffer()[(r.x + (r.width - 1) / 2, r.y)].symbol(),
+            "●"
+        );
         app.sel = None;
         click(&mut app, r);
         assert_eq!(app.sel, Some(app.arrived - 1));
@@ -362,5 +376,210 @@ fn every_wrapped_slot_is_selectable_at_both_sizes() {
         );
         assert!(app.scroll < before);
         assert_eq!(app.sel, Some(app.arrived - 1));
+    }
+}
+
+#[test]
+fn toolbar_cycle_and_preferences_are_mode_local() {
+    let mut app = App::from_session(load("codex.jsonl"));
+    app.restore_appearance("theme=Forest\ncontext_size=invalid\n");
+    assert_eq!(app.size, Size::Small);
+    for context in [false, true] {
+        assert_eq!(app.in_context, context);
+        for size in [Size::Small, Size::Large, Size::Micro, Size::Compact] {
+            let screen = render(&mut app, 40, 12);
+            assert_eq!(app.size, size);
+            assert!(screen.to_string().contains(&size.label().replace('x', "×")));
+            key(&mut app, KeyCode::Char('t'));
+        }
+        let target = if context { Size::Large } else { Size::Compact };
+        render(&mut app, 40, 12);
+        let rect = app
+            .hits
+            .size_buttons
+            .iter()
+            .find(|(_, _, s)| *s == target)
+            .unwrap()
+            .1;
+        click(&mut app, rect);
+        assert_eq!(app.size, target);
+        if !context {
+            toggle(&mut app);
+        }
+    }
+    let prefs = app.appearance_preferences();
+    toggle(&mut app);
+    assert_eq!(app.appearance_preferences(), prefs);
+    let mut reopened = App::from_session(load("codex.jsonl"));
+    reopened.restore_appearance(&prefs);
+    assert_eq!(reopened.theme.label(), "Forest");
+    assert_eq!(reopened.size, Size::Compact);
+    reopened.toggle_wall();
+    assert_eq!(reopened.size, Size::Large);
+}
+
+#[test]
+fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
+    let mut app = App::from_session(load("codex.jsonl"));
+    app.toggle_wall();
+    for size in Size::ALL {
+        app.size = size;
+        app.left = 0;
+        app.sel = Some(0);
+        app.scroll = 0;
+        render(&mut app, 40, 16);
+        let wall = app.hits.wall;
+        let pan = |app: &mut App, kind, modifiers| {
+            app.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: wall.x + 5,
+                    row: wall.y,
+                    modifiers,
+                },
+                wall.height,
+            )
+        };
+        for _ in 0..4 {
+            pan(&mut app, MouseEventKind::ScrollRight, KeyModifiers::NONE);
+        }
+        let frame = render(&mut app, 40, 16);
+        assert_eq!(app.left_column(), 12);
+        assert_eq!(app.sel, Some(0));
+        assert!(frame.to_string().contains("01 ") && frame.to_string().contains("02 "));
+        assert!(!app
+            .hits
+            .blocks
+            .iter()
+            .any(|(i, _)| *i <= app.context.rows[0].dot));
+        pan(&mut app, MouseEventKind::ScrollUp, KeyModifiers::SHIFT);
+        assert_eq!(app.left_column(), 9);
+        render(&mut app, 50, 18);
+        toggle(&mut app);
+        render(&mut app, 50, 18);
+        assert_eq!(app.left_column(), 0);
+        toggle(&mut app);
+        render(&mut app, 40, 16);
+        assert_eq!(app.left_column(), 9);
+        key(&mut app, KeyCode::Right);
+        assert_eq!(app.left_column(), 1);
+        assert_eq!(app.sel, Some(1));
+        let frame = render(&mut app, 40, 16);
+        let (i, r) = app.hits.blocks[0];
+        assert_eq!((i, r.x), (1, wall.x + 3));
+        assert_eq!(
+            frame.buffer()[(r.x, r.y)].bg,
+            app.session_colors.execution_selection()
+        );
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.sel, Some(app.context.rows[1].start + 1));
+    }
+}
+
+#[test]
+fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
+    let mut app = App::from_session(load("codex.jsonl"));
+    app.open_prompt_workspace();
+    app.glyphs = crate::Glyphs::Emoji;
+    for context in [false, true] {
+        if context {
+            app.toggle_wall();
+        }
+        app.sel = Some(1);
+        app.follow = false;
+        app.scroll = 0;
+        render(&mut app, 128, 26);
+        let panes = app.hits.pane_rects.clone();
+        let (pane, button) = app.hits.detail_pin_buttons[0];
+        click(&mut app, button);
+        let frame = render(&mut app, 128, 26);
+        let pinned = app.details[&pane].pinned.clone().unwrap();
+        let detail = panes.iter().find(|(id, _)| *id == pane).unwrap().1;
+        for size in Size::ALL {
+            app.size = size;
+            let screen = render(&mut app, 128, 26);
+            assert_eq!(app.hits.pane_rects, panes);
+            for y in detail.y + 2..detail.bottom() - 1 {
+                for x in detail.x + 1..detail.right() - 1 {
+                    assert_eq!(screen.buffer()[(x, y)], frame.buffer()[(x, y)]);
+                }
+            }
+            for (i, r) in app.hits.blocks.clone() {
+                assert_eq!(r.width, size.dims().0);
+                let glyph = screen.buffer()[(r.x + (r.width - 1) / 2, r.y)].symbol();
+                if size == Size::Micro {
+                    assert_eq!(unicode_width::UnicodeWidthStr::width(glyph), 1);
+                    assert_ne!(glyph, " ");
+                }
+                click(&mut app, Rect::new(r.right() - 1, r.bottom() - 1, 1, 1));
+                assert_eq!(app.sel, Some(i));
+            }
+            assert_eq!(app.details[&pane].pinned.as_ref(), Some(&pinned));
+            app.pointer = None;
+            app.layout.set_focus(0);
+            key(&mut app, KeyCode::End);
+            render(&mut app, 128, 26);
+            assert!(app.follow);
+            assert_eq!(app.hits.wall_scroll, app.hits.wall_max_scroll);
+            key(&mut app, KeyCode::Home);
+            app.sel = Some(1);
+            render(&mut app, 128, 26);
+        }
+        click(&mut app, button);
+        assert!(app.details[&pane].pinned.is_none());
+    }
+}
+
+#[test]
+fn round_numbers_expand_past_ninety_nine() {
+    let mut reader =
+        session::Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for id in 1..=101 {
+        let row = serde_json::json!({"type":"token_usage_record","payload":{"response_id":id.to_string(),"usage":{}}});
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let mut app = App::from_session(reader.finish());
+    app.toggle_wall();
+    app.size = Size::Micro;
+    render(&mut app, 40, 12);
+    key(&mut app, KeyCode::End);
+    let frame = render(&mut app, 40, 12).to_string();
+    for n in ["099 ●", "100 ●", "101 ●"] {
+        assert!(frame.contains(n), "{frame}");
+    }
+}
+
+#[test]
+fn demo_emoji_zoom_keeps_shell_grid_and_fits_each_glyph() {
+    let mut app = App::new();
+    app.restart_session(crate::Mode::Stress);
+    app.glyphs = crate::Glyphs::Emoji;
+    app.split_focused(crate::Dir::Horizontal);
+    render(&mut app, 120, 24);
+    let dimensions = |app: &App| {
+        let screen = app.shells.values().next().unwrap().screen_snapshot();
+        (screen.lines.len(), screen.lines[0].len())
+    };
+    let initial = dimensions(&app);
+    let panes = app.hits.pane_rects.clone();
+    for size in Size::ALL {
+        app.size = size;
+        let screen = render(&mut app, 120, 24);
+        assert_eq!(app.hits.pane_rects, panes);
+        assert_eq!(dimensions(&app), initial);
+        let mut fallback = false;
+        for &(i, r) in &app.hits.blocks {
+            let event = &app.session.events[i];
+            let symbol = app.tile_glyph(event);
+            let width = unicode_width::UnicodeWidthStr::width(symbol.as_str()) as u16;
+            assert!((1..=r.width).contains(&width));
+            assert_eq!(
+                screen.buffer()[(r.x + (r.width - width) / 2, r.y)].symbol(),
+                symbol
+            );
+            fallback |= symbol == event.glyph.to_string()
+                && unicode_width::UnicodeWidthChar::width(event.kind.emoji()) == Some(2);
+        }
+        assert_eq!(fallback, size == Size::Micro);
     }
 }

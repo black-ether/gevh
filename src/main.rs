@@ -306,6 +306,7 @@ where
     // host terminal and makes the hardware cursor appear to stutter. Same rule the idle wall
     // already followed, applied to the whole loop.
     let mut dirty = true;
+    let mut saved_appearance = preferences.map(|_| app.appearance_preferences());
     let mut saved_layout = layout_preferences.map(|_| app.layout_preferences());
     while !app.quit {
         let now = Instant::now();
@@ -371,19 +372,12 @@ where
             let h = app.hits.wall.height.max(1);
             match ev {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
-                    let before = app.settings_open.then(|| app.appearance_preferences());
                     let shortcuts_before = shortcut_preferences
                         .filter(|_| {
                             app.settings_open && app.settings_page == SettingsPage::Shortcuts
                         })
                         .map(|path| (path, app.shortcuts.preferences()));
                     app.handle_key(k, h);
-                    if let (Some(before), Some(path)) = (before, preferences) {
-                        let after = app.appearance_preferences();
-                        if before != after {
-                            let _ = save_preferences(path, &after);
-                        }
-                    }
                     if let Some((path, before)) = shortcuts_before {
                         let after = app.shortcuts.preferences();
                         if before != after {
@@ -410,6 +404,14 @@ where
                     dirty = true;
                 }
                 _ => {}
+            }
+            if let (true, Some(path), Some(saved)) =
+                (check_layout, preferences, &mut saved_appearance)
+            {
+                let current = app.appearance_preferences();
+                if current != *saved && save_preferences(path, &current).is_ok() {
+                    *saved = current;
+                }
             }
             if let (true, Some(path), Some(saved)) =
                 (check_layout, layout_preferences, &mut saved_layout)

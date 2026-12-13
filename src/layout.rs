@@ -1,13 +1,7 @@
-//! Flow layout: uniform blocks, left to right, wrapping by width. Pure geometry, no drawing.
-//!
-//! Execution and demo use one continuous grid. Context reserves a number column
-//! and starts a fresh grid for each round. Only screen coordinates are u16.
+//! Execution and demo wrap continuously. Context reserves a fixed number
+//! column and scrolls whole occurrences in one unwrapped row per round.
 
-/// Block size, in cells.
-///
-/// One row is the floor: a cell is the smallest thing a terminal can paint, and a glyph needs a
-/// cell of its own. So `Small` is 2x1 — roughly square on screen, where cells are about twice as
-/// tall as they are wide — and `Large` is the earlier 4x2 board with a gutter for the ring.
+/// Block size in terminal cells. Small (3×1) centres a narrow glyph exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Size {
     /// 3 cells wide, 1 row tall, no gutter: about as dense as a labelled block can get while
@@ -16,6 +10,8 @@ pub enum Size {
     Small,
     /// 4 cells wide, 2 rows tall, 1-cell gutter: square blocks, reads as a board.
     Large,
+    Compact,
+    Micro,
 }
 
 impl Size {
@@ -24,6 +20,8 @@ impl Size {
         match self {
             Size::Small => (3, 1, 0),
             Size::Large => (4, 2, 1),
+            Size::Compact => (2, 1, 0),
+            Size::Micro => (1, 1, 0),
         }
     }
 
@@ -41,14 +39,38 @@ impl Size {
         match self {
             Size::Small => "3x1",
             Size::Large => "4x2",
+            Size::Compact => "2x1",
+            Size::Micro => "1x1",
+        }
+    }
+
+    pub const ALL: [Self; 4] = [Self::Micro, Self::Compact, Self::Small, Self::Large];
+
+    pub fn larger(self) -> Option<Self> {
+        match self {
+            Self::Micro => Some(Self::Compact),
+            Self::Compact => Some(Self::Small),
+            Self::Small => Some(Self::Large),
+            Self::Large => None,
+        }
+    }
+
+    pub fn smaller(self) -> Option<Self> {
+        match self {
+            Self::Large => Some(Self::Small),
+            Self::Small => Some(Self::Compact),
+            Self::Compact => Some(Self::Micro),
+            Self::Micro => None,
         }
     }
 
     pub fn next(self) -> Self {
-        match self {
-            Size::Small => Size::Large,
-            Size::Large => Size::Small,
-        }
+        self.larger().unwrap_or(Self::Micro)
+    }
+
+    pub fn stride(self) -> usize {
+        let (w, _, gap) = self.dims();
+        usize::from(w + gap)
     }
 }
 
@@ -56,7 +78,7 @@ impl Size {
 pub struct Block {
     /// Slot in the active wall.
     pub ev: usize,
-    pub x: u16,
+    pub x: usize,
     pub y: usize,
     pub w: u16,
 }
@@ -73,21 +95,23 @@ pub struct Flow {
     pub rows: usize,
     /// Blocks per row at the current width.
     pub per_row: u16,
+    pub margin: u16,
+    pub longest: usize,
 }
 
 impl Flow {
     pub fn recompute(&mut self, count: usize, width: u16, size: Size, glyphs: u8) {
-        self.recompute_rows(count, width, size, glyphs, 0, [count]);
+        self.recompute_rows(count, width, size, glyphs, None, [count]);
     }
 
-    // A logical row may wrap. The next row always starts at the left margin.
+    // A number column identifies Context rows. Only the continuous grid wraps.
     pub fn recompute_rows(
         &mut self,
         count: usize,
         width: u16,
         size: Size,
         glyphs: u8,
-        margin: u16,
+        margin: Option<u16>,
         lengths: impl IntoIterator<Item = usize>,
     ) {
         self.width = width;
@@ -96,27 +120,35 @@ impl Flow {
         self.count = count;
         self.blocks.clear();
         self.per_row = 0;
+        self.margin = margin.unwrap_or_default();
+        self.longest = 0;
         if width == 0 || count == 0 {
             self.rows = 0;
             return;
         }
         let (tile_w, _, gap) = size.dims();
         let pitch = tile_w + gap;
-        let available = width - margin;
+        let available = width - self.margin;
         let per_row = ((usize::from(available) + usize::from(gap)) / usize::from(pitch)).max(1);
         self.per_row = per_row as u16;
         self.blocks.reserve(count);
         let mut y = 0;
         for length in lengths {
+            self.longest = self.longest.max(length);
+            let columns = if margin.is_some() {
+                length.max(1)
+            } else {
+                per_row
+            };
             for i in 0..length {
                 self.blocks.push(Block {
                     ev: self.blocks.len(),
-                    x: margin + (i % per_row) as u16 * pitch,
-                    y: y + i / per_row * usize::from(size.pitch()),
+                    x: (i % columns) * usize::from(pitch),
+                    y: y + i / columns * usize::from(size.pitch()),
                     w: tile_w.min(available),
                 });
             }
-            y += length.div_ceil(per_row) * usize::from(size.pitch());
+            y += length.div_ceil(columns) * usize::from(size.pitch());
         }
         self.rows = y;
     }
@@ -144,14 +176,9 @@ impl Flow {
         } else {
             cur.y.checked_sub(pitch)?
         };
-        let candidates = self.visible(y, 1).iter();
-        let cur_center = cur.x + cur.w / 2;
-        candidates
-            .min_by_key(|b| {
-                let overlap = b.x < cur.x + cur.w && cur.x < b.x + b.w;
-                let c = b.x + b.w / 2;
-                (u8::from(!overlap), c.abs_diff(cur_center) as u32)
-            })
+        let row = self.visible(y, 1);
+        row.get(cur.x / self.size.stride())
+            .or_else(|| row.last())
             .map(|b| b.ev)
     }
 }
@@ -168,12 +195,12 @@ mod tests {
 
     #[test]
     fn blocks_flow_left_to_right_and_wrap() {
-        for size in [Size::Small, Size::Large] {
+        for size in Size::ALL {
             let f = flow(500, 80, size);
             assert_eq!(f.blocks.len(), 500);
             for pair in f.blocks.windows(2) {
                 let (a, b) = (&pair[0], &pair[1]);
-                assert!(a.x + a.w <= 80, "block overflows the width");
+                assert!(a.x + usize::from(a.w) <= 80, "block overflows the width");
                 if b.y == a.y {
                     assert!(b.x > a.x, "block order must be left to right");
                 } else {
@@ -186,7 +213,7 @@ mod tests {
 
     #[test]
     fn every_block_is_the_same_size() {
-        for size in [Size::Small, Size::Large] {
+        for size in Size::ALL {
             let f = flow(500, 100, size);
             assert!(f.blocks.iter().all(|b| b.w == size.dims().0));
         }

@@ -75,6 +75,7 @@ pub struct HitRects {
     pub layout_button: Option<Rect>,
     pub layout_menu: Option<(Rect, usize)>,
     pub wall: Rect,
+    pub(crate) size_buttons: Vec<(crate::bsp::PaneId, Rect, Size)>,
     pub(crate) mode_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub wall_scroll: usize,
     pub wall_max_scroll: usize,
@@ -338,7 +339,9 @@ pub struct App {
     other_wall: Option<SavedWall>,
     pub mode: Mode,
     pub glyphs: Glyphs,
-    /// Block size, cycled with `t`: 3x1 compact (default) or 4x2 board.
+    /// Size follows the active mode. Context scrolls in whole occurrences.
+    other_size: Size,
+    pub(crate) left: usize,
     pub size: Size,
     pub animate: bool,
     /// Simulated session clock.
@@ -438,7 +441,9 @@ impl App {
             other_wall: None,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
-            size: crate::layout::Size::Small,
+            size: Size::default(),
+            other_size: Size::default(),
+            left: 0,
             animate: true,
             clock_ms: 0,
             arrived: 0,
@@ -577,6 +582,7 @@ impl App {
         };
         let previous = self.other_wall.replace(saved);
         self.in_context = !self.in_context;
+        std::mem::swap(&mut self.size, &mut self.other_size);
         self.hits.blocks.clear();
         self.arrived = if self.in_context {
             self.context.count
@@ -830,7 +836,12 @@ impl App {
     /// Glyph string for the status column. Text mode uses fixed-width ASCII/box glyphs;
     /// emoji mode deliberately uses double-width emoji so width bugs show up in real terminals.
     pub fn status_glyph(&self, st: Status, spin: usize) -> &'static str {
-        match (self.glyphs, st) {
+        let glyphs = if self.size == Size::Micro {
+            Glyphs::Text
+        } else {
+            self.glyphs
+        };
+        match (glyphs, st) {
             (_, Status::Incomplete) => "…",
             (_, Status::Unknown) => "?",
             (Glyphs::Text, Status::Running) => SPINNER_TEXT[spin % SPINNER_TEXT.len()],
@@ -844,24 +855,29 @@ impl App {
         }
     }
 
+    pub(crate) fn kind_glyph(&self, kind: data::Kind, text: char) -> String {
+        use unicode_width::UnicodeWidthChar;
+        if self.glyphs == Glyphs::Emoji
+            && kind
+                .emoji()
+                .width()
+                .is_some_and(|w| w <= self.size.dims().0.into())
+        {
+            kind.emoji().to_string()
+        } else {
+            text.to_string()
+        }
+    }
+
     pub fn tile_glyph(&self, ev: &Event) -> String {
         let st = ev.status_at(self.clock_ms);
-        if st == Status::Running && !matches!(ev.kind, data::Kind::Context | data::Kind::Question) {
-            let spin = (self.clock_ms / 90) as usize;
-            return self.status_glyph(st, spin).to_string();
+        if st == Status::Failed
+            || (st == Status::Running
+                && !matches!(ev.kind, data::Kind::Context | data::Kind::Question))
+        {
+            return self.status_glyph(st, (self.clock_ms / 90) as usize).into();
         }
-        if st == Status::Failed {
-            return if self.glyphs == Glyphs::Text {
-                "✗".into()
-            } else {
-                "❌".into()
-            };
-        }
-        if self.glyphs == Glyphs::Text {
-            ev.glyph.to_string()
-        } else {
-            ev.kind.emoji().to_string()
-        }
+        self.kind_glyph(ev.kind, ev.glyph)
     }
 
     pub fn refresh_layout(&mut self, width: u16) {
@@ -884,7 +900,7 @@ impl App {
                 width,
                 self.size,
                 glyphs,
-                self.context.margin(width, self.size.dims().0),
+                Some(self.context.margin(width, self.size.dims().0)),
                 self.context.rows.iter().map(|r| r.dot + 1 - r.start),
             );
         } else {
@@ -904,15 +920,14 @@ impl App {
     }
 
     pub fn max_scroll(&self, viewport_h: u16) -> usize {
-        let max = self.flow.rows.saturating_sub(viewport_h.into());
         // Snap to whole rows so blocks are never clipped in half at the top edge.
         let pitch = usize::from(self.size.pitch());
-        if self.in_context && viewport_h > 0 {
+        if viewport_h > 0 {
             // Show the last tile even when the viewport ends partway through a pitch.
             let visible = (usize::from(viewport_h) + usize::from(self.size.dims().2)) / pitch;
             return self.flow.rows.saturating_sub(visible.max(1) * pitch);
         }
-        max - max % pitch
+        self.flow.rows
     }
 
     fn clamp_scroll(&mut self, viewport_h: u16) {
@@ -1207,12 +1222,17 @@ impl App {
 
     pub fn appearance_preferences(&self) -> String {
         let colors = &self.session_colors;
+        let (execution, context) = if self.in_context {
+            (self.other_size, self.size)
+        } else {
+            (self.size, self.other_size)
+        };
         format!(
-            "top={}\nbottom={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\n",
+            "top={}\nbottom={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_shortcut_hints,
             self.theme.label(), self.brick_weight.label(), colors.background.label(),
             colors.input.label(), colors.output.label(), colors.request.label(),
-            colors.answer.label(), colors.selection.label(),
+            colors.answer.label(), colors.selection.label(), execution.label(), context.label(),
         )
     }
 
@@ -1222,6 +1242,16 @@ impl App {
         let colors = &mut self.session_colors;
         for (key, value) in saved.lines().filter_map(|line| line.split_once('=')) {
             let (choice, palette) = match key {
+                "execution_size" | "context_size" => {
+                    if let Some(size) = Size::ALL.into_iter().find(|s| s.label() == value) {
+                        if self.in_context == (key == "context_size") {
+                            self.size = size;
+                        } else {
+                            self.other_size = size;
+                        }
+                    }
+                    continue;
+                }
                 "top" => {
                     self.show_top_bar = value.parse().unwrap_or(self.show_top_bar);
                     continue;
@@ -1754,12 +1784,9 @@ impl App {
                     Glyphs::Text => Glyphs::Emoji,
                     Glyphs::Emoji => Glyphs::Text,
                 };
-                self.flow.width = 0; // re-flow: emoji tiles are wider
             }
             KeyCode::Char('t') => {
-                // Cycle block size: this is the "how small can it go" control.
                 self.size = self.size.next();
-                self.flow.width = 0; // just a re-layout; simulated time is untouched
             }
             KeyCode::Char('s') => {
                 let next = match self.mode {
@@ -2106,17 +2133,33 @@ impl App {
         self.ensure_visible(viewport_h);
     }
 
-    fn ensure_visible(&mut self, viewport_h: u16) {
+    pub(crate) fn left_column(&self) -> usize {
+        if self.in_context {
+            self.left
+                .min(self.flow.longest.saturating_sub(self.flow.per_row.into()))
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn ensure_visible(&mut self, viewport_h: u16) {
         let Some(ev) = self.sel else { return };
         let Some(b) = self.flow.block(ev) else { return };
-        if b.y < self.scroll {
+        if self.in_context {
+            let column = b.x / self.size.stride();
+            let last_offset = usize::from(self.flow.per_row.saturating_sub(1));
+            let left = self.left_column();
+            if column < left || column > left + last_offset {
+                self.left = left.clamp(column.saturating_sub(last_offset), column);
+            }
+        }
+        let top = self.scroll_rows(viewport_h);
+        if b.y < top {
             self.scroll = b.y;
             self.follow = false;
-        } else if b.y + usize::from(self.size.tile_h()) > self.scroll + usize::from(viewport_h) {
+        } else if b.y + usize::from(self.size.tile_h()) > top + usize::from(viewport_h) {
             self.scroll = (b.y + usize::from(self.size.tile_h())).saturating_sub(viewport_h.into());
-            if self.in_context {
-                self.scroll = self.scroll.next_multiple_of(self.size.pitch().into());
-            }
+            self.scroll = self.scroll.next_multiple_of(self.size.pitch().into());
             self.follow = self.follow && self.scroll >= self.max_scroll(viewport_h);
         }
         self.clamp_scroll(viewport_h);
@@ -2313,11 +2356,45 @@ impl App {
             return;
         }
         self.pointer = Some((m.column, m.row));
+        if self.in_context {
+            let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+            let step = match m.kind {
+                MouseEventKind::ScrollLeft => -3,
+                MouseEventKind::ScrollRight => 3,
+                MouseEventKind::ScrollUp if shift => -3,
+                MouseEventKind::ScrollDown if shift => 3,
+                _ => 0,
+            };
+            if step != 0 {
+                if let Some(&(pane, _)) = self
+                    .hits
+                    .wall_bodies
+                    .iter()
+                    .find(|(_, r)| r.contains((m.column, m.row).into()))
+                {
+                    self.session_input_geometry(pane, viewport_h);
+                    self.left = self.left_column().saturating_add_signed(step);
+                    self.left = self.left_column();
+                    return;
+                }
+            }
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.detail_scroll_drag = None;
                 self.shell_scroll_drag = None;
                 let point = (m.column, m.row).into();
+                if let Some(&(pane, _, size)) = self
+                    .hits
+                    .size_buttons
+                    .iter()
+                    .find(|(_, r, _)| r.contains(point))
+                {
+                    self.layout.set_focus(pane);
+                    self.pointer = None;
+                    self.size = size;
+                    return;
+                }
                 if let Some(&(pane, _)) = self
                     .hits
                     .mode_buttons
@@ -2687,6 +2764,11 @@ impl App {
     fn over_tab_bar(&self, m: MouseEvent) -> bool {
         let position = (m.column, m.row).into();
         self.hits.tabs.iter().any(|(_, _, r)| r.contains(position))
+            || self
+                .hits
+                .size_buttons
+                .iter()
+                .any(|(_, r, _)| r.contains(position))
             || self
                 .hits
                 .mode_buttons
