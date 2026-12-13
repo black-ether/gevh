@@ -27,7 +27,7 @@ pub struct Occurrence {
     pub reference: Option<String>,
 }
 
-#[derive(Serialize, Default)]
+#[derive(Clone, Serialize, Default)]
 pub struct Round {
     pub response_id: Option<String>,
     pub inputs: Vec<Occurrence>,
@@ -38,7 +38,7 @@ pub struct Round {
     pub window: Option<String>,
 }
 
-#[derive(Serialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, PartialEq, Debug)]
 pub enum Kind {
     Instruction,
     User,
@@ -52,7 +52,7 @@ pub enum Kind {
     Child,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub enum Link {
     Parent { parent: String, evidence: Evidence },
     RequestedBy(String),
@@ -60,7 +60,7 @@ pub enum Link {
     ReplacesWindow(String),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Observation {
     pub line: usize,
     pub ordinal: Option<u64>,
@@ -70,7 +70,7 @@ pub struct Observation {
     pub native: BTreeMap<String, Value>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Activity {
     pub id: String,
     pub turn: Option<String>,
@@ -96,7 +96,7 @@ impl Activity {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Session {
     pub source: String,
     pub session_id: Option<String>,

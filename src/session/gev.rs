@@ -27,6 +27,21 @@ pub(super) fn sidecar(path: &Path, p: &Value) -> Option<Vec<u8>> {
     payload(path, p[field].as_str()?)
 }
 
+pub(super) fn pending(path: &Path, row: &Value) -> bool {
+    let field = match row["kind"].as_str() {
+        Some("request_start" | "retrieval") => "payload",
+        Some("request_end") => "response",
+        _ => return false,
+    };
+    row[field].is_string()
+        && sidecar(path, row).is_none_or(|bytes| {
+            row["sha256"]
+                .as_str()
+                .is_some_and(|hash| digest(&bytes) != hash)
+                || (row["kind"] != "retrieval" && serde_json::from_slice::<Value>(&bytes).is_err())
+        })
+}
+
 pub fn read(
     s: &mut Session,
     path: &Path,

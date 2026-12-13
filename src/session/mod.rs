@@ -1,5 +1,6 @@
 mod codex;
-mod gev;
+pub(crate) mod gev;
+pub mod live;
 mod model;
 pub(crate) mod playback;
 pub mod semantic;
@@ -102,22 +103,34 @@ impl Ingestor {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        self.feed(bytes, false);
+    }
+
+    // Leave an unavailable record in the existing tail until its sidecar is ready.
+    fn feed(&mut self, bytes: &[u8], defer: bool) -> usize {
+        let mut consumed = 0;
         for chunk in bytes.split_inclusive(|b| *b == b'\n') {
             if let Some(line) = chunk.strip_suffix(b"\n") {
                 self.tail.extend_from_slice(line);
-                self.record();
+                if !self.record(defer) {
+                    return consumed + line.len();
+                }
             } else {
                 self.tail.extend_from_slice(chunk);
             }
+            consumed += chunk.len();
         }
+        consumed
     }
 
-    fn record(&mut self) {
-        self.line += 1;
-        let n = self.line;
+    fn record(&mut self, defer: bool) -> bool {
+        let n = self.line + 1;
         let s = &mut self.session;
         match serde_json::from_slice::<Value>(&self.tail) {
             Ok(row) if row.is_object() => {
+                if defer && self.codex.is_none() && gev::pending(&self.path, &row) {
+                    return false;
+                }
                 match &mut self.codex {
                     None => gev::read(s, &self.path, self.sidecars.as_deref(), n, &row),
                     Some(state) => state.read(s, n, &row),
@@ -129,6 +142,8 @@ impl Ingestor {
             _ => s.diagnostics.push((n, "malformed record".into())),
         }
         self.tail.clear();
+        self.line = n;
+        true
     }
 
     pub fn snapshot(&self) -> &Session {
@@ -137,7 +152,7 @@ impl Ingestor {
 
     pub fn finish(mut self) -> Session {
         if !self.tail.is_empty() {
-            self.record()
+            self.record(false);
         }
         if let Some(mut state) = self.codex {
             state.finish(&mut self.session)
