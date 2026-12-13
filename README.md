@@ -280,7 +280,7 @@ What it costs and what it does not do:
 
 ## Block shape
 
-Execution and the demo wrap left to right. Context scrolls horizontally with a fixed round number. Use `t` or the Session toolbar to change brick size. Execution and Context remember their sizes independently in `appearance.conf`.
+Execution and the demo wrap left to right. In Context, hold the middle mouse button and drag to pan, or use `Shift+Left` and `Shift+Right` to move three occurrences. Round numbers stay fixed horizontally. A count with `→` in the [token footer](docs/context-wall/README.md#input-token-references) marks the latest recorded input whose dot is beyond the right edge. Use `t` or the Session toolbar to change brick size. Execution and Context remember their sizes independently in `appearance.conf`.
 
 | size | block | gutter | notes |
 |---|---|---|---|

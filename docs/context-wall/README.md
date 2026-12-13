@@ -2,7 +2,15 @@
 
 Open an imported Session and click **Execution / Context** in its toolbar. The active mode is underlined. On small panes the labels shorten to **Exec / Ctx** or **E / C**. Execution opens first. Use **−** and **+** to step through Micro (1×1), Compact (2×1), Small (3×1, default) and Large (4×2 with a one-cell gutter). **t** cycles to the next larger size and wraps to Micro. The two modes save their sizes separately in `appearance.conf`. Selection and scrolling are independent for this launch.
 
-Click a brick or dot, or use **←** and **→** to step through positions. **j** and **k** move between rows. In Context each row is a single round. Pan by three occurrences with the horizontal wheel or **Shift+wheel**. Arrow navigation brings the selected position into view. Shorter rounds can scroll entirely past the left edge while their numbers stay in place. Scroll vertically with the wheel, Page Up, Page Down, Home or End. **Enter** opens Detail. In Detail, **Enter** toggles Metadata and **p** pins or resumes following. A pin stays on its original round and input when the wall changes.
+Click a brick or dot, or use **←** and **→** to step through positions. **j** and **k** move between rounds. **Enter** opens Detail. In Detail, **Enter** toggles Metadata and **p** pins or resumes following. A pin stays on its original round and input when the wall changes.
+
+## Panning
+
+Hold the **middle mouse button** inside the Context grid and drag in any direction. The bricks follow the pointer in whole columns and rows, stopping at the content edges. Release to stop. Round numbers stay fixed horizontally, even when a short round scrolls entirely out of view.
+
+**Shift+←** and **Shift+→** move the viewport three occurrences at a time, like the horizontal wheel or **Shift+wheel**. Scroll vertically with the wheel, Page Up, Page Down, Home or End. **End** resumes following the bottom. Panning leaves the selected occurrence and Detail unchanged. Moving to another occurrence brings it into view.
+
+The terminal must forward middle-button presses, motion and releases. If it uses the middle button for paste or reserves Shift+wheel, use the keyboard controls.
 
 ## Reading a row
 
@@ -17,11 +25,24 @@ The **Input tok refs** axis samples up to four model rounds. Each **↑** aligns
 
 Horizontal distance counts ordered occurrences. Their token lengths vary. A reference describes the whole request, so there is no per-brick token value or interpolation between arrows. A shorter context after compaction can have more tokens than a longer one. Zero appears as **0**. Rounds lacking recorded input usage are skipped, even when total usage is known.
 
-The newest round with recorded input usage gets first priority. Each further sample uses the endpoint farthest from its nearest existing sample. Ties and repeated lengths favor the newest eligible round. Labels can move to the left of their arrow near an edge. Off-screen or overlapping labels drop out. The legend shortens as space permits, down to **In**. A pane only tall enough for one brick gives that brick priority.
+The newest round with recorded input usage gets first priority. If its dot is beyond the right edge, the count stays at the end of the footer with **→**. As soon as the dot enters the viewport, **↑** replaces **→** and aligns with the dot. A dot off the left edge has no indicator.
+
+Each further sample uses the endpoint farthest from its nearest existing sample. Ties and repeated lengths favor the newest eligible round. Labels can move to the left of their arrow near an edge. Secondary labels drop out if off screen or overlapping. In a narrow pane the legend shortens or disappears to leave room for the count. A pane only tall enough for one brick gives that brick priority.
+
+### Manual check
+
+Open the [Codex fixture](../../tests/fixtures/codex.jsonl) at 72 × 20 and select Context at Small. With the first brick selected, drag nine cells left and three rows up. Round 04 should move to the top. The two footer lines below show the same axis before and after the drag.
+
+```text
+Input tok refs              ↑21.1k                             57.4k →
+Input tok refs     ↑21.1k                                      57.4k →
+```
+
+Release and move the mouse. The view should stay put. Press **→** to reveal the next input in round 01. At Micro, widen the Session to 160 columns and look for **↑57.4k**. Narrow it again or zoom the terminal font until the dot moves past the right edge. Only **57.4k →** should remain for that round.
 
 ## Density comparisons
 
-The eight frames below use the same [Codex fixture](../../tests/fixtures/codex.jsonl), 120 × 26 terminal, Slate theme, bold text, green selection and hidden shortcut hints. Each Context frame selects round 03, input 11. Execution selects activity 8. These are Ratatui test-backend renders with 10 × 20 pixel cells. Terminal fonts can vary.
+These density frames predate the right-edge indicator. They use the same [Codex fixture](../../tests/fixtures/codex.jsonl), 120 × 26 terminal, Slate theme, bold text, green selection and hidden shortcut hints. Each Context frame selects round 03, input 11. Execution selects activity 8. These are Ratatui test-backend renders with 10 × 20 pixel cells. Terminal fonts can vary.
 
 | Size | Context | Execution |
 |---|---|---|

@@ -1,3 +1,9 @@
+- Outcome — Done locally and ready for [manual visual acceptance](../docs/context-wall/README.md#manual-check).
+- What changed — Middle drag and Shift+Left/Right pan Context without moving the selection. The newest recorded input count stays at the right edge until its dot appears.
+- How — G1 `24b2c39` and G2 `b2fe679` passed formatting, strict Clippy and all 154 clean Windows tests. ConPTY confirmed middle press, drag, release and resize.
+- Left over — Physical mouse bindings and font zoom need manual review. Narrow panes prioritize the count over the legend. Unrelated edits remain uncommitted.
+- Binary size — 2,191,360 → 2,193,408 bytes on Windows.
+
 ## Plan and requirements
 
 - [x] Pan the Context wall with middle drag and Shift+Left or Shift+Right
@@ -6,11 +12,14 @@
 - [x] Keep the latest recorded input count visible beyond the right edge
   - Where — `src/ui.rs`, `draw_input_references`, reserves the right edge for the first existing sample only when its dot is beyond the visible columns. A narrow pane can omit the legend. Sampling and ingestion are unchanged.
   - Evidence — Both transition and collision tests reproduced the missing count before implementation. All 22 Context tests passed, covering all densities, pan, resize, compaction, left clipping, zero, total-only and missing usage after snapshot updates. The narrow split test initially allocated eight cells. Adjusting its split ratio verified both representations in seven cells.
-- [ ] Document Context panning and verify the token footer on Windows
-  - Check Windows ConPTY, formatting, strict Clippy and a clean full test run. Preserve unrelated edits.
+- [x] Document Context panning and verify the token footer on Windows
+  - Where — `README.md`, `docs/SESSION-IMPORT.md`, `docs/context-wall/README.md`, `MAP.md` and `PLAN.md` describe controls, indicator priority, terminal support and the manual check.
+  - Evidence — A temporary portable-pty harness sent SGR reports through Windows ConPTY. A crossterm trace recorded `Down(Middle) 40 12`, `Drag(Middle) 31 9` and `Up(Middle) 31 9`. The release app moved through rounds 01, 04, 05 and 04 while the first reference moved from column 29 to 20, 17 and 20 (zero-based). The harness verified all four directions, a diagonal, motion after release, Shift+Right/Left, ordinary selection navigation, all four sizes and terminal widths 72, 55, 160 and 72. The 57.4k input changed from right-facing to aligned and back.
+  - Evidence — A fresh archive of `b2fe679` with a new build directory passed `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --quiet -- -D warnings` and `cargo test --locked --all-targets --quiet` (151 library and three main tests). Working-tree formatting and strict Clippy also passed. Selective staging kept the pre-existing prompt, demo timing and archive edits out of the commits. No push or CI.
 - [ ] Manual visual acceptance and physical terminal font zoom.
+  - ConPTY tests use terminal reports and grid resizes. A terminal host can intercept the middle button or Shift+wheel. Visual acceptance is pending as requested.
 
-Baseline Windows release with existing workspace edits, `cargo build --release --locked --bin gevh`, 2,191,360 bytes.
+Both Windows measurements used `cargo build --release --locked --bin gevh` with the same pre-existing workspace edits.
 
 ## Original request
 
