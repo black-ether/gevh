@@ -16,6 +16,7 @@ use crate::data::{Io, Status};
 use crate::layout::Size;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.sync_wall();
     let area = frame.area();
     let palette = app.theme.palette();
     frame
@@ -683,7 +684,7 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     let buf = frame.buffer_mut();
     for (ev_idx, bx, by, bw) in visible {
         let (kind, io, status, glyph, expensive) = if let Some(s) = &app.imported {
-            let view = s.semantic_activity(&s.activities[ev_idx].id).unwrap();
+            let view = s.semantic_activity(&app.wall_ids[ev_idx]).unwrap();
             let (kind, io) = crate::execution::category(&view.content);
             let status = Status::from(view.status);
             let glyph = match status {
@@ -1422,7 +1423,7 @@ fn draw_detail_tab(
     let imported = app
         .imported
         .as_ref()
-        .map(|s| (s, s.semantic_activity(&s.activities[index].id).unwrap()));
+        .map(|s| (s, s.semantic_activity(&app.wall_ids[index]).unwrap()));
     let (id, title, st, io, tokens, timing, file) = if let Some((_, view)) = &imported {
         use crate::execution;
         (
@@ -1466,11 +1467,15 @@ fn draw_detail_tab(
             }
         )
     });
-    let state = if st == Status::Unknown
-        && imported.as_ref().is_some_and(|(_, view)| {
-            matches!(view.content, crate::session::semantic::Content::Message(_))
-        }) {
-        format!("recorded {}  ", io.label())
+    let state = if let Some((_, view)) = &imported {
+        use crate::session::semantic::Content;
+        let label = match (&view.content, st) {
+            (Content::Message(_), Status::Unknown) => "recorded",
+            (Content::Model(m), Status::Unknown) if m.response_recorded => "Response recorded",
+            (Content::Tool(t), Status::Unknown) if !t.results.is_empty() => "Result recorded",
+            _ => st_label(st),
+        };
+        format!("{label}  ")
     } else {
         format!("{} {}  ", st_label(st), io.label())
     };
@@ -1480,7 +1485,7 @@ fn draw_detail_tab(
     let mut timing = timing;
     let title = if imported.is_some() {
         let available = (body.width as usize).saturating_sub(number.width() + state.width() + 2);
-        if !timing.is_empty() && title.width().min(10) + timing.width() > available {
+        if !timing.is_empty() && title.width() + timing.width() > available {
             body_timing = Some(std::mem::take(&mut timing));
         }
         let room = if timing.is_empty() {
@@ -1624,7 +1629,7 @@ fn draw_detail_tab(
     }
     if let Some((s, view)) = imported {
         let lines = if expanded {
-            crate::execution::metadata(s, &s.activities[index])
+            crate::execution::metadata(s, s.resolve(view.id).unwrap())
         } else {
             let mut lines = crate::execution::detail(s, &view, &palette);
             if let Some(metrics) = body_timing {
@@ -1914,23 +1919,70 @@ fn trunc(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn imported_model_header_separates_response_outcome_and_coverage() {
+        use serde_json::json;
+        let mut reader = crate::session::Ingestor::new(
+            "codex",
+            std::path::Path::new("tests/fixtures/codex.jsonl"),
+        )
+        .unwrap();
+        for row in [
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"checking","status":"completed"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"one","usage":{"output_tokens":1}}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"two","usage":{}}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"three","usage":{},"outcome":"failed"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"four","usage":{},"outcome":"completed"}}),
+        ] {
+            reader.push(format!("{row}\n").as_bytes());
+        }
+        let mut app = App::from_session(reader.finish());
+        app.set_kind(crate::PaneKind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(84, 22)).unwrap();
+        for (i, title, body) in [
+            (
+                0,
+                "#1 Model inference  Response recorded",
+                "Commentary · #2",
+            ),
+            (1, "#2 Commentary  done", "checking"),
+            (
+                2,
+                "#3 Model inference  Response recorded",
+                "response items unavailable",
+            ),
+            (
+                3,
+                "#4 Model inference  failed",
+                "response items unavailable",
+            ),
+            (4, "#5 Model inference  done", "response items unavailable"),
+        ] {
+            app.sel = Some(i);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let screen = terminal.backend().to_string();
+            assert!(screen.contains(title) && screen.contains(body), "{screen}");
+            assert!(!screen.contains(" read") && !screen.contains(" write"));
+        }
+    }
+
+    #[test]
     fn imported_exec_and_shell_keep_independent_metrics_across_resize() {
         use crate::session::Ingestor;
         use serde_json::json;
         let mut reader =
             Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
-        let chunk = json!({"exit_code":1,"output":"first\nsecond","original_token_count":9,"wall_time_seconds":0.042});
+        let chunk = json!({"chunk_id":"x","exit_code":1,"output":"first\nsecond","original_token_count":9,"wall_time_seconds":0.042});
         for row in [
             json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"x","status":"completed","input":"text(await run())"}}),
-            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"x","output":[{"type":"input_text","text":chunk.to_string()}]}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"x","output":[{"type":"input_text","text":"Script completed\nWall time 1.5 seconds\nOutput:\n"},{"type":"input_text","text":chunk.to_string()}]}}),
             json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"shell","type":"CommandExecution","command":["sh","-c","check"],"aggregated_output":"first\nsecond","exit_code":1,"duration_ms":42}}}),
         ] {
             reader.push(format!("{row}\n").as_bytes());
         }
         let mut app = App::from_session(reader.finish());
         for width in [84, 36] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
-            for (index, title) in [(0, "exec  done"), (2, "Shell command  failed")] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            for (index, title) in [(1, "exec  Result recorded"), (2, "Shell command  failed")] {
                 app.sel = Some(index);
                 terminal
                     .draw(|f| {
@@ -1961,7 +2013,10 @@ mod tests {
                 assert!(rows[1].contains(title), "{screen}");
                 assert!(screen.contains("first\nsecond"), "{screen}");
                 assert_eq!(screen.matches("42 ms").count(), 1);
-                if index == 0 {
+                if index == 1 {
+                    assert!(screen.contains("Call item · completed"));
+                    assert!(screen.contains("Script completed · 1.500 s"));
+                    assert!(!screen.contains("Output:") && !screen.contains("Wall time"));
                     assert!(!rows[1].contains("exit") && !screen.contains("exit_code"));
                     assert!(screen.contains("Execution 1 · exit 1 · 42 ms"));
                     assert!(screen.replace('\n', " ").contains("9 original tokens"));

@@ -1,4 +1,4 @@
-use super::{items, text_part, Activity, Duration, Serialize, Session, Value};
+use super::{items, text_part, Activity, Duration, Evidence, Serialize, Session, Status, Value};
 use serde::Deserialize;
 use std::{borrow::Cow, collections::BTreeMap};
 
@@ -65,6 +65,7 @@ pub struct Tool<'a> {
 #[derive(Debug, Serialize)]
 pub struct Call<'a> {
     pub line: usize,
+    pub status: Option<&'a str>,
     pub arguments: Option<Data<'a>>,
     #[serde(skip)]
     input_script: Option<&'a str>,
@@ -101,7 +102,41 @@ impl Call<'_> {
 #[derive(Debug, Serialize)]
 pub struct ToolResult<'a> {
     pub line: usize,
+    pub wrapper: Option<ScriptWrapper<'a>>,
     pub parts: Option<Vec<Part<'a>>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScriptWrapper<'a> {
+    pub text: &'a str,
+    pub status: Status,
+    pub duration: Duration,
+    pub evidence: Evidence,
+}
+
+fn script_wrapper(text: &str) -> Option<ScriptWrapper<'_>> {
+    let mut lines = text.lines();
+    let status = match lines.next()? {
+        "Script completed" => Status::Completed,
+        "Script failed" => Status::Failed,
+        _ => return None,
+    };
+    let time = lines.next()?;
+    let seconds = time
+        .strip_prefix("Wall time ")
+        .or_else(|| time.strip_prefix("Wall time: "))?
+        .strip_suffix(" seconds")?
+        .parse()
+        .ok()?;
+    if lines.next()? != "Output:" || lines.next().is_some() {
+        return None;
+    }
+    Some(ScriptWrapper {
+        text,
+        status,
+        duration: Duration::try_from_secs_f64(seconds).ok()?,
+        evidence: Evidence::Inferred,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -112,7 +147,10 @@ pub enum Part<'a> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandOutput<'a> {
+    #[serde(skip_deserializing, default = "inferred")]
+    pub evidence: Evidence,
     #[serde(borrow)]
     pub output: Cow<'a, str>,
     pub exit_code: Option<i64>,
@@ -123,32 +161,49 @@ pub struct CommandOutput<'a> {
     pub original_token_count: Option<u64>,
 }
 
+fn inferred() -> Evidence {
+    Evidence::Inferred
+}
+
 impl CommandOutput<'_> {
     pub fn duration(&self) -> Option<Duration> {
         Duration::try_from_secs_f64(self.wall_time_seconds?).ok()
     }
 }
 
-// A result may mix plain text with individual JSON-encoded execution chunks.
-// Interpret the envelope only, never parse its output as another command.
-fn part(v: &Value) -> Part<'_> {
-    // Don't discard fields from an arbitrary result object that also has a text key.
-    let text =
-        if v.is_string() || v["type"].is_string() || v.as_object().is_some_and(|m| m.len() == 1) {
-            text_part(v)
-        } else {
-            None
-        };
-    let chunk = match text {
-        Some(t) if t.trim_start().starts_with('{') => serde_json::from_str::<CommandOutput>(t).ok(),
-        None if v.is_object() => CommandOutput::deserialize(v).ok(),
-        _ => None,
-    };
-    if let Some(c) = chunk {
-        if c.exit_code.is_some() || c.session_id.is_some() || c.chunk_id.is_some() {
+fn input_text(v: &Value) -> Option<&str> {
+    if v["type"] == "input_text" && v.as_object()?.len() == 2 {
+        v["text"].as_str()
+    } else {
+        None
+    }
+}
+
+// Legacy exec emits JSON inside input_text. Require the complete envelope and
+// exactly one of a process exit and a live session. Never recurse into stdout.
+fn chunk(v: &Value) -> Option<CommandOutput<'_>> {
+    let c: CommandOutput = serde_json::from_str(input_text(v)?).ok()?;
+    c.duration()?;
+    c.original_token_count?;
+    (!c.chunk_id.as_deref()?.is_empty() && (c.exit_code.is_some() != c.session_id.is_some()))
+        .then_some(c)
+}
+
+fn part(v: &Value, exec: bool) -> Part<'_> {
+    if exec {
+        if let Some(c) = chunk(v) {
             return Part::Command(c);
         }
     }
+    // Don't discard fields from an arbitrary result object that also has a text key.
+    let text = if v.is_string()
+        || v.as_object()
+            .is_some_and(|m| m.len() == 1 || (m.len() == 2 && m.contains_key("type")))
+    {
+        text_part(v)
+    } else {
+        None
+    };
     match text
         .map_or_else(|| Data::from(v), |s| Data::Text(Cow::Borrowed(s)))
         .decode()
@@ -158,12 +213,37 @@ fn part(v: &Value) -> Part<'_> {
     }
 }
 
-fn parts(v: &Value) -> Option<Vec<Part<'_>>> {
-    (!v.is_null()).then(|| items(v).map(part).collect())
+fn result(line: usize, v: &Value, exec: bool) -> ToolResult<'_> {
+    let exec = exec && v.is_array();
+    let wrapper = if exec {
+        input_text(&v[0]).and_then(script_wrapper)
+    } else {
+        None
+    };
+    let parts = (!v.is_null()).then(|| {
+        items(v)
+            .skip(usize::from(wrapper.is_some()))
+            .map(|p| part(p, exec))
+            .collect()
+    });
+    ToolResult {
+        line,
+        wrapper,
+        parts,
+    }
 }
 
 impl Session {
     pub(super) fn tool<'a>(&'a self, a: &'a Activity) -> Tool<'a> {
+        // The reducer groups by native call ID, including result-first captures.
+        // A missing or conflicting call cannot establish legacy part provenance.
+        let mut calls = a.details.iter().filter(|o| o.role.ends_with("_call"));
+        let exec = calls.next().is_some_and(|o| {
+            o.role == "custom_tool_call"
+                && self.value(o).is_some_and(|v| {
+                    v["name"] == "exec" && crate::session::id(&v["call_id"]).is_some()
+                })
+        }) && calls.next().is_none();
         let mut tool = Tool {
             name: None,
             calls: Vec::new(),
@@ -187,15 +267,17 @@ impl Session {
                     };
                     tool.calls.push(Call {
                         line: o.line,
+                        status: o.status.as_deref(),
                         arguments,
                         input_script,
                     });
                 }
                 "function_call_output" | "custom_tool_call_output" => {
-                    tool.results.push(ToolResult {
-                        line: o.line,
-                        parts: parts(v),
-                    });
+                    tool.results.push(result(
+                        o.line,
+                        v,
+                        exec && o.role == "custom_tool_call_output",
+                    ));
                 }
                 _ => {}
             }
@@ -266,7 +348,15 @@ pub(super) fn shell<'a>(a: &Activity, v: &'a Value) -> Shell<'a> {
         // Raw stdout stays verbatim even if the process printed JSON.
         output: match &v["output"] {
             Value::String(t) => Some(vec![Part::Text(Cow::Borrowed(t))]),
-            value => parts(value),
+            Value::Null => None,
+            value => Some(
+                items(value)
+                    .map(|p| match text_part(p) {
+                        Some(t) => Part::Text(Cow::Borrowed(t)),
+                        None => Part::Other(Data::from(p)),
+                    })
+                    .collect(),
+            ),
         },
     }
 }

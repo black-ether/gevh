@@ -62,6 +62,9 @@ pub struct Tokens {
 
 #[derive(Debug, Serialize)]
 pub struct Model<'a> {
+    /// Boundary evidence is independent of request status and capture gaps.
+    pub response_recorded: bool,
+    pub missing_outputs: bool,
     pub name: Option<&'a str>,
     pub usage: Option<Tokens>,
     /// Messages recorded in the request itself, excluding inferred context.
@@ -161,6 +164,10 @@ impl Session {
         // The reducer creates a round for every model activity.
         let round = a.round.as_ref().expect("model round");
         let mut model = Model {
+            response_recorded: round.response_id.is_some()
+                || round.usage.is_some()
+                || a.records.iter().any(|r| r.event == "request_end"),
+            missing_outputs: round.gaps.iter().any(|g| g == "response items unavailable"),
             name: a
                 .records
                 .iter()
@@ -349,17 +356,15 @@ fn status(a: &Activity) -> Status {
             r.gaps.iter().any(|g| {
                 matches!(
                     g.as_str(),
-                    "missing request_end"
-                        | "unconfirmed response boundary"
-                        | "response items unavailable"
+                    "missing request_end" | "unconfirmed response boundary"
                 )
             })
         });
-    // A delayed call record must not overwrite its result's outcome.
-    let result = |r: &&Observation| a.kind == Kind::Tool && r.event.ends_with("_output");
-    let results = own(a).rev().filter(result);
-    let others = own(a).rev().filter(|r| !result(r));
-    for r in results.chain(others) {
+    // A call item's completion does not establish a tool result outcome.
+    for r in own(a)
+        .rev()
+        .filter(|r| a.kind != Kind::Tool || r.event.ends_with("_output"))
+    {
         let get = |k: &str| r.native.get(k).and_then(outcome);
         let states = [get("outcome"), get("status")];
         if let Some(failure) = states
@@ -373,16 +378,10 @@ fn status(a: &Activity) -> Status {
         if a.kind == Kind::Command && code.is_some_and(|c| c != 0) {
             return Failed;
         }
-        if r.native.get("partial").and_then(Value::as_bool) == Some(true) || missing {
+        if r.native.get("partial").and_then(Value::as_bool) == Some(true) {
             return Incomplete;
         }
         if let Some(status) = states.into_iter().flatten().next() {
-            if status == Completed
-                && a.kind == Kind::Tool
-                && !a.records.iter().any(|r| r.event.ends_with("_output"))
-            {
-                return Unknown;
-            }
             return status;
         }
         if a.kind == Kind::Command && code == Some(0) {

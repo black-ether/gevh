@@ -619,7 +619,7 @@ impl State {
     pub fn finish(&mut self, s: &mut Session) {
         for a in &mut s.activities {
             if let Some(r) = &mut a.round {
-                if r.response_id.is_none() {
+                if r.response_id.is_none() && r.usage.is_none() {
                     r.gaps.push("unconfirmed response boundary".into())
                 }
                 if r.outputs.is_empty() {

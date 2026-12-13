@@ -21,7 +21,8 @@
 - Incremental ingestion — Accepted after focused verification of stable IDs, delayed correlation and replay in `gevh::session`. See the [append contract](docs/SESSION-IMPORT.md#append-api).
 - Real-data Execution wall — Implemented for explicit local snapshots. One brick per normalized activity in observed order. Detail follows selection or pins by full activity ID. Missing timing and usage stay unknown. Commands retain their own outcomes. Both modes share `layout.conf` and preserve the Detail toolbar and bottom selectors. Imported dropdowns are read-only. A valid `execution-layout.conf` seeds a missing shared layout and remains untouched. Imported Detail shows content and results first, with UTC epoch times and full identifiers in metadata.
 - Imported session fidelity — Codex base instructions, recorded messages, and final answers appear in source order alongside model rounds, tool calls and recorded shell and file activities. Detail presents visible reasoning and structured execution fields, with source records and evidence in metadata. Verified locally against a private four-turn rollout. [Milestone and coverage](tasks/2026-12-13-imported-session-fidelity/index.md).
-- Deferred — Interactive Context inspection, filesystem monitoring, Claude reader, profile and session discovery and runtime control.
+- Semantic accuracy — Audit accepted. G1 and G2 implemented locally, awaiting evaluation. Same-row model ties use wall order, response boundaries and coverage have separate labels, and nested commands keep their own evidence. [Milestone](tasks/2026-12-13-semantic-accuracy.md) and [rendered comparisons](docs/SEMANTIC-ACTIVITY.md#rendered-detail-examples).
+- Deferred — Clickable related-activity navigation after correctness evaluation, interactive Context inspection, filesystem monitoring, Claude reader, profile and session discovery and runtime control.
 
 ## Trying the Execution wall
 

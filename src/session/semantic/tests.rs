@@ -60,10 +60,7 @@ fn fixture_activities_keep_identity_evidence_and_independent_outcomes() {
                     let Link::Parent { parent, .. } = &a.links[0] else {
                         panic!()
                     };
-                    assert_eq!(
-                        s.semantic_activity(parent).unwrap().status,
-                        Status::Completed
-                    );
+                    assert_eq!(s.semantic_activity(parent).unwrap().status, Status::Unknown);
                     counts[5] += 1;
                 }
                 3
@@ -251,16 +248,23 @@ fn incremental_results_and_revised_usage_reproject_by_id() {
     response(
         &mut r,
         json!({"type":"custom_tool_call_output","call_id":"c","output":[
+            {"type":"input_text","text":"Script completed\nWall time 1.5 seconds\nOutput:\n"},
             {"type":"input_text","text":"note"},
-            {"type":"input_text","text":r#"{"output":"running","session_id":7,"wall_time_seconds":0.02}"#},
-            {"output":"failed\n","exit_code":1,"chunk_id":"x"}
+            {"type":"input_text","text":r#"{"output":"running","session_id":7,"wall_time_seconds":0.02,"chunk_id":"a","original_token_count":2}"#},
+            {"type":"input_text","text":r#"{"output":"failed\n","exit_code":1,"chunk_id":"x","wall_time_seconds":1.2,"original_token_count":14}"#}
         ]}),
     );
     let after = r.snapshot().semantic_activity(&tool_id).unwrap();
-    assert_eq!(after.status, Status::Completed);
+    assert_eq!(after.status, Status::Unknown);
     let Content::Tool(t) = after.content else {
         panic!()
     };
+    assert_eq!(t.calls[0].status, Some("completed"));
+    let wrapper = t.results[0].wrapper.as_ref().unwrap();
+    assert_eq!(wrapper.evidence, Evidence::Inferred);
+    assert_eq!(wrapper.status, Status::Completed);
+    assert_eq!(wrapper.duration, Duration::from_millis(1500));
+    assert!(wrapper.text.ends_with("Output:\n"));
     let [Part::Text(note), Part::Command(first), Part::Command(last)] =
         t.results[0].parts.as_deref().unwrap()
     else {
@@ -270,11 +274,14 @@ fn incremental_results_and_revised_usage_reproject_by_id() {
     assert_eq!(first.duration(), Some(Duration::from_millis(20)));
     assert_eq!((first.session_id, first.exit_code), (Some(7), None));
     assert_eq!(last.exit_code, Some(1));
+    assert_eq!(last.evidence, Evidence::Inferred);
+    assert_eq!(last.duration(), Some(Duration::from_millis(1200)));
+    assert_eq!(last.original_token_count, Some(14));
     assert_eq!(last.output, "failed\n");
     let s = r.finish();
     assert_eq!(
         s.semantic_activity(&tool_id).unwrap().status,
-        Status::Completed
+        Status::Unknown
     );
     assert_eq!(s.semantic_activity(&round_id).unwrap().id, round_id);
 }
@@ -306,6 +313,113 @@ fn late_call_and_partial_result_keep_their_original_id() {
     };
     assert!(data.field("extra").is_some());
     assert!(s.semantic_activity("missing").is_none());
+}
+
+#[test]
+fn recorded_boundaries_are_independent_of_outcome_and_final_coverage() {
+    let mut r = stream();
+    push(
+        &mut r,
+        json!({"type":"token_usage_record","payload":{"response_id":"empty","usage":{}}}),
+    );
+    let id = r.snapshot().activities[0].id.clone();
+    let open = r.snapshot().semantic_activity(&id).unwrap();
+    assert!(matches!(open.content, Content::Model(m) if m.response_recorded && !m.missing_outputs));
+    push(
+        &mut r,
+        json!({"type":"token_usage_record","payload":{"response_id":"error","outcome":"failed","usage":{}}}),
+    );
+    let s = r.finish();
+    for (view, status) in s.semantic().zip([Status::Unknown, Status::Failed]) {
+        assert_eq!(view.status, status);
+        assert!(
+            matches!(view.content,Content::Model(m) if m.response_recorded && m.missing_outputs)
+        );
+        assert_eq!(view.timing.started_at_ms, None);
+        assert_eq!(view.timing.duration, None);
+    }
+    let mut r = stream();
+    response(
+        &mut r,
+        json!({"type":"message","role":"assistant","status":"completed","content":"ok"}),
+    );
+    let s = r.finish();
+    let view = s.semantic().nth(1).unwrap();
+    assert_eq!(view.status, Status::Incomplete);
+    assert!(matches!(view.content,Content::Model(m) if !m.response_recorded && !m.missing_outputs));
+}
+
+#[test]
+fn command_shaped_json_requires_correlated_exec_provenance() {
+    let chunk = json!({"chunk_id":"x","output":"literal","exit_code":1,"original_token_count":3,"wall_time_seconds":0.2});
+    let mut r = stream();
+    for (id, name) in [("a", "search"), ("b", "exec")] {
+        response(
+            &mut r,
+            json!({"type":"custom_tool_call","name":name,"call_id":id}),
+        );
+    }
+    for id in ["a", "missing", "b"] {
+        response(
+            &mut r,
+            json!({"type":"custom_tool_call_output","call_id":id,"output":[
+                {"type":"input_text","text":chunk.to_string()},
+                {"type":"input_text","text":"{\"exit_code\":1,\"output\":\"literal\"}"},
+                {"output":"literal","chunk_id":"maybe","extra":true}
+            ]}),
+        );
+    }
+    let s = r.finish();
+    for v in s.semantic() {
+        let Content::Tool(t) = v.content else {
+            continue;
+        };
+        let parts = t.results[0].parts.as_ref().unwrap();
+        assert_eq!(matches!(parts[0], Part::Command(_)), t.name == Some("exec"));
+        assert!(matches!(parts[1], Part::Other(_)));
+        assert!(matches!(&parts[2],Part::Other(data) if data.field("extra").is_some()));
+    }
+}
+
+#[test]
+fn late_exec_call_qualifies_its_result_without_overwriting_the_outcome() {
+    let mut r = stream();
+    let chunk = json!({"chunk_id":"x","output":"literal","exit_code":0,"original_token_count":3,"wall_time_seconds":0.2});
+    response(
+        &mut r,
+        json!({"type":"custom_tool_call_output","call_id":"x","status":"failed","output":[
+            {"type":"input_text","text":"Script failed\nWall time 0.5 seconds\nOutput:\n"},
+            {"type":"input_text","text":chunk.to_string()}
+        ]}),
+    );
+    let id = r.snapshot().activities[0].id.clone();
+    let Content::Tool(t) = r.snapshot().semantic_activity(&id).unwrap().content else {
+        panic!()
+    };
+    assert!(t.results[0].wrapper.is_none());
+    assert!(matches!(
+        t.results[0].parts.as_deref(),
+        Some([Part::Text(_), Part::Other(_)])
+    ));
+    response(
+        &mut r,
+        json!({"type":"custom_tool_call","call_id":"x","status":"completed","name":"exec"}),
+    );
+    let s = r.finish();
+    let v = s.semantic_activity(&id).unwrap();
+    assert_eq!(v.status, Status::Failed);
+    let Content::Tool(t) = v.content else {
+        panic!()
+    };
+    assert_eq!(t.results[0].line, 1);
+    assert_eq!(t.calls[0].status, Some("completed"));
+    assert_eq!(
+        t.results[0].wrapper.as_ref().unwrap().status,
+        Status::Failed
+    );
+    assert!(
+        matches!(t.results[0].parts.as_deref(),Some([Part::Command(c)]) if c.exit_code==Some(0))
+    );
 }
 
 #[test]
@@ -387,7 +501,7 @@ fn shell_and_file_variants_keep_native_boundaries() {
     assert_eq!(c.paths, ["x", "y"]);
     assert!(matches!(
         c.output.as_deref(),
-        Some([Part::Text(_), Part::Command(_)])
+        Some([Part::Text(_), Part::Other(_)])
     ));
     assert_eq!(v[1].status, Status::Cancelled);
     assert_eq!(v[1].timing.duration, Some(Duration::ZERO));

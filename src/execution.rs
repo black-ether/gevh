@@ -57,6 +57,30 @@ fn parent(link: &Link) -> Option<(&str, Evidence)> {
     }
 }
 
+/// The reducer observes the item before creating its model on the same row.
+/// Only break that tie. A late link never moves an earlier observation.
+pub(crate) fn wall_ids(s: &Session) -> Vec<&str> {
+    let mut ids = Vec::with_capacity(s.activities.len());
+    for row in s
+        .activities
+        .chunk_by(|a, b| a.records[0].line == b.records[0].line)
+    {
+        let start = ids.len();
+        ids.extend(row.iter().map(|a| a.id.as_str()));
+        if let Some(model) = row.iter().position(|a| a.round.is_some()) {
+            if let Some(child) = row[..model].iter().position(|a| {
+                a.links
+                    .iter()
+                    .filter_map(parent)
+                    .any(|(id, _)| id == row[model].id)
+            }) {
+                ids[start + child..=start + model].rotate_right(1);
+            }
+        }
+    }
+    ids
+}
+
 fn text(lines: &mut Vec<String>, value: &str) {
     lines.extend(
         value
@@ -137,6 +161,9 @@ impl Body<'_> {
             self.field("Model", name);
         }
         self.metrics(usage(model.usage.as_ref()));
+        if model.missing_outputs {
+            self.metrics("Coverage · response items unavailable".into());
+        }
         // Retained request history is evidence, not a new message on each round.
         if !model.inputs.is_empty() {
             let turn = &s.resolve(id).unwrap().turn;
@@ -171,6 +198,7 @@ impl Body<'_> {
                 self.plain("Reasoning text unavailable from the source");
             }
         }
+        let order = wall_ids(s);
         for m in &model.outputs {
             let title = match m.role {
                 Role::Commentary => "Commentary",
@@ -178,11 +206,12 @@ impl Body<'_> {
                 _ => "Assistant response",
             };
             // An occurrence shown on its own tile already owns the text.
-            if let Some(index) = s.execution().position(|a| {
+            if let Some(child) = s.execution().find(|a| {
                 a.details
                     .iter()
                     .any(|o| o.line == m.body.line && o.content_id.as_deref() == m.body.content_id)
             }) {
+                let index = order.iter().position(|id| *id == child.id).unwrap();
                 self.metrics(format!("{title} · #{}", index + 1));
             } else {
                 self.section(title);
@@ -232,6 +261,9 @@ impl Body<'_> {
 
     fn tool(&mut self, tool: &semantic::Tool<'_>) {
         for call in &tool.calls {
+            if let Some(status) = call.status {
+                self.metrics(format!("Call item · {status}"));
+            }
             let Some(args) = &call.arguments else {
                 continue;
             };
@@ -252,6 +284,18 @@ impl Body<'_> {
         }
         for result in &tool.results {
             self.section("Result");
+            if let Some(wrapper) = &result.wrapper {
+                let outcome = if wrapper.status == semantic::Status::Completed {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                self.metrics(format!(
+                    "Script {outcome} · {} · {:?}",
+                    elapsed(wrapper.duration),
+                    wrapper.evidence
+                ));
+            }
             if let Some(parts) = &result.parts {
                 self.parts(parts);
             } else {
@@ -281,6 +325,7 @@ impl Body<'_> {
                     if let Some(n) = chunk.original_token_count {
                         metrics.push(format!("{n} original tokens"));
                     }
+                    metrics.push(format!("{:?}", chunk.evidence));
                     if number > 1 {
                         self.lines.push(Line::default());
                     }
@@ -573,6 +618,12 @@ pub(crate) fn detail(
 pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
     let mut lines = vec!["Metadata".into()];
     let view = s.semantic_activity(&a.id).unwrap();
+    if let Content::Model(model) = &view.content {
+        if model.response_recorded {
+            lines.push("Response recorded".into());
+        }
+        lines.push(format!("Request status · {:?}", view.status));
+    }
     if let Content::Shell(shell) = &view.content {
         if let Some(code) = shell.exit_code {
             lines.push(format!("Exit code {code}"));
@@ -621,6 +672,13 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
         occurrence_metadata(&mut lines, o);
     }
     let mut related = Some(a);
+    let order = wall_ids(s);
+    let reference = |id: &str| {
+        order
+            .iter()
+            .position(|x| *x == id)
+            .map_or_else(|| id.to_owned(), |i| format!("#{} · {id}", i + 1))
+    };
     // Commands can be nested under a tool under a model. Never infer from adjacency.
     for _ in 0..3 {
         let Some(item) = related else { break };
@@ -634,7 +692,7 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
             if item.id == a.id {
                 lines.push(format!("Model round {number}"));
             } else {
-                lines.push(format!("Model round {number} · {}", item.id));
+                lines.push(format!("Model round {number} · {}", reference(&item.id)));
             }
             if let Some(response) = &round.response_id {
                 lines.push(format!("Response {response}"))
@@ -663,7 +721,7 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
     }
     for link in &a.links {
         if let Some((id, evidence)) = parent(link) {
-            lines.push(format!("Parent · {evidence:?} · {id}"));
+            lines.push(format!("Parent · {evidence:?} · {}", reference(id)));
         } else {
             lines.push(serde_json::to_string(link).unwrap())
         }
@@ -673,7 +731,8 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
             if id == a.id {
                 lines.push(format!(
                     "Child {:?} · {evidence:?} · {}",
-                    child.kind, child.id
+                    child.kind,
+                    reference(&child.id)
                 ))
             }
         }
@@ -873,7 +932,7 @@ mod tests {
             let tool = s
                 .resolve(command.links.iter().find_map(parent).unwrap().0)
                 .unwrap();
-            assert_eq!(Status::from(view(&s, tool).status), Status::Completed);
+            assert_eq!(Status::from(view(&s, tool).status), Status::Unknown);
             let text = detail(&s, tool).join("\n");
             assert!(
                 text.contains("Child Command")
@@ -917,7 +976,7 @@ mod tests {
             json!({"type":"custom_tool_call","name":"exec","call_id":"x","input":script,"status":"completed"}),
             json!({"type":"custom_tool_call_output","call_id":"x","output":[
                 {"type":"input_text","text":"Starting"},
-                {"type":"input_text","text":json!({"session_id":73,"output":"pending","wall_time_seconds":0}).to_string()},
+                {"type":"input_text","text":json!({"chunk_id":"running","session_id":73,"original_token_count":1,"output":"pending","wall_time_seconds":0}).to_string()},
                 {"type":"input_text","text":json!({"chunk_id":"abc","exit_code":2,"output":format!("one\r\ntwo\n{literal}"),"original_token_count":0,"wall_time_seconds":1.25}).to_string()},
                 {"text":"payload","extra":[true,null],"output":"data"}
             ]}),
@@ -928,12 +987,13 @@ mod tests {
         }
         let s = reader.finish();
         let tool = view(&s, &s.activities[0]);
-        assert_eq!(Status::from(tool.status), Status::Completed);
+        assert_eq!(Status::from(tool.status), Status::Unknown);
         assert_eq!(timing(&tool), "");
         let text = primary(&s, 0);
         assert!(text.contains(script));
-        assert!(text.contains("Starting\nExecution 1 · 0 ms\nSession  73"));
-        assert!(text.contains("Execution 2 · exit 2 · 1.250 s · 0 original tokens\nChunk  abc"));
+        assert!(text.contains("Starting\nExecution 1 · 0 ms · 1 original tokens · Inferred\nChunk  running\nSession  73"));
+        assert!(text
+            .contains("Execution 2 · exit 2 · 1.250 s · 0 original tokens · Inferred\nChunk  abc"));
         assert_eq!(text.matches("──── Output ────").count(), 2);
         assert!(text.contains(&format!("one\ntwo\n{literal}")));
         assert!(text.contains("\"extra\": [") && text.contains("\"text\": \"payload\""));
@@ -1005,9 +1065,15 @@ mod tests {
         assert_eq!(Status::from(model.status), Status::Unknown);
         assert_eq!(timing(&model), "");
         assert_eq!(primary(&s, 0), "Checking data");
+        assert!(detail(&s, &s.activities[0])
+            .join("\n")
+            .contains("Parent · Recorded · #1"));
+        assert!(detail(&s, &s.activities[1])
+            .join("\n")
+            .contains("Child Assistant · Recorded · #2"));
         assert_eq!(
             primary(&s, 1),
-            "Tokens · 12 input · 0 cached input · 2 reasoning\nCommentary · #1"
+            "Tokens · 12 input · 0 cached input · 2 reasoning\nCommentary · #2"
         );
     }
 

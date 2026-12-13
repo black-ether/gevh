@@ -319,6 +319,9 @@ pub(crate) struct DetailView {
 pub struct App {
     pub session: Session,
     pub(crate) imported: Option<crate::session::Session>,
+    // Selection and hit testing use slots in this projection, never evidence offsets.
+    pub(crate) wall_ids: Vec<String>,
+    wall_anchor: Option<(String, u16)>,
     pub mode: Mode,
     pub glyphs: Glyphs,
     /// Block size, cycled with `t`: 3x1 compact (default) or 4x2 board.
@@ -413,6 +416,8 @@ impl App {
         let mut app = Self {
             session,
             imported,
+            wall_ids: Vec::new(),
+            wall_anchor: None,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             size: crate::layout::Size::Small,
@@ -467,10 +472,9 @@ impl App {
             latest_question: None,
             session_started: false,
         };
-        if let Some(s) = &app.imported {
-            app.arrived = s.activities.len();
-            app.sel = (app.arrived > 0).then_some(0);
+        if app.imported.is_some() {
             app.follow = false;
+            app.sync_wall();
         } else {
             app.restart_session(app.mode);
         }
@@ -515,6 +519,56 @@ impl App {
         &self.session.events[..self.arrived]
     }
 
+    pub(crate) fn sync_wall(&mut self) {
+        self.remember_wall_anchor();
+        let Some(s) = &self.imported else { return };
+        let ids = crate::execution::wall_ids(s);
+        if ids == self.wall_ids {
+            return;
+        }
+        self.sel = self
+            .sel
+            .and_then(|i| self.wall_ids.get(i))
+            .and_then(|id| ids.iter().position(|next| next == id))
+            .or_else(|| (!ids.is_empty()).then_some(0));
+        self.arrived = ids.len();
+        self.wall_ids = ids.into_iter().map(str::to_owned).collect();
+        self.restore_wall_anchor();
+    }
+
+    fn remember_wall_anchor(&mut self) {
+        if self.follow {
+            self.wall_anchor = None;
+        } else if self.imported.is_some()
+            && self
+                .wall_anchor
+                .as_ref()
+                .is_none_or(|(_, y)| *y != self.scroll)
+        {
+            let top = self.scroll - self.scroll % self.flow.size.pitch();
+            self.wall_anchor = self
+                .flow
+                .visible(top, 1)
+                .first()
+                .and_then(|b| self.wall_ids.get(b.ev))
+                .map(|id| (id.clone(), self.scroll));
+        }
+    }
+
+    fn restore_wall_anchor(&mut self) {
+        if let Some((id, y)) = &mut self.wall_anchor {
+            if let Some(block) = self
+                .wall_ids
+                .iter()
+                .position(|x| x == id)
+                .and_then(|i| self.flow.block(i))
+            {
+                self.scroll = block.y;
+                *y = block.y;
+            }
+        }
+    }
+
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
         if let Some(pinned) = self
             .details
@@ -523,11 +577,7 @@ impl App {
         {
             match pinned {
                 DetailId::Demo(id) => self.events().iter().position(|e| e.id == *id),
-                DetailId::Imported(id) => self
-                    .imported
-                    .as_ref()?
-                    .execution()
-                    .position(|a| a.id == *id),
+                DetailId::Imported(id) => self.wall_ids.iter().position(|a| a == id),
             }
         } else {
             self.sel.filter(|&index| index < self.arrived)
@@ -541,8 +591,8 @@ impl App {
 
     fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailId> {
         let i = self.detail_event_index(pane)?;
-        if let Some(s) = &self.imported {
-            Some(DetailId::Imported(s.activities[i].id.clone()))
+        if self.imported.is_some() {
+            Some(DetailId::Imported(self.wall_ids[i].clone()))
         } else {
             Some(DetailId::Demo(self.events()[i].id))
         }
@@ -586,7 +636,7 @@ impl App {
         let Some(path) = self
             .imported
             .as_ref()
-            .and_then(|s| crate::execution::file(s, &s.activities[index]))
+            .and_then(|s| crate::execution::file(s, s.resolve(&self.wall_ids[index])?))
         else {
             return;
         };
@@ -710,9 +760,11 @@ impl App {
             return;
         }
         // Uniform blocks: layout depends only on how many events have arrived.
+        self.remember_wall_anchor();
         let mut flow = std::mem::take(&mut self.flow);
         flow.recompute(self.arrived, width, self.size, glyphs);
         self.flow = flow;
+        self.restore_wall_anchor();
     }
 
     /// Height of the wall's content window, in rows: at most `window_rows` block rows, and never
@@ -3096,6 +3148,52 @@ mod viewport_tests {
     use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
+    fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
+        use crate::session::{Ingestor, Kind as ActivityKind};
+        let mut r =
+            Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        r.push(br#"{"type":"response_item","payload":{"type":"message","role":"user","content":"start"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"checking"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"x"}}
+{"type":"token_usage_record","payload":{"response_id":"a","usage":{}}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"end"}}
+"#);
+        let mut s = r.finish();
+        assert_eq!(s.activities[1].kind, ActivityKind::Assistant);
+        let ids: Vec<_> = s.execution().map(|a| a.id.clone()).collect();
+        let links = std::mem::take(&mut s.activities[1].links);
+        let mut app = App::from_session(s);
+        app.refresh_layout(3);
+        app.sel = Some(2);
+        app.toggle_detail_pin(0);
+        app.sel = Some(1);
+        app.scroll = 1;
+        app.prepare_detail(1).viewport.scroll = 7;
+        app.imported.as_mut().unwrap().activities[1].links = links;
+        app.sync_wall();
+        assert_eq!(app.sel, Some(2));
+        assert_eq!(app.scroll, 2);
+        assert_eq!(app.detail_event_index(0), Some(1));
+        assert_eq!(app.detail_id(0), Some(DetailId::Imported(ids[2].clone())));
+        assert_eq!(app.detail_id(1), Some(DetailId::Imported(ids[1].clone())));
+        assert_eq!(app.prepare_detail(1).viewport.scroll, 7);
+        assert_eq!(&app.wall_ids[3..], &ids[3..]);
+        app.refresh_layout(6);
+        assert_eq!(app.scroll, 1);
+        app.refresh_layout(3);
+        assert_eq!(app.scroll, 2);
+        app.toggle_detail_pin(0);
+        assert_eq!(app.detail_id(0), app.detail_id(1));
+        assert!(app
+            .imported
+            .as_ref()
+            .unwrap()
+            .execution()
+            .map(|a| &a.id)
+            .eq(&ids));
+    }
+
+    #[test]
     fn imported_codex_navigation_and_pin() {
         let session =
             crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
@@ -3119,7 +3217,13 @@ mod viewport_tests {
             .blocks
             .iter()
             .find(|(i, _)| {
-                app.imported.as_ref().unwrap().activities[*i].kind == crate::session::Kind::Tool
+                app.imported
+                    .as_ref()
+                    .unwrap()
+                    .resolve(&app.wall_ids[*i])
+                    .unwrap()
+                    .kind
+                    == crate::session::Kind::Tool
             })
             .unwrap();
         click(&mut app, area);
@@ -3128,14 +3232,17 @@ mod viewport_tests {
         key(&mut app, KeyCode::Enter);
         frame(&mut app, &mut terminal);
         let session = app.imported.as_ref().unwrap();
-        let id = session.activities[i].id.clone();
+        let id = app.wall_ids[i].clone();
+        let native = session.execution().position(|a| a.id == id).unwrap();
         assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
-        assert!(crate::execution::metadata(session, &session.activities[i])
-            .iter()
-            .any(|line| line.to_string().contains(&id)));
+        assert!(
+            crate::execution::metadata(session, &session.activities[native])
+                .iter()
+                .any(|line| line.to_string().contains(&id))
+        );
         key(&mut app, KeyCode::Char('p'));
         app.sel = Some(3);
-        app.imported.as_mut().unwrap().activities.swap(i, 4);
+        app.imported.as_mut().unwrap().activities.swap(native, 4);
         frame(&mut app, &mut terminal);
         assert_eq!(app.detail_event_index(0), Some(4));
         assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
