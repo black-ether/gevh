@@ -50,7 +50,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 | `j`/`k` | on the `D` tab: scroll the fake context a line at a time |
 | `Home` / `End` | jump to top / follow the newest |
 | `PgUp` / `PgDn` | scroll the Session |
-| `t` | cycle block size: `3x1` compact (default) ↔ `4x2` board |
+| `t` | cycle Small (default) → Large → Micro → Compact. Use **−** or **+** in the Session toolbar for one step |
 | `e` | toggle text glyphs ↔ emoji: emoji mode drops the block fills and goes to a black board |
 | `a` | toggle animation (reduced motion) |
 | `s` | toggle stress mode (5,000 bricks) |
@@ -87,11 +87,8 @@ Edit, Clean, and Restore are placeholders for context editing.
 - `data.rs` — plain `Event` structs: kind, read/write, planned outcome, start/duration, parent,
   fake output. Running vs finished is **derived from a clock** (`status_at`), not stored, so the
   demo never needs a state machine. Deterministic LCG instead of `rand`.
-- `layout.rs` — flow layout, pure geometry: bricks left to right, wrap at width, and a cached
-  result keyed on (width, glyph mode, arrival count). Resize just invalidates the cache.
-  Tiles are uniform, so layout is a plain grid (index → row/column) and draw cost is proportional
-  to what is on screen, not to the event count. Five unit tests cover wrapping, re-flow on narrow widths, the emoji width
-  delta, and the visible-slice guarantee.
+- `layout.rs` — cached uniform bricks. Execution and demo wrap at pane width.
+  Context uses one horizontal row per model round. See the [density and axes guide](docs/context-wall/README.md).
 - `ui.rs` — drawing only. Bricks draw straight into the frame buffer and record their rect into
   `HitRects` during the draw (same pattern as `ai.outer_rect`); mouse handling only ever reads
   those recorded rects.
@@ -283,21 +280,21 @@ What it costs and what it does not do:
 
 ## Block shape
 
-Solid filled blocks on a dark board, wrapping left to right. Two sizes, cycled with `t`:
+Execution and the demo wrap left to right. Context scrolls horizontally with a fixed round number. Use `t` or the Session toolbar to change brick size. Execution and Context remember their sizes independently in `appearance.conf`.
 
 | size | block | gutter | notes |
 |---|---|---|---|
-| `3x1` (default) | 3 cells × 1 row | none | the floor: a glyph needs a cell, so one row is the minimum. 3 wide so a 1-cell glyph centres exactly |
-| `4x2` | 4 cells × 2 rows | 1 cell | square on screen (cells are ~1:2), reads as a board; the gutter carries the live ring |
+| `1x1` Micro | 1 cell × 1 row | none | wide glyphs fall back to their text equivalents |
+| `2x1` Compact | 2 cells × 1 row | none | fits a wide glyph |
+| `3x1` Small (default) | 3 cells × 1 row | none | centres a one-cell glyph exactly |
+| `4x2` Large | 4 cells × 2 rows | 1 cell | square on screen (cells are ~1:2), reads as a board; the gutter carries the live ring |
 
 ```
 3x1:  ███ ███ ███ ███     one row each, fully packed      live node → the near-white block
 4x2:  ████ ████ ████      dark = input, light = output     live node → white gutter ring
 ```
 
-- **Why one row is the floor.** A terminal cell is the smallest paintable thing, and the glyph needs
-  a cell of its own, so a 1-row block is a 3×1 strip of colour with a letter in it. Below that there
-  is nothing to shrink: it is already one cell tall.
+- **One cell per occurrence at Micro.** Every brick and inference dot remains selectable.
 - **No borders by default.** At `4x2` exactly one block is ringed — the current live node — in the
   gutter, so the ring costs no extra rows and the pitch never shifts. At `3x1` there is no gutter,
   so the live node is the one block that flips to near-white instead. Selection gets an accent ring

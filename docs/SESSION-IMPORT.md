@@ -14,7 +14,7 @@ cargo run --quiet --bin inspect -- codex tests/fixtures/window.jsonl 1
 
 ## Interactive inspection
 
-Open a static snapshot with `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Click **Execution / Context** at the right of the Session toolbar. Each Context row shows the corresponding inspector round’s ordered `inputs`, followed by its model dot. Outputs remain available through model Detail and Execution. [Visual guide and coverage limits](context-wall/README.md).
+Open a static snapshot with `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Click **Execution / Context** at the right of the Session toolbar. Each Context row shows the corresponding inspector round’s ordered `inputs`, followed by its model dot. Use Shift+wheel or horizontal scrolling for long rows. The bottom arrows sample recorded round input usage at the corresponding dots. Brick widths count occurrences. Outputs remain available through model Detail and Execution. [Visual guide and coverage limits](context-wall/README.md).
 
 ## Contract
 

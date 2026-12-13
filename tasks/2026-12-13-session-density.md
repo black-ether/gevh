@@ -1,3 +1,9 @@
+- Outcome — Done locally and ready for [manual visual acceptance](../docs/context-wall/README.md#density-comparisons).
+- What changed — Both walls remember their own density. Context keeps one row per round, fixed round numbers and sampled input-token references.
+- How — Geometry and controls are in `794ec3e`, token references in `c78de73`. Formatting, strict Clippy, all 149 clean Windows tests and the private rollout checks passed.
+- Left over — Review the [42-round Micro view](../docs/context-wall/density/wall-context-all.png) and other fixture renders. Terminal fonts and other platforms remain unverified. The latest recorded round wins at repeated lengths. Unrelated edits remain uncommitted.
+- Binary size — 2,173,440 → 2,191,360 bytes on Windows.
+
 ## Plan
 
 - [x] Extend Session brick sizes and scroll Context by round and occurrence
@@ -11,9 +17,13 @@
   - [x] G3 — Fixed bottom references, deduplication, spacing, zero, missing and nonmonotonic values.
     - Where — `Context::sample_usage` samples recorded input usage by occurrence count. `Flow::screen_x` locates both dots and reference arrows. `ui::draw_input_references` handles edges, collisions and unavailable usage.
     - Evidence — 17 Context tests and strict Clippy passed, including compaction, latest duplicate wins, zero, total-only usage, nonmonotonic values, four themes and alignment across both scroll axes and all sizes. The separate private probe confirmed all four supplied measurements.
-- [ ] Document and verify Session density and Context axes
-  - [ ] G4 — Fixtures and private rollout, comparisons, workspace compatibility and clean checks.
+- [x] Document and verify Session density and Context axes
+  - [x] G4 — Fixtures and private rollout, comparisons, workspace compatibility and clean checks.
+    - Where — `src/context/tests.rs`, `src/layout.rs`, `src/ui.rs`, `PLAN.md`, `MAP.md`, `README.md`, `docs/SESSION-IMPORT.md` and the [guide and ten renders](../docs/context-wall/README.md#density-comparisons).
+    - Evidence — Codex, both gev captures and both compaction/window fixtures passed. The private check traversed all 171 activities and 3,542 Context slots at all four sizes, confirmed the supplied input counts and usage, and showed four labels at Micro. Only public fixture frames were saved. Both modes have four 120 × 26 comparisons. The 150 × 48 Micro frame contains all 2,722 Codex slots. A scrolled Compact frame begins at round 23, column 61.
+    - Verification — The temporary probe initially shared a Cargo target with the workspace, which reused two probe tests outside their environment. Separate build directories resolved this. The first minimal export lacked PLAN.md for a fixture file link. The full clean archive of `c78de73` passed `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --quiet -- -D warnings` and `cargo test --locked --all-targets --quiet` with 146 library and three main tests. Both release builds used the same command and existing workspace edits. No ingestion changes, paid requests or remote CI.
   - [ ] Manual visual acceptance.
+    - Pending as requested. The renders use Ratatui test-backend cells. Horizontal input uses native wheel events or Shift+wheel, subject to terminal support.
 
 Baseline release build on Windows with existing workspace edits, `cargo build --release --locked --bin gevh`, 2,173,440 bytes.
 

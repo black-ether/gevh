@@ -1,44 +1,76 @@
 # Context wall visual review
 
-Open an imported Session and click **Execution / Context** in its toolbar. The active mode is underlined. On small panes the labels shorten to **Exec / Ctx** or **E / C**. Execution opens first. Context fills the available height. Each mode remembers its selection and scroll position for this launch.
+Open an imported Session and click **Execution / Context** in its toolbar. The active mode is underlined. On small panes the labels shorten to **Exec / Ctx** or **E / C**. Execution opens first. Use **−** and **+** to step through Micro (1×1), Compact (2×1), Small (3×1, default) and Large (4×2 with a one-cell gutter). **t** cycles to the next larger size and wraps to Micro. The two modes save their sizes separately in `appearance.conf`. Selection and scrolling are independent for this launch.
 
-Click a brick or dot, or use **←** and **→** to step through positions. **j** and **k** move between physical rows. Scroll with the wheel, Page Up, Page Down, Home or End. **Enter** opens Detail. In Detail, **Enter** toggles Metadata and **p** pins or resumes following. A pin stays on its original round and input when the wall changes.
+Click a brick or dot, or use **←** and **→** to step through positions. **j** and **k** move between rows. In Context each row is a single round. Pan by three occurrences with the horizontal wheel or **Shift+wheel**. Arrow navigation brings the selected position into view. Shorter rounds can scroll entirely past the left edge while their numbers stay in place. Scroll vertically with the wheel, Page Up, Page Down, Home or End. **Enter** opens Detail. In Detail, **Enter** toggles Metadata and **p** pins or resumes following. A pin stays on its original round and input when the wall changes.
 
 ## Reading a row
 
-- The number identifies the model round. A repeated number with **↳** continues a wrapped row. **!** flags a round coverage gap. The selectable **●** closes the row and shows model usage, timing, lifecycle and coverage.
+- The number identifies the model round. Check input or model Detail for coverage gaps, including incomplete reconstructions with no known missing positions. The selectable **●** closes the row and shows model usage, timing, lifecycle and coverage.
 - In text mode, **c** marks instructions, **?** a user message, **t** thinking or assistant content, **a** a final answer, **e** a tool invocation and **r** a result. Other input roles use a generic glyph. Every input keeps its array position.
-- Recorded inputs have no suffix. **·** marks inferred membership, **✓** hash verification and **×** an unavailable position. Check Detail for the full evidence and Metadata for identifiers. A gap without known positions adds no bricks.
+- Recorded inputs have no suffix. **·** marks inferred membership, **✓** hash verification and **×** an unavailable position. When a suffix cannot fit, inferred membership uses italics and verification uses an underline. Wide emoji fall back to text. At Micro, **⊗**, **⊘** and **◌** combine the dot with failed, cancelled and incomplete states. Check Detail for the full evidence and Metadata for identifiers. A gap without known positions adds no bricks.
 - Blue, olive, amber, violet and rose cycle by introduction interval. History items keep their source interval when sampled again. A replacement begins at its compaction record. Gray indicates unknown origin. Dark, middle and light shades follow the same information categories as Execution. Selection is green by default.
-- Width counts positions at the current tile size. Only the model dot reports request usage. Unknown metrics stay unknown.
 
-The images below use Ratatui test-backend cells, Slate, bold text and 10 × 20 pixel cells. Fonts can differ in a terminal. All captured content comes from repository fixtures.
+## Input-token references
 
-## Accumulation across rounds
+The **Input tok refs** axis samples up to four model rounds. Each **↑** aligns with the dot immediately after that round’s inputs. Read **↑47.6k** as roughly 47,600 recorded input tokens for one request. Select the dot for its exact recorded usage. The arrow follows the dot’s column when panning or changing density. Vertical scrolling leaves the references in place, even when the source round is above or below the viewport.
+
+Horizontal distance counts ordered occurrences. Their token lengths vary. A reference describes the whole request, so there is no per-brick token value or interpolation between arrows. A shorter context after compaction can have more tokens than a longer one. Zero appears as **0**. Rounds lacking recorded input usage are skipped, even when total usage is known.
+
+The newest round with recorded input usage gets first priority. Each further sample uses the endpoint farthest from its nearest existing sample. Ties and repeated lengths favor the newest eligible round. Labels can move to the left of their arrow near an edge. Off-screen or overlapping labels drop out. The legend shortens as space permits, down to **In**. A pane only tall enough for one brick gives that brick priority.
+
+## Density comparisons
+
+The eight frames below use the same [Codex fixture](../../tests/fixtures/codex.jsonl), 120 × 26 terminal, Slate theme, bold text, green selection and hidden shortcut hints. Each Context frame selects round 03, input 11. Execution selects activity 8. These are Ratatui test-backend renders with 10 × 20 pixel cells. Terminal fonts can vary.
+
+| Size | Context | Execution |
+|---|---|---|
+| Large 4×2 | ![Large Context](density/wall-context-large.png) | ![Large Execution](density/wall-execution-large.png) |
+| Small 3×1 | ![Small Context](density/wall-context-small.png) | ![Small Execution](density/wall-execution-small.png) |
+| Compact 2×1 | ![Compact Context](density/wall-context-compact.png) | ![Compact Execution](density/wall-execution-compact.png) |
+| Micro 1×1 | ![Micro Context](density/wall-context-micro.png) | ![Micro Execution](density/wall-execution-micro.png) |
+
+### All 42 rounds at Micro
+
+At 150 × 48 the entire fixture fits. All 2,680 inputs and 42 inference dots remain separate. The four arrows correspond to rounds 01, 22, 32 and 42.
+
+![Maximum density with all 42 numbered rounds and four input-token references](density/wall-context-all.png)
+
+### Compact after scrolling
+
+At 120 × 26 the first visible round is 23. The first 60 positions have scrolled past the left edge. The arrow for round 22 remains below its column, and round 39’s selected dot appears in green.
+
+![Panned Context with fixed numbers and two visible reference arrows](density/wall-context-pan.png)
+
+## Earlier milestone
+
+The following fixture captures document the accepted `f6f027f` design. Its **!** flagged nonempty round coverage gaps and **↳** marked wrapped continuations. The current wall keeps warnings in Detail and shows only numbers on the left.
+
+### Accumulation across rounds
 
 [Codex fixture](../../tests/fixtures/codex.jsonl) at 108 × 19. Follow the original blue inputs down the wall. Round 2 adds the progress message, call and result in olive. The selected first dot is green.
 
 ![Accumulating request inputs with stable origin hues](wall-accumulation.png)
 
-## After compaction
+### After compaction
 
 [Replacement fixture](../../tests/fixtures/context-window.jsonl) at 114 × 18. Round 3 contains seven inputs. Round 4 has only the two replacement messages sampled from line 9. The new user message repeats earlier wording and has its own origin.
 
 ![Four rounds ending in a shorter replacement snapshot with the summary selected](wall-compact.png)
 
-## Retained tool result
+### Retained tool result
 
 Codex at 128 × 24. The selected result occurs at input 11 in round 3 and also appears in round 2. Pin it, select its counterpart in another round, then switch to Execution. The pin should still say **R03·11**.
 
 ![Selected result from line 24, with inferred membership and the earlier round in Detail](wall-result.png)
 
-## Narrow terminal
+### Narrow terminal
 
 Codex at 42 × 19. Round 3 wraps onto a second physical line. Round 7 uses three. The round number stays with each continuation.
 
 ![Narrow Context wall with repeated round numbers and continuation arrows](wall-narrow.png)
 
-## Recorded gev inputs
+### Recorded gev inputs
 
 [gev NEED](../../tests/fixtures/gev/need/events.jsonl) at the same 128 × 24 as the Codex result above. The four inputs in round 2 include the fetched text in its recorded user role. [gev direct](wall-direct.png) shows a single request.
 
