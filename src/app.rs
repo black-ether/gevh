@@ -267,7 +267,10 @@ impl SettingsPage {
 pub(crate) enum DetailId {
     Demo(u64),
     Imported(String),
-    Input { round: String, index: usize },
+    Input {
+        round: String,
+        source: crate::context::Source,
+    },
 }
 
 #[derive(Default)]
@@ -368,6 +371,7 @@ pub struct App {
     pub(crate) context: crate::context::Context,
     pub(crate) in_context: bool,
     other_wall: Option<SavedWall>,
+    pub(crate) reveal_mapped: bool,
     pub mode: Mode,
     pub glyphs: Glyphs,
     /// Size follows the active mode. Context scrolls in whole occurrences.
@@ -492,6 +496,7 @@ impl App {
             self.arrived = 0;
             self.wall_anchor = None;
             self.other_wall = None;
+            self.reveal_mapped = false;
             self.flow = Flow::default();
             self.scroll = 0;
             self.left = 0;
@@ -550,6 +555,7 @@ impl App {
             context: Default::default(),
             in_context: false,
             other_wall: None,
+            reveal_mapped: false,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             size: Size::default(),
@@ -663,7 +669,7 @@ impl App {
             } else {
                 DetailId::Input {
                     round: row.id.clone(),
-                    index: i - row.start,
+                    source: row.source(i),
                 }
             }
         } else if self.snapshot().is_some() {
@@ -675,7 +681,7 @@ impl App {
 
     fn wall_slot(&self, id: &DetailId) -> Option<usize> {
         match id {
-            DetailId::Input { round, index } => self.context.slot(round, Some(*index)),
+            DetailId::Input { round, source } => self.context.slot(round, Some(*source)),
             DetailId::Imported(id) if self.in_context => self.context.slot(id, None),
             DetailId::Imported(id) => self.wall_ids.iter().position(|x| x == id),
             DetailId::Demo(_) => None,
@@ -683,9 +689,27 @@ impl App {
     }
 
     pub(crate) fn toggle_wall(&mut self) {
-        if self.snapshot().is_none() {
-            return;
-        }
+        let Some(s) = self.snapshot() else { return };
+        let mapped = self.sel.and_then(|slot| {
+            if self.in_context {
+                let id = self.context.execution_id(s, slot)?;
+                self.wall_ids.iter().position(|v| v == id)
+            } else {
+                let previous = self
+                    .other_wall
+                    .as_ref()
+                    .and_then(|state| state.selected.as_ref());
+                let preferred = match previous {
+                    Some(DetailId::Input { round, source }) => {
+                        self.context.slot(round, Some(*source))
+                    }
+                    Some(DetailId::Imported(id)) => self.context.slot(id, None),
+                    _ => None,
+                };
+                self.context
+                    .matching_slot(s, &self.wall_ids[slot], preferred)
+            }
+        });
         self.remember_wall_anchor();
         let saved = SavedWall {
             selected: self.sel.map(|i| self.slot_id(i)),
@@ -704,10 +728,11 @@ impl App {
             self.wall_ids.len()
         };
         self.flow = Flow::default();
-        self.sel = match &previous {
+        self.reveal_mapped = mapped.is_some();
+        self.sel = mapped.or_else(|| match &previous {
             Some(state) => state.selected.as_ref().and_then(|id| self.wall_slot(id)),
             None => (self.arrived > 0).then_some(0),
-        };
+        });
         let state = previous.unwrap_or_default();
         self.wall_anchor = state.anchor;
         self.scroll = state.scroll;
@@ -822,8 +847,8 @@ impl App {
         match self.detail_id(pane)? {
             DetailId::Demo(id) => self.events().iter().position(|e| e.id == id),
             DetailId::Imported(id) => self.wall_ids.iter().position(|x| *x == id),
-            DetailId::Input { round, index } => {
-                self.context.slot(&round, Some(index))?;
+            DetailId::Input { round, source } => {
+                self.context.slot(&round, Some(source))?;
                 self.wall_ids.iter().position(|x| *x == round)
             }
         }
@@ -854,11 +879,11 @@ impl App {
         &self,
         pane: crate::bsp::PaneId,
     ) -> Option<crate::context::Input<'_>> {
-        let DetailId::Input { round, index } = self.detail_id(pane)? else {
+        let DetailId::Input { round, source } = self.detail_id(pane)? else {
             return None;
         };
         self.context
-            .input(self.snapshot()?, self.context.slot(&round, Some(index))?)
+            .input(self.snapshot()?, self.context.slot(&round, Some(source))?)
     }
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
@@ -1945,6 +1970,12 @@ impl App {
             _ => {}
         }
         let viewport_h = self.session_input_geometry(pane, viewport_h);
+        if matches!(
+            key.code,
+            KeyCode::Home | KeyCode::End | KeyCode::PageDown | KeyCode::PageUp
+        ) {
+            self.reveal_mapped = false;
+        }
 
         match key.code {
             KeyCode::Enter => {

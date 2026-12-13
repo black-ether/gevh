@@ -19,6 +19,15 @@ pub(crate) struct Row {
     pub dot: usize,
     activity: usize,
     line: usize,
+    input_lines: Vec<usize>,
+}
+
+// Several request-local copies or replacement items can share one record.
+// Their ordinal within that immutable record disambiguates pins only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Source {
+    line: usize,
+    within_line: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +55,7 @@ impl Context {
                     start: index.count,
                     dot,
                     line: a.records[0].line,
+                    input_lines: r.inputs.iter().map(|o| o.line).collect(),
                 });
                 for item in &r.inputs {
                     if item.reference.is_some() {
@@ -134,16 +144,75 @@ impl Context {
         })
     }
 
-    pub fn slot(&self, id: &str, input: Option<usize>) -> Option<usize> {
+    pub fn slot(&self, id: &str, input: Option<Source>) -> Option<usize> {
         let row = self.rows.iter().find(|row| row.id == id)?;
-        match input {
-            Some(i) => (i < row.dot - row.start).then(|| row.start + i),
-            None => Some(row.dot),
+        let Some(source) = input else {
+            return Some(row.dot);
+        };
+        let i = row.input_lines.partition_point(|&line| line < source.line) + source.within_line;
+        (row.input_lines.get(i) == Some(&source.line)).then_some(row.start + i)
+    }
+
+    pub fn execution_id<'a>(&'a self, s: &'a Session, slot: usize) -> Option<&'a str> {
+        let Some(input) = self.input(s, slot) else {
+            return Some(&self.locate(slot).1.id);
+        };
+        let mut matches = s.execution().filter(|a| owns_input(a, input.item));
+        let owner = matches.next()?;
+        matches.next().is_none().then_some(&owner.id)
+    }
+
+    pub fn matching_slot(&self, s: &Session, id: &str, previous: Option<usize>) -> Option<usize> {
+        let activity = s.resolve(id)?;
+        if activity.round.is_some() {
+            return self.slot(id, None);
         }
+        let find = |row: &Row| {
+            let index = row
+                .round(s)
+                .inputs
+                .iter()
+                .position(|o| owns_input(activity, o))?;
+            Some(row.start + index)
+        };
+        if let Some(slot) = previous {
+            if self
+                .input(s, slot)
+                .is_some_and(|i| owns_input(activity, i.item))
+            {
+                return Some(slot);
+            }
+            if let Some(found) = find(self.locate(slot).1) {
+                return Some(found);
+            }
+        }
+        self.rows.iter().find_map(find)
     }
 }
 
+fn owns_input(a: &Activity, item: &Occurrence) -> bool {
+    // Only sampled native history has a cross-round identity. A command's
+    // parent link does not make the command the owner of a tool result.
+    item.reference.is_some()
+        && matches!(
+            a.kind,
+            Kind::Instruction | Kind::User | Kind::Assistant | Kind::Tool
+        )
+        && (a.details.iter().any(|o| o.line == item.line && o.role == item.role && o.reference == item.reference)
+            // Codex can fold a repeated developer message into base instructions.
+            || (a.kind == Kind::Instruction && a.records.iter().any(|r| r.line == item.line && r.event == "message")))
+}
+
 impl Row {
+    pub fn source(&self, slot: usize) -> Source {
+        let index = slot - self.start;
+        let line = self.input_lines[index];
+        Source {
+            line,
+            within_line: index - self.input_lines.partition_point(|&n| n < line),
+        }
+    }
+
     pub fn model<'a>(&self, s: &'a Session) -> &'a Activity {
         &s.activities[self.activity]
     }

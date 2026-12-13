@@ -6,7 +6,9 @@ Started: 2026-12-13T20:09:34+08:00
 - [x] G1. Qualify correlated native response intervals, preserve stronger evidence and measure coverage.
   - Where: `semantic/response.rs`, `semantic/tools.rs` and `execution.rs` qualify and display native pairs independently of durations.
   - Evidence: Three tool_interval tests including the reference. Duration coloring rises from 252 to 295 of 368 activities, adding 41 public and two private pairs.
-- [ ] G2. Map and reveal reliable selections across modes without changing independent state or pins.
+- [x] G2. Map and reveal reliable selections across modes without changing independent state or pins.
+  - Where: `src/context.rs`, `src/app.rs`, `src/ui.rs`. Pins resolve by round ID, source line and ordinal within the source record.
+  - Evidence: All 24 Context tests passed, including retained results, identical messages, replacement copies, command fallback, late round reveal and density preferences.
 - [ ] G3. Show neutral Duration selection and verify real and simulated rendering.
 - [ ] G4. Show selected activity and round progress with playback-safe counts and clocks.
 - [ ] Verify fixtures and reference, update milestone and examples, run formatting, strict Clippy and a clean suite.

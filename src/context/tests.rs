@@ -155,8 +155,8 @@ fn selection_scroll_follow_and_pin_are_independent() {
     frame(&mut app);
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::End);
-    let execution = (app.sel, app.follow, app.scroll);
     toggle(&mut app);
+    app.sel = Some(0); // Inspect the unowned additional_tools input.
     let screen = frame(&mut app);
     assert!(app.in_context);
     assert!(screen.to_string().contains("Content unavailable"));
@@ -187,7 +187,16 @@ fn selection_scroll_follow_and_pin_are_independent() {
     frame(&mut app);
     assert_eq!(app.detail_input(pane).unwrap().number, 3);
     toggle(&mut app);
-    assert_eq!((app.sel, app.follow, app.scroll), execution);
+    let activity = app
+        .snapshot()
+        .unwrap()
+        .resolve(&app.wall_ids[app.sel.unwrap()])
+        .unwrap();
+    assert_eq!(activity.kind, Kind::Tool);
+    assert!(activity
+        .details
+        .iter()
+        .any(|o| o.reference.as_deref() == Some("history:11")));
     assert!(frame(&mut app).to_string().contains("Round 03"));
     toggle(&mut app);
     frame(&mut app);
@@ -210,6 +219,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
     assert_eq!(app.sel, Some(app.context.rows[2].start));
     key(&mut app, KeyCode::Char('j'));
     assert_eq!(app.sel, Some(app.context.rows[3].start));
+    app.sel = Some(app.context.rows[3].start + 1); // Source-backed developer message.
     key(&mut app, KeyCode::PageDown);
     frame(&mut app);
     let context = (app.sel, app.scroll);
@@ -218,7 +228,12 @@ fn selection_scroll_follow_and_pin_are_independent() {
     frame(&mut app);
     toggle(&mut app);
     frame(&mut app);
-    assert_eq!((app.sel, app.scroll), context);
+    assert_eq!(app.sel, context.0);
+    assert!(app
+        .hits
+        .blocks
+        .iter()
+        .any(|(slot, _)| Some(*slot) == app.sel));
     for size in Size::ALL {
         app.size = size;
         render(&mut app, 48, 16);
@@ -243,6 +258,72 @@ fn selection_scroll_follow_and_pin_are_independent() {
             .iter()
             .all(|(_, r)| r.width == size.dims().0));
         assert!(app.flow.blocks.windows(2).all(|b| b[1].y >= b[0].y));
+    }
+}
+
+#[test]
+fn selection_maps_observations_and_retains_the_preferred_result() {
+    let mut app = App::from_session(load("context-window.jsonl"));
+    let slot = |app: &App, line| {
+        app.wall_ids
+            .iter()
+            .position(|id| {
+                app.snapshot()
+                    .unwrap()
+                    .resolve(id)
+                    .unwrap()
+                    .details
+                    .iter()
+                    .any(|o| o.line == line)
+            })
+            .unwrap()
+    };
+    let tool = slot(&app, 3);
+    app.sel = Some(slot(&app, 5)); // Same text as line two.
+    app.toggle_wall();
+    assert_eq!(app.sel, Some(app.context.rows[1].start + 4));
+    let result = app.context.rows[2].start + 3;
+    app.sel = Some(result);
+    app.toggle_wall();
+    assert_eq!(app.sel, Some(tool));
+    app.toggle_wall();
+    assert_eq!(app.sel, Some(result));
+    app.toggle_wall();
+    app.sel = Some(slot(&app, 2));
+    app.toggle_wall();
+    assert_eq!(app.sel, Some(app.context.rows[2].start + 1));
+    app.sel = Some(app.context.rows[3].start + 1); // Replacement copy.
+    app.toggle_wall();
+    assert_eq!(app.sel, Some(slot(&app, 2)));
+    app.sel = Some(tool);
+    app.toggle_wall();
+    assert_eq!(app.sel, Some(app.context.rows[1].start + 2));
+    app.toggle_wall();
+    assert_eq!(app.sel, Some(tool));
+}
+
+#[test]
+fn selection_reveals_same_round_in_both_viewports() {
+    for fixture in ["codex.jsonl", "gev/need/events.jsonl"] {
+        let mut app = App::from_session(load(fixture));
+        let last = app.context.rows.last().unwrap();
+        let dot = last.dot;
+        let execution = app.wall_ids.iter().position(|id| *id == last.id).unwrap();
+        app.sel = Some(execution);
+        for expected in [dot, execution] {
+            app.toggle_wall();
+            render(&mut app, 40, 14);
+            assert_eq!(app.sel, Some(expected));
+            assert!(
+                app.hits.blocks.iter().any(|(slot, _)| *slot == expected),
+                "{fixture} {expected} context={} left={} scroll={} {:?} {:?}",
+                app.in_context,
+                app.left,
+                app.scroll,
+                app.flow.block(expected),
+                app.hits.blocks.first()
+            );
+        }
     }
 }
 
@@ -428,6 +509,7 @@ fn middle_drag_follows_both_axes_in_whole_tiles_and_releases_at_every_size() {
     use MouseEventKind::{Down, Drag, Up};
     let mut app = App::from_session(load("codex.jsonl"));
     app.toggle_wall();
+    app.sel = Some(0);
     for size in Size::ALL {
         app.size = size;
         app.left = 0;
@@ -495,6 +577,7 @@ fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
     shift(&mut app, KeyCode::Right);
     assert_eq!((app.sel, app.left, app.scroll), (selected, 0, 0));
     toggle(&mut app);
+    app.sel = Some(0);
     render(&mut app, 128, 26);
     let (detail, pin) = app.hits.detail_pin_buttons[0];
     click(&mut app, pin);
@@ -575,6 +658,12 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
         toggle(&mut app);
         render(&mut app, 50, 18);
         assert_eq!(app.left_column(), 0);
+        // Unmapped commands leave the saved Context pan and selection alone.
+        app.sel = app
+            .wall_ids
+            .iter()
+            .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
+        assert!(app.sel.is_some());
         toggle(&mut app);
         render(&mut app, 40, 16);
         assert_eq!(app.left_column(), 9);
