@@ -321,6 +321,7 @@ pub struct App {
     pub(crate) imported: Option<crate::session::Session>,
     // Selection and hit testing use slots in this projection, never evidence offsets.
     pub(crate) wall_ids: Vec<String>,
+    pub(crate) wall_groups: Vec<usize>,
     wall_anchor: Option<(String, u16)>,
     pub mode: Mode,
     pub glyphs: Glyphs,
@@ -417,6 +418,7 @@ impl App {
             session,
             imported,
             wall_ids: Vec::new(),
+            wall_groups: Vec::new(),
             wall_anchor: None,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
@@ -522,17 +524,27 @@ impl App {
     pub(crate) fn sync_wall(&mut self) {
         self.remember_wall_anchor();
         let Some(s) = &self.imported else { return };
-        let ids = crate::execution::wall_ids(s);
-        if ids == self.wall_ids {
+        let order = crate::execution::wall_order(s);
+        if order.iter().map(|a| &a.id).eq(&self.wall_ids) {
             return;
         }
         self.sel = self
             .sel
             .and_then(|i| self.wall_ids.get(i))
-            .and_then(|id| ids.iter().position(|next| next == id))
-            .or_else(|| (!ids.is_empty()).then_some(0));
-        self.arrived = ids.len();
-        self.wall_ids = ids.into_iter().map(str::to_owned).collect();
+            .and_then(|id| order.iter().position(|next| &next.id == id))
+            .or_else(|| (!order.is_empty()).then_some(0));
+        // Count preceding boundaries in display order, including those above the viewport.
+        // The dot closes its interval. This says nothing about the round's actual inputs.
+        let mut group = 0;
+        (self.wall_ids, self.wall_groups) = order
+            .into_iter()
+            .map(|activity| {
+                let slot = (activity.id.clone(), group);
+                group += usize::from(activity.round.is_some());
+                slot
+            })
+            .unzip();
+        self.arrived = self.wall_ids.len();
         self.restore_wall_anchor();
     }
 
@@ -3250,6 +3262,60 @@ mod viewport_tests {
         key(&mut app, KeyCode::Char('p'));
         assert_eq!(app.detail_event_index(0), Some(3));
         assert!(app.hits.file_links.is_empty());
+    }
+
+    #[test]
+    fn imported_inference_slots_follow_and_pin_by_round() {
+        let session = crate::session::import(
+            "gev",
+            std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
+        )
+        .unwrap();
+        let mut app = App::from_session(session);
+        app.open_prompt_workspace();
+        let detail = *app
+            .kinds
+            .iter()
+            .find(|(_, k)| **k == Kind::Detail)
+            .unwrap()
+            .0;
+        let mut terminal = Terminal::new(TestBackend::new(112, 24)).unwrap();
+        frame(&mut app, &mut terminal);
+        let slots = app.hits.blocks.clone();
+        assert_eq!(slots.len(), 3);
+        let dot = slots[2].1;
+        assert_eq!((dot.width, dot.height), (3, 1));
+        assert_eq!(
+            terminal.backend().buffer()[(dot.x + 1, dot.y)].symbol(),
+            "●"
+        );
+        click(&mut app, dot); // Padding still belongs to the dot.
+        app.pointer = None;
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.sel, Some(2));
+        assert!(body_text(&app, &terminal, detail).contains("#3 Model inference  done"));
+        app.toggle_detail_pin(detail);
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Left);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.sel, Some(0));
+        assert_eq!(app.hits.blocks, slots);
+        assert_eq!(
+            app.detail_id(detail),
+            Some(DetailId::Imported(app.wall_ids[2].clone()))
+        );
+        assert!(body_text(&app, &terminal, detail).contains("#3 Model inference"));
+        app.toggle_detail_pin(detail);
+        frame(&mut app, &mut terminal);
+        let text = body_text(&app, &terminal, detail);
+        assert!(text.contains("#1 Model inference  done") && text.contains("first token 3 ms"));
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            dot.x + 1,
+            dot.y,
+        );
+        assert_eq!(app.sel, Some(2));
     }
 
     #[test]

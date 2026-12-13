@@ -1,6 +1,6 @@
 //! Presentation of semantic activities. Raw records stay in expanded metadata.
-use crate::appearance::Palette;
-use crate::data::{Answer, Io, Kind as Brick, Status};
+use crate::appearance::{Palette, Tone};
+use crate::data::{Answer, Kind as Brick, Status};
 use crate::session::{
     semantic::{self, Command, Content, Data, Generic, Operation, Part, Role, SemanticActivity},
     Activity, Evidence, Link, Occurrence, Session,
@@ -18,22 +18,33 @@ pub(crate) fn clean(line: &str) -> String {
         .collect()
 }
 
-pub(crate) fn category(content: &Content<'_>) -> (Brick, Io) {
-    match content {
-        Content::Message(m) => match m.role {
-            Role::BaseInstructions | Role::System | Role::Developer => (Brick::Context, Io::Read),
-            Role::User => (Brick::Question, Io::Read),
-            Role::FinalAnswer => (Brick::Answer, Io::Write),
-            Role::Assistant | Role::Commentary | Role::Other => (Brick::Think, Io::Write),
-        },
-        Content::Model(_) => (Brick::Think, Io::Both),
-        Content::Tool(_) => (Brick::Exec, Io::Both),
-        Content::Shell(_) => (Brick::Shell, Io::Both),
-        Content::Files(_) => (Brick::WriteFile, Io::Write),
-        Content::Generic(Generic::Retrieval { .. }) => (Brick::ReadFile, Io::Read),
-        Content::Generic(Generic::Compaction { .. }) => (Brick::Context, Io::Read),
-        Content::Generic(Generic::Child { .. }) => (Brick::Spawn, Io::Both),
+pub(crate) fn title(view: &SemanticActivity<'_>) -> String {
+    match &view.content {
+        Content::Message(m) if m.role == Role::Commentary => "Progress".into(),
+        _ => clean(view.label),
     }
+}
+
+/// Model rounds have a dot of their own. All other slots retain their activity glyph.
+pub(crate) fn brick(content: &Content<'_>) -> Option<(Brick, Tone)> {
+    Some(match content {
+        Content::Message(m) => match m.role {
+            Role::BaseInstructions | Role::System | Role::Developer => {
+                (Brick::Context, Tone::Input)
+            }
+            Role::User => (Brick::Question, Tone::Input),
+            Role::FinalAnswer => (Brick::Answer, Tone::Output),
+            Role::Assistant | Role::Commentary => (Brick::Think, Tone::Output),
+            Role::Other => (Brick::Think, Tone::Medium),
+        },
+        Content::Model(_) => return None,
+        Content::Tool(_) => (Brick::Exec, Tone::Medium),
+        Content::Shell(_) => (Brick::Shell, Tone::Medium),
+        Content::Files(_) => (Brick::WriteFile, Tone::Medium),
+        Content::Generic(Generic::Retrieval { .. }) => (Brick::ReadFile, Tone::Medium),
+        Content::Generic(Generic::Compaction { .. }) => (Brick::Context, Tone::Medium),
+        Content::Generic(Generic::Child { .. }) => (Brick::Spawn, Tone::Medium),
+    })
 }
 
 impl From<semantic::Status> for Status {
@@ -59,14 +70,14 @@ fn parent(link: &Link) -> Option<(&str, Evidence)> {
 
 /// The reducer observes the item before creating its model on the same row.
 /// Only break that tie. A late link never moves an earlier observation.
-pub(crate) fn wall_ids(s: &Session) -> Vec<&str> {
-    let mut ids = Vec::with_capacity(s.activities.len());
+pub(crate) fn wall_order(s: &Session) -> Vec<&Activity> {
+    let mut order = Vec::with_capacity(s.activities.len());
     for row in s
         .activities
         .chunk_by(|a, b| a.records[0].line == b.records[0].line)
     {
-        let start = ids.len();
-        ids.extend(row.iter().map(|a| a.id.as_str()));
+        let start = order.len();
+        order.extend(row);
         if let Some(model) = row.iter().position(|a| a.round.is_some()) {
             if let Some(child) = row[..model].iter().position(|a| {
                 a.links
@@ -74,11 +85,11 @@ pub(crate) fn wall_ids(s: &Session) -> Vec<&str> {
                     .filter_map(parent)
                     .any(|(id, _)| id == row[model].id)
             }) {
-                ids[start + child..=start + model].rotate_right(1);
+                order[start + child..=start + model].rotate_right(1);
             }
         }
     }
-    ids
+    order
 }
 
 fn text(lines: &mut Vec<String>, value: &str) {
@@ -198,10 +209,10 @@ impl Body<'_> {
                 self.plain("Reasoning text unavailable from the source");
             }
         }
-        let order = wall_ids(s);
+        let order = wall_order(s);
         for m in &model.outputs {
             let title = match m.role {
-                Role::Commentary => "Commentary",
+                Role::Commentary => "Progress",
                 Role::FinalAnswer => "Final answer",
                 _ => "Assistant response",
             };
@@ -211,7 +222,7 @@ impl Body<'_> {
                     .iter()
                     .any(|o| o.line == m.body.line && o.content_id.as_deref() == m.body.content_id)
             }) {
-                let index = order.iter().position(|id| *id == child.id).unwrap();
+                let index = order.iter().position(|a| a.id == child.id).unwrap();
                 self.metrics(format!("{title} · #{}", index + 1));
             } else {
                 self.section(title);
@@ -672,11 +683,11 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
         occurrence_metadata(&mut lines, o);
     }
     let mut related = Some(a);
-    let order = wall_ids(s);
+    let order = wall_order(s);
     let reference = |id: &str| {
         order
             .iter()
-            .position(|x| *x == id)
+            .position(|a| a.id == id)
             .map_or_else(|| id.to_owned(), |i| format!("#{} · {id}", i + 1))
     };
     // Commands can be nested under a tool under a model. Never infer from adjacency.
@@ -839,7 +850,10 @@ mod tests {
         assert_eq!(base.kind, Kind::Instruction);
         assert_eq!(base.records.len(), 2);
         let prompt = s.execution().find(|a| a.kind == Kind::User).unwrap();
-        assert_eq!(category(&view(&s, prompt).content).0, Brick::Question);
+        assert_eq!(
+            brick(&view(&s, prompt).content),
+            Some((Brick::Question, Tone::Input))
+        );
         assert_eq!(prompt.details[0].evidence, Evidence::Recorded);
         let model = s.execution().find(|a| a.kind == Kind::Model).unwrap();
         assert_eq!(
@@ -848,7 +862,11 @@ mod tests {
         );
         let model_text = detail(&s, model).join("\n");
         let primary = model_text.split("\nMetadata\n").next().unwrap();
-        assert!(primary.contains("Visible summary") && primary.contains("Commentary · #"));
+        assert!(primary.contains("Visible summary") && primary.contains("Progress · #"));
+        assert!(model_text.contains("Phase commentary"));
+        let progress = s.semantic().find(|a| a.label == "Commentary").unwrap();
+        assert_eq!(title(&progress), "Progress");
+        assert_eq!(brick(&progress.content), Some((Brick::Think, Tone::Output)));
         assert!(primary.contains("Reasoning text unavailable from the source"));
         for hidden in [
             "A user question",
@@ -861,7 +879,7 @@ mod tests {
         }
         let answer = s
             .execution()
-            .find(|a| category(&view(&s, a).content).0 == Brick::Answer)
+            .find(|a| brick(&view(&s, a).content) == Some((Brick::Answer, Tone::Output)))
             .unwrap();
         assert_eq!(answer.details[0].evidence, Evidence::Recorded);
         assert!(matches!(
@@ -922,7 +940,10 @@ mod tests {
             .collect();
         assert_eq!(failed.len(), 2);
         for command in failed {
-            assert_eq!(category(&view(&s, command).content).0, Brick::Shell);
+            assert_eq!(
+                brick(&view(&s, command).content),
+                Some((Brick::Shell, Tone::Medium))
+            );
             let text = detail(&s, command).join("\n");
             assert!(
                 text.contains("exit_code = 1")
@@ -1073,7 +1094,7 @@ mod tests {
             .contains("Child Assistant · Recorded · #2"));
         assert_eq!(
             primary(&s, 1),
-            "Tokens · 12 input · 0 cached input · 2 reasoning\nCommentary · #2"
+            "Tokens · 12 input · 0 cached input · 2 reasoning\nProgress · #2"
         );
     }
 

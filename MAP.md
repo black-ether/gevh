@@ -22,7 +22,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/data.rs` — synthetic `Session`/`Event` model, deterministic generation, question/answer fixtures, and real demo files seeded under `<tempdir>/gevh-demo/`. Events are arrival-ordered; running/finished status is derived from the clock rather than mutated state.
 
-`src/execution.rs` — presents `Session::semantic_activity` on the imported wall and in Detail. `wall_ids` breaks same-row model and output ties for display and references. App resolves selection, viewport anchors and Detail by ID. The six typed categories share header metrics, styled content and validated workspace file targets. Script wrappers and nested commands retain separate metrics. Expanded Metadata shows source records, identifiers and evidence.
+`src/execution.rs` — presents `Session::semantic_activity` on the imported wall and in Detail. `wall_order` breaks same-row model and output ties for display and references. `App::sync_wall` counts preceding rounds in that order and resolves selection, viewport anchors and Detail by ID. `ui::draw_execution_tile` draws dots or activity glyphs using the interval palette in `src/appearance.rs`. The six typed categories share header metrics, styled content and validated workspace file targets. Script wrappers and nested commands retain separate metrics. Expanded Metadata shows source records, identifiers and evidence.
 
 `src/layout.rs` — tile sizes and cached uniform-grid geometry (`Flow`), visible-slice lookup, and row navigation. Cache inputs are count, width, size, and glyph mode; preserve visible-only drawing for stress sessions.
 

@@ -67,6 +67,8 @@ Run `cargo test --lib session::semantic` for the fixture and incremental checks.
 
 ## Rendered Detail examples
 
+These historical frames show the semantic accuracy milestone. The [current Execution wall](inference-dots/README.md) shows Progress for the Commentary role and keeps the source phase in Metadata.
+
 These excerpts come from synthetic 84 × 22 terminal frames. The toolbar, navigation row and trailing blank rows are omitted. Press Enter in Detail to switch between the content and its source evidence.
 
 ### Before the corrections

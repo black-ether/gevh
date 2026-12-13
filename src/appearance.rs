@@ -19,6 +19,42 @@ pub struct Palette {
     pub link: Color,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Input,
+    Medium,
+    Output,
+}
+
+impl Palette {
+    pub(crate) fn interval(&self, group: usize, tone: Tone) -> Color {
+        use Color::Rgb;
+        const HUES: [Color; 5] = [
+            Rgb(137, 181, 219),
+            Rgb(176, 190, 129),
+            Rgb(224, 175, 115),
+            Rgb(183, 159, 218),
+            Rgb(218, 150, 160),
+        ];
+        let mid = tint(HUES[group % HUES.len()], self.surface, 0.08);
+        match tone {
+            Tone::Input => tint(mid, self.surface, 0.15),
+            Tone::Medium => mid,
+            Tone::Output => tint(mid, Rgb(255, 255, 255), 0.22),
+        }
+    }
+}
+
+pub(crate) fn tint(c: Color, toward: Color, t: f32) -> Color {
+    match (c, toward) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            Color::Rgb(m(r1, r2), m(g1, g2), m(b1, b2))
+        }
+        (c, _) => c,
+    }
+}
+
 impl Theme {
     pub fn next(self) -> Self {
         match self {
@@ -119,6 +155,7 @@ pub enum ColorChoice {
 }
 
 impl ColorChoice {
+    const GREEN: Color = Color::Rgb(149, 224, 171);
     pub const BRICKS: &[Self] = &[
         Self::Default,
         Self::Blue,
@@ -172,7 +209,7 @@ impl ColorChoice {
         match self {
             Self::Default => ("Default", None),
             Self::Blue => ("Blue", Some(Rgb(140, 205, 255))),
-            Self::Green => ("Green", Some(Rgb(149, 224, 171))),
+            Self::Green => ("Green", Some(Self::GREEN)),
             Self::Amber => ("Amber", Some(Rgb(255, 205, 125))),
             Self::Purple => ("Purple", Some(Rgb(213, 177, 255))),
             Self::Teal => ("Teal", Some(Rgb(86, 201, 196))),
@@ -216,6 +253,10 @@ pub struct SessionColors {
 }
 
 impl SessionColors {
+    pub(crate) fn execution_selection(&self) -> Color {
+        self.selection.color().unwrap_or(ColorChoice::GREEN)
+    }
+
     pub fn brick(&self, kind: crate::data::Kind, io: crate::data::Io) -> Option<Color> {
         use crate::data::{Io, Kind};
 

@@ -11,7 +11,7 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Glyphs, HitRects, Scrollbar, SettingsPage};
-use crate::appearance::{BrickWeight, Palette};
+use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
 use crate::layout::Size;
 
@@ -439,7 +439,11 @@ fn draw_settings(frame: &mut Frame, app: &App) {
                 color_row(
                     "7 Selection highlight",
                     colors.selection.label(),
-                    Some(colors.selection.color().unwrap_or(palette.accent)),
+                    Some(if app.imported.is_some() {
+                        colors.execution_selection()
+                    } else {
+                        colors.selection.color().unwrap_or(palette.accent)
+                    }),
                 ),
             ]
             .into_iter()
@@ -540,17 +544,6 @@ fn glyph_ink(io: Io, st: Status) -> Color {
     }
 }
 
-/// Mixes `c` toward `toward` by `t` (0..=1).
-fn tint(c: Color, toward: Color, t: f32) -> Color {
-    match (c, toward) {
-        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
-            let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-            Color::Rgb(m(r1, r2), m(g1, g2), m(b1, b2))
-        }
-        (c, _) => c,
-    }
-}
-
 fn is_light(color: Color) -> bool {
     match color {
         Color::Rgb(r, g, b) => {
@@ -648,10 +641,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
 /// Draws the wall and records its scrollable content rectangle.
 ///
-/// Tiles are solid filled blocks on a dark board. Only those intersecting the viewport are
-/// touched: the flow keeps them in draw order, so a binary search finds the visible slice.
-/// The wall inside a pane: the pane supplies the border and the title row, so this draws only the
-/// board and records the visible tiles for hit testing.
+/// Dots and bricks share the same layout and hit rectangles.
 fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRects) {
     let palette = app.theme.palette();
     let bg = app
@@ -683,30 +673,6 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     let animate = app.animate;
     let buf = frame.buffer_mut();
     for (ev_idx, bx, by, bw) in visible {
-        let (kind, io, status, glyph, expensive) = if let Some(s) = &app.imported {
-            let view = s.semantic_activity(&app.wall_ids[ev_idx]).unwrap();
-            let (kind, io) = crate::execution::category(&view.content);
-            let status = Status::from(view.status);
-            let glyph = match status {
-                Status::Failed | Status::Cancelled | Status::Incomplete => {
-                    app.status_glyph(status, 0).to_owned()
-                }
-                _ if glyphs == Glyphs::Text => kind.glyph().to_string(),
-                _ => kind.emoji().to_string(),
-            };
-            let expensive = matches!(view.content, crate::session::semantic::Content::Model(m)
-                if m.usage.as_ref().and_then(|u| u.total).is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS));
-            (kind, io, status, glyph, expensive)
-        } else {
-            let ev = &app.session.events[ev_idx];
-            (
-                ev.kind,
-                ev.io,
-                ev.status_at(now),
-                app.tile_glyph(ev),
-                ev.tokens > crate::data::EXPENSIVE_TOKENS,
-            )
-        };
         let full_y = area.y as i32 + by as i32 - scroll as i32;
         if full_y + tile_h as i32 <= area.y as i32 || full_y >= area.bottom() as i32 {
             continue;
@@ -721,10 +687,16 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
             ev_idx,
             Rect::new(area.x + bx, top, bw, bottom.saturating_sub(top)),
         ));
+        if let Some(session) = &app.imported {
+            let view = session.semantic_activity(&app.wall_ids[ev_idx]).unwrap();
+            draw_execution_tile(buf, app, &palette, vis, ev_idx, &view, bg);
+            continue;
+        }
+        let ev = &app.session.events[ev_idx];
         draw_tile(
             buf,
-            io,
-            status,
+            ev.io,
+            ev.status_at(now),
             vis,
             sel == Some(ev_idx),
             current == Some(ev_idx),
@@ -732,18 +704,89 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
             glyphs,
             animate,
             now,
-            &glyph,
-            expensive,
+            &app.tile_glyph(ev),
+            ev.tokens > crate::data::EXPENSIVE_TOKENS,
             palette.accent,
             app.session_colors.selection.color(),
             bg,
-            app.session_colors.brick(kind, io),
+            app.session_colors.brick(ev.kind, ev.io),
             app.brick_weight,
         );
     }
 }
 
-/// One block.
+fn draw_execution_tile(
+    buf: &mut Buffer,
+    app: &App,
+    palette: &Palette,
+    rect: Rect,
+    index: usize,
+    view: &crate::session::semantic::SemanticActivity<'_>,
+    bg: Color,
+) {
+    let group = app.wall_groups[index];
+    let selected = app.sel == Some(index);
+    let highlight = app.session_colors.execution_selection();
+    let status = Status::from(view.status);
+    let y = rect.y + (rect.height - 1) / 2;
+    let mut style = Style::new();
+    if app.brick_weight.is_bold(selected) {
+        style = style.bold();
+    }
+    let Some((kind, tone)) = crate::execution::brick(&view.content) else {
+        let x = rect.x + (rect.width - 1) / 2;
+        let mut ink = palette.interval(group, Tone::Medium);
+        if selected {
+            ink = highlight;
+            style = style.bold().underlined();
+        }
+        if is_light(bg) {
+            ink = tint(ink, palette.background, 0.55);
+        }
+        if matches!(&view.content, crate::session::semantic::Content::Model(m)
+            if m.usage.as_ref().and_then(|u| u.total).is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS))
+        {
+            style = style.add_modifier(Modifier::RAPID_BLINK | Modifier::UNDERLINED);
+        }
+        buf[(x, y)].set_symbol("●").set_style(style.fg(ink));
+        // Keep the boundary visible even when the request failed or was cancelled.
+        let mark = match status {
+            Status::Failed => "✗",
+            Status::Cancelled => "⊘",
+            Status::Incomplete => "…",
+            _ => return,
+        };
+        if x + 1 < rect.right() {
+            buf[(x + 1, y)].set_symbol(mark).set_fg(ink);
+        }
+        return;
+    };
+
+    let fill = if selected {
+        highlight
+    } else {
+        palette.interval(group, tone)
+    };
+    let glyph = match status {
+        Status::Failed | Status::Cancelled | Status::Incomplete => {
+            app.status_glyph(status, 0).to_owned()
+        }
+        _ if app.glyphs == Glyphs::Text => kind.glyph().to_string(),
+        _ => kind.emoji().to_string(),
+    };
+    let width = (glyph.width() as u16).min(rect.width);
+    let x = rect.x + (rect.width - width) / 2;
+    let ink = if is_light(fill) {
+        palette.background
+    } else {
+        Color::White
+    };
+    buf.set_stringn(x, y, glyph, width as usize, style.fg(ink));
+    // Apply the fill last, including the continuation cell of wide glyphs.
+    buf.set_style(rect, Style::new().bg(fill));
+}
+
+/// One synthetic demo block.
 ///
 /// Shade: inputs are dark, outputs light. The shade step inside a family is age/status, never
 /// read/write on its own, so the two families stay visually distinct.
@@ -1424,13 +1467,12 @@ fn draw_detail_tab(
         .imported
         .as_ref()
         .map(|s| (s, s.semantic_activity(&app.wall_ids[index]).unwrap()));
-    let (id, title, st, io, tokens, timing, file) = if let Some((_, view)) = &imported {
+    let (id, title, st, tokens, timing, file) = if let Some((_, view)) = &imported {
         use crate::execution;
         (
             index as u64 + 1,
-            execution::clean(view.label),
+            execution::title(view),
             Status::from(view.status),
-            execution::category(&view.content).1,
             None,
             execution::timing(view),
             execution::target(&view.content),
@@ -1441,7 +1483,6 @@ fn draw_detail_tab(
             ev.id,
             ev.title.clone(),
             ev.status_at(app.clock_ms),
-            ev.io,
             Some(ev.tokens),
             format!(
                 "{:.1}s / {:.1}s  ",
@@ -1477,7 +1518,11 @@ fn draw_detail_tab(
         };
         format!("{label}  ")
     } else {
-        format!("{} {}  ", st_label(st), io.label())
+        format!(
+            "{} {}  ",
+            st_label(st),
+            app.session.events[index].io.label()
+        )
     };
     let number = format!("#{id} ");
     // In split panes, keep the complete timing together below the fixed rows.
@@ -1919,6 +1964,187 @@ fn trunc(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn imported_interval_contrast_across_themes() {
+        use crate::appearance::Theme;
+        fn luminance(color: Color) -> f64 {
+            let Color::Rgb(r, g, b) = color else {
+                panic!("expected RGB")
+            };
+            let linear = |channel: u8| {
+                let c = f64::from(channel) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for theme in [Theme::Slate, Theme::Ocean, Theme::Forest, Theme::Plum] {
+            let p = theme.palette();
+            for group in 0..5 {
+                let tones =
+                    [Tone::Input, Tone::Medium, Tone::Output].map(|tone| p.interval(group, tone));
+                assert!(tones.into_iter().all(is_light));
+                let [dark, mid, light] = tones.map(luminance);
+                assert!(dark < mid && mid < light);
+                assert!((dark + 0.05) / (luminance(p.background) + 0.05) >= 4.5);
+                assert!((mid + 0.05) / (luminance(p.surface) + 0.05) >= 4.5);
+                assert_ne!(tones[1], p.interval(group + 1, Tone::Medium));
+                assert_eq!(tones[1], p.interval(group + 5, Tone::Medium));
+            }
+        }
+    }
+
+    #[test]
+    fn imported_intervals_include_the_dot_and_keep_open_tails() {
+        use crate::session::Ingestor;
+        use std::path::Path;
+        let mut bytes = String::new();
+        let mut app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let mut previous = Vec::new();
+        for (line, group, glyph, tone) in [
+            (
+                r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":"rules"}}"#,
+                0,
+                "c",
+                Tone::Input,
+            ),
+            (
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"start"}}"#,
+                0,
+                "?",
+                Tone::Input,
+            ),
+            (
+                r#"{"type":"token_usage_record","payload":{"response_id":"a","usage":{}}}"#,
+                0,
+                "●",
+                Tone::Medium,
+            ),
+            (
+                r#"{"type":"token_usage_record","payload":{"response_id":"b","usage":{},"outcome":"failed"}}"#,
+                1,
+                "●",
+                Tone::Medium,
+            ),
+            (
+                r#"{"type":"token_usage_record","payload":{"response_id":"c","usage":{},"outcome":"cancelled"}}"#,
+                2,
+                "●",
+                Tone::Medium,
+            ),
+            (
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"next"}}"#,
+                3,
+                "?",
+                Tone::Input,
+            ),
+        ] {
+            bytes.push_str(line);
+            bytes.push('\n');
+            let mut reader =
+                Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+            reader.push(bytes.as_bytes());
+            app.imported = Some(reader.finish());
+            app.sync_wall();
+            app.sel = None;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let cells: Vec<_> = app
+                .hits
+                .blocks
+                .iter()
+                .map(|(_, r)| buf[(r.x + 1, r.y)].clone())
+                .collect();
+            assert_eq!(cells.len(), previous.len() + 1);
+            assert!(cells.starts_with(&previous));
+            let cell = cells.last().unwrap();
+            assert_eq!(cell.symbol(), glyph);
+            let palette = app.theme.palette();
+            let color = palette.interval(group, tone);
+            if glyph == "●" {
+                assert_eq!((cell.fg, cell.bg), (color, palette.surface));
+                let rect = app.hits.blocks.last().unwrap().1;
+                assert_eq!(buf[(rect.x + 2, rect.y)].symbol(), [" ", "✗", "⊘"][group]);
+            } else {
+                assert_eq!(cell.bg, color);
+            }
+            previous = cells;
+        }
+    }
+
+    #[test]
+    fn imported_wall_colors_survive_reflow_and_scrolling() {
+        let session =
+            crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+                .unwrap();
+        let mut app = App::from_session(session);
+        app.sel = None;
+        let mut render = |width, scroll| {
+            app.scroll = scroll;
+            let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+            app.hits
+                .blocks
+                .iter()
+                .map(|&(i, rect)| (i, buf[(rect.x + 1, rect.y)].clone()))
+                .collect::<Vec<_>>()
+        };
+        let all = render(108, 0);
+        assert_eq!(all.len(), 169);
+        assert_eq!(all.iter().filter(|(_, c)| c.symbol() == "●").count(), 42);
+        for top in [0, 2, 6, 10] {
+            let visible = render(40, top);
+            assert_eq!(visible[0].0, usize::from(top) * 12);
+            for (i, cell) in visible {
+                assert_eq!(cell, all[i].1, "activity {}", i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn imported_dot_selection_leaves_the_slot_background_clear() {
+        let session = crate::session::import(
+            "gev",
+            std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
+        )
+        .unwrap();
+        let mut app = App::from_session(session);
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        app.restore_appearance("selection=Green\ninput=Lavender\n");
+        for (size, glyphs) in [(Size::Small, Glyphs::Text), (Size::Large, Glyphs::Emoji)] {
+            app.size = size;
+            app.glyphs = glyphs;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let rect = app.hits.blocks[0].1;
+            let bg = board_bg(glyphs, app.theme.palette().surface);
+            for y in rect.top()..rect.bottom() {
+                for x in rect.left()..rect.right() {
+                    let c = &buf[(x, y)];
+                    assert_eq!(c.bg, bg);
+                    if (x, y) == (rect.x + 1, rect.y) {
+                        assert_eq!(c.symbol(), "●");
+                        assert_eq!(Some(c.fg), app.session_colors.selection.color());
+                        assert!(c.modifier.contains(Modifier::UNDERLINED));
+                    } else {
+                        assert_eq!(c.symbol(), " ");
+                    }
+                }
+            }
+            let retrieval = app.hits.blocks[1].1;
+            let dot = app.hits.blocks[2].1;
+            assert_eq!(
+                buf[(retrieval.x, retrieval.y)].bg,
+                buf[(dot.x + 1, dot.y)].fg
+            );
+        }
+    }
+
+    #[test]
     fn imported_model_header_separates_response_outcome_and_coverage() {
         use serde_json::json;
         let mut reader = crate::session::Ingestor::new(
@@ -1939,12 +2165,8 @@ mod tests {
         app.set_kind(crate::PaneKind::Detail);
         let mut terminal = Terminal::new(TestBackend::new(84, 22)).unwrap();
         for (i, title, body) in [
-            (
-                0,
-                "#1 Model inference  Response recorded",
-                "Commentary · #2",
-            ),
-            (1, "#2 Commentary  done", "checking"),
+            (0, "#1 Model inference  Response recorded", "Progress · #2"),
+            (1, "#2 Progress  done", "checking"),
             (
                 2,
                 "#3 Model inference  Response recorded",
