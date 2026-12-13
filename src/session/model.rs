@@ -76,6 +76,9 @@ pub struct Activity {
     pub turn: Option<String>,
     pub kind: Kind,
     pub records: Vec<Observation>,
+    // Supplemental timing must not reorder Live or alter the Context projection.
+    #[serde(skip)]
+    pub(super) message_completion: Option<Box<Observation>>,
     pub links: Vec<Link>,
     pub details: Vec<Occurrence>,
     pub gaps: Vec<String>,
@@ -148,6 +151,7 @@ impl Session {
                     turn,
                     kind,
                     records: vec![],
+                    message_completion: None,
                     links: vec![],
                     details: vec![],
                     gaps: vec![],

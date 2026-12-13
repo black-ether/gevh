@@ -23,6 +23,97 @@ fn completed(reader: &mut Ingestor, item: Value) {
 }
 
 #[test]
+fn message_completion_only_times_the_matching_message_in_either_order() {
+    let mut r = stream();
+    let message = json!({"type":"message","role":"assistant","id":"m","phase":"commentary","content":"hello","turn_id":"a"});
+    let end = json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"a","item":{"type":"AgentMessage","id":"m"},"started_at_ms":12,"completed_at_ms":144}});
+    response(&mut r, message.clone());
+    let id = r.snapshot().activities[0].id.clone();
+    let before = r.snapshot().projection(None);
+    assert_eq!(
+        r.snapshot().semantic_activity(&id).unwrap().duration(),
+        None
+    );
+    push(&mut r, end.clone());
+    assert_eq!(before, r.snapshot().projection(None));
+    let expected = Some((Duration::from_millis(132), DurationSource::Timestamps));
+    assert_eq!(
+        r.snapshot().semantic_activity(&id).unwrap().duration(),
+        expected
+    );
+    assert!(r
+        .snapshot()
+        .semantic()
+        .filter(|v| matches!(v.content, Content::Model(_)))
+        .all(|v| v.duration().is_none()));
+    let mut early = stream();
+    push(&mut early, end.clone());
+    response(&mut early, message.clone());
+    assert_eq!(
+        early.finish().semantic().next().unwrap().duration(),
+        expected
+    );
+    for (key, value) in [("turn_id", "b"), ("id", "other"), ("role", "user")] {
+        let mut wrong = stream();
+        let mut other = message.clone();
+        other[key] = value.into();
+        response(&mut wrong, other);
+        push(&mut wrong, end.clone());
+        assert!(wrong.finish().semantic().all(|v| v.duration().is_none()));
+    }
+    response(&mut r, message);
+    assert!(r.finish().semantic().all(|v| v.duration().is_none()));
+}
+
+#[test]
+fn explicit_request_pair_excludes_other_requests_and_turn_time() {
+    let mut r = Ingestor::new("gev", Path::new("tests/fixtures/broken.jsonl")).unwrap();
+    push(
+        &mut r,
+        json!({"kind":"request_start","turn_id":1,"request_id":1,"ts":"2026-01-01T00:00:00Z"}),
+    );
+    push(
+        &mut r,
+        json!({"kind":"request_end","turn_id":1,"request_id":2,"ts":"2026-01-01T00:00:01Z"}),
+    );
+    assert!(r.snapshot().semantic().all(|v| v.duration().is_none()));
+    push(
+        &mut r,
+        json!({"kind":"request_end","turn_id":1,"request_id":1,"ts":"2026-01-01T00:00:02Z"}),
+    );
+    assert_eq!(
+        r.finish().semantic().next().unwrap().duration(),
+        Some((Duration::from_secs(2), DurationSource::Timestamps))
+    );
+}
+
+#[test]
+fn explicit_file_bounds_and_recorded_zero() {
+    let mut r = stream();
+    for (id, start, end, ms) in [
+        ("a", 5, 9, None),
+        ("b", 12, 3, None),
+        ("c", 1, 4, Some(0)),
+        ("d", 2, 2, None),
+    ] {
+        push(
+            &mut r,
+            json!({"type":"event_msg","payload":{"type":"item_completed","started_at_ms":start,"completed_at_ms":end,"item":{"type":"FileChange","id":id,"duration_ms":ms}}}),
+        );
+    }
+    let s = r.finish();
+    assert_eq!(
+        s.semantic().map(|v| v.duration()).collect::<Vec<_>>(),
+        [
+            Some((Duration::from_millis(4), DurationSource::Timestamps)),
+            None,
+            Some((Duration::ZERO, DurationSource::Recorded)),
+            Some((Duration::ZERO, DurationSource::Timestamps))
+        ]
+    );
+}
+
+#[test]
 fn fixture_activities_keep_identity_evidence_and_independent_outcomes() {
     let s = import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     let before = (
@@ -408,6 +499,10 @@ fn late_exec_call_qualifies_its_result_without_overwriting_the_outcome() {
     let s = r.finish();
     let v = s.semantic_activity(&id).unwrap();
     assert_eq!(v.status, Status::Failed);
+    assert_eq!(
+        v.duration(),
+        Some((Duration::from_millis(500), DurationSource::InferredWrapper))
+    );
     let Content::Tool(t) = v.content else {
         panic!()
     };

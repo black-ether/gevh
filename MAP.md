@@ -44,7 +44,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/metrics.rs` — background system sampling every five seconds; platform implementations for CPU, RAM, GPU, disk, and network. Unavailable readings remain optional.
 
-`src/session/` — public headless ingestion. `mod.rs` frames bytes and provides open snapshots and finalized imports. `gev.rs` and `codex.rs` reduce records into the shared model and projections in `model.rs`. Library tests replay `tests/fixtures/`.
+`src/session/` — public headless ingestion. `mod.rs` frames bytes and provides open snapshots and finalized imports. `gev.rs` and `codex.rs` reduce records into the shared model and projections in `model.rs`. Codex pairs message completion evidence with message activities by native ID and role. `semantic::SemanticActivity::duration` qualifies recorded, timestamp-derived and wrapper timing. Library tests replay `tests/fixtures/`.
 
 `src/session/playback.rs` — caches native lines and gev payloads at load time and feeds due bytes to a fresh Ingestor. `App::snapshot` exposes the current open snapshot or the finalized session. The normal tick and wakeup path schedules bounded batches using Instant. Global playback buttons route through HitRects and App::playback_control. Each Detail can independently follow the latest explicit activity or observation by ID. The playback interaction tests live in `src/app/playback_tests.rs`.
 

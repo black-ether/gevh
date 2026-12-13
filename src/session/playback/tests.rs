@@ -52,6 +52,29 @@ fn interval_sources_ties_and_bounded_backlog() {
 }
 
 #[test]
+fn duration_waits_for_message_completion_at_every_speed() {
+    let t = Instant::now();
+    for speed in SPEEDS {
+        let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        let bytes=br#"{"timestamp":1000,"type":"response_item","payload":{"type":"message","id":"x","role":"assistant","phase":"final_answer","content":"done"}}
+{"timestamp":2000,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"x"},"started_at_ms":12,"completed_at_ms":144}}
+"#;
+        let (mut p, session) = Playback::prepare("codex", reader, bytes.to_vec());
+        let mut s = Some(session);
+        let duration = |s: &Session| s.semantic().next().unwrap().duration().map(|v| v.0);
+        let expected = Some(Duration::from_millis(132));
+        assert_eq!(duration(s.as_ref().unwrap()), expected);
+        while p.speed() != speed {
+            p.control(if p.speed() < speed { Faster } else { Slower }, t, &mut s);
+        }
+        start(&mut p, &mut s, t);
+        assert_eq!(duration(p.open().unwrap()), None);
+        assert!(p.advance(t + Duration::from_secs(1).div_f64(speed), &mut s));
+        assert_eq!(duration(s.as_ref().unwrap()), expected);
+    }
+}
+
+#[test]
 fn every_speed_pause_resume_reset_and_late_result() {
     let t = Instant::now();
     for (i, speed) in SPEEDS.iter().enumerate() {

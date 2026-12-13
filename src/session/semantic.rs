@@ -18,6 +18,36 @@ pub struct SemanticActivity<'a> {
     pub content: Content<'a>,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum DurationSource {
+    Recorded,
+    Timestamps,
+    InferredWrapper,
+}
+
+impl SemanticActivity<'_> {
+    /// Duration of this activity only. Never promote nested commands or observation gaps.
+    pub fn duration(&self) -> Option<(Duration, DurationSource)> {
+        if let Some(d) = self.timing.duration {
+            return Some((d, DurationSource::Recorded));
+        }
+        if let (Some(start), Some(end)) = (self.timing.started_at_ms, self.timing.completed_at_ms) {
+            if let Some(ms) = end.checked_sub(start) {
+                return Some((Duration::from_millis(ms), DurationSource::Timestamps));
+            }
+        }
+        if let Content::Tool(tool) = &self.content {
+            if let [result] = tool.results.as_slice() {
+                return Some((
+                    result.wrapper.as_ref()?.duration,
+                    DurationSource::InferredWrapper,
+                ));
+            }
+        }
+        None
+    }
+}
+
 /// The discriminant is the category. No UI types or native event names are required.
 #[derive(Debug, Serialize)]
 #[serde(tag = "category", content = "body")]
@@ -360,13 +390,33 @@ fn duration(r: &Observation) -> Option<Duration> {
 }
 
 fn timing(a: &Activity) -> Timing<'_> {
-    let ms = |key: &str| own(a).rev().find_map(|r| r.native.get(key)?.as_u64());
+    let completion = a.message_completion.as_deref();
+    let evidence = || completion.into_iter().chain(own(a).rev());
+    let ms = |key: &str| evidence().find_map(|r| r.native.get(key)?.as_u64());
+    let mut bounds = (ms("started_at_ms"), ms("completed_at_ms"));
+    // Only a named request pair in this same request activity establishes
+    // boundaries from record timestamps. Never subtract generic observations.
+    if bounds == (None, None) && a.kind == Kind::Model {
+        if let [start, end] = a.records.as_slice() {
+            if start.event == "request_start" && end.event == "request_end" {
+                let epoch_ms = |r: &Observation| {
+                    let ts = time::OffsetDateTime::parse(
+                        r.observed_at.as_deref()?,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()?;
+                    u64::try_from(ts.unix_timestamp_nanos() / 1_000_000).ok()
+                };
+                bounds = (epoch_ms(start), epoch_ms(end));
+            }
+        }
+    }
     Timing {
         first_observed: a.records.first().and_then(|r| r.observed_at.as_deref()),
         last_observed: a.records.last().and_then(|r| r.observed_at.as_deref()),
-        started_at_ms: ms("started_at_ms"),
-        completed_at_ms: ms("completed_at_ms"),
-        duration: own(a).rev().find_map(duration),
+        started_at_ms: bounds.0,
+        completed_at_ms: bounds.1,
+        duration: own(a).rev().chain(completion).find_map(duration),
         first_token: ms("time_to_first_token_ms").map(Duration::from_millis),
     }
 }

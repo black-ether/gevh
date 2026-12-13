@@ -9,6 +9,46 @@ pub struct State {
     current: Option<usize>,
     compaction: usize,
     base_instructions: Option<usize>,
+    messages: std::collections::BTreeMap<(String, String), MessageMatch>,
+}
+
+#[derive(Default)]
+struct MessageMatch {
+    activity: Option<usize>,
+    completion: Option<(Option<String>, Observation)>,
+    ambiguous: bool,
+}
+
+impl MessageMatch {
+    // Either side can arrive first. Reused IDs cannot prove ownership.
+    fn reconcile(&mut self, s: &mut Session) {
+        let Some(index) = self.activity else { return };
+        let a = &mut s.activities[index];
+        if self.ambiguous || a.message_completion.is_some() {
+            self.ambiguous = true;
+            a.message_completion = None;
+        } else if let Some((turn, record)) = self.completion.take() {
+            if turn.is_none() || a.turn.is_none() || turn == a.turn {
+                a.message_completion = Some(Box::new(record));
+            } else {
+                self.ambiguous = true;
+            }
+        }
+    }
+}
+
+fn completed_item(n: usize, row: &Value, p: &Value, i: &Value, t: &str) -> Observation {
+    let mut record = observe(n, row, i, t);
+    for field in ["started_at_ms", "completed_at_ms"] {
+        if let Some(value) = p[field].as_u64() {
+            record.native.insert(field.into(), value.into());
+        }
+    }
+    record.duration_ms = record
+        .duration_ms
+        .or_else(|| i["durationMs"].as_u64())
+        .or_else(|| p["duration_ms"].as_u64());
+    record
 }
 
 fn item(s: &mut Session, n: usize, p: &Value) -> Occurrence {
@@ -323,24 +363,34 @@ impl State {
             "event_msg" if k == "item_completed" => {
                 let i = &p["item"];
                 let t = i["type"].as_str().unwrap_or("");
+                if matches!(t, "UserMessage" | "AgentMessage") {
+                    if let Some(key) = id(&i["id"]) {
+                        let role = if t == "UserMessage" {
+                            "user"
+                        } else {
+                            "assistant"
+                        };
+                        let pair = self.messages.entry((role.into(), key)).or_default();
+                        pair.ambiguous |= pair.completion.is_some();
+                        pair.completion =
+                            Some((id(&p["turn_id"]), completed_item(n, row, p, i, t)));
+                        pair.reconcile(s);
+                    }
+                    return;
+                }
                 let child = id(&i["agent_thread_id"]);
                 let kind = match t {
                     "CommandExecution" => Kind::Command,
                     "FileChange" => Kind::FileChange,
                     _ if child.is_some() => Kind::Child,
-                    "Reasoning" | "UserMessage" | "AgentMessage" => return,
+                    "Reasoning" => return,
                     _ => {
                         s.diagnostics
                             .push((n, format!("unknown completed item {t}")));
                         return;
                     }
                 };
-                let mut record = observe(n, row, i, t);
-                for field in ["started_at_ms", "completed_at_ms"] {
-                    if let Some(value) = p[field].as_u64() {
-                        record.native.insert(field.into(), value.into());
-                    }
-                }
+                let mut record = completed_item(n, row, p, i, t);
                 let turn = id(&p["turn_id"]);
                 let mut parent = None;
                 if kind == Kind::Command {
@@ -471,10 +521,20 @@ impl State {
                                     id(&p["internal_chat_message_metadata_passthrough"]["turn_id"])
                                 })
                                 .or_else(|| self.turn.clone());
-                            message = Some(s.activities.len());
+                            let index = s.activities.len();
+                            message = Some(index);
                             s.activity(kind, message_turn, key(&Value::Null, n), obs(k))
                                 .details
                                 .push(o.clone());
+                            if matches!(o.role.as_str(), "assistant" | "user") {
+                                if let Some(key) = id(&p["id"]) {
+                                    let pair =
+                                        self.messages.entry((o.role.clone(), key)).or_default();
+                                    pair.ambiguous |= pair.activity.is_some();
+                                    pair.activity.get_or_insert(index);
+                                    pair.reconcile(s);
+                                }
+                            }
                         }
                     }
                 }
