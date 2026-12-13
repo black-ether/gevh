@@ -1,26 +1,81 @@
-# Repository Guidelines
+# Working in this repo (Flowork Agent workflow protocol )
 
-## Project Structure & Module Organization
+## Always
 
-gevh is a standalone Rust terminal UI prototype featuring the Session. `src/main.rs` starts the demo. Keep synthetic events in `src/data.rs`, input and redraw scheduling in `src/app.rs`, and rendering in `src/ui.rs`. Tile geometry lives in `src/layout.rs`, pane splitting and resizing in `src/bsp.rs`, simulated terminal tabs in `src/term.rs`, and real PTY tabs in `src/pty.rs`. The headless benchmark lives in `src/bin/bench.rs`. See `docs/` for frame captures and measurement output, and `tools/` for Python helpers.
+- Never overwrite or commit changes you didn't make.
+- Confirm before anything destructive, hard to undo, or visible to
+  others (deleting, rewriting history, pushing, merging, posting).
+- No unrequested features or refactors. Mention unrelated bugs; don't
+  fix them.
+- Fix root causes, not symptoms; ask if that widens the scope.
+- Finish by reporting failures, anything skipped or unverified, and
+  decisions made without guidance.
+ - A bug fix gets a regression test that fails without the fix.
 
-## Build, Test, and Development Commands
+## 1. Size the request
 
-Use Rust 1.88 or newer and run these commands from the crate directory.
+Understand it before changing anything.
 
-- `cargo build --release` builds the optimized demo and benchmark.
-- `cargo run --release` launches the interactive demo. Add `-- --stress` to load 5,000 events.
-- `cargo test` runs the Rust unit tests.
-- `cargo run --release --bin bench` measures headless render times. Add `-- --widths` to inspect glyph widths.
+`MAP.md` is the repo map. Use it only when you don't know where something
+lives, and read just the relevant part. If code and map disagree, trust
+the code. When you add, move, or remove a component or connection, update
+the map in the same commit.
 
-## Coding Style & Naming Conventions
+- **Small** (clear, contained, easy to undo): do it, test it, stop here.
+- **Substantial change** (several requirements, design choices, or real
+  risk): follow steps 2–4.
+  - **Substantial investigation** (debug, audit, review, experiment):
+  follow the user's request and work however suits it; steps 2–4 don't
+  apply. Just save the original prompt, verbatim (redact secrets), and
+  your final report in `tasks/YYYY-MM-DD-<slug>.md`. Don't commit unless
+  asked.
 
-Use four-space indentation, `snake_case` for functions and modules, and `UpperCamelCase` for types. Format Rust changes with `cargo fmt` and check them with `cargo fmt -- --check`. Keep geometry independent of rendering and use rectangles recorded during drawing for mouse hit-testing. Ask before changing the dependency pins copied from `gev-editor`.
+## 2. Record
 
-## Testing Guidelines
+Create or continue `tasks/YYYY-MM-DD-<slug>.md` with:
 
-Place regression tests in inline `#[cfg(test)]` modules. Name each `#[test]` for the behavior it checks, such as `splitting_makes_the_new_pane_the_second_child`. Run `cargo test --bin gevh bsp::` to focus on pane geometry. For input or rendering changes, check resizing, tab focus, and mouse hit-testing in a real terminal. On Unix, `python tools/drive_pty.py target/release/gevh` exercises terminal interactions and requires `pyte`.
+- The user's original prompt, verbatim (redact secrets), plus any
+  follow-up that changes scope, requirements, or what "done" means. Add
+  those verbatim, update the checklist, and never edit earlier ones.
+- A checklist of requirements.
 
-## Commit & Pull Request Guidelines
+Then either plan before implementing, or log each major step after it's
+implemented and tested.
 
-Use short, imperative commit subjects. In pull requests, describe the behavior change, list the checks you ran, and link the issue when available. Include a terminal capture for visible changes and before-and-after benchmark results for performance changes.
+## 3. Commit
+
+Commit without asking. After each major functional edit passes local
+tests, commit it with the task file, using the exact wording of its plan
+step or log entry. If the work departs from the plan, update the wording
+first.
+
+If local tests can't cover the risk (platform-specific code, build or
+dependency changes), push a work branch (never main) to start CI. Don't
+wait or poll: finish, and report the commit and run link as "CI
+pending". Don't merge until it passes.
+
+## 4. Close requirements
+
+Tick a requirement only once it records where it was implemented and how
+it was verified:
+
+```markdown
+- [x] Reject expired tokens
+  - Where: `src/auth.rs`, `validate_token`
+  - Evidence: `cargo test auth`, 12 passed
+```
+
+Leave unverified items unticked and say why.
+
+## 5. Report
+
+Put this at the top of the task file and reuse it as your final reply.
+One plain-language line each; don't repeat the checklist.
+
+- Outcome: done, partly done, or not done
+- What changed:
+- How:
+- Left over: failures, unverified items, decisions made or needed
+- Binary size: before → after. Only for a new dependency or large
+  feature; measure the release build before your first edit, then
+  again with the same command and platform.
