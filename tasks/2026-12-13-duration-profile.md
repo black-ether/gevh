@@ -12,7 +12,9 @@ Started: 2026-12-13T19:00:36+08:00
 - [x] G1 settings, thresholds, wall, legend and selection
   - Where: src/app.rs, src/appearance.rs, src/execution.rs and src/ui.rs
   - Evidence: cargo test --lib duration_ passed all four tests including profile persistence, thresholds, selection and Context. Existing Rounds dot selection passed separately.
-- [ ] G2 compact timing, endpoints, uncertainty and Metadata
+- [x] G2 compact timing, endpoints, uncertainty and Metadata
+  - Where: src/execution.rs and src/ui.rs
+  - Evidence: 15 imported_ and 13 execution::tests passed. Updated one old assertion to check the missing-sample reason in Metadata.
 - [ ] G3 rendered examples, private checks and regression suite
 
 ## Original prompt

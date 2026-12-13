@@ -637,44 +637,68 @@ pub(crate) fn heat_duration(view: &SemanticActivity<'_>) -> Option<Duration> {
         .flatten()
 }
 
+fn response_clock(o: semantic::ObservationRef<'_>) -> Option<time::OffsetDateTime> {
+    let value = o.timestamp?;
+    match value {
+        serde_json::Value::String(raw) => clock(raw),
+        _ => clock(&value.as_i64()?.to_string()),
+    }
+}
+
 pub(crate) fn execution_timing(view: &SemanticActivity<'_>) -> Vec<String> {
     use semantic::TimingWarning::*;
-    let mut lines = vec![duration_line(view)];
-    if let Content::Model(model) = &view.content {
-        if let Some(t) = &model.response_timing {
-            match t.accounting.elapsed {
-                Ok(d) => lines.push(format!(
-                    "Response interval · ≈{} · Inferred, input to accounting",
-                    elapsed(d)
-                )),
-                Err(gap) => lines.push(format!(
-                    "Response interval · Unavailable · {}",
-                    timing_gap(gap)
-                )),
+    if let Some((duration, source)) = view.duration() {
+        let value = elapsed(duration);
+        return vec![match source {
+            semantic::DurationSource::InferredWrapper => {
+                format!("Duration · ≈{value} · Inferred wrapper")
             }
-            if let Ok(d) = t.first_output.elapsed {
-                lines.push(format!(
-                    "First observed output · ≈{} · From input to projected item",
-                    elapsed(d)
-                ));
-            }
-            if let Some(warning) = t.warning {
-                lines.push(match warning {
-                    AccountingDelay(gap) => {
-                        format!("Uncertain · Accounting {} after last output", elapsed(gap))
-                    }
-                    AccountingBeforeOutput => "Uncertain · Accounting preceded output".into(),
-                    UncertainOutputClock => "Uncertain · Output timestamp unavailable".into(),
-                    CompetingWork => "Uncertain · Other model activity overlaps".into(),
-                });
-            }
+            _ => format!("Duration · {value}"),
+        }];
+    }
+    let mut lines = vec!["Duration · Unavailable".into()];
+    let Content::Model(model) = &view.content else {
+        return lines;
+    };
+    let Some(t) = &model.response_timing else {
+        return lines;
+    };
+    if let Ok(d) = t.accounting.elapsed {
+        lines[0] = format!("Response · ≈{}", elapsed(d));
+        if let Ok(first) = t.first_output.elapsed {
+            lines.push(format!("First output observed · ≈{}", elapsed(first)));
+        }
+        if let (Some(a), Some(b)) = (
+            t.input.and_then(response_clock),
+            t.accounting.observation.and_then(response_clock),
+        ) {
+            let date = a.date() != b.date();
+            lines.push(format!(
+                "{} – {} UTC · Inferred",
+                observed(a, date),
+                observed(b, date)
+            ));
         }
     }
-    lines.extend(observation_line(&view.timing));
+    if let Some(warning) = t.warning {
+        lines.push(match warning {
+            AccountingDelay(gap) => format!("Uncertain · {} gap after last output", elapsed(gap)),
+            AccountingBeforeOutput => "Uncertain · Response end preceded output".into(),
+            UncertainOutputClock => "Uncertain · Output timestamp unavailable".into(),
+            CompetingWork => "Uncertain · Other model activity overlaps".into(),
+        });
+    }
     lines
 }
 
 fn response_metadata(lines: &mut Vec<String>, t: &semantic::ResponseTiming<'_>) {
+    lines.push(match t.accounting.elapsed {
+        Ok(d) => format!("Sampled input to accounting · ≈{} · Inferred", elapsed(d)),
+        Err(gap) => format!("Response interval · Unavailable · {}", timing_gap(gap)),
+    });
+    if let Some(warning) = t.warning {
+        lines.push(format!("Excluded from response coloring · {warning:?}"));
+    }
     if let Some(cutoff) = t.sampled_through {
         lines.push(format!("Sampled through history sequence {cutoff}"));
     }
@@ -912,6 +936,8 @@ pub(crate) fn input_detail(
 pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
     let mut lines = vec!["Metadata".into()];
     let view = s.semantic_activity(&a.id).unwrap();
+    lines.push(duration_line(&view));
+    lines.extend(observation_line(&view.timing));
     if let Content::Model(model) = &view.content {
         if model.response_recorded {
             lines.push("Response recorded".into());
@@ -935,9 +961,6 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
         .filter(|&last| Some(last) != t.first_observed)
     {
         lines.push(format!("Last observed {}", timestamp(time)));
-    }
-    if let Some(d) = t.duration {
-        lines.push(format!("Duration {}", elapsed(d)));
     }
     if let Some(d) = t.first_token {
         lines.push(format!("First token after {}", elapsed(d)));
@@ -1439,11 +1462,12 @@ mod tests {
         );
         let text = detail(&s, &s.activities[0]).join("\n");
         assert!(
-            !text.contains("Duration ")
+            text.contains("Duration · Unavailable")
                 && text.contains("Tokens unknown")
                 && text.contains("missing request_end")
                 && text.contains("Session diagnostic")
         );
+        assert_eq!(heat_duration(&view(&s, &s.activities[0])), None);
         let a = &mut s.activities[0];
         a.records[0].duration_ms = Some(0);
         a.records[0]
@@ -1455,6 +1479,10 @@ mod tests {
             Status::Cancelled
         );
         let text = detail(&s, &s.activities[0]).join("\n");
-        assert!(text.contains("Duration 0 ms") && text.contains("Tokens · 0 input"));
+        assert_eq!(
+            heat_duration(&view(&s, &s.activities[0])),
+            Some(Duration::ZERO)
+        );
+        assert!(text.contains("Duration · 0 ms · Recorded") && text.contains("Tokens · 0 input"));
     }
 }

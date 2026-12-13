@@ -2051,9 +2051,19 @@ fn draw_detail_tab(
                 lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
             }
             if !app.in_context {
+                let color = app
+                    .session_colors
+                    .thresholds
+                    .color(crate::execution::heat_duration(&view));
                 let timing = crate::execution::execution_timing(&view)
                     .into_iter()
-                    .map(|line| Line::styled(line, Style::new().fg(palette.muted)));
+                    .enumerate()
+                    .map(|(i, line)| {
+                        Line::styled(
+                            line,
+                            Style::new().fg(if i == 0 { color } else { palette.muted }),
+                        )
+                    });
                 lines.splice(0..0, timing);
             }
             lines
@@ -2781,17 +2791,19 @@ mod tests {
             };
             let model = draw(&mut app, 1);
             for token in [
-                "Duration · Unavailable",
-                "Response interval · ≈31.929 s",
-                "First observed output · ≈1.425 s",
-                "Accounting 30.504 s after last output",
-                "Observed · 01:00:01.525 – 01:00:32.029 UTC",
+                "Response · ≈31.929 s",
+                "First output observed · ≈1.425 s",
+                "30.504 s gap after last output",
+                "01:00:00.100 – 01:00:32.029 UTC · Inferred",
             ] {
                 assert!(model.contains(token), "{model}");
             }
             assert!(!model.contains("400 ms"));
+            assert!(!model.contains("Duration · Unavailable") && !model.contains("accounting"));
             app.details.get_mut(&0).unwrap().viewport.metadata = true;
             let meta = draw(&mut app, 1);
+            assert!(meta.contains("Duration · Unavailable"));
+            assert!(meta.contains("Observed · 01:00:01.525 – 01:00:32.029 UTC"));
             assert!(meta.contains("Sampled through history sequence 1"));
             assert!(meta.contains("2026-01-01T09:00:00.100123+08:00"));
             assert!(
@@ -2799,8 +2811,8 @@ mod tests {
                     && meta.contains("First projected output · line 3")
             );
             let answer = draw(&mut app, 2);
-            assert!(answer.contains("Duration · 400 ms · From timestamps"));
-            assert!(answer.contains("Observed · 01:00:01.525 UTC"));
+            assert!(answer.contains("Duration · 400 ms"));
+            assert!(!answer.contains("From timestamps"));
             assert!(!answer.contains("Response interval"));
             app.details.get_mut(&0).unwrap().viewport.metadata = true;
             let bounds = draw(&mut app, 2);
@@ -2809,7 +2821,10 @@ mod tests {
                     && bounds.contains("Completed 2026-01-01 01:00:01.500 UTC")
             );
             let only_usage = draw(&mut app, 3);
-            assert!(only_usage.contains("Unavailable · no sampled history"));
+            assert!(only_usage.contains("Duration · Unavailable"));
+            assert!(!only_usage.contains("no sampled history"));
+            app.details.get_mut(&0).unwrap().viewport.metadata = true;
+            assert!(draw(&mut app, 3).contains("Unavailable · no sampled history"));
             assert!(!only_usage.contains('≈'));
         }
     }
@@ -2868,7 +2883,7 @@ mod tests {
                     assert!(
                         screen
                             .replace('\n', " ")
-                            .contains("Duration · 1.500 s · Inferred wrapper"),
+                            .contains("Duration · ≈1.500 s · Inferred wrapper"),
                         "{screen}"
                     );
                     assert!(screen.contains("Call item · completed"));
@@ -2879,7 +2894,7 @@ mod tests {
                     assert!(screen.replace('\n', " ").contains("9 original tokens"));
                 } else {
                     assert!(screen.contains("$ check"));
-                    assert!(rows[3].contains("Duration · 42 ms · Recorded"));
+                    assert!(rows[3].contains("Duration · 42 ms"));
                     assert!(screen.contains("exit 1"));
                 }
             }
