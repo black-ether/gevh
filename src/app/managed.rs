@@ -344,7 +344,7 @@ else:
  import tty
  tty.setraw(0)
 with open(sys.argv[1],'wb',buffering=0) as out:
- print('\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1hREADY',flush=True)
+ print('\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1h'+'READY\n'*60,flush=True)
  while True:
   data=os.read(0,1024)
   if not data:break
@@ -385,8 +385,14 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 20,
             )
         };
-        // Neither chrome nor a selection override should write a single byte.
+        // Scrolling the gutter then passing over the content must not lose history.
         mouse(&mut app, ScrollUp, rect.right(), rect.y);
+        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 3);
+        mouse(&mut app, Moved, rect.x + 2, rect.y);
+        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 3);
+        mouse(&mut app, ScrollDown, rect.right(), rect.y);
+        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 0);
+        // Neither chrome nor a selection override should write a single byte.
         mouse(&mut app, ScrollDown, rect.x, rect.y - 1);
         for (kind, x) in [(Down(Left), 0), (Drag(Left), 4), (Up(Left), 4)] {
             app.handle_mouse(
@@ -436,7 +442,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         });
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Char('z'));
-        let expected=b"\x1b[<64;2;1M\x1b[<0;1;1M\x1b[<32;1;2M\x1b[<0;1;3m\x1bOA\x1b[200~foo\nbar\x1b[201~\x03\x1b\x1b\x1bz";
+        let expected=b"\x1b[<35;3;1M\x1b[<64;2;1M\x1b[<0;1;1M\x1b[<32;1;2M\x1b[<0;1;3m\x1bOA\x1b[200~foo\nbar\x1b[201~\x03\x1b\x1b\x1bz";
         for _ in 0..100 {
             if std::fs::read(&path).unwrap().ends_with(b"z") {
                 break;

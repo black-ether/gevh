@@ -289,6 +289,10 @@ impl PtyTab {
             return;
         }
         self.scroll_to(0);
+        self.write_bytes(bytes);
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
         if let Ok(mut writer) = self.writer.lock() {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();

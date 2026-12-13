@@ -136,7 +136,13 @@ impl PtyTab {
         if let Some(bytes) =
             modes.mouse(event, mods, x.min(self.size.0 - 1), y.min(self.size.1 - 1))
         {
-            self.write(&bytes);
+            // Passive motion can cross a viewport scrolled with the host gutter.
+            // Report it without returning the reader to the live prompt.
+            if event == Mouse::Moved {
+                self.write_bytes(&bytes);
+            } else {
+                self.write(&bytes);
+            }
             return true;
         }
         // Never turn an unrepresentable mouse coordinate into a host wheel action.
