@@ -1,8 +1,7 @@
 //! Flow layout: uniform blocks, left to right, wrapping by width. Pure geometry, no drawing.
 //!
-//! Every block is the same size, so this is a plain grid: block `i` sits at column `i % per_row`
-//! and row `i / per_row`. Layout is a function of (count, width, block size) only, so a resize or
-//! a size change just invalidates the cache and the next draw re-flows.
+//! Execution and demo use one continuous grid. Context reserves a number column
+//! and starts a fresh grid for each round. Only screen coordinates are u16.
 
 /// Block size, in cells.
 ///
@@ -55,10 +54,10 @@ impl Size {
 
 #[derive(Clone, Debug)]
 pub struct Block {
-    /// Index into the arrived slice of events.
+    /// Slot in the active wall.
     pub ev: usize,
     pub x: u16,
-    pub y: u16,
+    pub y: usize,
     pub w: u16,
 }
 
@@ -71,13 +70,26 @@ pub struct Flow {
     pub count: usize,
     pub blocks: Vec<Block>,
     /// Total content height in rows, including the trailing gutter.
-    pub rows: u16,
+    pub rows: usize,
     /// Blocks per row at the current width.
     pub per_row: u16,
 }
 
 impl Flow {
     pub fn recompute(&mut self, count: usize, width: u16, size: Size, glyphs: u8) {
+        self.recompute_rows(count, width, size, glyphs, 0, [count]);
+    }
+
+    // A logical row may wrap. The next row always starts at the left margin.
+    pub fn recompute_rows(
+        &mut self,
+        count: usize,
+        width: u16,
+        size: Size,
+        glyphs: u8,
+        margin: u16,
+        lengths: impl IntoIterator<Item = usize>,
+    ) {
         self.width = width;
         self.size = size;
         self.glyphs = glyphs;
@@ -90,28 +102,30 @@ impl Flow {
         }
         let (tile_w, _, gap) = size.dims();
         let pitch = tile_w + gap;
-        let per_row = ((width + gap) / pitch).max(1);
-        let tile_w = tile_w.min(width);
-        self.per_row = per_row;
+        let available = width - margin;
+        let per_row = ((usize::from(available) + usize::from(gap)) / usize::from(pitch)).max(1);
+        self.per_row = per_row as u16;
         self.blocks.reserve(count);
-        for i in 0..count {
-            let (row, col) = (i as u16 / per_row, i as u16 % per_row);
-            self.blocks.push(Block {
-                ev: i,
-                x: col * pitch,
-                y: row * size.pitch(),
-                w: tile_w,
-            });
+        let mut y = 0;
+        for length in lengths {
+            for i in 0..length {
+                self.blocks.push(Block {
+                    ev: self.blocks.len(),
+                    x: margin + (i % per_row) as u16 * pitch,
+                    y: y + i / per_row * usize::from(size.pitch()),
+                    w: tile_w.min(available),
+                });
+            }
+            y += length.div_ceil(per_row) * usize::from(size.pitch());
         }
-        let rows = (count as u16).div_ceil(per_row);
-        self.rows = rows * size.pitch();
+        self.rows = y;
     }
 
     /// Blocks intersecting the vertical window `[top, top + height)`.
     /// Binary search on `y` keeps draw cost proportional to what is on screen.
-    pub fn visible(&self, top: u16, height: u16) -> &[Block] {
-        let bottom = top.saturating_add(height);
-        let h = self.size.tile_h();
+    pub fn visible(&self, top: usize, height: u16) -> &[Block] {
+        let bottom = top.saturating_add(height.into());
+        let h = usize::from(self.size.tile_h());
         let start = self.blocks.partition_point(|b| b.y + h <= top);
         let end = self.blocks.partition_point(|b| b.y < bottom);
         &self.blocks[start.min(end)..end]
@@ -124,14 +138,13 @@ impl Flow {
     /// Nearest block in the row below/above, preferring horizontal overlap.
     pub fn neighbour(&self, ev: usize, dir: i8) -> Option<usize> {
         let cur = self.block(ev)?;
-        let pitch = self.size.pitch();
-        let candidates = self.blocks.iter().filter(|b| {
-            if dir > 0 {
-                b.y > cur.y && b.y <= cur.y + pitch
-            } else {
-                b.y < cur.y && b.y >= cur.y.saturating_sub(pitch)
-            }
-        });
+        let pitch = usize::from(self.size.pitch());
+        let y = if dir > 0 {
+            cur.y + pitch
+        } else {
+            cur.y.checked_sub(pitch)?
+        };
+        let candidates = self.visible(y, 1).iter();
         let cur_center = cur.x + cur.w / 2;
         candidates
             .min_by_key(|b| {
@@ -165,7 +178,7 @@ mod tests {
                     assert!(b.x > a.x, "block order must be left to right");
                 } else {
                     assert_eq!(b.x, 0, "a new row starts at x = 0");
-                    assert_eq!(b.y, a.y + size.pitch());
+                    assert_eq!(b.y, a.y + usize::from(size.pitch()));
                 }
             }
         }
@@ -225,8 +238,8 @@ mod tests {
     fn visible_slice_only_returns_on_screen_blocks() {
         let f = flow(5000, 100, Size::Small);
         assert_eq!(f.blocks.len(), 5000);
-        let last = f.rows.saturating_sub(Size::Small.pitch());
-        for top in [0u16, 1, f.rows / 4, f.rows / 2, last] {
+        let last = f.rows.saturating_sub(Size::Small.pitch().into());
+        for top in [0usize, 1, f.rows / 4, f.rows / 2, last] {
             let vis = f.visible(top, 30);
             assert!(!vis.is_empty());
             // A screenful of compact blocks is a lot of blocks (46 per row x 30 rows), so the
@@ -235,7 +248,7 @@ mod tests {
             assert!(vis.len() <= max, "only a screenful, got {}", vis.len());
             for b in vis {
                 assert!(
-                    b.y < top + 30 && b.y + Size::Small.tile_h() > top,
+                    b.y < top + 30 && b.y + usize::from(Size::Small.tile_h()) > top,
                     "block {:?} is off screen",
                     b
                 );
@@ -247,7 +260,7 @@ mod tests {
     fn neighbour_prefers_the_block_below() {
         let f = flow(300, 100, Size::Large);
         let below = f.neighbour(0, 1).expect("a row below exists");
-        assert_eq!(f.block(below).unwrap().y, Size::Large.pitch());
+        assert_eq!(f.block(below).unwrap().y, usize::from(Size::Large.pitch()));
         let up = f.neighbour(below, -1).expect("a row above exists");
         assert_eq!(f.block(up).unwrap().y, 0);
     }

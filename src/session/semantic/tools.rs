@@ -234,22 +234,41 @@ fn result(line: usize, v: &Value, exec: bool) -> ToolResult<'_> {
 }
 
 impl Session {
-    pub(super) fn tool<'a>(&'a self, a: &'a Activity) -> Tool<'a> {
+    fn legacy_exec(&self, a: &Activity) -> bool {
         // The reducer groups by native call ID, including result-first captures.
         // A missing or conflicting call cannot establish legacy part provenance.
         let mut calls = a.details.iter().filter(|o| o.role.ends_with("_call"));
-        let exec = calls.next().is_some_and(|o| {
+        calls.next().is_some_and(|o| {
             o.role == "custom_tool_call"
                 && self.value(o).is_some_and(|v| {
                     v["name"] == "exec" && crate::session::id(&v["call_id"]).is_some()
                 })
-        }) && calls.next().is_none();
+        }) && calls.next().is_none()
+    }
+
+    pub(super) fn tool<'a>(&'a self, a: &'a Activity) -> Tool<'a> {
+        self.tool_items(&a.details, self.legacy_exec(a))
+    }
+
+    pub(super) fn input_tool<'a>(&'a self, item: &'a super::Occurrence) -> Tool<'a> {
+        let exec = item.role == "custom_tool_call_output"
+            && self.execution().any(|a| {
+                a.kind == super::Kind::Tool
+                    && a.details
+                        .iter()
+                        .any(|o| o.line == item.line && o.role == item.role)
+                    && self.legacy_exec(a)
+            });
+        self.tool_items(std::slice::from_ref(item), exec)
+    }
+
+    fn tool_items<'a>(&'a self, items: &'a [super::Occurrence], exec: bool) -> Tool<'a> {
         let mut tool = Tool {
             name: None,
             calls: Vec::new(),
             results: Vec::new(),
         };
-        for o in &a.details {
+        for o in items {
             let v = self.value(o).unwrap_or(&Value::Null);
             match o.role.as_str() {
                 "function_call" | "custom_tool_call" => {

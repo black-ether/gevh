@@ -12,6 +12,10 @@ cargo run --quiet --bin inspect -- codex tests/fixtures/codex.jsonl 2
 cargo run --quiet --bin inspect -- codex tests/fixtures/window.jsonl 1
 ```
 
+## Interactive inspection
+
+Open a static snapshot with `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Click **Execution / Context** at the right of the Session toolbar. Each Context row shows the corresponding inspector round’s ordered `inputs`, followed by its model dot. Outputs remain available through model Detail and Execution. [Visual guide and coverage limits](context-wall/README.md).
+
 ## Contract
 
 One read-only source represents a session with an optional thread and optional turn IDs. A turn may span several model rounds. Each round is a model activity. Other activity kinds cover correlated tools, retrievals, commands, file changes, compaction and child work. Execution follows first observation in file order. A response boundary can appear after its tool call. Session and turn observations are separate from activity counts.

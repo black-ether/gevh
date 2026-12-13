@@ -157,7 +157,7 @@ fn dump_frames(opts: DumpOpts) {
     }
     if let Some(s) = opts.scroll {
         app.follow = false;
-        app.scroll = s;
+        app.scroll = s.into();
     }
     let mut terminal = Terminal::new(TestBackend::new(opts.w, opts.h)).unwrap();
     terminal.draw(|f| draw(f, &mut app)).unwrap();

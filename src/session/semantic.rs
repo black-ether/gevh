@@ -141,8 +141,8 @@ impl Session {
         }
     }
 
-    fn message<'a>(&'a self, o: &'a Occurrence) -> Message<'a> {
-        let role = match o.role.as_str() {
+    pub(crate) fn role(o: &Occurrence) -> Role {
+        match o.role.as_str() {
             "base instructions" => Role::BaseInstructions,
             "system" => Role::System,
             "developer" => Role::Developer,
@@ -153,9 +153,12 @@ impl Session {
                 _ => Role::Assistant,
             },
             _ => Role::Other,
-        };
+        }
+    }
+
+    fn message<'a>(&'a self, o: &'a Occurrence) -> Message<'a> {
         Message {
-            role,
+            role: Self::role(o),
             body: self.text(o),
         }
     }
@@ -194,22 +197,60 @@ impl Session {
         model
     }
 
+    fn message_label(role: Role) -> &'static str {
+        match role {
+            Role::BaseInstructions => "Base instructions",
+            Role::System => "System instructions",
+            Role::Developer => "Developer instructions",
+            Role::User => "User message",
+            Role::Commentary => "Commentary",
+            Role::FinalAnswer => "Final answer",
+            Role::Assistant => "Assistant message",
+            Role::Other => "Message",
+        }
+    }
+
+    // Project just the selected occurrence. In particular, a call must never
+    // expose a result that was absent at this sampling boundary.
+    pub(crate) fn semantic_input<'a>(
+        &'a self,
+        model: &'a Activity,
+        item: &'a Occurrence,
+    ) -> SemanticActivity<'a> {
+        let (label, content) = match item.role.as_str() {
+            "function_call"
+            | "custom_tool_call"
+            | "function_call_output"
+            | "custom_tool_call_output" => {
+                let tool = self.input_tool(item);
+                let label = if tool.results.is_empty() {
+                    tool.name.unwrap_or("Tool call")
+                } else {
+                    "Tool result"
+                };
+                (label, Content::Tool(tool))
+            }
+            _ => {
+                let message = self.message(item);
+                (Self::message_label(message.role), Content::Message(message))
+            }
+        };
+        SemanticActivity {
+            id: &model.id,
+            label,
+            content,
+            timing: Timing::default(),
+            status: Status::Unknown,
+        }
+    }
+
     fn project<'a>(&'a self, a: &'a Activity) -> SemanticActivity<'a> {
         let detail = a.details.last();
         let value = detail.and_then(|o| self.value(o)).unwrap_or(&Value::Null);
         let (label, content) = match a.kind {
             Kind::Instruction | Kind::User | Kind::Assistant => {
                 let m = self.message(detail.expect("message occurrence"));
-                let label = match m.role {
-                    Role::BaseInstructions => "Base instructions",
-                    Role::System => "System instructions",
-                    Role::Developer => "Developer instructions",
-                    Role::User => "User message",
-                    Role::Commentary => "Commentary",
-                    Role::FinalAnswer => "Final answer",
-                    Role::Assistant => "Assistant message",
-                    Role::Other => "Message",
-                };
+                let label = Self::message_label(m.role);
                 (label, Content::Message(m))
             }
             Kind::Model => ("Model inference", Content::Model(self.model(a))),
@@ -280,7 +321,7 @@ fn text_part(v: &Value) -> Option<&str> {
     }
 }
 
-fn tokens(v: &Value) -> Tokens {
+pub(crate) fn tokens(v: &Value) -> Tokens {
     let count = |a: &str, b: &str| v[a].as_u64().or_else(|| v[b].as_u64());
     Tokens {
         input: count("input_tokens", "prompt_tokens"),
@@ -346,7 +387,7 @@ fn outcome(v: &Value) -> Option<Status> {
     }
 }
 
-fn status(a: &Activity) -> Status {
+pub(crate) fn status(a: &Activity) -> Status {
     use Status::*;
     let missing = a
         .gaps

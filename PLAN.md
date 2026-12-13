@@ -22,10 +22,11 @@
 - Real-data Execution wall — Implemented for explicit local snapshots. One brick per normalized activity in observed order. Detail follows selection or pins by full activity ID. Missing timing and usage stay unknown. Commands retain their own outcomes. Both modes share `layout.conf` and preserve the Detail toolbar and bottom selectors. Imported dropdowns are read-only. A valid `execution-layout.conf` seeds a missing shared layout and remains untouched. Imported Detail shows content and results first, with UTC epoch times and full identifiers in metadata.
 - Imported session fidelity — Codex base instructions, recorded messages, and final answers appear in source order alongside model rounds, tool calls and recorded shell and file activities. Detail presents visible reasoning and structured execution fields, with source records and evidence in metadata. Verified locally against a private four-turn rollout. [Milestone and coverage](tasks/2026-12-13-imported-session-fidelity/index.md).
 - Semantic accuracy — G1 and G2 accepted within their verified scope. Same-row model ties use wall order, response boundaries and coverage have separate labels, and nested commands keep their own evidence. [Milestone](tasks/2026-12-13-semantic-accuracy.md) and [rendered comparisons](docs/SEMANTIC-ACTIVITY.md#rendered-detail-examples).
-- Inference dots and Execution grouping — Implemented locally, awaiting manual visual acceptance. Each model closes a hue interval in wall order. Three shades distinguish input, operations and output. [Milestone](tasks/2026-12-13-inference-dots.md) and [rendered comparisons](docs/inference-dots/README.md).
-- Deferred — Clickable related-activity navigation after correctness evaluation, interactive Context inspection, filesystem monitoring, Claude reader, profile and session discovery and runtime control.
+- Inference dots and Execution grouping — Accepted after manual visual evaluation of `85c532f`. Each model closes a hue interval in wall order. Three shades distinguish input, operations and output. [Milestone](tasks/2026-12-13-inference-dots.md) and [rendered comparisons](docs/inference-dots/README.md).
+- Context wall — Implemented locally for static snapshots. Each round shows ordered input positions and an inference dot. [Milestone](tasks/2026-12-13-context-wall.md) and [rendered examples](docs/context-wall/README.md) await manual visual acceptance and independent evaluation.
+- Deferred — Clickable related-activity navigation after correctness evaluation, filesystem monitoring, Claude reader, profile and session discovery and runtime control.
 
-## Trying the Execution wall
+## Trying the Session walls
 
 Run in PowerShell from the repository root. The final example selects the most recently modified rollout from the default local Codex sessions directory.
 
@@ -35,9 +36,10 @@ cargo build --release
 .\target\release\gevh.exe --session gev tests/fixtures/gev/need/events.jsonl
 .\target\release\gevh.exe --session codex tests/fixtures/codex.jsonl
 .\target\release\gevh.exe --session codex tests/fixtures/window.jsonl
+.\target\release\gevh.exe --session codex tests/fixtures/context-window.jsonl
 .\target\release\gevh.exe --session gev tests/fixtures/broken.jsonl
 $rollout = Get-ChildItem "$HOME/.codex/sessions" -Recurse -File -Filter 'rollout-*.jsonl' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($rollout) { .\target\release\gevh.exe --session codex $rollout.FullName }
 ```
 
-Select a brick or dot by clicking or using the arrows. Enter opens Detail in the current pane. If a saved layout opens on Detail, select the Session tab to return to the wall. Press `p` in Detail to pin or resume following. Use Page Up and Page Down to scroll. Imported text stays inert. Open the file again to see later records. Run `gevh` without arguments for the synthetic demo.
+Execution opens by default. Click **Execution / Context** in the Session toolbar to switch walls. Select a brick or dot by clicking or using the arrows. Enter opens Detail in the current pane. If a saved layout opens on Detail, select the Session tab to return to the wall. Press `p` in Detail to pin or resume following. Use Page Up and Page Down to scroll. Imported text stays inert. Open the file again to see later records. Run `gevh` without arguments for the synthetic demo.

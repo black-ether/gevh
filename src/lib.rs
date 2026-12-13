@@ -4,6 +4,7 @@ mod answer;
 mod app;
 mod appearance;
 mod bsp;
+mod context;
 mod data;
 mod execution;
 mod layout;

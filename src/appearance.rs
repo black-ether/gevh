@@ -36,7 +36,16 @@ impl Palette {
             Rgb(183, 159, 218),
             Rgb(218, 150, 160),
         ];
-        let mid = tint(HUES[group % HUES.len()], self.surface, 0.08);
+        self.shade(HUES[group % HUES.len()], tone)
+    }
+
+    pub(crate) fn neutral(&self, tone: Tone) -> Color {
+        self.shade(Color::Rgb(181, 181, 181), tone)
+    }
+
+    fn shade(&self, hue: Color, tone: Tone) -> Color {
+        use Color::Rgb;
+        let mid = tint(hue, self.surface, 0.08);
         match tone {
             Tone::Input => tint(mid, self.surface, 0.15),
             Tone::Medium => mid,

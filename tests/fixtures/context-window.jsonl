@@ -1,0 +1,10 @@
+{"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"system","content":"Read only"}}
+{"type":"response_item","metadata":{"history_sequence":2},"payload":{"type":"message","role":"user","content":"Check"}}
+{"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":2},"payload":{"type":"function_call","response_id":"one","call_id":"read","name":"read_file","arguments":"{\"path\":\"PLAN.md\"}"}}
+{"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"function_call_output","call_id":"read","output":"Completed"}}
+{"type":"response_item","metadata":{"history_sequence":5},"payload":{"type":"message","role":"user","content":"Check"}}
+{"type":"response_item","metadata":{"history_sequence":6,"sampled_through_sequence":5},"payload":{"type":"message","role":"assistant","response_id":"two","content":"Ready"}}
+{"type":"response_item","metadata":{"history_sequence":7},"payload":{"type":"message","role":"user","content":"Continue"}}
+{"type":"response_item","metadata":{"history_sequence":8,"sampled_through_sequence":7},"payload":{"type":"message","role":"assistant","response_id":"three","content":"Done"}}
+{"type":"compacted","payload":{"previous_window_id":"original","window_id":"next","replacement_history":[{"type":"message","role":"developer","content":"Summary of earlier work"},{"type":"message","role":"user","content":"Continue"}],"replacement_history_metadata":[{"history_sequence":9},{"history_sequence":10}]}}
+{"type":"response_item","metadata":{"history_sequence":11,"sampled_through_sequence":10},"payload":{"type":"message","role":"assistant","response_id":"four","content":"OK"}}

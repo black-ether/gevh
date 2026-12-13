@@ -2,6 +2,8 @@
 
 Use `gevh::session::semantic` to inspect imported content without a terminal. The projection is read-only and has one row per existing activity. It leaves [ingestion, Context and the inspector JSON](SESSION-IMPORT.md) unchanged. The imported Execution wall and Detail use the same projection.
 
+The [Context wall](context-wall/README.md) reads input membership directly from the round. Only the selected input needs a full semantic view. Message roles, argument decoding and result formatting share the Execution helpers. Input Detail shows just that occurrence, even if a correlated tool activity contains both a call and a later result. Source lines and history references remain separate from the owning round ID and input position.
+
 ```rust
 use gevh::session::{Ingestor, semantic::Content};
 

@@ -28,15 +28,7 @@ pub(crate) fn title(view: &SemanticActivity<'_>) -> String {
 /// Model rounds have a dot of their own. All other slots retain their activity glyph.
 pub(crate) fn brick(content: &Content<'_>) -> Option<(Brick, Tone)> {
     Some(match content {
-        Content::Message(m) => match m.role {
-            Role::BaseInstructions | Role::System | Role::Developer => {
-                (Brick::Context, Tone::Input)
-            }
-            Role::User => (Brick::Question, Tone::Input),
-            Role::FinalAnswer => (Brick::Answer, Tone::Output),
-            Role::Assistant | Role::Commentary => (Brick::Think, Tone::Output),
-            Role::Other => (Brick::Think, Tone::Medium),
-        },
+        Content::Message(m) => message_brick(m.role),
         Content::Model(_) => return None,
         Content::Tool(_) => (Brick::Exec, Tone::Medium),
         Content::Shell(_) => (Brick::Shell, Tone::Medium),
@@ -45,6 +37,27 @@ pub(crate) fn brick(content: &Content<'_>) -> Option<(Brick, Tone)> {
         Content::Generic(Generic::Compaction { .. }) => (Brick::Context, Tone::Medium),
         Content::Generic(Generic::Child { .. }) => (Brick::Spawn, Tone::Medium),
     })
+}
+
+fn message_brick(role: Role) -> (Brick, Tone) {
+    match role {
+        Role::BaseInstructions | Role::System | Role::Developer => (Brick::Context, Tone::Input),
+        Role::User => (Brick::Question, Tone::Input),
+        Role::FinalAnswer => (Brick::Answer, Tone::Output),
+        Role::Assistant | Role::Commentary => (Brick::Think, Tone::Output),
+        Role::Other => (Brick::Think, Tone::Medium),
+    }
+}
+
+pub(crate) fn input_brick(item: &Occurrence) -> (Brick, Tone) {
+    match item.role.as_str() {
+        "function_call" | "custom_tool_call" => (Brick::Exec, Tone::Medium),
+        "custom_tool_call_output" | "function_call_output" | "tool" | "result" | "retrieval" => {
+            (Brick::ReadFile, Tone::Medium)
+        }
+        "reasoning" => (Brick::Think, Tone::Output),
+        _ => message_brick(Session::role(item)),
+    }
 }
 
 impl From<semantic::Status> for Status {
@@ -622,6 +635,76 @@ pub(crate) fn detail(
     }
     if body.lines.is_empty() {
         body.plain("No content recorded")
+    }
+    body.lines
+}
+
+pub(crate) fn input_detail(
+    s: &Session,
+    input: crate::context::Input<'_>,
+    view: &SemanticActivity<'_>,
+    palette: &Palette,
+    expanded: bool,
+) -> Vec<Line<'static>> {
+    let o = input.item;
+    let round = input.model.round.as_ref().unwrap();
+    let mut body = Body {
+        lines: vec![],
+        palette,
+    };
+    body.metrics(format!(
+        "Round {:02} · input {} · {} · line {}",
+        input.number,
+        input.index + 1,
+        o.role,
+        o.line
+    ));
+    let origin = input
+        .origin
+        .map_or_else(|| "unknown".into(), |n| format!("interval {:02}", n + 1));
+    body.metrics(format!("Origin {origin} · {:?}", o.evidence));
+    if let Some(first) = input.prior.filter(|_| o.evidence == Evidence::Unavailable) {
+        body.metrics(format!("Unavailable position also in round {first:02}"));
+    } else if let Some(first) = input.prior {
+        body.metrics(format!(
+            "Retained · {:?} · also in round {first:02}",
+            o.evidence
+        ));
+    } else {
+        body.metrics("Prior retention unknown".into());
+    }
+    if let Some(reference) = &o.reference {
+        body.field("Reference", reference);
+    }
+    if let Some(bound) = round.sampled_through {
+        body.metrics(format!("Sampled through {bound}"));
+    }
+    for gap in &round.gaps {
+        body.metrics(format!("Coverage · {gap}"));
+    }
+    if expanded {
+        let mut lines = vec![
+            format!("Source {}", s.source),
+            format!("Model ID {}", input.model.id),
+        ];
+        occurrence_metadata(&mut lines, o);
+        if let Some(window) = &round.window {
+            lines.push(format!("Window {window}"));
+        }
+        if let Some(response) = &round.response_id {
+            lines.push(format!("Response {response}"));
+        }
+        for l in lines {
+            body.plain(&l);
+        }
+    } else if o.content_id.is_none() {
+        body.plain("Content unavailable · no body in the source projection");
+    } else if matches!(&view.content, Content::Message(m) if m.body.parts.is_none()) {
+        if let Some(value) = o.content_id.as_ref().and_then(|id| s.content.get(id)) {
+            body.plain(&serde_json::to_string_pretty(value).unwrap());
+        }
+    } else {
+        body.lines.extend(detail(s, view, palette));
     }
     body.lines
 }

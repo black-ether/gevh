@@ -75,8 +75,9 @@ pub struct HitRects {
     pub layout_button: Option<Rect>,
     pub layout_menu: Option<(Rect, usize)>,
     pub wall: Rect,
-    pub wall_scroll: u16,
-    pub wall_max_scroll: u16,
+    pub(crate) mode_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub wall_scroll: usize,
+    pub wall_max_scroll: usize,
     /// (event id, rect) for every tile drawn last frame.
     pub blocks: Vec<(usize, Rect)>,
     /// Clickable file links in visible detail panes.
@@ -262,6 +263,15 @@ impl SettingsPage {
 pub(crate) enum DetailId {
     Demo(u64),
     Imported(String),
+    Input { round: String, index: usize },
+}
+
+#[derive(Default)]
+struct SavedWall {
+    selected: Option<DetailId>,
+    anchor: Option<(DetailId, usize)>,
+    scroll: usize,
+    follow: bool,
 }
 
 #[derive(Default)]
@@ -322,7 +332,10 @@ pub struct App {
     // Selection and hit testing use slots in this projection, never evidence offsets.
     pub(crate) wall_ids: Vec<String>,
     pub(crate) wall_groups: Vec<usize>,
-    wall_anchor: Option<(String, u16)>,
+    wall_anchor: Option<(DetailId, usize)>,
+    pub(crate) context: crate::context::Context,
+    pub(crate) in_context: bool,
+    other_wall: Option<SavedWall>,
     pub mode: Mode,
     pub glyphs: Glyphs,
     /// Block size, cycled with `t`: 3x1 compact (default) or 4x2 board.
@@ -346,7 +359,7 @@ pub struct App {
     shell_scroll_drag: Option<(crate::bsp::PaneId, ShellId, u16)>,
     pub(crate) details: std::collections::HashMap<crate::bsp::PaneId, DetailView>,
     pub(crate) answers: std::collections::HashMap<crate::bsp::PaneId, TextViewport>,
-    pub scroll: u16,
+    pub scroll: usize,
     /// Keep the newest rows in view until the user scrolls up.
     pub follow: bool,
     /// The wall is a rolling window: this many block rows are shown at most, newest at the
@@ -420,6 +433,9 @@ impl App {
             wall_ids: Vec::new(),
             wall_groups: Vec::new(),
             wall_anchor: None,
+            context: Default::default(),
+            in_context: false,
+            other_wall: None,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             size: crate::layout::Size::Small,
@@ -521,18 +537,81 @@ impl App {
         &self.session.events[..self.arrived]
     }
 
+    fn slot_id(&self, i: usize) -> DetailId {
+        if self.in_context {
+            let (_, row) = self.context.locate(i);
+            if i == row.dot {
+                DetailId::Imported(row.id.clone())
+            } else {
+                DetailId::Input {
+                    round: row.id.clone(),
+                    index: i - row.start,
+                }
+            }
+        } else if self.imported.is_some() {
+            DetailId::Imported(self.wall_ids[i].clone())
+        } else {
+            DetailId::Demo(self.events()[i].id)
+        }
+    }
+
+    fn wall_slot(&self, id: &DetailId) -> Option<usize> {
+        match id {
+            DetailId::Input { round, index } => self.context.slot(round, Some(*index)),
+            DetailId::Imported(id) if self.in_context => self.context.slot(id, None),
+            DetailId::Imported(id) => self.wall_ids.iter().position(|x| x == id),
+            DetailId::Demo(_) => None,
+        }
+    }
+
+    pub(crate) fn toggle_wall(&mut self) {
+        if self.imported.is_none() {
+            return;
+        }
+        self.remember_wall_anchor();
+        let saved = SavedWall {
+            selected: self.sel.map(|i| self.slot_id(i)),
+            anchor: self.wall_anchor.take(),
+            scroll: self.scroll,
+            follow: self.follow,
+        };
+        let previous = self.other_wall.replace(saved);
+        self.in_context = !self.in_context;
+        self.hits.blocks.clear();
+        self.arrived = if self.in_context {
+            self.context.count
+        } else {
+            self.wall_ids.len()
+        };
+        self.flow = Flow::default();
+        self.sel = match &previous {
+            Some(state) => state.selected.as_ref().and_then(|id| self.wall_slot(id)),
+            None => (self.arrived > 0).then_some(0),
+        };
+        let state = previous.unwrap_or_default();
+        self.wall_anchor = state.anchor;
+        self.scroll = state.scroll;
+        self.follow = state.follow;
+    }
+
+    // Reindex on snapshot installation, never on a static redraw.
     pub(crate) fn sync_wall(&mut self) {
         self.remember_wall_anchor();
         let Some(s) = &self.imported else { return };
-        let order = crate::execution::wall_order(s);
-        if order.iter().map(|a| &a.id).eq(&self.wall_ids) {
-            return;
-        }
-        self.sel = self
+        let was_empty = self.arrived == 0;
+        let selected = self
             .sel
-            .and_then(|i| self.wall_ids.get(i))
-            .and_then(|id| order.iter().position(|next| &next.id == id))
-            .or_else(|| (!order.is_empty()).then_some(0));
+            .filter(|&i| i < self.arrived)
+            .map(|i| self.slot_id(i));
+        let order = crate::execution::wall_order(s);
+        let context = crate::context::Context::new(s);
+        let lengths_changed = self
+            .context
+            .rows
+            .iter()
+            .map(|r| r.dot)
+            .ne(context.rows.iter().map(|r| r.dot));
+        self.context = context;
         // Count preceding boundaries in display order, including those above the viewport.
         // The dot closes its interval. This says nothing about the round's actual inputs.
         let mut group = 0;
@@ -544,8 +623,20 @@ impl App {
                 slot
             })
             .unzip();
-        self.arrived = self.wall_ids.len();
-        self.restore_wall_anchor();
+        self.arrived = if self.in_context {
+            self.context.count
+        } else {
+            self.wall_ids.len()
+        };
+        self.sel = selected
+            .as_ref()
+            .and_then(|id| self.wall_slot(id))
+            .or_else(|| (was_empty && self.arrived > 0).then_some(0));
+        if self.in_context && lengths_changed {
+            self.flow = Flow::default();
+        } else {
+            self.restore_wall_anchor();
+        }
     }
 
     fn remember_wall_anchor(&mut self) {
@@ -557,42 +648,37 @@ impl App {
                 .as_ref()
                 .is_none_or(|(_, y)| *y != self.scroll)
         {
-            let top = self.scroll - self.scroll % self.flow.size.pitch();
+            let top = self.scroll - self.scroll % usize::from(self.flow.size.pitch());
             self.wall_anchor = self
                 .flow
                 .visible(top, 1)
                 .first()
-                .and_then(|b| self.wall_ids.get(b.ev))
-                .map(|id| (id.clone(), self.scroll));
+                .map(|b| (self.slot_id(b.ev), self.scroll));
         }
     }
 
     fn restore_wall_anchor(&mut self) {
-        if let Some((id, y)) = &mut self.wall_anchor {
-            if let Some(block) = self
-                .wall_ids
-                .iter()
-                .position(|x| x == id)
-                .and_then(|i| self.flow.block(i))
-            {
+        if let Some((id, _)) = &self.wall_anchor {
+            if let Some(block) = self.wall_slot(id).and_then(|i| self.flow.block(i)) {
                 self.scroll = block.y;
-                *y = block.y;
+                self.wall_anchor = Some((id.clone(), block.y));
             }
         }
     }
 
+    // Detail indices refer to demo events or Execution activities, even when
+    // following an input. An input's owner is its model, never a similar tile.
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
-        if let Some(pinned) = self
-            .details
-            .get(&pane)
-            .and_then(|view| view.pinned.as_ref())
-        {
-            match pinned {
-                DetailId::Demo(id) => self.events().iter().position(|e| e.id == *id),
-                DetailId::Imported(id) => self.wall_ids.iter().position(|a| a == id),
+        if self.details.get(&pane).is_none_or(|v| v.pinned.is_none()) && !self.in_context {
+            return self.sel.filter(|&i| i < self.arrived);
+        }
+        match self.detail_id(pane)? {
+            DetailId::Demo(id) => self.events().iter().position(|e| e.id == id),
+            DetailId::Imported(id) => self.wall_ids.iter().position(|x| *x == id),
+            DetailId::Input { round, index } => {
+                self.context.slot(&round, Some(index))?;
+                self.wall_ids.iter().position(|x| *x == round)
             }
-        } else {
-            self.sel.filter(|&index| index < self.arrived)
         }
     }
 
@@ -602,12 +688,29 @@ impl App {
     }
 
     fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailId> {
-        let i = self.detail_event_index(pane)?;
-        if self.imported.is_some() {
-            Some(DetailId::Imported(self.wall_ids[i].clone()))
-        } else {
-            Some(DetailId::Demo(self.events()[i].id))
+        if let Some(id) = self.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
+            return match id {
+                DetailId::Demo(i) if !self.events().iter().any(|e| e.id == *i) => None,
+                DetailId::Imported(i) if !self.wall_ids.contains(i) => None,
+                _ => Some(id.clone()),
+            };
         }
+        self.sel
+            .filter(|&i| i < self.arrived)
+            .map(|i| self.slot_id(i))
+    }
+
+    pub(crate) fn detail_input(
+        &self,
+        pane: crate::bsp::PaneId,
+    ) -> Option<crate::context::Input<'_>> {
+        let DetailId::Input { round, index } = self.detail_id(pane)? else {
+            return None;
+        };
+        self.context.input(
+            self.imported.as_ref()?,
+            self.context.slot(&round, Some(index))?,
+        )
     }
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
@@ -645,11 +748,13 @@ impl App {
         let Some(index) = self.detail_event_index(pane) else {
             return;
         };
-        let Some(path) = self
-            .imported
-            .as_ref()
-            .and_then(|s| crate::execution::file(s, s.resolve(&self.wall_ids[index])?))
-        else {
+        let Some(path) = self.imported.as_ref().and_then(|s| {
+            if let Some(input) = self.detail_input(pane) {
+                crate::execution::target(&s.semantic_input(input.model, input.item).content)
+            } else {
+                crate::execution::file(s, s.resolve(&self.wall_ids[index])?)
+            }
+        }) else {
             return;
         };
         // Keep imported filenames out of the Windows command interpreter.
@@ -771,25 +876,43 @@ impl App {
         {
             return;
         }
-        // Uniform blocks: layout depends only on how many events have arrived.
         self.remember_wall_anchor();
         let mut flow = std::mem::take(&mut self.flow);
-        flow.recompute(self.arrived, width, self.size, glyphs);
+        if self.in_context {
+            flow.recompute_rows(
+                self.arrived,
+                width,
+                self.size,
+                glyphs,
+                self.context.margin(width, self.size.dims().0),
+                self.context.rows.iter().map(|r| r.dot + 1 - r.start),
+            );
+        } else {
+            flow.recompute(self.arrived, width, self.size, glyphs);
+        }
         self.flow = flow;
         self.restore_wall_anchor();
     }
 
-    /// Height of the wall's content window, in rows: at most `window_rows` block rows, and never
-    /// taller than the area it is given.
+    /// Context uses the full pane. The rolling activity wall keeps its row cap.
     pub fn wall_window_h(&self, area_h: u16) -> u16 {
+        if self.in_context {
+            return area_h;
+        }
         let want = self.window_rows.saturating_mul(self.size.pitch());
         want.min(area_h)
     }
 
-    pub fn max_scroll(&self, viewport_h: u16) -> u16 {
-        let max = self.flow.rows.saturating_sub(viewport_h);
+    pub fn max_scroll(&self, viewport_h: u16) -> usize {
+        let max = self.flow.rows.saturating_sub(viewport_h.into());
         // Snap to whole rows so blocks are never clipped in half at the top edge.
-        max - max % self.size.pitch()
+        let pitch = usize::from(self.size.pitch());
+        if self.in_context && viewport_h > 0 {
+            // Show the last tile even when the viewport ends partway through a pitch.
+            let visible = (usize::from(viewport_h) + usize::from(self.size.dims().2)) / pitch;
+            return self.flow.rows.saturating_sub(visible.max(1) * pitch);
+        }
+        max - max % pitch
     }
 
     fn clamp_scroll(&mut self, viewport_h: u16) {
@@ -1659,12 +1782,12 @@ impl App {
             }
             KeyCode::PageDown => {
                 self.follow = false;
-                self.scroll = self.scroll.saturating_add(viewport_h);
+                self.scroll = self.scroll.saturating_add(viewport_h.into());
                 self.clamp_scroll(viewport_h);
             }
             KeyCode::PageUp => {
                 self.follow = false;
-                self.scroll = self.scroll.saturating_sub(viewport_h);
+                self.scroll = self.scroll.saturating_sub(viewport_h.into());
             }
             KeyCode::Char('j') => self.move_sel(1, viewport_h),
             KeyCode::Char('k') => self.move_sel(-1, viewport_h),
@@ -1945,6 +2068,9 @@ impl App {
     }
 
     fn move_sel(&mut self, dir: i8, viewport_h: u16) {
+        if self.in_context && self.arrived == 0 {
+            return;
+        }
         let Some(cur) = self.sel else {
             self.sel = if dir > 0 {
                 Some(0)
@@ -1961,8 +2087,14 @@ impl App {
     }
 
     fn move_sel_linear(&mut self, dir: i8, viewport_h: u16) {
+        if self.in_context && self.arrived == 0 {
+            return;
+        }
         let Some(cur) = self.sel else {
             self.sel = Some(0);
+            if self.in_context {
+                self.ensure_visible(viewport_h);
+            }
             return;
         };
         let next = if dir > 0 {
@@ -1980,8 +2112,11 @@ impl App {
         if b.y < self.scroll {
             self.scroll = b.y;
             self.follow = false;
-        } else if b.y + self.size.tile_h() > self.scroll + viewport_h {
-            self.scroll = (b.y + self.size.tile_h()).saturating_sub(viewport_h);
+        } else if b.y + usize::from(self.size.tile_h()) > self.scroll + usize::from(viewport_h) {
+            self.scroll = (b.y + usize::from(self.size.tile_h())).saturating_sub(viewport_h.into());
+            if self.in_context {
+                self.scroll = self.scroll.next_multiple_of(self.size.pitch().into());
+            }
             self.follow = self.follow && self.scroll >= self.max_scroll(viewport_h);
         }
         self.clamp_scroll(viewport_h);
@@ -2006,7 +2141,7 @@ impl App {
         let height = self.session_input_geometry(pane, height);
         let start = self.scroll_rows(height);
         self.follow = false;
-        self.scroll = start.saturating_add_signed(rows);
+        self.scroll = start.saturating_add_signed(rows.into());
         self.clamp_scroll(height);
     }
 
@@ -2183,6 +2318,17 @@ impl App {
                 self.detail_scroll_drag = None;
                 self.shell_scroll_drag = None;
                 let point = (m.column, m.row).into();
+                if let Some(&(pane, _)) = self
+                    .hits
+                    .mode_buttons
+                    .iter()
+                    .find(|(_, r)| r.contains(point))
+                {
+                    self.layout.set_focus(pane);
+                    self.pointer = None;
+                    self.toggle_wall();
+                    return;
+                }
                 if let Some(&(shell_id, bar)) = self
                     .hits
                     .shell_scrollbars
@@ -2543,6 +2689,11 @@ impl App {
         self.hits.tabs.iter().any(|(_, _, r)| r.contains(position))
             || self
                 .hits
+                .mode_buttons
+                .iter()
+                .any(|(_, r)| r.contains(position))
+            || self
+                .hits
                 .add_session_tabs
                 .iter()
                 .any(|(_, r)| r.contains(position))
@@ -2575,14 +2726,14 @@ impl App {
     }
 
     /// Rows above the viewport in the wall, used by the draw pass.
-    pub fn scroll_rows(&self, viewport_h: u16) -> u16 {
+    pub fn scroll_rows(&self, viewport_h: u16) -> usize {
         let max = self.max_scroll(viewport_h);
         let s = if self.follow {
             max
         } else {
             self.scroll.min(max)
         };
-        s - s % self.size.pitch()
+        s - s % usize::from(self.size.pitch())
     }
 }
 
@@ -3255,6 +3406,7 @@ mod viewport_tests {
         key(&mut app, KeyCode::Char('p'));
         app.sel = Some(3);
         app.imported.as_mut().unwrap().activities.swap(native, 4);
+        app.sync_wall();
         frame(&mut app, &mut terminal);
         assert_eq!(app.detail_event_index(0), Some(4));
         assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
@@ -3981,7 +4133,7 @@ mod viewport_tests {
         assert_eq!(app.hits.wall, left_body);
         let expected_max = (app.arrived.div_ceil(expected) as u16)
             .saturating_sub(app.wall_window_h(left_body.height));
-        assert_eq!(app.hits.wall_max_scroll, expected_max);
+        assert_eq!(app.hits.wall_max_scroll, usize::from(expected_max));
         key(&mut app, KeyCode::Char('j'));
         assert_eq!(app.sel, Some(expected));
         mouse(
