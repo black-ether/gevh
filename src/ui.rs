@@ -683,9 +683,9 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     let buf = frame.buffer_mut();
     for (ev_idx, bx, by, bw) in visible {
         let (kind, io, status, glyph, expensive) = if let Some(s) = &app.imported {
-            let a = &s.activities[ev_idx];
-            let (kind, io) = crate::execution::category(a);
-            let status = crate::execution::status(a);
+            let view = s.semantic_activity(&s.activities[ev_idx].id).unwrap();
+            let (kind, io) = crate::execution::category(&view.content);
+            let status = Status::from(view.status);
             let glyph = match status {
                 Status::Failed | Status::Cancelled | Status::Incomplete => {
                     app.status_glyph(status, 0).to_owned()
@@ -693,7 +693,9 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                 _ if glyphs == Glyphs::Text => kind.glyph().to_string(),
                 _ => kind.emoji().to_string(),
             };
-            (kind, io, status, glyph, false)
+            let expensive = matches!(view.content, crate::session::semantic::Content::Model(m)
+                if m.usage.as_ref().and_then(|u| u.total).is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS));
+            (kind, io, status, glyph, expensive)
         } else {
             let ev = &app.session.events[ev_idx];
             (
@@ -1417,17 +1419,20 @@ fn draw_detail_tab(
         );
         return;
     };
-    let imported = app.imported.as_ref().map(|s| (s, &s.activities[index]));
-    let (id, title, st, io, tokens, timing, file) = if let Some((s, a)) = imported {
+    let imported = app
+        .imported
+        .as_ref()
+        .map(|s| (s, s.semantic_activity(&s.activities[index].id).unwrap()));
+    let (id, title, st, io, tokens, timing, file) = if let Some((_, view)) = &imported {
         use crate::execution;
         (
             index as u64 + 1,
-            execution::clean(execution::label(a)),
-            execution::status(a),
-            execution::category(a).1,
+            execution::clean(view.label),
+            Status::from(view.status),
+            execution::category(&view.content).1,
             None,
-            execution::timing(a),
-            execution::file(s, a),
+            execution::timing(view),
+            execution::target(&view.content),
         )
     } else {
         let ev = &app.session.events[index];
@@ -1462,25 +1467,28 @@ fn draw_detail_tab(
         )
     });
     let state = if st == Status::Unknown
-        && imported.is_some_and(|(_, a)| {
-            matches!(
-                a.kind,
-                crate::session::Kind::User
-                    | crate::session::Kind::Instruction
-                    | crate::session::Kind::Assistant
-            )
+        && imported.as_ref().is_some_and(|(_, view)| {
+            matches!(view.content, crate::session::semantic::Content::Message(_))
         }) {
         format!("recorded {}  ", io.label())
     } else {
         format!("{} {}  ", st_label(st), io.label())
     };
     let number = format!("#{id} ");
+    // In split panes, keep the complete timing together below the fixed rows.
+    let mut body_timing = None;
+    let mut timing = timing;
     let title = if imported.is_some() {
-        let reserved = number.width() + state.width() + timing.width() + 2;
-        shorten(
-            &title,
-            (body.width as usize).saturating_sub(reserved).max(10),
-        )
+        let available = (body.width as usize).saturating_sub(number.width() + state.width() + 2);
+        if !timing.is_empty() && title.width().min(10) + timing.width() > available {
+            body_timing = Some(std::mem::take(&mut timing));
+        }
+        let room = if timing.is_empty() {
+            available + 2 // The two spaces after the status need no room at the right edge.
+        } else {
+            available.saturating_sub(timing.width())
+        };
+        shorten(&title, room.max(10))
     } else {
         title
     };
@@ -1574,7 +1582,7 @@ fn draw_detail_tab(
                         hits.file_links.push(crate::app::FileLink {
                             rect: Rect::new(x + 2, y2, text_w, 1),
                             url: file_url(&full),
-                            imported_pane: imported.map(|_| pane),
+                            imported_pane: imported.as_ref().map(|_| pane),
                             text,
                         });
                     }
@@ -1614,11 +1622,15 @@ fn draw_detail_tab(
         app.details.entry(pane).or_default().viewport.fit(0, 0);
         return;
     }
-    if let Some((s, a)) = imported {
+    if let Some((s, view)) = imported {
         let lines = if expanded {
-            crate::execution::metadata(s, a)
+            crate::execution::metadata(s, &s.activities[index])
         } else {
-            crate::execution::detail(s, a, &palette)
+            let mut lines = crate::execution::detail(s, &view, &palette);
+            if let Some(metrics) = body_timing {
+                lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
+            }
+            lines
         };
         draw_detail_text(
             f,
@@ -1901,6 +1913,66 @@ fn trunc(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_exec_and_shell_keep_independent_metrics_across_resize() {
+        use crate::session::Ingestor;
+        use serde_json::json;
+        let mut reader =
+            Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        let chunk = json!({"exit_code":1,"output":"first\nsecond","original_token_count":9,"wall_time_seconds":0.042});
+        for row in [
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"x","status":"completed","input":"text(await run())"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"x","output":[{"type":"input_text","text":chunk.to_string()}]}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"shell","type":"CommandExecution","command":["sh","-c","check"],"aggregated_output":"first\nsecond","exit_code":1,"duration_ms":42}}}),
+        ] {
+            reader.push(format!("{row}\n").as_bytes());
+        }
+        let mut app = App::from_session(reader.finish());
+        for width in [84, 36] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            for (index, title) in [(0, "exec  done"), (2, "Shell command  failed")] {
+                app.sel = Some(index);
+                terminal
+                    .draw(|f| {
+                        draw_detail_tab(
+                            f,
+                            &mut app,
+                            0,
+                            f.area(),
+                            Color::Black,
+                            &mut HitRects::default(),
+                        )
+                    })
+                    .unwrap();
+                let rows = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .chunks(width as usize)
+                    .map(|row| {
+                        row.iter()
+                            .map(|c| c.symbol())
+                            .collect::<String>()
+                            .trim_end()
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>();
+                let screen = rows.join("\n");
+                assert!(rows[1].contains(title), "{screen}");
+                assert!(screen.contains("first\nsecond"), "{screen}");
+                assert_eq!(screen.matches("42 ms").count(), 1);
+                if index == 0 {
+                    assert!(!rows[1].contains("exit") && !screen.contains("exit_code"));
+                    assert!(screen.contains("Execution 1 · exit 1 · 42 ms"));
+                    assert!(screen.replace('\n', " ").contains("9 original tokens"));
+                } else {
+                    assert!(screen.contains("$ check"));
+                    assert!(rows[if width == 84 { 1 } else { 3 }].contains("exit 1  42 ms"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn imported_detail_links_and_evidence_follow_the_selected_activity() {
         use crate::session::Ingestor;

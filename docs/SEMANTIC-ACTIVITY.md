@@ -1,6 +1,6 @@
 # Semantic activities
 
-Use `gevh::session::semantic` to inspect imported content without a terminal. The projection is read-only and has one row per existing activity. It leaves [ingestion, Context and the inspector JSON](SESSION-IMPORT.md) unchanged. The current Detail renderer still uses its existing code.
+Use `gevh::session::semantic` to inspect imported content without a terminal. The projection is read-only and has one row per existing activity. It leaves [ingestion, Context and the inspector JSON](SESSION-IMPORT.md) unchanged. The imported Execution wall and Detail use the same projection.
 
 ```rust
 use gevh::session::{Ingestor, semantic::Content};
@@ -60,3 +60,90 @@ These excerpts use invented data and omit unrelated fields. Each row shows one t
 | Generic | `Retrieval(query = "NEED: lines 2-2", result.parts = ["2: example"])` |
 
 Run `cargo test --lib session::semantic` for the fixture and incremental checks.
+
+## Rendered Detail examples
+
+These excerpts come from synthetic 84 × 22 terminal frames. The toolbar, navigation row and trailing blank rows are omitted. Press Enter in Detail to switch between the content and its source evidence.
+
+The tool completed and its nested command exited with code 1. The original token count belongs to that output.
+
+```text
+#3 exec  done read+write
+──── Input ────
+const result = await tools.exec_command({ cmd: "check rows.csv" })
+text(result)
+
+──── Result ────
+Execution 1 · exit 1 · 42 ms · 14 original tokens
+Chunk  c17
+
+──── Output ────
+row 1  ok
+row 2  missing email
+1 error
+```
+
+The shell activity owns its exit code and duration. When the header is too narrow, these metrics move together to the first line of the body.
+
+```text
+#4 Shell command  failed read+write  exit 1  42 ms
+──── Command ────
+$ check rows.csv
+Shell  sh
+Working directory  samples
+Path  rows.csv
+
+──── Output ────
+row 1  ok
+row 2  missing email
+1 error
+```
+
+A session ID can appear without a recorded exit code.
+
+```text
+#6 exec  done read+write
+──── Input ────
+text(await tools.exec_command({ cmd: "watch rows.csv" }))
+
+──── Result ────
+Execution 1 · 10 ms
+Session  73
+
+──── Output ────
+watching rows.csv
+ready
+```
+
+Message text appears on its own tile. When a model output has a standalone message, the model shows its tile number. Token usage stays with the model.
+
+```text
+#1 User message  recorded read
+Check the two sample rows.
+Report any missing fields.
+
+#2 Model inference  unknown read+write
+Tokens · 120 input · 24 output · 0 cached input · 144 total
+
+──── Visible reasoning ────
+Compare both rows with the required field list.
+```
+
+Files show the operation and path before the diff. The Generic retrieval example comes from the gev fixture.
+
+```text
+#5 File change  done write
+──── Update ────
+Path  samples/rows.csv
+@@ -2 +2 @@
+-2,Lee,
++2,Lee,lee@example.org
+
+#2 Retrieval  unknown read  0 ms
+──── Query ────
+NEED: lines 2-2
+
+──── Result ────
+[gev fetched: lines 2–2]
+2: fixture data
+```
