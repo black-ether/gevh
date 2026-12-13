@@ -6,7 +6,9 @@ Started: 2026-12-14T02:38:50+08:00
 - [x] Trace outer input and compare populated Codex directly, single and split without sending prompts.
   - Where: Temporary instrumented copies of `src/main.rs`, `src/app.rs`, `src/pty.rs` and `src/pty/input.rs` in target/wheel-check.
   - Evidence: Native ConPTY observations below. No physical device input.
-- [ ] Audit split geometry, chrome, focus and repeated dispatch.
+- [x] Audit split geometry, chrome, focus and repeated dispatch.
+  - Where: `src/app.rs`, handle_mouse and wheel_dispatch_at_every_split_cell.
+  - Evidence: `cargo test --lib wheel` passed 3 tests. See cell coverage below.
 - [ ] Measure pre-T1 and T1 routing, latency and scroll distance.
 - [ ] Verify targeted fixes, compatibility and cleanup. Provide physical diagnostic steps.
 
@@ -22,6 +24,10 @@ Used portable-pty as a 140×38 outer terminal, answered the cursor query in a si
 ### Preserve host scrollback when reporting passive pointer motion
 
 In the outer probe, four up events at (138,7) moved 0 → 12 in primary history. One move to (121,7) reset the next starting offset to 0. T1 passed every report through the same return-to-live write as typing. Split passive writes in `src/pty.rs` and `src/pty/input.rs`. Native `cargo test --lib terminal_input_bytes -- --ignored` failed at 0 instead of 3, then passed with exact motion bytes, gutter round trip, clicks, selection, interrupt and session checks in `src/app/managed.rs`. Adjusted the test to repeat READY across the initial resize.
+
+### Keep Detail action rows out of wheel dispatch across nested splits
+
+T1 routed the Detail action strip as body content. The new test first failed at (1,3), pane 0 moved six rows instead of zero. Reused the rendered text area for Detail wheel ownership. Exercised 15,385 cells at 148×36, 114×29 and 157×43 with four nested Detail views, changed split ratios, different focus, timeline shown/hidden/shown, borders, tab rows, dividers and gutter column. Each cell received two down events without rendering. Forced scroll room in each viewport to isolate dispatch from limits. No other pane moved. Existing stale geometry and terminal tests cover replaced tabs, real child bytes and gutter exclusion. No general off-by-one or wrong-pane failure reproduced.
 
 ## Original prompt
 

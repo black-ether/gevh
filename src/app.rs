@@ -3054,7 +3054,18 @@ impl App {
                     3
                 };
                 match kind {
-                    pane::Kind::Detail => self.prepare_detail(id).viewport.scroll_by(rows),
+                    pane::Kind::Detail => {
+                        // The action row is chrome. The text rectangle includes the
+                        // scrollbar, which scrolls this same viewport.
+                        if self
+                            .hits
+                            .text_areas
+                            .iter()
+                            .any(|a| a.pane == id && a.rect.contains(point))
+                        {
+                            self.prepare_detail(id).viewport.scroll_by(rows);
+                        }
+                    }
                     pane::Kind::Answer => self.answer_viewport(id).scroll_by(rows),
                     // Content wheels are resolved inside PtyTab. Only the
                     // scrollbar gutter can reach this branch.
@@ -4694,6 +4705,63 @@ mod viewport_tests {
         app.set_kind(Kind::Answer);
         frame(&mut app, &mut terminal);
         assert_eq!(app.answers[&right].scroll, scroll);
+    }
+
+    #[test]
+    fn wheel_dispatch_at_every_split_cell() {
+        let mut app =
+            App::load_recording("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+                .unwrap();
+        let (left, right) = two_panes(&mut app, Kind::Detail);
+        let bottom = app.layout.split(right, Dir::Vertical, 0.55).unwrap();
+        let corner = app.layout.split(bottom, Dir::Horizontal, 0.45).unwrap();
+        app.set_kind_in(bottom, Kind::Detail);
+        app.set_kind_in(corner, Kind::Detail);
+        for (w, h, focus, timeline) in [
+            (148, 36, left, true),
+            (114, 29, corner, false),
+            (157, 43, right, true),
+        ] {
+            app.layout.set_focus(focus);
+            app.show_timeline = timeline;
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            frame(&mut app, &mut terminal);
+            assert_eq!(app.hits.timeline_track.is_some(), timeline);
+            // Derive expected cells independently of the mouse hit list. Include the
+            // scrollbar, exclude the border, tab strip and Detail action row.
+            let panes = app.layout.panes(app.hits.tree.unwrap().0);
+            assert_eq!(panes.len(), 4);
+            for p in &panes {
+                // Give every viewport room to move regardless of the recorded event length.
+                app.prepare_detail(p.id).viewport.fit(1, 100);
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let owner = panes
+                        .iter()
+                        .find(|p| {
+                            let r = p.area;
+                            x > r.x && x + 1 < r.right() && y >= r.y + 3 && y + 1 < r.bottom()
+                        })
+                        .map(|p| p.id);
+                    for _ in 0..2 {
+                        mouse(&mut app, MouseEventKind::ScrollDown, x, y);
+                    }
+                    for p in &panes {
+                        let v = &mut app.details.get_mut(&p.id).unwrap().viewport;
+                        assert_eq!(
+                            v.scroll,
+                            if Some(p.id) == owner { 6 } else { 0 },
+                            "pane {} at {x},{y}",
+                            p.id
+                        );
+                        v.scroll = 0;
+                    }
+                    assert_eq!(app.layout.focus(), focus);
+                }
+            }
+            app.layout.nudge(Dir::Horizontal, 0.1);
+        }
     }
 
     #[test]
