@@ -48,7 +48,8 @@ pub(crate) fn launch_root() -> io::Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("gevh-{}-{stamp}", std::process::id()));
+    let root = std::path::absolute(std::env::temp_dir())?
+        .join(format!("gevh-{}-{stamp}", std::process::id()));
     let builder = &mut std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
@@ -97,6 +98,8 @@ pub(crate) fn pane_environment(cmd: &mut CommandBuilder) -> io::Result<Option<Pa
 
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
+    pub(crate) seen: std::collections::HashSet<PathBuf>,
+    pub(crate) direct: bool,
     pub(crate) owner: Option<crate::bsp::PaneId>,
     /// Title shown in the tab bar, e.g. `sh`.
     pub title: String,
@@ -214,6 +217,8 @@ impl PtyTab {
         Ok(Self {
             owner: None,
             recording_root: None,
+            seen: Default::default(),
+            direct: false,
             title,
             parser,
             writer,

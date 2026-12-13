@@ -152,23 +152,31 @@ pub fn finish(s: &mut Session) {
     }
 }
 
-pub(crate) fn recording(root: &Path) -> io::Result<Option<PathBuf>> {
-    let mut found = None;
+pub(crate) fn recordings(
+    root: &Path,
+    seen: &std::collections::HashSet<PathBuf>,
+) -> io::Result<Vec<PathBuf>> {
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("invalid pane root"));
+    }
+    let mut found = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let file = entry.path().join("events.jsonl");
+        if seen.contains(&file) {
+            continue;
+        }
         match file.symlink_metadata() {
+            Ok(m) if m.is_file() && m.len() == 0 => continue,
             Ok(m)
                 if m.is_file()
                     && file.canonicalize()?.parent().and_then(Path::parent)
                         == Some(root.canonicalize()?.as_path()) =>
             {
-                if found.replace(file).is_some() {
-                    return Err(io::Error::other("ambiguous gev recording"));
-                }
+                found.push(file);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),

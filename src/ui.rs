@@ -2363,6 +2363,10 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     if app.playback.is_some() && !app.show_timeline {
         area.width -= timeline_toggle(f, app, area, hits).width;
     }
+    if let Some(message) = &app.discovery_error {
+        f.render_widget(Paragraph::new(message.as_str()), area);
+        return;
+    }
     let position = if let Some(live) = &app.managed {
         Some(format!(
             "gev · {} · {} observed · {}s elapsed",

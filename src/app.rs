@@ -377,7 +377,9 @@ pub(crate) struct DetailView {
 }
 
 pub struct App {
-    pub(crate) managed: Option<managed::Managed>,
+    pub(crate) managed: Option<managed::Binding>,
+    next_scan: Instant,
+    pub(crate) discovery_error: Option<String>,
     pub session: Session,
     pub(crate) imported: Option<crate::session::Session>,
     pub(crate) playback: Option<Playback>,
@@ -626,6 +628,8 @@ impl App {
             imported,
             playback: None,
             managed: None,
+            next_scan: Instant::now(),
+            discovery_error: None,
             timeline_drag: None,
             ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
@@ -3151,6 +3155,14 @@ impl App {
             .panel
             .map(|p| (p.width.saturating_sub(1), p.height))
             .unwrap_or((79, 24));
+        if self.playback.is_some() || (self.imported.is_some() && self.managed.is_none()) {
+            return crate::pty::PtyTab::spawn_command(
+                cols,
+                rows,
+                shell,
+                portable_pty::CommandBuilder::new(shell),
+            );
+        }
         crate::pty::PtyTab::spawn(cols, rows, shell)
     }
 

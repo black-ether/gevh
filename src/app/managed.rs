@@ -14,20 +14,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) struct Managed {
+#[derive(PartialEq)]
+enum State {
+    Waiting,
+    Following,
+    Draining,
+    Ended,
+    Disconnected,
+}
+
+pub(crate) struct Binding {
     shell: ShellId,
     pub(super) reader: Option<Reader>,
     harness: &'static str,
     native_id: Option<String>,
     path: Option<PathBuf>,
-    draining: bool,
-    next_scan: Instant,
+    state: State,
     pub(crate) status: String,
     start: Instant,
     pub(crate) seconds: u64,
 }
 
-impl Managed {
+impl Binding {
     fn waiting(shell: ShellId, harness: &'static str) -> Self {
         Self {
             shell,
@@ -35,8 +43,7 @@ impl Managed {
             native_id: None,
             path: None,
             reader: None,
-            draining: false,
-            next_scan: Instant::now(),
+            state: State::Waiting,
             status: "Waiting for recording".into(),
             start: Instant::now(),
             seconds: 0,
@@ -53,18 +60,23 @@ impl Managed {
             Ok(Some(source.clone()))
         })?);
         self.path = Some(path);
+        self.state = State::Following;
         Ok(())
     }
 }
 
 impl App {
     pub(super) fn managed_input(&self) -> bool {
-        self.managed.as_ref().is_some_and(|m| {
-            self.kind() == pane::Kind::Shell(m.shell)
-                && self
-                    .shells
-                    .get(&m.shell)
-                    .is_some_and(|tab| tab.exit.is_none())
+        let pane::Kind::Shell(id) = self.kind() else {
+            return false;
+        };
+        self.shells.get(&id).is_some_and(|tab| {
+            tab.exit.is_none()
+                && (tab.direct
+                    || self
+                        .managed
+                        .as_ref()
+                        .is_some_and(|m| m.shell == id && m.reader.is_some()))
         })
     }
 
@@ -88,6 +100,7 @@ impl App {
     fn attach_gev(&mut self, command: CommandBuilder, root: PathBuf) -> io::Result<()> {
         let mut tab = PtyTab::spawn_command(100, 30, Path::new("gev"), command)?;
         tab.recording_root = Some(root);
+        tab.direct = true;
         let pane = self
             .layout
             .split(self.layout.focus(), Dir::Vertical, 0.4)
@@ -96,37 +109,130 @@ impl App {
         let shell = self.insert_shell(tab);
         self.set_kind_in(pane, pane::Kind::Shell(shell));
         self.layout.set_focus(pane);
-        self.managed = Some(Managed::waiting(shell, "gev"));
+        self.managed = Some(Binding::waiting(shell, "gev"));
         Ok(())
+    }
+
+    // The PTY event loop already wakes for shell output. Scan only when
+    // the workspace is free, considering all panes in the same pass.
+    fn discover(&mut self) -> io::Result<Option<(ShellId, PathBuf)>> {
+        let waiting = self
+            .managed
+            .as_ref()
+            .filter(|m| m.state == State::Waiting)
+            .map(|m| m.shell);
+        let mut candidates = Vec::new();
+        for (&id, tab) in &mut self.shells {
+            if waiting.is_some_and(|owner| owner != id) {
+                continue;
+            }
+            let Some(root) = &tab.recording_root else {
+                continue;
+            };
+            let paths = gev::recordings(root, &tab.seen)?;
+            candidates.extend(paths.into_iter().map(|path| (id, path)));
+            if tab.exited() {
+                tab.recording_root = None;
+            }
+        }
+        for (id, path) in &candidates {
+            self.shells.get_mut(id).unwrap().seen.insert(path.clone());
+        }
+        match candidates.len() {
+            0 if waiting
+                .is_some_and(|id| self.shells.get(&id).is_none_or(|tab| tab.exit.is_some())) =>
+            {
+                Err(io::Error::other("exited without recording"))
+            }
+            0 => Ok(None),
+            1 => Ok(candidates.pop()),
+            _ => Err(io::Error::other("ambiguous recordings skipped")),
+        }
+    }
+
+    fn scan(&mut self) -> bool {
+        if self.shells.is_empty()
+            && !self
+                .managed
+                .as_ref()
+                .is_some_and(|m| m.state == State::Waiting)
+            || Instant::now() < self.next_scan
+        {
+            return false;
+        }
+        self.next_scan = Instant::now() + Duration::from_millis(250);
+        match self.discover() {
+            Ok(None) => return false,
+            Ok(Some((shell, path))) => {
+                self.register(shell, "gev", path);
+            }
+            Err(error) => {
+                let message = format!("Recording error · {error}");
+                if let Some(m) = &mut self.managed {
+                    if m.status == message {
+                        return false;
+                    }
+                    m.status = message;
+                    m.state = State::Disconnected;
+                } else {
+                    if self.discovery_error.as_ref() == Some(&message) {
+                        return false;
+                    }
+                    self.discovery_error = Some(message);
+                }
+            }
+        }
+        true
+    }
+
+    fn register(&mut self, shell: ShellId, harness: &'static str, path: PathBuf) {
+        if self
+            .managed
+            .as_ref()
+            .is_some_and(|m| m.reader.is_some() || m.path.as_ref() == Some(&path))
+        {
+            return;
+        }
+        let mut binding = Binding::waiting(shell, harness);
+        if let Some(previous) = &self.managed {
+            if previous.state == State::Waiting && previous.shell == shell {
+                binding.start = previous.start;
+            }
+        }
+        if let Err(error) = binding.attach(path) {
+            binding.state = State::Disconnected;
+            binding.status = format!("Recording error · {error}");
+        }
+        self.discovery_error = None;
+        self.managed = Some(binding);
+        // Projection IDs can repeat across recordings. Reset only
+        // recording-local state, keeping layout, modes and Live views.
+        self.session_started = false;
+        self.clear_text_selection();
+        self.arrived = 0;
+        self.sel = None;
+        self.scroll = 0;
+        self.wall_anchor = None;
+        self.flow = Default::default();
+        for detail in self.details.values_mut() {
+            detail.pinned = None;
+            detail.viewport = Default::default();
+        }
+        self.imported = Some(Default::default());
+        self.sync_wall();
     }
 
     pub(super) fn poll_managed(&mut self) -> bool {
         let Some(m) = &mut self.managed else {
-            return false;
+            return self.imported.is_none() && self.playback.is_none() && self.scan();
         };
-        if m.path.is_none() && m.status == "Waiting for recording" && Instant::now() >= m.next_scan
-        {
-            m.next_scan = Instant::now() + Duration::from_millis(250);
-            let result = match self.shells.get_mut(&m.shell) {
-                Some(tab) => match gev::recording(tab.recording_root.as_ref().unwrap()) {
-                    Ok(Some(path)) => m.attach(path),
-                    Ok(None) if !tab.exited() => return false,
-                    Ok(None) => Err(io::Error::other("exited without recording")),
-                    Err(e) => Err(e),
-                },
-                None => Err(io::Error::other("pane closed")),
-            };
-            if let Err(e) = result {
-                m.status = format!("Recording error · {e}");
-                return true;
-            }
-        }
         let Some(reader) = &m.reader else {
-            return false;
+            return self.scan();
         };
-        if !m.draining && self.shells.get_mut(&m.shell).is_none_or(PtyTab::exited) {
+        if m.state == State::Following && self.shells.get_mut(&m.shell).is_none_or(PtyTab::exited) {
+            // Loss of a pane ends observation, never proves harness completion.
             reader.finish();
-            m.draining = true;
+            m.state = State::Draining;
         }
         let elapsed = m.start.elapsed().as_secs();
         let changed = m.seconds != elapsed;
@@ -136,25 +242,27 @@ impl App {
         };
         let session = match update {
             Update::Snapshot(s) => {
-                m.status = if gev::ended(&s) {
-                    "Session ended"
-                } else {
-                    "Monitoring"
+                if m.state == State::Following && m.harness == "gev" && gev::ended(&s) {
+                    reader.finish();
+                    m.state = State::Draining;
                 }
-                .into();
+                m.status = "Monitoring".into();
                 s
             }
             Update::Finished(s, partial) => {
                 m.reader = None;
-                m.status = if !partial
+                m.status = if m.harness == "gev"
+                    && !partial
                     && gev::ended(&s)
                     && !s
                         .diagnostics
                         .iter()
                         .any(|(_, msg)| msg == "malformed record")
                 {
+                    m.state = State::Ended;
                     "Session ended"
                 } else {
+                    m.state = State::Disconnected;
                     "Disconnected · incomplete recording"
                 }
                 .into();
@@ -162,6 +270,7 @@ impl App {
             }
             Update::Error(error) => {
                 m.reader = None;
+                m.state = State::Disconnected;
                 m.status = format!("Recording error · {error}");
                 return true;
             }
@@ -184,11 +293,157 @@ mod tests {
             assert!(
                 start.elapsed() < Duration::from_secs(8),
                 "{}",
-                app.managed.as_ref().unwrap().status
+                app.managed.as_ref().map_or("no binding", |m| &m.status)
             );
             thread::sleep(Duration::from_millis(16));
             app.tick();
         }
+    }
+
+    fn ordinary(app: &mut App) -> (ShellId, PathBuf) {
+        let pane = app
+            .layout
+            .split(app.layout.focus(), Dir::Vertical, 0.5)
+            .unwrap();
+        app.layout.set_focus(pane);
+        let mut cmd = CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
+        cmd.env_remove("GEV_AI_LOG_DIR");
+        cmd.env("GEV_CONFIG_DIR", crate::pty::launch_root().unwrap());
+        let root = crate::pty::pane_environment(&mut cmd).unwrap().unwrap();
+        let mut tab = PtyTab::spawn_command(90, 30, Path::new("shell"), cmd).unwrap();
+        tab.owner = Some(pane);
+        tab.recording_root = Some(root.clone());
+        let id = app.insert_shell(tab);
+        app.set_kind(pane::Kind::Shell(id));
+        (id, root)
+    }
+
+    fn recording(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        std::fs::write(
+            &path,
+            format!("{{\"kind\":\"session_start\",\"session_id\":\"{name}\"}}\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn sequential_and_disconnected() {
+        use std::io::Write;
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let (id, root) = ordinary(&mut app);
+        app.tick();
+        assert!(app.managed.is_none());
+        let path = recording(&root, "first");
+        until(&mut app, |a| {
+            a.snapshot().is_some_and(|s| s.records.len() == 1)
+        });
+        app.register(id, "gev", path.clone());
+        assert_eq!(app.snapshot().unwrap().records.len(), 1);
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(b"{\"kind\":\"session_end\"").unwrap();
+        thread::sleep(Duration::from_millis(400));
+        app.tick();
+        assert!(app.managed.as_ref().unwrap().state == State::Following);
+        file.write_all(b"}\n").unwrap();
+        until(&mut app, |a| {
+            a.managed.as_ref().unwrap().state == State::Ended
+        });
+        assert!(!app.shells.get_mut(&id).unwrap().exited());
+        assert!(app.discover().unwrap().is_none());
+        assert_eq!(app.snapshot().unwrap().records.len(), 2);
+        recording(&root, "second");
+        until(&mut app, |a| {
+            a.managed.as_ref().unwrap().native_id.as_deref() == Some("second")
+        });
+        assert_eq!(app.snapshot().unwrap().records.len(), 1);
+        app.close_focused_pane();
+        until(&mut app, |a| a.managed.as_ref().unwrap().reader.is_none());
+        assert!(app.managed.unwrap().state == State::Disconnected);
+        assert!(app.shells.is_empty());
+    }
+
+    #[test]
+    fn competing_panes() {
+        let mut app = App::new();
+        let (id, a) = ordinary(&mut app);
+        let (_, b) = ordinary(&mut app);
+        recording(&a, "a");
+        recording(&b, "b");
+        app.tick();
+        assert!(app.discovery_error.as_ref().unwrap().contains("ambiguous"));
+        assert!(app.managed.is_none());
+        assert!(app.discover().unwrap().is_none());
+        recording(&a, "one");
+        recording(&a, "two");
+        assert!(app.discover().is_err());
+        recording(&a, "active");
+        until(&mut app, |a| {
+            a.snapshot().is_some_and(|s| s.records.len() == 1)
+        });
+        recording(&b, "other");
+        thread::sleep(Duration::from_millis(350));
+        app.tick();
+        assert_eq!(app.managed.as_ref().unwrap().shell, id);
+        assert_eq!(
+            app.snapshot().unwrap().session_id.as_deref(),
+            Some("active")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed gev with environment-enabled editor"]
+    fn installed_gev_ordinary() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        app.split_focused(Dir::Vertical);
+        let id = app.focused_shell_id();
+        let root = app.shells[&id].recording_root.clone().unwrap();
+        let key = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 32);
+        let mut last = None;
+        thread::sleep(Duration::from_millis(1500));
+        for _ in 0..2 {
+            for c in "gev open Cargo.toml".chars() {
+                key(&mut app, KeyCode::Char(c));
+            }
+            key(&mut app, KeyCode::Enter);
+            thread::sleep(Duration::from_millis(1200));
+            app.tick();
+            assert!(app.managed.as_ref().is_none_or(|m| m.reader.is_none()));
+            app.shells.get_mut(&id).unwrap().resize(106, 34);
+            key(&mut app, KeyCode::Char('a'));
+            until(&mut app, |a| {
+                a.managed
+                    .as_ref()
+                    .is_some_and(|m| m.status == "Monitoring" && m.native_id.is_some())
+            });
+            let m = app.managed.as_ref().unwrap();
+            assert_ne!(m.native_id, last);
+            last = m.native_id.clone();
+            assert_eq!(
+                m.path.as_ref().unwrap().parent().unwrap().parent().unwrap(),
+                root
+            );
+            assert_eq!(app.snapshot().unwrap().records[0].event, "session_start");
+            app.shells.get_mut(&id).unwrap().resize(95, 32);
+            key(&mut app, KeyCode::Esc);
+            assert_eq!(app.kind(), pane::Kind::Shell(id));
+            thread::sleep(Duration::from_millis(300));
+            key(&mut app, KeyCode::Char('q'));
+            until(&mut app, |a| {
+                a.managed.as_ref().unwrap().state == State::Ended
+            });
+            assert!(!app.shells.get_mut(&id).unwrap().exited());
+            thread::sleep(Duration::from_millis(500));
+        }
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.kind(), pane::Kind::Wall);
+        app.shells.get_mut(&id).unwrap().write(b"exit\r");
+        until(&mut app, |a| a.shells[&id].exit.is_some());
     }
 
     #[test]

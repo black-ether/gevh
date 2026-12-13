@@ -46,7 +46,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/session/` — public headless ingestion. `mod.rs` frames bytes and provides open snapshots and finalized imports. `gev.rs` and `codex.rs` reduce records into the shared model and projections in `model.rs`. Codex pairs message completion evidence with message activities by native ID and role. `semantic::SemanticActivity::duration` qualifies recorded, timestamp-derived and wrapper timing. Library tests replay `tests/fixtures/`.
 
-`src/app/managed.rs` owns the live binding (PTY ShellId, harness, native ID, explicit path and reader lifecycle). The gev adapter resolves only that root’s direct session directory.
+`src/app/managed.rs` owns the live binding (PTY ShellId, harness, native ID, explicit path and reader lifecycle). App::discover polls eligible PTY roots together every 250 ms while free. The gev adapter in `src/session/gev.rs` validates direct children, and per-tab seen paths prevent repeats. App::register shares explicit attachment across ordinary and managed launches. App::poll_managed drains on session_end or loss of the pane. The bottom bar in `src/ui.rs` reports ambiguity and observation state.
 
 `src/session/live.rs` polls one resolved file on a worker. Append batches go through Ingestor, with sidecar readiness delegated to gev. Only the latest changed snapshot waits for the UI.
 
