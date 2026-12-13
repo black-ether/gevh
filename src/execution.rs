@@ -623,6 +623,20 @@ fn timing_gap(gap: semantic::TimingGap) -> &'static str {
     }
 }
 
+pub(crate) fn heat_duration(view: &SemanticActivity<'_>) -> Option<Duration> {
+    if let Some((d, _)) = view.duration() {
+        return Some(d);
+    }
+    let Content::Model(model) = &view.content else {
+        return None;
+    };
+    let response = model.response_timing.as_ref()?;
+    response
+        .heatmap_eligible()
+        .then_some(response.accounting.elapsed.ok())
+        .flatten()
+}
+
 pub(crate) fn execution_timing(view: &SemanticActivity<'_>) -> Vec<String> {
     use semantic::TimingWarning::*;
     let mut lines = vec![duration_line(view)];

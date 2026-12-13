@@ -251,8 +251,51 @@ impl ColorChoice {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorProfile {
+    #[default]
+    Rounds,
+    Duration,
+}
+
+pub(crate) const HEAT: [Color; 7] = [
+    Color::Rgb(79, 212, 127),
+    Color::Rgb(166, 220, 68),
+    Color::Rgb(255, 226, 67),
+    Color::Rgb(255, 188, 54),
+    Color::Rgb(255, 148, 57),
+    Color::Rgb(255, 110, 65),
+    Color::Rgb(255, 79, 91),
+];
+pub(crate) const UNTIMED: Color = Color::Rgb(170, 170, 170);
+
+pub struct Thresholds(pub(crate) [u64; 6]);
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self([500, 2000, 5000, 10000, 15000, 30000])
+    }
+}
+
+impl Thresholds {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let bounds: [u64; 6] = serde_json::from_str(value).ok()?;
+        (bounds[0] > 0 && bounds.windows(2).all(|pair| pair[0] < pair[1])).then_some(Self(bounds))
+    }
+
+    pub(crate) fn color(&self, duration: Option<std::time::Duration>) -> Color {
+        duration.map_or(UNTIMED, |d| {
+            HEAT[self
+                .0
+                .partition_point(|&ms| std::time::Duration::from_millis(ms) < d)]
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct SessionColors {
+    pub profile: ColorProfile,
+    pub thresholds: Thresholds,
     pub background: ColorChoice,
     pub input: ColorChoice,
     pub output: ColorChoice,

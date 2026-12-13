@@ -355,7 +355,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
     let height = screen.height.min(match app.settings_page {
         SettingsPage::Shortcuts => 20,
         SettingsPage::Display | SettingsPage::Theme => 8,
-        SettingsPage::Session => 12,
+        SettingsPage::Session => 15,
     });
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
@@ -398,6 +398,15 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         }
         SettingsPage::Session => {
             let colors = &app.session_colors;
+            let mut legend = vec![Span::raw(" Fast ")];
+            for color in crate::appearance::HEAT {
+                legend.push(Span::styled("   ", Style::new().bg(color)));
+            }
+            legend.extend([
+                Span::raw(" Slow   "),
+                Span::styled("  ", Style::new().bg(crate::appearance::UNTIMED)),
+                Span::raw(" Unknown / uncertain"),
+            ]);
             let color_row = |label: &str, name: &str, color: Option<Color>| {
                 Line::from(vec![
                     Span::raw(format!(" {label:<21} ")),
@@ -445,6 +454,12 @@ fn draw_settings(frame: &mut Frame, app: &App) {
                         colors.selection.color().unwrap_or(palette.accent)
                     }),
                 ),
+                Line::from(format!(
+                    " {:<24} {:?}",
+                    "8 Execution colors", colors.profile
+                )),
+                Line::from(legend),
+                Line::from(" Some dots use inferred response intervals, not exact durations."),
             ]
             .into_iter()
             .chain(settings_navigation())
@@ -739,6 +754,7 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                     let round = row.round(session);
                     if let Some(input) = app.context.input(session, ev_idx) {
                         WallTile {
+                            heat: None,
                             group: input.origin,
                             brick: Some(crate::execution::input_brick(input.item)),
                             evidence: Some(input.item.evidence),
@@ -747,6 +763,7 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                         }
                     } else {
                         WallTile {
+                            heat: None,
                             group: Some(n),
                             brick: None,
                             evidence: None,
@@ -761,6 +778,13 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                 } else {
                     let view = session.semantic_activity(&app.wall_ids[ev_idx]).unwrap();
                     WallTile {
+                        heat: (app.session_colors.profile
+                            == crate::appearance::ColorProfile::Duration)
+                            .then(|| {
+                                app.session_colors
+                                    .thresholds
+                                    .color(crate::execution::heat_duration(&view))
+                            }),
                         group: Some(app.wall_groups[ev_idx]),
                         brick: crate::execution::brick(&view.content),
                         evidence: None,
@@ -875,6 +899,7 @@ fn draw_input_references(buf: &mut Buffer, app: &App, wall: Rect, ink: Color) {
 }
 
 struct WallTile {
+    heat: Option<Color>,
     group: Option<usize>,
     brick: Option<(crate::data::Kind, Tone)>,
     status: Status,
@@ -892,6 +917,9 @@ fn draw_execution_tile(
     bg: Color,
 ) {
     let color = |tone| {
+        if let Some(heat) = tile.heat {
+            return heat;
+        }
         tile.group.map_or_else(
             || palette.neutral(tone),
             |group| palette.interval(group, tone),
@@ -909,7 +937,15 @@ fn draw_execution_tile(
         let x = rect.x + (rect.width - 1) / 2;
         let mut ink = color(Tone::Medium);
         if selected {
-            ink = highlight;
+            if tile.heat.is_none() {
+                ink = highlight;
+            } else {
+                style = style.underline_color(if is_light(bg) {
+                    Color::Black
+                } else {
+                    Color::White
+                });
+            }
             style = style.bold().underlined();
         }
         if is_light(bg) {
@@ -939,7 +975,11 @@ fn draw_execution_tile(
         return;
     };
 
-    let fill = if selected { highlight } else { color(tone) };
+    let fill = if selected && tile.heat.is_none() {
+        highlight
+    } else {
+        color(tone)
+    };
     use crate::session::Evidence;
     let glyph = match status {
         _ if tile.evidence == Some(Evidence::Unavailable) => "×".into(),
@@ -973,7 +1013,11 @@ fn draw_execution_tile(
         }
     }
     // Apply the fill last, including the continuation cell of wide glyphs.
-    buf.set_style(rect, Style::new().bg(fill));
+    let mut background = Style::new().bg(fill);
+    if selected && tile.heat.is_some() {
+        background = background.fg(ink).underlined().underline_color(ink);
+    }
+    buf.set_style(rect, background);
 }
 
 /// One synthetic demo block.
@@ -2355,6 +2399,101 @@ fn trunc(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duration_preferences() {
+        use crate::appearance::{ColorProfile, HEAT, UNTIMED};
+        use std::time::Duration;
+        let mut app = App::new();
+        app.restore_appearance("theme=Ocean");
+        assert_eq!(app.session_colors.profile, ColorProfile::Rounds);
+        for invalid in [
+            "[]",
+            "[1,2,3,4,5]",
+            "[1,2,3,4,5,6,7]",
+            "[0,2,3,4,5,6]",
+            "[-1,2,3,4,5,6]",
+            "[1,2,3,4,4,6]",
+            "[1,2,3,4,6,5]",
+            "[1,2,3,4,5,x]",
+        ] {
+            app.restore_appearance(&format!("duration_thresholds_ms={invalid}"));
+            assert_eq!(
+                app.session_colors.thresholds.0,
+                [500, 2000, 5000, 10000, 15000, 30000]
+            );
+        }
+        app.restore_appearance("duration_thresholds_ms = [1,2,3,4,5,6]");
+        app.settings_open = true;
+        app.settings_page = SettingsPage::Session;
+        let key = crossterm::event::KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE);
+        app.handle_key(key, 5);
+        let mut reopened = App::new();
+        reopened.restore_appearance(&app.appearance_preferences());
+        app.handle_key(key, 5);
+        assert_eq!(app.session_colors.profile, ColorProfile::Rounds);
+        assert_eq!(reopened.session_colors.profile, ColorProfile::Duration);
+        for bounds in [
+            &reopened.session_colors.thresholds,
+            &crate::appearance::Thresholds::default(),
+        ] {
+            assert_eq!(bounds.color(None), UNTIMED);
+            assert_eq!(bounds.color(Some(Duration::ZERO)), HEAT[0]);
+            for (i, ms) in bounds.0.into_iter().enumerate() {
+                let edge = Duration::from_millis(ms);
+                assert_eq!(bounds.color(Some(edge)), HEAT[i]);
+                assert_eq!(
+                    bounds.color(Some(edge + Duration::from_nanos(1))),
+                    HEAT[i + 1]
+                );
+            }
+        }
+        assert_eq!(reopened.session_colors.thresholds.0, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn duration_selection_and_context() {
+        use crate::appearance::ColorProfile;
+        let mut app = App::from_session(
+            crate::session::import(
+                "gev",
+                std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
+            )
+            .unwrap(),
+        );
+        let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        app.session_colors.profile = ColorProfile::Duration;
+        for _ in 0..4 {
+            app.theme = app.theme.next();
+            for size in Size::ALL {
+                app.size = size;
+                app.sel = None;
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let plain = term.backend().buffer().clone();
+                for index in [0, 1] {
+                    app.sel = Some(index);
+                    term.draw(|f| draw(f, &mut app)).unwrap();
+                    let r = app.hits.blocks[index].1;
+                    let pos = (r.x + (r.width - 1) / 2, r.y + (r.height - 1) / 2);
+                    let cell = &term.backend().buffer()[pos];
+                    assert_eq!(cell.symbol(), plain[pos].symbol());
+                    assert_eq!(cell.bg, plain[pos].bg);
+                    assert_eq!(cell.fg, plain[pos].fg);
+                    if index == 0 {
+                        assert_eq!(cell.fg, crate::appearance::HEAT[0]);
+                    }
+                    assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                    assert_ne!(cell.underline_color, cell.bg);
+                }
+            }
+        }
+        app.toggle_wall();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let context = term.backend().buffer().clone();
+        app.session_colors.profile = ColorProfile::Rounds;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(term.backend().buffer(), &context);
+    }
+
     #[test]
     fn imported_interval_contrast_across_themes() {
         use crate::appearance::Theme;

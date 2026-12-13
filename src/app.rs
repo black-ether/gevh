@@ -1386,11 +1386,11 @@ impl App {
             (self.size, self.other_size)
         };
         format!(
-            "top={}\nbottom={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\n",
+            "top={}\nbottom={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_shortcut_hints,
             self.theme.label(), self.brick_weight.label(), colors.background.label(),
             colors.input.label(), colors.output.label(), colors.request.label(),
-            colors.answer.label(), colors.selection.label(), execution.label(), context.label(),
+            colors.answer.label(), colors.selection.label(), execution.label(), context.label(), colors.profile, colors.thresholds.0,
         )
     }
 
@@ -1399,7 +1399,19 @@ impl App {
 
         let colors = &mut self.session_colors;
         for (key, value) in saved.lines().filter_map(|line| line.split_once('=')) {
-            let (choice, palette) = match key {
+            let (choice, palette) = match key.trim() {
+                "color_profile" => {
+                    colors.profile = match value.trim() {
+                        "Duration" => crate::appearance::ColorProfile::Duration,
+                        _ => crate::appearance::ColorProfile::Rounds,
+                    };
+                    continue;
+                }
+                "duration_thresholds_ms" => {
+                    colors.thresholds =
+                        crate::appearance::Thresholds::parse(value).unwrap_or_default();
+                    continue;
+                }
                 "execution_size" | "context_size" => {
                     if let Some(size) = Size::ALL.into_iter().find(|s| s.label() == value) {
                         if self.in_context == (key == "context_size") {
@@ -1510,6 +1522,13 @@ impl App {
             (Session, KeyCode::Char('7')) => {
                 self.session_colors.selection =
                     self.session_colors.selection.next(ColorChoice::HIGHLIGHTS)
+            }
+            (Session, KeyCode::Char('8')) => {
+                use crate::appearance::ColorProfile::*;
+                self.session_colors.profile = match self.session_colors.profile {
+                    Rounds => Duration,
+                    Duration => Rounds,
+                };
             }
             (Session, KeyCode::Char('2')) => self.brick_weight = self.brick_weight.next(),
             _ => {}
