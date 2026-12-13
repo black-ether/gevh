@@ -1,0 +1,175 @@
+Agent: Codex
+Started: 2026-12-13T20:09:34+08:00
+
+## Requirements
+
+- [x] G1. Qualify correlated native response intervals, preserve stronger evidence and measure coverage.
+  - Where: `semantic/response.rs`, `semantic/tools.rs` and `execution.rs` qualify and display native pairs independently of durations.
+  - Evidence: Three tool_interval tests including the reference. Duration coloring rises from 252 to 295 of 368 activities, adding 41 public and two private pairs.
+- [ ] G2. Map and reveal reliable selections across modes without changing independent state or pins.
+- [ ] G3. Show neutral Duration selection and verify real and simulated rendering.
+- [ ] G4. Show selected activity and round progress with playback-safe counts and clocks.
+- [ ] Verify fixtures and reference, update milestone and examples, run formatting, strict Clippy and a clean suite.
+
+## Plan
+
+- Qualify native call-to-result observations for Execution timing and Duration colors
+- Carry semantic selection between Execution and Context
+- Highlight Duration selections with neutral theme colors
+- Show selected session progress in imported Detail and document visual checks
+
+## Original request
+
+# Timing fallback, selection continuity and session progress
+
+The Duration rendering regression has been resolved and the profile is accepted.
+
+Implement four focused improvements before proceeding to the playback timeline.
+
+## G1 — Tool response interval fallback
+
+Some imported tools lack an explicit duration despite having correlated call and result observations.
+
+For example, request_user_input_async displays Duration unavailable between two timed model rounds.
+
+Investigate and implement a qualified tool response interval using the existing native call/result correlation.
+
+Timing precedence:
+
+1. Existing supported activity duration.
+2. Existing qualified wrapper duration.
+3. Correlated call-to-result observation interval.
+4. Unavailable.
+
+Requirements:
+
+- Use native timestamps associated with the same tool invocation.
+- Preserve call identity, turn and session scope.
+- Distinguish observed call-to-result intervals from exact execution durations.
+- Handle multiple results, partial results, delayed results and ambiguous ownership conservatively.
+- Preserve recorded zero.
+- Reject invalid or reversed timing.
+- Do not assume that adjacent model accounting records enclose the complete tool operation.
+- Surrounding activity timestamps may describe a contextual gap, but must not automatically become the tool's duration.
+- Keep unavailable timing when no defensible measurement exists.
+
+Expose the qualified fallback in Detail using concise terminology such as:
+
+Call to result · ≈1.284 s
+
+Allow eligible tool response intervals to participate in Duration coloring.
+
+Preserve existing model response intervals and independently recorded shell, wrapper and nested execution durations.
+
+Report how much additional timing coverage this provides.
+
+## G2 — Selection continuity across modes
+
+When switching between Execution and Context, preserve the selected semantic target wherever a corresponding occurrence exists.
+
+- Model inference dots map directly to the same round identity.
+- Messages, calls and results map through their established content and activity relationships.
+- Prefer the currently selected Context round if it contains the matching occurrence.
+- Otherwise, use the earliest established matching occurrence.
+- Context occurrences map back to their originating Execution activities where supported.
+- Do not match by identical text or content hash alone.
+- Do not map shell activities to unrelated tool results.
+- Preserve destination selection when no reliable correspondence exists.
+- Reveal the mapped selection within the destination viewport.
+- Preserve independent mode scrolling and density preferences.
+- Preserve Pinned and Live Detail behavior.
+
+Use stable identities rather than positional indexes.
+
+## G3 — Improve Duration selection visibility
+
+The current underline is insufficiently visible, particularly at smaller densities.
+
+Use a clearly distinguishable, high-contrast neutral selection highlight in Duration mode.
+
+Prefer a bright neutral fill with contrasting glyphs, integrated with the existing theme system.
+
+Preserve:
+
+- Green selection in Rounds mode.
+- Individual duration colors for unselected activities.
+- The selected activity's actual timing color in Detail.
+- Inference dot geometry.
+- Failure and cancellation indicators.
+- All four brick densities.
+
+Do not reintroduce the previously resolved terminal rendering corruption.
+
+Verify the actual terminal rendering path as well as TestBackend frames.
+
+## G4 — Session progress in Detail
+
+Add a compact session progress field to imported Detail.
+
+Example:
+
+Session · 89/171 (52%) · 00:08:15 / 00:15:27
+
+Show:
+
+- Selected activity position.
+- Total activity count.
+- Activity-position percentage.
+- Selected activity's position in the playback timeline.
+- Total recording playback duration.
+
+Reuse the existing playback schedule and normalized observation timing.
+
+Requirements:
+
+- Progress describes the selected activity, not necessarily the current playback playhead.
+- Activity-count progress and elapsed-time progress remain distinct.
+- Use the first observation associated with the selected activity as its timeline position.
+- Preserve unavailable timing rather than inventing a timestamp.
+- For Context, distinguish the selected round position from the original introduction position of retained content.
+- During incremental playback, do not expose future activity identities or content.
+- Clearly distinguish observed activity counts from finalized recording totals where necessary.
+- Keep the presentation compact and responsive to narrow Detail panes.
+- Support Follow, Live and Pinned Detail.
+
+Do not implement a progress chart or additional panel unless necessary.
+
+## Verification
+
+Verify against the existing Codex and gev fixtures and private reference recording.
+
+Cover:
+
+- Tool intervals with and without explicit durations.
+- Ambiguous and delayed results.
+- Additional timing coverage.
+- Selection mapping in both directions.
+- Repeated retained Context occurrences.
+- Activities without Context counterparts.
+- Duration selection contrast across themes and densities.
+- Actual terminal rendering and repeated profile switching.
+- Session progress during static inspection and playback.
+- Independent activity position and elapsed-time calculations.
+- Stable pins, identities and relationships.
+
+Provide rendered examples and report remaining limitations.
+
+## Constraints
+
+No timeline bar or seeking implementation yet.
+
+No new ingestion or timing architecture.
+
+No fabricated timing or relationships.
+
+No unrelated interface redesign.
+
+Preserve unrelated workspace edits.
+
+No paid model requests.
+
+Commit timing, selection and progress changes separately.
+
+Run focused regression tests, formatting, strict Clippy and one final clean local test suite.
+
+Update milestone documentation and stop for manual visual acceptance.

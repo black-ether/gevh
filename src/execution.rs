@@ -627,6 +627,9 @@ pub(crate) fn heat_duration(view: &SemanticActivity<'_>) -> Option<Duration> {
     if let Some((d, _)) = view.duration() {
         return Some(d);
     }
+    if let Content::Tool(tool) = &view.content {
+        return tool.call_to_result;
+    }
     let Content::Model(model) = &view.content else {
         return None;
     };
@@ -655,6 +658,11 @@ pub(crate) fn execution_timing(view: &SemanticActivity<'_>) -> Vec<String> {
             }
             _ => format!("Duration · {value}"),
         }];
+    }
+    if let Content::Tool(tool) = &view.content {
+        if let Some(d) = tool.call_to_result {
+            return vec![format!("Call to result · ≈{}", elapsed(d))];
+        }
     }
     let mut lines = vec!["Duration · Unavailable".into()];
     let Content::Model(model) = &view.content else {
@@ -1157,6 +1165,124 @@ mod tests {
     use crate::session::{import, Ingestor, Kind};
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn tool_interval_uses_only_one_complete_scoped_pair() {
+        let call = json!({"type":"response_item","timestamp":100,"payload":{"type":"function_call","turn_id":"a","call_id":"x"}});
+        let result = json!({"type":"response_item","timestamp":1384,"payload":{"type":"function_call_output","turn_id":"a","call_id":"x","output":"ok"}});
+        let check = |rows: &[&serde_json::Value]| {
+            let mut r = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+            for row in rows {
+                r.push(format!("{row}\n").as_bytes());
+            }
+            let v = r
+                .snapshot()
+                .semantic()
+                .find(|v| matches!(v.content, Content::Tool(_)))
+                .unwrap();
+            (heat_duration(&v), execution_timing(&v)[0].clone())
+        };
+        let delayed = json!({"type":"event_msg","timestamp":200,"payload":{"type":"task_started","turn_id":"b"}});
+        let usage = json!({"type":"token_usage_record","timestamp":110,"payload":{"usage":{}}});
+        assert_eq!(
+            check(&[&call, &usage, &delayed, &result]),
+            (
+                Some(Duration::from_millis(1284)),
+                "Call to result · ≈1.284 s".into()
+            )
+        );
+        for rows in [
+            vec![&call, &usage],
+            vec![&result, &call],
+            vec![&call, &call, &result],
+            vec![&call, &result, &result],
+        ] {
+            assert_eq!(check(&rows).0, None);
+        }
+        for (key, value) in [
+            ("turn_id", json!("b")),
+            ("partial", json!(true)),
+            ("output", json!(null)),
+            ("status", json!("in_progress")),
+            ("type", json!("custom_tool_call_output")),
+        ] {
+            let mut bad = result.clone();
+            bad["payload"][key] = value;
+            assert_eq!(check(&[&call, &bad]).0, None);
+        }
+        for stamp in [
+            json!(99),
+            json!("invalid"),
+            json!(null),
+            json!("2026-01-01T00:00:00Z"),
+        ] {
+            let mut bad = result.clone();
+            bad["timestamp"] = stamp;
+            assert_eq!(check(&[&call, &bad]).0, None);
+        }
+        let mut late = result.clone();
+        late["payload"]["turn_id"] = json!(null);
+        assert_eq!(check(&[&call, &delayed, &late]).0, None);
+        late["metadata"] = json!({"session_id":"foreign"});
+        let meta = json!({"type":"session_meta","payload":{"session_id":"local"}});
+        assert_eq!(check(&[&meta, &call, &late]).0, None);
+        let mut exact = result.clone();
+        exact["payload"]["duration_ms"] = json!(0);
+        assert_eq!(check(&[&call, &exact]).0, Some(Duration::ZERO));
+        let wrapper = json!({"type":"response_item","timestamp":0,"payload":{"type":"custom_tool_call","name":"exec","call_id":"w"}});
+        let wrapped = json!({"type":"response_item","timestamp":2000,"payload":{"type":"custom_tool_call_output","call_id":"w","output":[{"type":"input_text","text":"Script completed\nWall time: 1.5 seconds\nOutput:\n"}]}});
+        assert_eq!(
+            check(&[&wrapper, &wrapped]).0,
+            Some(Duration::from_millis(1500))
+        );
+    }
+
+    fn timing_coverage(s: &Session) -> (usize, usize, usize) {
+        let mut total = 0;
+        let mut colored = 0;
+        let mut extra = 0;
+        for v in s.semantic() {
+            total += 1;
+            if heat_duration(&v).is_some() {
+                colored += 1;
+                if matches!(v.content, Content::Tool(_)) && v.duration().is_none() {
+                    extra += 1;
+                }
+            }
+        }
+        (total, colored, extra)
+    }
+
+    #[test]
+    fn tool_interval_fixture_coverage() {
+        for (adapter, file, expected) in [
+            ("codex", "codex", (169, 152, 41)),
+            ("codex", "window", (8, 0, 0)),
+            ("codex", "context-window", (13, 0, 0)),
+            ("gev", "gev/direct/events", (1, 1, 0)),
+            ("gev", "gev/need/events", (3, 3, 0)),
+            ("gev", "broken", (3, 0, 0)),
+        ] {
+            let s = import(adapter, Path::new(&format!("tests/fixtures/{file}.jsonl"))).unwrap();
+            assert_eq!(timing_coverage(&s), expected, "{file}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GEVH_REFERENCE pointing at the private rollout"]
+    fn tool_interval_reference_coverage() {
+        let s = import(
+            "codex",
+            Path::new(&std::env::var_os("GEVH_REFERENCE").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(timing_coverage(&s), (171, 139, 2));
+        let v = s
+            .semantic()
+            .find(|v| v.label == "request_user_input_async")
+            .unwrap();
+        assert_eq!(execution_timing(&v), ["Call to result · ≈29 ms"]);
+    }
 
     #[test]
     fn conversation_is_recorded_once_and_round_detail_stays_bounded() {

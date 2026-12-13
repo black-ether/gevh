@@ -112,6 +112,101 @@ impl Stamp {
     }
 }
 
+/// Recheck the reducer's join on this snapshot. A second result or call
+/// invalidates an earlier provisional pair. No accounting row is an endpoint.
+pub(super) fn tool_interval(s: &Session, a: &Activity) -> Option<Duration> {
+    let [call, result] = a.records.as_slice() else {
+        return None;
+    };
+    let key = call.native.get("call_id")?;
+    if id(key).is_none()
+        || result.native.get("call_id") != Some(key)
+        || result.event.strip_suffix("_output") != Some(&call.event)
+        || call.line >= result.line
+    {
+        return None;
+    }
+    let start = s.raw_records.get(&call.line)?;
+    let end = s.raw_records.get(&result.line)?;
+    if end["payload"]["output"].is_null() {
+        return None;
+    }
+    for row in [start, end] {
+        let p = &row["payload"];
+        if p["partial"] == true
+            || ["status", "outcome"].iter().any(|&k| {
+                !p[k].is_null()
+                    && !matches!(
+                        super::outcome(&p[k]),
+                        Some(
+                            super::Status::Completed
+                                | super::Status::Failed
+                                | super::Status::Cancelled
+                        )
+                    )
+            })
+        {
+            return None;
+        }
+    }
+    let mut scoped_result = false;
+    for (field, expected) in [
+        ("turn_id", &a.turn),
+        ("session_id", &s.session_id),
+        ("thread_id", &s.thread_id),
+    ] {
+        let mut known = expected.clone();
+        for (row, is_result) in [(start, false), (end, true)] {
+            let p = &row["payload"];
+            for source in [
+                row,
+                p,
+                &row["metadata"],
+                &p["internal_chat_message_metadata_passthrough"],
+            ] {
+                if !source[field].is_null() {
+                    let value = id(&source[field])?;
+                    if known.as_ref().is_some_and(|v| *v != value) {
+                        return None;
+                    }
+                    known = Some(value);
+                    scoped_result |= field == "turn_id" && is_result;
+                }
+            }
+        }
+    }
+    // A late, explicitly scoped result may cross a turn boundary. An
+    // unscoped result must still have just one possible invocation.
+    if s.records
+        .iter()
+        .any(|o| o.event == "session_meta" && o.line > call.line && o.line < result.line)
+        || (!scoped_result
+            && (s.turns.values().flatten().any(|o| {
+                o.line > call.line
+                    && o.line < result.line
+                    && matches!(
+                        o.event.as_str(),
+                        "task_started" | "task_complete" | "turn_aborted" | "turn_context"
+                    )
+            }) || s.execution().any(|other| {
+                other.kind == Kind::Tool
+                    && other.id != a.id
+                    && other
+                        .records
+                        .iter()
+                        .any(|o| o.native.get("call_id") == Some(key))
+            })))
+    {
+        return None;
+    }
+    let first = ObservationRef::new(s, call.line).stamp().ok()?;
+    ObservationRef::new(s, result.line)
+        .stamp()
+        .ok()?
+        .since(first)
+        .ok()
+}
+
 fn compatible(s: &Session, a: &Activity, r: &Round, row: &Value) -> bool {
     let p = &row["payload"];
     let meta = &row["metadata"];

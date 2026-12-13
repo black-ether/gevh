@@ -57,6 +57,8 @@ impl Data<'_> {
 
 #[derive(Debug, Serialize)]
 pub struct Tool<'a> {
+    /// Native observation span, independent of execution or wrapper duration.
+    pub call_to_result: Option<Duration>,
     pub name: Option<&'a str>,
     pub calls: Vec<Call<'a>>,
     pub results: Vec<ToolResult<'a>>,
@@ -247,7 +249,9 @@ impl Session {
     }
 
     pub(super) fn tool<'a>(&'a self, a: &'a Activity) -> Tool<'a> {
-        self.tool_items(&a.details, self.legacy_exec(a))
+        let mut tool = self.tool_items(&a.details, self.legacy_exec(a));
+        tool.call_to_result = super::response::tool_interval(self, a);
+        tool
     }
 
     pub(super) fn input_tool<'a>(&'a self, item: &'a super::Occurrence) -> Tool<'a> {
@@ -264,6 +268,7 @@ impl Session {
 
     fn tool_items<'a>(&'a self, items: &'a [super::Occurrence], exec: bool) -> Tool<'a> {
         let mut tool = Tool {
+            call_to_result: None,
             name: None,
             calls: Vec::new(),
             results: Vec::new(),
