@@ -299,6 +299,62 @@ fn first_launch_creates_the_shortcut_file_and_later_launches_preserve_it() -> io
     std::fs::remove_dir(directory)
 }
 
+// Limit time away from redraw, playback and PTY updates during sustained input.
+const WHEEL_BATCH: usize = 32;
+
+/// Share a frame only between queued wheels. Each gets its own hit test and
+/// current child modes. Preserve the first other event for the normal loop.
+fn dispatch_mouse(
+    first: event::MouseEvent,
+    mut handle: impl FnMut(event::MouseEvent),
+    mut read_ready: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<Option<Event>> {
+    handle(first);
+    use event::MouseEventKind::{ScrollDown, ScrollUp};
+    if matches!(first.kind, ScrollUp | ScrollDown) {
+        for _ in 1..WHEEL_BATCH {
+            match read_ready()? {
+                Some(Event::Mouse(m)) if matches!(m.kind, ScrollUp | ScrollDown) => handle(m),
+                other => return Ok(other),
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn wheel_bursts_preserve_coordinates_order_and_frame_boundaries() {
+    use event::MouseEventKind::{Moved, ScrollDown, ScrollUp};
+    let mouse = |kind, column| event::MouseEvent {
+        kind,
+        column,
+        row: 8,
+        modifiers: event::KeyModifiers::NONE,
+    };
+    let first = mouse(ScrollUp, 2);
+    let second = mouse(ScrollDown, 80);
+    for stop in [
+        Event::Resize(100, 30),
+        Event::Mouse(mouse(Moved, 9)),
+        Event::Paste(String::new()),
+    ] {
+        let mut queue = [Event::Mouse(second), stop.clone(), Event::Mouse(first)].into_iter();
+        let mut seen = Vec::new();
+        let pending = dispatch_mouse(first, |m| seen.push(m), || Ok(queue.next())).unwrap();
+        assert_eq!(seen, [first, second]);
+        assert_eq!(pending, Some(stop));
+        assert_eq!(queue.next(), Some(Event::Mouse(first)));
+    }
+    let mut count = 0;
+    let mut queue = std::iter::repeat_n(Event::Mouse(first), WHEEL_BATCH);
+    assert_eq!(
+        dispatch_mouse(first, |_| count += 1, || Ok(queue.next())).unwrap(),
+        None
+    );
+    assert_eq!(count, WHEEL_BATCH);
+    assert_eq!(queue.len(), 1);
+}
+
 fn run<B: ratatui::backend::Backend + io::Write>(
     terminal: &mut Terminal<B>,
     app: &mut App,
@@ -319,6 +375,7 @@ where
     // host terminal and makes the hardware cursor appear to stutter. Same rule the idle wall
     // already followed, applied to the whole loop.
     let mut dirty = true;
+    let mut pending = None;
     let mut saved_appearance = preferences.map(|_| app.appearance_preferences());
     let mut saved_layout = layout_preferences.map(|_| app.layout_preferences());
     while !app.quit {
@@ -367,7 +424,7 @@ where
         } else {
             poll_for.min(poll_real)
         };
-        let input_ready = event::poll(poll_for)?;
+        let input_ready = pending.is_some() || event::poll(poll_for)?;
         // Imported clicks must refer to the frame the user saw, even if a
         // new record would move a tile or change the Live file link.
         let defer_tick = input_ready && app.snapshot().is_some();
@@ -375,7 +432,10 @@ where
             dirty |= app.tick();
         }
         if input_ready {
-            let ev = event::read()?;
+            let ev = match pending.take() {
+                Some(ev) => ev,
+                None => event::read()?,
+            };
             // Save divider changes on mouse release, and skip events that only move the pointer.
             let check_layout = match &ev {
                 Event::Key(key) => key.kind == KeyEventKind::Press,
@@ -408,7 +468,13 @@ where
                     // divider mutates the layout tree, and a move with no drag changes nothing at
                     // all. Repaint for presses/drags/resizes, ignore bare movement.
                     let structural = !matches!(m.kind, event::MouseEventKind::Moved);
-                    app.handle_mouse(m, h);
+                    pending = dispatch_mouse(
+                        m,
+                        |m| {
+                            app.handle_mouse(m, h);
+                        },
+                        || event::poll(Duration::ZERO)?.then(event::read).transpose(),
+                    )?;
                     dirty |= structural;
                 }
                 Event::Paste(text) => {

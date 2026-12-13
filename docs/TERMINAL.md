@@ -8,7 +8,8 @@ Plain Escape and Ctrl+C reach the focused terminal before, during and after reco
 
 - The PTY reader updates vt100. Input reads the parser under lock independently of rendering. DECCKM selects SS3 cursor keys. Modified navigation uses xterm modifier parameters. Application keypad digits, operators and Enter require a keypad flag from the outer terminal. Bracketed paste wraps a delivered paste event in CSI 200~ and CSI 201~ while mode 2004 is active.
 - Modes 9, 1000, 1002 and 1003 request presses, press/release, button motion and all motion respectively. Coordinates start at 1 within the content. Default and 1005 reports omit coordinates beyond 223 and 2015 respectively. Mode 1006 uses SGR. Drag and release stay with the pressed button’s original visible tab and clamp at the edges. Hold Shift before left press for host selection. Some terminals handle Shift themselves.
-- A wheel notch produces one child report while mouse tracking is on. Otherwise, on the alternate screen with explicit 1007, vertical wheel sends one cursor key. Otherwise vertical wheel scrolls three host lines. The scrollbar gutter always belongs to the host.
+- Each vertical wheel event received from Crossterm produces one child report while mouse tracking is on, within the encoding limits above. Otherwise, on the alternate screen with explicit 1007, vertical wheel sends one cursor key. Otherwise vertical wheel scrolls three host lines. Up to 32 queued wheels can share a redraw. Each uses its own position and current modes.
+- The reserved terminal gutter always scrolls host history and does nothing when history is empty. Passive pointer motion preserves that offset. Detail scrollbars scroll their own view. Borders, dividers, tab rows, Detail action rows and timeline controls ignore wheels.
 - On this Windows installation, stock ConPTY passed all tested mouse modes with VT input enabled in the child. Default console input hid 1000/1002/1003/1005/1006, DECCKM and 1007. Alternate screens 47 and 1049 worked. ConPTY forwarded 1047 but vt100 did not switch. ConPTY requested focus on startup and suppressed the child’s 1004 reset, so gevh omits focus reports. No enhanced keyboard or pixel coordinates. See the [mode table](../tasks/2026-12-14-t1.md#verification-log).
 - Run `cargo test --lib terminal_input_bytes -- --ignored` with Python 3 to compare raw child input, including cross-pane gestures and recording transitions.
 
@@ -18,3 +19,35 @@ Plain Escape and Ctrl+C reach the focused terminal before, during and after reco
 2. In a shell run `gev open Cargo.toml`. Expand a long section or enter edit mode, scroll, resize and press Escape. Press `a`, check Monitoring, click the provider title and the active item. Cancel without saving or sending. Close the editor and check Session ended. Repeat in the same shell.
 3. Open Codex locally. Use an existing long transcript to check wheel movement without sending a turn. Paste two lines without submitting, then press Ctrl+C. Check that gevh stays open. Try Shift+drag across a divider, paste into Notepad and verify only the starting pane’s text. Repeat after Ctrl+C with the selection highlighted.
 4. In PowerShell run `1..100; Start-Sleep 60`. Wheel through history, interrupt with Ctrl+C and type another command. Resize rapidly during echo and check for PSReadLine errors. Use Ctrl+G then Ctrl+C to confirm workspace quit.
+
+### Diagnose a physical wheel failure
+
+1. In the same Windows Terminal window, use `codex resume` to open a long local transcript directly, then in a single gevh shell and in a split. Do not send a prompt. From the bottom, wheel up 12 times over previous messages, then down 12. Repeat over the input box. Codex 0.177.3 left the transcript still over the input box in [the direct test](../tasks/2026-12-14-t1-scrolling.md#investigation).
+2. In a split, focus the other pane. Repeat over messages, the last content column, the gutter and the divider. Try the same positions with numbered PowerShell history from step 4. Note the terminal version, window size, pane, focus, pointer position and which area moved. Leave out conversation text.
+3. To isolate child delivery, run this wheel-only receiver in PowerShell 7.3+ with Python 3.8+ in place of Codex. Wheel over the same positions. Press Ctrl+C in that shell to finish. Inspect the newest `gevh-wheel-*.log` in `$env:TEMP` from another window. Each row gives direction (64 up, 65 down), one-based content column and row. The first content cell should give `1;1`. The gutter and dividers should give no rows. Compare the same receiver directly in Windows Terminal.
+
+```powershell
+python -c '
+import ctypes, os, re, tempfile
+k = ctypes.windll.kernel32
+old = []
+try:
+    for stream, mode in [(-10, 512), (-11, 7)]:
+        h, prev = k.GetStdHandle(stream), ctypes.c_uint()
+        assert k.GetConsoleMode(h, ctypes.byref(prev))
+        old.append((h, prev.value))
+        assert k.SetConsoleMode(h, mode)
+    with tempfile.NamedTemporaryFile(prefix="gevh-wheel-", suffix=".log", delete=False) as f:
+        print("\x1b[?1003h\x1b[?1006h", end="", flush=True)
+        buf = b""
+        while (chunk := os.read(0, 4096)) and b"\x03" not in chunk:
+            *reports, buf = (buf + chunk).split(b"M")
+            for r in reports:
+                if m := re.search(rb"\x1b\[<(6[45];\d+;\d+)$", r):
+                    f.write(m[1] + b"\n")
+            buf = buf[-24:]
+finally:
+    print("\x1b[?1006l\x1b[?1003l", end="", flush=True)
+    for h, mode in old: k.SetConsoleMode(h, mode)
+'
+```
