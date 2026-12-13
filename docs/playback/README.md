@@ -13,11 +13,19 @@ The speeds are 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0 and 32.0. The end buttons dim
 
 ## Detail behavior
 
-- **Follow** shows the selection in the current wall. Selection, scroll and density are independent across Execution and Context.
+- **Follow** shows the selection in the current wall. [Selection follows established relationships](../context-wall/README.md) across Execution and Context. Each wall remembers its own scroll and density.
 - **Pin** or **p** keeps the current activity or round input in this pane. On replay the pane waits until that identity is available. A late result updates the same tool.
 - **Live** highlights the button and releases the pin. It prefers activities with explicit running evidence. Otherwise it follows the latest observed activity. A message or tool wins a tie with its enclosing model. A later accounting update to an existing round updates its dot without displacing the content. A newly observed usage-only round can still become the target. Click Live again to follow the selection, or pin the current Live target.
 
 Live is local to each Detail pane. The wall stays where you pan it. An inference dot represents a model round. It makes no claim that generation is in progress.
+
+### Session progress
+
+**Session** shows the selected activity’s position in Execution order, the final count and the rounded activity percentage. **Observed** uses only the current snapshot during replay, including pauses. An observed 8/8 means the eighth activity is the latest of eight visible activities. More can arrive. At EOF the label returns to Session.
+
+The two clocks show the first observation associated with that activity and the full scheduled recording length at 1×. They stay independent of playback speed, playhead and activity percentage. Times show whole seconds, with milliseconds for positive intervals under one second. A missing or backward observation shows **—**. A schedule that has already used a fallback gap carries **≈**. Without a loaded schedule both clocks are unavailable.
+
+An input’s session position belongs to its selected model round. The **first seen** time on the Origin row belongs to the source record when established, including retained results. Request-local copies have unknown origins. [Rendered examples and manual checks](../DURATION-PROFILE.md#manual-acceptance)
 
 ## What the timing means
 

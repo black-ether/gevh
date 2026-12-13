@@ -85,6 +85,17 @@ pub struct Activity {
     pub round: Option<Round>,
 }
 
+impl Activity {
+    pub(crate) fn first_observation(&self) -> Option<usize> {
+        self.records
+            .first()
+            .into_iter()
+            .chain(self.message_completion.as_deref())
+            .map(|o| o.line)
+            .min()
+    }
+}
+
 #[derive(Default, Serialize)]
 pub struct Session {
     pub source: String,

@@ -2017,8 +2017,9 @@ fn draw_detail_tab(
     }
     if let Some((s, view)) = imported {
         let mut pending = false;
-        let lines = if let Some(i) = input {
-            crate::execution::input_detail(s, i, &view, &palette, expanded)
+        let mut progress_row = 0;
+        let mut lines = if let Some(i) = input {
+            crate::execution::input_detail(s, i, &view, &palette, expanded, app.playback.as_ref())
         } else if expanded {
             crate::execution::metadata(s, s.resolve(view.id).unwrap())
         } else {
@@ -2053,19 +2054,31 @@ fn draw_detail_tab(
                     .session_colors
                     .thresholds
                     .color(crate::execution::heat_duration(&view));
-                let timing = crate::execution::execution_timing(&view)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, line)| {
-                        Line::styled(
-                            line,
-                            Style::new().fg(if i == 0 { color } else { palette.muted }),
-                        )
-                    });
+                let rows = crate::execution::execution_timing(&view);
+                progress_row = rows.len();
+                let timing = rows.into_iter().enumerate().map(|(i, line)| {
+                    Line::styled(
+                        line,
+                        Style::new().fg(if i == 0 { color } else { palette.muted }),
+                    )
+                });
                 lines.splice(0..0, timing);
             }
             lines
         };
+        let progress = crate::execution::session_progress(
+            app.playback.as_ref(),
+            s.resolve(view.id).unwrap(),
+            index + 1,
+            app.wall_ids.len(),
+            out.width.saturating_sub(1),
+        );
+        lines.splice(
+            progress_row..progress_row,
+            progress
+                .into_iter()
+                .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
+        );
         if pending {
             app.detail_frame = app.playback.as_ref().and_then(|p| p.frame_deadline());
         }

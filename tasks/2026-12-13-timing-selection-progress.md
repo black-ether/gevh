@@ -1,5 +1,12 @@
+- **Outcome** — Done in four local commits. Ready for manual visual acceptance.
+- **What changed** — Duration coloring now covers 295/368 activities, up from 252. Selections follow matching activities across modes, Duration uses neutral highlights, and Detail shows selected-activity progress.
+- **How** — Verified all six fixtures and the private recording. Formatting, strict Clippy and all 195 clean Windows tests passed with no skips. TestBackend and Windows ConPTY checks passed. [Rendered examples and manual checks](../docs/DURATION-PROFILE.md#manual-acceptance)
+- **Left over** — Physical display appearance awaits your review. Call-to-result estimates include delivery delays. Replay percentages use observed activities. Unrelated edits are intact. Timeline and seeking remain deferred.
+- **Binary size** — 2,306,048 → 2,324,992 bytes on Windows with `cargo build --release --bin gevh`.
+
 Agent: Codex
 Started: 2026-12-13T20:09:34+08:00
+Completed: 2026-12-13T20:26:24+08:00
 
 ## Requirements
 
@@ -12,8 +19,13 @@ Started: 2026-12-13T20:09:34+08:00
 - [x] G3. Show neutral Duration selection and verify real and simulated rendering.
   - Where: `src/appearance.rs`, `src/ui.rs`, `tests/duration_terminal.rs`, `src/app/playback_tests.rs`. Use bright neutral fill with theme ink, restricted to the dot and outcome cells at inference boundaries.
   - Evidence: Six Duration tests, the incremental Crossterm test and eight playback UI tests including the reference passed. A previous Live pan assertion assumed every switch restored scroll even for mapped targets. It now tests an unmapped command alongside the separate reveal tests. Interactive Windows ConPTY exited normally after six profile toggles, density navigation, mouse input and two resizes. Captured neutral fill, no SGR 58, conceal or blink.
-- [ ] G4. Show selected activity and round progress with playback-safe counts and clocks.
-- [ ] Verify fixtures and reference, update milestone and examples, run formatting, strict Clippy and a clean suite.
+- [x] G4. Show selected activity and round progress with playback-safe counts and clocks.
+  - Where: `src/session/playback.rs` retains clock validity alongside existing deadlines. `src/session/model.rs`, `src/execution.rs` and `src/ui.rs` resolve and format selected positions. Unavailable offsets use a dash and normalized fallback gaps carry ≈.
+  - Evidence: 17 playback tests including pins, Live, Follow, missing and reversed observations, subsecond gev sessions, initial and retained content, pause and EOF. Codex round 03 is at 28 s, its retained result first appeared at 11 s.
+- [x] Verify fixtures and reference, update milestone and examples, run formatting, strict Clippy and a clean suite.
+
+  - Where: `PLAN.md`, `MAP.md`, `docs/DURATION-PROFILE.md`, `docs/duration-profile.svg`, Context and playback guides.
+  - Evidence: Fresh HEAD export plus only this step's six Rust files matched the intended sources. `cargo fmt -- --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --all-targets -- --include-ignored` with GEVH_REFERENCE passed (191 library, 3 application, 1 integration). Final ConPTY run displayed both progress labels during playback, with profile switching, mouse and keyboard input, resize and clean exit. No conceal, blink or SGR 58. SVG regenerated from TestBackend cells and parsed as XML. A truncated stdout pipe and missing fixture files in the separate capture directory were corrected before successful reruns. No paid requests or publication.
 
 ## Plan
 

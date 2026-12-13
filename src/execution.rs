@@ -870,12 +870,54 @@ pub(crate) fn playback_detail(
     (body.lines, body.reveal.is_some_and(|r| r.pending))
 }
 
+fn playback_clock(time: Option<(Duration, bool)>) -> String {
+    let Some((time, adjusted)) = time else {
+        return "—".into();
+    };
+    let prefix = if adjusted { "≈" } else { "" };
+    let secs = time.as_secs();
+    if secs == 0 && !time.is_zero() {
+        return format!("{prefix}{}", elapsed(time));
+    }
+    format!(
+        "{prefix}{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+pub(crate) fn session_progress(
+    player: Option<&crate::session::playback::Playback>,
+    activity: &Activity,
+    position: usize,
+    count: usize,
+    width: u16,
+) -> Vec<String> {
+    let label = if player.is_some_and(|p| p.open().is_some()) {
+        "Observed"
+    } else {
+        "Session"
+    };
+    let percent = (100 * position + count / 2) / count;
+    let counts = format!("{label} · {position}/{count} ({percent}%)");
+    let at = playback_clock(player.and_then(|p| p.position(activity.first_observation()?)));
+    let total = playback_clock(player.and_then(|p| p.total()));
+    let times = format!("{at} / {total}");
+    if counts.chars().count() + times.chars().count() + 3 <= usize::from(width) {
+        vec![format!("{counts} · {times}")]
+    } else {
+        vec![counts, times]
+    }
+}
+
 pub(crate) fn input_detail(
     s: &Session,
     input: crate::context::Input<'_>,
     view: &SemanticActivity<'_>,
     palette: &Palette,
     expanded: bool,
+    player: Option<&crate::session::playback::Playback>,
 ) -> Vec<Line<'static>> {
     let o = input.item;
     let round = input.model.round.as_ref().unwrap();
@@ -894,7 +936,15 @@ pub(crate) fn input_detail(
     let origin = input
         .origin
         .map_or_else(|| "unknown".into(), |n| format!("interval {:02}", n + 1));
-    body.metrics(format!("Origin {origin} · {:?}", o.evidence));
+    let source = if input.origin.is_some() && player.is_some() {
+        format!(
+            " · first seen {}",
+            playback_clock(player.and_then(|p| p.position(o.line)))
+        )
+    } else {
+        String::new()
+    };
+    body.metrics(format!("Origin {origin} · {:?}{source}", o.evidence));
     if let Some(first) = input.prior.filter(|_| o.evidence == Evidence::Unavailable) {
         body.metrics(format!("Unavailable position also in round {first:02}"));
     } else if let Some(first) = input.prior {

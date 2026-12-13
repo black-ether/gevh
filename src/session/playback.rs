@@ -25,6 +25,8 @@ pub enum PlaybackAction {
 struct Record {
     end: usize,
     at: Duration,
+    observed: bool,
+    adjusted: bool,
 }
 
 pub(crate) struct Playback {
@@ -70,14 +72,17 @@ impl Playback {
         let mut sidecars = BTreeMap::new();
         let mut previous = None;
         let mut at = Duration::ZERO;
+        let mut adjusted = false;
         let mut end = 0;
         for line in bytes.split_inclusive(|b| *b == b'\n') {
             let row = serde_json::from_slice(line).unwrap_or(Value::Null);
             let stamp = timestamp(&row);
+            let observed = stamp.is_some_and(|time| previous.is_none_or(|prev| time >= prev));
             if !records.is_empty() {
                 let gap = stamp
                     .zip(previous)
                     .and_then(|(b, a): (_, OffsetDateTime)| Duration::try_from(b - a).ok());
+                adjusted |= gap.is_none();
                 at = at.saturating_add(gap.unwrap_or(FALLBACK));
             }
             previous = stamp;
@@ -87,7 +92,12 @@ impl Playback {
                 }
             }
             end += line.len();
-            records.push(Record { end, at });
+            records.push(Record {
+                end,
+                at,
+                observed,
+                adjusted,
+            });
         }
         let sidecars = Arc::new(sidecars);
         reader.sidecars = Some(sidecars.clone());
@@ -109,6 +119,20 @@ impl Playback {
 
     pub fn open(&self) -> Option<&Session> {
         self.reader.as_ref().map(Ingestor::snapshot)
+    }
+
+    /// Scheduled offset and whether normalization used any fallback gaps.
+    /// A delivery deadline alone cannot establish an observation timestamp.
+    pub fn position(&self, line: usize) -> Option<(Duration, bool)> {
+        if self.reader.is_some() && line > self.cursor {
+            return None;
+        }
+        let r = self.records.get(line.checked_sub(1)?)?;
+        r.observed.then_some((r.at, r.adjusted))
+    }
+
+    pub fn total(&self) -> Option<(Duration, bool)> {
+        self.records.last().map(|r| (r.at, r.adjusted))
     }
 
     pub fn restarting(&self, action: PlaybackAction) -> bool {

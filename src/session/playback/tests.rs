@@ -30,6 +30,13 @@ fn interval_sources_ties_and_bounded_backlog() {
     bytes.extend(b"unterminated");
     let (mut p, s) = Playback::prepare("codex", reader, bytes);
     let mut s = Some(s);
+    assert_eq!(p.position(1), Some((Duration::ZERO, false)));
+    assert_eq!(p.position(3), Some((Duration::from_millis(1125), false)));
+    for line in [0, 4, 5, 6] {
+        assert_eq!(p.position(line), None);
+    }
+    assert_eq!(p.position(7), Some((Duration::from_millis(2125), true)));
+    assert_eq!(p.total(), Some((Duration::from_millis(2375), true)));
     assert_eq!(
         p.records
             .iter()
@@ -41,6 +48,7 @@ fn interval_sources_ties_and_bounded_backlog() {
     let t = Instant::now();
     start(&mut p, &mut s, t);
     assert_eq!(p.cursor, 2);
+    assert_eq!(p.position(3), None);
     assert_eq!(p.wakeup(t), Some(Duration::from_millis(1125)));
     let end = t + Duration::from_secs(3);
     assert!(p.advance(end, &mut s));

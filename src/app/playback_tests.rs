@@ -270,6 +270,69 @@ fn playback_animation_clock_pause_speed_and_accounting() {
 }
 
 #[test]
+fn session_progress_follows_the_target_not_the_playhead() {
+    let mut app = load("codex.jsonl");
+    app.open_prompt_workspace();
+    app.sel = Some(7);
+    let full = frame(&mut app, 120);
+    assert!(
+        full.contains("Session · 8/169 (5%) · 00:00:07 / 00:11:09"),
+        "{full}"
+    );
+    let (pane, pin) = app.hits.detail_pin_buttons[0];
+    click(&mut app, pin);
+    let t = Instant::now();
+    app.control_at(Toggle, t);
+    let waiting = frame(&mut app, 120);
+    assert!(waiting.contains("Waiting for pinned item") && !waiting.contains("8/169"));
+    app.advance_playback(t + Duration::from_millis(7367));
+    let current = frame(&mut app, 120);
+    assert!(current.contains("Observed · 8/8 (100%) · 00:00:07 / 00:11:09"));
+    app.advance_playback(t + Duration::from_secs(18));
+    app.sel = Some(0);
+    let narrow = frame(&mut app, 72);
+    assert_eq!(app.detail_event_index(pane), Some(7));
+    assert!(
+        narrow.contains("Observed · 8/") && narrow.contains("00:00:07 / 00:11:09"),
+        "{narrow}"
+    );
+    assert!(!narrow.contains("8/8 ") && !narrow.contains("8/169"));
+    app.advance_playback(t + Duration::from_secs(700));
+    while app.playback.as_ref().unwrap().playing() {
+        app.advance_playback(t + Duration::from_secs(700));
+    }
+    assert!(frame(&mut app, 120).contains("Session · 8/169 (5%) · 00:00:07 / 00:11:09"));
+}
+
+#[test]
+fn session_progress_keeps_round_and_source_positions_distinct() {
+    let mut app = load("codex.jsonl");
+    app.open_prompt_workspace();
+    app.toggle_wall();
+    app.sel = Some(app.context.rows[2].start + 10);
+    let context = frame(&mut app, 160);
+    println!("{context}");
+    assert!(context.contains("Round 03") && context.contains("first seen 00:00:11"));
+    let pin = app.hits.detail_pin_buttons[0].1;
+    click(&mut app, pin);
+    app.toggle_wall();
+    let pinned = frame(&mut app, 160);
+    let progress = "Session · 22/169 (13%) · 00:00:28 / 00:11:09";
+    assert!(context.contains(progress));
+    assert!(pinned.contains(progress) && pinned.contains("first seen 00:00:11"));
+    let mut no_clock = load("context-window.jsonl");
+    no_clock.open_prompt_workspace();
+    assert!(frame(&mut no_clock, 120).contains("Session · 1/13 (8%) · — / ≈00:00:02"));
+    let mut gev = App::load_recording(
+        "gev",
+        std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
+    )
+    .unwrap();
+    gev.open_prompt_workspace();
+    assert!(frame(&mut gev, 120).contains("Session · 1/3 (33%) · 1 ms / 13 ms"));
+}
+
+#[test]
 fn rendered_playback_states() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
@@ -283,6 +346,7 @@ fn rendered_playback_states() {
     app.control_at(Toggle, t);
     app.advance_playback(at(7367));
     let playing = frame(&mut app, 112);
+    assert!(playing.contains("Observed · 8/8 (100%) · 00:00:07 / 00:11:09"));
     assert!(playing.contains("") && playing.contains("exam") && !playing.contains("example 16"));
     println!("---playing---\n{playing}");
     app.control_at(Toggle, at(7367));
@@ -347,7 +411,14 @@ fn private_reference_walls_and_live_detail() {
     let mut app = App::load_recording("codex", std::path::Path::new(&path)).unwrap();
     app.open_prompt_workspace();
     let ids = app.wall_ids.clone();
-    frame(&mut app, 120);
+    app.sel = Some(88);
+    let session = frame(&mut app, 120);
+    assert!(session.contains("Session · 89/171 (52%)") && session.contains("/ 00:15:26"));
+    app.sel = app.wall_ids.iter().position(|id| {
+        app.snapshot().unwrap().semantic_activity(id).unwrap().label == "request_user_input_async"
+    });
+    let tool = frame(&mut app, 120);
+    assert!(tool.contains("Call to result · ≈29 ms") && tool.contains("00:00:09 / 00:15:26"));
     let (pane, live) = app.hits.live_buttons[0];
     click(&mut app, live);
     let mut now = Instant::now();
