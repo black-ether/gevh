@@ -1,5 +1,9 @@
 # gevh (gev harness) — Session prototype
 
+For ordinary shells, start `gevh` (or `cargo run --release`), press **Alt-L** for a terminal split, run `gev open Cargo.toml` and press **a**. Look for **Monitoring** in Session. Press Escape and then `q` to leave an unchanged file. **Session ended** remains visible until another recording attaches. Run the command again in the same shell to start a fresh session.
+
+**Privacy.** Eligible shells and their descendants inherit a private temporary logging directory. gev recordings can contain prompts, files and answers and remain on disk. An existing `GEV_AI_LOG_DIR` or `ai.toml` logging destination disables automatic attachment. Only one recording can be live. See [pane discovery and conflicts](docs/SESSION-IMPORT.md#ordinary-terminal-panes).
+
 Run `cargo run --release -- --gev Cargo.toml` to open an existing file in a managed gev pane. This runs `gev open Cargo.toml` with a private logging directory. The installed gev-editor extension needs environment inheritance. Press `a` in the editor to start logging. No model request is required to check attachment. The logs may include document text and prompts. See [managed gev](docs/SESSION-IMPORT.md#managed-gev) for storage, lifecycle and acceptance checks.
 
 For a local Codex or gev recording, open `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Static inspection opens first. Use the timeline above the bottom bar to play or seek. Enable Live in Detail to follow newly observed activities. See the [rendered examples and manual guide](docs/playback/README.md).
@@ -28,7 +32,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 
 | key | action |
 |---|---|
-| `Ctrl+C` | copy an active text selection or open the quit prompt |
+| `Ctrl+C` | copy an active selection, send interrupt to a focused attached editor, or open the quit prompt |
 | `Alt-L` | vertical split, with panes side by side |
 | `Alt-J` | horizontal split, with panes stacked |
 | `Alt-↑` / `Alt-↓` | resize the focused pane by 2% (works even while a shell has focus) |

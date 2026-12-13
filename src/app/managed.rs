@@ -368,6 +368,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release directory polling cost"]
+    fn discovery_cost() {
+        let mut app = App::new();
+        let (_, root) = ordinary(&mut app);
+        for count in [0, 10] {
+            for i in 0..count {
+                recording(&root, &i.to_string());
+            }
+            let _ = app.discover();
+            let start = Instant::now();
+            for _ in 0..2000 {
+                assert!(app.discover().unwrap().is_none());
+            }
+            eprintln!("{count} seen, {:?} per scan", start.elapsed() / 2000);
+        }
+    }
+
+    #[test]
+    fn discovery_boundary() {
+        let root = crate::pty::launch_root().unwrap();
+        let seen = Default::default();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        recording(&child, "nested");
+        std::fs::write(root.join("events.jsonl"), "{}").unwrap();
+        let file = child.join("events.jsonl");
+        std::fs::write(&file, "").unwrap();
+        assert!(gev::recordings(&root, &seen).unwrap().is_empty());
+        std::fs::write(&file, "{}\n").unwrap();
+        assert_eq!(gev::recordings(&root, &seen).unwrap(), vec![file]);
+        let invalid = root.join("invalid/events.jsonl");
+        std::fs::create_dir_all(invalid).unwrap();
+        assert!(gev::recordings(&root, &seen).is_err());
+    }
+
+    #[test]
     fn competing_panes() {
         let mut app = App::new();
         let (id, a) = ordinary(&mut app);

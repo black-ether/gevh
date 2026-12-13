@@ -1,5 +1,32 @@
 # Local session inspection
 
+## Ordinary terminal panes
+
+1. Start `gevh` with no source flag. Press Alt-L or Alt-J to split out a shell. A shell tab opened with Ctrl-R also works. Keep Session visible for the status.
+2. Run `gev open Cargo.toml` from the repository. Press `a` and look for **Monitoring**. No request is necessary. The editor extension must inherit its environment.
+3. While the attached terminal has focus, Escape and Ctrl+C reach that terminal. Use Ctrl+Alt+arrow to change focus. Check that the Session and Detail views have no recorded transport. For activity checks use only a local offline provider.
+4. Press Escape to leave AI and `q` to quit the unchanged editor. Check **Session ended**, inspect the snapshot, then repeat step 2 in the same shell. Escape at the idle prompt should focus Session again.
+
+### Environment and privacy
+
+The existing PTY command builder supplies `GEVH_PANE_ID=gevh-<pid>-<nanoseconds>` and `GEV_AI_LOG_DIR=<temp>/<GEVH_PANE_ID>` to each eligible shell and its descendants. The directory is created exclusively (0700 on Unix). This enables research logging for **any** inheriting gev process that uses the logger. Recordings and sidecars can include private data and remain under the OS temporary directory. gevh never inspects commands or changes the parent environment, shell profiles or extension registration. Shells in recorded playback keep their original environment.
+
+A nonempty inherited `GEV_AI_LOG_DIR` wins. Because gev also accepts `log_dir` in `ai.toml`, gevh checks `GEV_CONFIG_DIR` or `.config/gev` under HOME, USERPROFILE or HOMEDRIVE plus HOMEPATH, in that order. The conservative check skips injection for unreadable configuration or a possible logging key, including non-comment lines mentioning `log_dir` or escaped double-quoted keys. This can opt out even for an empty value or an unrelated mention. Ordinary shells still open and no shared destination is searched. Managed launch reports a configuration conflict. A profile that changes these variables after startup or a launcher that clears them can prevent attachment.
+
+### Binding and replacement
+
+`App` owns one `Binding` in `src/app/managed.rs`. The terminal identity is the stable PTY `ShellId`, independent of reusable layout slots. The binding carries the adapter name, recording path, native ID from the ingested session, state and optional reader. `App::register` accepts an explicit path. Future Codex support needs a trusted way to associate the pane with its native session and path, plus a reliable completion signal. It can bypass gev discovery. No registration hook is installed.
+
+While free, the existing PTY tick checks pane roots together at most every 250 ms. A waiting managed editor reserves the slot. `gev::recordings` accepts nonempty regular `events.jsonl` files directly under session directories with a canonical path inside the assigned root. A tab remembers consumed and skipped paths for its lifetime. A single unseen candidate attaches. Multiple candidates in a pass, even across panes, produce an ambiguity notice and all are skipped permanently. Open a skipped recording later with `--session gev FILE` if it contains activities. Timestamps never break ties.
+
+Discovery pauses during attachment and final drain. Another pane cannot interrupt the current session. Once free, a single waiting recording can replace the snapshot, even if it already ended. The wall retains its display settings and Live views. Selection, pins and scroll start fresh across recordings so reused IDs cannot join unrelated activity. Within a recording, ordinary snapshot updates preserve selection and pins. Recorded playback and seeking stay separate.
+
+Only explicit gev `session_end` evidence with a clean final drain establishes completion. Neither inactivity nor temporary EOF closes a session. Losing the shell or closing its terminal ends observation and drains the reader. Without a clean end marker the status is disconnected. If the editor dies silently while its shell survives, the reader may stay attached indefinitely. Close the affected terminal to release it. Closing gevh drops and joins the reader. Discovery owns no thread or persistent directory handle.
+
+### Windows verification
+
+In a release build, 2,000 consecutive discovery calls averaged 144 µs with one empty pane root and 160 µs with ten previously seen recordings. At four checks per second this is approximately 0.58–0.64 ms of elapsed scan time per second for one idle pane on this machine. This measures the incremental synchronous work, not process CPU usage. Slow temporary storage and more panes can increase it. The seen set grows by one path per consumed or skipped candidate until the tab closes.
+
 ## Managed gev
 
 From a terminal with gev on PATH, run `gevh --gev Cargo.toml` or substitute another existing file. Use a wide terminal so Session, Detail and the editor are visible together. The launch uses a temporary layout and preserves saved pane arrangements. The editor needs to be registered with environment inheritance enabled. The gev extension launcher clears the environment for installations without this permission. gevh leaves registration, provider settings and the parent environment alone.
@@ -12,11 +39,11 @@ From a terminal with gev on PATH, run `gevh --gev Cargo.toml` or substitute anot
 
 ### Recording and lifecycle
 
-`gev open <absolute-file>` starts the registered editor and waits for it. Only that PTY command receives the new `GEV_AI_LOG_DIR`. The directory is created exclusively under the OS temporary directory as `gevh-<pid>-<nanoseconds>`. On panel open, gev creates `<stamp>-<session-id>/events.jsonl` and sibling `payloads/`. See the editor’s research logging notice for the local path. These files can contain sensitive input, document content and answers. They remain on disk subject to normal temporary-directory cleanup.
+`gev open <absolute-file>` starts the registered editor and waits for it. In managed mode that PTY command receives the new `GEV_AI_LOG_DIR`. The directory is created exclusively under the OS temporary directory as `gevh-<pid>-<nanoseconds>`. On panel open, gev creates `<stamp>-<session-id>/events.jsonl` and sibling `payloads/`. See the editor’s research logging notice for the local path. These files can contain sensitive input, document content and answers. They remain on disk subject to normal temporary-directory cleanup.
 
 The adapter looks only one directory below this launch root and rejects ambiguous candidates. Once attached, the reader follows one open file by identity and offset. It polls every 150 ms, draining bursts in 64 KiB batches on a worker. Ingestor holds partial bytes until newline. The logger writes referenced sidecars first, then writes and flushes each event. For late or incomplete sidecars the live path retries in order for up to three seconds, then uses ordinary missing-evidence handling. Exit drains remaining bytes immediately. Only the newest changed snapshot waits for the UI. Session cloning and wall reindexing still scale with accumulated history.
 
-Cancelled requests can have partial responses and cancelled request or turn outcomes. Cancellation alone leaves monitoring active. Normal logger shutdown emits `session_end`. Process exit triggers a final read and Ingestor finalization. A missing end marker, malformed record or unfinished line leaves the recording disconnected. Read errors, observed shrinkage and replacement stop the reader. A truncate and regrow past the old offset between polls on the same file can escape detection. An exit before logging starts reports a recording error. Closing the whole workspace cancels the worker.
+Cancelled requests can have partial responses and cancelled request or turn outcomes. Cancellation alone leaves monitoring active. Normal logger shutdown emits `session_end`. The marker or loss of the PTY triggers a final read and Ingestor finalization. A missing end marker, malformed record or unfinished line leaves the recording disconnected. Read errors, observed shrinkage and replacement stop the reader. A truncate and regrow past the old offset between polls on the same file can escape detection. An exit before logging starts reports a recording error. Closing the whole workspace cancels the worker.
 
 ## Recorded files
 
