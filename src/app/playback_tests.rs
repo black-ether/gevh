@@ -260,3 +260,107 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     app.advance_playback(at(11400));
     assert!(frame(&mut app, 120).contains("sample input 17"));
 }
+
+#[test]
+fn rendered_playback_states() {
+    let mut app = load("codex.jsonl");
+    app.open_prompt_workspace();
+    app.ascii_playback = false;
+    app.reveal_rate = 10;
+    frame(&mut app, 112);
+    let live = app.hits.live_buttons[0].1;
+    click(&mut app, live);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    app.control_at(Toggle, t);
+    app.advance_playback(at(7367));
+    let playing = frame(&mut app, 112);
+    assert!(playing.contains("") && playing.contains("exam") && !playing.contains("example 16"));
+    println!("---playing---\n{playing}");
+    app.control_at(Toggle, at(7367));
+    app.control_at(Faster, at(7367));
+    let paused = frame(&mut app, 112);
+    assert!(paused.contains("") && paused.contains("2.0"));
+    println!("---paused---\n{paused}");
+    app.control_at(Toggle, at(7367));
+    app.advance_playback(at(8300));
+    app.toggle_wall();
+    let context = frame(&mut app, 112);
+    assert!(context.contains("example_tool") && context.contains("21.1k"));
+    println!("---context---\n{context}\n---end---");
+}
+
+#[test]
+fn playback_with_a_real_shell_and_resized_workspace() {
+    let mut app = load("codex.jsonl");
+    app.open_prompt_workspace();
+    let t = Instant::now();
+    app.control_at(Toggle, t);
+    let path = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    app.try_open_shell(std::path::Path::new(path)).unwrap();
+    let shell = app.focused_shell_id();
+    frame(&mut app, 120);
+    app.handle_paste("echo GEVH_PLAYBACK_OK");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
+    app.advance_playback(t + Duration::from_secs(8));
+    frame(&mut app, 96);
+    assert_eq!(app.hits.playback_buttons.len(), 4);
+    assert!(app.playback.as_ref().unwrap().playing());
+    // The playback clock is fixed. Wait only for the real PTY's echo.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if app.pump_shells() {
+            let snapshot = app.shells[&shell].screen_snapshot();
+            if snapshot.lines.iter().any(|line| {
+                line.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .trim()
+                    == "GEVH_PLAYBACK_OK"
+            }) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PTY did not return command output"
+        );
+        std::thread::yield_now();
+    }
+    app.close_focused_tab();
+    assert!(app.shells.is_empty());
+    assert!(app.next_wakeup().is_some());
+}
+
+#[test]
+#[ignore = "requires GEVH_REFERENCE pointing at the private rollout"]
+fn private_reference_walls_and_live_detail() {
+    let path = std::env::var_os("GEVH_REFERENCE").unwrap();
+    let mut app = App::load_recording("codex", std::path::Path::new(&path)).unwrap();
+    app.open_prompt_workspace();
+    let ids = app.wall_ids.clone();
+    frame(&mut app, 120);
+    let (pane, live) = app.hits.live_buttons[0];
+    click(&mut app, live);
+    let mut now = Instant::now();
+    app.control_at(Toggle, now);
+    let mut frames = 0;
+    while let Some(delay) = app.playback.as_ref().unwrap().wakeup(now) {
+        now += delay;
+        app.advance_playback(now);
+        if frames % 8 == 0 {
+            app.toggle_wall();
+        }
+        app.size = Size::ALL[frames % 4];
+        frame(&mut app, if frames % 2 == 0 { 100 } else { 120 });
+        if let Some(DetailId::Imported(id)) = app.detail_id(pane) {
+            assert!(app.snapshot().unwrap().resolve(&id).is_some());
+        }
+        frames += 1;
+        assert!(frames <= 382);
+    }
+    assert_eq!(ids, app.wall_ids);
+    assert_eq!(app.context.rows.len(), 45);
+    assert!(frames > 10);
+    println!("{frames} private playback frames");
+}

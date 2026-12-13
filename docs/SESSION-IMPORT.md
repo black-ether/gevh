@@ -16,6 +16,8 @@ cargo run --quiet --bin inspect -- codex tests/fixtures/window.jsonl 1
 
 Open a static snapshot with `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Click **Execution / Context** at the right of the Session toolbar. Each Context row shows the corresponding inspector round’s ordered `inputs`, followed by its model dot. Drag with the middle button to pan. Shift+Left, Shift+Right, Shift+wheel and horizontal scrolling move three occurrences at a time. The footer samples recorded round input usage at the corresponding dots. If the latest recorded input’s dot lies to the right, its count appears beside **→**. Brick widths count occurrences. Outputs remain available through model Detail and Execution. [Visual guide and coverage limits](context-wall/README.md).
 
+The global bottom bar replays the loaded recording. Click **Live** on a Detail toolbar to follow observed activities independently of the selected wall. See the [playback timing, rendered examples and manual checks](playback/README.md). Headless inspection and the append API keep their existing behavior.
+
 ## Contract
 
 One read-only source represents a session with an optional thread and optional turn IDs. A turn may span several model rounds. Each round is a model activity. Other activity kinds cover correlated tools, retrievals, commands, file changes, compaction and child work. Execution follows first observation in file order. A response boundary can appear after its tool call. Session and turn observations are separate from activity counts.

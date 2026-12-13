@@ -1,8 +1,8 @@
 # gevh (gev harness) — Session prototype
 
-Visuals and animation only. Not the event model, not wired into `gev`, `gev-editor` or `gev-ai`.
-Fake data lives behind `src/data.rs` and nothing else; swap that file for the real model and the
-renderer is unchanged.
+The prototype supports a synthetic demo and read-only session recordings. It does not launch a harness.
+
+For a local Codex or gev recording, open `cargo run --release -- --session codex tests/fixtures/codex.jsonl` or `cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl`. Static inspection opens first. Use the global playback controls and enable Live in Detail. See the [rendered examples and manual guide](docs/playback/README.md).
 
 ## Run it
 
@@ -10,8 +10,7 @@ renderer is unchanged.
 cargo run --release
 ```
 
-That is the whole command. The package has two binaries (the demo and a headless bench), so
-`default-run = "gevh"` in `Cargo.toml` makes plain `cargo run` start the demo:
+Plain `cargo run` starts the synthetic demo. The package also includes the headless bench and session inspector.
 
 ```sh
 cargo run --release                # live context demo; submit a request to start
@@ -22,7 +21,7 @@ cargo run --release -- --help      # usage, no terminal needed
 
 Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are copied from
 `gev-editor` and are exact: `ratatui =0.30.2` (`crossterm_0_29`), `crossterm =0.29.0`,
-`unicode-width =0.2.3`. Additional dependencies provide PTYs (`portable-pty`), terminal parsing (`vt100`), Markdown rendering
+`unicode-width =0.2.3`. Additional dependencies provide grapheme boundaries (`unicode-segmentation`), PTYs (`portable-pty`), terminal parsing (`vt100`), Markdown rendering
 (`pulldown-cmark`), and Windows system APIs (`windows-sys`). See `Cargo.toml` and `Cargo.lock`.
 
 ### Keys (also on screen)
