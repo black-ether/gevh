@@ -6,7 +6,9 @@
 - [x] Verify snapshot correctness, edge cases, independent durations and playback.
   - Where — `src/session/semantic/response/tests.rs` and `src/session/playback/tests.rs`.
   - Evidence — `cargo test --lib --offline --locked session:: --quiet` passed 47 with two opt-in checks skipped. Tests cover attribution conflicts, late evidence, compaction, cutoff changes, missing and reversed clocks, recorded zero, all eight playback speeds and the 42-round incremental fixture.
-- [ ] Show timing in imported Execution Detail and preserve full evidence in Metadata.
+- [x] Show timing in imported Execution Detail and preserve full evidence in Metadata.
+  - Where — `execution::execution_timing`, `response_metadata` and `ui::draw_detail_tab` in `src/execution.rs` and `src/ui.rs`.
+  - Evidence — 15 imported and 14 Execution tests passed. The 84- and 36-column render test checks estimates, a gap warning, an accounting-only round, item bounds and full offset precision. The narrow assertion initially counted the scrollbar as timestamp text. It now ignores scrollbar cells.
 - [ ] Check all 45 private rounds and fixtures, compare identities and Context, document renders and update the milestone.
 - [ ] Run focused tests, formatting, strict Clippy and one clean local suite.
 

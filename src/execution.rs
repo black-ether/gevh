@@ -567,22 +567,138 @@ fn workspace_file(path: &str, cwd: Option<&str>) -> Option<std::path::PathBuf> {
     Some(candidate)
 }
 
-fn timestamp(raw: &str) -> String {
-    let Some(t) = raw.parse::<i64>().ok().and_then(|ms| {
-        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
-    }) else {
-        return raw.to_owned();
+fn clock(raw: &str) -> Option<time::OffsetDateTime> {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
+    if let Ok(ms) = raw.parse::<i64>() {
+        return OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok();
+    }
+    OffsetDateTime::parse(raw, &Rfc3339)
+        .ok()?
+        .checked_to_offset(UtcOffset::UTC)
+}
+
+fn observed(t: time::OffsetDateTime, date: bool) -> String {
+    let prefix = if date {
+        format!("{:04}-{:02}-{:02} ", t.year(), u8::from(t.month()), t.day())
+    } else {
+        String::new()
     };
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} UTC",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
+        "{prefix}{:02}:{:02}:{:02}.{:03}",
         t.hour(),
         t.minute(),
         t.second(),
         t.millisecond()
     )
+}
+
+fn observation_line(t: &semantic::Timing<'_>) -> Option<String> {
+    let first = t.first_observed.and_then(clock);
+    let last = t.last_observed.and_then(clock);
+    Some(match (first, last) {
+        (Some(a), Some(b)) if a != b => {
+            let date = a.date() != b.date();
+            format!(
+                "Observed · {} – {} UTC",
+                observed(a, date),
+                observed(b, date)
+            )
+        }
+        (Some(a), _) => format!("Observed · {} UTC", observed(a, false)),
+        (_, Some(b)) => format!("Last observed · {} UTC", observed(b, false)),
+        _ => return None,
+    })
+}
+
+fn timing_gap(gap: semantic::TimingGap) -> &'static str {
+    use semantic::TimingGap::*;
+    match gap {
+        NoSample => "no sampled history",
+        NoFreshInput => "no fresh sampled input",
+        UncertainHistory => "uncertain input history",
+        AmbiguousOwnership => "ambiguous attribution",
+        MissingEndpoint => "no accounting observation",
+        InvalidClock => "missing or incompatible timestamps",
+        Reversed => "observations out of order",
+    }
+}
+
+pub(crate) fn execution_timing(view: &SemanticActivity<'_>) -> Vec<String> {
+    use semantic::TimingWarning::*;
+    let mut lines = vec![duration_line(view)];
+    if let Content::Model(model) = &view.content {
+        if let Some(t) = &model.response_timing {
+            match t.accounting.elapsed {
+                Ok(d) => lines.push(format!(
+                    "Response interval · ≈{} · Inferred, input to accounting",
+                    elapsed(d)
+                )),
+                Err(gap) => lines.push(format!(
+                    "Response interval · Unavailable · {}",
+                    timing_gap(gap)
+                )),
+            }
+            if let Ok(d) = t.first_output.elapsed {
+                lines.push(format!(
+                    "First observed output · ≈{} · From input to projected item",
+                    elapsed(d)
+                ));
+            }
+            if let Some(warning) = t.warning {
+                lines.push(match warning {
+                    AccountingDelay(gap) => {
+                        format!("Uncertain · Accounting {} after last output", elapsed(gap))
+                    }
+                    AccountingBeforeOutput => "Uncertain · Accounting preceded output".into(),
+                    UncertainOutputClock => "Uncertain · Output timestamp unavailable".into(),
+                    CompetingWork => "Uncertain · Other model activity overlaps".into(),
+                });
+            }
+        }
+    }
+    lines.extend(observation_line(&view.timing));
+    lines
+}
+
+fn response_metadata(lines: &mut Vec<String>, t: &semantic::ResponseTiming<'_>) {
+    if let Some(cutoff) = t.sampled_through {
+        lines.push(format!("Sampled through history sequence {cutoff}"));
+    }
+    if let Some(input) = t.input {
+        let raw = match input.timestamp {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => "timestamp unavailable".into(),
+        };
+        lines.push(format!("Sampled input · line {} · {raw}", input.line));
+    }
+    for (label, interval) in [
+        ("Accounting", &t.accounting),
+        ("First projected output", &t.first_output),
+    ] {
+        if let Some(o) = interval.observation {
+            let evidence = match interval.elapsed {
+                Ok(_) => "inferred from observations",
+                Err(gap) => timing_gap(gap),
+            };
+            lines.push(format!("{label} · line {} · {evidence}", o.line));
+        }
+    }
+    if let Some(last) = t
+        .last_output
+        .filter(|o| Some(*o) != t.first_output.observation)
+    {
+        lines.push(format!("Last projected output · line {}", last.line));
+    }
+}
+
+fn timestamp(raw: &str) -> String {
+    if raw.parse::<i64>().is_ok() {
+        if let Some(t) = clock(raw) {
+            return format!("{} UTC", observed(t, true));
+        }
+    }
+    raw.to_owned()
 }
 
 fn elapsed(d: Duration) -> String {
@@ -787,6 +903,9 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
             lines.push("Response recorded".into());
         }
         lines.push(format!("Request status · {:?}", view.status));
+        if let Some(timing) = &model.response_timing {
+            response_metadata(&mut lines, timing);
+        }
     }
     if let Content::Shell(shell) = &view.content {
         if let Some(code) = shell.exit_code {
@@ -955,6 +1074,24 @@ mod tests {
         }
         assert!(workspace_file("Cargo.toml", Some("..")).is_none());
     }
+    #[test]
+    fn observation_clock_shows_dates_across_midnight_and_keeps_epoch_zero() {
+        let mut t = semantic::Timing {
+            first_observed: Some("0"),
+            last_observed: Some("0"),
+            ..Default::default()
+        };
+        assert_eq!(observation_line(&t).unwrap(), "Observed · 00:00:00.000 UTC");
+        t.last_observed = Some("1970-01-02T03:00:00.0019+03:00");
+        assert_eq!(
+            observation_line(&t).unwrap(),
+            "Observed · 1970-01-01 00:00:00.000 – 1970-01-02 00:00:00.001 UTC"
+        );
+        t.last_observed = Some("missing");
+        t.first_observed = None;
+        assert!(observation_line(&t).is_none());
+    }
+
     #[test]
     fn content_and_readable_times_precede_raw_metadata() {
         let mut s = import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();

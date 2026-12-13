@@ -2007,13 +2007,10 @@ fn draw_detail_tab(
                 lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
             }
             if !app.in_context {
-                lines.insert(
-                    0,
-                    Line::styled(
-                        crate::execution::duration_line(&view),
-                        Style::new().fg(palette.muted),
-                    ),
-                );
+                let timing = crate::execution::execution_timing(&view)
+                    .into_iter()
+                    .map(|line| Line::styled(line, Style::new().fg(palette.muted)));
+                lines.splice(0..0, timing);
             }
             lines
         };
@@ -2595,6 +2592,86 @@ mod tests {
             let screen = terminal.backend().to_string();
             assert!(screen.contains(title) && screen.contains(body), "{screen}");
             assert!(!screen.contains(" read") && !screen.contains(" write"));
+        }
+    }
+
+    #[test]
+    fn imported_response_timing_keeps_observations_separate_from_item_bounds() {
+        use crate::session::Ingestor;
+        use serde_json::json;
+        let mut reader =
+            Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        for row in [
+            json!({"timestamp":"2026-01-01T09:00:00.100123+08:00","type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"Question"}}),
+            json!({"timestamp":"2026-01-01T01:00:01.500123Z","type":"event_msg","payload":{"type":"item_completed","started_at_ms":1767229201100_u64,"completed_at_ms":1767229201500_u64,"item":{"type":"AgentMessage","id":"answer"}}}),
+            json!({"timestamp":"2026-01-01T01:00:01.525123Z","type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","id":"answer","phase":"final_answer","content":"Ready"}}),
+            json!({"timestamp":"2026-01-01T01:00:32.029123Z","type":"token_usage_record","payload":{"response_id":"r","usage":{"output_tokens":7}}}),
+            json!({"timestamp":"2026-01-01T01:00:33Z","type":"token_usage_record","payload":{"response_id":"next","usage":{}}}),
+        ] {
+            reader.push(format!("{row}\n").as_bytes());
+        }
+        let mut app = App::from_session(reader.finish());
+        for width in [84, 36] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 25)).unwrap();
+            let mut draw = |app: &mut App, index| {
+                app.sel = Some(index);
+                terminal
+                    .draw(|f| {
+                        draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut HitRects::default())
+                    })
+                    .unwrap();
+                let screen = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .chunks(width as usize)
+                    .map(|row| {
+                        row.iter()
+                            .map(|c| c.symbol())
+                            .collect::<String>()
+                            .trim_end()
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                screen
+                    .replace(['█', '│'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let model = draw(&mut app, 1);
+            for token in [
+                "Duration · Unavailable",
+                "Response interval · ≈31.929 s",
+                "First observed output · ≈1.425 s",
+                "Accounting 30.504 s after last output",
+                "Observed · 01:00:01.525 – 01:00:32.029 UTC",
+            ] {
+                assert!(model.contains(token), "{model}");
+            }
+            assert!(!model.contains("400 ms"));
+            app.details.get_mut(&0).unwrap().viewport.metadata = true;
+            let meta = draw(&mut app, 1);
+            assert!(meta.contains("Sampled through history sequence 1"));
+            assert!(meta.contains("2026-01-01T09:00:00.100123+08:00"));
+            assert!(
+                meta.contains("Accounting · line 4")
+                    && meta.contains("First projected output · line 3")
+            );
+            let answer = draw(&mut app, 2);
+            assert!(answer.contains("Duration · 400 ms · From timestamps"));
+            assert!(answer.contains("Observed · 01:00:01.525 UTC"));
+            assert!(!answer.contains("Response interval"));
+            app.details.get_mut(&0).unwrap().viewport.metadata = true;
+            let bounds = draw(&mut app, 2);
+            assert!(
+                bounds.contains("Started 2026-01-01 01:00:01.100 UTC")
+                    && bounds.contains("Completed 2026-01-01 01:00:01.500 UTC")
+            );
+            let only_usage = draw(&mut app, 3);
+            assert!(only_usage.contains("Unavailable · no sampled history"));
+            assert!(!only_usage.contains('≈'));
         }
     }
 
