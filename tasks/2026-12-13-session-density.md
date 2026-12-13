@@ -7,8 +7,10 @@
   - [x] G2 — Fixed round numbers, unwrapped rows, navigation, anchors, evidence and pins.
     - Where — `Flow::recompute_rows`, `App::ensure_visible` and `ui::draw_wall_area` keep wide offsets, whole columns and fixed numbers. The former ! meant nonempty round gaps, ↳ meant a wrapped continuation. Input and model Detail retain coverage and evidence.
     - Evidence — Context tests traverse 2,722 positions at each size, pan past short rows, reveal by keyboard, preserve mode state, reach column 69,999 and number 101 rounds. The pin comparison uses pinned frames on both sides after an initial mismatch on the pin icon.
-- [ ] Sample recorded input tokens at Context round endpoints
-  - [ ] G3 — Fixed bottom references, deduplication, spacing, zero, missing and nonmonotonic values.
+- [x] Sample recorded input tokens at Context round endpoints
+  - [x] G3 — Fixed bottom references, deduplication, spacing, zero, missing and nonmonotonic values.
+    - Where — `Context::sample_usage` samples recorded input usage by occurrence count. `Flow::screen_x` locates both dots and reference arrows. `ui::draw_input_references` handles edges, collisions and unavailable usage.
+    - Evidence — 17 Context tests and strict Clippy passed, including compaction, latest duplicate wins, zero, total-only usage, nonmonotonic values, four themes and alignment across both scroll axes and all sizes. The separate private probe confirmed all four supplied measurements.
 - [ ] Document and verify Session density and Context axes
   - [ ] G4 — Fixtures and private rollout, comparisons, workspace compatibility and clean checks.
   - [ ] Manual visual acceptance.

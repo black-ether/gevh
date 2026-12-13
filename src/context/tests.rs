@@ -583,3 +583,126 @@ fn demo_emoji_zoom_keeps_shell_grid_and_fits_each_glyph() {
         assert_eq!(fallback, size == Size::Micro);
     }
 }
+
+fn axis(app: &App, frame: &TestBackend) -> String {
+    let wall = app.hits.wall;
+    (wall.x..wall.right())
+        .map(|x| frame.buffer()[(x, wall.bottom())].symbol())
+        .collect()
+}
+
+#[test]
+fn references_use_recorded_inputs_and_latest_at_equal_lengths_after_compaction() {
+    let mut session = load("context-window.jsonl");
+    let mut rounds: Vec<_> = session
+        .activities
+        .iter_mut()
+        .filter_map(|a| a.round.as_mut())
+        .collect();
+    assert_eq!(
+        rounds.iter().map(|r| r.inputs.len()).collect::<Vec<_>>(),
+        [2, 5, 7, 2]
+    );
+    for (r, usage) in rounds.iter_mut().zip([
+        serde_json::json!({"input_tokens":19_382}),
+        serde_json::json!({"total_tokens":82_000}),
+        serde_json::json!({"prompt_tokens":27_812,"total_tokens":90_000}),
+        serde_json::json!({"input_tokens":0,"total_tokens":44_000}),
+    ]) {
+        r.usage = Some(usage);
+    }
+    let mut app = App::from_session(session);
+    assert_eq!(app.context.references, [(3, 0), (2, 27812)]);
+    app.toggle_wall();
+    let frame = render(&mut app, 80, 20);
+    let text = axis(&app, &frame);
+    assert!(text.contains("↑0") && text.contains("↑27.8k"), "{text}");
+    assert_eq!(text.matches('↑').count(), 2);
+    app.size = Size::Micro;
+    let frame = render(&mut app, 40, 12);
+    let text = axis(&app, &frame);
+    assert!(text.contains("↑0"), "{text}");
+    assert!(!text.contains("19.4k"));
+    let mut app = App::from_session(load("gev/need/events.jsonl"));
+    app.toggle_wall();
+    let frame = render(&mut app, 40, 12);
+    assert!(axis(&app, &frame).contains("unavailable"));
+}
+
+#[test]
+fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
+    let mut session = load("codex.jsonl");
+    // Deliberately decreasing usage at increasing lengths.
+    for (i, r) in session
+        .activities
+        .iter_mut()
+        .filter_map(|a| a.round.as_mut())
+        .enumerate()
+    {
+        r.usage = Some(serde_json::json!({"input_tokens":90_000-i*1000,"total_tokens":100_000}));
+    }
+    let mut app = App::from_session(session);
+    app.toggle_wall();
+    let refs = app.context.references.clone();
+    assert_eq!(refs.len(), 4);
+    assert_eq!(refs[0], (41, 49000));
+    let mut endpoints = refs
+        .iter()
+        .map(|&(i, _)| {
+            let row = &app.context.rows[i];
+            row.dot - row.start
+        })
+        .collect::<Vec<_>>();
+    endpoints.sort_unstable();
+    assert!(endpoints.windows(2).all(|p| p[1] - p[0] >= 20));
+    app.sel = None;
+    for (size, theme) in Size::ALL
+        .into_iter()
+        .zip(["Slate", "Ocean", "Forest", "Plum"])
+    {
+        app.restore_appearance(&format!("theme={theme}"));
+        app.size = size;
+        for &(n, usage) in &refs {
+            let row = &app.context.rows[n];
+            let dot = row.dot;
+            let length = dot - row.start;
+            app.left = length.saturating_sub(6);
+            app.scroll = n * usize::from(size.pitch());
+            let frame = render(&mut app, 64, 20);
+            let text = axis(&app, &frame);
+            let rect = app.hits.blocks.iter().find(|(i, _)| *i == dot).unwrap().1;
+            let x = rect.x + (rect.width - 1) / 2;
+            assert_eq!(frame.buffer()[(x, rect.y)].symbol(), "●");
+            assert_eq!(
+                frame.buffer()[(x, app.hits.wall.bottom())].symbol(),
+                "↑",
+                "{size:?} {text}"
+            );
+            assert!(text.contains(&format!("{}.0k", usage / 1000)), "{text}");
+            assert!(!text.contains("100.0k"));
+            key(&mut app, KeyCode::Home);
+            let frame = render(&mut app, 64, 20);
+            assert_eq!(axis(&app, &frame), text);
+        }
+    }
+}
+
+#[test]
+fn crowded_labels_keep_the_latest_and_never_overprint() {
+    let mut session = load("context-window.jsonl");
+    for (i, r) in session
+        .activities
+        .iter_mut()
+        .filter_map(|a| a.round.as_mut())
+        .enumerate()
+    {
+        r.usage = Some(serde_json::json!({"input_tokens":106_616+i*100}));
+    }
+    let mut app = App::from_session(session);
+    app.toggle_wall();
+    app.size = Size::Micro;
+    let frame = render(&mut app, 40, 12);
+    let text = axis(&app, &frame);
+    assert_eq!(text.matches('↑').count(), 1);
+    assert!(text.contains("↑106.9k"), "{text}");
+}

@@ -163,6 +163,13 @@ impl Flow {
         &self.blocks[start.min(end)..end]
     }
 
+    /// Map a whole visible tile to the pane, including the fixed number column.
+    pub fn screen_x(&self, block: &Block, left: usize) -> Option<u16> {
+        let stride = self.size.stride();
+        let x = block.x.checked_sub(left * stride)?;
+        (x < usize::from(self.per_row) * stride).then(|| self.margin + x as u16)
+    }
+
     pub fn block(&self, ev: usize) -> Option<&Block> {
         self.blocks.get(ev)
     }

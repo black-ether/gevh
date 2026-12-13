@@ -651,6 +651,12 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     if area.height == 0 || area.width == 0 {
         return;
     }
+    // Reserve one line inside Context only, keeping at least one tile visible.
+    let mut area = area;
+    let axis = app.in_context && app.arrived > 0 && area.height > app.size.tile_h();
+    if axis {
+        area.height -= 1;
+    }
     let reflow = app.flow.size != app.size || !app.hits.wall_bodies.iter().any(|(_, r)| *r == area);
     app.refresh_layout(area.width);
     let window_h = app.wall_window_h(area.height);
@@ -682,6 +688,14 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     }
     let pitch = usize::from(app.size.pitch());
     let left = app.left_column();
+    if axis {
+        let ink = if is_light(bg) {
+            palette.background
+        } else {
+            palette.border
+        };
+        draw_input_references(buf, app, area, ink);
+    }
     let margin = app.flow.margin;
     let first = scroll / pitch;
     let height = usize::from(window_h).div_ceil(pitch);
@@ -711,7 +725,7 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
         }
         for block in row.iter().skip(left).take(app.flow.per_row.into()) {
             let ev_idx = block.ev;
-            let x = area.x + margin + (block.x - left * app.size.stride()) as u16;
+            let x = area.x + app.flow.screen_x(block, left).unwrap();
             let vis = Rect::new(x, top, block.w, bottom - top);
             hits.blocks.push((ev_idx, vis));
             if let Some(session) = &app.imported {
@@ -775,6 +789,74 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
             );
         }
     }
+}
+
+fn input_label(tokens: u64) -> String {
+    match tokens {
+        0..=999 => tokens.to_string(),
+        1000..=999_999 => format!("{:.1}k", tokens as f64 / 1_000.0),
+        _ => format!("{:.1}M", tokens as f64 / 1_000_000.0),
+    }
+}
+
+/// The arrow, not the edge of the text, is directly below the inference dot.
+/// Try the other side of the arrow at edges and keep a cell between labels.
+fn draw_input_references(buf: &mut Buffer, app: &App, wall: Rect, ink: Color) {
+    let width = usize::from(wall.width);
+    let y = wall.bottom();
+    let style = Style::new().fg(ink);
+    if app.context.references.is_empty() {
+        let label = if width >= 28 {
+            "Input tok refs · unavailable"
+        } else {
+            "In tok —"
+        };
+        buf.set_stringn(wall.x, y, label, width, style);
+        return;
+    }
+    let mut occupied = Vec::new();
+    let fits = |ranges: &[(usize, usize)], x: usize, len: usize| {
+        x >= 3
+            && x + len <= width
+            && ranges
+                .iter()
+                .all(|&(start, end)| x > end || x + len < start)
+    };
+    for &(n, tokens) in &app.context.references {
+        let dot = &app.flow.blocks[app.context.rows[n].dot];
+        let Some(x) = app.flow.screen_x(dot, app.left_column()) else {
+            continue;
+        };
+        let x = usize::from(x + (dot.w - 1) / 2);
+        let label = input_label(tokens);
+        let len = 1 + label.len();
+        if width < len + 3 {
+            continue;
+        }
+        let (start, text) = if fits(&occupied, x, len) {
+            (x, format!("↑{label}"))
+        } else if x >= label.len() && fits(&occupied, x - label.len(), len) {
+            (x - label.len(), format!("{label}↑"))
+        } else {
+            continue;
+        };
+        occupied.push((start, start + len));
+        buf.set_string(wall.x + start as u16, y, text, style.bold());
+    }
+    // The fixed number gutter always leaves room for at least "In".
+    let room = occupied
+        .iter()
+        .map(|&(start, _)| start - 1)
+        .min()
+        .unwrap_or(width);
+    let legend = match room {
+        14.. => "Input tok refs",
+        11.. => "In tok refs",
+        10 => "In tok ref",
+        6.. => "In tok",
+        _ => "In",
+    };
+    buf.set_string(wall.x, y, legend, style);
 }
 
 struct WallTile {

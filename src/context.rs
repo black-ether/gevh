@@ -5,6 +5,8 @@ use crate::session::{Activity, Kind, Occurrence, Round, Session};
 pub(crate) struct Context {
     pub rows: Vec<Row>,
     pub count: usize,
+    /// (round index, recorded input tokens), in display priority order.
+    pub references: Vec<(usize, u64)>,
     replacements: Vec<usize>,
     // History references identify individual source records. Store one first
     // membership per source line, independent of how many snapshots retain it.
@@ -57,7 +59,44 @@ impl Context {
             }
         }
         index.replacements.sort_unstable();
+        index.references = index.sample_usage(s);
         index
+    }
+
+    /// Sample once per snapshot so panning never changes which requests
+    /// supply the numbers. Distance is measured in occurrences, not tokens.
+    fn sample_usage(&self, s: &Session) -> Vec<(usize, u64)> {
+        let mut candidates = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(n, row)| {
+                let usage = row.round(s).usage.as_ref()?;
+                let input = crate::session::semantic::tokens(usage).input?;
+                Some((n, input, row.dot - row.start))
+            })
+            .collect::<Vec<_>>();
+        let mut samples = Vec::new();
+        // Start at the latest known usage. Farthest-first sampling fills
+        // gaps on either side of compaction. Last wins ties at equal counts.
+        let mut next = candidates.last().copied();
+        while let Some((n, input, endpoint)) = next {
+            samples.push((n, input));
+            if samples.len() == 4 {
+                break;
+            }
+            candidates.retain(|&(_, _, count)| count != endpoint);
+            next = candidates.iter().copied().max_by_key(|&(_, _, count)| {
+                samples
+                    .iter()
+                    .map(|&(i, _)| {
+                        let row = &self.rows[i];
+                        count.abs_diff(row.dot - row.start)
+                    })
+                    .min()
+            });
+        }
+        samples
     }
 
     pub fn margin(&self, width: u16, tile: u16) -> u16 {
