@@ -102,6 +102,7 @@ impl Playback {
         let sidecars = Arc::new(sidecars);
         reader.sidecars = Some(sidecars.clone());
         reader.push(&bytes);
+        let cursor = records.len();
         let playback = Self {
             path: reader.path.clone(),
             adapter: adapter.into(),
@@ -109,10 +110,10 @@ impl Playback {
             sidecars,
             records,
             reader: None,
-            cursor: 0,
+            cursor,
             speed: NORMAL,
             last: None,
-            elapsed: Duration::ZERO,
+            elapsed: at,
         };
         (playback, reader.finish())
     }
@@ -133,6 +134,16 @@ impl Playback {
 
     pub fn total(&self) -> Option<(Duration, bool)> {
         self.records.last().map(|r| (r.at, r.adjusted))
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
+    // A fallback affects the clock from the start of that gap onward.
+    pub fn approximate(&self, at: Duration) -> bool {
+        let next = self.records.partition_point(|r| r.at < at);
+        self.records.get(next).is_some_and(|r| r.adjusted)
     }
 
     pub fn restarting(&self, action: PlaybackAction) -> bool {
@@ -194,7 +205,8 @@ impl Playback {
         let Some(last) = self.last else { return false };
         self.elapsed = self
             .elapsed
-            .saturating_add(now.saturating_duration_since(last).mul_f64(self.speed()));
+            .saturating_add(now.saturating_duration_since(last).mul_f64(self.speed()))
+            .min(self.total().unwrap().0);
         self.last = Some(now);
         // Bound work even for long equal-time runs. A zero wakeup polls for
         // input between batches without moving later observation deadlines.

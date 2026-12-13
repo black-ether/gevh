@@ -45,14 +45,14 @@ fn button(app: &App, action: PlaybackAction) -> Rect {
 }
 
 #[test]
-fn global_controls_across_splits_resize_and_replaced_tabs() {
+fn timeline_controls_across_splits_resize_and_replaced_tabs() {
     for ascii in [false, true] {
         let mut app = load("context-window.jsonl");
         app.ascii_playback = ascii;
         app.open_prompt_workspace();
         for width in [40, 60, 80, 120] {
             let text = frame(&mut app, width);
-            let bar = text.lines().last().unwrap();
+            let bar = text.lines().nth_back(1).unwrap();
             assert_eq!(app.hits.bottom_buttons.len(), 3, "{bar}");
             assert_eq!(app.hits.playback_buttons.len(), 4);
             assert!(bar.contains("1.0"));
@@ -62,7 +62,7 @@ fn global_controls_across_splits_resize_and_replaced_tabs() {
             let text = frame(&mut app, width);
             assert!(text
                 .lines()
-                .last()
+                .nth_back(1)
                 .unwrap()
                 .contains(if ascii { "||" } else { "" }));
             assert_eq!(toggle, button(&app, Toggle));
@@ -72,7 +72,7 @@ fn global_controls_across_splits_resize_and_replaced_tabs() {
             click(&mut app, faster);
             assert!(frame(&mut app, width)
                 .lines()
-                .last()
+                .nth_back(1)
                 .unwrap()
                 .contains("2.0"));
             let reset = button(&app, Reset);
@@ -89,6 +89,61 @@ fn global_controls_across_splits_resize_and_replaced_tabs() {
     let mut demo = App::new();
     frame(&mut demo, 80);
     assert!(demo.hits.playback_buttons.is_empty());
+    assert!(demo.hits.timeline_toggle.is_none());
+    let mut snapshot = App::from_session(crate::session::Session::default());
+    frame(&mut snapshot, 80);
+    assert!(snapshot.hits.timeline_track.is_none());
+    assert!(snapshot.hits.timeline_toggle.is_none());
+}
+
+#[test]
+fn timeline_visibility_clock_and_display_preferences() {
+    let mut app = load("context-window.jsonl");
+    let t = Instant::now();
+    app.control_at(Faster, t);
+    app.control_at(Toggle, t);
+    frame(&mut app, 112);
+    let track = app.hits.timeline_track.unwrap();
+    assert_eq!(track, Rect::new(0, 22, 56, 1));
+    assert!(app.advance_playback(t + Duration::from_millis(50)));
+    let bar = frame(&mut app, 112);
+    assert!(bar.contains("≈00:00:00:100 / ≈00:00:02:"), "{bar}");
+    let collapse = app.hits.timeline_toggle.unwrap();
+    click(&mut app, collapse);
+    let hidden = frame(&mut app, 112);
+    assert!(hidden.lines().last().unwrap().ends_with('▲'));
+    assert!(app.hits.timeline_track.is_none() && app.hits.playback_buttons.is_empty());
+    assert_eq!(app.hits.bottom_buttons.len(), 3);
+    assert!(app.playback_frame.is_none());
+    let mut restored = load("context-window.jsonl");
+    restored.restore_appearance(&app.appearance_preferences());
+    assert!(!restored.show_timeline);
+    restored.settings_open = true;
+    restored.settings_page = SettingsPage::Display;
+    assert!(frame(&mut restored, 80).contains("4 Playback timeline"));
+    restored.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), 8);
+    assert!(restored.show_timeline);
+
+    assert!(app.advance_playback(t + Duration::from_millis(375)));
+    let expand = app.hits.timeline_toggle.unwrap();
+    click(&mut app, expand);
+    app.show_bottom_bar = false;
+    let expanded = frame(&mut app, 112);
+    let row = expanded.lines().last().unwrap();
+    assert!(
+        row.contains("2.0") && row.contains("≈00:00:00:750") && row.ends_with('▼'),
+        "{row}"
+    );
+    assert!(app.playback.as_ref().unwrap().playing());
+    assert_eq!(app.snapshot().unwrap().raw_records.len(), 4);
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.hits.timeline_track.unwrap().y, 11);
+    let buffer = terminal.backend().buffer();
+    assert!((0..40).any(|x| {
+        let cell = &buffer[(x, 11)];
+        cell.symbol() == "●" && cell.fg == ratatui::style::Color::Red
+    }));
 }
 
 #[test]
@@ -215,6 +270,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
 fn playback_animation_clock_pause_speed_and_accounting() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
+    app.show_timeline = false; // Isolate the reveal deadline.
     app.reveal_rate = 10;
     frame(&mut app, 120);
     let (pane, live) = app.hits.live_buttons[0];
@@ -228,7 +284,7 @@ fn playback_animation_clock_pause_speed_and_accounting() {
         first.contains("Progress") && !first.contains("example 16"),
         "{first}"
     );
-    assert_eq!(app.detail_frame, Some(at(7100)));
+    assert_eq!(app.playback_frame, Some(at(7100)));
     assert!(!app.advance_playback(at(7099)));
     assert!(app.advance_playback(at(7100)));
     app.control_at(Toggle, at(7367));
@@ -250,7 +306,7 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     );
     app.advance_playback(at(9300));
     assert!(frame(&mut app, 120).contains("example 16"));
-    assert_eq!(app.detail_frame, None);
+    assert_eq!(app.playback_frame, None);
     app.control_at(Reset, at(9300));
     app.advance_playback(at(9978));
     let tool = app.detail_id(pane).unwrap();
@@ -261,7 +317,7 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     app.advance_playback(at(9997));
     assert_eq!(app.context.references[0].1, 21065);
     assert_eq!(app.detail_id(pane), Some(tool));
-    assert!(app.detail_frame.is_some());
+    assert!(app.playback_frame.is_some());
     let after = frame(&mut app, 120);
     assert!(after.contains("example_tool"));
     assert!(!after.contains("sample input 17"));

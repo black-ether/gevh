@@ -71,6 +71,8 @@ pub struct ShellId(u64);
 #[derive(Default, Clone)]
 pub struct HitRects {
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
+    pub(crate) timeline_toggle: Option<Rect>,
+    pub(crate) timeline_track: Option<Rect>,
     pub(crate) playback_buttons: Vec<(PlaybackAction, Rect)>,
     pub(crate) live_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) bottom_buttons: Vec<(BottomField, Rect)>,
@@ -363,7 +365,7 @@ pub struct App {
     pub(crate) ascii_playback: bool,
     live_id: Option<DetailId>,
     pub(crate) reveal_rate: u32,
-    pub(crate) detail_frame: Option<Instant>,
+    pub(crate) playback_frame: Option<Instant>,
     // Selection and hit testing use slots in this projection, never evidence offsets.
     pub(crate) wall_ids: Vec<String>,
     pub(crate) wall_groups: Vec<usize>,
@@ -424,6 +426,7 @@ pub struct App {
     pub session_colors: crate::appearance::SessionColors,
     pub brick_weight: crate::appearance::BrickWeight,
     pub show_top_bar: bool,
+    pub show_timeline: bool,
     pub show_bottom_bar: bool,
     pub show_shortcut_hints: bool,
     pub shortcuts: crate::shortcuts::Shortcuts,
@@ -526,7 +529,7 @@ impl App {
             self.sync_wall();
             true
         } else {
-            self.detail_frame.is_some_and(|deadline| now >= deadline)
+            self.playback_frame.is_some_and(|deadline| now >= deadline)
                 && self.playback.as_ref().is_some_and(Playback::playing)
         }
     }
@@ -548,7 +551,7 @@ impl App {
                 .and_then(|s| s.parse().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(60),
-            detail_frame: None,
+            playback_frame: None,
             wall_ids: Vec::new(),
             wall_groups: Vec::new(),
             wall_anchor: None,
@@ -600,6 +603,7 @@ impl App {
             brick_weight: crate::appearance::BrickWeight::default(),
             show_top_bar: true,
             show_bottom_bar: true,
+            show_timeline: true,
             show_shortcut_hints: true,
             shortcuts: crate::shortcuts::Shortcuts::new(),
             flow: Flow::default(),
@@ -1160,7 +1164,7 @@ impl App {
         if let Some(player) = &self.playback {
             let now = Instant::now();
             let next = player.wakeup(now)?;
-            return Some(self.detail_frame.map_or(next, |deadline| {
+            return Some(self.playback_frame.map_or(next, |deadline| {
                 next.min(deadline.saturating_duration_since(now))
             }));
         }
@@ -1411,8 +1415,8 @@ impl App {
             (self.size, self.other_size)
         };
         format!(
-            "top={}\nbottom={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
-            self.show_top_bar, self.show_bottom_bar, self.show_shortcut_hints,
+            "top={}\nbottom={}\ntimeline={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
+            self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
             self.theme.label(), self.brick_weight.label(), colors.background.label(),
             colors.input.label(), colors.output.label(), colors.request.label(),
             colors.answer.label(), colors.selection.label(), execution.label(), context.label(), colors.profile, colors.thresholds.0,
@@ -1453,6 +1457,10 @@ impl App {
                 }
                 "bottom" => {
                     self.show_bottom_bar = value.parse().unwrap_or(self.show_bottom_bar);
+                    continue;
+                }
+                "timeline" => {
+                    self.show_timeline = value.parse().unwrap_or(self.show_timeline);
                     continue;
                 }
                 "hints" => {
@@ -1525,6 +1533,7 @@ impl App {
             (Display, KeyCode::Char('1')) => self.show_top_bar = !self.show_top_bar,
             (Display, KeyCode::Char('2')) => self.show_bottom_bar = !self.show_bottom_bar,
             (Display, KeyCode::Char('3')) => self.show_shortcut_hints = !self.show_shortcut_hints,
+            (Display, KeyCode::Char('4')) => self.show_timeline = !self.show_timeline,
             (Theme, KeyCode::Char('1')) => self.theme = self.theme.next(),
             (Session, KeyCode::Char('1')) => {
                 self.session_colors.input = self.session_colors.input.next(ColorChoice::BRICKS)
@@ -2483,6 +2492,11 @@ impl App {
         }
         let point = (m.column, m.row).into();
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if self.hits.timeline_toggle.is_some_and(|r| r.contains(point)) {
+                self.show_timeline = !self.show_timeline;
+                self.bottom_menu = None;
+                return;
+            }
             if let Some(&(action, _)) = self
                 .hits
                 .playback_buttons

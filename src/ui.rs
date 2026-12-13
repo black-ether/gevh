@@ -16,7 +16,7 @@ use crate::data::{Io, Status};
 use crate::layout::Size;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    app.detail_frame = None;
+    app.playback_frame = None;
     let area = frame.area();
     let palette = app.theme.palette();
     frame
@@ -44,12 +44,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     }
 
+    let timeline = app.playback.is_some() && app.show_timeline;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(u16::from(app.show_top_bar)),
             Constraint::Min(6), // the BSP tree: wall pane + whatever was split off it
             Constraint::Length(u16::from(app.show_shortcut_hints)),
+            Constraint::Length(u16::from(timeline)),
             Constraint::Length(u16::from(app.show_bottom_bar)),
         ])
         .split(area);
@@ -99,8 +101,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.show_shortcut_hints {
         draw_keys(frame, app, chunks[2]);
     }
+    if timeline {
+        draw_timeline(frame, app, chunks[3], &mut hits);
+        app.playback_frame = app.playback.as_ref().and_then(|p| p.frame_deadline());
+    }
     if app.show_bottom_bar {
-        draw_bottom_bar(frame, app, chunks[3], &mut hits);
+        draw_bottom_bar(frame, app, chunks[4], &mut hits);
     }
     if app.settings_open {
         draw_settings(frame, app);
@@ -371,6 +377,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
                 ("1 Top bar", app.show_top_bar),
                 ("2 Bottom bar", app.show_bottom_bar),
                 ("3 Shortcut hint bar", app.show_shortcut_hints),
+                ("4 Playback timeline", app.show_timeline),
             ]
             .into_iter()
             .map(|(label, shown)| {
@@ -2080,7 +2087,7 @@ fn draw_detail_tab(
                 .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
         );
         if pending {
-            app.detail_frame = app.playback.as_ref().and_then(|p| p.frame_deadline());
+            app.playback_frame = app.playback.as_ref().and_then(|p| p.frame_deadline());
         }
         draw_detail_text(
             f,
@@ -2223,11 +2230,34 @@ fn key_style(palette: &Palette) -> Style {
         .bg(palette.raised)
 }
 
-fn draw_playback(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) -> u16 {
+fn timeline_clock(at: std::time::Duration, approximate: bool) -> String {
+    let seconds = at.as_secs();
+    format!(
+        "{}{:02}:{:02}:{:02}:{:03}",
+        if approximate { "≈" } else { "" },
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        at.subsec_millis()
+    )
+}
+
+fn timeline_toggle(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) -> Rect {
+    let rect = Rect::new(area.right() - 3, area.y, 3, 1);
+    let arrow = if app.show_timeline { " ▼ " } else { " ▲ " };
+    f.render_widget(
+        Paragraph::new(arrow).style(key_style(&app.theme.palette())),
+        rect,
+    );
+    hits.timeline_toggle = Some(rect);
+    rect
+}
+
+fn draw_timeline(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     use crate::PlaybackAction::*;
-    let player = app.playback.as_ref();
-    let speed = player.map_or(1., |p| p.speed());
-    let playing = player.is_some_and(|p| p.playing());
+    let player = app.playback.as_ref().unwrap();
+    let speed = player.speed();
+    let playing = player.playing();
     let icons = ["", "", "", ""];
     let ascii = app.ascii_playback || icons.iter().any(|s| s.width() != 1);
     let icons = if ascii { ["<", ">", "||", "+"] } else { icons };
@@ -2237,17 +2267,45 @@ fn draw_playback(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) -> u
         format!("{speed:.1}")
     };
     let (icon, number, gap) = match area.width {
-        74.. => (3, 6, 1),
-        48.. => (2, 5, 0),
+        100.. => (3, 6, 1),
+        70.. => (2, 5, 0),
         _ => (1, 4, 0),
     };
     let middle = if ascii { icon.max(2) } else { icon };
     let width = icon * 2 + middle + number + 4 * gap;
-    if area.width < width {
-        return 0;
-    }
     let palette = app.theme.palette();
-    let mut x = area.x;
+    let arrow = timeline_toggle(f, app, area, hits);
+    let (total, adjusted) = player.total().unwrap();
+    let now = player.elapsed();
+    let current = timeline_clock(now, player.approximate(now));
+    let end = timeline_clock(total, adjusted);
+    // Reserve both approximation marks even when the first gap is still ahead.
+    // Keep the track and buttons stationary as the clock changes.
+    let clock_space = area.width - width - arrow.width - 2;
+    let digits = end.width() as u16;
+    let (clock, room) = if clock_space >= 2 * digits + 13 {
+        (format!("{current} / {end}"), 2 * digits + 3)
+    } else {
+        (current, digits.min(clock_space - 3))
+    };
+    let track = Rect::new(area.x, area.y, (area.width / 2).min(clock_space - room), 1);
+    hits.timeline_track = Some(track);
+    let span = track.width - 1;
+    let head = if total.is_zero() {
+        span
+    } else {
+        ((now.as_nanos() * u128::from(span) + total.as_nanos() / 2) / total.as_nanos()) as u16
+    };
+    let line = Line::from(vec![
+        Span::styled("━".repeat(head.into()), Style::new().fg(palette.accent)),
+        Span::styled("●", Style::new().fg(Color::Red)),
+        Span::styled(
+            "─".repeat((span - head).into()),
+            Style::new().fg(palette.muted),
+        ),
+    ]);
+    f.render_widget(line, track);
+    let mut x = track.right() + 1;
     for (action, text, size, enabled) in [
         (Slower, icons[0], icon, speed > 0.25),
         (Toggle, icons[if playing { 2 } else { 1 }], middle, true),
@@ -2256,7 +2314,7 @@ fn draw_playback(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) -> u
     ] {
         let rect = Rect::new(x, area.y, size, 1);
         let mut style = key_style(&palette);
-        if player.is_some() && enabled {
+        if enabled {
             hits.playback_buttons.push((action, rect));
             if action == Toggle && playing {
                 style = style.fg(palette.accent);
@@ -2267,7 +2325,10 @@ fn draw_playback(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) -> u
         f.render_widget(Paragraph::new(text).centered().style(style), rect);
         x = rect.right() + gap;
     }
-    width
+    f.render_widget(
+        Paragraph::new(clock).centered(),
+        Rect::new(x, area.y, arrow.x - x, 1),
+    );
 }
 
 fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
@@ -2282,8 +2343,10 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         area,
     );
     let mut x = area.x + glyphs.len() as u16;
-    let controls = Rect::new(x, area.y, area.right().saturating_sub(x), 1);
-    x += draw_playback(f, app, controls, hits);
+    let mut area = area;
+    if app.playback.is_some() && !app.show_timeline {
+        area.width -= timeline_toggle(f, app, area, hits).width;
+    }
     let position = app
         .snapshot()
         .map(|_| format!("{}/{}", app.sel.map_or(0, |i| i + 1), app.arrived));
