@@ -805,6 +805,123 @@ fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
 }
 
 #[test]
+fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
+    let mut app = App::from_session(load("codex.jsonl"));
+    app.toggle_wall();
+    key(&mut app, KeyCode::End);
+    let latest = app.context.rows.last().unwrap();
+    let dot = latest.dot;
+    let endpoint = dot - latest.start;
+    for size in Size::ALL {
+        app.size = size;
+        app.left = 0;
+        render(&mut app, 64, 20);
+        let first_hidden = endpoint - usize::from(app.flow.per_row);
+        app.left = first_hidden;
+        let frame = render(&mut app, 64, 20);
+        let hidden = axis(&app, &frame);
+        assert!(hidden.ends_with("57.4k →"), "{size:?} {hidden}");
+        assert_eq!(hidden.matches("57.4k").count(), 1);
+        assert!(!app.hits.blocks.iter().any(|(i, _)| *i == dot));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), 5);
+        let frame = render(&mut app, 64, 20);
+        let visible = axis(&app, &frame);
+        let rect = app.hits.blocks.iter().find(|(i, _)| *i == dot).unwrap().1;
+        let x = rect.x + (rect.width - 1) / 2;
+        assert_eq!(frame.buffer()[(x, app.hits.wall.bottom())].symbol(), "↑");
+        assert_eq!(visible.matches("57.4k").count(), 1);
+        assert!(!visible.contains('→'));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT), 5);
+        let frame = render(&mut app, 64, 20);
+        assert!(axis(&app, &frame).ends_with("57.4k →"));
+        app.left = first_hidden;
+        let frame = render(&mut app, 64 + size.stride() as u16, 22);
+        assert!(axis(&app, &frame).contains("57.4k↑"));
+        let frame = render(&mut app, 64, 20);
+        assert_eq!(axis(&app, &frame), hidden);
+    }
+}
+
+#[test]
+fn narrow_footer_gives_the_latest_count_precedence_over_the_legend() {
+    let mut app = App::from_session(load("codex.jsonl"));
+    app.toggle_wall();
+    app.size = Size::Micro;
+    // Three panes leave just seven cells inside the first wall.
+    for ratio in [0.5, 0.45] {
+        let id = app.layout.split(0, crate::Dir::Horizontal, ratio).unwrap();
+        app.set_kind_in(id, crate::PaneKind::Detail);
+    }
+    let frame = render(&mut app, 40, 18);
+    assert_eq!(app.hits.wall.width, 7);
+    assert_eq!(axis(&app, &frame), "57.4k →");
+    app.left = app.flow.longest - usize::from(app.flow.per_row);
+    let frame = render(&mut app, 40, 18);
+    assert_eq!(axis(&app, &frame), " 57.4k↑");
+}
+
+#[test]
+fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates() {
+    let mut session = load("context-window.jsonl");
+    for (r, (len, input)) in session
+        .activities
+        .iter_mut()
+        .filter_map(|a| a.round.as_mut())
+        .zip([(2, 30700), (31, 58600), (42, 106900), (2, 0)])
+    {
+        r.inputs.resize(len, r.inputs[0].clone());
+        r.usage = Some(serde_json::json!({"input_tokens":input,"total_tokens":999999}));
+    }
+    let mut app = App::from_session(session);
+    app.toggle_wall();
+    app.size = Size::Micro;
+    let frame = render(&mut app, 40, 12);
+    let text = axis(&app, &frame);
+    assert!(text.contains("↑0") && !text.contains('→'), "{text}");
+    app.left = 5;
+    let frame = render(&mut app, 40, 12);
+    assert!(!axis(&app, &frame).contains('→')); // Latest is to the left.
+    app.left = 0;
+    let latest = app
+        .imported
+        .as_mut()
+        .unwrap()
+        .activities
+        .iter_mut()
+        .filter_map(|a| a.round.as_mut())
+        .next_back()
+        .unwrap();
+    latest.usage = Some(serde_json::json!({"total_tokens":999999}));
+    app.sync_wall();
+    let frame = render(&mut app, 40, 12);
+    let text = axis(&app, &frame);
+    assert!(text.ends_with("106.9k →"), "{text}");
+    assert!(text.contains("↑30.7k") && !text.contains("58.6k"), "{text}");
+    let frame = render(&mut app, 60, 12);
+    let text = axis(&app, &frame);
+    assert!(
+        text.contains("↑106.9k") && text.contains("↑58.6k") && !text.contains('→'),
+        "{text}"
+    );
+    app.size = Size::Compact;
+    let frame = render(&mut app, 60, 12);
+    assert!(axis(&app, &frame).ends_with("106.9k →"));
+    for r in app
+        .imported
+        .as_mut()
+        .unwrap()
+        .activities
+        .iter_mut()
+        .filter_map(|a| a.round.as_mut())
+    {
+        r.usage = None;
+    }
+    app.sync_wall();
+    let frame = render(&mut app, 60, 12);
+    assert!(axis(&app, &frame).contains("unavailable"));
+}
+
+#[test]
 fn crowded_labels_keep_the_latest_and_never_overprint() {
     let mut session = load("context-window.jsonl");
     for (i, r) in session

@@ -3,8 +3,9 @@
 - [x] Pan the Context wall with middle drag and Shift+Left or Shift+Right
   - Where — `src/app.rs` routes captured middle events and shared three-occurrence increments using the receiving Session geometry. `src/shortcuts.rs` registers both local bindings. `src/ui.rs` respects a manual pan through reflow.
   - Evidence — Both new tests failed before implementation. All 19 Context tests then passed with `cargo test --locked --lib context::tests::` and strict all-target Clippy passed. Coverage includes cell-by-cell and diagonal motion, reversal at both limits, release outside the wall, fixed numbers, four densities, Follow, pinned Detail, wheel, keyboard, resize before redraw and Execution isolation.
-- [ ] Keep the latest recorded input count visible beyond the right edge
-  - Verify right alignment, collision priority, aligned transitions, resize, density, updates, compaction and missing usage without changing sampling.
+- [x] Keep the latest recorded input count visible beyond the right edge
+  - Where — `src/ui.rs`, `draw_input_references`, reserves the right edge for the first existing sample only when its dot is beyond the visible columns. A narrow pane can omit the legend. Sampling and ingestion are unchanged.
+  - Evidence — Both transition and collision tests reproduced the missing count before implementation. All 22 Context tests passed, covering all densities, pan, resize, compaction, left clipping, zero, total-only and missing usage after snapshot updates. The narrow split test initially allocated eight cells. Adjusting its split ratio verified both representations in seven cells.
 - [ ] Document Context panning and verify the token footer on Windows
   - Check Windows ConPTY, formatting, strict Clippy and a clean full test run. Preserve unrelated edits.
 - [ ] Manual visual acceptance and physical terminal font zoom.

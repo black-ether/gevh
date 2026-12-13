@@ -826,20 +826,29 @@ fn draw_input_references(buf: &mut Buffer, app: &App, wall: Rect, ink: Color) {
                 .iter()
                 .all(|&(start, end)| x > end || x + len < start)
     };
-    for &(n, tokens) in &app.context.references {
+    let left = app.left_column();
+    for (priority, &(n, tokens)) in app.context.references.iter().enumerate() {
         let dot = &app.flow.blocks[app.context.rows[n].dot];
-        let Some(x) = app.flow.screen_x(dot, app.left_column()) else {
+        let Some(x) = app.flow.screen_x(dot, left) else {
+            // The first sample is the newest recorded input. Reserve its
+            // right-edge label before fitting any secondary arrows.
+            if priority == 0 && dot.x / app.size.stride() >= left + usize::from(app.flow.per_row) {
+                let label = input_label(tokens);
+                let gap = usize::from(width > label.len() + 1);
+                if let Some(start) = width.checked_sub(label.len() + gap + 1) {
+                    occupied.push((start, width));
+                    buf.set_string(wall.x + start as u16, y, label, style.bold());
+                    buf.set_string(wall.right() - 1, y, "→", style.bold());
+                }
+            }
             continue;
         };
         let x = usize::from(x + (dot.w - 1) / 2);
         let label = input_label(tokens);
         let len = 1 + label.len();
-        if width < len + 3 {
-            continue;
-        }
         let (start, text) = if fits(&occupied, x, len) {
             (x, format!("↑{label}"))
-        } else if x >= label.len() && fits(&occupied, x - label.len(), len) {
+        } else if x >= label.len() && (priority == 0 || fits(&occupied, x - label.len(), len)) {
             (x - label.len(), format!("{label}↑"))
         } else {
             continue;
@@ -847,10 +856,10 @@ fn draw_input_references(buf: &mut Buffer, app: &App, wall: Rect, ink: Color) {
         occupied.push((start, start + len));
         buf.set_string(wall.x + start as u16, y, text, style.bold());
     }
-    // The fixed number gutter always leaves room for at least "In".
+    // A very narrow pane can fit the latest count without a legend.
     let room = occupied
         .iter()
-        .map(|&(start, _)| start - 1)
+        .map(|&(start, _)| start.saturating_sub(1))
         .min()
         .unwrap_or(width);
     let legend = match room {
@@ -858,7 +867,8 @@ fn draw_input_references(buf: &mut Buffer, app: &App, wall: Rect, ink: Color) {
         11.. => "In tok refs",
         10 => "In tok ref",
         6.. => "In tok",
-        _ => "In",
+        2.. => "In",
+        _ => "",
     };
     buf.set_string(wall.x, y, legend, style);
 }
