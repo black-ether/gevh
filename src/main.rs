@@ -49,7 +49,7 @@ impl Options {
         Ok(options)
     }
 
-    fn load(&self) -> io::Result<Option<gevh::session::Session>> {
+    fn load(&self) -> io::Result<Option<App>> {
         let Some((adapter, path)) = &self.source else {
             return Ok(None);
         };
@@ -59,17 +59,7 @@ impl Options {
                 "expected a local session file",
             ));
         }
-        let session = gevh::session::import(adapter, path)?;
-        if session.activities.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "no {adapter} activities found ({} diagnostics), check the file and adapter",
-                    session.diagnostics.len()
-                ),
-            ));
-        }
-        Ok(Some(session))
+        App::load_recording(adapter, path).map(Some)
     }
 }
 
@@ -103,6 +93,8 @@ fn session_arguments_and_sources() {
                 .unwrap()
                 .load()
                 .unwrap()
+                .unwrap()
+                .snapshot()
                 .unwrap()
                 .activities
                 .len(),
@@ -139,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Only the demo creates example files for clickable links.
     let mut app = if let Some(s) = session {
-        App::from_session(s)
+        s
     } else {
         seed_workspace();
         App::new()

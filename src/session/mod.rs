@@ -1,6 +1,7 @@
 mod codex;
 mod gev;
 mod model;
+pub(crate) mod playback;
 pub mod semantic;
 #[cfg(test)]
 mod tests;
@@ -65,6 +66,7 @@ pub struct Ingestor {
     session: Session,
     path: PathBuf,
     codex: Option<codex::State>,
+    sidecars: Option<playback::Sidecars>,
     tail: Vec<u8>,
     line: usize,
 }
@@ -72,6 +74,10 @@ pub struct Ingestor {
 impl Ingestor {
     /// The existing source path scopes IDs and locates gev sidecars.
     pub fn new(adapter: &str, path: &Path) -> io::Result<Self> {
+        Self::at_path(adapter, path.canonicalize()?)
+    }
+
+    fn at_path(adapter: &str, path: PathBuf) -> io::Result<Self> {
         let codex = match adapter {
             "codex" => Some(codex::State::default()),
             "gev" => None,
@@ -82,7 +88,6 @@ impl Ingestor {
                 ))
             }
         };
-        let path = path.canonicalize()?;
         Ok(Self {
             session: Session {
                 source: format!("{}:{}", adapter, path.display()),
@@ -90,6 +95,7 @@ impl Ingestor {
             },
             path,
             codex,
+            sidecars: None,
             tail: vec![],
             line: 0,
         })
@@ -113,7 +119,7 @@ impl Ingestor {
         match serde_json::from_slice::<Value>(&self.tail) {
             Ok(row) if row.is_object() => {
                 match &mut self.codex {
-                    None => gev::read(s, &self.path, n, &row),
+                    None => gev::read(s, &self.path, self.sidecars.as_deref(), n, &row),
                     Some(state) => state.read(s, n, &row),
                 }
                 if row["type"] != "world_state" {

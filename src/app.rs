@@ -12,6 +12,7 @@ use ratatui::layout::Rect;
 
 use crate::data::{self, Event, Question, QuestionSource, Session, Status};
 use crate::layout::{Flow, Size};
+use crate::session::playback::{Playback, PlaybackAction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -352,6 +353,7 @@ pub(crate) struct DetailView {
 pub struct App {
     pub session: Session,
     pub(crate) imported: Option<crate::session::Session>,
+    pub(crate) playback: Option<Playback>,
     // Selection and hit testing use slots in this projection, never evidence offsets.
     pub(crate) wall_ids: Vec<String>,
     pub(crate) wall_groups: Vec<usize>,
@@ -449,6 +451,73 @@ impl App {
         Self::workspace(Some(session))
     }
 
+    pub fn load_recording(adapter: &str, path: &std::path::Path) -> std::io::Result<Self> {
+        let (playback, session) = Playback::load(adapter, path)?;
+        if session.activities.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "no {adapter} activities found ({} diagnostics), check the file and adapter",
+                    session.diagnostics.len()
+                ),
+            ));
+        }
+        let mut app = Self::from_session(session);
+        app.playback = Some(playback);
+        Ok(app)
+    }
+
+    pub fn snapshot(&self) -> Option<&crate::session::Session> {
+        self.imported
+            .as_ref()
+            .or_else(|| self.playback.as_ref()?.open())
+    }
+
+    pub fn playback_control(&mut self, action: PlaybackAction) {
+        self.control_at(action, Instant::now());
+    }
+
+    fn control_at(&mut self, action: PlaybackAction, now: Instant) {
+        let Some(player) = &self.playback else { return };
+        if player.restarting(action) {
+            self.clear_text_selection();
+            self.sel = None;
+            self.arrived = 0;
+            self.wall_anchor = None;
+            self.other_wall = None;
+            self.flow = Flow::default();
+            self.scroll = 0;
+            self.left = 0;
+            self.context_panned = false;
+            self.context_drag = None;
+            self.follow = false;
+            self.hits.blocks.clear();
+        } else {
+            self.advance_playback(now);
+            if self.playback.as_ref().unwrap().restarting(action) {
+                return; // The pause click coincided with EOF.
+            }
+        }
+        self.playback
+            .as_mut()
+            .unwrap()
+            .control(action, now, &mut self.imported);
+        self.advance_playback(now);
+    }
+
+    fn advance_playback(&mut self, now: Instant) -> bool {
+        if self
+            .playback
+            .as_mut()
+            .is_some_and(|player| player.advance(now, &mut self.imported))
+        {
+            self.sync_wall();
+            true
+        } else {
+            false
+        }
+    }
+
     fn workspace(imported: Option<crate::session::Session>) -> Self {
         let session = Session {
             events: vec![],
@@ -457,6 +526,7 @@ impl App {
         let mut app = Self {
             session,
             imported,
+            playback: None,
             wall_ids: Vec::new(),
             wall_groups: Vec::new(),
             wall_anchor: None,
@@ -531,7 +601,7 @@ impl App {
     }
 
     pub fn restart_session(&mut self, mode: Mode) {
-        if self.imported.is_some() {
+        if self.snapshot().is_some() {
             return;
         }
         self.clear_text_selection();
@@ -562,7 +632,7 @@ impl App {
     }
 
     pub fn events(&self) -> &[Event] {
-        if self.imported.is_some() {
+        if self.snapshot().is_some() {
             return &[];
         }
         &self.session.events[..self.arrived]
@@ -579,7 +649,7 @@ impl App {
                     index: i - row.start,
                 }
             }
-        } else if self.imported.is_some() {
+        } else if self.snapshot().is_some() {
             DetailId::Imported(self.wall_ids[i].clone())
         } else {
             DetailId::Demo(self.events()[i].id)
@@ -596,7 +666,7 @@ impl App {
     }
 
     pub(crate) fn toggle_wall(&mut self) {
-        if self.imported.is_none() {
+        if self.snapshot().is_none() {
             return;
         }
         self.remember_wall_anchor();
@@ -630,7 +700,7 @@ impl App {
     // Reindex on snapshot installation, never on a static redraw.
     pub(crate) fn sync_wall(&mut self) {
         self.remember_wall_anchor();
-        let Some(s) = &self.imported else { return };
+        let Some(s) = self.snapshot() else { return };
         let was_empty = self.arrived == 0;
         let selected = self
             .sel
@@ -644,7 +714,6 @@ impl App {
             .iter()
             .map(|r| r.dot)
             .ne(context.rows.iter().map(|r| r.dot));
-        self.context = context;
         // Count preceding boundaries in display order, including those above the viewport.
         // The dot closes its interval. This says nothing about the round's actual inputs.
         let mut group = 0;
@@ -656,6 +725,7 @@ impl App {
                 slot
             })
             .unzip();
+        self.context = context;
         self.arrived = if self.in_context {
             self.context.count
         } else {
@@ -675,7 +745,7 @@ impl App {
     fn remember_wall_anchor(&mut self) {
         if self.follow {
             self.wall_anchor = None;
-        } else if self.imported.is_some()
+        } else if self.snapshot().is_some()
             && self
                 .wall_anchor
                 .as_ref()
@@ -740,10 +810,8 @@ impl App {
         let DetailId::Input { round, index } = self.detail_id(pane)? else {
             return None;
         };
-        self.context.input(
-            self.imported.as_ref()?,
-            self.context.slot(&round, Some(index))?,
-        )
+        self.context
+            .input(self.snapshot()?, self.context.slot(&round, Some(index))?)
     }
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
@@ -781,7 +849,7 @@ impl App {
         let Some(index) = self.detail_event_index(pane) else {
             return;
         };
-        let Some(path) = self.imported.as_ref().and_then(|s| {
+        let Some(path) = self.snapshot().and_then(|s| {
             if let Some(input) = self.detail_input(pane) {
                 crate::execution::target(&s.semantic_input(input.model, input.item).content)
             } else {
@@ -968,7 +1036,7 @@ impl App {
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         self.last_tick += Duration::from_millis(elapsed_ms);
         let term_changed = self.pump_shells();
-        self.advance_session(elapsed_ms) || term_changed
+        self.advance_playback(now) || self.advance_session(elapsed_ms) || term_changed
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
@@ -1005,6 +1073,9 @@ impl App {
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
+        if let Some(player) = &self.playback {
+            return player.wakeup(Instant::now());
+        }
         if !self.session_started {
             return None;
         }
@@ -1129,11 +1200,8 @@ impl App {
             if name.trim().is_empty() || name.contains(['[', ']', '\r', '\n']) {
                 return None;
             }
-            let mut validation = App::workspace(
-                self.imported
-                    .as_ref()
-                    .map(|_| crate::session::Session::default()),
-            );
+            let mut validation =
+                App::workspace(self.snapshot().map(|_| crate::session::Session::default()));
             validation.restore_layout(body)?;
             if presets.iter().any(|(existing, _)| existing == name) {
                 return None;
@@ -1386,7 +1454,7 @@ impl App {
     }
 
     pub(crate) fn tab_types(&self) -> &'static [(&'static str, Option<pane::Kind>)] {
-        if self.imported.is_some() {
+        if self.snapshot().is_some() {
             &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4]]
         } else {
             &TAB_TYPES
@@ -1497,7 +1565,7 @@ impl App {
                     ));
                 }
                 KeyCode::Enter => {
-                    if self.imported.is_none() {
+                    if self.snapshot().is_none() {
                         self.bottom_values[field as usize] = selected;
                     }
                     self.bottom_menu = None;
@@ -1743,7 +1811,7 @@ impl App {
             return;
         }
         if self.kind() == pane::Kind::System {
-            if self.imported.is_some() {
+            if self.snapshot().is_some() {
                 return;
             }
             match self.shortcuts.resolve(key, Scope::Prompt) {
@@ -1771,11 +1839,11 @@ impl App {
         }
         match self.kind() {
             pane::Kind::Detail => {
-                if self.imported.is_some() && key.code == KeyCode::Enter {
+                if self.snapshot().is_some() && key.code == KeyCode::Enter {
                     self.toggle_metadata(pane);
                     return;
                 }
-                if self.imported.is_some() && key.code == KeyCode::Char('o') {
+                if self.snapshot().is_some() && key.code == KeyCode::Char('o') {
                     self.open_imported_file(pane);
                     return;
                 }
@@ -1815,7 +1883,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('a') if self.imported.is_none() => {
+            KeyCode::Char('a') if self.snapshot().is_none() => {
                 self.animate = !self.animate;
                 self.last_tick = Instant::now();
             }
@@ -1904,7 +1972,7 @@ impl App {
     }
 
     pub(crate) fn bottom_options(&self, field: BottomField) -> &'static [&'static str] {
-        if self.imported.is_some() {
+        if self.snapshot().is_some() {
             &["Read only"]
         } else {
             field.options()
@@ -1912,7 +1980,7 @@ impl App {
     }
 
     fn supports_tab(&self, kind: pane::Kind) -> bool {
-        self.imported.is_none() || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
+        self.snapshot().is_none() || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
     }
 
     pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
@@ -1996,7 +2064,7 @@ impl App {
         use crate::bsp::Dir;
 
         let wall = self.layout.focus();
-        if self.imported.is_some() {
+        if self.snapshot().is_some() {
             if let Some(detail) = self.layout.split(wall, Dir::Horizontal, 0.45) {
                 self.set_kind_in(detail, pane::Kind::Detail);
             }
@@ -2323,7 +2391,7 @@ impl App {
         if let Some((field, _)) = self.bottom_menu {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 if let Some(rect) = self.hits.bottom_popup.filter(|rect| rect.contains(point)) {
-                    if self.imported.is_none()
+                    if self.snapshot().is_none()
                         && m.row > rect.y
                         && m.row < rect.bottom() - 1
                         && m.column > rect.x
@@ -2863,7 +2931,7 @@ impl App {
         }
         self.sync_pointer_pane();
         match self.kind() {
-            pane::Kind::System if self.imported.is_none() => self.prompt.paste(text),
+            pane::Kind::System if self.snapshot().is_none() => self.prompt.paste(text),
             pane::Kind::Shell(shell_id) => {
                 if let Some(tab) = self.shells.get_mut(&shell_id) {
                     tab.write(text.as_bytes());

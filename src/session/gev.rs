@@ -18,7 +18,22 @@ fn payload(path: &Path, name: &str) -> Option<Vec<u8>> {
     std::fs::read(target).ok()
 }
 
-pub fn read(s: &mut Session, path: &Path, n: usize, p: &Value) {
+pub(super) fn sidecar(path: &Path, p: &Value) -> Option<Vec<u8>> {
+    let field = match p["kind"].as_str()? {
+        "request_end" => "response",
+        "request_start" | "retrieval" => "payload",
+        _ => return None,
+    };
+    payload(path, p[field].as_str()?)
+}
+
+pub fn read(
+    s: &mut Session,
+    path: &Path,
+    cached: Option<&std::collections::BTreeMap<usize, Vec<u8>>>,
+    n: usize,
+    p: &Value,
+) {
     let event = p["kind"].as_str().unwrap_or_default();
     if let Some(session) = id(&p["session_id"]) {
         if s.session_id.get_or_insert(session.clone()) != &session {
@@ -41,10 +56,12 @@ pub fn read(s: &mut Session, path: &Path, n: usize, p: &Value) {
         "request_start" | "request_end" | "retrieval" => {
             let end = event == "request_end";
             let field = if end { "response" } else { "payload" };
-            let name = p[field].as_str().unwrap_or_default();
             obs.native.insert(field.into(), p[field].clone());
-            let bytes = payload(path, name)
-                .filter(|b| p["sha256"].as_str().is_none_or(|hash| digest(b) == hash));
+            let bytes = match cached {
+                Some(c) => c.get(&n).cloned(),
+                None => sidecar(path, p),
+            }
+            .filter(|b| p["sha256"].as_str().is_none_or(|hash| digest(b) == hash));
             if event == "retrieval" {
                 obs.native.insert("need".into(), p["need"].clone());
                 let item = s.item(

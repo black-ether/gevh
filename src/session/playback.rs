@@ -1,0 +1,180 @@
+//! Timed delivery of a fixed capture. Only Ingestor interprets the records.
+use super::{gev, Ingestor, Session, Value};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+pub(super) type Sidecars = Arc<BTreeMap<usize, Vec<u8>>>;
+const FALLBACK: Duration = Duration::from_millis(250);
+const NORMAL: usize = 2;
+const SPEEDS: [f64; 8] = [0.25, 0.5, 1., 2., 4., 8., 16., 32.];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackAction {
+    Slower,
+    Toggle,
+    Faster,
+    Reset,
+}
+
+struct Record {
+    end: usize,
+    at: Duration,
+}
+
+pub(crate) struct Playback {
+    path: PathBuf,
+    adapter: String,
+    bytes: Vec<u8>,
+    sidecars: Sidecars,
+    records: Vec<Record>,
+    reader: Option<Ingestor>,
+    cursor: usize,
+    speed: usize,
+    last: Option<Instant>,
+    elapsed: Duration,
+}
+
+fn timestamp(row: &Value) -> Option<OffsetDateTime> {
+    let stamp = row["timestamp"].as_str().or_else(|| row["ts"].as_str())?;
+    OffsetDateTime::parse(stamp, &Rfc3339).ok()
+}
+
+impl Playback {
+    pub fn load(adapter: &str, path: &Path) -> io::Result<(Self, Session)> {
+        let reader = Ingestor::new(adapter, path)?;
+        let bytes = std::fs::read(&reader.path)?;
+        Ok(Self::prepare(adapter, reader, bytes))
+    }
+
+    fn prepare(adapter: &str, mut reader: Ingestor, bytes: Vec<u8>) -> (Self, Session) {
+        let mut records = Vec::new();
+        let mut sidecars = BTreeMap::new();
+        let mut previous = None;
+        let mut at = Duration::ZERO;
+        let mut end = 0;
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            let row = serde_json::from_slice(line).unwrap_or(Value::Null);
+            let stamp = timestamp(&row);
+            if !records.is_empty() {
+                let gap = stamp
+                    .zip(previous)
+                    .and_then(|(b, a): (_, OffsetDateTime)| Duration::try_from(b - a).ok());
+                at = at.saturating_add(gap.unwrap_or(FALLBACK));
+            }
+            previous = stamp;
+            if adapter == "gev" {
+                if let Some(payload) = gev::sidecar(&reader.path, &row) {
+                    sidecars.insert(records.len() + 1, payload);
+                }
+            }
+            end += line.len();
+            records.push(Record { end, at });
+        }
+        let sidecars = Arc::new(sidecars);
+        reader.sidecars = Some(sidecars.clone());
+        reader.push(&bytes);
+        let playback = Self {
+            path: reader.path.clone(),
+            adapter: adapter.into(),
+            bytes,
+            sidecars,
+            records,
+            reader: None,
+            cursor: 0,
+            speed: NORMAL,
+            last: None,
+            elapsed: Duration::ZERO,
+        };
+        (playback, reader.finish())
+    }
+
+    pub fn open(&self) -> Option<&Session> {
+        self.reader.as_ref().map(Ingestor::snapshot)
+    }
+
+    pub fn restarting(&self, action: PlaybackAction) -> bool {
+        action == PlaybackAction::Toggle && self.reader.is_none()
+    }
+
+    pub fn speed(&self) -> f64 {
+        SPEEDS[self.speed]
+    }
+
+    pub fn playing(&self) -> bool {
+        self.last.is_some()
+    }
+
+    pub fn control(
+        &mut self,
+        action: PlaybackAction,
+        now: Instant,
+        finalized: &mut Option<Session>,
+    ) {
+        use PlaybackAction::*;
+        if self.restarting(action) {
+            let mut reader = Ingestor::at_path(&self.adapter, self.path.clone()).unwrap();
+            reader.sidecars = Some(self.sidecars.clone());
+            self.reader = Some(reader);
+            *finalized = None;
+            self.cursor = 0;
+            self.elapsed = Duration::ZERO;
+        }
+        match action {
+            Toggle => self.last = (!self.playing()).then_some(now),
+            Faster => self.speed = (self.speed + 1).min(SPEEDS.len() - 1),
+            Slower => self.speed = self.speed.saturating_sub(1),
+            Reset => self.speed = NORMAL,
+        }
+    }
+
+    pub fn wakeup(&self, now: Instant) -> Option<Duration> {
+        let last = self.last?;
+        let remaining = self.records[self.cursor].at.saturating_sub(self.elapsed);
+        Some(
+            remaining
+                .div_f64(self.speed())
+                .saturating_sub(now.saturating_duration_since(last)),
+        )
+    }
+
+    pub fn advance(&mut self, now: Instant, finalized: &mut Option<Session>) -> bool {
+        let Some(last) = self.last else { return false };
+        self.elapsed = self
+            .elapsed
+            .saturating_add(now.saturating_duration_since(last).mul_f64(self.speed()));
+        self.last = Some(now);
+        // Bound work even for long equal-time runs. A zero wakeup polls for
+        // input between batches without moving later observation deadlines.
+        let first = self.cursor;
+        let start = first.checked_sub(1).map_or(0, |i| self.records[i].end);
+        let mut end = start;
+        for record in self.records[first..].iter().take(64) {
+            if record.at > self.elapsed {
+                break;
+            }
+            self.cursor += 1;
+            end = record.end;
+            if end - start >= 256 * 1024 {
+                break;
+            }
+        }
+        if first == self.cursor {
+            return false;
+        }
+        self.reader.as_mut().unwrap().push(&self.bytes[start..end]);
+        if self.cursor == self.records.len() {
+            *finalized = Some(self.reader.take().unwrap().finish());
+            self.last = None;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -438,7 +438,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
                 color_row(
                     "7 Selection highlight",
                     colors.selection.label(),
-                    Some(if app.imported.is_some() {
+                    Some(if app.snapshot().is_some() {
                         colors.execution_selection()
                     } else {
                         colors.selection.color().unwrap_or(palette.accent)
@@ -732,7 +732,7 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
             let x = area.x + app.flow.screen_x(block, left).unwrap();
             let vis = Rect::new(x, top, block.w, bottom - top);
             hits.blocks.push((ev_idx, vis));
-            if let Some(session) = &app.imported {
+            if let Some(session) = app.snapshot() {
                 let tile = if app.in_context {
                     let row = &app.context.rows[n];
                     let round = row.round(session);
@@ -1428,7 +1428,7 @@ fn draw_pane(
     if kind_is_wall {
         // Use the existing border when tabs occupy the toolbar.
         let free = inner.right().saturating_sub(x);
-        let imported = app.imported.is_some();
+        let imported = app.snapshot().is_some();
         let needed = if imported { 11 } else { 5 };
         let y = if free >= needed { inner.y } else { area.y };
         let room = if y == inner.y { free } else { inner.width };
@@ -1729,7 +1729,7 @@ fn draw_detail_tab(
         return;
     };
     let input = app.detail_input(pane);
-    let imported = app.imported.as_ref().map(|s| {
+    let imported = app.snapshot().map(|s| {
         let view = match input {
             Some(i) => s.semantic_input(i.model, i.item),
             None => s.semantic_activity(&app.wall_ids[index]).unwrap(),
@@ -2127,8 +2127,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     );
     let mut x = area.x + glyphs.len() as u16;
     let position = app
-        .imported
-        .as_ref()
+        .snapshot()
         .map(|_| format!("{}/{}", app.sel.map_or(0, |i| i + 1), app.arrived));
     let available = area
         .right()
@@ -2170,7 +2169,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         hits.bottom_buttons.push((field, rect));
         x = rect.right() + 1;
     }
-    if let (Some(s), Some(position)) = (&app.imported, position) {
+    if let (Some(s), Some(position)) = (app.snapshot(), position) {
         let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
         let count = s.diagnostics.len();
         let free = area.right().saturating_sub(x);

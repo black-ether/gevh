@@ -12,7 +12,7 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/lib.rs` — declares the shared application modules once. Application modules are private and selected types and functions are re-exported for the TUI and bench. Shared inline tests run in the library target.
 
-`src/main.rs` — interactive entry point. Optional `--session codex|gev FILE` finalizes a local snapshot through `session::import` before entering the terminal. No session flag starts the demo. Handles terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits demo OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
+`src/main.rs` — interactive entry point. Optional `--session codex|gev FILE` loads a static snapshot and its recording through `App::load_recording` before entering the terminal. No session flag starts the demo. Handles terminal setup/cleanup, preference loading/saving, metrics receiver, and dirty-frame event loop. Coordinates animation deadlines, 16 ms PTY polling, and 250 ms metrics checks; polling alone must not trigger redraws. Emits demo OSC 8 file links and requested OSC 52 clipboard writes after drawing because ratatui filters escapes from cells.
 
 `src/app.rs` — `App` state and behavior: session clock, manual questions, selection/scrolling, input routing, settings, pane/tab ownership, split/close/resize, layout serialization, and OS file opening. `pane::Kind` lives here; Session, detail (`D`), answer (`A`), System prompt, and shells are peer tab types. `tick()` reports changes; `next_wakeup()` supplies animation/event deadlines and elapsed-time refreshes for visible running Details. Removed bottom-bar diagnostics have no frame timing or self CPU sampler.
 
@@ -43,6 +43,8 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 `src/metrics.rs` — background system sampling every five seconds; platform implementations for CPU, RAM, GPU, disk, and network. Unavailable readings remain optional.
 
 `src/session/` — public headless ingestion. `mod.rs` frames bytes and provides open snapshots and finalized imports. `gev.rs` and `codex.rs` reduce records into the shared model and projections in `model.rs`. Library tests replay `tests/fixtures/`.
+
+`src/session/playback.rs` — caches native lines and gev payloads at load time and feeds due bytes to a fresh Ingestor. `App::snapshot` exposes the current open snapshot or the finalized session. The normal tick and wakeup path schedules bounded batches using Instant.
 
 `src/session/semantic.rs` and `semantic/tools.rs` — [typed semantic views](docs/SEMANTIC-ACTIVITY.md) over the same session evidence. `Session::semantic` projects activities in observation order and `semantic_activity` reprojects one stable ID. Independent of the renderer and the inspector JSON format.
 
