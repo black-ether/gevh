@@ -415,7 +415,29 @@ fn rendered_playback_states() {
     app.toggle_wall();
     let context = frame(&mut app, 112);
     assert!(context.contains("example_tool") && context.contains("21.1k"));
-    println!("---context---\n{context}\n---end---");
+    println!("---context---\n{context}");
+    app.control_at(Toggle, at(8300));
+    app.toggle_wall();
+    app.restore_appearance("color_profile=Duration");
+    let track = app.hits.timeline_track.unwrap();
+    pointer(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        22,
+        track.y,
+    );
+    let preview = frame(&mut app, 112);
+    assert!(preview.contains("00:04:27:921") && preview.contains("example_tool"));
+    println!("---preview---\n{preview}");
+    pointer(&mut app, MouseEventKind::Up(MouseButton::Left), 22, track.y);
+    let sought = frame(&mut app, 112);
+    assert!(sought.contains("00:04:27:921") && sought.contains("Observed ·"));
+    println!("---sought---\n{sought}");
+    let collapse = app.hits.timeline_toggle.unwrap();
+    click(&mut app, collapse);
+    let collapsed = frame(&mut app, 112);
+    assert!(collapsed.ends_with('▲') && !collapsed.contains("00:04:27:921"));
+    println!("---collapsed---\n{collapsed}\n---end---");
 }
 
 #[test]
@@ -540,4 +562,306 @@ fn duration_colors_follow_incremental_snapshots() {
         }
     }
     assert_eq!(seen, [true; 3]);
+}
+
+fn pointer(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+    app.handle_mouse(
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        8,
+    );
+}
+
+#[test]
+fn track_click_drag_and_release_freeze_the_clock_until_commit() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let mut app = load("context-window.jsonl");
+    app.open_prompt_workspace();
+    frame(&mut app, 110);
+    let r = app.hits.timeline_track.unwrap();
+    let at = |n| Duration::from_millis(n);
+    let x = |n| r.x + (r.width - 1) / 9 * n;
+    assert_eq!(x(9), r.right() - 1);
+    let (pane, live) = app.hits.live_buttons[0];
+    click(&mut app, live);
+    pointer(&mut app, Down(Left), x(3), r.y);
+    assert!(app.imported.is_some());
+    pointer(&mut app, Up(Left), x(3), r.y);
+    assert!(app.imported.is_none());
+    assert_eq!(app.playback.as_ref().unwrap().elapsed(), at(750));
+    let tool = app.detail_id(pane).unwrap();
+    assert_eq!(app.snapshot().unwrap().raw_records.len(), 4);
+    assert_eq!(app.next_wakeup(), None);
+    app.playback_control(Faster);
+    app.playback_control(Toggle);
+    pointer(&mut app, Down(Left), x(3), r.y);
+    for n in [4, 8, 1, 2] {
+        pointer(&mut app, Drag(Left), x(n), 0);
+        let preview = frame(&mut app, 110);
+        assert_eq!(app.timeline_preview(), Some(at(u64::from(n) * 250)));
+        assert_eq!(
+            preview
+                .lines()
+                .nth_back(1)
+                .unwrap()
+                .chars()
+                .nth(x(n).into()),
+            Some('●')
+        );
+        assert_eq!(app.next_wakeup(), None);
+        assert!(!app.advance_playback(Instant::now() + Duration::from_secs(10)));
+        assert_eq!(app.snapshot().unwrap().raw_records.len(), 4);
+        assert_eq!(app.detail_id(pane), Some(tool.clone()));
+    }
+    pointer(&mut app, Up(Left), x(2), 0);
+    let player = app.playback.as_ref().unwrap();
+    assert_eq!(
+        (player.elapsed(), player.speed(), player.playing()),
+        (at(500), 2., true)
+    );
+    assert_eq!(app.detail_id(pane), Some(tool.clone()));
+    let details = |app: &App| {
+        app.snapshot()
+            .unwrap()
+            .execution()
+            .find(|a| a.kind == Kind::Tool)
+            .unwrap()
+            .details
+            .len()
+    };
+    assert_eq!(details(&app), 1);
+    assert!(frame(&mut app, 110).contains("≈00:00:00:500"));
+    pointer(&mut app, Down(Left), x(2), r.y);
+    pointer(&mut app, Drag(Left), x(3), r.y);
+    pointer(&mut app, Up(Left), x(3), r.y);
+    assert_eq!(details(&app), 2);
+    app.playback_control(Toggle);
+    pointer(&mut app, Down(Left), x(2), r.y);
+    pointer(&mut app, Up(Left), x(2), r.y);
+    assert_eq!(details(&app), 1);
+    assert!(!app.playback.as_ref().unwrap().playing());
+    app.playback_control(Toggle);
+    pointer(&mut app, Down(Left), x(2), r.y);
+    pointer(&mut app, Drag(Left), 109, 0);
+    assert_eq!(app.timeline_preview(), Some(at(2250)));
+    pointer(&mut app, Up(Left), 109, 0);
+    assert!(app.imported.is_some());
+    assert!(!app.playback.as_ref().unwrap().playing());
+    pointer(&mut app, Down(Left), x(9), r.y);
+    pointer(&mut app, Up(Left), 0, r.y);
+    assert_eq!(app.snapshot().unwrap().raw_records.len(), 1);
+    assert!(!app.playback.as_ref().unwrap().playing());
+    assert_ne!(app.detail_id(pane), Some(tool));
+}
+
+#[test]
+fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_content() {
+    for profile in ["Duration", "Rounds"] {
+        let mut app = load("codex.jsonl");
+        app.open_prompt_workspace();
+        app.restore_appearance(&format!("color_profile={profile}"));
+        app.reveal_rate = 10;
+        app.sel = Some(7);
+        frame(&mut app, 120);
+        let (pane, pin) = app.hits.detail_pin_buttons[0];
+        click(&mut app, pin);
+        let pinned = app.detail_id(pane);
+        app.seek(Duration::from_millis(7367));
+        assert_eq!(app.detail_id(pane), pinned);
+        assert_eq!(app.sel, Some(7));
+        let message = frame(&mut app, 120);
+        assert!(
+            message.contains("example 16") && message.contains("Observed · 8/8 (100%) · 00:00:07"),
+            "{message}"
+        );
+        assert!(app.context.references.is_empty());
+        app.seek(Duration::from_secs(18));
+        assert!(frame(&mut app, 120).contains("00:00:07 / 00:11:09"));
+        assert!(!app.context.references.is_empty());
+        app.seek(Duration::ZERO);
+        assert!(frame(&mut app, 120).contains("Waiting for pinned item"));
+        assert_eq!(app.details[&pane].pinned, pinned);
+        assert!(app.context.references.is_empty());
+        assert!(app.sel.is_none_or(|i| i < app.arrived));
+        app.seek(Duration::from_millis(7367));
+        assert_eq!(app.detail_id(pane), pinned);
+        let live = app.hits.live_buttons[0].1;
+        click(&mut app, live);
+        let t = Instant::now();
+        app.control_at(Toggle, t);
+        app.advance_playback(t + Duration::from_millis(1866));
+        let partial = frame(&mut app, 120);
+        assert!(
+            partial.contains("example_tool") && !partial.contains("sample input 17"),
+            "{partial}"
+        );
+        app.seek(Duration::from_millis(9233));
+        let full = frame(&mut app, 120);
+        assert!(full.contains("sample input 17"), "{full}");
+        assert_eq!(app.context.references[0].1, 21065);
+        app.seek(Duration::MAX);
+        assert_eq!(app.wall_ids.len(), 169);
+        assert_eq!(app.context.rows.len(), 42);
+    }
+}
+
+#[test]
+fn seek_clamps_both_walls_and_keeps_input_pin_by_source() {
+    let mut app = load("codex.jsonl");
+    app.open_prompt_workspace();
+    app.sel = Some(app.arrived - 1);
+    app.size = Size::Large;
+    app.scroll = 12;
+    frame(&mut app, 80);
+    app.toggle_wall();
+    app.sel = Some(app.context.rows[2].start + 10);
+    frame(&mut app, 160);
+    let (pane, pin) = app.hits.detail_pin_buttons[0];
+    click(&mut app, pin);
+    let input = app.detail_id(pane);
+    app.scroll = 22;
+    app.pan_horizontal(true);
+    app.seek(Duration::from_secs(40));
+    assert_eq!(app.sel.map(|i| app.slot_id(i)), input);
+    assert!(app.detail_input(pane).is_some());
+    app.seek(Duration::ZERO);
+    assert_eq!((app.sel, app.left, app.scroll), (None, 0, 0));
+    assert!(frame(&mut app, 80).contains("Waiting for pinned item"));
+    app.toggle_wall();
+    frame(&mut app, 80);
+    assert!(app.scroll <= app.hits.wall_max_scroll);
+    app.seek(Duration::MAX);
+    assert_eq!(app.detail_id(pane), input);
+    assert!(app.detail_input(pane).is_some());
+    app.toggle_wall();
+    assert!(frame(&mut app, 160).contains("first seen 00:00:11"));
+}
+
+#[test]
+fn millisecond_track_clicks_are_time_based() {
+    use MouseButton::Left;
+    let mut app = App::load_recording(
+        "gev",
+        std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
+    )
+    .unwrap();
+    let text = frame(&mut app, 106);
+    assert!(text.contains("00:00:00:013 / 00:00:00:013"));
+    let r = app.hits.timeline_track.unwrap();
+    for ms in [0, 7, 12, 3, 13] {
+        let x = r.x + ms * 4;
+        pointer(&mut app, MouseEventKind::Down(Left), x, r.y);
+        pointer(&mut app, MouseEventKind::Up(Left), x, r.y);
+        assert_eq!(
+            app.playback.as_ref().unwrap().elapsed(),
+            Duration::from_millis(ms.into())
+        );
+        assert!(frame(&mut app, 106).contains(&format!("00:00:00:{ms:03} / 00:00:00:013")));
+    }
+}
+
+#[test]
+#[ignore = "release timing run with GEVH_REFERENCE pointing at the private rollout"]
+fn measure_seek_latency() {
+    let reference = std::env::var_os("GEVH_REFERENCE").unwrap();
+    for (name, adapter, path) in [
+        (
+            "Codex",
+            "codex",
+            std::path::Path::new("tests/fixtures/codex.jsonl"),
+        ),
+        (
+            "direct",
+            "gev",
+            std::path::Path::new("tests/fixtures/gev/direct/events.jsonl"),
+        ),
+        (
+            "NEED",
+            "gev",
+            std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
+        ),
+        (
+            "broken",
+            "gev",
+            std::path::Path::new("tests/fixtures/broken.jsonl"),
+        ),
+        ("private", "codex", std::path::Path::new(&reference)),
+    ] {
+        let mut app = App::load_recording(adapter, path).unwrap();
+        app.open_prompt_workspace();
+        frame(&mut app, 112);
+        let total = app.playback.as_ref().unwrap().total().unwrap().0;
+        let mut samples = [vec![], vec![], vec![]];
+        for run in 0..=30 {
+            for (group, target) in samples.iter_mut().zip([total / 2, total * 9 / 10, total]) {
+                let start = Instant::now();
+                app.seek(target);
+                let latency = start.elapsed();
+                if run > 0 {
+                    group.push(latency);
+                }
+                assert_eq!(app.imported.is_some(), target == total);
+            }
+        }
+        print!("{name} {total:?}");
+        for mut group in samples {
+            group.sort_unstable();
+            print!(
+                " median {:?} p95 {:?}",
+                (group[14] + group[15]) / 2,
+                group[28]
+            );
+        }
+        println!();
+    }
+}
+
+#[test]
+fn empty_execution_after_seek_has_no_selectable_slot() {
+    let mut app = load("codex.jsonl");
+    app.seek(Duration::ZERO);
+    assert_eq!(app.arrived, 0);
+    app.move_sel_linear(1, 8);
+    assert_eq!(app.sel, None);
+    app.move_sel(1, 8);
+    assert_eq!(app.sel, None);
+    app.toggle_wall();
+    app.toggle_wall();
+    app.seek(Duration::from_secs(1));
+    assert_eq!(app.sel, Some(0));
+}
+
+#[test]
+fn seek_and_play_render_the_same_wall_colors_boundaries_and_references() {
+    for profile in ["Duration", "Rounds"] {
+        let mut played = load("codex.jsonl");
+        let mut sought = load("codex.jsonl");
+        for app in [&mut played, &mut sought] {
+            app.restore_appearance(&format!("color_profile={profile}"));
+        }
+        let t = Instant::now();
+        let at = Duration::from_secs(40);
+        played.control_at(Toggle, t);
+        played.advance_playback(t + at);
+        played.control_at(Toggle, t + at);
+        sought.seek(at);
+        assert_eq!(sought.wall_groups, played.wall_groups);
+        assert_eq!(sought.context.references, played.context.references);
+        assert_eq!(sought.live_id, played.live_id);
+        let render = |app: &mut App| {
+            app.sel = None;
+            let mut terminal = Terminal::new(TestBackend::new(112, 24)).unwrap();
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        assert_eq!(render(&mut sought), render(&mut played));
+        played.toggle_wall();
+        sought.toggle_wall();
+        assert_eq!(render(&mut sought), render(&mut played));
+    }
 }

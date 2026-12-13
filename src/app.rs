@@ -285,6 +285,24 @@ struct SavedWall {
 
 const PAN_STEP: isize = 3;
 
+struct TimelineDrag {
+    track: Rect,
+    total: Duration,
+    target: Duration,
+}
+
+impl TimelineDrag {
+    fn update(&mut self, column: u16) {
+        let span = u128::from(self.track.width - 1);
+        let offset = u128::from(column.saturating_sub(self.track.x)).min(span);
+        let nanos = (self.total.as_nanos() * offset + span / 2) / span;
+        self.target = Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        );
+    }
+}
+
 struct ContextDrag {
     pane: crate::bsp::PaneId,
     x: u16,
@@ -362,6 +380,7 @@ pub struct App {
     pub session: Session,
     pub(crate) imported: Option<crate::session::Session>,
     pub(crate) playback: Option<Playback>,
+    timeline_drag: Option<TimelineDrag>,
     pub(crate) ascii_playback: bool,
     live_id: Option<DetailId>,
     pub(crate) reveal_rate: u32,
@@ -520,7 +539,69 @@ impl App {
         self.advance_playback(now);
     }
 
+    pub(crate) fn timeline_preview(&self) -> Option<Duration> {
+        self.timeline_drag.as_ref().map(|drag| drag.target)
+    }
+
+    fn seek(&mut self, target: Duration) {
+        let selected = self.sel;
+        self.playback
+            .as_mut()
+            .unwrap()
+            .seek(target, &mut self.imported);
+        self.playback_frame = None;
+        self.sync_wall();
+        // Preserve surviving identities. Only the manual selection can
+        // fall back to a nearby slot. Pins wait for their exact identity.
+        if self.sel.is_none() && self.arrived > 0 {
+            self.sel = selected.map(|i| i.min(self.arrived - 1));
+        }
+        if self
+            .wall_anchor
+            .as_ref()
+            .is_some_and(|(id, _)| self.wall_slot(id).is_none())
+        {
+            self.wall_anchor = None;
+        }
+        if let Some(mut saved) = self.other_wall.take() {
+            if saved
+                .anchor
+                .as_ref()
+                .is_some_and(|(id, _)| self.slot_in_wall(id, !self.in_context).is_none())
+            {
+                saved.anchor = None;
+                saved.scroll = 0;
+            }
+            if saved
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.slot_in_wall(id, !self.in_context).is_none())
+            {
+                saved.selected = None;
+            }
+            self.other_wall = Some(saved);
+        }
+        self.hits.blocks.clear();
+        self.hits.file_links.clear();
+        self.hits.text_areas.clear();
+        self.reveal_mapped = false;
+        self.flow = Flow::default();
+        let body = self.hits.wall;
+        self.refresh_layout(body.width);
+        self.clamp_scroll(self.wall_window_h(body.height));
+        if self.in_context {
+            self.left = self.left_column();
+        }
+        if self.context.rows.is_empty() {
+            self.left = 0;
+            self.context_panned = false;
+        }
+    }
+
     fn advance_playback(&mut self, now: Instant) -> bool {
+        if self.timeline_drag.is_some() {
+            return false;
+        }
         if self
             .playback
             .as_mut()
@@ -543,6 +624,7 @@ impl App {
             session,
             imported,
             playback: None,
+            timeline_drag: None,
             ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
             live_id: None,
@@ -684,9 +766,13 @@ impl App {
     }
 
     fn wall_slot(&self, id: &DetailId) -> Option<usize> {
+        self.slot_in_wall(id, self.in_context)
+    }
+
+    fn slot_in_wall(&self, id: &DetailId, context: bool) -> Option<usize> {
         match id {
             DetailId::Input { round, source } => self.context.slot(round, Some(*source)),
-            DetailId::Imported(id) if self.in_context => self.context.slot(id, None),
+            DetailId::Imported(id) if context => self.context.slot(id, None),
             DetailId::Imported(id) => self.wall_ids.iter().position(|x| x == id),
             DetailId::Demo(_) => None,
         }
@@ -1161,6 +1247,9 @@ impl App {
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
+        if self.timeline_drag.is_some() {
+            return None;
+        }
         if let Some(player) = &self.playback {
             let now = Instant::now();
             let next = player.wakeup(now)?;
@@ -2325,7 +2414,7 @@ impl App {
     }
 
     fn move_sel(&mut self, dir: i8, viewport_h: u16) {
-        if self.in_context && self.arrived == 0 {
+        if self.arrived == 0 && self.snapshot().is_some() {
             return;
         }
         let Some(cur) = self.sel else {
@@ -2344,7 +2433,7 @@ impl App {
     }
 
     fn move_sel_linear(&mut self, dir: i8, viewport_h: u16) {
-        if self.in_context && self.arrived == 0 {
+        if self.arrived == 0 && self.snapshot().is_some() {
             return;
         }
         let Some(cur) = self.sel else {
@@ -2471,6 +2560,23 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
+        if let Some(mut drag) = self.timeline_drag.take() {
+            match m.kind {
+                // A new press can also end a drag if the release was lost.
+                MouseEventKind::Down(_) => self.seek(drag.target),
+                MouseEventKind::Up(MouseButton::Left) => {
+                    drag.update(m.column);
+                    self.seek(drag.target);
+                }
+                _ => {
+                    if m.kind == MouseEventKind::Drag(MouseButton::Left) {
+                        drag.update(m.column);
+                    }
+                    self.timeline_drag = Some(drag);
+                }
+            }
+            return;
+        }
         if matches!(
             m.kind,
             MouseEventKind::Down(_) | MouseEventKind::Up(MouseButton::Middle)
@@ -2646,6 +2752,18 @@ impl App {
             }
             self.tab_menu = None;
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                return;
+            }
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some(track) = self.hits.timeline_track.filter(|r| r.contains(point)) {
+                let mut drag = TimelineDrag {
+                    track,
+                    total: self.playback.as_ref().unwrap().total().unwrap().0,
+                    target: Duration::ZERO,
+                };
+                drag.update(m.column);
+                self.timeline_drag = Some(drag);
                 return;
             }
         }

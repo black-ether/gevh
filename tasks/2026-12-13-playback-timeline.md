@@ -14,8 +14,12 @@ Started: 2026-12-13T20:43:59+08:00
 - [x] G1 — Full-width recorded-only timeline, controls, clocks, collapse and Display preferences
   - Where: `src/ui.rs`, `src/app.rs`, `src/session/playback.rs` and `MAP.md`.
   - Evidence: All 18 playback tests including the private run passed. Tests cover both icon sets, split panes, widths 40–120, 40×12, red head, speed and reset, preference round-trip, Settings and continued playback while collapsed.
-- [ ] G2 — Bidirectional time seeking from all transport states, bounded preview and playback resumption
-- [ ] G2 — Equivalent ingestion, stable walls and Detail, no future evidence or stale reveals
+- [x] G2 — Bidirectional time seeking from all transport states, bounded preview and playback resumption
+  - Where: `TimelineDrag` and mouse routing in `src/app.rs`, `draw_timeline` in `src/ui.rs`, `Playback::seek` and `deliver` in `src/session/playback.rs`.
+  - Evidence: Clock, track and prefix tests cover clicks, both drag directions, release off the row, all states, ties, missing and reversed times, zero, milliseconds, the unterminated tail and EOF.
+- [x] G2 — Equivalent ingestion, stable walls and Detail, no future evidence or stale reveals
+  - Where: `App::seek`, selection movement, `Playback::age` and existing `sync_wall` in the same files.
+  - Evidence: Six fixtures matched independent incremental ingestion. Focused tests compare rendered Execution and Context cells in both profiles, pinned inputs and activities, Live targets, progress and reveal behavior. The empty Execution navigation test failed before the guard and passed afterward. All 26 initial playback checks passed including private runs, then 16 ordinary app playback tests passed with the extra cell comparison.
 - [ ] G3 — Fixture and private latency, rendered examples, terminal and shell checks
 - [ ] G3 — Update plan, map and playback guide, run formatting, strict Clippy and a clean suite
 - [ ] Manual visual acceptance by the user

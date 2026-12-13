@@ -37,6 +37,7 @@ pub(crate) struct Playback {
     records: Vec<Record>,
     reader: Option<Ingestor>,
     cursor: usize,
+    revealed_through: usize,
     speed: usize,
     last: Option<Instant>,
     elapsed: Duration,
@@ -111,6 +112,7 @@ impl Playback {
             records,
             reader: None,
             cursor,
+            revealed_through: cursor,
             speed: NORMAL,
             last: None,
             elapsed: at,
@@ -166,12 +168,7 @@ impl Playback {
     ) {
         use PlaybackAction::*;
         if self.restarting(action) {
-            let mut reader = Ingestor::at_path(&self.adapter, self.path.clone()).unwrap();
-            reader.sidecars = Some(self.sidecars.clone());
-            self.reader = Some(reader);
-            *finalized = None;
-            self.cursor = 0;
-            self.elapsed = Duration::ZERO;
+            self.rewind(finalized);
         }
         match action {
             Toggle => self.last = (!self.playing()).then_some(now),
@@ -181,7 +178,37 @@ impl Playback {
         }
     }
 
+    fn rewind(&mut self, finalized: &mut Option<Session>) {
+        let mut reader = Ingestor::at_path(&self.adapter, self.path.clone()).unwrap();
+        reader.sidecars = Some(self.sidecars.clone());
+        self.reader = Some(reader);
+        *finalized = None;
+        self.cursor = 0;
+        self.revealed_through = 0;
+        self.elapsed = Duration::ZERO;
+    }
+
+    /// Commit the complete due prefix, including ties. An open reader can
+    /// continue from its byte offset unless the destination precedes it.
+    pub fn seek(&mut self, target: Duration, finalized: &mut Option<Session>) {
+        let at = target.min(self.total().unwrap().0);
+        let due = self.records.partition_point(|r| r.at <= at);
+        if due < self.cursor {
+            self.rewind(finalized);
+        }
+        self.elapsed = at;
+        self.deliver(due, finalized);
+        self.revealed_through = due;
+        // Discard wall time spent previewing and rebuilding the prefix.
+        if self.playing() {
+            self.last = Some(Instant::now());
+        }
+    }
+
     pub fn age(&self, line: usize) -> Option<Duration> {
+        if line <= self.revealed_through {
+            return None;
+        }
         self.reader.as_ref()?;
         let record = self.records.get(line.checked_sub(1)?)?;
         self.elapsed.checked_sub(record.at)
@@ -210,22 +237,33 @@ impl Playback {
         self.last = Some(now);
         // Bound work even for long equal-time runs. A zero wakeup polls for
         // input between batches without moving later observation deadlines.
-        let first = self.cursor;
-        let start = first.checked_sub(1).map_or(0, |i| self.records[i].end);
-        let mut end = start;
-        for record in self.records[first..].iter().take(64) {
+        let start = self.offset();
+        let mut due = self.cursor;
+        for record in self.records[self.cursor..].iter().take(64) {
             if record.at > self.elapsed {
                 break;
             }
-            self.cursor += 1;
-            end = record.end;
-            if end - start >= 256 * 1024 {
+            due += 1;
+            if record.end - start >= 256 * 1024 {
                 break;
             }
         }
-        if first == self.cursor {
+        self.deliver(due, finalized)
+    }
+
+    fn offset(&self) -> usize {
+        self.cursor
+            .checked_sub(1)
+            .map_or(0, |i| self.records[i].end)
+    }
+
+    fn deliver(&mut self, due: usize, finalized: &mut Option<Session>) -> bool {
+        if due == self.cursor {
             return false;
         }
+        let start = self.offset();
+        self.cursor = due;
+        let end = self.offset();
         self.reader.as_mut().unwrap().push(&self.bytes[start..end]);
         if self.cursor == self.records.len() {
             *finalized = Some(self.reader.take().unwrap().finish());

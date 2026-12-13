@@ -2276,7 +2276,7 @@ fn draw_timeline(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     let palette = app.theme.palette();
     let arrow = timeline_toggle(f, app, area, hits);
     let (total, adjusted) = player.total().unwrap();
-    let now = player.elapsed();
+    let now = app.timeline_preview().unwrap_or_else(|| player.elapsed());
     let current = timeline_clock(now, player.approximate(now));
     let end = timeline_clock(total, adjusted);
     // Reserve both approximation marks even when the first gap is still ahead.

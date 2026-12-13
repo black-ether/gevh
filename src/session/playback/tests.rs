@@ -327,3 +327,80 @@ fn response_timing_waits_for_native_endpoints_at_every_speed() {
         );
     }
 }
+
+#[test]
+fn seeks_include_ties_fallbacks_and_the_unterminated_tail() {
+    let reader = || Ingestor::new("codex", Path::new("tests/fixtures/window.jsonl")).unwrap();
+    let mut bytes = b"{\"ts\":100}\n".repeat(90);
+    bytes.extend(b"{\"ts\":101}\n{\"ts\":100}\n{}\n{\"ts\":104}\n{\"ts\":105}");
+    let (mut p, s) = Playback::prepare("codex", reader(), bytes);
+    let mut s = Some(s);
+    for (ms, count) in [
+        (0, 90),
+        (1, 91),
+        (250, 91),
+        (251, 92),
+        (501, 93),
+        (751, 94),
+        (752, 95),
+        (0, 90),
+    ] {
+        p.seek(Duration::from_millis(ms), &mut s);
+        assert_eq!(p.cursor, count);
+        assert_eq!(p.approximate(p.elapsed()), ms > 1);
+        assert_eq!(s.is_some(), count == 95);
+        assert_eq!(p.open().or(s.as_ref()).unwrap().raw_records.len(), count);
+    }
+    let (mut p, s) = Playback::prepare("codex", reader(), b"{\"ts\":100}\n".repeat(90));
+    let mut s = Some(s);
+    start(&mut p, &mut s, Instant::now());
+    assert_eq!(p.cursor, 64);
+    p.seek(Duration::ZERO, &mut s);
+    assert!(!p.playing());
+    assert_eq!(s.unwrap().raw_records.len(), 90);
+}
+
+#[test]
+fn seeking_matches_incremental_ingestion_in_both_directions() {
+    for (adapter, name) in [
+        ("codex", "codex.jsonl"),
+        ("codex", "context-window.jsonl"),
+        ("codex", "window.jsonl"),
+        ("gev", "gev/direct/events.jsonl"),
+        ("gev", "gev/need/events.jsonl"),
+        ("gev", "broken.jsonl"),
+    ] {
+        let path = Path::new("tests/fixtures").join(name);
+        let (mut p, s) = Playback::load(adapter, &path).unwrap();
+        let mut s = Some(s);
+        let last = p.records.len() - 1;
+        for index in [0, last / 2, last / 4, last, 1, last * 3 / 4, 0, last] {
+            let at = p.records[index].at;
+            p.seek(at, &mut s);
+            let mut reference = Ingestor::new(adapter, &path).unwrap();
+            let mut start = 0;
+            for r in p.records.iter().take_while(|r| r.at <= at) {
+                reference.push(&p.bytes[start..r.end]);
+                start = r.end;
+            }
+            let finished;
+            let expected = if start == p.bytes.len() {
+                finished = reference.finish();
+                &finished
+            } else {
+                reference.snapshot()
+            };
+            let actual = p.open().or(s.as_ref()).unwrap();
+            assert_eq!(s.is_some(), start == p.bytes.len());
+            assert_eq!(actual.raw_records, expected.raw_records);
+            assert_eq!(actual.content, expected.content);
+            assert!(
+                serde_json::to_vec(actual).unwrap() == serde_json::to_vec(expected).unwrap(),
+                "{name} {index}"
+            );
+            for (a, b) in actual.semantic().zip(expected.semantic()) {
+                assert_eq!(a.duration(), b.duration());
+            }
+        }
+    }
+}
