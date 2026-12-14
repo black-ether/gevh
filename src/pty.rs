@@ -119,8 +119,30 @@ pub struct PtyTab {
     rx: Receiver<()>,
     /// Last size we resized the pty to, so we only call `resize` when it actually changed.
     size: (u16, u16),
+    /// The last mouse event, captured only when wheel diagnostics are enabled.
+    pub(crate) last_mouse: Option<MouseTrace>,
     /// Set when the child exits, so the tab can say so instead of looking frozen.
     pub exit: Option<String>,
+}
+
+/// Child-side facts about one mouse event, filled only when `GEVH_WHEEL_LOG` is set.
+#[derive(Clone)]
+pub(crate) struct MouseTrace {
+    /// Last size requested from the PTY (columns, rows).
+    pub(crate) pty: (u16, u16),
+    /// The emulator's own screen size, which the renderer draws.
+    pub(crate) screen: (u16, u16),
+    /// Host scrollback currently available.
+    pub(crate) history: u16,
+    /// Host scrollback offset before and after the event.
+    pub(crate) offset: (u16, u16),
+    pub(crate) tracking: &'static str,
+    pub(crate) encoding: &'static str,
+    pub(crate) alternate: bool,
+    pub(crate) alternate_scroll: bool,
+    /// `child-report`, `alternate-scroll`, `host-history` or `host-history-gutter`.
+    pub(crate) policy: &'static str,
+    pub(crate) report: Vec<u8>,
 }
 
 impl PtyTab {
@@ -234,6 +256,7 @@ impl PtyTab {
             child,
             rx,
             size: (size.cols, size.rows),
+            last_mouse: None,
             exit: None,
         })
     }
@@ -303,6 +326,28 @@ impl PtyTab {
         if let Ok(mut parser) = self.parser.lock() {
             let screen = parser.screen_mut();
             screen.set_scrollback(screen.scrollback().saturating_add_signed(rows));
+        }
+    }
+
+    /// `(scrollback offset, available history)` for the host viewport.
+    pub(crate) fn host_offsets(&self) -> (u16, u16) {
+        match self.parser.lock() {
+            Ok(parser) => {
+                let screen = parser.screen();
+                (screen.scrollback() as u16, screen.scrollback_len() as u16)
+            }
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// `(rows, cols)` of the emulator screen, which may briefly differ from the PTY after resize.
+    pub(crate) fn screen_size(&self) -> (u16, u16) {
+        match self.parser.lock() {
+            Ok(parser) => {
+                let (rows, cols) = parser.screen().size();
+                (cols.get(), rows.get())
+            }
+            Err(_) => (0, 0),
         }
     }
 

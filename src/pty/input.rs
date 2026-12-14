@@ -1,5 +1,5 @@
 //! Input is negotiated on the reader thread. Never use a rendered frame for modes.
-use super::{PtyTab, TerminalReplies};
+use super::{MouseTrace, PtyTab, TerminalReplies};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseButton, MouseEventKind as Mouse,
 };
@@ -118,16 +118,45 @@ impl PtyTab {
     pub(crate) fn paste(&mut self, text: &str) {
         self.write(&self.modes().paste(text));
     }
+    /// Records the child-side facts of one event, for `GEVH_WHEEL_LOG` only.
+    fn capture(
+        &self,
+        modes: Modes,
+        policy: &'static str,
+        report: Vec<u8>,
+        before: u16,
+    ) -> MouseTrace {
+        let (offset, history) = self.host_offsets();
+        MouseTrace {
+            pty: self.size,
+            screen: self.screen_size(),
+            history,
+            offset: (before, offset),
+            tracking: tracking_name(modes.tracking),
+            encoding: encoding_name(modes.encoding),
+            alternate: modes.alternate,
+            alternate_scroll: modes.alternate_scroll,
+            policy,
+            report,
+        }
+    }
     pub(crate) fn history_wheel(&mut self, event: Mouse) {
+        let diag = crate::wheel_diag::enabled();
+        let before = if diag { self.host_offsets().0 } else { 0 };
         match event {
             Mouse::ScrollUp => self.scroll(3),
             Mouse::ScrollDown => self.scroll(-3),
             _ => {}
         }
+        if diag {
+            self.last_mouse = Some(self.capture(self.modes(), "host-history", Vec::new(), before));
+        }
     }
 
     /// True if this event belongs to the terminal, including host scrollback.
     pub(crate) fn mouse(&mut self, event: Mouse, mods: KeyModifiers, x: u16, y: u16) -> bool {
+        let diag = crate::wheel_diag::enabled();
+        let before = if diag { self.host_offsets().0 } else { 0 };
         let modes = if self.exit.is_some() {
             Modes::default()
         } else {
@@ -136,6 +165,12 @@ impl PtyTab {
         if let Some(bytes) =
             modes.mouse(event, mods, x.min(self.size.0 - 1), y.min(self.size.1 - 1))
         {
+            let policy = if modes.tracking == Tracking::None {
+                "alternate-scroll"
+            } else {
+                "child-report"
+            };
+            let report = bytes.clone();
             // Passive motion can cross a viewport scrolled with the host gutter.
             // Report it without returning the reader to the live prompt.
             if event == Mouse::Moved {
@@ -143,16 +178,40 @@ impl PtyTab {
             } else {
                 self.write(&bytes);
             }
+            if diag {
+                self.last_mouse = Some(self.capture(modes, policy, report, before));
+            }
             return true;
         }
         // Never turn an unrepresentable mouse coordinate into a host wheel action.
         if matches!(event, Mouse::ScrollUp | Mouse::ScrollDown) {
             if modes.tracking == Tracking::None {
+                // Records its own trace when diagnostics are on.
                 self.history_wheel(event);
+            } else if diag {
+                self.last_mouse = Some(self.capture(modes, "ignored", Vec::new(), before));
             }
             return true;
         }
         false
+    }
+}
+
+fn tracking_name(mode: Tracking) -> &'static str {
+    match mode {
+        Tracking::None => "none",
+        Tracking::Press => "press",
+        Tracking::PressRelease => "press-release",
+        Tracking::ButtonMotion => "button-motion",
+        Tracking::AnyMotion => "any-motion",
+    }
+}
+
+fn encoding_name(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::Default => "default",
+        Encoding::Utf8 => "utf8",
+        Encoding::Sgr => "sgr",
     }
 }
 /// Turns a crossterm key into the bytes a terminal would send. This is the part that makes a real

@@ -18,6 +18,7 @@ use crate::layout::Size;
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.playback_frame = None;
     let area = frame.area();
+    app.frame_area = Some(area);
     let palette = app.theme.palette();
     frame
         .buffer_mut()

@@ -51,3 +51,32 @@ finally:
     for h, mode in old: k.SetConsoleMode(h, mode)
 '
 ```
+
+### Physical wheel diagnostics (opt-in)
+
+The `gevh` binary writes one JSON line per vertical wheel event when `GEVH_WHEEL_LOG` names a file. Nothing is drawn on screen, the shell is unchanged, and no keyboard input, conversation text or environment values are recorded. Each line carries the sequence number and timestamps, direction, the raw Crossterm cell, the outer terminal size and pixel size, the last drawn frame, keyboard focus and every pane body, the resolved pane and content rectangles, the pane-relative cell, the child's PTY and emulator sizes, its mouse tracking mode and encoding, the routing policy, the exact bytes written to the child, and the host scroll offset before and after. The first line describes the frame and panes at that moment.
+
+```
+$env:GEVH_WHEEL_LOG = "$env:TEMP\gevh-wheel-1.jsonl"
+& C:\Users\ncode\scripts\gevh\target\release\gevh.exe
+```
+
+Delete an old log before a run: the file is appended to. If `gevh` is started without the variable, nothing is written.
+
+#### 3 x 3 physical test
+
+Use one log file per scenario (`-1` … `-5`). Maximize the window, leave it alone during a scenario, and do not move the pointer between the up and down passes at one point.
+
+1. Divide the pane's content (inside the border, below the tab row) into thirds. The nine points are left/center/right crossed with top/middle/bottom.
+2. At each point: 4 wheel notches up, pause, 4 notches down. Record one of `scrolls`, `partial` or `nothing`, and whether the first notch already moves it. Rough first-notch behaviour matters more than the total distance.
+3. Send the log files back together with the table. Gevh's raw coordinates for each point, the resolved pane and the policy are in the log; that is enough to tell whether events never arrived, arrived with wrong coordinates, were routed elsewhere, or reached the child and were ignored.
+
+Scenarios:
+
+1. Codex directly in Windows Terminal, no gevh: `codex resume`, pick an existing long transcript, do not submit a prompt. Record behaviour only; no log. This is the control.
+2. Codex in a single gevh pane: Ctrl+R for a shell, `codex resume`, same nine points.
+3. Codex in the upper pane of a split (Alt+L then Alt+J) with a shell below; then the same nine points over the shell pane. Note the keyboard focus for each pane.
+4. An ordinary shell with history: `1..300` in PowerShell, then the nine points over its content.
+5. The Session and Detail panes of the demo workspace: the nine points over each, wheel only.
+
+Codex's composer (the input box at the bottom of its pane) ignores the wheel by design, and an empty chat area may too. Judge the bottom third on the transcript rows above the composer and note the composer's position separately; do not count it as a failure. Dividers, borders, tab rows and the reserved right-hand gutter column are chrome and may legitimately scroll host history or nothing.

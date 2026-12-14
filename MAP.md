@@ -36,6 +36,8 @@ One standalone Rust package, `gevh`, with a shared library, three binaries, and 
 
 `src/pty/input.rs` — PtyTab reads the current parser modes, encodes keys, paste and mouse reports and decides whether a wheel event needs host scrollback. App captures gestures by pane, shell and button, clamps them to visible content and reserves Shift+left drag for selection.
 
+`src/wheel_diag.rs` — opt-in physical wheel diagnostics. Only when `GEVH_WHEEL_LOG` names a file, `App::handle_mouse` appends one JSON line per vertical wheel with the raw Crossterm cell, the outer terminal and last frame, focus and pane rectangles, the resolved pane and content rectangle, the pane-relative cell, the child's PTY and emulator sizes, tracking mode and encoding, the routing policy, the exact forwarded bytes and the host scroll offset before and after. Written outside the rendered interface; no keyboard or conversation data. Inert without the variable.
+
 `src/shell.rs` — launching-shell detection through parent processes, installed-shell discovery, labels, and fallback executable selection. PTY creation uses this module; Bash starts in interactive login mode.
 
 `src/answer.rs` — Markdown (`pulldown-cmark`) and static HTML to styled terminal lines. Attributes remain inert: model-output links/resources are not opened or executed.

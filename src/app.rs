@@ -416,6 +416,10 @@ pub struct App {
     /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
     /// kitty, iTerm2, WezTerm) make the link ctrl/cmd-clickable. Off with `--no-osc8`.
     pub osc8: bool,
+    /// The last drawn frame area, for wheel diagnostics only.
+    pub(crate) frame_area: Option<Rect>,
+    /// A wheel event currently being recorded for `GEVH_WHEEL_LOG`.
+    pub(crate) pending_wheel: Option<crate::wheel_diag::Pending>,
 }
 
 impl Default for App {
@@ -651,6 +655,8 @@ impl App {
             prompt: PromptInput::default(),
             latest_question: None,
             session_started: false,
+            frame_area: None,
+            pending_wheel: None,
         };
         if app.imported.is_some() {
             app.follow = false;
@@ -2578,7 +2584,27 @@ impl App {
             .is_some_and(|tab| tab.mouse(m.kind, m.modifiers, x, y))
     }
 
+    /// Routes one mouse event. Physical wheel diagnostics are captured before the event is
+    /// dispatched, so a log line also exists for wheels that no pane accepted.
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
+        self.pending_wheel = crate::wheel_diag::begin(
+            &m,
+            &self.hits,
+            self.frame_area,
+            viewport_h,
+            self.layout.focus(),
+        );
+        self.route_mouse(m, viewport_h);
+        if let Some(pending) = self.pending_wheel.take() {
+            let trace = pending
+                .shell()
+                .and_then(|shell| self.shells.get(&shell))
+                .and_then(|tab| tab.last_mouse.as_ref());
+            crate::wheel_diag::emit(&pending, trace);
+        }
+    }
+
+    fn route_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.drag = None;
             self.shell_scroll_drag = None;
@@ -3047,6 +3073,7 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                crate::wheel_diag::arm(&mut self.pending_wheel);
                 let Some((id, kind, _)) = target else { return };
                 let rows = if m.kind == MouseEventKind::ScrollUp {
                     -3
@@ -3072,6 +3099,9 @@ impl App {
                     pane::Kind::Shell(shell) => {
                         if let Some(tab) = self.shells.get_mut(&shell) {
                             tab.history_wheel(m.kind);
+                            if let Some(trace) = tab.last_mouse.as_mut() {
+                                trace.policy = "host-history-gutter";
+                            }
                         }
                     }
                     pane::Kind::System => {}

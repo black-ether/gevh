@@ -14,6 +14,7 @@ mod selection;
 mod shell;
 mod shortcuts;
 mod ui;
+mod wheel_diag;
 
 pub use app::{pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage};
 pub use appearance::{preferences_path, save_preferences};
