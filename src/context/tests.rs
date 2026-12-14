@@ -99,7 +99,7 @@ fn origin_uses_observation_and_compaction_instead_of_text_identity() {
     );
     let mut app = App::from_session(s);
     app.toggle_wall();
-    app.sel = None;
+    app.view_mut().sel = None;
     let screen = render(&mut app, 80, 16);
     let fill = |i: usize| {
         let r = app.hits.blocks[i].1;
@@ -120,7 +120,7 @@ fn recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent(
     s.activities[0].round.as_mut().unwrap().inputs[0].evidence = session::Evidence::HashVerified;
     let mut app = App::from_session(s);
     app.toggle_wall();
-    app.sel = Some(6);
+    app.view_mut().sel = Some(6);
     app.open_prompt_workspace();
     let screen = render(&mut app, 120, 24);
     let r = app.hits.blocks[0].1;
@@ -131,7 +131,7 @@ fn recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent(
     );
     let text = screen.to_string();
     assert!(text.contains("Origin unknown") && text.contains("fixture data"));
-    app.sel = Some(7);
+    app.view_mut().sel = Some(7);
     let text = render(&mut app, 120, 24).to_string();
     assert!(
         text.contains("Round 02")
@@ -141,7 +141,7 @@ fn recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent(
     let mut app = App::from_session(load("window.jsonl"));
     app.toggle_wall();
     app.open_prompt_workspace();
-    app.sel = Some(2);
+    app.view_mut().sel = Some(2);
     let screen = render(&mut app, 128, 24);
     assert!(screen.to_string().contains("sample boundary unavailable"));
     assert_eq!(app.hits.blocks.len(), 3);
@@ -156,9 +156,9 @@ fn selection_scroll_follow_and_pin_are_independent() {
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::End);
     toggle(&mut app);
-    app.sel = Some(0); // Inspect the unowned additional_tools input.
+    app.view_mut().sel = Some(0); // Inspect the unowned additional_tools input.
     let screen = frame(&mut app);
-    assert!(app.in_context);
+    assert!(app.view().in_context);
     assert!(screen.to_string().contains("Content unavailable"));
     let first = app.hits.blocks[0].1;
     assert_eq!(screen.buffer()[(first.x + 1, first.y)].symbol(), "×");
@@ -190,7 +190,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
     let activity = app
         .snapshot()
         .unwrap()
-        .resolve(&app.wall_ids[app.sel.unwrap()])
+        .resolve(&app.wall_ids[app.view().sel.unwrap()])
         .unwrap();
     assert_eq!(activity.kind, Kind::Tool);
     assert!(activity
@@ -207,7 +207,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
     assert!(frame(&mut app).to_string().contains("Content ID"));
     click(&mut app, metadata);
     app.layout.set_focus(0);
-    app.sel = Some(app.context.rows[1].dot);
+    app.view_mut().sel = Some(app.context.rows[1].dot);
     let text = frame(&mut app).to_string();
     assert!(
         text.contains("22776 input")
@@ -215,26 +215,26 @@ fn selection_scroll_follow_and_pin_are_independent() {
             && text.contains("outbound envelope unavailable")
     );
     key(&mut app, KeyCode::Right);
-    assert_eq!(app.sel, Some(app.context.rows[2].start));
+    assert_eq!(app.view().sel, Some(app.context.rows[2].start));
     key(&mut app, KeyCode::Char('j'));
-    assert_eq!(app.sel, Some(app.context.rows[3].start));
-    app.sel = Some(app.context.rows[3].start + 1); // Source-backed developer message.
+    assert_eq!(app.view().sel, Some(app.context.rows[3].start));
+    app.view_mut().sel = Some(app.context.rows[3].start + 1); // Source-backed developer message.
     key(&mut app, KeyCode::PageDown);
     frame(&mut app);
-    let context = (app.sel, app.scroll);
+    let context = (app.view().sel, app.view().scroll);
     assert!(context.1 > 0);
     toggle(&mut app);
     frame(&mut app);
     toggle(&mut app);
     frame(&mut app);
-    assert_eq!(app.sel, context.0);
+    assert_eq!(app.view().sel, context.0);
     assert!(app
         .hits
         .blocks
         .iter()
-        .any(|(slot, _)| Some(*slot) == app.sel));
+        .any(|(slot, _)| Some(*slot) == app.view().sel));
     for size in Size::ALL {
-        app.size = size;
+        app.view_mut().size = size;
         render(&mut app, 48, 16);
         key(&mut app, KeyCode::End);
         let screen = render(&mut app, 48, 16);
@@ -243,7 +243,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
             "{:?} {:?} {} {}",
             app.kind(),
             size,
-            app.scroll,
+            app.view().scroll,
             screen
         );
         assert_eq!(
@@ -256,7 +256,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
             .blocks
             .iter()
             .all(|(_, r)| r.width == size.dims().0));
-        assert!(app.flow.blocks.windows(2).all(|b| b[1].y >= b[0].y));
+        assert!(app.view().flow.blocks.windows(2).all(|b| b[1].y >= b[0].y));
     }
 }
 
@@ -278,27 +278,27 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
             .unwrap()
     };
     let tool = slot(&app, 3);
-    app.sel = Some(slot(&app, 5)); // Same text as line two.
+    app.view_mut().sel = Some(slot(&app, 5)); // Same text as line two.
     app.toggle_wall();
-    assert_eq!(app.sel, Some(app.context.rows[1].start + 4));
+    assert_eq!(app.view().sel, Some(app.context.rows[1].start + 4));
     let result = app.context.rows[2].start + 3;
-    app.sel = Some(result);
+    app.view_mut().sel = Some(result);
     app.toggle_wall();
-    assert_eq!(app.sel, Some(tool));
+    assert_eq!(app.view().sel, Some(tool));
     app.toggle_wall();
-    assert_eq!(app.sel, Some(result));
+    assert_eq!(app.view().sel, Some(result));
     app.toggle_wall();
-    app.sel = Some(slot(&app, 2));
+    app.view_mut().sel = Some(slot(&app, 2));
     app.toggle_wall();
-    assert_eq!(app.sel, Some(app.context.rows[2].start + 1));
-    app.sel = Some(app.context.rows[3].start + 1); // Replacement copy.
+    assert_eq!(app.view().sel, Some(app.context.rows[2].start + 1));
+    app.view_mut().sel = Some(app.context.rows[3].start + 1); // Replacement copy.
     app.toggle_wall();
-    assert_eq!(app.sel, Some(slot(&app, 2)));
-    app.sel = Some(tool);
+    assert_eq!(app.view().sel, Some(slot(&app, 2)));
+    app.view_mut().sel = Some(tool);
     app.toggle_wall();
-    assert_eq!(app.sel, Some(app.context.rows[1].start + 2));
+    assert_eq!(app.view().sel, Some(app.context.rows[1].start + 2));
     app.toggle_wall();
-    assert_eq!(app.sel, Some(tool));
+    assert_eq!(app.view().sel, Some(tool));
 }
 
 #[test]
@@ -308,18 +308,18 @@ fn selection_reveals_same_round_in_both_viewports() {
         let last = app.context.rows.last().unwrap();
         let dot = last.dot;
         let execution = app.wall_ids.iter().position(|id| *id == last.id).unwrap();
-        app.sel = Some(execution);
+        app.view_mut().sel = Some(execution);
         for expected in [dot, execution] {
             app.toggle_wall();
             render(&mut app, 40, 14);
-            assert_eq!(app.sel, Some(expected));
+            assert_eq!(app.view().sel, Some(expected));
             assert!(
                 app.hits.blocks.iter().any(|(slot, _)| *slot == expected),
                 "{fixture} {expected} context={} left={} scroll={} {:?} {:?}",
-                app.in_context,
-                app.left,
-                app.scroll,
-                app.flow.block(expected),
+                app.view().in_context,
+                app.view().left,
+                app.view().scroll,
+                app.view().flow.block(expected),
                 app.hits.blocks.first()
             );
         }
@@ -346,7 +346,7 @@ fn empty_context_keeps_demo_untouched() {
     let screen = render(&mut app, 80, 16);
     key(&mut app, KeyCode::Right);
     assert!(screen.to_string().contains("No model rounds"));
-    assert_eq!(app.sel, None);
+    assert_eq!(app.view().sel, None);
     assert!(app.hits.blocks.is_empty());
 }
 
@@ -355,13 +355,13 @@ fn input_detail_keeps_call_arguments_and_results_separate() {
     let mut app = App::from_session(load("context-window.jsonl"));
     app.open_prompt_workspace();
     app.toggle_wall();
-    app.sel = Some(5);
+    app.view_mut().sel = Some(5);
     let screen = render(&mut app, 120, 24).to_string();
     assert!(
         screen.contains("read_file") && screen.contains("PLAN.md") && !screen.contains("Completed")
     );
     assert_eq!(app.hits.file_links.len(), 1);
-    app.sel = Some(6);
+    app.view_mut().sel = Some(6);
     let screen = render(&mut app, 120, 24).to_string();
     assert!(screen.contains("Completed") && !screen.contains("PLAN.md"));
     assert!(app.hits.file_links.is_empty());
@@ -387,7 +387,7 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
     let mut app = App::from_session(snapshot(4));
     app.open_prompt_workspace();
     app.toggle_wall();
-    app.sel = Some(2);
+    app.view_mut().sel = Some(2);
     render(&mut app, 90, 18);
     let (pane, button) = app.hits.detail_pin_buttons[0];
     click(&mut app, button);
@@ -397,7 +397,7 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
         app.imported = Some(snapshot(count));
         app.sync_wall();
         let screen = render(&mut app, 90, 18);
-        assert_eq!(app.sel, Some(3));
+        assert_eq!(app.view().sel, Some(3));
         assert_eq!(app.detail_input(pane).unwrap().item.line, 3);
         assert_eq!(app.details[&pane].pinned.as_ref(), Some(&pinned));
         assert!(screen.to_string().contains("Round 02 · input 2"));
@@ -415,40 +415,39 @@ fn every_unwrapped_slot_is_selectable_at_all_sizes() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.toggle_wall();
     for size in Size::ALL {
-        app.size = size;
-        app.sel = Some(0);
-        app.left = 0;
-        app.scroll = 0;
+        app.view_mut().size = size;
+        app.view_mut().sel = Some(0);
+        app.view_mut().left = 0;
+        app.view_mut().scroll = 0;
         render(&mut app, 40, 12);
-        let first = app.flow.blocks.as_ptr();
-        for i in 0..app.arrived {
+        let first = app.view().flow.blocks.as_ptr();
+        for i in 0..app.view().slots {
             if i != 0 {
                 key(&mut app, KeyCode::Right);
             }
-            assert_eq!(app.sel, Some(i));
-            let top = app.scroll_rows(app.hits.wall.height);
-            let b = app.flow.block(i).unwrap();
+            assert_eq!(app.view().sel, Some(i));
+            let top = app.view().scroll_rows(app.hits.wall.height);
+            let b = app.view().flow.block(i).unwrap();
             let column = b.x / size.stride();
-            assert!(
-                (app.left_column()..app.left_column() + usize::from(app.flow.per_row))
-                    .contains(&column)
-            );
+            assert!((app.view().left_column()
+                ..app.view().left_column() + usize::from(app.view().flow.per_row))
+                .contains(&column));
             assert!(
                 b.y >= top
                     && b.y + usize::from(size.tile_h()) <= top + usize::from(app.hits.wall.height)
             );
         }
         let screen = render(&mut app, 40, 12);
-        assert_eq!(first, app.flow.blocks.as_ptr());
+        assert_eq!(first, app.view().flow.blocks.as_ptr());
         let r = app.hits.blocks.last().unwrap().1;
         assert_eq!(
             screen.buffer()[(r.x + (r.width - 1) / 2, r.y)].symbol(),
             "●"
         );
-        app.sel = None;
+        app.view_mut().sel = None;
         click(&mut app, r);
-        assert_eq!(app.sel, Some(app.arrived - 1));
-        let before = app.scroll;
+        assert_eq!(app.view().sel, Some(app.view().slots - 1));
+        let before = app.view().scroll;
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::ScrollUp,
@@ -458,8 +457,8 @@ fn every_unwrapped_slot_is_selectable_at_all_sizes() {
             },
             5,
         );
-        assert!(app.scroll < before);
-        assert_eq!(app.sel, Some(app.arrived - 1));
+        assert!(app.view().scroll < before);
+        assert_eq!(app.view().sel, Some(app.view().slots - 1));
     }
 }
 
@@ -467,12 +466,12 @@ fn every_unwrapped_slot_is_selectable_at_all_sizes() {
 fn toolbar_cycle_and_preferences_are_mode_local() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.restore_appearance("theme=Forest\ncontext_size=invalid\n");
-    assert_eq!(app.size, Size::Small);
+    assert_eq!(app.view().size, Size::Small);
     for context in [false, true] {
-        assert_eq!(app.in_context, context);
+        assert_eq!(app.view().in_context, context);
         for size in [Size::Small, Size::Large, Size::Micro, Size::Compact] {
             let screen = render(&mut app, 40, 12);
-            assert_eq!(app.size, size);
+            assert_eq!(app.view().size, size);
             assert!(screen.to_string().contains(&size.label().replace('x', "×")));
             key(&mut app, KeyCode::Char('t'));
         }
@@ -486,7 +485,7 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
             .unwrap()
             .1;
         click(&mut app, rect);
-        assert_eq!(app.size, target);
+        assert_eq!(app.view().size, target);
         if !context {
             toggle(&mut app);
         }
@@ -497,9 +496,9 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
     let mut reopened = App::from_session(load("codex.jsonl"));
     reopened.restore_appearance(&prefs);
     assert_eq!(reopened.theme.label(), "Forest");
-    assert_eq!(reopened.size, Size::Compact);
+    assert_eq!(reopened.view().size, Size::Compact);
     reopened.toggle_wall();
-    assert_eq!(reopened.size, Size::Large);
+    assert_eq!(reopened.view().size, Size::Large);
 }
 
 #[test]
@@ -508,11 +507,11 @@ fn middle_drag_follows_both_axes_in_whole_tiles_and_releases_at_every_size() {
     use MouseEventKind::{Down, Drag, Up};
     let mut app = App::from_session(load("codex.jsonl"));
     app.toggle_wall();
-    app.sel = Some(0);
+    app.view_mut().sel = Some(0);
     for size in Size::ALL {
-        app.size = size;
-        app.left = 0;
-        app.scroll = 0;
+        app.view_mut().size = size;
+        app.view_mut().left = 0;
+        app.view_mut().scroll = 0;
         render(&mut app, 64, 24);
         let wall = app.hits.wall;
         let (x, y) = (wall.x + 30, wall.y + 13);
@@ -523,40 +522,43 @@ fn middle_drag_follows_both_axes_in_whole_tiles_and_releases_at_every_size() {
         for i in 1..=dx {
             mouse(&mut app, Drag(Middle), x - i, y);
         }
-        assert_eq!((app.left, app.scroll), (1, 0));
+        assert_eq!((app.view().left, app.view().scroll), (1, 0));
         let frame = render(&mut app, 64, 24);
         assert_eq!(app.hits.blocks[0].0, 1);
         assert_eq!(frame.buffer()[(wall.x + 1, wall.y)].symbol(), "1");
         for i in 1..=dy {
             mouse(&mut app, Drag(Middle), x - dx, y - i);
         }
-        assert_eq!((app.left, app.scroll), (1, pitch));
+        assert_eq!((app.view().left, app.view().scroll), (1, pitch));
         mouse(&mut app, Drag(Middle), x - 3 * dx, y - 3 * dy);
-        assert_eq!((app.left, app.scroll), (3, 3 * pitch));
+        assert_eq!((app.view().left, app.view().scroll), (3, 3 * pitch));
         mouse(&mut app, Drag(Middle), x - 2 * dx, y - 3 * dy);
-        assert_eq!((app.left, app.scroll), (2, 3 * pitch));
+        assert_eq!((app.view().left, app.view().scroll), (2, 3 * pitch));
         mouse(&mut app, Drag(Middle), x - 2 * dx, y - 2 * dy);
-        assert_eq!((app.left, app.scroll), (2, 2 * pitch));
+        assert_eq!((app.view().left, app.view().scroll), (2, 2 * pitch));
         mouse(&mut app, Drag(Middle), x + 5, y + 5);
-        assert_eq!((app.left, app.scroll), (0, 0));
+        assert_eq!((app.view().left, app.view().scroll), (0, 0));
         mouse(&mut app, Drag(Middle), x + 5 - dx, y + 5 - dy);
-        assert_eq!((app.left, app.scroll), (1, pitch));
+        assert_eq!((app.view().left, app.view().scroll), (1, pitch));
         mouse(&mut app, Up(Middle), 0, 0);
         mouse(&mut app, Drag(Middle), x, y);
-        assert_eq!((app.left, app.scroll), (1, pitch));
-        let right = app.flow.longest - usize::from(app.flow.per_row);
-        app.left = right - 1;
+        assert_eq!((app.view().left, app.view().scroll), (1, pitch));
+        let right = app.view().flow.longest - usize::from(app.view().flow.per_row);
+        app.view_mut().left = right - 1;
         key(&mut app, KeyCode::End);
         mouse(&mut app, Down(Middle), x, y);
         mouse(&mut app, Drag(Middle), 0, 0);
-        assert_eq!(app.left, right);
-        assert!(app.follow);
-        let bottom = app.max_scroll(wall.height);
+        assert_eq!(app.view().left, right);
+        assert!(app.view().follow);
+        let bottom = app.view().max_scroll(wall.height);
         mouse(&mut app, Drag(Middle), dx, dy);
         mouse(&mut app, Up(Middle), dx, dy);
-        assert_eq!((app.left, app.scroll), (right - 1, bottom - pitch));
-        assert!(!app.follow);
-        assert_eq!(app.sel, Some(0));
+        assert_eq!(
+            (app.view().left, app.view().scroll),
+            (right - 1, bottom - pitch)
+        );
+        assert!(!app.view().follow);
+        assert_eq!(app.view().sel, Some(0));
     }
 }
 
@@ -569,14 +571,17 @@ fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
     let shift = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT), 5);
     render(&mut app, 128, 26);
     let wall = app.hits.wall;
-    let selected = app.sel;
+    let selected = app.view().sel;
     mouse(&mut app, Down(Middle), wall.x + 12, wall.y + 5);
     mouse(&mut app, Drag(Middle), wall.x, wall.y);
     mouse(&mut app, Up(Middle), wall.x, wall.y);
     shift(&mut app, KeyCode::Right);
-    assert_eq!((app.sel, app.left, app.scroll), (selected, 0, 0));
+    assert_eq!(
+        (app.view().sel, app.view().left, app.view().scroll),
+        (selected, 0, 0)
+    );
     toggle(&mut app);
-    app.sel = Some(0);
+    app.view_mut().sel = Some(0);
     render(&mut app, 128, 26);
     let (detail, pin) = app.hits.detail_pin_buttons[0];
     click(&mut app, pin);
@@ -592,30 +597,36 @@ fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
     mouse(&mut app, Drag(Middle), wall.x, wall.y);
     mouse(&mut app, Up(Middle), area.x, area.y);
     shift(&mut app, KeyCode::Right);
-    assert_eq!((app.sel, app.left, app.scroll), (Some(0), 0, 0));
+    assert_eq!(
+        (app.view().sel, app.view().left, app.view().scroll),
+        (Some(0), 0, 0)
+    );
     mouse(&mut app, MouseEventKind::Moved, wall.x + 5, wall.y);
     assert_eq!(app.layout.focus(), detail);
     app.layout.set_focus(app.hits.wall_bodies[0].0);
     shift(&mut app, KeyCode::Right);
     shift(&mut app, KeyCode::Right);
     shift(&mut app, KeyCode::Left);
-    assert_eq!((app.sel, app.left), (Some(0), 3));
+    assert_eq!((app.view().sel, app.view().left), (Some(0), 3));
     // Resize before a new frame, while old hits still contain the selection.
     render(&mut app, 100, 18);
     key(&mut app, KeyCode::Left);
-    assert_eq!((app.sel, app.left), (Some(0), 3));
+    assert_eq!((app.view().sel, app.view().left), (Some(0), 3));
     key(&mut app, KeyCode::Right);
-    assert_eq!((app.sel, app.left), (Some(1), 1));
+    assert_eq!((app.view().sel, app.view().left), (Some(1), 1));
     render(&mut app, 100, 18);
     let wall = app.hits.wall;
     mouse(&mut app, Down(Middle), wall.x + 10, wall.y + 5);
     mouse(&mut app, Drag(Middle), wall.x, wall.y);
     mouse(&mut app, Up(Middle), wall.x, wall.y);
     let frame = render(&mut app, 100, 18);
-    assert_eq!((app.sel, app.left, app.scroll), (Some(1), 4, 5));
+    assert_eq!(
+        (app.view().sel, app.view().left, app.view().scroll),
+        (Some(1), 4, 5)
+    );
     assert!(frame.to_string().contains("Round 01"));
     key(&mut app, KeyCode::Char('j'));
-    assert_eq!((app.left, app.scroll), (1, 1));
+    assert_eq!((app.view().left, app.view().scroll), (1, 1));
     assert_eq!(app.details[&detail].pinned.as_ref(), Some(&pinned));
 }
 
@@ -624,10 +635,10 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.toggle_wall();
     for size in Size::ALL {
-        app.size = size;
-        app.left = 0;
-        app.sel = Some(0);
-        app.scroll = 0;
+        app.view_mut().size = size;
+        app.view_mut().left = 0;
+        app.view_mut().sel = Some(0);
+        app.view_mut().scroll = 0;
         render(&mut app, 40, 16);
         let wall = app.hits.wall;
         let pan = |app: &mut App, kind, modifiers| {
@@ -645,8 +656,8 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
             pan(&mut app, MouseEventKind::ScrollRight, KeyModifiers::NONE);
         }
         let frame = render(&mut app, 40, 16);
-        assert_eq!(app.left_column(), 12);
-        assert_eq!(app.sel, Some(0));
+        assert_eq!(app.view().left_column(), 12);
+        assert_eq!(app.view().sel, Some(0));
         assert!(frame.to_string().contains("01 ") && frame.to_string().contains("02 "));
         assert!(!app
             .hits
@@ -654,23 +665,23 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
             .iter()
             .any(|(i, _)| *i <= app.context.rows[0].dot));
         pan(&mut app, MouseEventKind::ScrollUp, KeyModifiers::SHIFT);
-        assert_eq!(app.left_column(), 9);
+        assert_eq!(app.view().left_column(), 9);
         render(&mut app, 50, 18);
         toggle(&mut app);
         render(&mut app, 50, 18);
-        assert_eq!(app.left_column(), 0);
+        assert_eq!(app.view().left_column(), 0);
         // Unmapped commands leave the saved Context pan and selection alone.
-        app.sel = app
+        app.view_mut().sel = app
             .wall_ids
             .iter()
             .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
-        assert!(app.sel.is_some());
+        assert!(app.view().sel.is_some());
         toggle(&mut app);
         render(&mut app, 40, 16);
-        assert_eq!(app.left_column(), 9);
+        assert_eq!(app.view().left_column(), 9);
         key(&mut app, KeyCode::Right);
-        assert_eq!(app.left_column(), 1);
-        assert_eq!(app.sel, Some(1));
+        assert_eq!(app.view().left_column(), 1);
+        assert_eq!(app.view().sel, Some(1));
         let frame = render(&mut app, 40, 16);
         let (i, r) = app.hits.blocks[0];
         assert_eq!((i, r.x), (1, wall.x + 3));
@@ -679,7 +690,7 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
             app.session_colors.execution_selection()
         );
         key(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.sel, Some(app.context.rows[1].start + 1));
+        assert_eq!(app.view().sel, Some(app.context.rows[1].start + 1));
     }
 }
 
@@ -692,9 +703,9 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
         if context {
             app.toggle_wall();
         }
-        app.sel = Some(1);
-        app.follow = false;
-        app.scroll = 0;
+        app.view_mut().sel = Some(1);
+        app.view_mut().follow = false;
+        app.view_mut().scroll = 0;
         render(&mut app, 128, 26);
         let panes = app.hits.pane_rects.clone();
         let (pane, button) = app.hits.detail_pin_buttons[0];
@@ -703,7 +714,7 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
         let pinned = app.details[&pane].pinned.clone().unwrap();
         let detail = panes.iter().find(|(id, _)| *id == pane).unwrap().1;
         for size in Size::ALL {
-            app.size = size;
+            app.view_mut().size = size;
             let screen = render(&mut app, 128, 26);
             assert_eq!(app.hits.pane_rects, panes);
             for y in detail.y + 2..detail.bottom() - 1 {
@@ -719,16 +730,16 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
                     assert_ne!(glyph, " ");
                 }
                 click(&mut app, Rect::new(r.right() - 1, r.bottom() - 1, 1, 1));
-                assert_eq!(app.sel, Some(i));
+                assert_eq!(app.view().sel, Some(i));
             }
             assert_eq!(app.details[&pane].pinned.as_ref(), Some(&pinned));
             app.layout.set_focus(0);
             key(&mut app, KeyCode::End);
             render(&mut app, 128, 26);
-            assert!(app.follow);
+            assert!(app.view().follow);
             assert_eq!(app.hits.wall_scroll, app.hits.wall_max_scroll);
             key(&mut app, KeyCode::Home);
-            app.sel = Some(1);
+            app.view_mut().sel = Some(1);
             render(&mut app, 128, 26);
         }
         click(&mut app, button);
@@ -746,7 +757,7 @@ fn round_numbers_expand_past_ninety_nine() {
     }
     let mut app = App::from_session(reader.finish());
     app.toggle_wall();
-    app.size = Size::Micro;
+    app.view_mut().size = Size::Micro;
     render(&mut app, 40, 12);
     key(&mut app, KeyCode::End);
     let frame = render(&mut app, 40, 12).to_string();
@@ -769,14 +780,14 @@ fn demo_emoji_zoom_keeps_shell_grid_and_fits_each_glyph() {
     let initial = dimensions(&app);
     let panes = app.hits.pane_rects.clone();
     for size in Size::ALL {
-        app.size = size;
+        app.view_mut().size = size;
         let screen = render(&mut app, 120, 24);
         assert_eq!(app.hits.pane_rects, panes);
         assert_eq!(dimensions(&app), initial);
         let mut fallback = false;
         for &(i, r) in &app.hits.blocks {
             let event = &app.session.events[i];
-            let symbol = app.tile_glyph(event);
+            let symbol = app.tile_glyph(app.view().size, event);
             let width = unicode_width::UnicodeWidthStr::width(symbol.as_str()) as u16;
             assert!((1..=r.width).contains(&width));
             assert_eq!(
@@ -824,7 +835,7 @@ fn references_use_recorded_inputs_and_latest_at_equal_lengths_after_compaction()
     let text = axis(&app, &frame);
     assert!(text.contains("↑0") && text.contains("↑27.8k"), "{text}");
     assert_eq!(text.matches('↑').count(), 2);
-    app.size = Size::Micro;
+    app.view_mut().size = Size::Micro;
     let frame = render(&mut app, 40, 12);
     let text = axis(&app, &frame);
     assert!(text.contains("↑0"), "{text}");
@@ -861,19 +872,19 @@ fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
         .collect::<Vec<_>>();
     endpoints.sort_unstable();
     assert!(endpoints.windows(2).all(|p| p[1] - p[0] >= 20));
-    app.sel = None;
+    app.view_mut().sel = None;
     for (size, theme) in Size::ALL
         .into_iter()
         .zip(["Slate", "Ocean", "Forest", "Plum"])
     {
         app.restore_appearance(&format!("theme={theme}"));
-        app.size = size;
+        app.view_mut().size = size;
         for &(n, usage) in &refs {
             let row = &app.context.rows[n];
             let dot = row.dot;
             let length = dot - row.start;
-            app.left = length.saturating_sub(6);
-            app.scroll = n * usize::from(size.pitch());
+            app.view_mut().left = length.saturating_sub(6);
+            app.view_mut().scroll = n * usize::from(size.pitch());
             let frame = render(&mut app, 64, 20);
             let text = axis(&app, &frame);
             let rect = app.hits.blocks.iter().find(|(i, _)| *i == dot).unwrap().1;
@@ -902,11 +913,11 @@ fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
     let dot = latest.dot;
     let endpoint = dot - latest.start;
     for size in Size::ALL {
-        app.size = size;
-        app.left = 0;
+        app.view_mut().size = size;
+        app.view_mut().left = 0;
         render(&mut app, 64, 20);
-        let first_hidden = endpoint - usize::from(app.flow.per_row);
-        app.left = first_hidden;
+        let first_hidden = endpoint - usize::from(app.view().flow.per_row);
+        app.view_mut().left = first_hidden;
         let frame = render(&mut app, 64, 20);
         let hidden = axis(&app, &frame);
         assert!(hidden.ends_with("57.4k →"), "{size:?} {hidden}");
@@ -923,7 +934,7 @@ fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
         app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT), 5);
         let frame = render(&mut app, 64, 20);
         assert!(axis(&app, &frame).ends_with("57.4k →"));
-        app.left = first_hidden;
+        app.view_mut().left = first_hidden;
         let frame = render(&mut app, 64 + size.stride() as u16, 22);
         assert!(axis(&app, &frame).contains("57.4k↑"));
         let frame = render(&mut app, 64, 20);
@@ -935,7 +946,7 @@ fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
 fn narrow_footer_gives_the_latest_count_precedence_over_the_legend() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.toggle_wall();
-    app.size = Size::Micro;
+    app.view_mut().size = Size::Micro;
     // Three panes leave just seven cells inside the first wall.
     for ratio in [0.5, 0.45] {
         let id = app.layout.split(0, crate::Dir::Horizontal, ratio).unwrap();
@@ -944,7 +955,7 @@ fn narrow_footer_gives_the_latest_count_precedence_over_the_legend() {
     let frame = render(&mut app, 40, 18);
     assert_eq!(app.hits.wall.width, 7);
     assert_eq!(axis(&app, &frame), "57.4k →");
-    app.left = app.flow.longest - usize::from(app.flow.per_row);
+    app.view_mut().left = app.view().flow.longest - usize::from(app.view().flow.per_row);
     let frame = render(&mut app, 40, 18);
     assert_eq!(axis(&app, &frame), " 57.4k↑");
 }
@@ -963,14 +974,14 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
     }
     let mut app = App::from_session(session);
     app.toggle_wall();
-    app.size = Size::Micro;
+    app.view_mut().size = Size::Micro;
     let frame = render(&mut app, 40, 12);
     let text = axis(&app, &frame);
     assert!(text.contains("↑0") && !text.contains('→'), "{text}");
-    app.left = 5;
+    app.view_mut().left = 5;
     let frame = render(&mut app, 40, 12);
     assert!(!axis(&app, &frame).contains('→')); // Latest is to the left.
-    app.left = 0;
+    app.view_mut().left = 0;
     let latest = app
         .imported
         .as_mut()
@@ -992,7 +1003,7 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
         text.contains("↑106.9k") && text.contains("↑58.6k") && !text.contains('→'),
         "{text}"
     );
-    app.size = Size::Compact;
+    app.view_mut().size = Size::Compact;
     let frame = render(&mut app, 60, 12);
     assert!(axis(&app, &frame).ends_with("106.9k →"));
     for r in app
@@ -1023,7 +1034,7 @@ fn crowded_labels_keep_the_latest_and_never_overprint() {
     }
     let mut app = App::from_session(session);
     app.toggle_wall();
-    app.size = Size::Micro;
+    app.view_mut().size = Size::Micro;
     let frame = render(&mut app, 40, 12);
     let text = axis(&app, &frame);
     assert_eq!(text.matches('↑').count(), 1);

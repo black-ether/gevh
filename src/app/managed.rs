@@ -194,10 +194,14 @@ impl App {
         self.session_started = false;
         self.clear_text_selection();
         self.arrived = 0;
-        self.sel = None;
-        self.scroll = 0;
-        self.wall_anchor = None;
-        self.flow = Default::default();
+        {
+            let view = self.views.primary_mut();
+            view.sel = None;
+            view.slots = 0;
+            view.scroll = 0;
+            view.wall_anchor = None;
+            view.flow = Default::default();
+        }
         for detail in self.details.values_mut() {
             detail.pinned = None;
             detail.viewport = Default::default();
@@ -652,7 +656,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             app.toggle_wall();
             assert_eq!(app.context.rows.len(), 1);
             assert_eq!(app.context.count, 3);
-            let selected = app.sel;
+            let selected = app.view().sel;
             let started = Instant::now();
             file.write_all(
                 log[split..]
@@ -666,7 +670,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 a.snapshot().unwrap().activities[0].records.len() == 2
             });
             eprintln!("result observed in {:?}", started.elapsed());
-            assert_eq!(app.sel, selected);
+            assert_eq!(app.view().sel, selected);
             assert_eq!(app.detail_id(detail), Some(first.clone()));
             assert_eq!(
                 app.snapshot()

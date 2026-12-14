@@ -672,10 +672,18 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(trunc(text, width)), area);
 }
 
-/// Draws the wall and records its scrollable content rectangle.
+/// Draws the wall of one Session view and records its scrollable content rectangle.
 ///
-/// Dots and bricks share the same layout and hit rectangles.
-fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRects) {
+/// Dots and bricks share the same layout and hit rectangles. `view_id` is resolved by
+/// the pane that owns this wall, so every number below (mode, size, selection, scroll,
+/// pan, geometry) comes from that view and from nothing else.
+fn draw_wall_area(
+    frame: &mut Frame,
+    app: &mut App,
+    view_id: crate::session_view::SessionViewId,
+    area: Rect,
+    hits: &mut HitRects,
+) {
     let palette = app.theme.palette();
     let bg = app
         .session_colors
@@ -687,36 +695,29 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
     }
     // Reserve one line inside Context only, keeping at least one tile visible.
     let mut area = area;
-    let axis = app.in_context && app.arrived > 0 && area.height > app.size.tile_h();
+    let (in_context, size) = {
+        let view = app.views.get(view_id);
+        (view.in_context, view.size)
+    };
+    let axis = in_context && app.slots(app.views.get(view_id)) > 0 && area.height > size.tile_h();
     if axis {
         area.height -= 1;
     }
-    let reflow = app.flow.size != app.size || !app.hits.wall_bodies.iter().any(|(_, r)| *r == area);
-    app.refresh_layout(area.width);
-    let window_h = app.wall_window_h(area.height);
-    // Keep a visible selection on screen through reflow, without undoing
-    // a manual pan away from it or disengaging Follow.
-    if std::mem::take(&mut app.reveal_mapped)
-        || (reflow
-            && !app.follow
-            && !(app.in_context && app.context_panned)
-            && app.hits.blocks.iter().any(|(i, _)| Some(*i) == app.sel))
-    {
-        app.ensure_visible(window_h);
-    }
-    let scroll = app.scroll_rows(window_h);
-    hits.wall_scroll = scroll;
-    hits.wall_max_scroll = app.max_scroll(window_h);
+    prepare_wall(app, view_id, area);
+    let view = app.views.get(view_id);
+    let window_h = view.wall_window_h(app.window_rows, area.height);
+    hits.wall_scroll = view.scroll_rows(window_h);
+    hits.wall_max_scroll = view.max_scroll(window_h);
     hits.wall = area;
 
-    let tile_h = app.size.tile_h();
+    let tile_h = view.size.tile_h();
     let now = app.clock_ms;
-    let sel = app.sel;
+    let sel = view.sel;
     let glyphs = app.glyphs;
     let current = app.current_running();
     let animate = app.animate;
     let buf = frame.buffer_mut();
-    if app.in_context && app.arrived == 0 {
+    if view.in_context && app.slots(view) == 0 {
         buf.set_stringn(
             area.x,
             area.y,
@@ -725,28 +726,28 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
             Style::new().fg(palette.muted),
         );
     }
-    let pitch = usize::from(app.size.pitch());
-    let left = app.left_column();
+    let pitch = usize::from(view.size.pitch());
+    let left = view.left_column();
     if axis {
         let ink = if is_light(bg) {
             palette.background
         } else {
             palette.border
         };
-        draw_input_references(buf, app, area, ink);
+        draw_input_references(buf, app, view, area, ink);
     }
-    let margin = app.flow.margin;
-    let first = scroll / pitch;
+    let margin = view.flow.margin;
+    let first = hits.wall_scroll / pitch;
     let height = usize::from(window_h).div_ceil(pitch);
     for n in first..first + height {
         let y = n * pitch;
-        let top = area.y + (y - scroll) as u16;
+        let top = area.y + (y - hits.wall_scroll) as u16;
         let bottom = top.saturating_add(tile_h).min(area.bottom());
-        let row = app.flow.visible(y, 1);
+        let row = view.flow.visible(y, 1);
         if row.is_empty() {
             break;
         }
-        if app.in_context {
+        if view.in_context {
             // Short rounds can be completely off screen. Keep their numbers.
             let digits = usize::from(margin.saturating_sub(1));
             let ink = if is_light(bg) {
@@ -762,13 +763,13 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                 Style::new().fg(ink),
             );
         }
-        for block in row.iter().skip(left).take(app.flow.per_row.into()) {
+        for block in row.iter().skip(left).take(view.flow.per_row.into()) {
             let ev_idx = block.ev;
-            let x = area.x + app.flow.screen_x(block, left).unwrap();
+            let x = area.x + view.flow.screen_x(block, left).unwrap();
             let vis = Rect::new(x, top, block.w, bottom - top);
             hits.blocks.push((ev_idx, vis));
             if let Some(session) = app.snapshot() {
-                let tile = if app.in_context {
+                let tile = if view.in_context {
                     let row = &app.context.rows[n];
                     let round = row.round(session);
                     if let Some(input) = app.context.input(session, ev_idx) {
@@ -795,24 +796,37 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                         }
                     }
                 } else {
-                    let view = session.semantic_activity(&app.wall_ids[ev_idx]).unwrap();
+                    // The geometry and the projection have the same length by
+                    // construction; a checked lookup keeps a stale pair harmless.
+                    let Some(id) = app.wall_ids.get(ev_idx) else {
+                        debug_assert!(false, "wall geometry outlived its projection");
+                        continue;
+                    };
+                    let Some(activity) = session.semantic_activity(id) else {
+                        debug_assert!(false, "projected activity is missing");
+                        continue;
+                    };
+                    let Some(&group) = app.wall_groups.get(ev_idx) else {
+                        debug_assert!(false, "wall geometry outlived its projection");
+                        continue;
+                    };
                     WallTile {
                         heat: (app.session_colors.profile
                             == crate::appearance::ColorProfile::Duration)
                             .then(|| {
                                 app.session_colors
                                     .thresholds
-                                    .color(crate::execution::heat_duration(&view))
+                                    .color(crate::execution::heat_duration(&activity))
                             }),
-                        group: Some(app.wall_groups[ev_idx]),
-                        brick: crate::execution::brick(&view.content),
+                        group: Some(group),
+                        brick: crate::execution::brick(&activity.content),
                         evidence: None,
-                        status: view.status.into(),
-                        expensive: matches!(&view.content, crate::session::semantic::Content::Model(m)
+                        status: activity.status.into(),
+                        expensive: matches!(&activity.content, crate::session::semantic::Content::Model(m)
                         if m.usage.as_ref().and_then(|u| u.total).is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS)),
                     }
                 };
-                draw_execution_tile(buf, app, &palette, vis, ev_idx, tile, bg);
+                draw_execution_tile(buf, app, view, &palette, vis, ev_idx, tile, bg);
                 continue;
             }
             let ev = &app.session.events[ev_idx];
@@ -823,11 +837,11 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                 vis,
                 sel == Some(ev_idx),
                 current == Some(ev_idx),
-                app.size,
+                view.size,
                 glyphs,
                 animate,
                 now,
-                &app.tile_glyph(ev),
+                &app.tile_glyph(view.size, ev),
                 ev.tokens > crate::data::EXPENSIVE_TOKENS,
                 palette.accent,
                 app.session_colors.selection.color(),
@@ -836,6 +850,35 @@ fn draw_wall_area(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut HitRe
                 app.brick_weight,
             );
         }
+    }
+}
+
+/// Lay the wall out at its final width and keep the selection on screen.
+///
+/// Geometry mutation happens here, before the paint pass reads the view: the renderer
+/// never edits a flow while it is indexing it.
+fn prepare_wall(app: &mut App, view_id: crate::session_view::SessionViewId, area: Rect) {
+    let reflow = {
+        let view = app.views.get(view_id);
+        view.flow.size != view.size || !app.hits.wall_bodies.iter().any(|(_, r)| *r == area)
+    };
+    app.refresh_layout(view_id, area.width);
+    let window_h = {
+        let view = app.views.get(view_id);
+        view.wall_window_h(app.window_rows, area.height)
+    };
+    let reveal_mapped = std::mem::take(&mut app.views.get_mut(view_id).reveal_mapped);
+    // Keep a visible selection on screen through reflow, without undoing
+    // a manual pan away from it or disengaging Follow.
+    let refollow = {
+        let view = app.views.get(view_id);
+        reflow
+            && !view.follow
+            && !(view.in_context && view.context_panned)
+            && app.hits.blocks.iter().any(|(i, _)| Some(*i) == view.sel)
+    };
+    if reveal_mapped || refollow {
+        app.views.get_mut(view_id).ensure_visible(window_h);
     }
 }
 
@@ -849,7 +892,13 @@ fn input_label(tokens: u64) -> String {
 
 /// The arrow, not the edge of the text, is directly below the inference dot.
 /// Try the other side of the arrow at edges and keep a cell between labels.
-fn draw_input_references(buf: &mut Buffer, app: &App, wall: Rect, ink: Color) {
+fn draw_input_references(
+    buf: &mut Buffer,
+    app: &App,
+    view: &crate::session_view::SessionView,
+    wall: Rect,
+    ink: Color,
+) {
     let width = usize::from(wall.width);
     let y = wall.bottom();
     let style = Style::new().fg(ink);
@@ -870,13 +919,14 @@ fn draw_input_references(buf: &mut Buffer, app: &App, wall: Rect, ink: Color) {
                 .iter()
                 .all(|&(start, end)| x > end || x + len < start)
     };
-    let left = app.left_column();
+    let left = view.left_column();
     for (priority, &(n, tokens)) in app.context.references.iter().enumerate() {
-        let dot = &app.flow.blocks[app.context.rows[n].dot];
-        let Some(x) = app.flow.screen_x(dot, left) else {
+        let dot = &view.flow.blocks[app.context.rows[n].dot];
+        let Some(x) = view.flow.screen_x(dot, left) else {
             // The first sample is the newest recorded input. Reserve its
             // right-edge label before fitting any secondary arrows.
-            if priority == 0 && dot.x / app.size.stride() >= left + usize::from(app.flow.per_row) {
+            if priority == 0 && dot.x / view.size.stride() >= left + usize::from(view.flow.per_row)
+            {
                 let label = input_label(tokens);
                 let gap = usize::from(width > label.len() + 1);
                 if let Some(start) = width.checked_sub(label.len() + gap + 1) {
@@ -926,9 +976,11 @@ struct WallTile {
     evidence: Option<crate::session::Evidence>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_execution_tile(
     buf: &mut Buffer,
     app: &App,
+    view: &crate::session_view::SessionView,
     palette: &Palette,
     rect: Rect,
     index: usize,
@@ -944,7 +996,7 @@ fn draw_execution_tile(
             |group| palette.interval(group, tone),
         )
     };
-    let selected = app.sel == Some(index);
+    let selected = view.sel == Some(index);
     let highlight = if tile.heat.is_some() {
         palette.duration_selection()
     } else {
@@ -1004,9 +1056,9 @@ fn draw_execution_tile(
     let glyph = match status {
         _ if tile.evidence == Some(Evidence::Unavailable) => "×".into(),
         Status::Failed | Status::Cancelled | Status::Incomplete => {
-            app.status_glyph(status, 0).into()
+            app.status_glyph(view.size, status, 0).into()
         }
-        _ => app.kind_glyph(kind, kind.glyph()),
+        _ => app.kind_glyph(view.size, kind, kind.glyph()),
     };
     let width = (glyph.width() as u16).min(rect.width);
     let x = rect.x + (rect.width - width) / 2;
@@ -1431,6 +1483,13 @@ fn draw_pane(
 
     use crate::app::pane::Kind;
     let kind = app.kind_in(id);
+    // The Session view this pane is showing. Both Session tab kinds resolve through
+    // the same rule; this stage has one view, so every pane shares it.
+    let session_tab = match kind {
+        Kind::SessionTab(tab) => Some(tab),
+        _ => None,
+    };
+    let view = app.view_id(id, session_tab);
     if inner.is_empty() {
         return;
     }
@@ -1516,7 +1575,8 @@ fn draw_pane(
         } else {
             palette.accent
         };
-        let (w, h, _) = app.size.dims();
+        let size = app.views.get(view).size;
+        let (w, h, _) = size.dims();
         let label = if room >= needed + 2 {
             format!("− {w}×{h} +")
         } else {
@@ -1526,10 +1586,7 @@ fn draw_pane(
         let start = inner.right() - width;
         f.buffer_mut()
             .set_stringn(start, y, label, width.into(), Style::new().fg(ink).bold());
-        for (x, size) in [
-            (start, app.size.smaller()),
-            (inner.right() - 1, app.size.larger()),
-        ] {
+        for (x, size) in [(start, size.smaller()), (inner.right() - 1, size.larger())] {
             if let Some(size) = size {
                 hits.size_buttons.push((id, Rect::new(x, y, 1, 1), size));
             } else {
@@ -1562,11 +1619,12 @@ fn draw_pane(
             } else {
                 palette.border
             });
+            let in_context = app.views.get(view).in_context;
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(left, if app.in_context { inactive } else { active }),
+                    Span::styled(left, if in_context { inactive } else { active }),
                     Span::styled(" / ", inactive),
-                    Span::styled(right, if app.in_context { active } else { inactive }),
+                    Span::styled(right, if in_context { active } else { inactive }),
                 ])),
                 button,
             );
@@ -1590,7 +1648,7 @@ fn draw_pane(
     match kind {
         Kind::Wall | Kind::SessionTab(_) => {
             let mut wall_hits = HitRects::default();
-            draw_wall_area(f, app, body, &mut wall_hits);
+            draw_wall_area(f, app, view, body, &mut wall_hits);
             hits.wall_bodies.push((id, wall_hits.wall));
             hits.blocks.extend(wall_hits.blocks);
             if focused || hits.wall.height == 0 {
@@ -1599,7 +1657,7 @@ fn draw_pane(
                 hits.wall_max_scroll = wall_hits.wall_max_scroll;
             }
         }
-        crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
+        crate::app::pane::Kind::Detail => draw_detail_tab(f, app, view, id, body, term_bg, hits),
         crate::app::pane::Kind::Answer => draw_answer(f, app, id, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
         crate::app::pane::Kind::Shell(shell_id) => {
@@ -1767,11 +1825,13 @@ fn draw_system(f: &mut Frame, app: &App, body: Rect, bg: Color, focused: bool) {
 fn draw_detail_tab(
     f: &mut Frame,
     app: &mut App,
+    session_view: crate::session_view::SessionViewId,
     pane: crate::bsp::PaneId,
     body: Rect,
     bg: Color,
     hits: &mut HitRects,
 ) {
+    let in_context = app.views.get(session_view).in_context;
     let pinned = app.prepare_detail(pane).pinned.is_some();
     let event_index = app.detail_event_index(pane);
     let palette = app.theme.palette();
@@ -1880,7 +1940,7 @@ fn draw_detail_tab(
             execution::title(view),
             Status::from(view.status),
             None,
-            execution::timing(view, app.in_context),
+            execution::timing(view, in_context),
             execution::target(&view.content),
         )
     } else {
@@ -2099,7 +2159,7 @@ fn draw_detail_tab(
                 app.reveal_rate,
             );
             pending = unfinished;
-            if app.in_context {
+            if in_context {
                 if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
                     let n = app.wall_groups[index] + 1;
                     let summary =
@@ -2117,7 +2177,7 @@ fn draw_detail_tab(
             if let Some(metrics) = body_timing {
                 lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
             }
-            if !app.in_context {
+            if !in_context {
                 let color = app
                     .session_colors
                     .thresholds
@@ -2428,8 +2488,15 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
             live.seconds
         ))
     } else {
-        app.snapshot()
-            .map(|_| format!("{}/{}", app.sel.map_or(0, |i| i + 1), app.arrived))
+        app.snapshot().map(|_| {
+            let focus = app.layout.focus();
+            let tab = match app.kind_in(focus) {
+                crate::app::pane::Kind::SessionTab(tab) => Some(tab),
+                _ => None,
+            };
+            let view = app.views.get(app.view_id(focus, tab));
+            format!("{}/{}", view.sel.map_or(0, |i| i + 1), app.slots(view))
+        })
     };
     let available = area
         .right()
@@ -2479,11 +2546,14 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
         let count = s.diagnostics.len();
         let free = area.right().saturating_sub(x);
-        let mode = if app.in_context {
-            "Context"
-        } else {
-            "Execution"
+        // The status text reports the Session wall the focused pane is showing.
+        let focus = app.layout.focus();
+        let tab = match app.kind_in(focus) {
+            crate::app::pane::Kind::SessionTab(tab) => Some(tab),
+            _ => None,
         };
+        let in_context = app.views.get(app.view_id(focus, tab)).in_context;
+        let mode = if in_context { "Context" } else { "Execution" };
         if app.managed.is_some() {
             f.render_widget(
                 Paragraph::new(position)
@@ -2639,12 +2709,12 @@ mod tests {
         for _ in 0..4 {
             app.theme = app.theme.next();
             for size in Size::ALL {
-                app.size = size;
-                app.sel = None;
+                app.view_mut().size = size;
+                app.view_mut().sel = None;
                 term.draw(|f| draw(f, &mut app)).unwrap();
                 let plain = term.backend().buffer().clone();
                 for index in [0, 1] {
-                    app.sel = Some(index);
+                    app.view_mut().sel = Some(index);
                     term.draw(|f| draw(f, &mut app)).unwrap();
                     let r = app.hits.blocks[index].1;
                     let pos = (r.x + (r.width - 1) / 2, r.y + (r.height - 1) / 2);
@@ -2695,9 +2765,9 @@ mod tests {
         app.open_prompt_workspace();
         let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
         for size in Size::ALL {
-            app.size = size;
+            app.view_mut().size = size;
             for (index, micro, mark) in [(0, "⊗", "✗"), (1, "⊘", "⊘")] {
-                app.sel = Some(index);
+                app.view_mut().sel = Some(index);
                 term.draw(|f| draw(f, &mut app)).unwrap();
                 let buf = term.backend().buffer();
                 let r = app.hits.blocks[index].1;
@@ -2816,7 +2886,7 @@ mod tests {
             reader.push(bytes.as_bytes());
             app.imported = Some(reader.finish());
             app.sync_wall();
-            app.sel = None;
+            app.view_mut().sel = None;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             let buf = terminal.backend().buffer();
             let cells: Vec<_> = app
@@ -2841,7 +2911,7 @@ mod tests {
             previous = cells;
         }
         for size in Size::ALL {
-            app.size = size;
+            app.view_mut().size = size;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             for (i, micro, suffix) in [(3, "⊗", "✗"), (4, "⊘", "⊘")] {
                 let r = app.hits.blocks[i].1;
@@ -2863,9 +2933,9 @@ mod tests {
             crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
                 .unwrap();
         let mut app = App::from_session(session);
-        app.sel = None;
+        app.view_mut().sel = None;
         let mut render = |width, scroll| {
-            app.scroll = scroll;
+            app.view_mut().scroll = scroll;
             let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             let buf = terminal.backend().buffer();
@@ -2899,7 +2969,7 @@ mod tests {
         app.restore_appearance("selection=Green\ninput=Lavender\n");
         for size in Size::ALL {
             let glyphs = Glyphs::Emoji;
-            app.size = size;
+            app.view_mut().size = size;
             app.glyphs = glyphs;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             let buf = terminal.backend().buffer();
@@ -2962,7 +3032,7 @@ mod tests {
             ),
             (4, "#5 Model inference  done", "response items unavailable"),
         ] {
-            app.sel = Some(i);
+            app.view_mut().sel = Some(i);
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             let screen = terminal.backend().to_string();
             assert!(screen.contains(title) && screen.contains(body), "{screen}");
@@ -2989,10 +3059,18 @@ mod tests {
         for width in [84, 36] {
             let mut terminal = Terminal::new(TestBackend::new(width, 25)).unwrap();
             let mut draw = |app: &mut App, index| {
-                app.sel = Some(index);
+                app.view_mut().sel = Some(index);
                 terminal
                     .draw(|f| {
-                        draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut HitRects::default())
+                        draw_detail_tab(
+                            f,
+                            app,
+                            app.view().id(),
+                            0,
+                            f.area(),
+                            Color::Black,
+                            &mut HitRects::default(),
+                        )
                     })
                     .unwrap();
                 let screen = terminal
@@ -3073,12 +3151,14 @@ mod tests {
         for width in [84, 36] {
             let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
             for (index, title) in [(1, "exec  Result recorded"), (2, "Shell command  failed")] {
-                app.sel = Some(index);
+                app.view_mut().sel = Some(index);
                 terminal
                     .draw(|f| {
+                        let view = app.view().id();
                         draw_detail_tab(
                             f,
                             &mut app,
+                            view,
                             0,
                             f.area(),
                             Color::Black,
@@ -3144,7 +3224,17 @@ mod tests {
         let mut render = |app: &mut App| {
             let mut hits = HitRects::default();
             terminal
-                .draw(|f| draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut hits))
+                .draw(|f| {
+                    draw_detail_tab(
+                        f,
+                        app,
+                        app.view().id(),
+                        0,
+                        f.area(),
+                        Color::Black,
+                        &mut hits,
+                    )
+                })
                 .unwrap();
             app.hits = hits;
             terminal
@@ -3174,7 +3264,7 @@ mod tests {
         assert_eq!(link.imported_pane, Some(0));
         app.details.get_mut(&0).unwrap().viewport.metadata = true;
         assert!(render(&mut app).contains("Activity ID"));
-        app.sel = Some(1);
+        app.view_mut().sel = Some(1);
         let next = render(&mut app);
         assert!(next.contains("+changed") && !next.contains("Activity ID"));
         assert!(app.hits.file_links.is_empty());
@@ -3217,7 +3307,7 @@ mod tests {
                     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 8)
                 }
                 assert_eq!(app.bottom_values, [0; 3]);
-                assert_eq!(app.sel, Some(0));
+                assert_eq!(app.view().sel, Some(0));
             }
         }
     }
@@ -3425,7 +3515,7 @@ mod tests {
         let mut app = App::new();
         app.arrived = 1; // Seed a context brick for the rendering fixture.
         app.glyphs = Glyphs::Emoji;
-        app.sel = Some(0);
+        app.view_mut().sel = Some(0);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
         app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);

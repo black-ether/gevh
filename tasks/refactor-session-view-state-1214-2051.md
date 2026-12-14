@@ -1,0 +1,228 @@
+- Outcome: L4.0a done. Session presentation and inspection state now lives in one dedicated structure (`SessionView`), rendering and input name the view they act on, and every existing behavioural test passes unchanged. Independent views are not enabled.
+- What changed: new `src/session_view.rs` (SessionView, SessionViewId, Views, SavedWall); `App` lost the thirteen wall fields and gained `views` plus explicit-view operations (`view_id`, `toggle_wall_in`, `refresh_layout(view, w)`, `session_input_geometry(view, …)`, `scroll_session_wheel(view, …)`, `pan_horizontal(view, …)`, `move_sel(view, …)`); derived slot count moved into the view (`SessionView::slots`), the live demo keeps the shared arrival counter; `ui::draw_wall_area` takes the receiving view id, mutates it in `prepare_wall` and then paints read-only; `bench`/`main` use five narrow wall helpers instead of private fields.
+- How: state extraction with behaviour preserved, verified by the full suite before adding the two new contract tests. No view is installed or swapped during a frame; there is no active-view field.
+- Left over: L4.0b–e (documented below), and the port-era behavioural failures whose exact assertion was never recorded (category 4 in the regression table).
+- Binary size: not measured. No dependency or feature change; the extraction moves fields between structs.
+
+Agent: Coder S
+Started: 2026-12-14T20:51:15+08:00
+Completed: 2026-12-14T21:22:31+08:00
+
+## Requirements
+
+- [x] Extract Session presentation and inspection state into a dedicated state structure.
+  - Where: `src/session_view.rs` (`SessionView`, `SessionViewId`, `Views`, `SavedWall`), `src/app.rs` (`views`, `view_id`, `slots`).
+  - Evidence: `cargo test --offline --lib` 245 passed, 0 failed; `cargo clippy --offline --all-targets -- -D warnings` clean; `cargo fmt -- --check` clean.
+- [x] Preserve existing single-view behaviour; do not enable independent views.
+  - Where: `Views::new` creates one view; `App::view_id` returns it for every pane and tab.
+  - Evidence: all 242 pre-existing tests pass; the only edits are field paths (`app.view()`/`app.view_mut()`) and the slot-count accessor (`app.arrived` → `app.view().slots` where the test meant slots), never a behavioural assertion. New test `every_session_tab_and_pane_resolves_to_the_one_shared_view`.
+- [x] Establish boundaries: shared session data, shared recording/playback state, view-local inspection state, view-local geometry, derived projection data.
+  - Where: module doc in `src/session_view.rs`; field-group comments in `src/app.rs`; `SessionView::slots` vs `App::arrived`.
+  - Evidence: `App` no longer has `in_context`, `size`, `other_size`, `sel`, `scroll`, `follow`, `left`, `context_panned`, `flow`, `wall_anchor`, `reveal_mapped`, `other_wall`; `wall_ids`/`wall_groups`/`context`/`live_id`/`arrived`/`playback` remain.
+- [x] Determine which operations need explicit access to the receiving view; no state-swapping to keep old signatures.
+  - Where: `view_id` call sites in `ui::draw_pane`, `handle_key`, `handle_mouse`, `drag_context`; `toggle_wall_in`; `refresh_layout(view, w)`.
+  - Evidence: `grep -n "views.primary" src/app.rs` shows only session-level operations (snapshot install, seek/restart, appearance seed, Detail's shared source); no code installs a view.
+- [x] Classify the 26 previously reported failures.
+  - Where: "Regression analysis" below.
+  - Evidence: test sources in the current tree plus the port design recorded in `tasks/feat-independent-session-views-1214-2005.md`. Categories 1–4 assigned per test, with the two tests whose names were recorded analysed assertion by assertion.
+- [x] Explain the `ui.rs:804` geometry panic and how the revised ownership prevents it.
+  - Where: "The ui.rs:804 geometry failure" below.
+  - Evidence: the failing expression indexed the shared `wall_ids` with a slot index produced by a view-local `Flow`; new test `drawn_tiles_index_the_projection_of_the_mode_they_draw` asserts the invariant at every toggle, size and width.
+- [x] Document L4.0b–e stage boundaries.
+  - Where: "Future stage boundaries" below.
+  - Evidence: each stage names the seam that already exists (view registry, `view_id`, per-view slots/flow, `live_id`, pins).
+- [x] All existing behavioural tests pass.
+  - Where: `cargo test --offline --all-targets`.
+  - Evidence: lib 245 passed / 0 failed / 10 ignored; `main` 4 passed; `duration_terminal` 1 passed.
+
+## Boundaries established
+
+| Group | Owner | Members |
+|---|---|---|
+| Shared session data | `App` | `session` (demo), `imported`, `snapshot()`, demo question fixtures |
+| Shared recording and playback state | `App` | `playback`, `playback_frame`, `timeline_drag`, `reveal_rate`, `ascii_playback`, `clock_ms`, `session_started`, `arrived` (demo arrival counter) |
+| Derived projection (mode-independent) | `App` | `wall_ids`, `wall_groups`, `context` index, `live_id` |
+| View-local inspection state | `SessionView` | `in_context`, `size`, `other_size`, `sel`, `scroll`, `follow`, `left`, `context_panned`, `other_wall`, `wall_anchor`, `reveal_mapped` |
+| View-local geometry | `SessionView` | `flow` (cache keyed by width, glyphs, size and this view's `slots`) |
+| View-local derived projection | `SessionView` | `slots` (activity vs round-input slot count for the current mode) |
+
+Why `slots` is view-local and `wall_ids`/`context` are not: the projection is built once from
+the snapshot in display order and is identical for every view, but its *length* depends on the
+mode a view is showing (`wall_ids.len()` for Execution, `context.count` for Context). Keeping
+the length with the geometry that indexes it is what makes a mismatched pair unrepresentable.
+
+Operations that now take the receiving view explicitly: `ui::draw_wall_area(frame, app, view,
+area, hits)` and its helpers; `App::view_id(pane, tab)` used by every pane draw and by
+`handle_key`/`handle_mouse`/`drag_context`; `toggle_wall_in`, `refresh_layout`,
+`session_input_geometry`, `scroll_session_wheel`, `pan_horizontal`, `move_sel`,
+`move_sel_linear`. Session-level operations keep an app-wide shape and resolve the one view
+internally: `sync_wall`, playback restart/seek, `restart_session`, appearance seeding, and
+Detail's unpinned source.
+
+## Regression analysis
+
+Evidence basis: the previous port is reverted, so its per-test failure messages are gone except
+for the two tests and the panic named in `tasks/feat-independent-session-views-1214-2005.md`.
+Each classification below comes from reading what the test asserts *today* and asking whether
+that assertion survives independent views. That question is what separates category 1 from 3.
+
+| Test | Category | Why |
+|---|---|---|
+| `follow_views_share_session_selection_until_one_is_pinned` | 3, genuine regression | Despite the name it asserts Detail behaviour: two Detail panes, one pinned, one unpinned; clicking a wall tile changes the unpinned pane only, and `p` re-pins. That stays correct under independent views. It failed because the swap design had the Detail draw read whichever view was installed for the frame, not the view the wall click went to. |
+| `detail_input_and_scrollbars_use_the_receiving_panes_geometry` | 3, genuine regression (likely) | It asserts the two Detail panes keep independent scrollbar geometry and scroll positions after keys and drags. Detail geometry is per pane and untouched by this milestone; a failure means the swap delivered the wrong pane's body width, i.e. `session_input_geometry` ran against the installed view. Recorded here as likely-genuine, not proven. |
+| `imported_reprojection_tracks_selection_scroll_follow_and_pin` | 2, API adaptation | Assertions are reprojection semantics (selection survives, scroll anchors restore across two widths, pin follows identity). They need `app.view()` paths after extraction and nothing else; measured here: zero assertion changes, test passes. |
+| `imported_inference_slots_follow_and_pin_by_round` | 4, unknown | Behavioural (Live/pin by round). The port recorded only the family; the current extraction passes it unchanged, which bounds the risk but does not establish what failed then. |
+| `context::tests::selection_scroll_follow_and_pin_are_independent` | 2, API adaptation | Drives Context selection/pin through keys and clicks and reads `app.sel`/`app.left`/`app.scroll`/`app.size`; the extraction changes only those paths. Passes with no assertion edits. |
+| `context::tests::manual_pan_survives_reflow_until_navigation_and_stays_in_context` | 2, API adaptation | Same shape: pan and reflow assertions, field paths updated. |
+| `context::tests::hits_pins_and_detail_geometry_survive_both_modes_at_every_size` | 4, unknown | Multi-size, both-mode sweep; the port named it as failing without recording the assertion. Passes unchanged here. |
+| Playback follow/seek family (`playback_tests`) | 4, unknown | Follow, Live and seek assertions; the port recorded the family only. Passes unchanged here after path updates; the one assertion that had to change semantics is `app.arrived == 0` → `app.view().slots == 0`, because `arrived` is now the demo clock only. |
+
+Correction to the previous report: its blanket claim that all 26 failures "are the old
+shared-selection contract" does not hold. No test in the suite asserts that two Session views
+mirror each other, so category 1 is empty. The named Detail test was mis-classified: it encodes
+Detail follow/pin behaviour that L4.0 must preserve. Classification by name ("selection",
+"Context", "playback") was exactly the mistake the assignment warns about.
+
+Fixture/API adaptations made in this extraction, none of which change an assertion's meaning:
+`app.<wall field>` → `app.view().<field>` / `app.view_mut().<field>`;
+`app.arrived` → `app.view().slots` where the test meant "slots in the wall";
+`app.left_column()`/`max_scroll()`/`scroll_rows()` → the view's methods;
+`app.refresh_layout(w)` → `app.refresh_layout(app.view().id(), w)`;
+`bench`/`main` → `set_wall_size`, `select_wall`, `scroll_wall_to`, `invalidate_wall_geometry`,
+`wall_rows`.
+
+## The ui.rs:804 geometry failure
+
+What the failing expression was: `session.semantic_activity(&app.wall_ids[ev_idx])` inside the
+Execution branch of `draw_wall_area`. `ev_idx` comes from `SessionView::flow.blocks`, whose slot
+domain is decided by that view's mode. `wall_ids` came from the shared projection, which the port
+refreshed only for the installed view.
+
+Why the port could diverge: it moved `flow`, `in_context`, `sel`, `scroll` and anchors into
+`SessionView`, but left `arrived` (the count the flow was built for) and the projection IDs on
+`App`, and it refreshed them through `sync_active_view`. A pane whose view was not the installed
+one could therefore be drawn with a flow built for another count or mode while `in_context`
+selected the other index domain. The two numbers were owned by different objects, so nothing
+prevented `ev_idx >= wall_ids.len()`. The panic was the projection being indexed by a foreign
+domain, not a tile-geometry bug.
+
+Why the revised design prevents it:
+
+1. Mode, size, slot count and geometry live in one struct and change together:
+   `toggle_wall_in` sets mode + size + slots + `Flow::default()`; `sync_wall` sets slots + sel;
+   `refresh_layout` keys the cache on this view's `slots` and `size`. A view cannot hold a flow
+   built for a different mode's domain.
+2. The projection is mode-independent, so its length is the same number the Execution domain
+   needs; only the Context length differs, and that length lives in the view.
+3. Rendering resolves the view once from the receiving pane and mutates only that view in
+   `prepare_wall` before painting. No view is installed, so no other pane's mode can leak into
+   a frame.
+4. The lookup is checked: `wall_ids.get`, `wall_groups.get` and `semantic_activity` yield no tile
+   with a `debug_assert` instead of panicking, so a stale pair is a failing test, not a crashed
+   TUI.
+5. `drawn_tiles_index_the_projection_of_the_mode_they_draw` asserts the invariant directly: after
+   every mode toggle and size change at two widths, `flow.count == slots` and each drawn slot is
+   inside the domain its mode indexes.
+
+## Future stage boundaries
+
+- **L4.0b — independent rendering and display modes.** Allocate one `SessionView` per
+  `(PaneId, SessionTab)` in `Views` and replace the `App::view_id` stub with the lookup; create on
+  `add_session_tab`, `split_focused` and `restore_layout`, drop on tab/pane close and layout
+  replacement. `sync_wall` fans out to every view (projection once, then slots/sel/anchor per
+  view). Renderer and input need no new parameters: they already pass a view id. Replace the
+  category-1 test `every_session_tab_and_pane_resolves_to_the_one_shared_view`.
+- **L4.0c — independent selection, navigation and input routing.** Keys already resolve
+  `view_id(focus, tab)`; route every selection, scroll, size, mode and pan write through that id
+  and remove the remaining app-wide wrappers (`toggle_wall`) if they stop earning their place.
+  Keep `HitRects` per-frame and pointer-resolved, so a click can only reach the pane it landed in.
+- **L4.0d — Detail linking, live updates and playback.** Default unpinned Detail source becomes
+  the **most recently interacted Session view** (recorded when a Session view receives keys or
+  mouse input), not `App::view()`. Pinned keeps its `DetailId`; Live keeps `live_id` from the
+  shared projection. `seek`/`sync_wall` must reproject every view and re-clamp selections without
+  resetting independent inspection positions. `sessions`/`view` on `App` are the seams; do not add
+  a general linking framework.
+- **L4.0e — integrated acceptance.** Walk the L4.0 verification list end to end: two panes at
+  different modes, two tabs in one pane, independent selection/scroll/follow/size/pan, tab-switch
+  restore, mixed widths, mouse targeting, live updates while another view inspects older
+  activity, Pinned/Live Detail, recorded playback with bidirectional seeks, zoom and restoration,
+  tab persistence with terminal ownership, closing one Session view. Build the release binary for
+  physical checks.
+
+## Original prompt (verbatim)
+
+# L4.0 — Corrective Planning and State Extraction
+
+Read the previous L4.0 investigation report.
+
+Do not repeat the full implementation attempt.
+
+The previous port compiled but introduced 26 test failures, an unresolved Execution tile geometry panic and an incomplete Detail linking implementation.
+
+## Architectural concern
+
+The attempted design used App.view as a temporarily installed active view, swapping SessionView instances during rendering and input processing.
+
+Investigate whether this introduces fragile implicit state dependencies.
+
+Prefer explicit view ownership and explicit view selection in rendering and input operations.
+
+The long-term architecture must support multiple sessions and multiple independent windows without relying on a temporarily installed global active view.
+
+## First stage only: L4.0a
+
+Extract Session presentation and inspection state into a dedicated state structure while preserving existing single-view behavior.
+
+Do not enable independent views yet.
+
+Establish clear boundaries between:
+
+- Shared session data.
+- Shared recording and playback state.
+- View-local inspection state.
+- View-local geometry.
+- Derived projection data.
+
+Determine which existing operations need explicit access to the receiving view.
+
+Avoid introducing a state-swapping mechanism merely to preserve existing function signatures.
+
+## Regression analysis
+
+Classify the previously reported failing tests into:
+
+1. Tests that intentionally enforce the old shared-view contract.
+2. Tests requiring fixture or API adaptation without changing their behavioral assertions.
+3. Genuine regressions.
+4. Failures whose causes remain unknown.
+
+Do not classify failures as expected solely because they involve selection, Context or playback.
+
+Investigate the previously reported ui.rs:804 geometry failure and explain how the revised ownership design prevents it.
+
+## Future stage boundaries
+
+Document the subsequent stages:
+
+- L4.0b: Independent rendering and display modes.
+- L4.0c: Independent selection, navigation and input routing.
+- L4.0d: Detail linking, live updates and playback.
+- L4.0e: Integrated acceptance.
+
+For Detail behavior, use the most recently interacted Session view as the default unpinned selection source. Preserve Pinned and Live behavior. Do not implement a generalized linking framework.
+
+## Constraints
+
+Create a dedicated development branch.
+
+Preserve coherent intermediate commits and checkpoints.
+
+If the assignment cannot be completed within the available session budget, retain verified intermediate work on the branch and document the remaining work. Do not merge incomplete work into main.
+
+No concurrent session registry, IPC, terminal emulator migration or unrelated features.
+
+Complete only L4.0a in this assignment.
+
+All existing behavioral tests must pass at the end of this extraction stage.
+
+Stop at awaiting evaluation.

@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use crate::data::{self, Event, Question, QuestionSource, Session, Status};
 use crate::layout::{Flow, Size};
 use crate::session::playback::{Playback, PlaybackAction};
+use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -223,16 +224,6 @@ pub(crate) enum DetailId {
     },
 }
 
-#[derive(Default)]
-struct SavedWall {
-    selected: Option<DetailId>,
-    anchor: Option<(DetailId, usize)>,
-    scroll: usize,
-    follow: bool,
-}
-
-const PAN_STEP: isize = 3;
-
 struct TimelineDrag {
     track: Rect,
     total: Duration,
@@ -336,28 +327,25 @@ pub struct App {
     live_id: Option<DetailId>,
     pub(crate) reveal_rate: u32,
     pub(crate) playback_frame: Option<Instant>,
+    // ---- shared projection of the installed snapshot ----
+    // Mode-independent, so every Session view indexes the same slots. Rebuilt by
+    // `sync_wall`; the per-view slot count lives in `SessionView::slots`.
     // Selection and hit testing use slots in this projection, never evidence offsets.
     pub(crate) wall_ids: Vec<String>,
     pub(crate) wall_groups: Vec<usize>,
-    wall_anchor: Option<(DetailId, usize)>,
     pub(crate) context: crate::context::Context,
-    pub(crate) in_context: bool,
-    other_wall: Option<SavedWall>,
-    pub(crate) reveal_mapped: bool,
+    // ---- Session views ----
+    /// Per-view presentation and inspection state, by stable identity. This stage
+    /// creates one view; `view_id` resolves every Session tab and pane to it.
+    pub(crate) views: Views,
     pub mode: Mode,
     pub glyphs: Glyphs,
-    /// Size follows the active mode. Context scrolls in whole occurrences.
-    other_size: Size,
-    pub(crate) left: usize,
-    pub(crate) context_panned: bool,
-    context_drag: Option<ContextDrag>,
-    pub size: Size,
     pub animate: bool,
     /// Simulated session clock.
     pub clock_ms: u64,
-    /// How many events of the session have "arrived" (they arrive in order).
+    /// How many events of the live demo session have "arrived" (they arrive in order).
+    /// Imported walls take their length from the view's projection instead.
     pub arrived: usize,
-    pub sel: Option<usize>,
     /// What each panel pane is showing, by pane id. Per-pane, so splitting can give the new pane a
     /// shell while the first keeps the detail — or vice versa.
     session_tabs: std::collections::HashMap<crate::bsp::PaneId, Vec<usize>>,
@@ -375,14 +363,13 @@ pub struct App {
     pub(crate) missing_shells: std::collections::BTreeMap<ShellId, MissingShell>,
     /// The pane a mouse drag is currently resizing, plus where the drag started.
     drag: Option<Drag>,
+    /// Middle-button Context pan in progress: which pane started it and where.
+    context_drag: Option<ContextDrag>,
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
     child_drag: Option<(crate::bsp::PaneId, ShellId, MouseButton)>,
     shell_scroll_drag: Option<(crate::bsp::PaneId, ShellId, u16)>,
     pub(crate) details: std::collections::HashMap<crate::bsp::PaneId, DetailView>,
     pub(crate) answers: std::collections::HashMap<crate::bsp::PaneId, TextViewport>,
-    pub scroll: usize,
-    /// Keep the newest rows in view until the user scrolls up.
-    pub follow: bool,
     /// The wall is a rolling window: this many block rows are shown at most, newest at the
     /// bottom, older ones scrolling out of the top.
     pub window_rows: u16,
@@ -409,7 +396,6 @@ pub struct App {
     pub show_bottom_bar: bool,
     pub show_shortcut_hints: bool,
     pub shortcuts: crate::shortcuts::Shortcuts,
-    pub flow: Flow,
 
     last_tick: Instant,
     pub system_metrics: crate::metrics::Metrics,
@@ -430,6 +416,16 @@ impl Default for App {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The installed snapshot, borrowed from the two fields that own one. Callers that
+/// also hold a mutable borrow of a Session view can use this instead of
+/// `App::snapshot`, which borrows the whole app.
+fn open_snapshot<'a>(
+    imported: &'a Option<crate::session::Session>,
+    playback: &'a Option<Playback>,
+) -> Option<&'a crate::session::Session> {
+    imported.as_ref().or_else(|| playback.as_ref()?.open())
 }
 
 impl App {
@@ -458,9 +454,70 @@ impl App {
     }
 
     pub fn snapshot(&self) -> Option<&crate::session::Session> {
-        self.imported
-            .as_ref()
-            .or_else(|| self.playback.as_ref()?.open())
+        open_snapshot(&self.imported, &self.playback)
+    }
+
+    // ---- Session views ----
+
+    /// The shared Session view. Detail panes take their unpinned selection from it
+    /// until L4.0d names the source view explicitly. Tests address the single view
+    /// through this and through `view_mut`.
+    #[cfg(test)]
+    pub(crate) fn view(&self) -> &SessionView {
+        self.views.primary()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_mut(&mut self) -> &mut SessionView {
+        self.views.primary_mut()
+    }
+
+    /// The view that displays this pane's Session tab.
+    ///
+    /// One Session view exists, so every tab and every pane resolves to it: that is
+    /// the existing shared-inspection behaviour, kept as an explicit rule instead of
+    /// an implied one. L4.0b allocates a view per (pane, tab) and looks it up here.
+    pub(crate) fn view_id(&self, _pane: crate::bsp::PaneId, _tab: Option<usize>) -> SessionViewId {
+        self.views.primary_id()
+    }
+
+    /// Slots in the view's current mode. An installed snapshot projects its own count;
+    /// the live demo wall reads the shared clock.
+    pub(crate) fn slots(&self, view: &SessionView) -> usize {
+        if self.snapshot().is_some() {
+            view.slots
+        } else {
+            self.arrived
+        }
+    }
+
+    // ---- wall access for the binaries and headless benches ----
+
+    /// Drop the cached wall geometry so the next draw re-flows at the new size.
+    pub fn invalidate_wall_geometry(&mut self) {
+        self.views.primary_mut().flow.width = 0;
+    }
+
+    /// Brick size for the wall (`bench --size`).
+    pub fn set_wall_size(&mut self, size: Size) {
+        self.views.primary_mut().size = size;
+    }
+
+    /// Select a wall slot, or clear the selection (`bench --select`).
+    pub fn select_wall(&mut self, slot: Option<usize>) {
+        self.views.primary_mut().sel = slot;
+    }
+
+    /// Place the wall viewport without moving Follow to the end (`bench --scroll`).
+    pub fn scroll_wall_to(&mut self, row: usize) {
+        let view = self.views.primary_mut();
+        view.follow = false;
+        view.scroll = row;
+    }
+
+    /// Rows the current wall geometry occupies, for the bench report.
+    pub fn wall_rows(&self) -> usize {
+        self.views.primary().flow.rows
     }
 
     pub fn playback_control(&mut self, action: PlaybackAction) {
@@ -471,17 +528,18 @@ impl App {
         let Some(player) = &self.playback else { return };
         if player.restarting(action) {
             self.clear_text_selection();
-            self.sel = None;
-            self.arrived = 0;
-            self.wall_anchor = None;
-            self.other_wall = None;
-            self.reveal_mapped = false;
-            self.flow = Flow::default();
-            self.scroll = 0;
-            self.left = 0;
-            self.context_panned = false;
+            let view = self.views.primary_mut();
+            view.sel = None;
+            view.slots = 0;
+            view.wall_anchor = None;
+            view.other_wall = None;
+            view.reveal_mapped = false;
+            view.flow = Flow::default();
+            view.scroll = 0;
+            view.left = 0;
+            view.context_panned = false;
+            view.follow = false;
             self.context_drag = None;
-            self.follow = false;
             self.hits.blocks.clear();
         } else {
             self.advance_playback(now);
@@ -501,7 +559,8 @@ impl App {
     }
 
     fn seek(&mut self, target: Duration) {
-        let selected = self.sel;
+        let view_id = self.views.primary_id();
+        let selected = self.views.get(view_id).sel;
         self.playback
             .as_mut()
             .unwrap()
@@ -510,48 +569,59 @@ impl App {
         self.sync_wall();
         // Preserve surviving identities. Only the manual selection can
         // fall back to a nearby slot. Pins wait for their exact identity.
-        if self.sel.is_none() && self.arrived > 0 {
-            self.sel = selected.map(|i| i.min(self.arrived - 1));
+        let slots = self.slots(self.views.get(view_id));
+        let mut selection = self.views.get(view_id).sel;
+        if selection.is_none() && slots > 0 {
+            selection = selected.map(|i| i.min(slots - 1));
         }
-        if self
-            .wall_anchor
-            .as_ref()
-            .is_some_and(|(id, _)| self.wall_slot(id).is_none())
-        {
-            self.wall_anchor = None;
+        let (anchor_alive, saved_anchor_alive, saved_selected_alive) = {
+            let view = self.views.get(view_id);
+            (
+                view.wall_anchor
+                    .as_ref()
+                    .is_none_or(|(id, _)| self.slot_in_wall(id, view.in_context).is_some()),
+                view.other_wall
+                    .as_ref()
+                    .and_then(|saved| saved.anchor.as_ref())
+                    .is_none_or(|(id, _)| self.slot_in_wall(id, !view.in_context).is_some()),
+                view.other_wall
+                    .as_ref()
+                    .and_then(|saved| saved.selected.as_ref())
+                    .is_none_or(|id| self.slot_in_wall(id, !view.in_context).is_some()),
+            )
+        };
+        let view = self.views.get_mut(view_id);
+        view.sel = selection;
+        if !anchor_alive {
+            view.wall_anchor = None;
         }
-        if let Some(mut saved) = self.other_wall.take() {
-            if saved
-                .anchor
-                .as_ref()
-                .is_some_and(|(id, _)| self.slot_in_wall(id, !self.in_context).is_none())
-            {
+        if let Some(mut saved) = view.other_wall.take() {
+            if !saved_anchor_alive {
                 saved.anchor = None;
                 saved.scroll = 0;
             }
-            if saved
-                .selected
-                .as_ref()
-                .is_some_and(|id| self.slot_in_wall(id, !self.in_context).is_none())
-            {
+            if !saved_selected_alive {
                 saved.selected = None;
             }
-            self.other_wall = Some(saved);
+            view.other_wall = Some(saved);
         }
         self.hits.blocks.clear();
         self.hits.file_links.clear();
         self.hits.text_areas.clear();
-        self.reveal_mapped = false;
-        self.flow = Flow::default();
+        view.reveal_mapped = false;
+        view.flow = Flow::default();
         let body = self.hits.wall;
-        self.refresh_layout(body.width);
-        self.clamp_scroll(self.wall_window_h(body.height));
-        if self.in_context {
-            self.left = self.left_column();
+        self.refresh_layout(view_id, body.width);
+        let view = self.views.get_mut(view_id);
+        let window_h = view.wall_window_h(self.window_rows, body.height);
+        view.clamp_scroll(window_h);
+        if view.in_context {
+            let left = view.left_column();
+            view.left = left;
         }
         if self.context.rows.is_empty() {
-            self.left = 0;
-            self.context_panned = false;
+            view.left = 0;
+            view.context_panned = false;
         }
     }
 
@@ -596,22 +666,13 @@ impl App {
             playback_frame: None,
             wall_ids: Vec::new(),
             wall_groups: Vec::new(),
-            wall_anchor: None,
             context: Default::default(),
-            in_context: false,
-            other_wall: None,
-            reveal_mapped: false,
+            views: Views::new(),
             mode: Mode::Live,
             glyphs: Glyphs::Text,
-            size: Size::default(),
-            other_size: Size::default(),
-            left: 0,
-            context_panned: false,
-            context_drag: None,
             animate: true,
             clock_ms: 0,
             arrived: 0,
-            sel: None,
             // The wall is pane 0: same tree, same dividers, same drag-to-resize as everything else.
             session_tabs: std::collections::HashMap::new(),
             closed_tabs: std::collections::HashSet::new(),
@@ -621,13 +682,12 @@ impl App {
             pending_shells: std::collections::HashMap::new(),
             missing_shells: std::collections::BTreeMap::new(),
             drag: None,
+            context_drag: None,
             detail_scroll_drag: None,
             child_drag: None,
             shell_scroll_drag: None,
             details: Default::default(),
             answers: Default::default(),
-            scroll: 0,
-            follow: true,
             window_rows: 5,
             hits: HitRects::default(),
             selection: None,
@@ -652,7 +712,6 @@ impl App {
             show_timeline: true,
             show_shortcut_hints: true,
             shortcuts: crate::shortcuts::Shortcuts::new(),
-            flow: Flow::default(),
             last_tick: Instant::now(),
             system_metrics: crate::metrics::Metrics::default(),
             osc8: true,
@@ -664,7 +723,7 @@ impl App {
             session_started: false,
         };
         if app.imported.is_some() {
-            app.follow = false;
+            app.views.primary_mut().follow = false;
             app.sync_wall();
         } else {
             app.restart_session(app.mode);
@@ -693,13 +752,10 @@ impl App {
             0
         };
         self.latest_question = None;
-        self.sel = None;
-        self.scroll = 0;
-        self.follow = true;
         self.details.clear();
         self.answers.clear();
         self.detail_scroll_drag = None;
-        self.flow.width = 0;
+        self.views.primary_mut().reset_inspection();
         self.last_tick = Instant::now();
     }
 
@@ -710,8 +766,11 @@ impl App {
         &self.session.events[..self.arrived]
     }
 
-    fn slot_id(&self, i: usize) -> DetailId {
-        if self.in_context {
+    /// Identity of slot `i` in the projection `view_id` is showing. The view's mode
+    /// picks the slot domain; the ids themselves come from the shared projection.
+    fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailId {
+        let view = self.views.get(view_id);
+        if view.in_context {
             let (_, row) = self.context.locate(i);
             if i == row.dot {
                 DetailId::Imported(row.id.clone())
@@ -721,17 +780,15 @@ impl App {
                     source: row.source(i),
                 }
             }
-        } else if self.snapshot().is_some() {
+        } else if open_snapshot(&self.imported, &self.playback).is_some() {
             DetailId::Imported(self.wall_ids[i].clone())
         } else {
-            DetailId::Demo(self.events()[i].id)
+            DetailId::Demo(self.session.events[i].id)
         }
     }
 
-    fn wall_slot(&self, id: &DetailId) -> Option<usize> {
-        self.slot_in_wall(id, self.in_context)
-    }
-
+    /// Whether `id` still has a slot in the named mode's domain. Takes the mode
+    /// explicitly so callers can ask about the mode a view is *not* showing.
     fn slot_in_wall(&self, id: &DetailId, context: bool) -> Option<usize> {
         match id {
             DetailId::Input { round, source } => self.context.slot(round, Some(*source)),
@@ -741,66 +798,114 @@ impl App {
         }
     }
 
+    /// Toggles the Session wall at the session level: the one view this stage creates.
+    /// Pane-routed input calls `toggle_wall_in` with the receiving view instead.
+    #[cfg(test)]
     pub(crate) fn toggle_wall(&mut self) {
-        let Some(s) = self.snapshot() else { return };
-        let mapped = self.sel.and_then(|slot| {
-            if self.in_context {
-                let id = self.context.execution_id(s, slot)?;
-                self.wall_ids.iter().position(|v| v == id)
+        let view = self.views.primary_id();
+        self.toggle_wall_in(view);
+    }
+
+    /// Switch one view between Execution and Context and restore that mode's saved
+    /// inspection position.
+    ///
+    /// Mode, brick size, slot count and geometry change in one step, so a renderer can
+    /// never build tiles from one mode's geometry against the other mode's projection.
+    pub(crate) fn toggle_wall_in(&mut self, view_id: SessionViewId) {
+        let Some(s) = open_snapshot(&self.imported, &self.playback) else {
+            return;
+        };
+        let mapped = {
+            let view = self.views.get(view_id);
+            view.sel.and_then(|slot| {
+                if view.in_context {
+                    let id = self.context.execution_id(s, slot)?;
+                    self.wall_ids.iter().position(|v| v == id)
+                } else {
+                    let previous = view
+                        .other_wall
+                        .as_ref()
+                        .and_then(|state| state.selected.as_ref());
+                    let preferred = match previous {
+                        Some(DetailId::Input { round, source }) => {
+                            self.context.slot(round, Some(*source))
+                        }
+                        Some(DetailId::Imported(id)) => self.context.slot(id, None),
+                        _ => None,
+                    };
+                    self.context
+                        .matching_slot(s, self.wall_ids.get(slot)?, preferred)
+                }
+            })
+        };
+        self.remember_wall_anchor(view_id);
+        let (selected, anchor, was_context) = {
+            let view = self.views.get(view_id);
+            (
+                view.sel.map(|i| self.slot_id(view_id, i)),
+                view.wall_anchor.clone(),
+                view.in_context,
+            )
+        };
+        // The destination mode decides which domain the saved selection resolves in.
+        let restored = {
+            let view = self.views.get(view_id);
+            view.other_wall
+                .as_ref()
+                .and_then(|state| state.selected.as_ref())
+                .and_then(|id| self.slot_in_wall(id, !was_context))
+        };
+        let saved = SavedWall {
+            selected,
+            anchor,
+            scroll: self.views.get(view_id).scroll,
+            follow: self.views.get(view_id).follow,
+        };
+        let had_previous = self.views.get(view_id).other_wall.is_some();
+        let previous = self.views.get_mut(view_id).other_wall.replace(saved);
+        self.context_drag = None;
+        let state = previous.unwrap_or_default();
+        let slots = if was_context {
+            self.wall_ids.len()
+        } else {
+            self.context.count
+        };
+        let view = self.views.get_mut(view_id);
+        view.in_context = !view.in_context;
+        std::mem::swap(&mut view.size, &mut view.other_size);
+        view.slots = slots;
+        view.flow = Flow::default();
+        view.reveal_mapped = mapped.is_some();
+        view.sel = mapped.or_else(|| {
+            if had_previous {
+                restored
             } else {
-                let previous = self
-                    .other_wall
-                    .as_ref()
-                    .and_then(|state| state.selected.as_ref());
-                let preferred = match previous {
-                    Some(DetailId::Input { round, source }) => {
-                        self.context.slot(round, Some(*source))
-                    }
-                    Some(DetailId::Imported(id)) => self.context.slot(id, None),
-                    _ => None,
-                };
-                self.context
-                    .matching_slot(s, &self.wall_ids[slot], preferred)
+                (slots > 0).then_some(0)
             }
         });
-        self.remember_wall_anchor();
-        let saved = SavedWall {
-            selected: self.sel.map(|i| self.slot_id(i)),
-            anchor: self.wall_anchor.take(),
-            scroll: self.scroll,
-            follow: self.follow,
-        };
-        let previous = self.other_wall.replace(saved);
-        self.context_drag = None;
-        self.in_context = !self.in_context;
-        std::mem::swap(&mut self.size, &mut self.other_size);
+        view.wall_anchor = state.anchor;
+        view.scroll = state.scroll;
+        view.follow = state.follow;
         self.hits.blocks.clear();
-        self.arrived = if self.in_context {
-            self.context.count
-        } else {
-            self.wall_ids.len()
-        };
-        self.flow = Flow::default();
-        self.reveal_mapped = mapped.is_some();
-        self.sel = mapped.or_else(|| match &previous {
-            Some(state) => state.selected.as_ref().and_then(|id| self.wall_slot(id)),
-            None => (self.arrived > 0).then_some(0),
-        });
-        let state = previous.unwrap_or_default();
-        self.wall_anchor = state.anchor;
-        self.scroll = state.scroll;
-        self.follow = state.follow;
     }
 
     // Reindex on snapshot installation, never on a static redraw.
     pub(crate) fn sync_wall(&mut self) {
-        self.remember_wall_anchor();
-        let Some(s) = self.snapshot() else { return };
-        let was_empty = self.arrived == 0;
-        let selected = self
-            .sel
-            .filter(|&i| i < self.arrived)
-            .map(|i| self.slot_id(i));
+        let view_id = self.views.primary_id();
+        self.remember_wall_anchor(view_id);
+        let Some(s) = open_snapshot(&self.imported, &self.playback) else {
+            return;
+        };
+        let (was_empty, selected, in_context) = {
+            let view = self.views.get(view_id);
+            (
+                view.slots == 0,
+                view.sel
+                    .filter(|&i| i < view.slots)
+                    .map(|i| self.slot_id(view_id, i)),
+                view.in_context,
+            )
+        };
         let order = crate::execution::wall_order(s);
         let context = crate::context::Context::new(s);
         let lengths_changed = self
@@ -820,9 +925,7 @@ impl App {
                 slot
             })
             .unzip();
-        self.live_id = self
-            .snapshot()
-            .unwrap()
+        self.live_id = s
             .execution()
             .max_by_key(|a| {
                 // A message or tool and its model can share an observation.
@@ -843,59 +946,86 @@ impl App {
             })
             .map(|a| DetailId::Imported(a.id.clone()));
         self.context = context;
-        self.arrived = if self.in_context {
+        let slots = if in_context {
             self.context.count
         } else {
             self.wall_ids.len()
         };
-        self.sel = selected
+        let sel = selected
             .as_ref()
-            .and_then(|id| self.wall_slot(id))
-            .or_else(|| (was_empty && self.arrived > 0).then_some(0));
-        if self.in_context && lengths_changed {
-            self.flow = Flow::default();
-        } else {
-            self.restore_wall_anchor();
+            .and_then(|id| self.slot_in_wall(id, in_context))
+            .or_else(|| (was_empty && slots > 0).then_some(0));
+        let reset = in_context && lengths_changed;
+        let view = self.views.get_mut(view_id);
+        view.slots = slots;
+        view.sel = sel;
+        if reset {
+            view.flow = Flow::default();
+        }
+        if !reset {
+            self.restore_wall_anchor(view_id);
         }
     }
 
-    fn remember_wall_anchor(&mut self) {
-        if self.follow {
-            self.wall_anchor = None;
-        } else if self.snapshot().is_some()
-            && self
-                .wall_anchor
-                .as_ref()
-                .is_none_or(|(_, y)| *y != self.scroll)
-        {
-            let top = self.scroll - self.scroll % usize::from(self.flow.size.pitch());
-            self.wall_anchor = self
-                .flow
-                .visible(top, 1)
-                .first()
-                .map(|b| (self.slot_id(b.ev), self.scroll));
+    /// Keep the top visible identity across reflow while Follow is off.
+    fn remember_wall_anchor(&mut self, view_id: SessionViewId) {
+        enum Next {
+            Keep,
+            Set(Option<(DetailId, usize)>),
         }
-    }
-
-    fn restore_wall_anchor(&mut self) {
-        if let Some((id, _)) = &self.wall_anchor {
-            if let Some(block) = self.wall_slot(id).and_then(|i| self.flow.block(i)) {
-                self.scroll = block.y;
-                self.wall_anchor = Some((id.clone(), block.y));
+        let next = {
+            let view = self.views.get(view_id);
+            if view.follow {
+                Next::Set(None)
+            } else if open_snapshot(&self.imported, &self.playback).is_some()
+                && view
+                    .wall_anchor
+                    .as_ref()
+                    .is_none_or(|(_, y)| *y != view.scroll)
+            {
+                let top = view.scroll - view.scroll % usize::from(view.flow.size.pitch());
+                Next::Set(
+                    view.flow
+                        .visible(top, 1)
+                        .first()
+                        .map(|b| (self.slot_id(view_id, b.ev), view.scroll)),
+                )
+            } else {
+                Next::Keep
             }
+        };
+        if let Next::Set(anchor) = next {
+            self.views.get_mut(view_id).wall_anchor = anchor;
+        }
+    }
+
+    fn restore_wall_anchor(&mut self, view_id: SessionViewId) {
+        let target = {
+            let view = self.views.get(view_id);
+            view.wall_anchor.as_ref().and_then(|(id, _)| {
+                let slot = self.slot_in_wall(id, view.in_context)?;
+                let block = view.flow.block(slot)?;
+                Some((id.clone(), block.y))
+            })
+        };
+        if let Some((id, y)) = target {
+            let view = self.views.get_mut(view_id);
+            view.scroll = y;
+            view.wall_anchor = Some((id, y));
         }
     }
 
     // Detail indices refer to demo events or Execution activities, even when
     // following an input. An input's owner is its model, never a similar tile.
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
+        let view = self.views.primary();
         if self
             .details
             .get(&pane)
             .is_none_or(|v| !v.live && v.pinned.is_none())
-            && !self.in_context
+            && !view.in_context
         {
-            return self.sel.filter(|&i| i < self.arrived);
+            return view.sel.filter(|&i| i < self.slots(view));
         }
         match self.detail_id(pane)? {
             DetailId::Demo(id) => self.events().iter().position(|e| e.id == id),
@@ -923,9 +1053,10 @@ impl App {
                 _ => Some(id.clone()),
             };
         }
-        self.sel
-            .filter(|&i| i < self.arrived)
-            .map(|i| self.slot_id(i))
+        let view = self.views.primary();
+        view.sel
+            .filter(|&i| i < self.slots(view))
+            .map(|i| self.slot_id(view.id(), i))
     }
 
     pub(crate) fn detail_input(
@@ -1021,7 +1152,9 @@ impl App {
     }
 
     pub fn answer_event(&self) -> Option<&Event> {
-        self.sel
+        self.views
+            .primary()
+            .sel
             .and_then(|index| self.events().get(index))
             .and_then(|event| {
                 if event.kind == data::Kind::Answer {
@@ -1058,20 +1191,23 @@ impl App {
             return;
         }
         self.prompt = PromptInput::default();
-        self.sel = Some(self.submit_question(
+        let index = self.submit_question(
             prompt.to_owned(),
             Question {
                 source: QuestionSource::User,
                 answer: data::prototype_answer(),
             },
-        ));
-        self.follow = true;
+        );
+        let view = self.views.primary_mut();
+        view.sel = Some(index);
+        view.follow = true;
     }
 
     /// Glyph string for the status column. Text mode uses fixed-width ASCII/box glyphs;
     /// emoji mode deliberately uses double-width emoji so width bugs show up in real terminals.
-    pub fn status_glyph(&self, st: Status, spin: usize) -> &'static str {
-        let glyphs = if self.size == Size::Micro {
+    /// The brick size comes from the view that will draw the glyph.
+    pub fn status_glyph(&self, size: Size, st: Status, spin: usize) -> &'static str {
+        let glyphs = if size == Size::Micro {
             Glyphs::Text
         } else {
             self.glyphs
@@ -1090,13 +1226,13 @@ impl App {
         }
     }
 
-    pub(crate) fn kind_glyph(&self, kind: data::Kind, text: char) -> String {
+    pub(crate) fn kind_glyph(&self, size: Size, kind: data::Kind, text: char) -> String {
         use unicode_width::UnicodeWidthChar;
         if self.glyphs == Glyphs::Emoji
             && kind
                 .emoji()
                 .width()
-                .is_some_and(|w| w <= self.size.dims().0.into())
+                .is_some_and(|w| w <= size.dims().0.into())
         {
             kind.emoji().to_string()
         } else {
@@ -1104,70 +1240,57 @@ impl App {
         }
     }
 
-    pub fn tile_glyph(&self, ev: &Event) -> String {
+    pub fn tile_glyph(&self, size: Size, ev: &Event) -> String {
         let st = ev.status_at(self.clock_ms);
         if st == Status::Failed
             || (st == Status::Running
                 && !matches!(ev.kind, data::Kind::Context | data::Kind::Question))
         {
-            return self.status_glyph(st, (self.clock_ms / 90) as usize).into();
+            return self
+                .status_glyph(size, st, (self.clock_ms / 90) as usize)
+                .into();
         }
-        self.kind_glyph(ev.kind, ev.glyph)
+        self.kind_glyph(size, ev.kind, ev.glyph)
     }
 
-    pub fn refresh_layout(&mut self, width: u16) {
+    /// Rebuild one view's geometry cache for the width it is about to draw at.
+    ///
+    /// The cache is keyed by size, glyph mode and the view's own slot count, so a
+    /// view that has never been laid out at this width cannot reuse another view's
+    /// (or another mode's) flow.
+    pub(crate) fn refresh_layout(&mut self, view_id: SessionViewId, width: u16) {
         let glyphs = match self.glyphs {
             Glyphs::Text => 1u8,
             Glyphs::Emoji => 2u8,
         };
-        if self.flow.width == width
-            && self.flow.glyphs == glyphs
-            && self.flow.count == self.arrived
-            && self.flow.size == self.size
         {
-            return;
+            let view = self.views.get(view_id);
+            if view.flow.width == width
+                && view.flow.glyphs == glyphs
+                && view.flow.count == self.slots(view)
+                && view.flow.size == view.size
+            {
+                return;
+            }
         }
-        self.remember_wall_anchor();
-        let mut flow = std::mem::take(&mut self.flow);
-        if self.in_context {
+        self.remember_wall_anchor(view_id);
+        let slots = self.slots(self.views.get(view_id));
+        let mut flow = std::mem::take(&mut self.views.get_mut(view_id).flow);
+        let view = self.views.get(view_id);
+        if view.in_context {
             flow.recompute_rows(
-                self.arrived,
+                slots,
                 width,
-                self.size,
+                view.size,
                 glyphs,
-                Some(self.context.margin(width, self.size.dims().0)),
+                Some(self.context.margin(width, view.size.dims().0)),
                 self.context.rows.iter().map(|r| r.dot + 1 - r.start),
             );
         } else {
-            flow.recompute(self.arrived, width, self.size, glyphs);
+            flow.recompute(slots, width, view.size, glyphs);
         }
-        self.flow = flow;
-        self.restore_wall_anchor();
-    }
-
-    /// Context uses the full pane. The rolling activity wall keeps its row cap.
-    pub fn wall_window_h(&self, area_h: u16) -> u16 {
-        if self.in_context {
-            return area_h;
-        }
-        let want = self.window_rows.saturating_mul(self.size.pitch());
-        want.min(area_h)
-    }
-
-    pub fn max_scroll(&self, viewport_h: u16) -> usize {
-        // Snap to whole rows so blocks are never clipped in half at the top edge.
-        let pitch = usize::from(self.size.pitch());
-        if viewport_h > 0 {
-            // Show the last tile even when the viewport ends partway through a pitch.
-            let visible = (usize::from(viewport_h) + usize::from(self.size.dims().2)) / pitch;
-            return self.flow.rows.saturating_sub(visible.max(1) * pitch);
-        }
-        self.flow.rows
-    }
-
-    fn clamp_scroll(&mut self, viewport_h: u16) {
-        let max = self.max_scroll(viewport_h);
-        self.scroll = self.scroll.min(max);
+        self.views.get_mut(view_id).flow = flow;
+        self.restore_wall_anchor(view_id);
     }
 
     /// Simulated time advance. Returns true when the visible state changed.
@@ -1539,10 +1662,11 @@ impl App {
 
     pub fn appearance_preferences(&self) -> String {
         let colors = &self.session_colors;
-        let (execution, context) = if self.in_context {
-            (self.other_size, self.size)
+        let view = self.views.primary();
+        let (execution, context) = if view.in_context {
+            (view.other_size, view.size)
         } else {
-            (self.size, self.other_size)
+            (view.size, view.other_size)
         };
         format!(
             "top={}\nbottom={}\ntimeline={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
@@ -1573,10 +1697,11 @@ impl App {
                 }
                 "execution_size" | "context_size" => {
                     if let Some(size) = Size::ALL.into_iter().find(|s| s.label() == value) {
-                        if self.in_context == (key == "context_size") {
-                            self.size = size;
+                        let view = self.views.primary_mut();
+                        if view.in_context == (key == "context_size") {
+                            view.size = size;
                         } else {
-                            self.other_size = size;
+                            view.other_size = size;
                         }
                     }
                     continue;
@@ -2087,14 +2212,16 @@ impl App {
             return;
         };
         let pane = self.layout.focus();
+        // Every local Session action is applied to the view of the pane receiving the key.
+        let view = self.view_id(pane, self.session_tab_of(pane));
         if key.modifiers == KeyModifiers::SHIFT
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
         {
-            if self.in_context
+            if self.views.get(view).in_context
                 && matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_))
             {
-                self.session_input_geometry(pane, viewport_h);
-                self.pan_horizontal(key.code == KeyCode::Right);
+                self.session_input_geometry(view, pane, viewport_h);
+                self.pan_horizontal(view, key.code == KeyCode::Right);
             }
             return;
         }
@@ -2123,18 +2250,18 @@ impl App {
             pane::Kind::Answer if self.answer_viewport(pane).handle_scroll_key(key.code) => return,
             _ => {}
         }
-        let viewport_h = self.session_input_geometry(pane, viewport_h);
+        let viewport_h = self.session_input_geometry(view, pane, viewport_h);
         if matches!(
             key.code,
             KeyCode::Home | KeyCode::End | KeyCode::PageDown | KeyCode::PageUp
         ) {
-            self.reveal_mapped = false;
+            self.views.get_mut(view).reveal_mapped = false;
         }
 
         match key.code {
             KeyCode::Enter => {
                 // Show the detail of whatever is selected in *this* pane.
-                if self.sel.is_some() {
+                if self.views.get(view).sel.is_some() {
                     self.set_kind(pane::Kind::Detail);
                 }
             }
@@ -2142,7 +2269,8 @@ impl App {
                 let event = if self.kind() == pane::Kind::Detail {
                     self.detail_event(pane)
                 } else {
-                    self.sel.and_then(|i| self.events().get(i))
+                    let selected = self.views.get(view).sel;
+                    selected.and_then(|i| self.events().get(i))
                 };
                 if let Some(ev) = event {
                     if let Some(f) = ev.file.clone() {
@@ -2161,7 +2289,8 @@ impl App {
                 };
             }
             KeyCode::Char('t') => {
-                self.size = self.size.next();
+                let next = self.views.get(view).size.next();
+                self.views.get_mut(view).size = next;
             }
             KeyCode::Char('s') => {
                 let next = match self.mode {
@@ -2175,26 +2304,31 @@ impl App {
                 self.restart_session(m);
             }
             KeyCode::Home => {
-                self.follow = false;
-                self.scroll = 0;
+                let view = self.views.get_mut(view);
+                view.follow = false;
+                view.scroll = 0;
             }
             KeyCode::End => {
-                self.follow = true;
-                self.scroll = self.max_scroll(viewport_h);
+                let max = self.views.get(view).max_scroll(viewport_h);
+                let view = self.views.get_mut(view);
+                view.follow = true;
+                view.scroll = max;
             }
             KeyCode::PageDown => {
-                self.follow = false;
-                self.scroll = self.scroll.saturating_add(viewport_h.into());
-                self.clamp_scroll(viewport_h);
+                let view = self.views.get_mut(view);
+                view.follow = false;
+                view.scroll = view.scroll.saturating_add(viewport_h.into());
+                view.clamp_scroll(viewport_h);
             }
             KeyCode::PageUp => {
-                self.follow = false;
-                self.scroll = self.scroll.saturating_sub(viewport_h.into());
+                let view = self.views.get_mut(view);
+                view.follow = false;
+                view.scroll = view.scroll.saturating_sub(viewport_h.into());
             }
-            KeyCode::Char('j') => self.move_sel(1, viewport_h),
-            KeyCode::Char('k') => self.move_sel(-1, viewport_h),
-            KeyCode::Right => self.move_sel_linear(1, viewport_h),
-            KeyCode::Left => self.move_sel_linear(-1, viewport_h),
+            KeyCode::Char('j') => self.move_sel(view, 1, viewport_h),
+            KeyCode::Char('k') => self.move_sel(view, -1, viewport_h),
+            KeyCode::Right => self.move_sel_linear(view, 1, viewport_h),
+            KeyCode::Left => self.move_sel_linear(view, -1, viewport_h),
             _ => {
                 let _ = ctrl;
             }
@@ -2271,6 +2405,15 @@ impl App {
             .get(&id)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    /// The extra Session tab a pane is showing, if any. `view_id` takes it so
+    /// L4.0b can give each (pane, tab) its own view; this stage ignores it.
+    fn session_tab_of(&self, id: crate::bsp::PaneId) -> Option<usize> {
+        match self.kind_in(id) {
+            pane::Kind::SessionTab(tab) => Some(tab),
+            _ => None,
+        }
     }
 
     fn add_session_tab(&mut self, id: crate::bsp::PaneId) {
@@ -2552,86 +2695,36 @@ impl App {
         }
     }
 
-    fn move_sel(&mut self, dir: i8, viewport_h: u16) {
-        if self.arrived == 0 && self.snapshot().is_some() {
-            return;
-        }
-        let Some(cur) = self.sel else {
-            self.sel = if dir > 0 {
-                Some(0)
-            } else {
-                self.arrived.checked_sub(1)
-            };
-            self.ensure_visible(viewport_h);
-            return;
-        };
-        if let Some(next) = self.flow.neighbour(cur, dir) {
-            self.sel = Some(next);
-            self.ensure_visible(viewport_h);
-        }
+    /// Move the selection in the view that is receiving the key. `pane` names the
+    /// receiving pane; this stage resolves it to the one existing view.
+    fn move_sel(&mut self, view_id: SessionViewId, dir: i8, viewport_h: u16) {
+        let (slots, imported) = (
+            self.slots(self.views.get(view_id)),
+            self.snapshot().is_some(),
+        );
+        self.views
+            .get_mut(view_id)
+            .move_sel(dir, viewport_h, slots, imported);
     }
 
-    fn move_sel_linear(&mut self, dir: i8, viewport_h: u16) {
-        if self.arrived == 0 && self.snapshot().is_some() {
-            return;
-        }
-        let Some(cur) = self.sel else {
-            self.sel = Some(0);
-            if self.in_context {
-                self.ensure_visible(viewport_h);
-            }
-            return;
-        };
-        let next = if dir > 0 {
-            (cur + 1).min(self.arrived.saturating_sub(1))
-        } else {
-            cur.saturating_sub(1)
-        };
-        if self.in_context && self.context_panned && cur == next {
-            return;
-        }
-        self.sel = Some(next);
-        self.ensure_visible(viewport_h);
+    fn move_sel_linear(&mut self, view_id: SessionViewId, dir: i8, viewport_h: u16) {
+        let (slots, imported) = (
+            self.slots(self.views.get(view_id)),
+            self.snapshot().is_some(),
+        );
+        self.views
+            .get_mut(view_id)
+            .move_sel_linear(dir, viewport_h, slots, imported);
     }
 
-    fn max_left(&self) -> usize {
-        self.flow.longest.saturating_sub(self.flow.per_row.into())
-    }
-
-    pub(crate) fn left_column(&self) -> usize {
-        if self.in_context {
-            self.left.min(self.max_left())
-        } else {
-            0
-        }
-    }
-
-    pub(crate) fn ensure_visible(&mut self, viewport_h: u16) {
-        let Some(ev) = self.sel else { return };
-        let Some(b) = self.flow.block(ev) else { return };
-        if self.in_context {
-            self.context_panned = false;
-            let column = b.x / self.size.stride();
-            let last_offset = usize::from(self.flow.per_row.saturating_sub(1));
-            let left = self.left_column();
-            if column < left || column > left + last_offset {
-                self.left = left.clamp(column.saturating_sub(last_offset), column);
-            }
-        }
-        let top = self.scroll_rows(viewport_h);
-        if b.y < top {
-            self.scroll = b.y;
-            self.follow = false;
-        } else if b.y + usize::from(self.size.tile_h()) > top + usize::from(viewport_h) {
-            self.scroll = (b.y + usize::from(self.size.tile_h())).saturating_sub(viewport_h.into());
-            self.scroll = self.scroll.next_multiple_of(self.size.pitch().into());
-            self.follow = self.follow && self.scroll >= self.max_scroll(viewport_h);
-        }
-        self.clamp_scroll(viewport_h);
-    }
-
-    fn session_input_geometry(&mut self, pane: crate::bsp::PaneId, fallback_height: u16) -> u16 {
-        // Flow is a reusable cache. Input must query it at the receiving pane's width.
+    /// `Flow` is a reusable cache. Input must query it at the receiving pane's width
+    /// before the default wall height is derived from it.
+    fn session_input_geometry(
+        &mut self,
+        view_id: SessionViewId,
+        pane: crate::bsp::PaneId,
+        fallback_height: u16,
+    ) -> u16 {
         let body = self
             .hits
             .wall_bodies
@@ -2641,23 +2734,29 @@ impl App {
         if body.width == 0 {
             return fallback_height;
         }
-        self.refresh_layout(body.width);
-        self.wall_window_h(body.height)
+        self.refresh_layout(view_id, body.width);
+        self.views
+            .get(view_id)
+            .wall_window_h(self.window_rows, body.height)
     }
 
-    fn scroll_session_wheel(&mut self, pane: crate::bsp::PaneId, height: u16, rows: i16) {
-        let height = self.session_input_geometry(pane, height);
-        let start = self.scroll_rows(height);
-        self.follow = false;
-        self.scroll = start.saturating_add_signed(rows.into());
-        self.clamp_scroll(height);
+    fn scroll_session_wheel(
+        &mut self,
+        view_id: SessionViewId,
+        pane: crate::bsp::PaneId,
+        height: u16,
+        rows: i16,
+    ) {
+        let height = self.session_input_geometry(view_id, pane, height);
+        let view = self.views.get_mut(view_id);
+        let start = view.scroll_rows(height);
+        view.follow = false;
+        view.scroll = start.saturating_add_signed(rows.into());
+        view.clamp_scroll(height);
     }
 
-    fn pan_horizontal(&mut self, right: bool) {
-        let step = if right { PAN_STEP } else { -PAN_STEP };
-        let left = self.left_column();
-        self.left = left.saturating_add_signed(step).min(self.max_left());
-        self.context_panned |= self.left != left;
+    fn pan_horizontal(&mut self, view_id: SessionViewId, right: bool) {
+        self.views.get_mut(view_id).pan_horizontal(right);
     }
 
     fn drag_context(&mut self, column: u16, row: u16, viewport_h: u16) {
@@ -2672,29 +2771,31 @@ impl App {
         {
             return;
         }
-        let height = self.session_input_geometry(drag.pane, viewport_h);
-        let left = self.left_column();
-        let top = self.scroll_rows(height);
-        let pitch = usize::from(self.size.pitch());
-        self.left = drag_axis(
+        let view_id = self.view_id(drag.pane, self.session_tab_of(drag.pane));
+        let height = self.session_input_geometry(view_id, drag.pane, viewport_h);
+        let view = self.views.get_mut(view_id);
+        let left = view.left_column();
+        let top = view.scroll_rows(height);
+        let pitch = usize::from(view.size.pitch());
+        view.left = drag_axis(
             &mut drag.x,
             column,
-            self.size.stride(),
+            view.size.stride(),
             left,
-            self.max_left(),
+            view.max_left(),
         );
         let next = drag_axis(
             &mut drag.y,
             row,
             pitch,
             top / pitch,
-            self.max_scroll(height) / pitch,
+            view.max_scroll(height) / pitch,
         ) * pitch;
         if next != top {
-            self.follow = false;
-            self.scroll = next;
+            view.follow = false;
+            view.scroll = next;
         }
-        self.context_panned |= self.left != left || next != top;
+        view.context_panned |= view.left != left || next != top;
         self.context_drag = Some(drag);
     }
 
@@ -3005,13 +3106,21 @@ impl App {
         let wall = target.and_then(|(id, kind, _)| {
             matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_)).then_some(id)
         });
-        if self.in_context {
+        // The responsive view is the one under the pointer, or the one that started a pan.
+        let pan_view = wall
+            .map(|pane| self.view_id(pane, self.session_tab_of(pane)))
+            .or_else(|| {
+                let drag = self.context_drag.as_ref()?;
+                Some(self.view_id(drag.pane, self.session_tab_of(drag.pane)))
+            });
+        if pan_view.is_some_and(|view| self.views.get(view).in_context) {
             if m.kind == MouseEventKind::Drag(MouseButton::Middle) {
                 self.drag_context(m.column, m.row, viewport_h);
                 return;
             }
             let shift = m.modifiers.contains(KeyModifiers::SHIFT);
             if let Some(pane) = wall {
+                let view = self.view_id(pane, self.session_tab_of(pane));
                 let right = match m.kind {
                     MouseEventKind::Down(MouseButton::Middle) => {
                         self.context_drag = Some(ContextDrag {
@@ -3028,8 +3137,8 @@ impl App {
                     _ => None,
                 };
                 if let Some(right) = right {
-                    self.session_input_geometry(pane, viewport_h);
-                    self.pan_horizontal(right);
+                    self.session_input_geometry(view, pane, viewport_h);
+                    self.pan_horizontal(view, right);
                     return;
                 }
             }
@@ -3044,7 +3153,8 @@ impl App {
                     .find(|(_, r, _)| r.contains(point))
                 {
                     self.layout.set_focus(pane);
-                    self.size = size;
+                    let view = self.view_id(pane, self.session_tab_of(pane));
+                    self.views.get_mut(view).size = size;
                     return;
                 }
                 if let Some(&(pane, _)) = self
@@ -3054,7 +3164,8 @@ impl App {
                     .find(|(_, r)| r.contains(point))
                 {
                     self.layout.set_focus(pane);
-                    self.toggle_wall();
+                    let view = self.view_id(pane, self.session_tab_of(pane));
+                    self.toggle_wall_in(view);
                     return;
                 }
                 if let Some(&(shell_id, bar)) = self
@@ -3171,16 +3282,19 @@ impl App {
                 if let Some((id, _, _)) = target {
                     self.layout.set_focus(id);
                 }
-                if wall.is_some() {
-                    if self.in_context {
-                        self.context_panned = false;
-                    }
-                    self.sel = self
+                if let Some(pane) = wall {
+                    let view = self.view_id(pane, self.session_tab_of(pane));
+                    let selected = self
                         .hits
                         .blocks
                         .iter()
                         .find(|(_, rect)| rect.contains(position))
                         .map(|(event, _)| *event);
+                    let view = self.views.get_mut(view);
+                    if view.in_context {
+                        view.context_panned = false;
+                    }
+                    view.sel = selected;
                     return;
                 }
 
@@ -3237,7 +3351,8 @@ impl App {
                     }
                     pane::Kind::System => {}
                     pane::Kind::Wall | pane::Kind::SessionTab(_) => {
-                        self.scroll_session_wheel(id, viewport_h, rows)
+                        let view = self.view_id(id, self.session_tab_of(id));
+                        self.scroll_session_wheel(view, id, viewport_h, rows)
                     }
                 }
             }
@@ -3580,17 +3695,6 @@ impl App {
         let _ = std::process::Command::new("open").arg(&url).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]
         let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-    }
-
-    /// Rows above the viewport in the wall, used by the draw pass.
-    pub fn scroll_rows(&self, viewport_h: u16) -> usize {
-        let max = self.max_scroll(viewport_h);
-        let s = if self.follow {
-            max
-        } else {
-            self.scroll.min(max)
-        };
-        s - s % usize::from(self.size.pitch())
     }
 }
 
@@ -4738,7 +4842,7 @@ mod layout_tests {
             5,
         );
 
-        assert_eq!(app.sel, Some(event));
+        assert_eq!(app.view().sel, Some(event));
         assert_eq!(app.kind_in(0), pane::Kind::Wall);
         assert_eq!(app.kind_in(detail), pane::Kind::Detail);
         assert_eq!(app.layout.focus(), 0);
@@ -4861,7 +4965,7 @@ mod question_tests {
                 .iter()
                 .position(|event| event.parent == Some(id) && event.kind == data::Kind::Answer)
                 .unwrap();
-            app.sel = Some(answer);
+            app.view_mut().sel = Some(answer);
             assert_eq!(app.answer_event().unwrap().id, id);
         }
         assert!(app.next_wakeup().is_none());
@@ -5041,25 +5145,25 @@ mod viewport_tests {
         let ids: Vec<_> = s.execution().map(|a| a.id.clone()).collect();
         let links = std::mem::take(&mut s.activities[1].links);
         let mut app = App::from_session(s);
-        app.refresh_layout(3);
-        app.sel = Some(2);
+        app.refresh_layout(app.view().id(), 3);
+        app.view_mut().sel = Some(2);
         app.toggle_detail_pin(0);
-        app.sel = Some(1);
-        app.scroll = 1;
+        app.view_mut().sel = Some(1);
+        app.view_mut().scroll = 1;
         app.prepare_detail(1).viewport.scroll = 7;
         app.imported.as_mut().unwrap().activities[1].links = links;
         app.sync_wall();
-        assert_eq!(app.sel, Some(2));
-        assert_eq!(app.scroll, 2);
+        assert_eq!(app.view().sel, Some(2));
+        assert_eq!(app.view().scroll, 2);
         assert_eq!(app.detail_event_index(0), Some(1));
         assert_eq!(app.detail_id(0), Some(DetailId::Imported(ids[2].clone())));
         assert_eq!(app.detail_id(1), Some(DetailId::Imported(ids[1].clone())));
         assert_eq!(app.prepare_detail(1).viewport.scroll, 7);
         assert_eq!(&app.wall_ids[3..], &ids[3..]);
-        app.refresh_layout(6);
-        assert_eq!(app.scroll, 1);
-        app.refresh_layout(3);
-        assert_eq!(app.scroll, 2);
+        app.refresh_layout(app.view().id(), 6);
+        assert_eq!(app.view().scroll, 1);
+        app.refresh_layout(app.view().id(), 3);
+        assert_eq!(app.view().scroll, 2);
         app.toggle_detail_pin(0);
         assert_eq!(app.detail_id(0), app.detail_id(1));
         assert!(app
@@ -5077,17 +5181,24 @@ mod viewport_tests {
             crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
                 .unwrap();
         let mut app = App::from_session(session);
-        assert_eq!(app.arrived, 169);
+        assert_eq!(app.view().slots, 169);
         assert_eq!(app.next_wakeup(), None);
         assert!(app.events().is_empty());
         let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
         frame(&mut app, &mut terminal);
-        for i in 1..app.arrived {
+        for i in 1..app.view().slots {
             key(&mut app, KeyCode::Right);
-            assert_eq!(app.sel, Some(i));
+            assert_eq!(app.view().sel, Some(i));
         }
         frame(&mut app, &mut terminal);
-        assert!(app.scroll > 0 && app.hits.blocks.iter().any(|(i, _)| *i == app.arrived - 1));
+        assert!(
+            app.view().scroll > 0
+                && app
+                    .hits
+                    .blocks
+                    .iter()
+                    .any(|(i, _)| *i == app.view().slots - 1)
+        );
         key(&mut app, KeyCode::Home);
         frame(&mut app, &mut terminal);
         let (i, area) = *app
@@ -5105,7 +5216,7 @@ mod viewport_tests {
             })
             .unwrap();
         click(&mut app, area);
-        assert_eq!(app.sel, Some(i));
+        assert_eq!(app.view().sel, Some(i));
         key(&mut app, KeyCode::Enter);
         frame(&mut app, &mut terminal);
         let session = app.imported.as_ref().unwrap();
@@ -5118,7 +5229,7 @@ mod viewport_tests {
                 .any(|line| line.to_string().contains(&id))
         );
         key(&mut app, KeyCode::Char('p'));
-        app.sel = Some(3);
+        app.view_mut().sel = Some(3);
         app.imported.as_mut().unwrap().activities.swap(native, 4);
         app.sync_wall();
         frame(&mut app, &mut terminal);
@@ -5157,13 +5268,13 @@ mod viewport_tests {
         );
         click(&mut app, dot); // Padding still belongs to the dot.
         frame(&mut app, &mut terminal);
-        assert_eq!(app.sel, Some(2));
+        assert_eq!(app.view().sel, Some(2));
         assert!(body_text(&app, &terminal, detail).contains("#3 Model inference  done"));
         app.toggle_detail_pin(detail);
         key(&mut app, KeyCode::Left);
         key(&mut app, KeyCode::Left);
         frame(&mut app, &mut terminal);
-        assert_eq!(app.sel, Some(0));
+        assert_eq!(app.view().sel, Some(0));
         assert_eq!(app.hits.blocks, slots);
         assert_eq!(
             app.detail_id(detail),
@@ -5180,7 +5291,7 @@ mod viewport_tests {
             dot.x + 1,
             dot.y,
         );
-        assert_eq!(app.sel, Some(2));
+        assert_eq!(app.view().sel, Some(2));
     }
 
     #[test]
@@ -5251,13 +5362,13 @@ mod viewport_tests {
         app.handle_paste("ignored");
         assert!(app.prompt.text.is_empty());
         assert_eq!(app.kind(), Kind::Wall);
-        assert_eq!(app.arrived, 3);
+        assert_eq!(app.view().slots, 3);
         app.try_open_shell(&crate::shell::executable()).unwrap();
         assert!(app.kind_is_shell());
         frame(&mut app, &mut terminal);
         app.close_focused_tab();
         assert!(app.shells.is_empty());
-        assert_eq!(app.sel, Some(1));
+        assert_eq!(app.view().sel, Some(1));
         assert_eq!(app.next_wakeup(), None);
     }
 
@@ -5274,7 +5385,7 @@ mod viewport_tests {
                 })
                 .collect();
         }
-        app.sel = Some(0);
+        app.view_mut().sel = Some(0);
         app
     }
 
@@ -5285,6 +5396,52 @@ mod viewport_tests {
         app.set_kind_in(right, kind);
         app.layout.set_focus(left);
         (left, right)
+    }
+
+    // L4.0a contract: one Session view exists, so every Session tab and pane shares
+    // it. This is the existing behaviour, made explicit. L4.0b gives each (pane, tab)
+    // its own view and replaces this expectation on purpose.
+    #[test]
+    fn every_session_tab_and_pane_resolves_to_the_one_shared_view() {
+        let mut app = app_with_events(6);
+        let wall = app.view_id(0, None);
+        assert_eq!(app.views.len(), 1);
+        assert_eq!(app.view_id(0, Some(1)), wall);
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        assert_eq!(app.view_id(left, None), wall);
+        assert_eq!(app.view_id(right, None), wall);
+    }
+
+    // Regression guard for the defect the first L4.0 port hit while building an
+    // Execution tile: geometry built for one mode was indexed against the other
+    // mode's projection. Both slot domains are asserted after every mode switch and
+    // at two widths, so a view whose flow outlives its projection fails here.
+    #[test]
+    fn drawn_tiles_index_the_projection_of_the_mode_they_draw() {
+        let session =
+            crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+                .unwrap();
+        let mut app = App::from_session(session);
+        for (width, height) in [(140, 32), (72, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for _ in 0..2 {
+                for size in [Size::Small, Size::Compact] {
+                    app.view_mut().size = size;
+                    app.invalidate_wall_geometry();
+                    frame(&mut app, &mut terminal);
+                    assert_eq!(app.view().flow.count, app.view().slots);
+                    for (slot, rect) in &app.hits.blocks {
+                        if app.view().in_context {
+                            assert!(*slot < app.context.count, "{width}x{height} ctx {slot}");
+                        } else {
+                            assert!(*slot < app.wall_ids.len(), "{width}x{height} exec {slot}");
+                        }
+                        assert!(rect.width > 0 && rect.height > 0);
+                    }
+                }
+                app.toggle_wall();
+            }
+        }
     }
 
     fn frame(app: &mut App, terminal: &mut Terminal<TestBackend>) {
@@ -5584,7 +5741,7 @@ mod viewport_tests {
         assert!(app.selection.is_none());
 
         select(&mut app, &mut terminal);
-        app.sel = Some(1);
+        app.view_mut().sel = Some(1);
         frame(&mut app, &mut terminal);
         assert!(app.selection.is_none());
         assert!(app.take_selection_copy().is_none());
@@ -5634,7 +5791,7 @@ mod viewport_tests {
         assert_eq!(app.details[&right].viewport.scroll, 3);
         key(&mut app, KeyCode::Char('k'));
         assert_eq!(app.details[&right].viewport.scroll, 3);
-        assert_eq!(app.sel, Some(0));
+        assert_eq!(app.view().sel, Some(0));
 
         frame(&mut app, &mut terminal);
         let right_bar = bar(&app, right);
@@ -5710,7 +5867,7 @@ mod viewport_tests {
         app.session.events[0].dur_ms = app.clock_ms - app.events()[0].start_ms + 225;
         app.session.events[0].outcome = data::Outcome::Completed;
         key(&mut app, KeyCode::Char('p'));
-        app.sel = Some(1);
+        app.view_mut().sel = Some(1);
         app.layout.set_focus(right);
         let mut terminal = Terminal::new(TestBackend::new(150, 20)).unwrap();
         frame(&mut app, &mut terminal);
@@ -5743,7 +5900,7 @@ mod viewport_tests {
         let scroll = app.details[&left].viewport.scroll;
         assert!(scroll > 0);
         app.set_kind(Kind::Wall);
-        app.sel = Some(1);
+        app.view_mut().sel = Some(1);
         frame(&mut app, &mut terminal);
         app.set_kind(Kind::Detail);
         frame(&mut app, &mut terminal);
@@ -5777,15 +5934,15 @@ mod viewport_tests {
         let mut app = app_with_events(2);
         let pane = app.layout.focus();
         app.set_kind(Kind::Detail);
-        app.sel = Some(1);
+        app.view_mut().sel = Some(1);
         key(&mut app, KeyCode::Char('p'));
         assert_eq!(app.details[&pane].pinned, Some(DetailId::Demo(1)));
         app.session.events.swap(0, 1);
-        app.sel = Some(1);
+        app.view_mut().sel = Some(1);
         assert_eq!(app.detail_event(pane).unwrap().id, 1);
         app.session.events.remove(0);
         app.arrived = 1;
-        app.sel = Some(0);
+        app.view_mut().sel = Some(0);
         app.prepare_detail(pane);
         assert_eq!(app.details[&pane].pinned, None);
         assert_eq!(app.detail_event(pane).unwrap().id, 0);
@@ -5902,10 +6059,10 @@ mod viewport_tests {
                 (r.right() - 2, r.y + 1),
             ]);
         }
-        app.follow = true;
+        app.view_mut().follow = true;
         for (x, y) in edges {
             mouse(&mut app, MouseEventKind::ScrollUp, x, y);
-            assert!(app.follow, "{x},{y}");
+            assert!(app.view().follow, "{x},{y}");
         }
         let r = app
             .hits
@@ -5919,17 +6076,17 @@ mod viewport_tests {
         assert_eq!(app.layout.focus(), left);
         app.set_kind_in(below, Kind::Wall);
         mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
-        assert!(app.follow);
+        assert!(app.view().follow);
         frame(&mut app, &mut terminal);
         mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
-        assert!(!app.follow);
+        assert!(!app.view().follow);
         assert_eq!(app.layout.focus(), left);
 
         // Do not trust a previous frame between changing a ratio and drawing.
-        app.follow = true;
+        app.view_mut().follow = true;
         app.layout.nudge(Dir::Horizontal, 0.2);
         mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
-        assert!(app.follow);
+        assert!(app.view().follow);
         let mut resized = Terminal::new(TestBackend::new(132, 42)).unwrap();
         frame(&mut app, &mut resized);
         let body = app
@@ -5945,8 +6102,8 @@ mod viewport_tests {
             body.right() - 1,
             body.bottom() - 1,
         );
-        assert!(!app.follow);
-        assert_eq!(app.flow.width, body.width);
+        assert!(!app.view().follow);
+        assert_eq!(app.view().flow.width, body.width);
     }
 
     #[test]
@@ -5964,24 +6121,24 @@ mod viewport_tests {
                 .1
         };
         let (left_body, right_body) = (pane_body(left), pane_body(right));
-        let (tile, _, gap) = app.size.dims();
+        let (tile, _, gap) = app.view().size.dims();
         let per_row = |width| usize::from((width + gap) / (tile + gap));
         let expected = per_row(left_body.width);
         assert_ne!(expected, per_row(right_body.width));
         assert_eq!(app.hits.wall, left_body);
         let expected_max = (app.arrived.div_ceil(expected) as u16)
-            .saturating_sub(app.wall_window_h(left_body.height));
+            .saturating_sub(app.view().wall_window_h(app.window_rows, left_body.height));
         assert_eq!(app.hits.wall_max_scroll, usize::from(expected_max));
         key(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.sel, Some(expected));
+        assert_eq!(app.view().sel, Some(expected));
         mouse(
             &mut app,
             MouseEventKind::ScrollUp,
             right_body.x,
             right_body.y,
         );
-        assert_eq!(app.flow.width, right_body.width);
-        assert_eq!(app.sel, Some(expected));
+        assert_eq!(app.view().flow.width, right_body.width);
+        assert_eq!(app.view().sel, Some(expected));
     }
     fn alt_z(app: &mut App) {
         app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT), 5);

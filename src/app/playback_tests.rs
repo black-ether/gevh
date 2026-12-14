@@ -155,7 +155,7 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
     click(&mut app, live);
     let t = Instant::now();
     app.control_at(Toggle, t);
-    assert_eq!(app.arrived, 1);
+    assert_eq!(app.view().slots, 1);
     assert!(app.context.rows.is_empty());
     app.advance_playback(t + Duration::from_millis(500));
     let tool = app
@@ -209,7 +209,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
     app.toggle_wall();
-    app.size = Size::Micro;
+    app.view_mut().size = Size::Micro;
     frame(&mut app, 80);
     let (pane, live) = app.hits.live_buttons[0];
     click(&mut app, live);
@@ -224,30 +224,36 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
         }
     }
     frame(&mut app, 80);
-    app.pan_horizontal(true);
-    let left = app.left;
+    app.view_mut().pan_horizontal(true);
+    let left = app.view().left;
     assert!(left > 0);
-    let selected = app.sel.map(|i| app.slot_id(i));
-    app.scroll = 3;
+    let selected = app.view().sel.map(|i| app.slot_id(app.view().id(), i));
+    app.view_mut().scroll = 3;
     for step in 1..=10 {
         app.advance_playback(t + Duration::from_millis((steps + step) * 250));
         frame(&mut app, 80);
-        assert_eq!((app.left, app.scroll), (left, 3));
-        assert_eq!(app.sel.map(|i| app.slot_id(i)), selected);
+        assert_eq!((app.view().left, app.view().scroll), (left, 3));
+        assert_eq!(
+            app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
+            selected
+        );
         assert!(app.details[&pane].live);
     }
     app.toggle_wall();
     frame(&mut app, 100);
     // A shell has no destination. Live and the saved pan survive the switch.
-    app.sel = app
+    app.view_mut().sel = app
         .wall_ids
         .iter()
         .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
-    assert!(app.sel.is_some());
+    assert!(app.view().sel.is_some());
     app.toggle_wall();
     frame(&mut app, 80);
-    assert_eq!((app.left, app.scroll), (left, 3));
-    assert_eq!(app.sel.map(|i| app.slot_id(i)), selected);
+    assert_eq!((app.view().left, app.view().scroll), (left, 3));
+    assert_eq!(
+        app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
+        selected
+    );
     assert!(app.details[&pane].live);
 
     let mut reader =
@@ -329,7 +335,7 @@ fn playback_animation_clock_pause_speed_and_accounting() {
 fn session_progress_follows_the_target_not_the_playhead() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
-    app.sel = Some(7);
+    app.view_mut().sel = Some(7);
     let full = frame(&mut app, 120);
     assert!(
         full.contains("Session · 8/169 (5%) · 00:00:07 / 00:11:09"),
@@ -345,7 +351,7 @@ fn session_progress_follows_the_target_not_the_playhead() {
     let current = frame(&mut app, 120);
     assert!(current.contains("Observed · 8/8 (100%) · 00:00:07 / 00:11:09"));
     app.advance_playback(t + Duration::from_secs(18));
-    app.sel = Some(0);
+    app.view_mut().sel = Some(0);
     let narrow = frame(&mut app, 72);
     assert_eq!(app.detail_event_index(pane), Some(7));
     assert!(
@@ -365,7 +371,7 @@ fn session_progress_keeps_round_and_source_positions_distinct() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
     app.toggle_wall();
-    app.sel = Some(app.context.rows[2].start + 10);
+    app.view_mut().sel = Some(app.context.rows[2].start + 10);
     let context = frame(&mut app, 160);
     println!("{context}");
     assert!(context.contains("Round 03") && context.contains("first seen 00:00:11"));
@@ -489,10 +495,10 @@ fn private_reference_walls_and_live_detail() {
     let mut app = App::load_recording("codex", std::path::Path::new(&path)).unwrap();
     app.open_prompt_workspace();
     let ids = app.wall_ids.clone();
-    app.sel = Some(88);
+    app.view_mut().sel = Some(88);
     let session = frame(&mut app, 120);
     assert!(session.contains("Session · 89/171 (52%)") && session.contains("/ 00:15:26"));
-    app.sel = app.wall_ids.iter().position(|id| {
+    app.view_mut().sel = app.wall_ids.iter().position(|id| {
         app.snapshot().unwrap().semantic_activity(id).unwrap().label == "request_user_input_async"
     });
     let tool = frame(&mut app, 120);
@@ -508,7 +514,7 @@ fn private_reference_walls_and_live_detail() {
         if frames % 8 == 0 {
             app.toggle_wall();
         }
-        app.size = Size::ALL[frames % 4];
+        app.view_mut().size = Size::ALL[frames % 4];
         frame(&mut app, if frames % 2 == 0 { 100 } else { 120 });
         if let Some(DetailId::Imported(id)) = app.detail_id(pane) {
             assert!(app.snapshot().unwrap().resolve(&id).is_some());
@@ -534,7 +540,7 @@ fn duration_colors_follow_incremental_snapshots() {
     while let Some(delay) = app.playback.as_ref().unwrap().wakeup(now) {
         now += delay;
         app.advance_playback(now);
-        app.sel = None;
+        app.view_mut().sel = None;
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         let buf = terminal.backend().buffer();
         for &(index, r) in &app.hits.blocks {
@@ -666,14 +672,14 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         app.open_prompt_workspace();
         app.restore_appearance(&format!("color_profile={profile}"));
         app.reveal_rate = 10;
-        app.sel = Some(7);
+        app.view_mut().sel = Some(7);
         frame(&mut app, 120);
         let (pane, pin) = app.hits.detail_pin_buttons[0];
         click(&mut app, pin);
         let pinned = app.detail_id(pane);
         app.seek(Duration::from_millis(7367));
         assert_eq!(app.detail_id(pane), pinned);
-        assert_eq!(app.sel, Some(7));
+        assert_eq!(app.view().sel, Some(7));
         let message = frame(&mut app, 120);
         assert!(
             message.contains("example 16") && message.contains("Observed · 8/8 (100%) · 00:00:07"),
@@ -687,7 +693,7 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         assert!(frame(&mut app, 120).contains("Waiting for pinned item"));
         assert_eq!(app.details[&pane].pinned, pinned);
         assert!(app.context.references.is_empty());
-        assert!(app.sel.is_none_or(|i| i < app.arrived));
+        assert!(app.view().sel.is_none_or(|i| i < app.view().slots));
         app.seek(Duration::from_millis(7367));
         assert_eq!(app.detail_id(pane), pinned);
         let live = app.hits.live_buttons[0].1;
@@ -714,27 +720,33 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
 fn seek_clamps_both_walls_and_keeps_input_pin_by_source() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
-    app.sel = Some(app.arrived - 1);
-    app.size = Size::Large;
-    app.scroll = 12;
+    app.view_mut().sel = Some(app.view().slots - 1);
+    app.view_mut().size = Size::Large;
+    app.view_mut().scroll = 12;
     frame(&mut app, 80);
     app.toggle_wall();
-    app.sel = Some(app.context.rows[2].start + 10);
+    app.view_mut().sel = Some(app.context.rows[2].start + 10);
     frame(&mut app, 160);
     let (pane, pin) = app.hits.detail_pin_buttons[0];
     click(&mut app, pin);
     let input = app.detail_id(pane);
-    app.scroll = 22;
-    app.pan_horizontal(true);
+    app.view_mut().scroll = 22;
+    app.view_mut().pan_horizontal(true);
     app.seek(Duration::from_secs(40));
-    assert_eq!(app.sel.map(|i| app.slot_id(i)), input);
+    assert_eq!(
+        app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
+        input
+    );
     assert!(app.detail_input(pane).is_some());
     app.seek(Duration::ZERO);
-    assert_eq!((app.sel, app.left, app.scroll), (None, 0, 0));
+    assert_eq!(
+        (app.view().sel, app.view().left, app.view().scroll),
+        (None, 0, 0)
+    );
     assert!(frame(&mut app, 80).contains("Waiting for pinned item"));
     app.toggle_wall();
     frame(&mut app, 80);
-    assert!(app.scroll <= app.hits.wall_max_scroll);
+    assert!(app.view().scroll <= app.hits.wall_max_scroll);
     app.seek(Duration::MAX);
     assert_eq!(app.detail_id(pane), input);
     assert!(app.detail_input(pane).is_some());
@@ -825,15 +837,15 @@ fn measure_seek_latency() {
 fn empty_execution_after_seek_has_no_selectable_slot() {
     let mut app = load("codex.jsonl");
     app.seek(Duration::ZERO);
-    assert_eq!(app.arrived, 0);
-    app.move_sel_linear(1, 8);
-    assert_eq!(app.sel, None);
-    app.move_sel(1, 8);
-    assert_eq!(app.sel, None);
+    assert_eq!(app.view().slots, 0);
+    app.move_sel_linear(app.view().id(), 1, 8);
+    assert_eq!(app.view().sel, None);
+    app.move_sel(app.view().id(), 1, 8);
+    assert_eq!(app.view().sel, None);
     app.toggle_wall();
     app.toggle_wall();
     app.seek(Duration::from_secs(1));
-    assert_eq!(app.sel, Some(0));
+    assert_eq!(app.view().sel, Some(0));
 }
 
 #[test]
@@ -854,7 +866,7 @@ fn seek_and_play_render_the_same_wall_colors_boundaries_and_references() {
         assert_eq!(sought.context.references, played.context.references);
         assert_eq!(sought.live_id, played.live_id);
         let render = |app: &mut App| {
-            app.sel = None;
+            app.view_mut().sel = None;
             let mut terminal = Terminal::new(TestBackend::new(112, 24)).unwrap();
             terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
             terminal.backend().buffer().clone()

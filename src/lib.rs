@@ -11,6 +11,7 @@ mod layout;
 mod metrics;
 mod pty;
 mod selection;
+mod session_view;
 mod shell;
 mod shortcuts;
 mod ui;

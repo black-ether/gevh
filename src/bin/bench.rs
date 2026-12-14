@@ -95,7 +95,7 @@ fn bench(app: &mut App, mode: Mode) {
             w,
             h,
             app.arrived,
-            app.flow.rows,
+            app.wall_rows(),
             avg,
             p50,
             p95,
@@ -134,14 +134,14 @@ fn dump_frames(opts: DumpOpts) {
             .count();
     }
     app.glyphs = opts.glyphs;
-    app.size = opts.size;
-    app.flow.width = 0;
-    app.sel = opts.select;
+    app.set_wall_size(opts.size);
+    app.invalidate_wall_geometry();
+    app.select_wall(opts.select);
     // `--detail` selects an event and shows its detail tab; the tab itself always exists.
     // Pane 0 is the wall; `--detail` splits a second pane for the detail view.
     app.set_kind(PaneKind::Wall);
-    if opts.detail && app.sel.is_none() {
-        app.sel = Some(0);
+    if opts.detail && opts.select.is_none() {
+        app.select_wall(Some(0));
     }
     if let Some(dir) = &opts.split {
         let dir = if dir.starts_with('v') {
@@ -156,8 +156,7 @@ fn dump_frames(opts: DumpOpts) {
         app.set_detail_scroll(app.layout.focus(), opts.detail_scroll);
     }
     if let Some(s) = opts.scroll {
-        app.follow = false;
-        app.scroll = s.into();
+        app.scroll_wall_to(s.into());
     }
     let mut terminal = Terminal::new(TestBackend::new(opts.w, opts.h)).unwrap();
     terminal.draw(|f| draw(f, &mut app)).unwrap();

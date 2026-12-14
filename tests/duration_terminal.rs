@@ -21,11 +21,11 @@ fn duration_selection_diffs_do_not_leak_attributes_in_conpty() {
     .unwrap();
     let toggle = KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE);
     for size in Size::ALL {
-        app.size = size;
+        app.set_wall_size(size);
         for _ in 0..2 {
             // Move between a brick and a model dot on the same terminal.
             for index in [1, 6] {
-                app.sel = Some(index);
+                app.select_wall(Some(index));
                 terminal.draw(|f| draw(f, &mut app)).unwrap();
             }
             app.settings_open = true;
