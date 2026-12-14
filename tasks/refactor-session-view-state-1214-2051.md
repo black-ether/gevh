@@ -2,7 +2,7 @@
 - What changed: new `src/session_view.rs` (SessionView, SessionViewId, Views, SavedWall); `App` lost the thirteen wall fields and gained `views` plus explicit-view operations (`view_id`, `toggle_wall_in`, `refresh_layout(view, w)`, `session_input_geometry(view, …)`, `scroll_session_wheel(view, …)`, `pan_horizontal(view, …)`, `move_sel(view, …)`); derived slot count moved into the view (`SessionView::slots`), the live demo keeps the shared arrival counter; `ui::draw_wall_area` takes the receiving view id, mutates it in `prepare_wall` and then paints read-only; `bench`/`main` use five narrow wall helpers instead of private fields.
 - How: state extraction with behaviour preserved, verified by the full suite before adding the two new contract tests. No view is installed or swapped during a frame; there is no active-view field.
 - Left over: L4.0b–e (documented below), and the port-era behavioural failures whose exact assertion was never recorded (category 4 in the regression table).
-- Binary size: not measured. No dependency or feature change; the extraction moves fields between structs.
+- Binary size: `cargo build --offline --release` on this host, same command both sides: `gevh.exe` 2,553,856 → 2,575,872 (+22,016, +0.86%), `bench.exe` 1,516,544 → 1,529,856 (+13,312, +0.88%). Baseline measured from a worktree at `b0d49a0`. The MAP footprint table's older absolute numbers come from a different toolchain snapshot; this pair is apples-to-apples.
 
 Agent: Coder S
 Started: 2026-12-14T20:51:15+08:00

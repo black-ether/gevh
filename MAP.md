@@ -95,6 +95,8 @@ Measured on Windows on 2026-12-12 with `cargo build --release` before and after 
 | `gevh.exe` | 1,620,992 | 1,645,056 | +24,064 (+1.5%) |
 | `bench.exe` | 987,136 | 999,424 | +12,288 (+1.2%) |
 
+L4.0a re-measured the same command on 2026-12-14 with the current toolchain, before (`b0d49a0`) and after the Session-view extraction: `gevh.exe` 2,553,856 → 2,575,872 (+0.86%), `bench.exe` 1,516,544 → 1,529,856 (+0.88%). Absolute sizes differ from the table above because the toolchain changed; only that pair is directly comparable.
+
 ### Checks
 
 Run from the root: `cargo build --release`, `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt -- --check` (`cargo fmt` after Rust edits). Tests live inline in source and in `tests/duration_terminal.rs` for incremental Crossterm output; `cargo test --lib bsp::` focuses on pane geometry. For input/rendering edits, verify resize, tab focus, and mouse hit-testing in a real terminal; on Unix use `python tools/drive_pty.py target/release/gevh`. For performance edits, compare `cargo run --release --bin bench` before/after; use `-- --widths` for glyph diagnostics.
