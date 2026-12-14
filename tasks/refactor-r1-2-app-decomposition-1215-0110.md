@@ -2,10 +2,28 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T00:54:01+08:00 (R1.1, same session) / R1.2 work began 2026-12-15T01:13:00+08:00
-- Completed: _pending_
+- Completed: 2026-12-15T01:40:01+08:00
 - Repository: https://github.com/black-ether/gevh
 - Branch: `r1-app-test-module-relocation` (continues R1.1 from `04b391c`)
 - Baseline: `04b391c` — R1.1 accepted (`src/app.rs` 4,286 lines, 282 tests green)
+
+## Report
+
+- Outcome: done. Six operational responsibilities moved out of `src/app.rs` into child
+  modules as plain `impl App` blocks; architecture, state ownership, public surface and
+  every rendered frame are unchanged.
+- What changed: `src/app.rs` 4,286 → 1,824 lines; new `src/app/input_key.rs` (541),
+  `input_mouse.rs` (774), `terminals.rs` (245), `persist.rs` (593), `tabs.rs` (205),
+  `panes.rs` (143). 66 methods and 14 supporting items moved; 30 methods, 3 types and 2
+  fields gained `pub(super)`; `layout_tests.rs` gained one import line.
+- How: each `fn` block was cut with its doc comments and re-inserted verbatim into a child
+  `impl App` (4-space indentation preserved), so every moved body is byte-identical; the
+  three exceptions are rustfmt re-wrapping signatures that grew past the line limit. Verified
+  per step and globally against `HEAD:src/app.rs` by token comparison.
+- Left over: none failing. Test inventory identical (282), the eight `--dump`
+  configurations byte-identical, clippy/fmt/release clean. One pre-existing PTY test flake
+  observed and recorded, not investigated. Deferred by design: Detail/playback extraction
+  (R1.3), `viewport_tests` splitting, production clusters named in the task prompt.
 
 ## Original prompt (verbatim)
 
@@ -230,3 +248,170 @@ earlier runs were green (272 passed / 0 failed / 10 ignored).
   pushes it past the line limit; tokens unchanged.
 - Verification: 19 methods match the original; check, fmt, clippy clean; `cargo test --lib`
   272 passed / 0 failed / 10 ignored.
+
+### Step 6 — `app/panes.rs`
+
+- Moved: `open_prompt_workspace`, `nudge_focused`, `zoomed`, `pane_areas`, `toggle_zoom`,
+  `settle_zoom`, `split_focused`, `close_focused_pane`, `invalidate_pane_geometry`.
+  `app.rs` 1,963 → 1,824 lines; `panes.rs` 143 lines. No supporting item moved.
+- Visibility changes (all `pub(super)`): `nudge_focused` and `close_focused_pane` (called
+  from `input_key.rs` and the tests), `invalidate_pane_geometry` (called from `persist.rs`
+  and from `close_focused_pane`). `zoomed`, `pane_areas` and `settle_zoom` keep
+  `pub(crate)` (`ui.rs`); `toggle_zoom`, `split_focused` and `open_prompt_workspace` keep
+  `pub`.
+- Verification: 9 methods byte-identical; check, fmt, clippy clean; `cargo test --lib`
+  272 passed / 0 failed / 10 ignored.
+
+## Final verification
+
+Run at `e788ec8` (step 6), full regression sweeps on the final tree.
+
+### Test inventory and assertions
+
+- `cargo test --lib -- --list`: 282 test names, `diff` against the R1.1/R1.2 baseline list
+  is **empty**. No test lost, renamed or duplicated; module paths are unchanged
+  (`app::viewport_tests::…` etc.) because no test module moved in this round.
+- Test-file diff `04b391c..HEAD`: one insertion in `src/app/layout_tests.rs`
+  (`use super::persist::escape_shell;`) and nothing else — every assertion, fixture and
+  helper body is byte-identical.
+- `cargo test --all-targets`: lib 272 passed / 0 failed / 10 ignored, plus 4 and 1 in the
+  other targets. Same result set as the baseline.
+
+### Relocated production functions — full accounting
+
+`impl App` at the baseline: 154 methods. Now: 84 in `src/app.rs`, 70 in child modules
+(66 `impl App` methods + the 4 methods of the moved `impl TabSlot`). Verified disjoint and
+complete by `r12_account.py`, which token-compares every moved block against
+`04b391c:src/app.rs` and reports zero differences.
+
+| Module | Methods | Supporting items |
+|---|---:|---|
+| `input_key.rs` | 2 | — |
+| `input_mouse.rs` | 7 | `Drag`, `ContextDrag`, `grabs`, `drag_axis` |
+| `terminals.rs` | 19 | `MissingShell` |
+| `persist.rs` | 10 (+4 in `impl TabSlot`) | `TabSlot`, `impl TabSlot`, `TERMINAL_TOKEN`, `SHELL_SEPARATOR`, `escape_shell`, `unescape_shell`, `PendingTabs`, `PaneTabs`, `parse_pane_tabs`, `parse_tab_strip` |
+| `tabs.rs` | 19 | — |
+| `panes.rs` | 9 | — |
+| **total** | **70** | **14** |
+
+Nothing else changed: `git diff --stat 04b391c..HEAD -- src/app.rs` is deletions of moved
+blocks plus the module declarations; every remaining production method (84) is untouched.
+
+### Visibility changes (complete list)
+
+30 methods, 3 types and 2 fields, all `pub(super)` — i.e. visible to `app` and its
+children, the narrowest visibility that lets sibling modules and the existing test modules
+call them. No `pub(crate)`, no `pub`, and no field visibility changed anywhere:
+`pub(super) fn` — `session_input_geometry`, `pan_horizontal`; `spawn_shell`, `insert_shell`,
+`insert_detached_shell`, `focused_shell_id`, `open_shell`, `open_shell_with`,
+`try_open_shell`, `pane_terminals`, `terminal_ids`, `terminal_owner`, `terminal_shell`,
+`send_terminal_key`, `insert_missing_shell`, `remove_unused_shell`; `escape_shell`,
+`current_layout_preferences`, `choose_layout`; `choose_tab_type`, `next_tab`, `prev_tab`,
+`open_tabs`, `configured_kind`, `session_tab_of`, `add_session_tab`, `close_focused_tab`;
+`nudge_focused`, `close_focused_pane`, `invalidate_pane_geometry`.
+`pub(super)` items: `struct Drag`, `struct ContextDrag`, `struct PendingTabs` (with
+`shells`/`active`). Each is justified inline in its step's log entry above.
+
+### Checks
+
+- `cargo build --release` — clean.
+- `cargo clippy --all-targets -- -D warnings` — clean.
+- `cargo fmt -- --check` — clean.
+- `cargo test --all-targets` — 272 / 0 / 10 + 4 + 1 passed, exit 0.
+
+### Bench `--dump` comparison (eight configurations)
+
+`bench --dump` run from a separate worktree at `04b391c` and from this tree, byte-compared:
+
+| # | Configuration | Result |
+|---|---|---|
+| 1 | defaults (120×34) | identical |
+| 2 | `--large` | identical |
+| 3 | `--emoji` | identical |
+| 4 | `--select 5` | identical |
+| 5 | `--scroll 9` | identical |
+| 6 | `--split h` | identical |
+| 7 | `--split v --detail --select 2` | identical |
+| 8 | `--stress` | identical |
+
+### Binary size and source line counts
+
+| Artifact | `04b391c` | now | Change |
+|---|---:|---:|---:|
+| `gevh.exe` | 2,610,688 | 2,609,152 | −1,536 (−0.06%) |
+| `bench.exe` | 1,566,720 | 1,564,160 | −2,560 (−0.16%) |
+| `inspect.exe` | 501,248 | 501,248 | 0 |
+| `src/app.rs` | 4,286 lines | 1,824 lines | −2,462 |
+| `src/` total | 29,507 lines / 43 files | 29,547 lines / 49 files | +40 / +6 |
+
+The +40 lines are the six `use super::*;` + `impl App { }` wrappers, the module
+declarations, three `use` lines in `app.rs`, one test import, and the rustfmt re-wraps of
+three signatures (`spawn_shell`, `insert_shell`, `open_tabs`).
+
+### Pre-existing failures
+
+Only the PTY-timing flake recorded above
+(`app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone`, and once
+`app::layout_tests::terminal_tabs_remember_which_shell_they_run`): 3 failures in 24 repeat
+runs of `cargo test --lib`, 0 in the other 21 and 0 in every `--all-targets` run used as a
+checkpoint. Both are in the shell/PTY family Ether documented; not reopened.
+
+## Checklist
+
+- [x] Physically separate the six responsibilities, without architecture or state changes
+  - Where: `src/app/{input_key,input_mouse,terminals,persist,tabs,panes}.rs`
+  - Evidence: 70 methods + 14 items moved, token-identical to `04b391c`; `App`'s field list is unchanged
+- [x] Separate `impl App` blocks in child modules, `managed.rs` pattern
+  - Where: each module opens with `use super::*;` and holds one `impl App { … }`
+  - Evidence: no traits, services or new types that own state; `cargo clippy -D warnings` clean
+- [x] Preserve all `App` fields and state ownership
+  - Where: `src/app.rs` struct definition
+  - Evidence: no field added, removed, retyped or re-visited; only `Drag`/`ContextDrag`/`PendingTabs`/`MissingShell` changed *file*
+- [x] Preserve public APIs and re-exports
+  - Where: `src/lib.rs`, method visibilities
+  - Evidence: no `pub` item was narrowed; clippy clean across `--all-targets` (main, bench, inspect all still compile)
+- [x] Preserve dispatch order, early returns and event routing
+  - Where: `handle_key`, `handle_mouse`
+  - Evidence: byte-identical bodies; 282-test inventory unchanged and green
+- [x] Preserve terminal ownership, negotiated input, shell restoration and lifecycle
+  - Where: `terminals.rs`, `pty.rs` untouched
+  - Evidence: byte-identical bodies; `app::managed`, `layout_tests`, `shell_identity_tests` pass
+- [x] Preserve tab persistence, layout presets and panel zoom
+  - Where: `persist.rs`, `tabs.rs`, `panes.rs`
+  - Evidence: byte-identical bodies; layout/preset/zoom tests pass; eight dumps identical
+- [x] Widen visibility only where required, narrowest appropriate, documented
+  - Where: this file, "Visibility changes"
+  - Evidence: 30 methods + 3 types + 2 fields, all `pub(super)`; complete list above
+- [x] No traits, services, message buses or new abstraction layers
+  - Where: the six modules
+  - Evidence: `git show --stat` = moved lines, `impl App`, imports and declarations only
+- [x] Test modules untouched this round
+  - Where: `src/app/*_tests.rs`
+  - Evidence: `git diff 04b391c..HEAD -- src/app/*_tests.rs` = one import line
+- [x] Commit each coherent extraction separately
+  - Where: `3854841`, `678dda1`, `295857b`, `85a7ac6`, `42f4023`, `e788ec8`
+  - Evidence: one commit per module, each with its task-file log entry
+- [x] Compare relocated bodies, check formatting/compilation, run subsystem tests per step
+  - Where: step log entries above
+  - Evidence: `r12_verify.py` per step + `cargo check/fmt/clippy/test --lib`
+- [x] Full regression suite, Clippy and release build at the final checkpoint
+  - Where: this file, "Checks"
+  - Evidence: `cargo test --all-targets` 272/0/10 + 4 + 1, clippy and fmt clean, `cargo build --release` clean
+- [x] Complete test inventory; assertions unchanged; all production functions accounted for
+  - Where: this file, "Test inventory and assertions", "Relocated production functions"
+  - Evidence: empty inventory diff; one-line test diff; 84 + 70 = 154 with zero token differences
+- [x] Eight bench `--dump` configurations compared with the baseline
+  - Where: this file, "Bench `--dump` comparison"
+  - Evidence: all eight byte-identical against a `04b391c` worktree
+- [x] Binary size and before/after line counts recorded
+  - Where: this file, "Binary size and source line counts"; `MAP.md`
+  - Evidence: table above
+- [x] Pre-existing failures recorded without reopening them
+  - Where: this file, "Pre-existing intermittent failure"
+  - Evidence: 3/24 repeat runs, both tests named, no investigation started
+- [x] `MAP.md` and task record updated
+  - Where: `MAP.md` (`src/app.rs` entry, new `src/app/` production-modules entry, R1.2 size paragraph); this file
+  - Evidence: both describe the six modules and their contents
+- [x] Push the completed branch and stop at awaiting evaluation
+  - Where: `origin/r1-app-test-module-relocation`
+  - Evidence: `git push`; branch reported as awaiting evaluation
