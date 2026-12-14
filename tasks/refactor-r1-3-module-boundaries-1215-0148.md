@@ -2,10 +2,28 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T01:47:57+08:00
-- Completed: _pending_
+- Completed: 2026-12-15T02:08:47+08:00
 - Repository: https://github.com/black-ether/gevh
 - Branch: `r1-app-test-module-relocation` (continues from `cb8ac1c`)
 - Baseline for this round: `cb8ac1c` — R1.2 accepted (`src/app.rs` 1,824 lines, 282 tests)
+
+## Report
+
+- Outcome: done. Detail/Answer coordination and the playback transport are now child modules,
+  and `viewport_tests` is split by responsibility; behaviour, state ownership, public surface
+  and every rendered frame are unchanged.
+- What changed: new `src/app/detail.rs` (224 lines) and `src/app/playback.rs` (133);
+  `src/app.rs` 1,824 → 1,488 lines. `src/app/viewport_tests.rs` 3,517 → 952 lines became
+  `view_tests.rs` (10 tests), `nav_tests.rs` (12), `detail_tests.rs` (10), `live_tests.rs` (5),
+  the narrowed `viewport_tests.rs` (19) and `test_support.rs` (21 shared fixtures).
+  `docs/R1-RESPONSIBILITY-MAP.md`, `MAP.md`, `PLAN.md` and the R1.2 field-visibility wording
+  updated.
+- How: the same production cutter as R1.2 (verbatim block cut, `pub(super)` derived from call
+  sites) and a test splitter that partitions items by name and proves each block byte-identical
+  to `HEAD`. Verified per extraction with token comparisons, `cargo check`, `fmt`, strict clippy
+  and `cargo test --lib`; one `--all-targets` checkpoint at the end.
+- Left over: none failing. One known PTY flake observed and recorded. `main` untouched, no L4.1
+  work started; the branch is at awaiting evaluation for Ether.
 
 ## Original prompt (verbatim)
 
@@ -256,3 +274,103 @@ Verification:
 Visibility added (test-only code): `pub(super)` on the 21 shared helpers, on
 `struct Inspection` and its 13 fields (tests in other modules read `sel`, `slots`,
 `flow`, `mode`, `follow`), and no production visibility change at all.
+
+## Final verification (whole R1 range)
+
+Baseline for every comparison: `03afb68`, the accepted L4.0 tip, built in a detached
+worktree with its own target directory.
+
+### Accounting
+
+- **Functions and types.** `r13_account.py` walks the pre-R1 production slice of
+  `src/app.rs` (lines 1–4268, before the first inline `#[cfg(test)]` module) plus
+  `src/app/managed.rs`: 174 `fn` blocks and 33 top-level items. All 174 blocks are present
+  exactly once across `src/app.rs` and its ten production child modules, token-identical
+  apart from `pub(super) ` and three rustfmt re-wraps; all 33 types/consts/fns match. No
+  pre-R1 production item is missing, duplicated or edited.
+- **Tests.** 282 test names before and after. The multiset of test *leaf* names is
+  identical, so no test was lost, renamed or duplicated; the only differences are the 37
+  module-path changes listed under step B. `git diff 03afb68..HEAD -- 'src/app/*_tests.rs'`
+  shows one insertion in `layout_tests.rs` (the `escape_shell` import, R1.2); every other
+  test file is either new (byte-copies of the blocks it holds) or untouched.
+- **Assertions.** No assertion, fixture or helper body was edited: test blocks were cut and
+  pasted at column 0, and the only added text is `pub(super)` on shared test fixtures.
+
+### Checks
+
+- `cargo test --all-targets`: lib 272 passed / 0 failed / 10 ignored, plus 4 and 1 in the
+  other targets. Exit 0.
+- `cargo clippy --all-targets -- -D warnings`: clean.
+- `cargo fmt -- --check`: clean.
+- `cargo build --release`: clean.
+
+### Bench `--dump` configurations
+
+`bench --dump` from the `03afb68` worktree and from this tree, byte-compared: defaults
+(120×34), `--large`, `--emoji`, `--select 5`, `--scroll 9`, `--split h`,
+`--split v --detail --select 2`, `--stress` — **all eight identical**.
+
+### Sizes
+
+| Artifact | `03afb68` | now | Change |
+|---|---:|---:|---:|
+| `gevh.exe` | 2,610,688 | 2,609,664 | −1,024 (−0.04%) |
+| `bench.exe` | 1,566,720 | 1,565,184 | −1,536 (−0.10%) |
+| `inspect.exe` | 501,248 | 501,248 | 0 |
+| `src/app.rs` | 10,023 lines | 1,488 lines | −8,535 |
+| `src/` tree | 29,530 lines / 37 files | 29,534 lines / 56 files | +4 / +19 |
+
+The +4 net lines are module wrappers (`use super::*;` + `impl App { }`), the module
+declarations, the re-export lines and three rustfmt re-wraps; bodies are unchanged.
+
+### Known intermittent failures
+
+`app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone` failed once
+during step B (`terminal never printed "AFTER_A"`) and passed on the targeted rerun; the
+whole `--all-targets` checkpoint was green. Recorded, not investigated — it is the PTY
+timing family from L4.0e, unaffected by moving files.
+
+## Checklist
+
+- [x] Detail and Answer coordination, with related supporting types, extracted
+  - Where: `src/app/detail.rs` (12 methods; `DetailId`, `TextViewport` + impl, `DetailView`)
+  - Evidence: 16 blocks verbatim in `HEAD`; `verify_moved_blocks.py` 15/15 unchanged
+- [x] Playback transport extracted
+  - Where: `src/app/playback.rs` (5 methods; `TimelineDrag` + impl)
+  - Evidence: 7 blocks verbatim; 6/6 unchanged by the checker
+- [x] Prompt submission and glyph helpers placed by dependency, not by convention
+  - Where: `submit_question`/`submit_prompt`, `status_glyph`/`kind_glyph`/`tile_glyph` stay in `app.rs`
+  - Evidence: reasons recorded under Plan; both mutate/read shared session and view state, neither owns Detail state
+- [x] No additional module created without a coherent responsibility
+  - Where: `src/app/` gained exactly `detail.rs`, `playback.rs`, `test_support.rs` and the four test modules
+  - Evidence: `git diff --stat 03afb68..HEAD -- src/app/`
+- [x] `viewport_tests` separated by responsibility, reusing existing modules where appropriate
+  - Where: `view_tests`, `nav_tests`, `detail_tests`, `live_tests`, narrowed `viewport_tests`, shared `test_support`
+  - Evidence: 81/81 items partitioned, 56 tests, no duplicates (`r13_verify_tests.py`)
+- [x] Shared helpers preserved without duplication; coupled tests kept together
+  - Where: 21 fixtures in `test_support.rs`; single-user helpers travel with their test
+  - Evidence: every helper has exactly one definition; each test module's helper union computed from its own tests
+- [x] Test bodies, fixtures and assertions preserved; path changes accounted for
+  - Where: step B log, 37 named path changes
+  - Evidence: leaf-name multiset identical; blocks byte-identical modulo `pub(super)`
+- [x] Centralized responsibilities untouched
+  - Where: `src/app.rs` (projection, session source, recording replacement, view binding, init, frame loop)
+  - Evidence: those functions appear in the 174-block accounting as unchanged
+- [x] No behaviour, state or API change; narrowest visibility
+  - Where: 20 production `pub(super)` items, `pub` surface untouched, three type re-exports
+  - Evidence: clippy clean across all targets; eight dumps identical; 282 tests green
+- [x] Intermediate verification per extraction; full checkpoint once
+  - Where: steps A1, A2, B
+  - Evidence: per-step `check`/`fmt`/`clippy`/`test --lib` + token checks; one `--all-targets` run at the end
+- [x] Function and test inventories compared with the accepted pre-R1 baseline
+  - Where: this section
+  - Evidence: 174 + 33 items and 282 tests accounted for
+- [x] Full suite, Clippy, release build, eight dump comparisons, sizes recorded
+  - Where: this section, `MAP.md`, `docs/R1-RESPONSIBILITY-MAP.md`
+  - Evidence: tables above
+- [x] `MAP.md`, `PLAN.md`, task records and the consolidated R1 responsibility map updated
+  - Where: `MAP.md` (app entry, modules paragraph, checks, R1.3 sizes), `PLAN.md` (`# Application decomposition (R1)`), `docs/R1-RESPONSIBILITY-MAP.md`, this file, and the R1.2 record's field-visibility wording
+  - Evidence: `git show --stat HEAD`
+- [x] Branch pushed, awaiting evaluation; no merge to main, no L4.1 work
+  - Where: `origin/r1-app-test-module-relocation`
+  - Evidence: push output; `main` untouched
