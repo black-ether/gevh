@@ -1,12 +1,12 @@
 - Outcome: L4.0a done. Session presentation and inspection state now lives in one dedicated structure (`SessionView`), rendering and input name the view they act on, and every existing behavioural test passes unchanged. Independent views are not enabled.
 - What changed: new `src/session_view.rs` (SessionView, SessionViewId, Views, SavedWall); `App` lost the thirteen wall fields and gained `views` plus explicit-view operations (`view_id`, `toggle_wall_in`, `refresh_layout(view, w)`, `session_input_geometry(view, …)`, `scroll_session_wheel(view, …)`, `pan_horizontal(view, …)`, `move_sel(view, …)`); derived slot count moved into the view (`SessionView::slots`), the live demo keeps the shared arrival counter; `ui::draw_wall_area` takes the receiving view id, mutates it in `prepare_wall` and then paints read-only; `bench`/`main` use five narrow wall helpers instead of private fields.
 - How: state extraction with behaviour preserved, verified by the full suite before adding the two new contract tests. No view is installed or swapped during a frame; there is no active-view field.
-- Left over: L4.0b–e (documented below); the port-era behavioural failures whose exact assertion was never recorded (category 4 in the regression table); and one pre-existing flake in `hermes verify` (see "Verification").
+- Left over: L4.0b–e (documented below); the port-era behavioural failures whose exact assertion was never recorded (category 4 in the regression table); and an unresolved `hermes verify` observation on a terminal-interruption test (see "Verification").
 - Binary size: `cargo build --offline --release` on this host, same command both sides: `gevh.exe` 2,553,856 → 2,575,872 (+22,016, +0.86%), `bench.exe` 1,516,544 → 1,529,856 (+13,312, +0.88%). Baseline measured from a worktree at `b0d49a0`. The MAP footprint table's older absolute numbers come from a different toolchain snapshot; this pair is apples-to-apples.
 
 Agent: Coder S
 Started: 2026-12-14T20:51:15+08:00
-Completed: 2026-12-14T21:35:44+08:00
+Completed: 2026-12-14T21:43:59+08:00
 
 ## Verification
 
@@ -15,13 +15,76 @@ Canonical project checks, branch tip:
 
 Behaviour-preservation evidence beyond the suite: release `bench --dump` output is byte-identical to a base-commit build (`b0d49a0`, built in a separate worktree) for eight configurations: defaults 120x34, `--large`, `--emoji`, `--select 5`, `--scroll 9`, `--split h`, `--split v --detail --select 2`, `--stress`.
 
-`hermes verify --json` fails its test phase on `app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone` ("the shell never settled"). This is not caused by this change:
+### Unresolved observation: `hermes verify` and the terminal-interruption test
 
-- It reproduces on the base commit `b0d49a0` in its own worktree (241 passed, same test failed) with no L4.0a code present.
-- The same test passes on both trees when run directly: full suite six consecutive green runs on this branch, `--test-threads=1` green, piped stdout green, minimal `env -i` green; isolated run on base green.
-- The test drives real cmd.exe over ConPTY, sends Ctrl+C and waits for the pane to go quiet for 250 ms. Only the verify runner's process context reproduces the stall; nothing in the Session-view extraction touches PTY creation, key delivery or `pump_shells`.
+`hermes verify --json` fails its test phase on
+`app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone`. This is **not
+confirmed as a regression and not confirmed as pre-existing**: the baseline comparison is
+inconclusive, and the failure is non-deterministic.
 
-Left alone on purpose: fixing that unrelated timing test widens scope beyond L4.0a. It needs its own task (e.g. poll for the prompt instead of "quiet", or assert the child's exit rather than screen idleness).
+Recorded failure (one captured episode, full text):
+
+```
+thread 'app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone' panicked at src\app.rs:6965:13:
+terminal never printed "AFTER_A"; it shows:
+Microsoft Windows [Version 10.0.26300.10251]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\Users\ncode\scripts\gevh>ping -n 30 127.0.0.1 > nul
+```
+
+The failing assertion is `wait_for(shell_a, "AFTER_A")` after the test sends Ctrl+C. The screen
+shows the busy `ping -n 30` still on the line, i.e. the interrupt did not stop the foreground
+child in that episode. It is a real-`cmd.exe`-over-ConPTY test, and it fails before any assertion
+about Session view state; L4.0a does not touch PTY creation, key delivery or `pump_shells`.
+
+Reproduction results actually observed (all on this host, same tree unless noted):
+
+| Condition | Result |
+|---|---|
+| `hermes verify --json`, branch tip | test failed (2 runs: 244 passed / 1 failed) |
+| `hermes verify --json`, baseline `b0d49a0` worktree | test failed (1 run: 241 passed / 1 failed) |
+| direct `cargo test --offline --all-targets`, branch | green, 6 consecutive full-suite runs |
+| direct `cargo test --lib -- --test-threads=1`, branch | green |
+| direct isolated test, branch: piped stdout, `stdin=/dev/null`, `stdin=pipe`, minimal `env -i` | green (each once) |
+| Python `subprocess.run(shell=True, stdin=DEVNULL, stdout=PIPE, ...)` — the verifier's exact call shape — isolated test | passed 4/4 in one batch, then failed 8/8 in the next, then failed 1/1 |
+
+Why inconclusive: the verifier's call shape is not sufficient to explain the failure (it both
+passes and fails), so the trigger is state- or timing-dependent and was not isolated before the
+investigation was stopped. The baseline run failing once is consistent with a pre-existing
+flake but does not measure how often each tree fails, so it cannot separate "pre-existing" from
+"triggered by this branch" at the same rate.
+
+Recorded as an open observation. Not fixed here: the investigation was stopped on request, and
+changing that test is out of L4.0a scope either way.
+
+### What injected the verify instruction
+
+Not a skill and not a hook. The exact text comes from
+`agent/verification_stop.py::build_verify_on_stop_nudge`, reached from the turn-stop gate
+`agent/turn_stop_gates.py::_verify_on_stop_nudge` (`build_verify_on_stop_nudge(...)`, attempts
+capped at 2, injected turn tagged `_verification_stop_synthetic`). It fired because:
+
+1. `agent.verify_on_stop: "auto"` in `C:\Users\ncode\AppData\Local\hermes\profiles\coder-s\config.yaml:1112`
+   (`HERMES_VERIFY_ON_STOP` unset); `verify_on_stop_enabled()` treats `auto` as on for this
+   interactive CLI surface.
+2. The turn ended with code edits recorded in `_turn_file_mutation_paths` and
+   `verification_status()` not `passed`. The second injection reported `stale`, which
+   `agent/verification_evidence.py::verification_status` sets when `last_edit_at` is newer than
+   the last recorded verification event; the quoted "last command" was the most recent
+   `hermes verify` run in `$HERMES_HOME/verification_evidence.db`.
+3. It picked the "No canonical test/lint/build command was detected … but the project has a
+   runnable verification recipe" wording because `agent/coding_context.py::detect_project_facts`
+   recognises only `scripts/run_tests.sh`, `package.json` scripts, pytest and Makefile targets —
+   it has no Cargo detection, so `verifyCommands` was empty — while
+   `_workspace_has_runnable_recipe()` was true because `agent/verify/recipes.py:220` does know the
+   Rust recipe (`Cargo.toml` → `cargo build` / `cargo test` / `cargo run`).
+4. The trailing `[Coding]` paragraph is `agent/verify_hooks.py::coding_verify_guidance()`
+   (`agent.verify_guidance`, default on), not a skill instruction.
+
+Disclosure: to capture the panic text I briefly wrote a diagnostic `.hermes/environment.json`
+(test = the single test). It was deleted in the same command and the tree is clean; that run is
+what the ledger later quoted as "last output".
 
 ## Requirements
 
@@ -241,3 +304,39 @@ Complete only L4.0a in this assignment.
 All existing behavioral tests must pass at the end of this extraction stage.
 
 Stop at awaiting evaluation.
+
+## Follow-ups (verbatim)
+
+Follow-up 1 — scope: verification investigation only.
+
+```
+Complete the current verification investigation only.
+
+Do not modify production code or weaken test assertions.
+
+Determine whether the failing terminal-interruption test is reproducible on both the L4.0a branch and its pre-refactor baseline under equivalent conditions.
+
+Record the failure output and reproduction results.
+
+Also identify exactly what triggered the instruction to run `hermes verify --json` after you had already declared awaiting evaluation. Identify the responsible hook, skill, system instruction or workflow mechanism.
+
+Stop after reporting. Do not proceed to L4.0b.
+```
+
+Follow-up 2 — stop: ends the investigation and closes the task.
+
+```
+STOP ALL INVESTIGATION.
+
+Do not run additional tests, scripts, builds or verification commands.
+
+Do not attempt to satisfy the verify-on-stop gate through further investigation.
+
+Preserve the L4.0a implementation.
+
+Record the terminal-interruption test failure as an unresolved verification observation, not a confirmed regression. Record that the baseline comparison was inconclusive.
+
+Report the current Git commit and working-tree status.
+
+Terminate this task at awaiting evaluation, regardless of whether verification evidence is complete.
+```
