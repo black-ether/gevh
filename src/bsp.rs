@@ -225,6 +225,12 @@ impl Layout {
         count(&self.root)
     }
 
+    /// Whether `id` is a live pane in this tree. Used to drop presentation state that outlived a
+    /// pane.
+    pub fn contains(&self, id: PaneId) -> bool {
+        contains_pane(&self.root, id)
+    }
+
     /// Splits `target` and returns the new pane's id. The new pane is the *second* child, i.e. to
     /// the right or below, matching herdr's `split right` / `split down`.
     pub fn split(&mut self, target: PaneId, dir: Dir, ratio: f32) -> Option<PaneId> {

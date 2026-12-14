@@ -210,6 +210,7 @@ impl Shortcuts {
             (Global, "Close tab", Char('w'), A),
             (Global, "Vertical split", Char('l'), A),
             (Global, "Horizontal split", Char('j'), A),
+            (Global, "Toggle pane zoom", Char('z'), A),
             (Global, "Show Session", Char('g'), C),
             (Global, "Show details", Char('d'), C),
             (Global, "Next tab", Right, C),

@@ -17,6 +17,7 @@ use crate::layout::Size;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.playback_frame = None;
+    app.settle_zoom();
     let area = frame.area();
     let palette = app.theme.palette();
     frame
@@ -73,12 +74,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let tree_area = chunks[1];
     hits.tree = Some((tree_area, app.chrome()));
 
-    // Each pane records its own hit rectangles before the dividers are drawn.
-    for p in app.layout.panes(tree_area) {
+    // Each pane records its own hit rectangles before the dividers are drawn. A zoomed pane is
+    // the only pane drawn, so every hit rectangle describes the maximized view.
+    let zoomed = app.zoomed();
+    for p in app.pane_areas(tree_area) {
         let focused = p.id == app.layout.focus();
         draw_pane(frame, app, p.id, p.area, focused, &mut hits);
     }
-    hits.dividers = app.layout.dividers(tree_area);
+    // Split lines still exist in the tree; they are simply not on screen while zoomed.
+    hits.dividers = match zoomed {
+        Some(_) => Vec::new(),
+        None => app.layout.dividers(tree_area),
+    };
     for d in &hits.dividers {
         // The line itself: a dim rule, brighter while it is being dragged.
         let style = Style::new().fg(palette.muted).bg(palette.background);
@@ -98,6 +105,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 style,
             );
         }
+    }
+    if zoomed.is_some() {
+        draw_zoom_badge(frame, tree_area, &palette);
     }
     if app.show_shortcut_hints {
         draw_keys(frame, app, chunks[2]);
@@ -1356,6 +1366,26 @@ fn st_label(st: Status) -> &'static str {
         Status::Failed => "failed",
         Status::Cancelled => "cancelled",
     }
+}
+
+/// Marks a maximized pane on its top border, so the zoomed view is never mistaken for a
+/// single-pane workspace.
+fn draw_zoom_badge(f: &mut Frame, area: Rect, palette: &Palette) {
+    let label = " ZOOM ";
+    let width = UnicodeWidthStr::width(label) as u16;
+    if area.width < width + 2 || area.height == 0 {
+        return;
+    }
+    f.buffer_mut().set_stringn(
+        area.right() - width - 1,
+        area.y,
+        label,
+        width.into(),
+        Style::new()
+            .fg(palette.background)
+            .bg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    );
 }
 
 /// Draws one panel pane: its tab strip, then its content. The pane's own kind decides what the tab

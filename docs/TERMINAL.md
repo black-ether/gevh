@@ -2,7 +2,7 @@
 
 Click a pane’s content or tab to focus it. Ctrl+Alt+arrow changes focus by geometry. Hovering and scrolling leave the keyboard and paste target alone. Each event uses the current frame’s content or control rectangles. Layout changes invalidate old targets. Session views still share Session navigation state and views of one shell share one PTY.
 
-Plain Escape and Ctrl+C reach the focused terminal before, during and after recording. Modal controls take keys while open. Ctrl+C copies a valid text selection first. Use **Ctrl+G**, then **Ctrl+C** and **Enter** to quit from Shell. F12 opens Settings. See the [shortcut table](../README.md) for defaults and collisions.
+Plain Escape and Ctrl+C reach the focused terminal before, during and after recording. Modal controls take keys while open. Ctrl+C copies a valid text selection first. Use **Ctrl+G**, then **Ctrl+C** and **Enter** to quit from Shell. **Alt+Z** maximizes the focused pane and presses again to restore the split; it stays a workspace shortcut while a terminal has focus, like the other Alt chords. F12 opens Settings. See the [shortcut table](../README.md) for defaults and collisions.
 
 ## What a child receives
 

@@ -365,6 +365,9 @@ pub struct App {
     pub kinds: std::collections::HashMap<crate::bsp::PaneId, pane::Kind>,
     /// BSP tree of panel panes, herdr style.
     pub layout: crate::bsp::Layout,
+    /// Transient presentation override: this pane fills the workspace while it keeps focus.
+    /// The tree above is never rewritten by zooming, so leaving zoom restores the split.
+    zoom: Option<crate::bsp::PaneId>,
     /// The pane a mouse drag is currently resizing, plus where the drag started.
     drag: Option<Drag>,
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
@@ -609,6 +612,7 @@ impl App {
             closed_tabs: std::collections::HashSet::new(),
             kinds: std::collections::HashMap::from([(0, pane::Kind::Wall)]),
             layout: crate::bsp::Layout::new(0),
+            zoom: None,
             drag: None,
             detail_scroll_drag: None,
             child_drag: None,
@@ -1953,6 +1957,10 @@ impl App {
                 self.split_focused(crate::bsp::Dir::Vertical);
                 return;
             }
+            KeyCode::Char('z') if alt => {
+                self.toggle_zoom();
+                return;
+            }
             KeyCode::Char('g') if ctrl => {
                 self.set_kind(pane::Kind::Wall);
                 return;
@@ -2279,8 +2287,48 @@ impl App {
         self.layout.nudge(dir, 0.02 * sign as f32);
     }
 
+    /// The pane currently maximized over the workspace, if zoom is in effect.
+    ///
+    /// Zoom only applies while its pane still exists and still owns focus. Focus moving elsewhere
+    /// therefore ends the override, which keeps the maximized pane and the key recipient the same
+    /// pane.
+    pub(crate) fn zoomed(&self) -> Option<crate::bsp::PaneId> {
+        self.zoom
+            .filter(|id| *id == self.layout.focus() && self.layout.contains(*id))
+    }
+
+    /// The panes to draw and hit-test this frame: the whole tree, or the zoomed pane alone.
+    ///
+    /// Every hit rectangle is recorded from this list, so mouse routing follows zoom without a
+    /// second geometry path.
+    pub(crate) fn pane_areas(&self, area: Rect) -> Vec<crate::bsp::Pane> {
+        match self.zoomed() {
+            Some(id) => vec![crate::bsp::Pane { id, area }],
+            None => self.layout.panes(area),
+        }
+    }
+
+    /// Alt+Z. Shows the focused pane over the whole workspace, or restores the split layout.
+    pub fn toggle_zoom(&mut self) {
+        if self.zoomed().is_some() {
+            self.zoom = None;
+        } else if self.layout.pane_count() > 1 {
+            // A single pane already fills the workspace, so there is nothing to maximize.
+            self.zoom = Some(self.layout.focus());
+        }
+    }
+
+    /// Drops an override whose pane lost focus or disappeared.
+    pub(crate) fn settle_zoom(&mut self) {
+        if self.zoom.is_some_and(|id| self.zoomed() != Some(id)) {
+            self.zoom = None;
+        }
+    }
+
     /// Splits the focused pane and opens a single real shell in the new pane.
     pub fn split_focused(&mut self, dir: crate::bsp::Dir) {
+        // Splitting targets the workspace, not the maximized view.
+        self.zoom = None;
         if let Some(id) = self.layout.split(self.layout.focus(), dir, 0.62) {
             use pane::Kind;
             self.closed_tabs.extend(
@@ -2338,6 +2386,8 @@ impl App {
         self.tab_menu = None;
         self.shell_menu = None;
         self.custom_shell = None;
+        // Zoom is presentation over one tree, so a structural change drops it.
+        self.zoom = None;
     }
 
     fn close_focused_tab(&mut self) {
@@ -3262,8 +3312,7 @@ impl App {
         self.hits.tree.is_none_or(|(area, chrome)| {
             chrome == self.chrome()
                 && self
-                    .layout
-                    .panes(area)
+                    .pane_areas(area)
                     .into_iter()
                     .map(|p| (p.id, p.area))
                     .eq(self.hits.pane_rects.iter().copied())
@@ -4865,6 +4914,460 @@ mod viewport_tests {
         );
         assert_eq!(app.flow.width, right_body.width);
         assert_eq!(app.sel, Some(expected));
+    }
+    fn alt_z(app: &mut App) {
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT), 5);
+    }
+
+    fn row_text(terminal: &Terminal<TestBackend>, y: u16, x: u16, width: u16) -> String {
+        let buffer = terminal.backend().buffer();
+        (x..x + width)
+            .map(|column| buffer[(column, y)].symbol().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn zoom_maximizes_the_focused_pane_and_restores_the_nested_split() {
+        let mut app = app_with_events(4);
+        let left = app.layout.focus();
+        let right = app.layout.split(left, Dir::Horizontal, 0.62).unwrap();
+        let bottom = app.layout.split(right, Dir::Vertical, 0.45).unwrap();
+        app.layout.set_ratio(2, 0.31);
+        app.set_kind_in(left, Kind::Wall);
+        app.set_kind_in(right, Kind::Detail);
+        app.set_kind_in(bottom, Kind::Answer);
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        frame(&mut app, &mut terminal);
+
+        let tree = app.hits.tree.unwrap().0;
+        let before = app.hits.pane_rects.clone();
+        let ratios = app.layout.ratio_of(1).zip(app.layout.ratio_of(2));
+        assert_eq!(before.len(), 3);
+
+        app.layout.set_focus(right);
+        let saved = app.layout_preferences();
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+
+        assert_eq!(app.zoomed(), Some(right));
+        assert_eq!(
+            app.hits.pane_rects,
+            [(right, tree)],
+            "one pane fills the tree"
+        );
+        assert!(app.hits.dividers.is_empty(), "no split lines while zoomed");
+        assert!(
+            app.hits.tabs.iter().all(|(_, owner, _)| *owner == right),
+            "the maximized view owns every tab rectangle"
+        );
+        let tab = app
+            .hits
+            .tabs
+            .iter()
+            .find(|(kind, owner, _)| *owner == right && *kind == Kind::Detail)
+            .expect("the zoomed pane keeps its tab strip");
+        assert!(tab.2.y > tree.y && tab.2.y < tree.bottom());
+        assert!(
+            row_text(&terminal, tree.y, tree.x, tree.width).contains("ZOOM"),
+            "the zoom indicator is drawn on the maximized border"
+        );
+        // Zoom is presentation: the tree, its ratios and the saved layout are untouched.
+        assert_eq!(app.layout.ratio_of(1).zip(app.layout.ratio_of(2)), ratios);
+        assert_eq!(app.layout_preferences(), saved);
+
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+
+        assert_eq!(app.zoomed(), None);
+        assert_eq!(
+            app.hits.pane_rects, before,
+            "the split comes back unchanged"
+        );
+        assert_eq!(app.hits.dividers.len(), 2);
+        assert!(!row_text(&terminal, tree.y, tree.x, tree.width).contains("ZOOM"));
+        assert_eq!(app.layout_preferences(), saved);
+    }
+
+    #[test]
+    fn a_zoomed_pane_keeps_its_tabs_and_switches_them() {
+        let mut app = app_with_events(4);
+        let (left, _right) = two_panes(&mut app, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.layout.set_focus(left);
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+
+        let tree = app.hits.tree.unwrap().0;
+        assert_eq!(app.hits.pane_rects, [(left, tree)]);
+        let session_tab = app
+            .hits
+            .tabs
+            .iter()
+            .find(|(kind, owner, _)| *owner == left && *kind == Kind::Wall)
+            .map(|(_, _, rect)| *rect)
+            .expect("the Session tab is on the zoomed tab strip");
+        click(&mut app, session_tab);
+        assert_eq!(app.kind_in(left), Kind::Wall);
+        assert_eq!(app.zoomed(), Some(left), "tab switching keeps the zoom");
+
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.hits.pane_rects, [(left, tree)]);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL), 5);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.zoomed(), Some(left));
+        assert_eq!(app.hits.pane_rects, [(left, tree)]);
+        assert_eq!(app.layout.focus(), left);
+    }
+
+    #[test]
+    fn zoom_follows_window_resizing() {
+        let mut app = app_with_events(3);
+        let (left, _right) = two_panes(&mut app, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.layout.set_focus(left);
+        alt_z(&mut app);
+        for (width, height) in [(80, 24), (150, 40), (64, 20)] {
+            terminal.resize(Rect::new(0, 0, width, height)).unwrap();
+            terminal.backend_mut().resize(width, height);
+            frame(&mut app, &mut terminal);
+            let tree = app.hits.tree.unwrap().0;
+            assert_eq!(tree.width, width);
+            assert_eq!(app.zoomed(), Some(left));
+            assert_eq!(
+                app.hits.pane_rects,
+                [(left, tree)],
+                "the zoom fills {width}x{height}"
+            );
+            assert_eq!(app.hits.bodies.len(), 1);
+        }
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        let tree = app.hits.tree.unwrap().0;
+        assert_eq!(
+            app.hits.pane_rects,
+            app.layout
+                .panes(tree)
+                .into_iter()
+                .map(|pane| (pane.id, pane.area))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn zoom_rebuilds_mouse_hit_regions_before_during_and_after() {
+        let mut app = app_with_events(4);
+        let (left, right) = two_panes(&mut app, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.layout.set_focus(left);
+
+        // Before zoom: clicking the neighbour's body moves focus there.
+        let body = |app: &App, pane: PaneId| {
+            app.hits
+                .bodies
+                .iter()
+                .find(|(id, _, _)| *id == pane)
+                .map(|(_, _, rect)| *rect)
+                .unwrap()
+        };
+        let neighbour = body(&app, right);
+        let hidden = body(&app, left);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            neighbour.x + 1,
+            neighbour.y + 1,
+        );
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.layout.focus(), right);
+
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        let tree = app.hits.tree.unwrap().0;
+        assert_eq!(app.hits.pane_rects, [(right, tree)]);
+        assert!(
+            app.current_geometry(),
+            "hit rectangles must describe the zoomed view"
+        );
+
+        // A cell that used to belong to the hidden pane now routes to the maximized pane:
+        // a click keeps focus here and a wheel scrolls this pane's viewport.
+        let stale_cell = Rect::new(hidden.x + 2, hidden.y + 4, 1, 1);
+        assert!(
+            hidden.contains((stale_cell.x, stale_cell.y).into()),
+            "the cell belonged to the pane that zoom hides"
+        );
+        let scroll_before = app
+            .details
+            .get(&right)
+            .map_or(0, |view| view.viewport.scroll);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            stale_cell.x,
+            stale_cell.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            stale_cell.x,
+            stale_cell.y,
+        );
+        assert_eq!(app.layout.focus(), right);
+        let scroll_after = app
+            .details
+            .get(&right)
+            .map_or(0, |view| view.viewport.scroll);
+        assert!(
+            scroll_after > scroll_before,
+            "the wheel reached the zoomed pane: {scroll_before} -> {scroll_after}"
+        );
+
+        // Leaving zoom puts the original regions back.
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        let neighbour = body(&app, left);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            neighbour.x + 1,
+            neighbour.y + 1,
+        );
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.layout.focus(), left);
+        assert!(app.current_geometry());
+    }
+
+    #[test]
+    fn zoom_resizes_the_terminal_pty_and_restores_its_dimensions() {
+        let mut app = App::new();
+        let wall = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        let shell_pane = app.layout.focus();
+        assert_ne!(shell_pane, wall);
+        let shell = app.focused_shell_id();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+
+        let body = |app: &App| {
+            app.hits
+                .bodies
+                .iter()
+                .find(|(id, _, _)| *id == shell_pane)
+                .map(|(_, _, rect)| *rect)
+                .unwrap()
+        };
+        // The gutter is reserved before the pty size is chosen, so the pty is one column narrower.
+        let normal_body = body(&app);
+        let normal = app.shells[&shell].dimensions();
+        assert_eq!(normal, (normal_body.width - 1, normal_body.height));
+
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        let zoom_body = body(&app);
+        let zoomed = app.shells[&shell].dimensions();
+        assert_eq!(zoomed, (zoom_body.width - 1, zoom_body.height));
+        assert!(
+            zoomed.0 > normal.0 && zoomed.1 >= normal.1,
+            "the maximized pty should grow: {normal:?} -> {zoomed:?}"
+        );
+
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            app.shells[&shell].dimensions(),
+            normal,
+            "restoring the split restores the pty dimensions"
+        );
+    }
+
+    #[test]
+    fn a_hidden_shell_keeps_running_while_its_neighbour_is_zoomed() {
+        let mut app = App::new();
+        let wall = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        let shell_pane = app.layout.focus();
+        let shell = app.focused_shell_id();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+
+        app.layout.set_focus(wall);
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.zoomed(), Some(wall));
+        assert!(
+            !app.hits.bodies.iter().any(|(id, _, _)| *id == shell_pane),
+            "the shell pane is hidden while the wall is zoomed"
+        );
+
+        {
+            let tab = app.shells.get_mut(&shell).unwrap();
+            tab.paste("echo ZOOM_BACKGROUND");
+            tab.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        let painted = |app: &App| {
+            app.shells[&shell]
+                .screen_snapshot()
+                .lines
+                .iter()
+                .any(|line| {
+                    let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
+                    text.trim() == "ZOOM_BACKGROUND"
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !painted(&app) {
+            assert!(
+                Instant::now() < deadline,
+                "the hidden pty stopped producing output while zoomed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            app.pump_shells();
+            frame(&mut app, &mut terminal);
+        }
+        // The pane is still hidden and the zoom survived the background work.
+        assert_eq!(app.zoomed(), Some(wall));
+        assert_eq!(app.layout.pane_count(), 2);
+        assert!(app.shells[&shell].exit.is_none());
+    }
+
+    #[test]
+    fn closing_the_zoomed_pane_restores_a_valid_workspace() {
+        let mut app = app_with_events(3);
+        let (left, right) = two_panes(&mut app, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.layout.set_focus(right);
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.zoomed(), Some(right));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), 5);
+        assert_eq!(app.layout.pane_count(), 1);
+        assert_eq!(app.layout.focus(), left);
+        assert_eq!(app.zoomed(), None);
+
+        frame(&mut app, &mut terminal);
+        let tree = app.hits.tree.unwrap().0;
+        assert_eq!(app.hits.pane_rects, [(left, tree)]);
+        assert!(app.hits.dividers.is_empty());
+        assert_eq!(app.hits.bodies.len(), 1);
+    }
+
+    #[test]
+    fn zoom_leaves_a_single_pane_workspace_valid() {
+        let mut app = app_with_events(2);
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        frame(&mut app, &mut terminal);
+        let tree = app.hits.tree.unwrap().0;
+        let before = app.layout_preferences();
+        for _ in 0..3 {
+            alt_z(&mut app);
+            frame(&mut app, &mut terminal);
+            assert_eq!(app.zoomed(), None, "there is nothing to maximize");
+            assert_eq!(app.hits.pane_rects, [(app.layout.focus(), tree)]);
+            assert_eq!(app.layout_preferences(), before);
+        }
+    }
+
+    #[test]
+    fn repeated_zoom_toggles_restore_the_layout_and_never_persist_the_override() {
+        let mut app = app_with_events(3);
+        let (left, right) = two_panes(&mut app, Kind::Detail);
+        app.layout.split(right, Dir::Vertical, 0.42);
+        app.layout.set_ratio(2, 0.66);
+        app.layout.set_focus(left);
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        frame(&mut app, &mut terminal);
+        let before = app.hits.pane_rects.clone();
+        let saved = app.layout_preferences();
+
+        for _ in 0..4 {
+            alt_z(&mut app);
+            frame(&mut app, &mut terminal);
+            assert_eq!(app.zoomed(), Some(left));
+            assert_eq!(app.hits.pane_rects.len(), 1);
+            assert_eq!(
+                app.layout_preferences(),
+                saved,
+                "persisted preferences never describe the maximized view"
+            );
+
+            alt_z(&mut app);
+            frame(&mut app, &mut terminal);
+            assert_eq!(app.zoomed(), None);
+            assert_eq!(app.hits.pane_rects, before);
+            assert_eq!(app.layout_preferences(), saved);
+        }
+
+        // A layout saved while zoomed still restores the split, not the maximized view.
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        let saved_while_zoomed = app.layout_preferences();
+        let mut restored = App::new();
+        assert!(restored.restore_layout(&saved_while_zoomed).is_some());
+        let mut other = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        frame(&mut restored, &mut other);
+        assert_eq!(restored.zoomed(), None);
+        assert_eq!(restored.hits.pane_rects, before);
+        assert_eq!(restored.layout.preferences(), app.layout.preferences());
+    }
+
+    #[test]
+    fn zoom_ends_when_focus_leaves_the_maximized_pane() {
+        let mut app = app_with_events(3);
+        let (left, right) = two_panes(&mut app, Kind::Detail);
+        app.set_kind_in(left, Kind::Wall);
+        app.set_kind_in(right, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.layout.set_focus(right);
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.zoomed(), Some(right));
+
+        // Esc returns to Session, which is a different pane, so the override ends.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 5);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.layout.focus(), left);
+        assert_eq!(app.zoomed(), None);
+        assert_eq!(
+            app.hits.pane_rects,
+            app.layout
+                .panes(app.hits.tree.unwrap().0)
+                .into_iter()
+                .map(|pane| (pane.id, pane.area))
+                .collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn pane_zoom_owns_its_shortcut_without_disturbing_the_others() {
+        let shortcuts = crate::shortcuts::Shortcuts::new();
+        let zoom = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT);
+        assert!(
+            shortcuts.is_bound(zoom),
+            "Alt+Z must be a registered binding"
+        );
+        assert_eq!(
+            shortcuts.hint(KeyCode::Char('z'), KeyModifiers::ALT),
+            "Alt+z"
+        );
+        let resolved = shortcuts
+            .resolve(zoom, crate::shortcuts::Scope::Global)
+            .expect("Alt+Z is global");
+        assert_eq!(resolved.code, KeyCode::Char('z'));
+        // The proposed Ctrl+G prefix collides with Show Session, which stays as it was.
+        let show_session = shortcuts
+            .resolve(
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                crate::shortcuts::Scope::Global,
+            )
+            .expect("Ctrl+G is still Show Session");
+        assert_eq!(show_session.code, KeyCode::Char('g'));
+        // Ctrl+Z stays free for the terminal.
+        assert!(!shortcuts.is_bound(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
     }
 }
 

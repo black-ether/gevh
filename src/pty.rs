@@ -129,6 +129,11 @@ impl PtyTab {
         &self.title
     }
 
+    /// The size this tab's pty currently believes it has, in `(cols, rows)`.
+    pub fn dimensions(&self) -> (u16, u16) {
+        self.size
+    }
+
     pub fn spawn(cols: u16, rows: u16, shell: &std::path::Path) -> std::io::Result<Self> {
         let mut command = CommandBuilder::new(shell);
         let root = pane_environment(&mut command)?;

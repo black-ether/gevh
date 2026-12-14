@@ -35,6 +35,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 | `Ctrl+C` | copy an active selection, send interrupt to a focused terminal, or open the quit prompt |
 | `Alt-L` | vertical split, with panes side by side |
 | `Alt-J` | horizontal split, with panes stacked |
+| `Alt-Z` | maximize the focused pane, tabs and all, over the workspace; press it again to restore the split |
 | `Alt-↑` / `Alt-↓` | resize the focused pane by 2% (works even while a shell has focus) |
 | drag the border | resize the two panes either side of it, including the Session |
 | `Ctrl-G` | show the Session in the focused pane |
@@ -518,7 +519,7 @@ Copy uses OSC 52 over the active terminal connection. The terminal must allow OS
 
 ### Interrupting an embedded shell
 
-In a terminal, plain Escape clears the highlight and reaches the child. Ctrl+C without a selection interrupts the child, regardless of recording status. To quit, press Ctrl+G to show Session, then Ctrl+C and Enter. You can also rebind Quit to F6. F12 and global shortcuts remain reserved, including Ctrl+R/W/G/D (which can shadow history search, word erase, cancel and EOF), Ctrl+Left/Right, Ctrl+Alt+arrows and Alt+W/L/J/Up/Down. Rebind conflicting actions in Settings. Keep plain Escape and Ctrl+C free for terminal use.
+In a terminal, plain Escape clears the highlight and reaches the child. Ctrl+C without a selection interrupts the child, regardless of recording status. To quit, press Ctrl+G to show Session, then Ctrl+C and Enter. You can also rebind Quit to F6. F12 and global shortcuts remain reserved, including Ctrl+R/W/G/D (which can shadow history search, word erase, cancel and EOF), Ctrl+Left/Right, Ctrl+Alt+arrows and Alt+W/L/J/Z/Up/Down. Rebind conflicting actions in Settings. Keep plain Escape and Ctrl+C free for terminal use.
 
 
 ### Manual Windows check
