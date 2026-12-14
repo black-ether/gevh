@@ -130,3 +130,20 @@ prompt/selection clusters, `pane::Kind`, `HitRects`, `Mode`, `Glyphs`, `Settings
 - Verification: bodies byte-identical; `cargo check --all-targets`, `cargo fmt -- --check`,
   `cargo clippy --all-targets -- -D warnings`, `cargo test --lib` (272 passed, 0 failed,
   10 ignored).
+
+### Step 2 — `app/input_mouse.rs`
+
+- Moved: `handle_mouse` (601), `drag_context` (44), `child_gesture` (32),
+  `session_input_geometry` (22), `scroll_session_wheel` (14), `send_mouse` (7),
+  `pan_horizontal` (3); items `Drag`, `ContextDrag`, `grabs`, `drag_axis`.
+  `app.rs` 3,750 → 2,981 lines; `input_mouse.rs` 774 lines. `app.rs` gains
+  `use input_mouse::{ContextDrag, Drag};` for the two field types.
+- `TimelineDrag` stayed in `app.rs` (see Plan).
+- Visibility changes (all `pub(super)`, the narrowest that reaches `app` and its children):
+  - `ContextDrag`, `Drag` — the `App` struct declares `context_drag`/`drag` fields of these
+    types, and a type private to a child module cannot be named by its parent.
+  - `session_input_geometry`, `pan_horizontal` — still called from `handle_key`
+    (`input_key.rs`) and the tests.
+  - `grabs`, `drag_axis` stay private: only `handle_mouse`/`drag_context` call them.
+- Verification: byte-identical (7 methods, 4 items); check, fmt, clippy, `cargo test --lib`
+  272 passed / 0 failed / 10 ignored.
