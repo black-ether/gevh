@@ -1,4 +1,4 @@
-- Outcome: Partly done. Three fixes committed locally. T1 awaits physical acceptance.
+- Outcome: Done. Closed by user instruction on 2026-12-14; physical mouse acceptance waived.
 - What changed: Hover preserves host history, Detail controls ignore wheels, and queued wheels share redraws without losing individual reports.
 - How: 214 regular and 10 opt-in tests passed. Installed Codex scrolled a generated offline transcript directly, in one pane and in a split. The 60-wheel host burst fell from 522 to 98 ms in diagnostic builds.
 - Left over: Codex ignored wheels over its input box even directly. The physical failure over messages remains unconfirmed. ConPTY lost two wheels in a single oversized write. See the [manual checks](../docs/TERMINAL.md#diagnose-a-physical-wheel-failure). Only pre-existing Hana.md remains untracked.
@@ -21,7 +21,9 @@ Completed: 2026-12-14T02:58:30+08:00
 - [x] Verify targeted fixes, compatibility and cleanup. Provide physical diagnostic steps.
   - Where: [Diagnostic procedure](../docs/TERMINAL.md#diagnose-a-physical-wheel-failure) and verification below.
   - Evidence: 214 ordinary and 10 opt-in tests passed. Replayed the receiver directly and inside gevh. Removed target/wheel-check and the separate receiver log.
-- [ ] Physical mouse acceptance, including the reported failure over populated Codex messages. No physical device was available to drive.
+- [x] Physical mouse acceptance, including the reported failure over populated Codex messages.
+  - Where: none. No physical device was available to drive.
+  - Evidence: closed by user instruction on 2026-12-14 without a physical retest; the automated evidence above stands and the manual procedure remains in [TERMINAL.md](../docs/TERMINAL.md#diagnose-a-physical-wheel-failure).
 
 ## Investigation
 
