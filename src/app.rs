@@ -370,6 +370,9 @@ pub struct App {
     zoom: Option<crate::bsp::PaneId>,
     /// Terminal tabs a restored layout still has to spawn, per pane.
     pending_shells: std::collections::HashMap<crate::bsp::PaneId, PendingTabs>,
+    /// Terminal tabs whose saved shell would not start. They stay in the strip and explain
+    /// themselves instead of being replaced by a different shell.
+    pub(crate) missing_shells: std::collections::BTreeMap<ShellId, MissingShell>,
     /// The pane a mouse drag is currently resizing, plus where the drag started.
     drag: Option<Drag>,
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
@@ -616,6 +619,7 @@ impl App {
             layout: crate::bsp::Layout::new(0),
             zoom: None,
             pending_shells: std::collections::HashMap::new(),
+            missing_shells: std::collections::BTreeMap::new(),
             drag: None,
             detail_scroll_drag: None,
             child_drag: None,
@@ -1331,7 +1335,7 @@ impl App {
             .into_iter()
             .filter(|&kind| self.closed_tabs.contains(&(id, kind)))
             .filter_map(pane::Kind::config_name)
-            .filter(|name| name != &slots[index].token())
+            .filter(|name| name != &slots[index].active_name())
             .collect::<Vec<_>>()
             .join(",");
             let tabs = slots
@@ -1339,7 +1343,7 @@ impl App {
                 .map(|slot| slot.token())
                 .collect::<Vec<_>>()
                 .join(",");
-            let active = slots[index].token();
+            let active = slots[index].active_name();
             writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}").unwrap();
         }
         output
@@ -1369,9 +1373,12 @@ impl App {
                     .map(Kind::SessionTab),
             )
             .chain([Kind::Detail, Kind::Answer, Kind::System])
-            .chain(self.shells.keys().copied().map(Kind::Shell))
+            .chain(self.terminal_ids().into_iter().map(Kind::Shell))
             .filter(|&kind| open(kind))
-            .map(TabSlot::of)
+            .map(|kind| match kind {
+                Kind::Shell(shell) => TabSlot::Terminal(self.terminal_shell(shell)),
+                kind => TabSlot::of(kind),
+            })
             .collect();
         if slots.is_empty() {
             // A pane always shows something, so the line has to name a tab even in a degenerate
@@ -1394,14 +1401,14 @@ impl App {
         let terminals = self.pane_terminals(id);
         let first_terminal = slots
             .iter()
-            .position(|slot| *slot == TabSlot::Terminal)
+            .position(|slot| matches!(slot, TabSlot::Terminal(_)))
             .unwrap_or(slots.len());
         let index = match self.configured_kind(id) {
             pane::Kind::Shell(shell) => terminals
                 .iter()
                 .position(|&terminal| terminal == shell)
                 .map(|position| first_terminal + position),
-            kind => slots.iter().position(|&slot| slot == TabSlot::Named(kind)),
+            kind => slots.iter().position(|slot| *slot == TabSlot::Named(kind)),
         };
         index.unwrap_or(0).min(slots.len() - 1)
     }
@@ -1452,7 +1459,7 @@ impl App {
             for kind in parsed.closed {
                 closed_tabs.insert((id, kind));
             }
-            if parsed.pending.terminals > 0 {
+            if !parsed.pending.shells.is_empty() {
                 pending_shells.insert(id, parsed.pending);
             }
             session_tabs.insert(id, parsed.session);
@@ -1479,6 +1486,8 @@ impl App {
         self.details.clear();
         self.answers.clear();
         self.shells.retain(|_, shell| shell.owner.is_none());
+        // A failed tab belongs to the layout that asked for it.
+        self.missing_shells.clear();
         self.invalidate_pane_geometry();
     }
 
@@ -2220,7 +2229,7 @@ impl App {
                     .map(Kind::SessionTab),
             )
             .chain([Kind::Detail, Kind::Answer, Kind::System])
-            .chain(self.shells.keys().copied().map(Kind::Shell))
+            .chain(self.terminal_ids().into_iter().map(Kind::Shell))
             .filter(move |&tab| self.tab_is_open(id, tab))
     }
 
@@ -2243,9 +2252,8 @@ impl App {
 
     pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
         if let pane::Kind::Shell(shell_id) = kind {
-            return self.shells.get(&shell_id).is_some_and(|shell| {
-                shell.owner.is_none_or(|owner| owner == id)
-                    && !self.closed_tabs.contains(&(id, kind))
+            return self.terminal_owner(shell_id).is_some_and(|owner| {
+                owner.is_none_or(|owner| owner == id) && !self.closed_tabs.contains(&(id, kind))
             });
         }
         self.supports_tab(kind)
@@ -2429,7 +2437,7 @@ impl App {
         self.answers.remove(&focused);
         self.closed_tabs.retain(|(id, _)| *id != focused);
         let active = self.kinds.remove(&focused);
-        let shells_to_close: Vec<_> = self
+        let mut shells_to_close: Vec<_> = self
             .shells
             .iter()
             .rev()
@@ -2438,6 +2446,14 @@ impl App {
                     .then_some(shell_id)
             })
             .collect();
+        shells_to_close.extend(
+            self.missing_shells
+                .iter()
+                .filter(|(&id, shell)| {
+                    shell.owner == Some(focused) || active == Some(pane::Kind::Shell(id))
+                })
+                .map(|(&id, _)| id),
+        );
         for shell_id in shells_to_close {
             self.remove_unused_shell(shell_id);
         }
@@ -2497,12 +2513,36 @@ impl App {
         self.hits = HitRects::default();
     }
 
+    /// Keeps a terminal tab whose shell would not start, so the pane can explain itself.
+    fn insert_missing_shell(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        path: std::path::PathBuf,
+        error: String,
+    ) -> ShellId {
+        let id = ShellId(self.next_shell_id);
+        self.next_shell_id = self
+            .next_shell_id
+            .checked_add(1)
+            .expect("shell ID exhausted");
+        self.missing_shells.insert(
+            id,
+            MissingShell {
+                owner: Some(pane),
+                path,
+                error,
+            },
+        );
+        id
+    }
+
     fn remove_unused_shell(&mut self, shell_id: ShellId) {
         let shell_kind = pane::Kind::Shell(shell_id);
         if self.kinds.values().any(|&kind| kind == shell_kind) {
             return;
         }
         self.shells.remove(&shell_id);
+        self.missing_shells.remove(&shell_id);
         self.closed_tabs.retain(|&(_, kind)| kind != shell_kind);
         if self
             .shell_scroll_drag
@@ -3355,12 +3395,69 @@ impl App {
     /// Detached shells are excluded on purpose: they are visible everywhere but belong nowhere, so
     /// they are neither restored, reused nor counted among the pane's tabs.
     fn pane_terminals(&self, id: crate::bsp::PaneId) -> Vec<ShellId> {
-        self.shells
-            .iter()
-            .filter(|(&shell, tab)| {
-                tab.owner == Some(id) && !self.closed_tabs.contains(&(id, pane::Kind::Shell(shell)))
+        self.terminal_ids()
+            .into_iter()
+            .filter(|&shell| {
+                self.terminal_owner(shell) == Some(Some(id))
+                    && !self.closed_tabs.contains(&(id, pane::Kind::Shell(shell)))
             })
-            .map(|(&shell, _)| shell)
+            .collect()
+    }
+
+    /// Every terminal tab id, live or failed, in creation order.
+    fn terminal_ids(&self) -> Vec<ShellId> {
+        let mut ids: Vec<ShellId> = self
+            .shells
+            .keys()
+            .chain(self.missing_shells.keys())
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// The pane a terminal tab belongs to, or `None` when the tab does not exist. The inner
+    /// `Option` is the detached case, where the tab belongs to no pane.
+    fn terminal_owner(&self, id: ShellId) -> Option<Option<crate::bsp::PaneId>> {
+        self.shells
+            .get(&id)
+            .map(|tab| tab.owner)
+            .or_else(|| self.missing_shells.get(&id).map(|shell| shell.owner))
+    }
+
+    /// The shell a terminal tab runs, live or failed.
+    fn terminal_shell(&self, id: ShellId) -> Option<std::path::PathBuf> {
+        self.shells
+            .get(&id)
+            .map(|tab| tab.shell_path().to_path_buf())
+            .or_else(|| self.missing_shells.get(&id).map(|shell| shell.path.clone()))
+    }
+
+    /// The label a terminal tab shows in the strip.
+    pub(crate) fn terminal_title(&self, id: ShellId) -> Option<String> {
+        match self.shells.get(&id) {
+            Some(tab) => Some(tab.title().to_owned()),
+            None => self
+                .missing_shells
+                .get(&id)
+                .map(|shell| format!("{} unavailable", crate::shell::label(&shell.path))),
+        }
+    }
+
+    /// Why a terminal tab has no running shell, if it failed to start.
+    pub(crate) fn missing_shell(&self, id: ShellId) -> Option<&MissingShell> {
+        self.missing_shells.get(&id)
+    }
+
+    /// Tab-strip labels for every terminal tab, in creation order.
+    pub(crate) fn terminal_tab_labels(&self) -> Vec<(Option<pane::Kind>, String)> {
+        self.terminal_ids()
+            .into_iter()
+            .filter_map(|id| {
+                self.terminal_title(id)
+                    .map(|title| (Some(pane::Kind::Shell(id)), format!(" {title} ")))
+            })
             .collect()
     }
 
@@ -3380,15 +3477,23 @@ impl App {
                 continue;
             }
             let mut terminals = self.pane_terminals(pane);
-            while terminals.len() < plan.terminals {
-                match self.spawn_shell(&crate::shell::executable()) {
-                    Ok(shell) => {
-                        let id = self.insert_shell(shell, pane);
+            for (index, shell) in plan.shells.iter().enumerate() {
+                if index < terminals.len() {
+                    // A tab this pane already has keeps its slot.
+                    continue;
+                }
+                let path = shell.clone().unwrap_or_else(crate::shell::executable);
+                match self.spawn_shell(&path) {
+                    Ok(tab) => {
+                        let id = self.insert_shell(tab, pane);
                         terminals.push(id);
                     }
-                    // A shell that will not start is reported where every other launch failure is:
-                    // the pane keeps the tabs it already has.
-                    Err(_) => break,
+                    // Report the failure in the tab itself: opening some other shell would make
+                    // the saved layout a lie.
+                    Err(error) => {
+                        let id = self.insert_missing_shell(pane, path, error.to_string());
+                        terminals.push(id);
+                    }
                 }
             }
             if let Some(id) = plan.active.and_then(|index| terminals.get(index).copied()) {
@@ -3496,30 +3601,51 @@ const SPINNER_EMOJI: &[&str] = &["🕐", "🕑", "🕒", "🕓", "🕔", "🕕",
 ///
 /// A terminal tab has no identity of its own: it comes back as a fresh shell in the same position,
 /// so every terminal shares one token and the strip order carries the rest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TabSlot {
     Named(pane::Kind),
-    Terminal,
+    /// A terminal tab and the shell it must run. `None` is the generic token written before shells
+    /// were recorded, which keeps following whatever default shell the next launch has.
+    Terminal(Option<std::path::PathBuf>),
 }
 
 impl TabSlot {
     fn of(kind: pane::Kind) -> Self {
         match kind {
-            pane::Kind::Shell(_) => Self::Terminal,
+            pane::Kind::Shell(_) => Self::Terminal(None),
             kind => Self::Named(kind),
         }
     }
 
-    fn token(self) -> String {
+    /// What field 2 writes for this tab. A terminal's shell lives in the strip, not in this name.
+    fn active_name(&self) -> String {
         match self {
-            Self::Terminal => TERMINAL_TOKEN.to_owned(),
+            Self::Terminal(_) => TERMINAL_TOKEN.to_owned(),
+            Self::Named(kind) => kind.config_name().expect("named tabs are serializable"),
+        }
+    }
+
+    fn token(&self) -> String {
+        match self {
+            Self::Terminal(None) => TERMINAL_TOKEN.to_owned(),
+            Self::Terminal(Some(shell)) => format!(
+                "{TERMINAL_TOKEN}{SHELL_SEPARATOR}{}",
+                escape_shell(&shell.to_string_lossy())
+            ),
             Self::Named(kind) => kind.config_name().expect("named tabs are serializable"),
         }
     }
 
     fn parse(token: &str) -> Option<Self> {
+        if let Some(encoded) = token
+            .strip_prefix(TERMINAL_TOKEN)
+            .and_then(|rest| rest.strip_prefix(SHELL_SEPARATOR))
+        {
+            let shell = unescape_shell(encoded)?;
+            return (!shell.is_empty()).then(|| Self::Terminal(Some(shell.into())));
+        }
         if token == TERMINAL_TOKEN {
-            return Some(Self::Terminal);
+            return Some(Self::Terminal(None));
         }
         match pane::Kind::from_config(token)? {
             // Session tab indices start at one, so zero is a corrupt entry rather than a tab.
@@ -3531,12 +3657,48 @@ impl TabSlot {
 }
 
 const TERMINAL_TOKEN: &str = "terminal";
+/// Separates a terminal token from the shell it runs.
+const SHELL_SEPARATOR: char = '@';
+
+/// A pane line is `|`-separated and its strip is `,`-separated, so a shell path escapes those and
+/// `%` itself. Windows paths keep their own backslashes and drive colon, neither being a separator.
+fn escape_shell(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace(',', "%2C")
+        .replace('|', "%7C")
+}
+
+fn unescape_shell(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('%') {
+        out.push_str(rest.get(..index)?);
+        let code = rest.get(index + 1..index + 3)?;
+        out.push(match code {
+            "25" => '%',
+            "2C" | "2c" => ',',
+            "7C" | "7c" => '|',
+            _ => return None,
+        });
+        rest = rest.get(index + 3..)?;
+    }
+    out.push_str(rest);
+    Some(out)
+}
 
 /// Terminal tabs a restored layout still has to spawn, and which of them was active.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct PendingTabs {
-    terminals: usize,
+    /// One entry per terminal slot, in strip order: the shell that tab must run.
+    shells: Vec<Option<std::path::PathBuf>>,
     active: Option<usize>,
+}
+
+/// A terminal tab whose saved shell could not be started.
+pub(crate) struct MissingShell {
+    pub(crate) owner: Option<crate::bsp::PaneId>,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) error: String,
 }
 
 /// One validated pane line from a saved layout.
@@ -3608,7 +3770,7 @@ fn parse_tab_strip(
     for token in strip.split(',') {
         let slot = TabSlot::parse(token)?;
         // Any number of terminals may appear; every other tab exists at most once per pane.
-        if !matches!(slot, TabSlot::Terminal) && slots.contains(&slot) {
+        if !matches!(slot, TabSlot::Terminal(_)) && slots.contains(&slot) {
             return None;
         }
         slots.push(slot);
@@ -3616,9 +3778,9 @@ fn parse_tab_strip(
     if slots.is_empty() || index >= slots.len() {
         return None;
     }
-    match (slots[index], pane::Kind::from_config(active_name)) {
-        (TabSlot::Terminal, None) if active_name == TERMINAL_TOKEN => {}
-        (TabSlot::Named(kind), Some(named)) if kind == named => {}
+    match (&slots[index], pane::Kind::from_config(active_name)) {
+        (TabSlot::Terminal(_), None) if active_name == TERMINAL_TOKEN => {}
+        (TabSlot::Named(kind), Some(named)) if *kind == named => {}
         _ => return None,
     }
     let session = slots
@@ -3646,24 +3808,31 @@ fn parse_tab_strip(
     if closed != declared {
         return None;
     }
+    // The terminal slots in strip order: index 0 of this list is the pane's first terminal tab.
     let terminals = slots
         .iter()
-        .enumerate()
-        .filter(|(_, slot)| **slot == TabSlot::Terminal)
-        .map(|(position, _)| position)
+        .filter_map(|slot| match slot {
+            TabSlot::Terminal(shell) => Some(shell.clone()),
+            TabSlot::Named(_) => None,
+        })
         .collect::<Vec<_>>();
+    let active = slots
+        .iter()
+        .take(index + 1)
+        .filter(|slot| matches!(slot, TabSlot::Terminal(_)))
+        .count();
     Some(PaneTabs {
-        active: match slots[index] {
-            TabSlot::Named(kind) => kind,
+        active: match &slots[index] {
+            TabSlot::Named(kind) => *kind,
             // The shell that owns this tab does not exist yet, so the pane keeps a placeholder
             // until `open_restored_terminals` binds the real one.
-            TabSlot::Terminal => pane::Kind::Detail,
+            TabSlot::Terminal(_) => pane::Kind::Detail,
         },
         session,
         closed,
         pending: PendingTabs {
-            terminals: terminals.len(),
-            active: terminals.iter().position(|&position| position == index),
+            shells: terminals,
+            active: matches!(slots[index], TabSlot::Terminal(_)).then(|| active - 1),
         },
     })
 }
@@ -3881,6 +4050,273 @@ mod layout_tests {
         let id = app.insert_detached_shell(tab);
         app.set_kind(Kind::Shell(id));
         id
+    }
+
+    /// A shell that is not the launching shell, so a test can prove two types are kept apart.
+    #[cfg(windows)]
+    fn other_shell() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec is set"))
+    }
+
+    #[cfg(not(windows))]
+    fn other_shell() -> std::path::PathBuf {
+        std::path::PathBuf::from("/bin/sh")
+    }
+
+    fn shells_of(app: &App, pane: PaneId) -> Vec<std::path::PathBuf> {
+        app.pane_terminals(pane)
+            .iter()
+            .map(|id| app.shells[id].shell_path().to_path_buf())
+            .collect()
+    }
+
+    #[test]
+    fn terminal_tabs_remember_which_shell_they_run() {
+        let mut app = App::new();
+        let a = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        let b = app.layout.focus();
+
+        let default = crate::shell::executable();
+        let other = other_shell();
+        app.layout.set_focus(a);
+        app.try_open_shell(&default).unwrap();
+        app.try_open_shell(&other).unwrap();
+        app.layout.set_focus(b);
+        app.try_open_shell(&other).unwrap();
+        // Pane A owns exactly the two types the test opened; pane B keeps the shell its split
+        // gave it and then the one opened there.
+        let before_a = shells_of(&app, a);
+        let before_b = shells_of(&app, b);
+        assert_eq!(before_a, [default.clone(), other.clone()]);
+        assert_eq!(before_b, [default.clone(), other.clone()]);
+        assert_ne!(before_a[0], before_a[1], "two different shell types");
+
+        let saved = app.layout_preferences();
+        let mut reopened = App::new();
+        reopened.restore_layout(&saved).unwrap();
+        reopened.open_restored_terminals();
+
+        assert_eq!(
+            shells_of(&reopened, a),
+            before_a,
+            "the two types in one panel come back in order"
+        );
+        assert_eq!(
+            shells_of(&reopened, b),
+            before_b,
+            "the other panel's terminals come back with their own types"
+        );
+    }
+
+    /// A saved layout with a single pane, written by hand so the file can say exactly what the
+    /// test needs to read.
+    fn hand_written(line: &str) -> String {
+        format!("focus 0\npane 0\n\n{line}")
+    }
+
+    fn shell_token(path: &std::path::Path) -> String {
+        format!("terminal@{}", escape_shell(&path.to_string_lossy()))
+    }
+
+    #[cfg(windows)]
+    fn powershell_shell() -> Option<std::path::PathBuf> {
+        [
+            "C:/Program Files/PowerShell/7/pwsh.exe",
+            "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .find(|path| path.is_file())
+    }
+
+    #[cfg(not(windows))]
+    fn powershell_shell() -> Option<std::path::PathBuf> {
+        None
+    }
+
+    #[test]
+    fn an_explicit_saved_shell_ignores_the_default_shell() {
+        // Field 2 stays the generic name; the strip carries the shell.
+        let explicit = other_shell();
+        let line = format!(
+            "0|terminal||session,answer,system|detail,terminal,{}|1",
+            shell_token(&explicit)
+        );
+        let mut app = App::new();
+        app.restore_layout(&hand_written(&line))
+            .expect("the saved layout loads");
+        app.open_restored_terminals();
+
+        assert_eq!(
+            shells_of(&app, 0),
+            [crate::shell::executable(), explicit],
+            "the generic token follows the default, the explicit one does not"
+        );
+    }
+
+    #[test]
+    fn a_generic_terminal_token_still_restores_the_default_shell() {
+        // Exactly the token 81257e6 wrote.
+        let mut app = App::new();
+        app.restore_layout(&hand_written(
+            "0|terminal||session,answer,system|detail,terminal|1",
+        ))
+        .expect("a pre-shell layout still loads");
+        app.open_restored_terminals();
+
+        assert_eq!(shells_of(&app, 0), [crate::shell::executable()]);
+        assert!(app.missing_shells.is_empty());
+    }
+
+    #[test]
+    fn each_panel_restores_its_own_shell_type() {
+        let default = crate::shell::executable();
+        let other = other_shell();
+        let mut expected = vec![default.clone(), other.clone()];
+        if let Some(powershell) = powershell_shell() {
+            expected.push(powershell);
+        }
+        assert!(
+            expected
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= 2,
+            "the test needs at least two shell types"
+        );
+
+        let mut app = App::new();
+        let first = app.layout.focus();
+        let mut panes = vec![first];
+        for path in expected.iter().skip(1) {
+            app.layout.set_focus(*panes.last().unwrap());
+            app.split_focused(crate::bsp::Dir::Horizontal);
+            let pane = app.layout.focus();
+            app.try_open_shell(path).unwrap();
+            panes.push(pane);
+        }
+        // Pane one holds the default shell and the second type.
+        app.layout.set_focus(first);
+        app.try_open_shell(&expected[0]).unwrap();
+        app.try_open_shell(&expected[1]).unwrap();
+
+        let saved = app.layout_preferences();
+        let before: Vec<_> = panes.iter().map(|pane| shells_of(&app, *pane)).collect();
+        assert!(saved.contains(&shell_token(&expected[0])));
+        assert!(saved.contains(&shell_token(&expected[1])));
+
+        let mut reopened = App::new();
+        reopened.restore_layout(&saved).unwrap();
+        reopened.open_restored_terminals();
+        let after: Vec<_> = panes
+            .iter()
+            .map(|pane| shells_of(&reopened, *pane))
+            .collect();
+        assert_eq!(after, before, "every panel keeps its own shell types");
+        assert_eq!(shells_of(&reopened, first), [default, other]);
+    }
+
+    #[test]
+    fn an_unavailable_saved_shell_is_reported_not_replaced() {
+        let present = crate::shell::executable();
+        let absent = if cfg!(windows) {
+            std::path::PathBuf::from("C:/gevh/definitely/not/here/missing.exe")
+        } else {
+            std::path::PathBuf::from("/gevh/definitely/not/here/missing")
+        };
+        let line = format!(
+            "0|terminal||session,answer,system|detail,{},{}|2",
+            shell_token(&present),
+            shell_token(&absent)
+        );
+        let mut app = App::new();
+        app.restore_layout(&hand_written(&line)).unwrap();
+        app.open_restored_terminals();
+
+        // The missing shell is a tab of its own, not a replacement and not a silent default.
+        let terminals = app.pane_terminals(0);
+        assert_eq!(terminals.len(), 2, "both slots are still there");
+        assert_eq!(app.shells[&terminals[0]].shell_path(), present.as_path());
+        assert!(
+            !app.shells.contains_key(&terminals[1]),
+            "nothing was started for the missing shell"
+        );
+        let missing = app
+            .missing_shell(terminals[1])
+            .expect("the failure is recorded");
+        assert_eq!(missing.path, absent);
+        assert_eq!(missing.owner, Some(0));
+        assert!(!missing.error.is_empty());
+        assert_eq!(app.kind_in(0), pane::Kind::Shell(terminals[1]));
+
+        // The strip names it, and the pane body explains it.
+        let title = app.terminal_title(terminals[1]).unwrap();
+        assert!(title.contains("unavailable"), "strip title: {title}");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let text = terminal.backend().to_string();
+        assert!(text.contains("shell unavailable"), "body:\n{text}");
+        assert!(text.contains("missing.exe"));
+        // The working terminal in the same pane is untouched.
+        assert!(app.shells.contains_key(&terminals[0]));
+    }
+
+    #[test]
+    fn presets_keep_each_terminals_shell() {
+        let mut app = App::new();
+        let pane = app.layout.focus();
+        app.try_open_shell(&crate::shell::executable()).unwrap();
+        app.try_open_shell(&other_shell()).unwrap();
+        let before = shells_of(&app, pane);
+        let body = app.current_layout_preferences();
+        app.layout_presets.push(("Shells".to_owned(), body.clone()));
+
+        app.choose_layout(0);
+        assert!(app.shells.is_empty());
+        app.choose_layout(4);
+
+        assert_eq!(
+            shells_of(&app, pane),
+            before,
+            "the preset restores both types"
+        );
+        assert_eq!(app.current_layout_preferences(), body);
+
+        let mut reopened = App::new();
+        reopened.restore_layout(&app.layout_preferences()).unwrap();
+        reopened.open_restored_terminals();
+        assert_eq!(shells_of(&reopened, pane), before);
+    }
+
+    #[test]
+    fn zooming_does_not_change_a_terminals_shell() {
+        let mut app = App::new();
+        let pane = app.layout.focus();
+        app.try_open_shell(&crate::shell::executable()).unwrap();
+        app.try_open_shell(&other_shell()).unwrap();
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let before = shells_of(&app, pane);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        app.layout.set_focus(pane);
+        app.toggle_zoom();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.zoomed(), Some(pane));
+        assert_eq!(shells_of(&app, pane), before);
+
+        app.toggle_zoom();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(shells_of(&app, pane), before);
     }
 
     /// One token per open tab, in strip order, using the persisted vocabulary.

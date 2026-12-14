@@ -1465,10 +1465,7 @@ fn draw_pane(
         (Some(Kind::Answer), " Feedback ".to_owned()),
         (Some(Kind::System), " Request ".to_owned()),
     ];
-    let shells = app
-        .shells
-        .iter()
-        .map(|(&shell_id, tab)| (Some(Kind::Shell(shell_id)), format!(" {} ", tab.title())));
+    let shells = app.terminal_tab_labels();
     for (view, label) in pinned.into_iter().chain(extra).chain(tabs).chain(shells) {
         if label.is_empty() || view.is_some_and(|kind| !app.tab_is_open(id, kind)) {
             continue;
@@ -1626,6 +1623,24 @@ fn draw_pane(
                         },
                     ));
                 }
+            } else if let Some(shell) = app.missing_shell(shell_id) {
+                // A saved shell that will not start says so here instead of quietly running
+                // something else.
+                let rows = vec![
+                    Line::from(Span::styled(
+                        " shell unavailable ",
+                        Style::new().fg(Color::Rgb(20, 22, 30)).bg(Color::Red),
+                    )),
+                    Line::from(Span::styled(
+                        format!(" {}", shell.path.display()),
+                        Style::new().fg(Color::Rgb(220, 223, 228)),
+                    )),
+                    Line::from(Span::styled(
+                        format!(" {}", shell.error),
+                        Style::new().fg(Color::Rgb(160, 166, 178)),
+                    )),
+                ];
+                f.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), body);
             }
         }
     }

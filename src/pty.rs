@@ -119,6 +119,9 @@ pub struct PtyTab {
     rx: Receiver<()>,
     /// Last size we resized the pty to, so we only call `resize` when it actually changed.
     size: (u16, u16),
+    /// The executable this tab was started with, so a saved tab can be reopened with the same
+    /// shell rather than whatever happens to be the default next launch.
+    shell: PathBuf,
     /// Set when the child exits, so the tab can say so instead of looking frozen.
     pub exit: Option<String>,
 }
@@ -132,6 +135,11 @@ impl PtyTab {
     /// The size this tab's pty currently believes it has, in `(cols, rows)`.
     pub fn dimensions(&self) -> (u16, u16) {
         self.size
+    }
+
+    /// The executable this tab runs. Recorded at spawn so the tab can be persisted by shell.
+    pub fn shell_path(&self) -> &std::path::Path {
+        &self.shell
     }
 
     pub fn spawn(cols: u16, rows: u16, shell: &std::path::Path) -> std::io::Result<Self> {
@@ -158,6 +166,7 @@ impl PtyTab {
         let pair = pty.openpty(size).map_err(io_err)?;
 
         let title = crate::shell::label(shell).into_owned();
+        let shell_path = shell.to_path_buf();
 
         // Login mode loads Bash profiles and Git for Windows' shell initialization.
         if title.eq_ignore_ascii_case("bash") {
@@ -239,6 +248,7 @@ impl PtyTab {
             child,
             rx,
             size: (size.cols, size.rows),
+            shell: shell_path,
             exit: None,
         })
     }
