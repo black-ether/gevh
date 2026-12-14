@@ -147,3 +147,39 @@ prompt/selection clusters, `pane::Kind`, `HitRects`, `Mode`, `Glyphs`, `Settings
   - `grabs`, `drag_axis` stay private: only `handle_mouse`/`drag_context` call them.
 - Verification: byte-identical (7 methods, 4 items); check, fmt, clippy, `cargo test --lib`
   272 passed / 0 failed / 10 ignored.
+
+### Pre-existing intermittent failure (observed during step 3)
+
+`app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone` failed once
+in 12 consecutive `cargo test --lib` runs: `terminal never printed "AFTER_A"` — a real
+shell did not produce its expected output in time. This is the PTY-timing family Ether
+recorded (shell_identity_tests / layout_tests terminal restore / `managed::growing_pty`),
+not something the move can cause: the moved bodies are byte-identical and only
+`pub(super)` prefixes differ. Recorded, not investigated further; the other 11 runs and all
+earlier runs were green (272 passed / 0 failed / 10 ignored).
+
+### Step 3 — `app/terminals.rs`
+
+- Moved: 19 shell methods (`spawn_shell`, `insert_shell`, `insert_detached_shell`,
+  `allocate_shell`, `focused_shell_id`, `open_shell`, `open_shell_with`, `try_open_shell`,
+  `pane_terminals`, `terminal_ids`, `terminal_owner`, `terminal_shell`, `terminal_title`,
+  `missing_shell`, `terminal_tab_labels`, `open_restored_terminals`, `send_terminal_key`,
+  `insert_missing_shell`, `remove_unused_shell`) and `MissingShell`.
+  `app.rs` 2,981 → 2,748 lines; `terminals.rs` 245 lines. `app.rs` gains
+  `use terminals::MissingShell;` for the `missing_shells` field type.
+- Visibility changes (all `pub(super)`):
+  `spawn_shell`, `insert_shell`, `insert_detached_shell`, `focused_shell_id`, `open_shell`,
+  `open_shell_with`, `try_open_shell`, `pane_terminals`, `terminal_ids`, `terminal_owner`,
+  `terminal_shell`, `send_terminal_key`, `insert_missing_shell`, `remove_unused_shell` —
+  called from `app.rs`, from sibling child modules and from the test modules.
+  - Unchanged: `allocate_shell` stays private (only the three insert paths call it, all in
+    this file); `terminal_title`, `missing_shell`, `terminal_tab_labels` keep `pub(crate)`
+    (`ui.rs`); `open_restored_terminals` keeps `pub` (`main.rs`); `MissingShell` keeps
+    `pub(crate)`.
+- Non-mechanical: `spawn_shell` and `insert_shell` signatures now exceed the line limit
+  once `pub(super) ` is added, so rustfmt wraps them; token streams are unchanged
+  (verified) and no logic moved.
+- Verification: 19 methods + 1 item match the original byte-for-byte apart from those two
+  re-wrapped signatures; check, fmt, clippy clean; `cargo test --lib` green on the
+  step-commit run (the intermittent PTY failure above was seen in a later repeat, unchanged
+  by this step).
