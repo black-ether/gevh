@@ -209,3 +209,24 @@ earlier runs were green (272 passed / 0 failed / 10 ignored).
   That is an import line only — no assertion, fixture or body changed.
 - Verification: 10 methods + 9 items match the original; check, fmt, clippy clean;
   `cargo test --lib` 272 passed / 0 failed / 10 ignored.
+
+### Step 5 — `app/tabs.rs`
+
+- Moved: `tab_types`, `choose_tab_type`, `next_tab`, `prev_tab`, `cycle_tab`, `open_tabs`,
+  `can_close_focused_tab`, `supports_tab`, `tab_is_open`, `kind`, `kind_in`,
+  `configured_kind`, `extra_session_tabs`, `session_tab_of`, `add_session_tab`,
+  `set_kind_in`, `set_kind`, `kind_is_shell`, `close_focused_tab`.
+  `app.rs` 2,161 → 1,963 lines; `tabs.rs` 205 lines. No supporting item moved: `pane::Kind`
+  and `TAB_TYPES` stay in `app.rs` (re-exported by `lib.rs`, persisted in layout files and
+  matched across `ui.rs`).
+- Visibility changes (all `pub(super)`): `choose_tab_type` (`input_key`/`input_mouse`),
+  `next_tab`/`prev_tab` (`input_key`, tests), `open_tabs` (tests), `configured_kind`
+  (`persist.rs`), `session_tab_of` (`app.rs::session_view`), `add_session_tab`
+  (`input_mouse`, tests), `close_focused_tab` (`input_key`, tests).
+  Stays private: `cycle_tab` (only `next_tab`/`prev_tab`), `supports_tab` (only
+  `tab_is_open`/`kind_in`/`set_kind_in`). Everything already `pub`/`pub(crate)` keeps its
+  visibility, including the most-called seams `kind`/`kind_in`/`set_kind_in`.
+- Non-mechanical: none. `open_tabs`' signature is re-wrapped by rustfmt after `pub(super)`
+  pushes it past the line limit; tokens unchanged.
+- Verification: 19 methods match the original; check, fmt, clippy clean; `cargo test --lib`
+  272 passed / 0 failed / 10 ignored.
