@@ -41,7 +41,8 @@
 # Independent Session views
 
 - L4.0a — Provisionally accepted. Session presentation and inspection state lives per view in `src/session_view.rs`, and rendering and input name the view they act on. [Task](tasks/archive/refactor-session-view-state-1214-2051.md).
-- L4.0b — Implemented, awaiting evaluation. Each open Session tab owns its view, so two panels or two tabs in one panel render and inspect independently; an unpinned Detail reads the Session view input last reached. [Task](tasks/feat-independent-view-rendering-1214-2158.md).
+- L4.0b — Accepted (physical acceptance: independent display modes across Session tabs). Each open Session tab owns its view, so two panels or two tabs in one panel render and inspect independently; an unpinned Detail reads the Session view input last reached. [Task](tasks/archive/feat-independent-view-rendering-1214-2158.md).
+- L4.0c — Implemented, awaiting evaluation. Navigation and input respect that ownership across two panels, two tabs in one panel, both modes at once, resizing, zoom, tab close/reopen and Detail routing; a Context pan now becomes the Detail source and the demo prompt reveal targets a Session view that is on display. [Task](tasks/feat-independent-session-input-1214-2253.md).
 
 ## Trying the Session walls
 
