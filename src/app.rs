@@ -1383,11 +1383,14 @@ impl App {
                 answer: data::prototype_answer(),
             },
         );
-        // Reveal the new question in the Session view of the pane that asked it.
-        if let Some(view) = self
-            .session_view(self.layout.focus())
-            .or_else(|| self.default_view_id())
-        {
+        // Reveal the new question in a Session view the user can see: the receiving
+        // pane's own when it shows one, else the view input last reached. A pane that
+        // only keeps a hidden Session tab must not absorb the reveal.
+        let shown = match self.kind() {
+            pane::Kind::Wall | pane::Kind::SessionTab(_) => self.session_view(self.layout.focus()),
+            _ => None,
+        };
+        if let Some(view) = shown.or_else(|| self.default_view_id()) {
             let view = self.views.get_mut(view);
             view.sel = Some(index);
             view.follow = true;
@@ -3029,6 +3032,8 @@ impl App {
             Some(view) => view,
             None => return,
         };
+        // A pan is input: this view becomes the unpinned Detail source.
+        self.note_session_input(view_id);
         let height = self.session_input_geometry(view_id, drag.pane, viewport_h);
         let view = self.views.get_mut(view_id);
         let left = view.left_column();
@@ -3391,6 +3396,7 @@ impl App {
                     _ => None,
                 };
                 if let Some(right) = right {
+                    self.note_session_input(view);
                     self.session_input_geometry(view, pane, viewport_h);
                     self.pan_horizontal(view, right);
                     return;
@@ -6032,6 +6038,737 @@ mod viewport_tests {
                 app.toggle_wall();
             }
         }
+    }
+
+    // ---- L4.0c: independent navigation and input routing ----
+
+    /// The wall body a pane drew: the rectangle its mouse events land in.
+    fn wall_body(app: &App, pane: PaneId) -> Rect {
+        app.hits
+            .wall_bodies
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, body)| *body)
+            .unwrap_or_else(|| panic!("pane {pane} drew no Session wall"))
+    }
+
+    /// The slot and rectangle of the `nth` tile one pane drew, in draw order.
+    fn tile(app: &App, pane: PaneId, nth: usize) -> (usize, Rect) {
+        let body = wall_body(app, pane);
+        app.hits
+            .blocks
+            .iter()
+            .filter(|(_, rect)| body.contains((rect.x, rect.y).into()))
+            .nth(nth)
+            .copied()
+            .unwrap_or_else(|| panic!("pane {pane} drew no Session tile {nth}"))
+    }
+
+    fn wheel(app: &mut App, kind: MouseEventKind, pane: PaneId) {
+        let body = wall_body(app, pane);
+        mouse(app, kind, body.x + 1, body.y + 1);
+    }
+
+    fn shift_wheel(app: &mut App, kind: MouseEventKind, pane: PaneId) {
+        let body = wall_body(app, pane);
+        app.handle_mouse(
+            MouseEvent {
+                kind,
+                column: body.x + 1,
+                row: body.y + 1,
+                modifiers: KeyModifiers::SHIFT,
+            },
+            2,
+        );
+    }
+
+    fn mode_button(app: &App, pane: PaneId) -> Rect {
+        app.hits
+            .mode_buttons
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("pane {pane} drew no mode control"))
+    }
+
+    fn tab_rect(app: &App, pane: PaneId, kind: Kind) -> Rect {
+        app.hits
+            .tabs
+            .iter()
+            .find(|(tab, owner, _)| *tab == kind && *owner == pane)
+            .map(|(_, _, rect)| *rect)
+            .unwrap_or_else(|| panic!("pane {pane} drew no {kind:?} tab"))
+    }
+
+    fn imported_session() -> crate::session::Session {
+        crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap()
+    }
+
+    // Two visible Session panels: selection, scrolling and Follow each belong to the
+    // view of the pane that received the event, driven through real key and mouse
+    // dispatch and asserted on the rendered walls.
+    #[test]
+    fn two_session_panels_navigate_selection_scroll_and_follow_independently() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let (left_view, right_view) = (
+            app.view_id(left, None).unwrap(),
+            app.view_id(right, None).unwrap(),
+        );
+        assert_ne!(left_view, right_view);
+        assert_eq!(app.views.get(left_view).sel, Some(0));
+        assert_eq!(app.views.get(right_view).sel, Some(0));
+
+        // A click selects in the pane under the pointer, and only there.
+        let (slot, target) = tile(&app, right, 4);
+        assert_ne!(slot, 0);
+        click(&mut app, target);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.views.get(right_view).sel, Some(slot));
+        assert_eq!(app.views.get(left_view).sel, Some(0));
+
+        // Arrow keys move the focused view one slot, leaving the other alone.
+        key(&mut app, KeyCode::Right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.views.get(right_view).sel, Some(slot + 1));
+        assert_eq!(app.views.get(left_view).sel, Some(0));
+
+        // The wheel scrolls and drops Follow in the view it lands on.
+        let scroll_before = app.views.get(right_view).scroll;
+        wheel(&mut app, MouseEventKind::ScrollDown, right);
+        wheel(&mut app, MouseEventKind::ScrollDown, right);
+        frame(&mut app, &mut terminal);
+        assert!(
+            app.views.get(right_view).scroll > scroll_before,
+            "the wheel did not scroll the pane it landed in"
+        );
+        assert!(!app.views.get(right_view).follow);
+        assert_eq!(app.views.get(left_view).scroll, 0);
+        assert_eq!(app.views.get(left_view).sel, Some(0));
+
+        // Follow is per view: End engages it in one wall only.
+        let lower = tile(&app, left, 2).1;
+        click(&mut app, lower);
+        frame(&mut app, &mut terminal);
+        key(&mut app, KeyCode::End);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(left_view).follow);
+        assert!(!app.views.get(right_view).follow);
+        let right_scroll = app.views.get(right_view).scroll;
+        key(&mut app, KeyCode::Home);
+        frame(&mut app, &mut terminal);
+        assert!(!app.views.get(left_view).follow);
+        assert_eq!(app.views.get(left_view).scroll, 0);
+        assert_eq!(app.views.get(right_view).scroll, right_scroll);
+    }
+
+    // Two Session tabs inside one pane: keys act on the tab on display, and each tab
+    // comes back with the selection it had.
+    #[test]
+    fn two_session_tabs_in_one_panel_navigate_independently() {
+        let mut app = app_with_events(6);
+        let mut terminal = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.add_session_tab(0);
+        frame(&mut app, &mut terminal);
+        let wall_view = app.view_id(0, None).unwrap();
+        let extra = app.view_id(0, Some(1)).unwrap();
+        assert_eq!(app.kind_in(0), Kind::SessionTab(1));
+
+        // S1 receives the keys; the pane's own Session tab keeps its position.
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.views.get(extra).sel, Some(1));
+        assert_eq!(app.views.get(wall_view).sel, Some(0));
+
+        // Switching to the Wall tab moves the keys to the Wall view.
+        let wall_tab = tab_rect(&app, 0, Kind::Wall);
+        click(&mut app, wall_tab);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(0), Kind::Wall);
+        key(&mut app, KeyCode::Right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.views.get(wall_view).sel, Some(1));
+        assert_eq!(
+            app.views.get(extra).sel,
+            Some(1),
+            "the hidden Session tab did not move"
+        );
+
+        // Coming back restores S1's own position, and keys act on it again.
+        let extra_tab = tab_rect(&app, 0, Kind::SessionTab(1));
+        click(&mut app, extra_tab);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(0), Kind::SessionTab(1));
+        assert_eq!(app.views.get(extra).sel, Some(1));
+        key(&mut app, KeyCode::Right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.views.get(extra).sel, Some(2));
+        assert_eq!(app.views.get(wall_view).sel, Some(1));
+    }
+
+    // Execution and Context in one frame, each navigating on its own: selection,
+    // horizontal pan and the Detail source all follow the receiving view.
+    #[test]
+    fn execution_and_context_panes_navigate_and_pan_independently() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let (left_view, right_view) = (
+            app.view_id(left, None).unwrap(),
+            app.view_id(right, None).unwrap(),
+        );
+
+        // The left pane is the Detail source after a click in its wall.
+        let first = tile(&app, left, 1).1;
+        click(&mut app, first);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(left_view));
+
+        // The right pane switches itself to Context with its own mode control.
+        let mode = mode_button(&app, right);
+        click(&mut app, mode);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(right_view).in_context);
+        assert!(!app.views.get(left_view).in_context);
+
+        // Context navigation happens in the Context pane only.
+        let left_before = app.views.get(left_view).sel;
+        key(&mut app, KeyCode::Right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.views.get(left_view).sel, left_before);
+        assert_eq!(app.default_view_id(), Some(right_view));
+
+        // A larger brick makes the Context row overflow its pane, so it can pan.
+        key(&mut app, KeyCode::Char('t'));
+        frame(&mut app, &mut terminal);
+        let view = app.views.get(right_view);
+        assert!(
+            view.max_left() > 0,
+            "longest {} per_row {}",
+            view.flow.longest,
+            view.flow.per_row
+        );
+
+        // Panning is input: the view it lands on becomes the Detail source.
+        let left_tile = tile(&app, left, 1).1;
+        click(&mut app, left_tile);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(left_view));
+        shift_wheel(&mut app, MouseEventKind::ScrollLeft, right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            app.default_view_id(),
+            Some(right_view),
+            "panning left the other view as the Detail source"
+        );
+
+        // Shift+wheel pans the Context view under the pointer, and only it.
+        let context_slot = app.views.get(right_view).sel;
+        shift_wheel(&mut app, MouseEventKind::ScrollRight, right);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(right_view).left > 0);
+        assert!(app.views.get(right_view).context_panned);
+        assert_eq!(app.views.get(right_view).sel, context_slot);
+        assert_eq!(app.views.get(left_view).left, 0);
+        assert_eq!(app.views.get(left_view).sel, left_before);
+        assert_eq!(app.views.get(right_view).left_column(), {
+            let left = app.views.get(right_view).left;
+            assert!(left >= 3, "pan moved {left} occurrences");
+            left
+        });
+
+        // A middle-button drag pans the same way and is input to that view too.
+        let left_tile = tile(&app, left, 1).1;
+        click(&mut app, left_tile);
+        let body = wall_body(&app, right);
+        let points = [(4, 2), (7, 2), (7, 2)];
+        for (kind, (dx, dy)) in [
+            (MouseEventKind::Down(MouseButton::Middle), points[0]),
+            (MouseEventKind::Drag(MouseButton::Middle), points[1]),
+            (MouseEventKind::Up(MouseButton::Middle), points[2]),
+        ] {
+            mouse(&mut app, kind, body.x + dx, body.y + dy);
+        }
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            app.default_view_id(),
+            Some(right_view),
+            "a Context drag did not become the Detail source"
+        );
+        assert_eq!(app.views.get(left_view).left, 0);
+    }
+
+    // Brick size and Follow belong to one view; the other keeps its own.
+    #[test]
+    fn brick_size_and_follow_stay_per_view() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let (left_view, right_view) = (
+            app.view_id(left, None).unwrap(),
+            app.view_id(right, None).unwrap(),
+        );
+        let default_size = app.views.get(right_view).size;
+
+        app.layout.set_focus(left);
+        key(&mut app, KeyCode::Char('t'));
+        frame(&mut app, &mut terminal);
+        let sized = app.views.get(left_view).size;
+        assert_ne!(sized, default_size);
+        assert_eq!(app.views.get(right_view).size, default_size);
+        assert_eq!(app.views.get(left_view).flow.size, sized);
+        assert_eq!(app.views.get(right_view).flow.size, default_size);
+
+        // The rendered walls show each view's own brick height.
+        let heights = |pane: PaneId| {
+            let body = wall_body(&app, pane);
+            let mut seen: Vec<u16> = app
+                .hits
+                .blocks
+                .iter()
+                .filter(|(_, rect)| body.contains((rect.x, rect.y).into()))
+                .map(|(_, rect)| rect.height)
+                .collect();
+            seen.sort_unstable();
+            seen.dedup();
+            seen
+        };
+        assert_eq!(heights(left), vec![sized.tile_h()]);
+        assert_eq!(heights(right), vec![default_size.tile_h()]);
+
+        // Follow ends up per view: one wall follows, the other stays parked.
+        key(&mut app, KeyCode::End);
+        app.layout.set_focus(right);
+        key(&mut app, KeyCode::Home);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(left_view).follow);
+        assert!(!app.views.get(right_view).follow);
+        assert_eq!(app.views.get(right_view).scroll, 0);
+    }
+
+    // Everything a view decides about how it is shown and inspected. Two of these
+    // must be equal when only one view was rendered or navigated.
+    #[derive(Debug, PartialEq)]
+    struct Inspection {
+        mode: bool,
+        size: Size,
+        other_size: Size,
+        sel: Option<usize>,
+        scroll: usize,
+        follow: bool,
+        left: usize,
+        panned: bool,
+        slots: usize,
+        anchor: Option<(DetailId, usize)>,
+        saved: Option<SavedWall>,
+        reveal: bool,
+        flow: (u16, usize, usize),
+    }
+
+    fn inspection(app: &App, id: SessionViewId) -> Inspection {
+        let view = app.views.get(id);
+        Inspection {
+            mode: view.in_context,
+            size: view.size,
+            other_size: view.other_size,
+            sel: view.sel,
+            scroll: view.scroll,
+            follow: view.follow,
+            left: view.left,
+            panned: view.context_panned,
+            slots: view.slots,
+            anchor: view.wall_anchor.clone(),
+            saved: view.other_wall.as_ref().cloned(),
+            reveal: view.reveal_mapped,
+            flow: (view.flow.width, view.flow.count, view.flow.rows),
+        }
+    }
+
+    /// Selection, scroll and Follow: what a view remembers about where it is.
+    fn position(app: &App, view: SessionViewId) -> (Option<usize>, usize, bool) {
+        let view = app.views.get(view);
+        (view.sel, view.scroll, view.follow)
+    }
+
+    /// A cell inside a pane's wall that no tile covers, so a click clears the
+    /// selection instead of picking a tile.
+    fn empty_cell(app: &App, pane: PaneId) -> (u16, u16) {
+        let body = wall_body(app, pane);
+        for y in body.top()..body.bottom() {
+            for x in body.left()..body.right() {
+                if !app
+                    .hits
+                    .blocks
+                    .iter()
+                    .any(|(_, rect)| rect.contains((x, y).into()))
+                {
+                    return (x, y);
+                }
+            }
+        }
+        panic!("pane {pane} has no empty wall cell")
+    }
+
+    fn identity(app: &App, view: SessionViewId) -> Option<DetailId> {
+        app.views
+            .get(view)
+            .sel
+            .filter(|&slot| slot < app.views.get(view).slots)
+            .map(|slot| app.slot_id(view, slot))
+    }
+
+    // Rendering and ingestion are passive: they may re-index every view, but they
+    // never move another view's inspection position or the Detail source.
+    #[test]
+    fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        app.add_session_tab(left);
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        frame(&mut app, &mut terminal);
+        // S1 stays open but out of sight: the wall below is the pane's own Session tab.
+        let wall_tab = tab_rect(&app, left, Kind::Wall);
+        click(&mut app, wall_tab);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(left), Kind::Wall);
+        let left_view = app.view_id(left, None).unwrap();
+        let extra = app.view_id(left, Some(1)).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+
+        // Three views with three different inspection states, all set by input.
+        let (slot, rect) = tile(&app, left, 2);
+        click(&mut app, rect);
+        key(&mut app, KeyCode::Char('t'));
+        key(&mut app, KeyCode::End);
+        frame(&mut app, &mut terminal);
+        let mode = mode_button(&app, right);
+        click(&mut app, mode);
+        wheel(&mut app, MouseEventKind::ScrollDown, right);
+        wheel(&mut app, MouseEventKind::ScrollDown, right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(right_view));
+        let source = app.default_view_id();
+
+        let before: Vec<(SessionViewId, Inspection)> = [left_view, extra, right_view]
+            .into_iter()
+            .map(|id| (id, inspection(&app, id)))
+            .collect();
+        assert!(before[0].1.sel.is_some() && before[2].1.mode);
+        assert_ne!(before[0].1.size, before[2].1.size);
+        assert!(before[0].1.follow && !before[2].1.follow);
+        let _ = slot;
+
+        // Two identical frames change nothing in any view, and keep the source.
+        frame(&mut app, &mut terminal);
+        frame(&mut app, &mut terminal);
+        for (id, seen) in &before {
+            assert_eq!(&inspection(&app, *id), seen, "rendering moved a view");
+        }
+        assert_eq!(app.default_view_id(), source, "rendering moved the source");
+        assert!(app.detail_in_context());
+
+        // Background ingestion re-indexes every view but keeps the source.
+        let mut grown = app.imported.clone().unwrap();
+        let mut reader = crate::session::Ingestor::new(
+            "codex",
+            std::path::Path::new("tests/fixtures/codex.jsonl"),
+        )
+        .unwrap();
+        reader.push(
+            br#"{"type":"response_item","payload":{"type":"message","role":"user","content":"more"}}
+"#,
+        );
+        let extra_session = reader.finish();
+        grown.activities.extend(extra_session.activities);
+        app.imported = Some(grown);
+        app.sync_wall();
+        assert_eq!(app.default_view_id(), source, "ingestion moved the source");
+        assert!(app.detail_in_context());
+
+        // A geometry refresh of one view is local: the others are untouched.
+        let survivors: Vec<(SessionViewId, Inspection)> = [left_view, extra]
+            .into_iter()
+            .map(|id| (id, inspection(&app, id)))
+            .collect();
+        app.refresh_view_geometry(right_view);
+        for (id, seen) in &survivors {
+            assert_eq!(
+                &inspection(&app, *id),
+                seen,
+                "geometry refresh reached a view"
+            );
+        }
+        assert_eq!(app.default_view_id(), source);
+    }
+
+    // Each view's saved position for the other display mode survives the toggle.
+    #[test]
+    fn switching_display_mode_restores_each_views_saved_position() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let left_view = app.view_id(left, None).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+        let right_before = inspection(&app, right_view);
+
+        // Left parks its Execution wall above the end, with nothing selected, so the
+        // saved position is exact rather than a subject mapped into the other mode.
+        let empty = empty_cell(&app, left);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            empty.0,
+            empty.1,
+        );
+        wheel(&mut app, MouseEventKind::ScrollDown, left);
+        wheel(&mut app, MouseEventKind::ScrollDown, left);
+        frame(&mut app, &mut terminal);
+        let execution_position = position(&app, left_view);
+        assert_eq!(execution_position.0, None);
+        assert!(execution_position.1 > 0);
+        assert!(!execution_position.2);
+
+        // Context has a position of its own.
+        let mode = mode_button(&app, left);
+        click(&mut app, mode);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(left_view).in_context);
+        let context_empty = empty_cell(&app, left);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            context_empty.0,
+            context_empty.1,
+        );
+        wheel(&mut app, MouseEventKind::ScrollDown, left);
+        frame(&mut app, &mut terminal);
+        let context_position = position(&app, left_view);
+        assert_eq!(context_position.0, None);
+        assert!(context_position.1 > 0);
+        assert!(!context_position.2);
+
+        // Execution comes back at the position it was left in.
+        click(&mut app, mode);
+        frame(&mut app, &mut terminal);
+        assert!(!app.views.get(left_view).in_context);
+        assert_eq!(position(&app, left_view), execution_position);
+
+        // Context comes back at its own position.
+        click(&mut app, mode);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(left_view).in_context);
+        assert_eq!(position(&app, left_view), context_position);
+
+        // None of that reached the other pane.
+        assert_eq!(inspection(&app, right_view), right_before);
+    }
+
+    // Panel widths, a divider drag and panel zoom each re-flow their own view.
+    #[test]
+    fn resizing_and_zoom_keep_each_views_geometry_and_position() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        frame(&mut app, &mut terminal);
+        let left_view = app.view_id(left, None).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+
+        let left_rect = tile(&app, left, 2).1;
+        click(&mut app, left_rect);
+        let right_rect = tile(&app, right, 6).1;
+        click(&mut app, right_rect);
+        frame(&mut app, &mut terminal);
+        let left_subject = identity(&app, left_view).unwrap();
+        let right_subject = identity(&app, right_view).unwrap();
+        let widths = (wall_body(&app, left).width, wall_body(&app, right).width);
+
+        // Dragging the divider widens the left pane.
+        let divider = app.hits.dividers[0].line;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            divider.x,
+            divider.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            divider.x + 10,
+            divider.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            divider.x + 10,
+            divider.y,
+        );
+        frame(&mut app, &mut terminal);
+        assert!(wall_body(&app, left).width > widths.0);
+        assert_eq!(
+            app.views.get(left_view).flow.width,
+            wall_body(&app, left).width
+        );
+        assert_eq!(
+            app.views.get(right_view).flow.width,
+            wall_body(&app, right).width
+        );
+        assert_eq!(identity(&app, left_view).unwrap(), left_subject);
+        assert_eq!(identity(&app, right_view).unwrap(), right_subject);
+
+        // Zoom re-flows the focused pane at the full width without touching the other.
+        let hidden = inspection(&app, left_view);
+        app.layout.set_focus(right);
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.zoomed(), Some(right));
+        assert!(wall_body(&app, right).width > widths.1);
+        assert_eq!(
+            app.views.get(right_view).flow.width,
+            wall_body(&app, right).width
+        );
+        assert_eq!(inspection(&app, left_view), hidden);
+
+        // Leaving zoom restores both widths and both positions.
+        alt_z(&mut app);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.zoomed(), None);
+        assert_eq!(
+            app.views.get(left_view).flow.width,
+            wall_body(&app, left).width
+        );
+        assert_eq!(
+            app.views.get(right_view).flow.width,
+            wall_body(&app, right).width
+        );
+        assert_eq!(identity(&app, left_view).unwrap(), left_subject);
+        assert_eq!(identity(&app, right_view).unwrap(), right_subject);
+    }
+
+    #[test]
+    fn closing_and_reopening_a_session_tab_leaves_surviving_views_alone() {
+        let mut app = App::from_session(imported_session());
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.add_session_tab(0);
+        frame(&mut app, &mut terminal);
+        let wall_view = app.view_id(0, None).unwrap();
+        let extra = app.view_id(0, Some(1)).unwrap();
+
+        // S1 inspects Context while the pane's own Session tab stays in Execution.
+        let mode = mode_button(&app, 0);
+        click(&mut app, mode);
+        frame(&mut app, &mut terminal);
+        let context_rect = tile(&app, 0, 3).1;
+        click(&mut app, context_rect);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(extra).in_context);
+        let wall_before = inspection(&app, wall_view);
+        assert!(!wall_before.mode);
+
+        // Alt+W closes S1 and takes its view with it.
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
+        frame(&mut app, &mut terminal);
+        assert!(!app.views.contains(extra));
+        assert_eq!(inspection(&app, wall_view), wall_before);
+
+        // Reopening gives a fresh view; identities are never reused and the
+        // surviving view keeps its position.
+        app.add_session_tab(0);
+        frame(&mut app, &mut terminal);
+        let reopened = app.view_id(0, Some(1)).unwrap();
+        assert_ne!(reopened, extra);
+        assert!(!app.views.get(reopened).in_context);
+        assert_eq!(inspection(&app, wall_view), wall_before);
+    }
+
+    // Pinned and Live keep their own subject while Session input moves elsewhere.
+    #[test]
+    fn pinned_and_live_details_ignore_input_in_another_session_view() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        app.set_kind_in(right, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        frame(&mut app, &mut terminal);
+        let left_view = app.view_id(left, None).unwrap();
+
+        // An unpinned Detail reads the Session view input last reached.
+        let (first_slot, first) = tile(&app, left, 1);
+        click(&mut app, first);
+        frame(&mut app, &mut terminal);
+        let first_id = app.slot_id(left_view, first_slot);
+        assert_eq!(app.detail_id(right), Some(first_id.clone()));
+
+        // Pinning keeps it while the wall moves on.
+        let detail_body = app
+            .hits
+            .bodies
+            .iter()
+            .find(|(pane, _, _)| *pane == right)
+            .unwrap()
+            .2;
+        click(&mut app, Rect::new(detail_body.x + 1, detail_body.y, 1, 1));
+        key(&mut app, KeyCode::Char('p'));
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.details[&right].pinned, Some(first_id.clone()));
+        let (second_slot, second) = tile(&app, left, 3);
+        click(&mut app, second);
+        frame(&mut app, &mut terminal);
+        let moved_to = app.slot_id(left_view, second_slot);
+        assert_ne!(moved_to, first_id);
+        assert_eq!(app.detail_id(right), Some(first_id));
+
+        // Live reads the shared newest activity, whatever the Session input does.
+        // The Live control only draws for a recording, so this drives the same
+        // handler its button calls.
+        app.toggle_live(right);
+        frame(&mut app, &mut terminal);
+        let live = app.live_id.clone();
+        assert_eq!(app.detail_id(right), live);
+        let third_rect = tile(&app, left, 0).1;
+        click(&mut app, third_rect);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.detail_id(right), live);
+    }
+
+    // The demo's System pane owns a hidden Session tab. Typing there must reveal the
+    // question in the Session view the workspace is showing, not in the hidden one.
+    #[test]
+    fn typing_a_prompt_reveals_the_question_in_the_visible_session_view() {
+        let mut app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(140, 34)).unwrap();
+        app.open_prompt_workspace();
+        frame(&mut app, &mut terminal);
+        let system = app
+            .kinds
+            .iter()
+            .find(|(_, kind)| matches!(kind, Kind::System))
+            .map(|(pane, _)| *pane)
+            .expect("the demo prompt workspace has a System pane");
+        let wall_view = app.view_id(0, None).unwrap();
+        let system_view = app
+            .session_view(system)
+            .expect("the System pane keeps its own Session tab");
+
+        app.layout.set_focus(system);
+        app.handle_paste("Explain this change");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        frame(&mut app, &mut terminal);
+        assert!(app.session_started);
+        let question = app.events().len() - 1;
+        assert_eq!(app.views.get(wall_view).sel, Some(question));
+        assert!(app.views.get(wall_view).follow);
+        assert_eq!(
+            app.views.get(system_view).sel,
+            None,
+            "the hidden Session tab absorbed the reveal"
+        );
     }
 
     fn frame(app: &mut App, terminal: &mut Terminal<TestBackend>) {

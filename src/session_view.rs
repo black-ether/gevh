@@ -35,7 +35,7 @@ const PAN_STEP: isize = 3;
 pub(crate) struct SessionViewId(u64);
 
 /// The inspection position saved for the mode a wall is not showing.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedWall {
     pub(crate) selected: Option<DetailId>,
     pub(crate) anchor: Option<(DetailId, usize)>,
