@@ -1,12 +1,12 @@
-- Outcome: Done locally, awaiting physical acceptance.
+- Outcome: Done. Manual acceptance was waived by the user on 2026-12-14; no further work is expected.
 - What changed: `Alt+Z` maximizes the focused pane, tab strip and all, over the workspace, and the same key restores the split. The indicator reads `ZOOM` on the maximized pane's top border.
 - How: Zoom is one `Option<PaneId>` of presentation state. `App::pane_areas` returns either the BSP panes or the single zoomed pane, and the draw pass records every hit rectangle from that list, so keyboard focus, mouse routing and PTY sizing keep one geometry source. 220 library, 4 application and 1 integration test passed; formatting and strict Clippy passed.
-- Left over: physical acceptance (zoom/restore, resize, tab switching, terminal dimensions) and the ten opt-in reference/installed-harness tests were not rerun. Unix untested. The proposed `Ctrl+G`, then `Z` chord was rejected: `Ctrl+G` is already Show Session and the shortcut table resolves single chords only, so the default is `Alt+Z` (rebindable).
+- Left over: manual acceptance (zoom/restore, resize, tab switching, terminal dimensions) was waived, and the ten opt-in reference/installed-harness tests were not rerun. Unix untested. The proposed `Ctrl+G`, then `Z` chord was rejected: `Ctrl+G` is already Show Session and the shortcut table resolves single chords only, so the default is `Alt+Z` (rebindable).
 - Binary size: 2,440,192 → 2,441,216 bytes (+1,024; `cargo build --offline --release --bin gevh`, Windows). No new dependency.
 
 Agent: Coder S
 Started: 2026-12-14T18:35:40+08:00
-Completed: 2026-12-14T18:45:00+08:00
+Completed: 2026-12-14T18:42:54+08:00
 
 ## Requirements
 
