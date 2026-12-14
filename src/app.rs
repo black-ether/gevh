@@ -368,6 +368,8 @@ pub struct App {
     /// Transient presentation override: this pane fills the workspace while it keeps focus.
     /// The tree above is never rewritten by zooming, so leaving zoom restores the split.
     zoom: Option<crate::bsp::PaneId>,
+    /// Terminal tabs a restored layout still has to spawn, per pane.
+    pending_shells: std::collections::HashMap<crate::bsp::PaneId, PendingTabs>,
     /// The pane a mouse drag is currently resizing, plus where the drag started.
     drag: Option<Drag>,
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
@@ -613,6 +615,7 @@ impl App {
             kinds: std::collections::HashMap::from([(0, pane::Kind::Wall)]),
             layout: crate::bsp::Layout::new(0),
             zoom: None,
+            pending_shells: std::collections::HashMap::new(),
             drag: None,
             detail_scroll_drag: None,
             child_drag: None,
@@ -1296,6 +1299,12 @@ impl App {
         output
     }
 
+    /// The persisted layout: the tree and focus, then one line per pane.
+    ///
+    /// A pane line carries its whole tab strip, so duplicate tabs, terminals and the active tab all
+    /// survive a relaunch. Fields 2-4 keep the original meaning (active tab, extra Session tabs,
+    /// closed default tabs) so older files still read exactly as they did; fields 5-6 add the strip
+    /// and the active position, which the older three cannot express once a pane owns terminals.
     fn current_layout_preferences(&self) -> String {
         use std::fmt::Write;
 
@@ -1303,16 +1312,14 @@ impl App {
         output.push('\n');
         for pane in self.layout.panes(ratatui::layout::Rect::default()) {
             let id = pane.id;
-            // A read-only fallback must not replace the user's demo tab on resize.
-            let active = self
-                .configured_kind(id)
-                .config_name()
-                .or_else(|| self.open_tabs(id).find_map(pane::Kind::config_name))
-                .unwrap_or_else(|| "detail".to_owned());
-            let extra = self
-                .extra_session_tabs(id)
+            let slots = self.pane_tab_slots(id);
+            let index = self.active_tab_index(id, &slots);
+            let extra = slots
                 .iter()
-                .map(usize::to_string)
+                .filter_map(|slot| match slot {
+                    TabSlot::Named(pane::Kind::SessionTab(tab)) => Some(tab.to_string()),
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             let hidden = [
@@ -1324,14 +1331,80 @@ impl App {
             .into_iter()
             .filter(|&kind| self.closed_tabs.contains(&(id, kind)))
             .filter_map(pane::Kind::config_name)
-            .filter(|name| name != &active)
+            .filter(|name| name != &slots[index].token())
             .collect::<Vec<_>>()
             .join(",");
-            writeln!(output, "{id}|{active}|{extra}|{hidden}").unwrap();
+            let tabs = slots
+                .iter()
+                .map(|slot| slot.token())
+                .collect::<Vec<_>>()
+                .join(",");
+            let active = slots[index].token();
+            writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}").unwrap();
         }
         output
     }
 
+    /// Every tab a pane should remember, in strip order.
+    ///
+    /// This is the open set, not the drawn set: a read-only import cannot display Answer or System,
+    /// but the pane still remembers them so the same file restores its demo tabs again.
+    fn pane_tab_slots(&self, id: crate::bsp::PaneId) -> Vec<TabSlot> {
+        use pane::Kind;
+
+        let open = |kind: Kind| match kind {
+            Kind::Shell(shell) => self.shells.get(&shell).is_some_and(|tab| {
+                tab.owner.is_none_or(|owner| owner == id) && !self.closed_tabs.contains(&(id, kind))
+            }),
+            kind => !self.closed_tabs.contains(&(id, kind)),
+        };
+        let mut slots: Vec<TabSlot> = [Kind::Wall]
+            .into_iter()
+            .chain(
+                self.extra_session_tabs(id)
+                    .iter()
+                    .copied()
+                    .map(Kind::SessionTab),
+            )
+            .chain([Kind::Detail, Kind::Answer, Kind::System])
+            .chain(self.shells.keys().copied().map(Kind::Shell))
+            .filter(|&kind| open(kind))
+            .map(TabSlot::of)
+            .collect();
+        if slots.is_empty() {
+            // A pane always shows something, so the line has to name a tab even in a degenerate
+            // state where every default is closed.
+            let fallback = self.configured_kind(id);
+            let fallback = match fallback.config_name() {
+                Some(_) => fallback,
+                None => Kind::Detail,
+            };
+            slots.push(TabSlot::of(fallback));
+        }
+        slots
+    }
+
+    /// Where the pane's configured tab sits in its strip.
+    ///
+    /// Terminals share one token, so the shell identity decides which of them was active; without
+    /// that, a pane whose second terminal is active would come back on its first.
+    fn active_tab_index(&self, id: crate::bsp::PaneId, slots: &[TabSlot]) -> usize {
+        let terminals = self.pane_terminals(id);
+        let first_terminal = slots
+            .iter()
+            .position(|slot| *slot == TabSlot::Terminal)
+            .unwrap_or(slots.len());
+        let index = match self.configured_kind(id) {
+            pane::Kind::Shell(shell) => terminals
+                .iter()
+                .position(|&terminal| terminal == shell)
+                .map(|position| first_terminal + position),
+            kind => slots.iter().position(|&slot| slot == TabSlot::Named(kind)),
+        };
+        index.unwrap_or(0).min(slots.len() - 1)
+    }
+
+    /// Restores a saved layout. `None` means the whole file was rejected and nothing changed.
     pub fn restore_layout(&mut self, saved: &str) -> Option<()> {
         let normalized = saved.replace("\r\n", "\n");
         let saved = normalized.as_str();
@@ -1359,36 +1432,28 @@ impl App {
         let mut kinds = std::collections::HashMap::new();
         let mut session_tabs = std::collections::HashMap::new();
         let mut closed_tabs = std::collections::HashSet::new();
+        let mut pending_shells = std::collections::HashMap::new();
         for line in tabs.lines() {
-            let mut fields = line.split('|');
-            let id = fields.next()?.parse().ok()?;
-            let active = pane::Kind::from_config(fields.next()?)?;
-            let extra = fields
-                .next()?
-                .split(',')
-                .filter(|field| !field.is_empty())
-                .map(str::parse)
-                .collect::<Result<Vec<usize>, _>>()
-                .ok()?;
-            if !panes.iter().any(|pane| pane.id == id)
-                || kinds.insert(id, active).is_some()
-                || extra.iter().any(|&tab| tab == 0 || tab == usize::MAX)
-                || extra.windows(2).any(|pair| pair[0] >= pair[1])
-                || matches!(active, pane::Kind::SessionTab(tab) if !extra.contains(&tab))
-            {
+            let fields: Vec<&str> = line.split('|').collect();
+            // Four fields is the original format; six adds the tab strip and its active position.
+            if !matches!(fields.len(), 4 | 6) {
                 return None;
             }
-            for name in fields.next()?.split(',').filter(|field| !field.is_empty()) {
-                let kind = pane::Kind::from_config(name)?;
-                if kind == active || matches!(kind, pane::Kind::SessionTab(_)) {
-                    return None;
-                }
+            let id: crate::bsp::PaneId = fields[0].parse().ok()?;
+            if !panes.iter().any(|pane| pane.id == id) {
+                return None;
+            }
+            let parsed = parse_pane_tabs(&fields)?;
+            if kinds.insert(id, parsed.active).is_some() {
+                return None;
+            }
+            for kind in parsed.closed {
                 closed_tabs.insert((id, kind));
             }
-            if fields.next().is_some() {
-                return None;
+            if parsed.pending.terminals > 0 {
+                pending_shells.insert(id, parsed.pending);
             }
-            session_tabs.insert(id, extra);
+            session_tabs.insert(id, parsed.session);
         }
         if kinds.len() != panes.len() {
             return None;
@@ -1397,6 +1462,7 @@ impl App {
         self.kinds = kinds;
         self.session_tabs = session_tabs;
         self.closed_tabs = closed_tabs;
+        self.pending_shells = pending_shells;
         self.layout_presets = presets;
         Some(())
     }
@@ -1435,6 +1501,8 @@ impl App {
                 let presets = self.layout_presets.clone();
                 if self.restore_layout(&saved).is_some() {
                     self.layout_presets = presets;
+                    // A preset remembers its terminals too; they come back as fresh shells.
+                    self.open_restored_terminals();
                 }
             }
         } else {
@@ -2386,8 +2454,10 @@ impl App {
         self.tab_menu = None;
         self.shell_menu = None;
         self.custom_shell = None;
-        // Zoom is presentation over one tree, so a structural change drops it.
+        // Zoom is presentation over one tree, so a structural change drops it, and so does a tab
+        // plan that belonged to the replaced layout.
         self.zoom = None;
+        self.pending_shells.clear();
     }
 
     fn close_focused_tab(&mut self) {
@@ -3261,6 +3331,52 @@ impl App {
         Ok(())
     }
 
+    /// The terminal tabs a pane can see right now, in strip order.
+    fn pane_terminals(&self, id: crate::bsp::PaneId) -> Vec<ShellId> {
+        self.shells
+            .iter()
+            .filter(|(&shell, tab)| {
+                tab.owner.is_none_or(|owner| owner == id)
+                    && !self.closed_tabs.contains(&(id, pane::Kind::Shell(shell)))
+            })
+            .map(|(&shell, _)| shell)
+            .collect()
+    }
+
+    /// Spawns the terminal tabs a restored layout asked for, in strip order.
+    ///
+    /// Restoring a layout must not start processes on its own: the same parser also validates
+    /// preset bodies in a throwaway `App`. This runs once a layout has been accepted. Shells that
+    /// already serve the pane — shared tabs with no owner — are reused rather than duplicated, so
+    /// the strip ends up exactly as wide as the saved one.
+    pub fn open_restored_terminals(&mut self) {
+        let mut pending: Vec<_> = std::mem::take(&mut self.pending_shells)
+            .into_iter()
+            .collect();
+        pending.sort_by_key(|(pane, _)| *pane);
+        for (pane, plan) in pending {
+            if !self.layout.contains(pane) {
+                continue;
+            }
+            let mut terminals = self.pane_terminals(pane);
+            while terminals.len() < plan.terminals {
+                match self.spawn_shell(&crate::shell::executable()) {
+                    Ok(mut shell) => {
+                        shell.owner = Some(pane);
+                        let id = self.insert_shell(shell);
+                        terminals.push(id);
+                    }
+                    // A shell that will not start is reported where every other launch failure is:
+                    // the pane keeps the tabs it already has.
+                    Err(_) => break,
+                }
+            }
+            if let Some(id) = plan.active.and_then(|index| terminals.get(index).copied()) {
+                self.set_kind_in(pane, pane::Kind::Shell(id));
+            }
+        }
+    }
+
     fn send_terminal_key(&mut self, key: KeyEvent) {
         if let pane::Kind::Shell(shell_id) = self.kind() {
             if let Some(tab) = self.shells.get_mut(&shell_id) {
@@ -3355,6 +3471,182 @@ impl App {
 
 const SPINNER_TEXT: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_EMOJI: &[&str] = &["🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙"];
+
+/// One tab slot as it is written to `layout.conf`.
+///
+/// A terminal tab has no identity of its own: it comes back as a fresh shell in the same position,
+/// so every terminal shares one token and the strip order carries the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabSlot {
+    Named(pane::Kind),
+    Terminal,
+}
+
+impl TabSlot {
+    fn of(kind: pane::Kind) -> Self {
+        match kind {
+            pane::Kind::Shell(_) => Self::Terminal,
+            kind => Self::Named(kind),
+        }
+    }
+
+    fn token(self) -> String {
+        match self {
+            Self::Terminal => TERMINAL_TOKEN.to_owned(),
+            Self::Named(kind) => kind.config_name().expect("named tabs are serializable"),
+        }
+    }
+
+    fn parse(token: &str) -> Option<Self> {
+        if token == TERMINAL_TOKEN {
+            return Some(Self::Terminal);
+        }
+        match pane::Kind::from_config(token)? {
+            // Session tab indices start at one, so zero is a corrupt entry rather than a tab.
+            pane::Kind::SessionTab(0) | pane::Kind::SessionTab(usize::MAX) => None,
+            pane::Kind::Shell(_) => None,
+            kind => Some(Self::Named(kind)),
+        }
+    }
+}
+
+const TERMINAL_TOKEN: &str = "terminal";
+
+/// Terminal tabs a restored layout still has to spawn, and which of them was active.
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingTabs {
+    terminals: usize,
+    active: Option<usize>,
+}
+
+/// One validated pane line from a saved layout.
+struct PaneTabs {
+    active: pane::Kind,
+    session: Vec<usize>,
+    closed: Vec<pane::Kind>,
+    pending: PendingTabs,
+}
+
+/// Reads one pane line, preferring the full tab strip and falling back to the original fields.
+///
+/// The fallback is deliberate: a corrupt or hand-edited strip costs the pane its tab order, not the
+/// whole workspace.
+fn parse_pane_tabs(fields: &[&str]) -> Option<PaneTabs> {
+    let extra = fields[2]
+        .split(',')
+        .filter(|field| !field.is_empty())
+        .map(str::parse)
+        .collect::<Result<Vec<usize>, _>>()
+        .ok()?;
+    if extra.iter().any(|&tab| tab == 0 || tab == usize::MAX)
+        || extra.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return None;
+    }
+    let hidden = fields[3]
+        .split(',')
+        .filter(|field| !field.is_empty())
+        .map(pane::Kind::from_config)
+        .collect::<Option<Vec<_>>>()?;
+    if hidden.iter().any(|kind| {
+        !matches!(
+            kind,
+            pane::Kind::Wall | pane::Kind::Detail | pane::Kind::Answer | pane::Kind::System
+        )
+    }) {
+        return None;
+    }
+    if let (Some(strip), Some(index)) = (fields.get(4), fields.get(5)) {
+        if let Some(tabs) = parse_tab_strip(strip, index, fields[1], &extra, &hidden) {
+            return Some(tabs);
+        }
+    }
+    let active = pane::Kind::from_config(fields[1])?;
+    if matches!(active, pane::Kind::SessionTab(tab) if !extra.contains(&tab))
+        || hidden.contains(&active)
+    {
+        return None;
+    }
+    Some(PaneTabs {
+        active,
+        session: extra,
+        closed: hidden,
+        pending: PendingTabs::default(),
+    })
+}
+
+/// Reads the tab strip field and its active position, rejecting any disagreement with fields 2-4.
+fn parse_tab_strip(
+    strip: &str,
+    index: &str,
+    active_name: &str,
+    extra: &[usize],
+    hidden: &[pane::Kind],
+) -> Option<PaneTabs> {
+    let index: usize = index.parse().ok()?;
+    let mut slots = Vec::new();
+    for token in strip.split(',') {
+        let slot = TabSlot::parse(token)?;
+        // Any number of terminals may appear; every other tab exists at most once per pane.
+        if !matches!(slot, TabSlot::Terminal) && slots.contains(&slot) {
+            return None;
+        }
+        slots.push(slot);
+    }
+    if slots.is_empty() || index >= slots.len() {
+        return None;
+    }
+    match (slots[index], pane::Kind::from_config(active_name)) {
+        (TabSlot::Terminal, None) if active_name == TERMINAL_TOKEN => {}
+        (TabSlot::Named(kind), Some(named)) if kind == named => {}
+        _ => return None,
+    }
+    let session = slots
+        .iter()
+        .filter_map(|slot| match slot {
+            TabSlot::Named(pane::Kind::SessionTab(tab)) => Some(*tab),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if session != extra {
+        return None;
+    }
+    let mut closed = [
+        pane::Kind::Wall,
+        pane::Kind::Detail,
+        pane::Kind::Answer,
+        pane::Kind::System,
+    ]
+    .into_iter()
+    .filter(|kind| !slots.contains(&TabSlot::Named(*kind)))
+    .collect::<Vec<_>>();
+    let mut declared = hidden.to_vec();
+    closed.sort_by_key(|kind| kind.config_name());
+    declared.sort_by_key(|kind| kind.config_name());
+    if closed != declared {
+        return None;
+    }
+    let terminals = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| **slot == TabSlot::Terminal)
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    Some(PaneTabs {
+        active: match slots[index] {
+            TabSlot::Named(kind) => kind,
+            // The shell that owns this tab does not exist yet, so the pane keeps a placeholder
+            // until `open_restored_terminals` binds the real one.
+            TabSlot::Terminal => pane::Kind::Detail,
+        },
+        session,
+        closed,
+        pending: PendingTabs {
+            terminals: terminals.len(),
+            active: terminals.iter().position(|&position| position == index),
+        },
+    })
+}
 
 /// A panel pane: what it shows, and which shell tab backs it.
 pub mod pane {
@@ -3490,7 +3782,13 @@ mod layout_tests {
         assert_eq!(app.layout.focus(), owner);
         assert_eq!(app.current_layout_preferences(), saved);
         assert_eq!(app.layout_presets.len(), 1);
-        assert_eq!(app.shells.keys().copied().collect::<Vec<_>>(), [shared]);
+        // The pane-owned shell is released with the old layout, the shared one survives and the
+        // preset's second terminal comes back as one fresh shell owned by that pane.
+        let shells = app.shells.keys().copied().collect::<Vec<_>>();
+        assert_eq!(shells.len(), 2);
+        assert_eq!(shells[0], shared);
+        assert!(app.shells[&shared].owner.is_none());
+        assert_eq!(app.shells[&shells[1]].owner, Some(owner));
         assert!(app.tab_is_open(owner, Kind::Shell(shared)));
         assert!(!app.tab_is_open(owner, Kind::Shell(owned)));
         app.try_open_shell(&crate::shell::executable()).unwrap();
@@ -3555,6 +3853,313 @@ mod layout_tests {
         assert!(app.extra_session_tabs(pane).is_empty());
     }
 
+    use crate::bsp::{Dir, PaneId};
+    use pane::Kind;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// One token per open tab, in strip order, using the persisted vocabulary.
+    fn tab_tokens(app: &App, pane: PaneId) -> Vec<String> {
+        app.open_tabs(pane)
+            .map(|kind| match kind {
+                Kind::Shell(_) => "terminal".to_owned(),
+                kind => kind.config_name().expect("named tab"),
+            })
+            .collect()
+    }
+
+    fn active_token(app: &App, pane: PaneId) -> String {
+        match app.kind_in(pane) {
+            Kind::Shell(_) => "terminal".to_owned(),
+            kind => kind.config_name().expect("named tab"),
+        }
+    }
+
+    /// Adds a private shell tab to `pane` and returns its kind.
+    fn open_terminal(app: &mut App, pane: PaneId) -> Kind {
+        let mut tab = app.spawn_shell(&crate::shell::executable()).unwrap();
+        tab.owner = Some(pane);
+        let id = app.insert_shell(tab);
+        let kind = Kind::Shell(id);
+        app.set_kind_in(pane, kind);
+        kind
+    }
+
+    #[test]
+    fn session_tab_duplicates_and_active_index_survive() {
+        let mut app = App::new();
+        let a = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        let b = app.layout.focus();
+        app.add_session_tab(b);
+        app.add_session_tab(b);
+        open_terminal(&mut app, b);
+        let saved = app.layout_preferences();
+        let before = (tab_tokens(&app, a), tab_tokens(&app, b));
+        assert_eq!(
+            before.1,
+            ["session-1", "session-2", "terminal", "terminal"],
+            "two Session views and two terminals, in creation order"
+        );
+
+        let mut reopened = App::new();
+        reopened.restore_layout(&saved).unwrap();
+        reopened.open_restored_terminals();
+
+        assert_eq!(tab_tokens(&reopened, a), before.0);
+        assert_eq!(tab_tokens(&reopened, b), before.1);
+        // The last terminal was active, and it is the last one again after the relaunch.
+        let terminals = reopened.pane_terminals(b);
+        assert_eq!(terminals.len(), 2);
+        assert_eq!(reopened.kind_in(b), Kind::Shell(terminals[1]));
+        assert_eq!(reopened.layout_preferences(), saved);
+    }
+
+    #[test]
+    fn closed_default_tabs_stay_closed_across_a_relaunch() {
+        let mut app = App::new();
+        let a = app.layout.focus();
+        app.set_kind_in(a, Kind::Answer);
+        app.close_focused_tab();
+        app.set_kind_in(a, Kind::System);
+        app.close_focused_tab();
+        app.set_kind_in(a, Kind::Wall);
+        let saved = app.layout_preferences();
+
+        let mut reopened = App::new();
+        reopened.restore_layout(&saved).unwrap();
+        reopened.open_restored_terminals();
+
+        assert_eq!(reopened.kind_in(a), Kind::Wall);
+        assert!(reopened.tab_is_open(a, Kind::Wall));
+        assert!(reopened.tab_is_open(a, Kind::Detail));
+        assert!(
+            !reopened.tab_is_open(a, Kind::Answer),
+            "closed stays closed"
+        );
+        assert!(!reopened.tab_is_open(a, Kind::System));
+        assert_eq!(reopened.layout_preferences(), saved);
+
+        // They must not creep back on the next cycle either.
+        let mut third = App::new();
+        third
+            .restore_layout(&reopened.layout_preferences())
+            .unwrap();
+        assert!(!third.tab_is_open(a, Kind::Answer));
+        assert!(!third.tab_is_open(a, Kind::System));
+    }
+
+    #[test]
+    fn saving_while_zoomed_keeps_the_split_layout() {
+        let mut app = App::new();
+        let a = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        app.split_focused(Dir::Vertical);
+        app.layout.set_focus(a);
+        let saved = app.layout_preferences();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        app.toggle_zoom();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.zoomed(), Some(a));
+
+        assert_eq!(
+            app.layout_preferences(),
+            saved,
+            "zoom is presentation only, so it cannot leak into the saved layout"
+        );
+        let mut reopened = App::new();
+        reopened.restore_layout(&app.layout_preferences()).unwrap();
+        reopened.open_restored_terminals();
+        assert_eq!(reopened.layout.pane_count(), 3, "the split, not the zoom");
+        assert_eq!(reopened.layout.preferences(), app.layout.preferences());
+    }
+
+    #[test]
+    fn presets_carry_their_panels_tabs() {
+        let mut app = App::new();
+        let a = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        let b = app.layout.focus();
+        app.set_kind_in(b, Kind::Detail);
+        app.add_session_tab(b);
+        open_terminal(&mut app, b);
+        app.set_kind_in(a, Kind::Wall);
+        let body = app.current_layout_preferences();
+        let tabs = tab_tokens(&app, b);
+        app.layout_presets.push(("Tabs".to_owned(), body.clone()));
+
+        app.choose_layout(0);
+        assert_eq!(app.layout.pane_count(), 1);
+        assert!(app.shells.is_empty());
+
+        app.choose_layout(4);
+        assert_eq!(app.layout.pane_count(), 2);
+        assert_eq!(app.current_layout_preferences(), body);
+        assert_eq!(
+            tab_tokens(&app, b),
+            tabs,
+            "the preset brings its terminals back"
+        );
+
+        let mut reopened = App::new();
+        reopened.restore_layout(&app.layout_preferences()).unwrap();
+        reopened.open_restored_terminals();
+        assert_eq!(reopened.current_layout_preferences(), body);
+        assert_eq!(reopened.layout_presets.len(), 1);
+    }
+
+    #[test]
+    fn legacy_four_field_layouts_still_load() {
+        let mut app = App::new();
+        let legacy =
+            "focus 1\nhorizontal 0.5\npane 0\npane 1\n\n0|session||\n1|detail||answer,system\n";
+        app.restore_layout(legacy)
+            .expect("an older file still loads");
+
+        assert_eq!(app.layout.pane_count(), 2);
+        assert_eq!(app.kind_in(0), Kind::Wall);
+        assert_eq!(app.kind_in(1), Kind::Detail);
+        assert!(app.tab_is_open(1, Kind::Wall));
+        assert!(!app.tab_is_open(1, Kind::Answer));
+        assert!(!app.tab_is_open(1, Kind::System));
+        assert!(app.shells.is_empty(), "an older file has no terminals");
+
+        // The next save writes the wider line without changing what it means.
+        let upgraded = app.layout_preferences();
+        assert!(upgraded.lines().all(|line| line.split('|').count() != 4));
+        let mut reopened = App::new();
+        reopened.restore_layout(&upgraded).unwrap();
+        assert_eq!(reopened.layout_preferences(), upgraded);
+        assert_eq!(reopened.kind_in(1), Kind::Detail);
+        assert!(!reopened.tab_is_open(1, Kind::Answer));
+    }
+
+    #[test]
+    fn unreadable_tab_entries_fall_back_to_the_older_fields() {
+        let mut app = App::new();
+        let mixed = "focus 0\nhorizontal 0.5\npane 0\npane 1\n\n0|session|||session,detail|0\n1|detail|||garbage,body|0\n";
+        app.restore_layout(mixed)
+            .expect("one unreadable strip must not cost the workspace");
+
+        assert_eq!(app.layout.pane_count(), 2);
+        assert_eq!(app.kind_in(0), Kind::Wall);
+        assert_eq!(app.kind_in(1), Kind::Detail);
+        assert!(app.tab_is_open(1, Kind::Wall));
+        assert!(app.tab_is_open(1, Kind::Answer));
+
+        // A line that is neither four nor six fields still rejects the file.
+        assert!(app
+            .restore_layout("focus 0\npane 0\n\n0|session|||\n")
+            .is_none());
+        assert_eq!(app.layout.pane_count(), 2);
+    }
+
+    #[test]
+    fn repeated_relaunches_neither_duplicate_nor_lose_tabs() {
+        let mut app = App::new();
+        let a = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        let b = app.layout.focus();
+        app.set_kind_in(b, Kind::Detail);
+        open_terminal(&mut app, b);
+        app.add_session_tab(b);
+        let expected = (tab_tokens(&app, a), tab_tokens(&app, b));
+        let mut saved = app.layout_preferences();
+
+        for cycle in 0..4 {
+            let mut next = App::new();
+            next.restore_layout(&saved).unwrap();
+            next.open_restored_terminals();
+            assert_eq!(tab_tokens(&next, a), expected.0, "cycle {cycle}");
+            assert_eq!(tab_tokens(&next, b), expected.1, "cycle {cycle}");
+            let resaved = next.layout_preferences();
+            assert_eq!(resaved, saved, "cycle {cycle} must be idempotent");
+            saved = resaved;
+        }
+    }
+
+    #[test]
+    fn panel_tabs_survive_a_relaunch() {
+        let mut app = App::new();
+        let a = app.layout.focus();
+        app.split_focused(Dir::Horizontal);
+        let b = app.layout.focus();
+        app.split_focused(Dir::Vertical);
+        let c = app.layout.focus();
+
+        // Panel A: [Session] [Detail], Detail active.
+        app.set_kind_in(a, Kind::Detail);
+        // Panel B: [Detail] [Terminal] [Terminal], the second Terminal active.
+        let first = match app.kind_in(b) {
+            Kind::Shell(id) => Kind::Shell(id),
+            other => panic!("the split shell tab is missing: {other:?}"),
+        };
+        app.set_kind_in(b, Kind::Detail);
+        let second = open_terminal(&mut app, b);
+        assert_ne!(first, second);
+        // Panel C: [Session] [Detail], Session active.
+        app.set_kind_in(c, Kind::Detail);
+        app.set_kind_in(c, Kind::Wall);
+
+        let expected: Vec<_> = [a, b, c]
+            .into_iter()
+            .map(|pane| (tab_tokens(&app, pane), active_token(&app, pane)))
+            .collect();
+        assert_eq!(
+            expected[0],
+            (
+                // A pane that was never split keeps every default tab open.
+                ["session", "detail", "answer", "system"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                "detail".to_owned()
+            )
+        );
+        assert_eq!(
+            expected[1],
+            (
+                vec![
+                    "detail".to_owned(),
+                    "terminal".to_owned(),
+                    "terminal".to_owned()
+                ],
+                "terminal".to_owned()
+            ),
+            "two terminals and Detail, in strip order"
+        );
+        assert_eq!(
+            expected[2],
+            (
+                vec![
+                    "session".to_owned(),
+                    "detail".to_owned(),
+                    "terminal".to_owned()
+                ],
+                "session".to_owned()
+            ),
+            "an inactive terminal tab still belongs to its pane"
+        );
+
+        let saved = app.layout_preferences();
+        let mut reopened = App::new();
+        reopened
+            .restore_layout(&saved)
+            .expect("the saved layout loads");
+        reopened.open_restored_terminals();
+
+        let actual: Vec<_> = [a, b, c]
+            .into_iter()
+            .map(|pane| (tab_tokens(&reopened, pane), active_token(&reopened, pane)))
+            .collect();
+        assert_eq!(actual, expected, "every panel comes back tab for tab");
+        assert_eq!(reopened.layout_preferences(), saved);
+    }
+
     #[test]
     fn enter_accepts_quit_confirmation() {
         let mut app = App::new();
@@ -3607,6 +4212,8 @@ mod layout_tests {
         reopened
             .restore_layout(&std::fs::read_to_string(&path).unwrap())
             .unwrap();
+        // Shells are processes, so a restored layout asks for them and this step starts them.
+        reopened.open_restored_terminals();
         std::fs::remove_file(path).unwrap();
 
         assert_eq!(reopened.layout_preferences(), saved);

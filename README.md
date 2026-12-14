@@ -508,7 +508,9 @@ one-cell/two-cell split above predicts:
 ## Not done (deliberately)
 
 This prototype keeps synthetic session events in memory; appearance, shortcuts, and layout preferences
-are saved to disk. The PTY driver and CPU
+are saved to disk. A saved layout carries the split tree and ratios, the focused pane and, for every
+pane, its whole tab strip: order, duplicates, the active tab and the default tabs you closed. Terminal
+tabs come back as fresh shells in the same positions. The PTY driver and CPU
 measurement scripts live in `tools/`.
 
 ## Selecting pane text

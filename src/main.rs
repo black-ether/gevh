@@ -190,6 +190,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(path) = &layout_preferences {
         restore_workspace(&mut app, path);
+        // Saved terminal tabs are fresh shells; the layout itself never starts processes.
+        app.open_restored_terminals();
     }
 
     if let Some(path) = options.gev {
