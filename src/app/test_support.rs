@@ -6,17 +6,17 @@ use super::*;
 pub(super) struct Inspection {
     pub(super) mode: bool,
     pub(super) size: Size,
-    pub(super) other_size: Size,
+    other_size: Size,
     pub(super) sel: Option<usize>,
-    pub(super) scroll: usize,
+    scroll: usize,
     pub(super) follow: bool,
-    pub(super) left: usize,
-    pub(super) panned: bool,
-    pub(super) slots: usize,
-    pub(super) anchor: Option<(DetailId, usize)>,
-    pub(super) saved: Option<SavedWall>,
-    pub(super) reveal: bool,
-    pub(super) flow: (u16, usize, usize),
+    left: usize,
+    panned: bool,
+    slots: usize,
+    anchor: Option<(DetailId, usize)>,
+    saved: Option<SavedWall>,
+    reveal: bool,
+    flow: (u16, usize, usize),
 }
 
 use crate::bsp::{Dir, PaneId};

@@ -4,6 +4,9 @@ use crate::bsp::{Dir, PaneId};
 use pane::Kind;
 use ratatui::{backend::TestBackend, Terminal};
 
+// L4.0b: every open Session tab owns its view, so two panels or two tabs inspect
+// independently. Identities are allocated per (pane, tab) and dropped with the tab,
+// never derived from a pane's position or from the tab that currently has focus.
 #[test]
 fn each_session_tab_and_pane_owns_a_distinct_session_view() {
     let session =
@@ -52,6 +55,8 @@ fn each_session_tab_and_pane_owns_a_distinct_session_view() {
     assert!(app.views.contains(first_extra));
 }
 
+// Two panels showing Execution and Context in the same frame, each at its own
+// width, with each view's slot count and geometry matching the mode it draws.
 #[test]
 fn two_panes_render_different_modes_in_one_frame() {
     let session =
@@ -131,6 +136,7 @@ fn two_panes_render_different_modes_in_one_frame() {
     assert_eq!(app.views.get(left_view).slots, app.wall_ids.len());
 }
 
+// Two Session tabs in one pane, each with its own mode, restored on switch.
 #[test]
 fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     let session =
@@ -193,6 +199,8 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     assert_eq!(app.views.get(wall).flow.count, app.wall_ids.len());
 }
 
+// New evidence reindexes every view once, without resetting an independent
+// inspection position, and each view re-lays out at its own pane's width.
 #[test]
 fn a_session_update_reindexes_every_view_without_moving_its_position() {
     use crate::session::Ingestor;
@@ -331,6 +339,8 @@ fn closing_and_reopening_a_session_tab_leaves_surviving_views_alone() {
     assert_eq!(inspection(&app, wall_view), wall_before);
 }
 
+// The demo's System pane owns a hidden Session tab. Typing there must reveal the
+// question in the Session view the workspace is showing, not in the hidden one.
 #[test]
 fn typing_a_prompt_reveals_the_question_in_the_visible_session_view() {
     let mut app = App::new();
@@ -363,6 +373,8 @@ fn typing_a_prompt_reveals_the_question_in_the_visible_session_view() {
     );
 }
 
+// Restart, seek and a replaced session reset different things. Restart drops every
+// view's inspection position; completion keeps it; a new session starts fresh views.
 #[test]
 fn restart_completion_and_replacement_have_distinct_reset_rules() {
     let mut app = recording("codex.jsonl");
@@ -470,6 +482,10 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     assert!(demo.views.get(only).follow);
 }
 
+// Restarting the stream itself (`r`, or the `s` mode switch) is the same reset as a
+// recording restart: positions that name the previous session's slots go, while the
+// display mode and brick size stay. Follow stays on because a live stream should
+// track the new one.
 #[test]
 fn restarting_the_demo_stream_drops_positions_that_name_the_old_session() {
     let mut app = app_with_events(4);
@@ -507,6 +523,9 @@ fn restarting_the_demo_stream_drops_positions_that_name_the_old_session() {
     assert!(view.follow, "a live stream should follow after a restart");
 }
 
+// The source can disappear under an unpinned Detail. The fallback is the first
+// surviving view; with no Session view left the workspace still renders, and a
+// reopened one resumes normal Detail operation.
 #[test]
 fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
     let mut app = recording("codex.jsonl");

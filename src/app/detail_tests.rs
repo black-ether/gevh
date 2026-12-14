@@ -4,6 +4,7 @@ use crate::bsp::{Dir, PaneId};
 use pane::Kind;
 use ratatui::{backend::TestBackend, Terminal};
 
+// The intended default for an unpinned Detail: the Session view input last reached.
 #[test]
 fn an_unpinned_detail_reads_the_session_view_input_last_reached() {
     let mut app = app_with_events(3);
@@ -47,6 +48,7 @@ fn an_unpinned_detail_reads_the_session_view_input_last_reached() {
     assert_eq!(app.detail_event_index(right), Some(0));
 }
 
+// Pinned and Live keep their own subject while Session input moves elsewhere.
 #[test]
 fn pinned_and_live_details_ignore_input_in_another_session_view() {
     let mut app = App::from_session(imported_session());
@@ -95,6 +97,8 @@ fn pinned_and_live_details_ignore_input_in_another_session_view() {
     assert_eq!(app.detail_id(right), live);
 }
 
+// The unpinned Detail takes both its subject and its presentation from the Session
+// view that received the last input, so switching the source switches both.
 #[test]
 fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
     let mut app = recording("codex.jsonl");
@@ -175,6 +179,8 @@ fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
     assert_ne!(app.detail_id(detail), Some(round.clone()));
 }
 
+// A pinned Detail keeps its own subject while the Session input moves between views,
+// and waits for that identity through a seek that has not revealed it yet.
 #[test]
 fn a_pinned_detail_keeps_its_identity_across_sources_and_seeks() {
     let mut app = recording("codex.jsonl");

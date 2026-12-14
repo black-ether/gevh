@@ -12,6 +12,8 @@ fn playback_button(app: &App, action: PlaybackAction) -> Rect {
         .unwrap_or_else(|| panic!("no {action:?} transport control"))
 }
 
+// A playing recording reaches every open view, including a tab that is not on
+// display, and only the wall that follows advances with it.
 #[test]
 fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
     for width in [120u16, 88] {
@@ -114,6 +116,8 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
     }
 }
 
+// Execution and Context views — one visible, one in a hidden tab — each track their
+// own domain of the one shared projection while the recording plays.
 #[test]
 fn execution_and_context_views_track_their_own_projections_during_playback() {
     let mut app = recording("codex.jsonl");
@@ -201,6 +205,8 @@ fn execution_and_context_views_track_their_own_projections_during_playback() {
     );
 }
 
+// Playback ingestion and passive rendering leave the unpinned Detail source and its
+// subject alone; Live reads the newest recorded activity whatever the wall inspects.
 #[test]
 fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recording() {
     let mut app = recording("codex.jsonl");
@@ -280,6 +286,9 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
     }
 }
 
+// Seeking with several independent views: a revealed subject keeps its identity, a
+// dead one is clamped into the revealed prefix, and nothing is ever left out of
+// bounds. The single shared clock is what every view reads.
 #[test]
 fn seeking_keeps_live_selections_and_clamps_dead_ones_in_every_view() {
     let mut app = recording("codex.jsonl");
@@ -400,6 +409,8 @@ fn seeking_keeps_live_selections_and_clamps_dead_ones_in_every_view() {
     }
 }
 
+// Playing to a time and seeking to it install the same projection in every view: one
+// playback clock, one session, no per-view copy.
 #[test]
 fn playing_and_seeking_deliver_the_same_projection_to_every_view() {
     let mut played = recording("codex.jsonl");

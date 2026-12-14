@@ -127,6 +127,10 @@ fn imported_gev_workspace_and_shell() {
     assert_eq!(app.next_wakeup(), None);
 }
 
+// Regression guard for the defect the first L4.0 port hit while building an
+// Execution tile: geometry built for one mode was indexed against the other
+// mode's projection. Both slot domains are asserted after every mode switch and
+// at two widths, so a view whose flow outlives its projection fails here.
 #[test]
 fn drawn_tiles_index_the_projection_of_the_mode_they_draw() {
     let session =
@@ -174,6 +178,8 @@ fn empty_cell(app: &App, pane: PaneId) -> (u16, u16) {
     panic!("pane {pane} has no empty wall cell")
 }
 
+// Rendering and ingestion are passive: they may re-index every view, but they
+// never move another view's inspection position or the Detail source.
 #[test]
 fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
     let mut app = App::from_session(imported_session());
@@ -254,6 +260,7 @@ fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
     assert_eq!(app.default_view_id(), source);
 }
 
+// Each view's saved position for the other display mode survives the toggle.
 #[test]
 fn switching_display_mode_restores_each_views_saved_position() {
     let mut app = App::from_session(imported_session());
@@ -316,6 +323,7 @@ fn switching_display_mode_restores_each_views_saved_position() {
     assert_eq!(inspection(&app, right_view), right_before);
 }
 
+// Panel widths, a divider drag and panel zoom each re-flow their own view.
 #[test]
 fn resizing_and_zoom_keep_each_views_geometry_and_position() {
     let mut app = App::from_session(imported_session());
@@ -396,6 +404,11 @@ fn resizing_and_zoom_keep_each_views_geometry_and_position() {
     assert_eq!(identity(&app, right_view).unwrap(), right_subject);
 }
 
+// ---- L4.0d: shared updates, playback and Detail linking ----
+
+// Two walls select the same activity. One shows it at the top; the other has been
+// wheeled away from it. Drawing the first wall must not scroll the second: the
+// question "is the selection visible?" has to be asked of the view that is drawn.
 #[test]
 fn a_parked_wall_keeps_its_selection_out_of_view_when_the_other_wall_draws_it() {
     let mut app = App::from_session(imported_session());
@@ -442,6 +455,8 @@ fn a_parked_wall_keeps_its_selection_out_of_view_when_the_other_wall_draws_it() 
     assert_eq!(position(&app, left_view), (Some(slot), 0, false));
 }
 
+// Resizing re-flows both walls. A wall that was wheeled away from its own selection
+// must not be pulled back to it because the other wall happens to show that slot.
 #[test]
 fn a_resize_never_pulls_a_parked_selection_into_view() {
     let mut app = App::from_session(imported_session());

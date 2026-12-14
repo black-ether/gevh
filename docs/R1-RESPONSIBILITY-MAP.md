@@ -2,7 +2,8 @@
 
 What the R1 programme (R1.1–R1.3) changed structurally, and what deliberately did not
 change. Baseline: the accepted L4.0 tip `03afb68`; result: `r1-app-test-module-relocation`
-(R1.3 awaiting evaluation). Behaviour, state ownership and the public API are unchanged —
+(R1 accepted; see [Acceptance](#acceptance) for the verdicts and the close-out
+corrections). Behaviour, state ownership and the public API are unchanged —
 this is a physical decomposition proved by token-level comparison, not a redesign.
 
 ## Before — `03afb68`
@@ -73,16 +74,41 @@ only widening in the whole programme.
   `open_imported_file`, `toggle_live`, `toggle_detail_pin`, `seek`, `advance_playback`,
   `control_at`, `TimelineDrag::update`, `struct TimelineDrag` + 3 fields, `TextViewport`
   fields `event`/`scroll`/`page`/`max_scroll` + `scroll_by`/`handle_scroll_key`.
-- Test-only: 21 shared helpers, `struct Inspection` and its 13 fields.
+- Test-only: 21 shared helpers, and `struct Inspection` with the four fields other modules
+  read (`mode`, `size`, `sel`, `follow`).
 - No `App` field changed visibility, no `pub` item was narrowed, and three types are
   re-exported from `app.rs` (`DetailId`, `DetailView`, `TextViewport`) so existing paths in
   `ui.rs`, `managed.rs` and the tests keep resolving.
 
+## Counting conventions
+
+Every count in this document has a defined scope — a bare `grep -c 'fn '` over the tree is a
+different and less useful number.
+
+- **Function blocks (174).** Every `fn` declared at 4-space indentation inside an `impl`
+  block, in the pre-R1 production slice of `src/app.rs` (lines 1–4268, i.e. everything before
+  the first inline `#[cfg(test)] mod`), plus `src/app/managed.rs`. That counts `App` methods
+  *and* the methods of the types that later moved with them (`impl TabSlot`, `impl
+  TimelineDrag`, `impl TextViewport`, `impl PaneTabs`, `impl Scrollbar`, `impl PromptInput`,
+  `impl SettingsPage`, `impl BottomField`). Free functions at column 0 are top-level items,
+  not blocks; test functions are outside the slice and are accounted for by the test
+  inventory instead.
+- **Top-level items (33).** Column-0 `struct`, `enum`, `const`, `static`, `type` and `fn`
+  declarations in the same slice, plus the same kinds in `managed.rs`. `impl` blocks are
+  containers, not items — their contents are the function blocks above — and `mod`
+  declarations are not counted.
+- **Test inventory (282).** Names from `cargo test --lib -- --list`, module prefix stripped
+  for the leaf-name comparison; the 10 ignored tests are inside the 282. The 4 tests in
+  `tests/duration_terminal.rs` and the 1 in the bench target are counted separately.
+- **Lines** are `wc -l` on the working tree, and `git show <rev>:<path> | wc -l` for a
+  baseline revision.
+
 ## Proof
 
-- 174 function blocks and 33 top-level items from the pre-R1 `src/app.rs` + `managed.rs`
-  are present exactly once and token-identical (only `pub(super) ` and rustfmt re-wraps
-  differ).
+With the scope above:
+
+- 174 function blocks and 33 top-level items from the pre-R1 `src/app.rs` + `managed.rs` are
+  present exactly once and token-identical (only `pub(super) ` and rustfmt re-wraps differ).
 - Test inventory: 282 names before and after; the multiset of test leaf names is identical
   and the only path changes are the 37 tests that moved into `view_tests`, `nav_tests`,
   `detail_tests` and `live_tests`.
@@ -92,3 +118,22 @@ only widening in the whole programme.
 - Binaries: `gevh.exe` 2,610,688 → 2,609,664, `bench.exe` 1,566,720 → 1,565,184,
   `inspect.exe` 501,248 unchanged. Source: 29,530 lines / 37 files → 29,534 / 56;
   `src/app.rs` 10,023 → 1,488.
+
+## Acceptance
+
+- Independent evaluation by Hana and Ether on `3437dac` (branch
+  `r1-app-test-module-relocation`): no blocking defects. R1 is accepted; the close-out
+  corrections below landed after that revision.
+- Close-out corrections: **59** baseline comment lines restored beside their tests (the
+  evaluation counted 53 explanatory lines; the baseline has 59 comment lines the split
+  dropped — 27 comment blocks plus the two `// ---- L4.0x` region markers); counting
+  conventions written down above; visibility narrowed — `insert_missing_shell` is private
+  again, and nine of `Inspection`'s thirteen fields lose `pub(super)`. The compiler shows
+  only `mode`, `size`, `sel` and `follow` are read outside `test_support.rs`; the evaluation
+  had named five by scanning field names, which is a subset of the nine (`other_size`,
+  `panned`, `anchor`, `saved`, `reveal` and four more whose names also belong to
+  `SessionView` fields).
+- Known pre-existing conditions, kept as separate maintenance observations rather than
+  acceptance items: the ten shell/PTY tests that fail on the evaluators' Linux host, one
+  integration failure on that host, and the absence of cross-platform CI. None were
+  reopened.

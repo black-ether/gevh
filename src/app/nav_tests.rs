@@ -136,6 +136,11 @@ fn shift_wheel(app: &mut App, kind: MouseEventKind, pane: PaneId) {
     );
 }
 
+// ---- L4.0c: independent navigation and input routing ----
+
+// Two visible Session panels: selection, scrolling and Follow each belong to the
+// view of the pane that received the event, driven through real key and mouse
+// dispatch and asserted on the rendered walls.
 #[test]
 fn two_session_panels_navigate_selection_scroll_and_follow_independently() {
     let mut app = App::from_session(imported_session());
@@ -193,6 +198,8 @@ fn two_session_panels_navigate_selection_scroll_and_follow_independently() {
     assert_eq!(app.views.get(right_view).scroll, right_scroll);
 }
 
+// Two Session tabs inside one pane: keys act on the tab on display, and each tab
+// comes back with the selection it had.
 #[test]
 fn two_session_tabs_in_one_panel_navigate_independently() {
     let mut app = app_with_events(6);
@@ -237,6 +244,8 @@ fn two_session_tabs_in_one_panel_navigate_independently() {
     assert_eq!(app.views.get(wall_view).sel, Some(1));
 }
 
+// Execution and Context in one frame, each navigating on its own: selection,
+// horizontal pan and the Detail source all follow the receiving view.
 #[test]
 fn execution_and_context_panes_navigate_and_pan_independently() {
     let mut app = App::from_session(imported_session());
@@ -328,6 +337,7 @@ fn execution_and_context_panes_navigate_and_pan_independently() {
     assert_eq!(app.views.get(left_view).left, 0);
 }
 
+// Brick size and Follow belong to one view; the other keeps its own.
 #[test]
 fn brick_size_and_follow_stay_per_view() {
     let mut app = App::from_session(imported_session());

@@ -9,7 +9,7 @@ pub(crate) struct MissingShell {
 
 impl App {
     /// Keeps a terminal tab whose shell would not start, so the pane can explain itself.
-    pub(super) fn insert_missing_shell(
+    fn insert_missing_shell(
         &mut self,
         pane: crate::bsp::PaneId,
         path: std::path::PathBuf,
