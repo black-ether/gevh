@@ -1,4 +1,4 @@
-- Outcome: L4.0a done. Session presentation and inspection state now lives in one dedicated structure (`SessionView`), rendering and input name the view they act on, and every existing behavioural test passes unchanged. Independent views are not enabled.
+- Outcome: L4.0a done and provisionally accepted by the user on 2026-12-14. Session presentation and inspection state now lives in one dedicated structure (`SessionView`), rendering and input name the view they act on, and every existing behavioural test passes unchanged. Independent views are not enabled.
 - What changed: new `src/session_view.rs` (SessionView, SessionViewId, Views, SavedWall); `App` lost the thirteen wall fields and gained `views` plus explicit-view operations (`view_id`, `toggle_wall_in`, `refresh_layout(view, w)`, `session_input_geometry(view, …)`, `scroll_session_wheel(view, …)`, `pan_horizontal(view, …)`, `move_sel(view, …)`); derived slot count moved into the view (`SessionView::slots`), the live demo keeps the shared arrival counter; `ui::draw_wall_area` takes the receiving view id, mutates it in `prepare_wall` and then paints read-only; `bench`/`main` use five narrow wall helpers instead of private fields.
 - How: state extraction with behaviour preserved, verified by the full suite before adding the two new contract tests. No view is installed or swapped during a frame; there is no active-view field.
 - Left over: L4.0b–e (documented below); the port-era behavioural failures whose exact assertion was never recorded (category 4 in the regression table); and an unresolved `hermes verify` observation on a terminal-interruption test (see "Verification").
@@ -102,7 +102,7 @@ what the ledger later quoted as "last output".
   - Evidence: `grep -n "views.primary" src/app.rs` shows only session-level operations (snapshot install, seek/restart, appearance seed, Detail's shared source); no code installs a view.
 - [x] Classify the 26 previously reported failures.
   - Where: "Regression analysis" below.
-  - Evidence: test sources in the current tree plus the port design recorded in `tasks/feat-independent-session-views-1214-2005.md`. Categories 1–4 assigned per test, with the two tests whose names were recorded analysed assertion by assertion.
+  - Evidence: test sources in the current tree plus the port design recorded in `tasks/archive/feat-independent-session-views-1214-2005.md`. Categories 1–4 assigned per test, with the two tests whose names were recorded analysed assertion by assertion.
 - [x] Explain the `ui.rs:804` geometry panic and how the revised ownership prevents it.
   - Where: "The ui.rs:804 geometry failure" below.
   - Evidence: the failing expression indexed the shared `wall_ids` with a slot index produced by a view-local `Flow`; new test `drawn_tiles_index_the_projection_of_the_mode_they_draw` asserts the invariant at every toggle, size and width.
@@ -140,7 +140,7 @@ Detail's unpinned source.
 ## Regression analysis
 
 Evidence basis: the previous port is reverted, so its per-test failure messages are gone except
-for the two tests and the panic named in `tasks/feat-independent-session-views-1214-2005.md`.
+for the two tests and the panic named in `tasks/archive/feat-independent-session-views-1214-2005.md`.
 Each classification below comes from reading what the test asserts *today* and asking whether
 that assertion survives independent views. That question is what separates category 1 from 3.
 

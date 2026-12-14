@@ -35,7 +35,7 @@
 - Timing fallback, selection continuity and session progress — Accepted after manual verification. [Milestone](tasks/archive/2026-12-13-timing-selection-progress.md) · [Rendered examples and checks](docs/DURATION-PROFILE.md#manual-acceptance)
 - Collapsible playback timeline and seeking — Accepted for recorded sessions. The full-width timeline previews elapsed time during a drag and installs the corresponding Ingestor snapshot on release. [Milestone](tasks/archive/2026-12-13-playback-timeline.md) · [Rendered examples, measurements and checks](docs/playback/README.md#rendered-examples)
 - Managed gev — Accepted. [Task](tasks/archive/2026-12-13-managed-gev.md) and [launch and lifecycle](docs/SESSION-IMPORT.md#managed-gev).
-- L3 — Ordinary terminal attachment implemented locally, awaiting manual acceptance. [Task](tasks/2026-12-13-l3.md) and [workflow, ownership and limitations](docs/SESSION-IMPORT.md#ordinary-terminal-panes). Future harnesses need explicit path registration and reliable session-end evidence.
+- L3 — Ordinary terminal attachment implemented locally, awaiting manual acceptance. [Task](tasks/archive/2026-12-13-l3.md) and [workflow, ownership and limitations](docs/SESSION-IMPORT.md#ordinary-terminal-panes). Future harnesses need explicit path registration and reliable session-end evidence.
 - Deferred — Clickable related-activity navigation after correctness evaluation, general recording discovery, Claude reader, profile and session discovery and runtime control.
 
 ## Trying the Session walls
