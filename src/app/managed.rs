@@ -90,8 +90,7 @@ impl App {
             .layout
             .split(self.layout.focus(), Dir::Vertical, 0.4)
             .ok_or_else(|| io::Error::other("cannot split workspace"))?;
-        tab.owner = Some(pane);
-        let shell = self.insert_shell(tab);
+        let shell = self.insert_shell(tab, pane);
         self.set_kind_in(pane, pane::Kind::Shell(shell));
         self.layout.set_focus(pane);
         self.managed = Some(Binding::waiting(shell, "gev"));
@@ -296,9 +295,8 @@ mod tests {
         cmd.env("GEV_CONFIG_DIR", crate::pty::launch_root().unwrap());
         let root = crate::pty::pane_environment(&mut cmd).unwrap().unwrap();
         let mut tab = PtyTab::spawn_command(90, 30, Path::new("shell"), cmd).unwrap();
-        tab.owner = Some(pane);
         tab.recording_root = Some(root.clone());
-        let id = app.insert_shell(tab);
+        let id = app.insert_shell(tab, pane);
         app.set_kind(pane::Kind::Shell(id));
         (id, root)
     }
@@ -354,7 +352,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         cmd.arg(&path);
         let mut tab = PtyTab::spawn_command(100, 30, Path::new("python"), cmd).unwrap();
         tab.recording_root = Some(root.clone());
-        let id = app.insert_shell(tab);
+        let id = app.insert_shell(tab, pane);
         app.set_kind_in(pane, pane::Kind::Shell(id));
         app.layout.set_focus(pane);
         until(&mut app, |a| {
