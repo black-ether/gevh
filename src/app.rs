@@ -17,6 +17,7 @@ use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
 pub(crate) use detail::{DetailId, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
 use persist::PendingTabs;
+use playback::TimelineDrag;
 use terminals::MissingShell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,24 +216,6 @@ impl SettingsPage {
             SettingsPage::Session,
         ];
         PAGES[(self as usize + if reverse { PAGES.len() - 1 } else { 1 }) % PAGES.len()]
-    }
-}
-
-struct TimelineDrag {
-    track: Rect,
-    total: Duration,
-    target: Duration,
-}
-
-impl TimelineDrag {
-    fn update(&mut self, column: u16) {
-        let span = u128::from(self.track.width - 1);
-        let offset = u128::from(column.saturating_sub(self.track.x)).min(span);
-        let nanos = (self.total.as_nanos() * offset + span / 2) / span;
-        self.target = Duration::new(
-            (nanos / 1_000_000_000) as u64,
-            (nanos % 1_000_000_000) as u32,
-        );
     }
 }
 
@@ -561,101 +544,6 @@ impl App {
             .map_or(0, |id| self.views.get(id).flow.rows)
     }
 
-    pub fn playback_control(&mut self, action: PlaybackAction) {
-        self.control_at(action, Instant::now());
-    }
-
-    fn control_at(&mut self, action: PlaybackAction, now: Instant) {
-        let Some(player) = &self.playback else { return };
-        if player.restarting(action) {
-            self.clear_text_selection();
-            // Restarting the recording drops every view's inspection position.
-            for id in self.views.ids().collect::<Vec<_>>() {
-                self.views.get_mut(id).reset_for_replacement(false);
-            }
-            self.context_drag = None;
-            self.hits.blocks.clear();
-        } else {
-            self.advance_playback(now);
-            if self.playback.as_ref().unwrap().restarting(action) {
-                return; // The pause click coincided with EOF.
-            }
-        }
-        self.playback
-            .as_mut()
-            .unwrap()
-            .control(action, now, &mut self.imported);
-        self.advance_playback(now);
-    }
-
-    pub(crate) fn timeline_preview(&self) -> Option<Duration> {
-        self.timeline_drag.as_ref().map(|drag| drag.target)
-    }
-
-    fn seek(&mut self, target: Duration) {
-        // Capture every view's selection before the projection is replaced: the slot
-        // index is only meaningful against the projection it was read from.
-        let before: Vec<(SessionViewId, Option<usize>)> = self
-            .views
-            .ids()
-            .map(|id| (id, self.views.get(id).sel))
-            .collect();
-        self.playback
-            .as_mut()
-            .unwrap()
-            .seek(target, &mut self.imported);
-        self.playback_frame = None;
-        self.sync_wall();
-        // Preserve surviving identities. Only the manual selection can
-        // fall back to a nearby slot. Pins wait for their exact identity.
-        for (view_id, selected) in before {
-            let slots = self.slots(self.views.get(view_id));
-            let mut selection = self.views.get(view_id).sel;
-            if selection.is_none() && slots > 0 {
-                selection = selected.map(|i| i.min(slots - 1));
-            }
-            let (anchor_alive, saved_anchor_alive, saved_selected_alive) = {
-                let view = self.views.get(view_id);
-                (
-                    view.wall_anchor
-                        .as_ref()
-                        .is_none_or(|(id, _)| self.slot_in_wall(id, view.in_context).is_some()),
-                    view.other_wall
-                        .as_ref()
-                        .and_then(|saved| saved.anchor.as_ref())
-                        .is_none_or(|(id, _)| self.slot_in_wall(id, !view.in_context).is_some()),
-                    view.other_wall
-                        .as_ref()
-                        .and_then(|saved| saved.selected.as_ref())
-                        .is_none_or(|id| self.slot_in_wall(id, !view.in_context).is_some()),
-                )
-            };
-            let view = self.views.get_mut(view_id);
-            view.sel = selection;
-            if !anchor_alive {
-                view.wall_anchor = None;
-            }
-            if let Some(mut saved) = view.other_wall.take() {
-                if !saved_anchor_alive {
-                    saved.anchor = None;
-                    saved.scroll = 0;
-                }
-                if !saved_selected_alive {
-                    saved.selected = None;
-                }
-                view.other_wall = Some(saved);
-            }
-            view.reveal_mapped = false;
-            view.flow = Flow::default();
-        }
-        self.hits.blocks.clear();
-        self.hits.file_links.clear();
-        self.hits.text_areas.clear();
-        for id in self.views.ids().collect::<Vec<_>>() {
-            self.refresh_view_geometry(id);
-        }
-    }
-
     /// Rebuild one view's geometry at the width of the pane that displays it, then
     /// clamp its viewport. Views whose pane has not been drawn yet keep an empty
     /// geometry, so the next draw lays them out at their own width.
@@ -686,23 +574,6 @@ impl App {
         if self.context.rows.is_empty() {
             view.left = 0;
             view.context_panned = false;
-        }
-    }
-
-    fn advance_playback(&mut self, now: Instant) -> bool {
-        if self.timeline_drag.is_some() {
-            return false;
-        }
-        if self
-            .playback
-            .as_mut()
-            .is_some_and(|player| player.advance(now, &mut self.imported))
-        {
-            self.sync_wall();
-            true
-        } else {
-            self.playback_frame.is_some_and(|deadline| now >= deadline)
-                && self.playback.as_ref().is_some_and(Playback::playing)
         }
     }
 
@@ -1582,6 +1453,7 @@ mod input_key;
 mod input_mouse;
 mod panes;
 mod persist;
+mod playback;
 mod tabs;
 mod terminals;
 

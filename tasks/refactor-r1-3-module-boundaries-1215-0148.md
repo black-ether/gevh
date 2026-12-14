@@ -171,3 +171,24 @@ module path, and the path changes are listed explicitly in the record.
   (cross-cutting tile/tab/status rendering, not Detail-specific).
 - Verification: `cargo check --all-targets`, `cargo fmt -- --check`, strict clippy clean;
   `cargo test --lib` 272 passed / 0 failed / 10 ignored.
+
+### Step A2 — `app/playback.rs`
+
+- Moved: `playback_control`, `control_at`, `timeline_preview`, `seek`, `advance_playback`;
+  items `TimelineDrag` (+ `impl TimelineDrag`). `src/app.rs` 1,605 → 1,477 lines;
+  `playback.rs` 133 lines. All 7 blocks verified verbatim in `HEAD:src/app.rs`, then
+  re-checked after formatting: zero re-wraps, zero token differences.
+- Visibility changes (all `pub(super)`): `seek` (`input_mouse.rs` releases a timeline drag
+  through it), `advance_playback` (`tick` in `app.rs`), `control_at` and
+  `TimelineDrag::update` (the playback tests drive the transport with an explicit `now`),
+  `struct TimelineDrag` and its `track`/`total`/`target` fields (`input_mouse.rs` builds
+  one and `timeline_preview`/the tests read `target`).
+- Re-export: `use playback::TimelineDrag;` in `app.rs` for the `timeline_drag` field;
+  `input_mouse.rs` and the test modules keep the name through `use super::*;`.
+- Kept in `app.rs` by decision: `restart_session` (recording replacement), `tick`,
+  `next_wakeup`, `advance_session` (frame scheduling), and the `playback`/`imported` fields.
+- Note for the procedure: the caller grep that derives visibility must include the
+  `#[cfg(test)]` modules. Filtering them out here missed `control_at`, `TimelineDrag::update`
+  and three fields, which then surfaced as 33 compile errors instead of a derived list.
+- Verification: `cargo check --all-targets`, `cargo fmt -- --check`, strict clippy clean;
+  `cargo test --lib` 272 passed / 0 failed / 10 ignored.
