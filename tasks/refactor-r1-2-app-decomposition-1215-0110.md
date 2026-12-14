@@ -301,7 +301,9 @@ blocks plus the module declarations; every remaining production method (84) is u
 
 30 methods, 3 types and 2 fields, all `pub(super)` — i.e. visible to `app` and its
 children, the narrowest visibility that lets sibling modules and the existing test modules
-call them. No `pub(crate)`, no `pub`, and no field visibility changed anywhere:
+call them. No `pub(crate)`, no `pub`, and no **`App`** field changed visibility (`App`'s
+`details`/`drag`/etc. fields are untouched); the only field changes in the whole move are
+`PendingTabs::shells` and `PendingTabs::active` above, which `terminals.rs` reads:
 `pub(super) fn` — `session_input_geometry`, `pan_horizontal`; `spawn_shell`, `insert_shell`,
 `insert_detached_shell`, `focused_shell_id`, `open_shell`, `open_shell_with`,
 `try_open_shell`, `pane_terminals`, `terminal_ids`, `terminal_owner`, `terminal_shell`,
