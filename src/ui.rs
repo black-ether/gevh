@@ -1484,7 +1484,7 @@ fn draw_pane(
     use crate::app::pane::Kind;
     let kind = app.kind_in(id);
     // The Session view this pane is showing. Both Session tab kinds resolve through
-    // the same rule; this stage has one view, so every pane shares it.
+    // the same rule, and each open tab owns its own view.
     let session_tab = match kind {
         Kind::SessionTab(tab) => Some(tab),
         _ => None,
@@ -1564,6 +1564,10 @@ fn draw_pane(
         x += w + u16::from(view != Some(Kind::Wall) || inner.width >= 12);
     }
     if kind_is_wall {
+        let Some(view) = view else {
+            debug_assert!(false, "a Session tab was drawn without a Session view");
+            return;
+        };
         // Use the existing border when tabs occupy the toolbar.
         let free = inner.right().saturating_sub(x);
         let imported = app.snapshot().is_some();
@@ -1647,6 +1651,10 @@ fn draw_pane(
     };
     match kind {
         Kind::Wall | Kind::SessionTab(_) => {
+            let Some(view) = view else {
+                debug_assert!(false, "a Session tab was drawn without a Session view");
+                return;
+            };
             let mut wall_hits = HitRects::default();
             draw_wall_area(f, app, view, body, &mut wall_hits);
             hits.wall_bodies.push((id, wall_hits.wall));
@@ -1657,7 +1665,7 @@ fn draw_pane(
                 hits.wall_max_scroll = wall_hits.wall_max_scroll;
             }
         }
-        crate::app::pane::Kind::Detail => draw_detail_tab(f, app, view, id, body, term_bg, hits),
+        crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
         crate::app::pane::Kind::Answer => draw_answer(f, app, id, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
         crate::app::pane::Kind::Shell(shell_id) => {
@@ -1825,13 +1833,12 @@ fn draw_system(f: &mut Frame, app: &App, body: Rect, bg: Color, focused: bool) {
 fn draw_detail_tab(
     f: &mut Frame,
     app: &mut App,
-    session_view: crate::session_view::SessionViewId,
     pane: crate::bsp::PaneId,
     body: Rect,
     bg: Color,
     hits: &mut HitRects,
 ) {
-    let in_context = app.views.get(session_view).in_context;
+    let in_context = app.detail_in_context();
     let pinned = app.prepare_detail(pane).pinned.is_some();
     let event_index = app.detail_event_index(pane);
     let palette = app.theme.palette();
@@ -2494,8 +2501,16 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
                 crate::app::pane::Kind::SessionTab(tab) => Some(tab),
                 _ => None,
             };
-            let view = app.views.get(app.view_id(focus, tab));
-            format!("{}/{}", view.sel.map_or(0, |i| i + 1), app.slots(view))
+            match app
+                .view_id(focus, tab)
+                .or_else(|| app.focused_session_view())
+            {
+                Some(id) => {
+                    let view = app.views.get(id);
+                    format!("{}/{}", view.sel.map_or(0, |i| i + 1), app.slots(view))
+                }
+                None => "0/0".to_owned(),
+            }
         })
     };
     let available = area
@@ -2547,12 +2562,9 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         let count = s.diagnostics.len();
         let free = area.right().saturating_sub(x);
         // The status text reports the Session wall the focused pane is showing.
-        let focus = app.layout.focus();
-        let tab = match app.kind_in(focus) {
-            crate::app::pane::Kind::SessionTab(tab) => Some(tab),
-            _ => None,
-        };
-        let in_context = app.views.get(app.view_id(focus, tab)).in_context;
+        let in_context = app
+            .focused_session_view()
+            .is_some_and(|id| app.views.get(id).in_context);
         let mode = if in_context { "Context" } else { "Execution" };
         if app.managed.is_some() {
             f.render_widget(
@@ -3062,15 +3074,7 @@ mod tests {
                 app.view_mut().sel = Some(index);
                 terminal
                     .draw(|f| {
-                        draw_detail_tab(
-                            f,
-                            app,
-                            app.view().id(),
-                            0,
-                            f.area(),
-                            Color::Black,
-                            &mut HitRects::default(),
-                        )
+                        draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut HitRects::default())
                     })
                     .unwrap();
                 let screen = terminal
@@ -3154,11 +3158,9 @@ mod tests {
                 app.view_mut().sel = Some(index);
                 terminal
                     .draw(|f| {
-                        let view = app.view().id();
                         draw_detail_tab(
                             f,
                             &mut app,
-                            view,
                             0,
                             f.area(),
                             Color::Black,
@@ -3224,17 +3226,7 @@ mod tests {
         let mut render = |app: &mut App| {
             let mut hits = HitRects::default();
             terminal
-                .draw(|f| {
-                    draw_detail_tab(
-                        f,
-                        app,
-                        app.view().id(),
-                        0,
-                        f.area(),
-                        Color::Black,
-                        &mut hits,
-                    )
-                })
+                .draw(|f| draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut hits))
                 .unwrap();
             app.hits = hits;
             terminal

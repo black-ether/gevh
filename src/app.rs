@@ -335,9 +335,17 @@ pub struct App {
     pub(crate) wall_groups: Vec<usize>,
     pub(crate) context: crate::context::Context,
     // ---- Session views ----
-    /// Per-view presentation and inspection state, by stable identity. This stage
-    /// creates one view; `view_id` resolves every Session tab and pane to it.
+    /// Per-view presentation and inspection state, by stable identity. One view is
+    /// allocated for every open Session tab, so two panels or two tabs in one panel
+    /// inspect independently.
     pub(crate) views: Views,
+    /// Which view displays each Session tab. `None` is the pane's Session tab, `Some(n)`
+    /// is its extra Session tab `n`. `sync_session_views` keeps this in step with the
+    /// open tabs, so a closed tab or pane takes its view with it.
+    view_ids: std::collections::HashMap<(crate::bsp::PaneId, Option<usize>), SessionViewId>,
+    /// The Session view input last reached. Unpinned Detail reads its selection by
+    /// default, so two Details show the wall the user was just working in.
+    session_focus: Option<SessionViewId>,
     pub mode: Mode,
     pub glyphs: Glyphs,
     pub animate: bool,
@@ -459,26 +467,129 @@ impl App {
 
     // ---- Session views ----
 
-    /// The shared Session view. Detail panes take their unpinned selection from it
-    /// until L4.0d names the source view explicitly. Tests address the single view
-    /// through this and through `view_mut`.
+    /// The Session view input and unpinned Detail act on by default.
+    ///
+    /// It is the view the user last reached, then the first view allocated — the pane
+    /// that existed before any split. Tests and the headless bench address this view
+    /// through `view` and `view_mut`.
     #[cfg(test)]
     pub(crate) fn view(&self) -> &SessionView {
-        self.views.primary()
+        self.views
+            .get(self.default_view_id().expect("no Session view is open"))
     }
 
     #[cfg(test)]
     pub(crate) fn view_mut(&mut self) -> &mut SessionView {
-        self.views.primary_mut()
+        let id = self.default_view_id().expect("no Session view is open");
+        self.views.get_mut(id)
+    }
+
+    fn default_view_id(&self) -> Option<SessionViewId> {
+        self.session_focus
+            .filter(|id| self.views.contains(*id))
+            .or_else(|| self.views.ids().next())
+    }
+
+    /// The Session view the focused pane is showing or, failing that, the Session tab it
+    /// keeps open. `None` when that pane has neither.
+    pub(crate) fn focused_session_view(&self) -> Option<SessionViewId> {
+        self.session_view(self.layout.focus())
+            .or_else(|| self.view_id(self.layout.focus(), None))
+    }
+
+    /// Whether the Session view an unpinned Detail reads is showing Context. Detail
+    /// presentation follows the same view its selection comes from.
+    pub(crate) fn detail_in_context(&self) -> bool {
+        self.default_view_id()
+            .is_some_and(|id| self.views.get(id).in_context)
     }
 
     /// The view that displays this pane's Session tab.
     ///
-    /// One Session view exists, so every tab and every pane resolves to it: that is
-    /// the existing shared-inspection behaviour, kept as an explicit rule instead of
-    /// an implied one. L4.0b allocates a view per (pane, tab) and looks it up here.
-    pub(crate) fn view_id(&self, _pane: crate::bsp::PaneId, _tab: Option<usize>) -> SessionViewId {
-        self.views.primary_id()
+    /// One view is allocated per open Session tab, so two panes and two tabs never
+    /// share inspection state. `None` names the pane's Session tab and `Some(n)` its
+    /// extra Session tab `n`. A key with no view — a tab that is not open, or a pane
+    /// that does not exist — resolves to nothing rather than to another tab's view.
+    pub(crate) fn view_id(
+        &self,
+        pane: crate::bsp::PaneId,
+        tab: Option<usize>,
+    ) -> Option<SessionViewId> {
+        self.view_ids.get(&(pane, tab)).copied()
+    }
+
+    /// The view of the Session tab this pane is showing right now.
+    pub(crate) fn session_view(&self, pane: crate::bsp::PaneId) -> Option<SessionViewId> {
+        self.view_id(pane, self.session_tab_of(pane))
+    }
+
+    /// Record that input reached a Session view. Unpinned Detail follows this view.
+    fn note_session_input(&mut self, view: SessionViewId) {
+        self.session_focus = Some(view);
+    }
+
+    /// Keep one view per open Session tab and drop the rest.
+    ///
+    /// Called by every operation that opens or closes a Session tab, a pane or a whole
+    /// layout, so the mapping is derived from the workspace state rather than patched
+    /// by each caller. Views of tabs that stay open are untouched, which is what keeps
+    /// a tab's mode and inspection position across switches.
+    fn sync_session_views(&mut self) {
+        let panes: Vec<crate::bsp::PaneId> = self
+            .layout
+            .panes(ratatui::layout::Rect::default())
+            .into_iter()
+            .map(|pane| pane.id)
+            .collect();
+        let mut wanted: Vec<(crate::bsp::PaneId, Option<usize>)> = Vec::new();
+        for pane in panes {
+            if self.tab_is_open(pane, pane::Kind::Wall) {
+                wanted.push((pane, None));
+            }
+            for &tab in self.extra_session_tabs(pane) {
+                if self.tab_is_open(pane, pane::Kind::SessionTab(tab)) {
+                    wanted.push((pane, Some(tab)));
+                }
+            }
+        }
+        let stale: Vec<SessionViewId> = self
+            .view_ids
+            .iter()
+            .filter(|(key, _)| !wanted.contains(key))
+            .map(|(_, &id)| id)
+            .collect();
+        for id in stale {
+            self.views.remove(id);
+            if self.session_focus == Some(id) {
+                self.session_focus = None;
+            }
+        }
+        self.view_ids.retain(|key, _| wanted.contains(key));
+        let projection = if self.snapshot().is_some() {
+            Some((self.wall_ids.len(), self.context.count))
+        } else {
+            None
+        };
+        for key in wanted {
+            if !self.view_ids.contains_key(&key) {
+                let id = self.views.allocate();
+                self.view_ids.insert(key, id);
+                // A view opened after a snapshot was installed starts on the current
+                // projection, exactly as the first view of that snapshot does.
+                if let Some((exec_slots, context_slots)) = projection {
+                    let view = self.views.get_mut(id);
+                    let slots = if view.in_context {
+                        context_slots
+                    } else {
+                        exec_slots
+                    };
+                    view.slots = slots;
+                    view.sel = (slots > 0).then_some(0);
+                    // Recordings stay parked at the top until the user follows them.
+                    view.follow = false;
+                }
+            }
+        }
     }
 
     /// Slots in the view's current mode. An installed snapshot projects its own count;
@@ -495,29 +606,38 @@ impl App {
 
     /// Drop the cached wall geometry so the next draw re-flows at the new size.
     pub fn invalidate_wall_geometry(&mut self) {
-        self.views.primary_mut().flow.width = 0;
+        if let Some(id) = self.default_view_id() {
+            self.views.get_mut(id).flow.width = 0;
+        }
     }
 
     /// Brick size for the wall (`bench --size`).
     pub fn set_wall_size(&mut self, size: Size) {
-        self.views.primary_mut().size = size;
+        if let Some(id) = self.default_view_id() {
+            self.views.get_mut(id).size = size;
+        }
     }
 
     /// Select a wall slot, or clear the selection (`bench --select`).
     pub fn select_wall(&mut self, slot: Option<usize>) {
-        self.views.primary_mut().sel = slot;
+        if let Some(id) = self.default_view_id() {
+            self.views.get_mut(id).sel = slot;
+        }
     }
 
     /// Place the wall viewport without moving Follow to the end (`bench --scroll`).
     pub fn scroll_wall_to(&mut self, row: usize) {
-        let view = self.views.primary_mut();
-        view.follow = false;
-        view.scroll = row;
+        if let Some(id) = self.default_view_id() {
+            let view = self.views.get_mut(id);
+            view.follow = false;
+            view.scroll = row;
+        }
     }
 
     /// Rows the current wall geometry occupies, for the bench report.
     pub fn wall_rows(&self) -> usize {
-        self.views.primary().flow.rows
+        self.default_view_id()
+            .map_or(0, |id| self.views.get(id).flow.rows)
     }
 
     pub fn playback_control(&mut self, action: PlaybackAction) {
@@ -528,17 +648,20 @@ impl App {
         let Some(player) = &self.playback else { return };
         if player.restarting(action) {
             self.clear_text_selection();
-            let view = self.views.primary_mut();
-            view.sel = None;
-            view.slots = 0;
-            view.wall_anchor = None;
-            view.other_wall = None;
-            view.reveal_mapped = false;
-            view.flow = Flow::default();
-            view.scroll = 0;
-            view.left = 0;
-            view.context_panned = false;
-            view.follow = false;
+            // Restarting the recording drops every view's inspection position.
+            for id in self.views.ids().collect::<Vec<_>>() {
+                let view = self.views.get_mut(id);
+                view.sel = None;
+                view.slots = 0;
+                view.wall_anchor = None;
+                view.other_wall = None;
+                view.reveal_mapped = false;
+                view.flow = Flow::default();
+                view.scroll = 0;
+                view.left = 0;
+                view.context_panned = false;
+                view.follow = false;
+            }
             self.context_drag = None;
             self.hits.blocks.clear();
         } else {
@@ -559,8 +682,13 @@ impl App {
     }
 
     fn seek(&mut self, target: Duration) {
-        let view_id = self.views.primary_id();
-        let selected = self.views.get(view_id).sel;
+        // Capture every view's selection before the projection is replaced: the slot
+        // index is only meaningful against the projection it was read from.
+        let before: Vec<(SessionViewId, Option<usize>)> = self
+            .views
+            .ids()
+            .map(|id| (id, self.views.get(id).sel))
+            .collect();
         self.playback
             .as_mut()
             .unwrap()
@@ -569,48 +697,73 @@ impl App {
         self.sync_wall();
         // Preserve surviving identities. Only the manual selection can
         // fall back to a nearby slot. Pins wait for their exact identity.
-        let slots = self.slots(self.views.get(view_id));
-        let mut selection = self.views.get(view_id).sel;
-        if selection.is_none() && slots > 0 {
-            selection = selected.map(|i| i.min(slots - 1));
-        }
-        let (anchor_alive, saved_anchor_alive, saved_selected_alive) = {
-            let view = self.views.get(view_id);
-            (
-                view.wall_anchor
-                    .as_ref()
-                    .is_none_or(|(id, _)| self.slot_in_wall(id, view.in_context).is_some()),
-                view.other_wall
-                    .as_ref()
-                    .and_then(|saved| saved.anchor.as_ref())
-                    .is_none_or(|(id, _)| self.slot_in_wall(id, !view.in_context).is_some()),
-                view.other_wall
-                    .as_ref()
-                    .and_then(|saved| saved.selected.as_ref())
-                    .is_none_or(|id| self.slot_in_wall(id, !view.in_context).is_some()),
-            )
-        };
-        let view = self.views.get_mut(view_id);
-        view.sel = selection;
-        if !anchor_alive {
-            view.wall_anchor = None;
-        }
-        if let Some(mut saved) = view.other_wall.take() {
-            if !saved_anchor_alive {
-                saved.anchor = None;
-                saved.scroll = 0;
+        for (view_id, selected) in before {
+            let slots = self.slots(self.views.get(view_id));
+            let mut selection = self.views.get(view_id).sel;
+            if selection.is_none() && slots > 0 {
+                selection = selected.map(|i| i.min(slots - 1));
             }
-            if !saved_selected_alive {
-                saved.selected = None;
+            let (anchor_alive, saved_anchor_alive, saved_selected_alive) = {
+                let view = self.views.get(view_id);
+                (
+                    view.wall_anchor
+                        .as_ref()
+                        .is_none_or(|(id, _)| self.slot_in_wall(id, view.in_context).is_some()),
+                    view.other_wall
+                        .as_ref()
+                        .and_then(|saved| saved.anchor.as_ref())
+                        .is_none_or(|(id, _)| self.slot_in_wall(id, !view.in_context).is_some()),
+                    view.other_wall
+                        .as_ref()
+                        .and_then(|saved| saved.selected.as_ref())
+                        .is_none_or(|id| self.slot_in_wall(id, !view.in_context).is_some()),
+                )
+            };
+            let view = self.views.get_mut(view_id);
+            view.sel = selection;
+            if !anchor_alive {
+                view.wall_anchor = None;
             }
-            view.other_wall = Some(saved);
+            if let Some(mut saved) = view.other_wall.take() {
+                if !saved_anchor_alive {
+                    saved.anchor = None;
+                    saved.scroll = 0;
+                }
+                if !saved_selected_alive {
+                    saved.selected = None;
+                }
+                view.other_wall = Some(saved);
+            }
+            view.reveal_mapped = false;
+            view.flow = Flow::default();
         }
         self.hits.blocks.clear();
         self.hits.file_links.clear();
         self.hits.text_areas.clear();
-        view.reveal_mapped = false;
-        view.flow = Flow::default();
-        let body = self.hits.wall;
+        for id in self.views.ids().collect::<Vec<_>>() {
+            self.refresh_view_geometry(id);
+        }
+    }
+
+    /// Rebuild one view's geometry at the width of the pane that displays it, then
+    /// clamp its viewport. Views whose pane has not been drawn yet keep an empty
+    /// geometry, so the next draw lays them out at their own width.
+    fn refresh_view_geometry(&mut self, view_id: SessionViewId) {
+        let body = self
+            .view_ids
+            .iter()
+            .find(|(_, &id)| id == view_id)
+            .and_then(|(&(pane, _), _)| {
+                self.hits
+                    .wall_bodies
+                    .iter()
+                    .find(|(owner, _)| *owner == pane)
+                    .map(|(_, body)| *body)
+            });
+        let Some(body) = body.filter(|body| body.width > 0) else {
+            self.views.get_mut(view_id).flow.width = 0;
+            return;
+        };
         self.refresh_layout(view_id, body.width);
         let view = self.views.get_mut(view_id);
         let window_h = view.wall_window_h(self.window_rows, body.height);
@@ -668,6 +821,8 @@ impl App {
             wall_groups: Vec::new(),
             context: Default::default(),
             views: Views::new(),
+            view_ids: std::collections::HashMap::new(),
+            session_focus: None,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             animate: true,
@@ -723,9 +878,14 @@ impl App {
             session_started: false,
         };
         if app.imported.is_some() {
-            app.views.primary_mut().follow = false;
+            app.sync_session_views();
+            // A recording starts parked at the top until the user follows it.
+            for id in app.views.ids().collect::<Vec<_>>() {
+                app.views.get_mut(id).follow = false;
+            }
             app.sync_wall();
         } else {
+            app.sync_session_views();
             app.restart_session(app.mode);
         }
         app
@@ -755,7 +915,10 @@ impl App {
         self.details.clear();
         self.answers.clear();
         self.detail_scroll_drag = None;
-        self.views.primary_mut().reset_inspection();
+        // A new clock invalidates every view's inspection position, not just one.
+        for id in self.views.ids().collect::<Vec<_>>() {
+            self.views.get_mut(id).reset_inspection();
+        }
         self.last_tick = Instant::now();
     }
 
@@ -798,11 +961,13 @@ impl App {
         }
     }
 
-    /// Toggles the Session wall at the session level: the one view this stage creates.
-    /// Pane-routed input calls `toggle_wall_in` with the receiving view instead.
+    /// Toggles the Session wall the user is working in. Pane-routed input calls
+    /// `toggle_wall_in` with the receiving view instead.
     #[cfg(test)]
     pub(crate) fn toggle_wall(&mut self) {
-        let view = self.views.primary_id();
+        let Some(view) = self.default_view_id() else {
+            return;
+        };
         self.toggle_wall_in(view);
     }
 
@@ -890,22 +1055,33 @@ impl App {
     }
 
     // Reindex on snapshot installation, never on a static redraw.
+    //
+    // The projection is built once and every view is reindexed from it: the ids are
+    // mode-independent, while each view keeps its own slot count, selection by
+    // identity and geometry. A view inspecting an older part of the recording
+    // therefore survives new evidence without losing its position.
     pub(crate) fn sync_wall(&mut self) {
-        let view_id = self.views.primary_id();
-        self.remember_wall_anchor(view_id);
+        let ids: Vec<SessionViewId> = self.views.ids().collect();
+        for &view_id in &ids {
+            self.remember_wall_anchor(view_id);
+        }
         let Some(s) = open_snapshot(&self.imported, &self.playback) else {
             return;
         };
-        let (was_empty, selected, in_context) = {
-            let view = self.views.get(view_id);
-            (
-                view.slots == 0,
-                view.sel
-                    .filter(|&i| i < view.slots)
-                    .map(|i| self.slot_id(view_id, i)),
-                view.in_context,
-            )
-        };
+        let before: Vec<(SessionViewId, bool, Option<DetailId>, bool)> = ids
+            .iter()
+            .map(|&view_id| {
+                let view = self.views.get(view_id);
+                (
+                    view_id,
+                    view.slots == 0,
+                    view.sel
+                        .filter(|&i| i < view.slots)
+                        .map(|i| self.slot_id(view_id, i)),
+                    view.in_context,
+                )
+            })
+            .collect();
         let order = crate::execution::wall_order(s);
         let context = crate::context::Context::new(s);
         let lengths_changed = self
@@ -946,24 +1122,30 @@ impl App {
             })
             .map(|a| DetailId::Imported(a.id.clone()));
         self.context = context;
-        let slots = if in_context {
-            self.context.count
-        } else {
-            self.wall_ids.len()
-        };
-        let sel = selected
-            .as_ref()
-            .and_then(|id| self.slot_in_wall(id, in_context))
-            .or_else(|| (was_empty && slots > 0).then_some(0));
-        let reset = in_context && lengths_changed;
-        let view = self.views.get_mut(view_id);
-        view.slots = slots;
-        view.sel = sel;
-        if reset {
-            view.flow = Flow::default();
-        }
-        if !reset {
-            self.restore_wall_anchor(view_id);
+        let exec_slots = self.wall_ids.len();
+        let context_slots = self.context.count;
+        for (view_id, was_empty, selected, in_context) in before {
+            let slots = if in_context {
+                context_slots
+            } else {
+                exec_slots
+            };
+            let sel = selected
+                .as_ref()
+                .and_then(|id| self.slot_in_wall(id, in_context))
+                .or_else(|| (was_empty && slots > 0).then_some(0));
+            let reset = in_context && lengths_changed;
+            {
+                let view = self.views.get_mut(view_id);
+                view.slots = slots;
+                view.sel = sel;
+                if reset {
+                    view.flow = Flow::default();
+                }
+            }
+            if !reset {
+                self.restore_wall_anchor(view_id);
+            }
         }
     }
 
@@ -1017,8 +1199,12 @@ impl App {
 
     // Detail indices refer to demo events or Execution activities, even when
     // following an input. An input's owner is its model, never a similar tile.
+    //
+    // An unpinned Detail reads the Session view input last reached, so two Details
+    // show the wall the user was just working in instead of an ambiguous global
+    // selection. Pinned and Live are unchanged.
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
-        let view = self.views.primary();
+        let view = self.views.get(self.default_view_id()?);
         if self
             .details
             .get(&pane)
@@ -1053,7 +1239,7 @@ impl App {
                 _ => Some(id.clone()),
             };
         }
-        let view = self.views.primary();
+        let view = self.views.get(self.default_view_id()?);
         view.sel
             .filter(|&i| i < self.slots(view))
             .map(|i| self.slot_id(view.id(), i))
@@ -1152,9 +1338,8 @@ impl App {
     }
 
     pub fn answer_event(&self) -> Option<&Event> {
-        self.views
-            .primary()
-            .sel
+        let view = self.views.get(self.default_view_id()?);
+        view.sel
             .and_then(|index| self.events().get(index))
             .and_then(|event| {
                 if event.kind == data::Kind::Answer {
@@ -1198,9 +1383,15 @@ impl App {
                 answer: data::prototype_answer(),
             },
         );
-        let view = self.views.primary_mut();
-        view.sel = Some(index);
-        view.follow = true;
+        // Reveal the new question in the Session view of the pane that asked it.
+        if let Some(view) = self
+            .session_view(self.layout.focus())
+            .or_else(|| self.default_view_id())
+        {
+            let view = self.views.get_mut(view);
+            view.sel = Some(index);
+            view.follow = true;
+        }
     }
 
     /// Glyph string for the status column. Text mode uses fixed-width ASCII/box glyphs;
@@ -1596,6 +1787,8 @@ impl App {
         self.closed_tabs = closed_tabs;
         self.pending_shells = pending_shells;
         self.layout_presets = presets;
+        // Restored Session tabs get fresh views; a mode is not part of a layout file.
+        self.sync_session_views();
         Some(())
     }
 
@@ -1609,6 +1802,12 @@ impl App {
         self.details.clear();
         self.answers.clear();
         self.shells.retain(|_, shell| shell.owner.is_none());
+        // Session views belong to the replaced layout's tabs, so none of them outlives it.
+        for id in self.views.ids().collect::<Vec<_>>() {
+            self.views.remove(id);
+        }
+        self.view_ids.clear();
+        self.session_focus = None;
         // A failed tab belongs to the layout that asked for it.
         self.missing_shells.clear();
         self.invalidate_pane_geometry();
@@ -1658,15 +1857,23 @@ impl App {
                 _ => {}
             }
         }
+        self.sync_session_views();
     }
 
     pub fn appearance_preferences(&self) -> String {
         let colors = &self.session_colors;
-        let view = self.views.primary();
-        let (execution, context) = if view.in_context {
-            (view.other_size, view.size)
-        } else {
-            (view.size, view.other_size)
+        // Brick sizes are saved for the workspace, so they come from the view the user
+        // was last working in; restoring them seeds every view.
+        let (execution, context) = match self.default_view_id() {
+            Some(id) => {
+                let view = self.views.get(id);
+                if view.in_context {
+                    (view.other_size, view.size)
+                } else {
+                    (view.size, view.other_size)
+                }
+            }
+            None => (Size::default(), Size::default()),
         };
         format!(
             "top={}\nbottom={}\ntimeline={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
@@ -1697,11 +1904,14 @@ impl App {
                 }
                 "execution_size" | "context_size" => {
                     if let Some(size) = Size::ALL.into_iter().find(|s| s.label() == value) {
-                        let view = self.views.primary_mut();
-                        if view.in_context == (key == "context_size") {
-                            view.size = size;
-                        } else {
-                            view.other_size = size;
+                        // A saved size seeds every view: appearance is workspace-wide.
+                        for id in self.views.ids().collect::<Vec<_>>() {
+                            let view = self.views.get_mut(id);
+                            if view.in_context == (key == "context_size") {
+                                view.size = size;
+                            } else {
+                                view.other_size = size;
+                            }
                         }
                     }
                     continue;
@@ -2213,13 +2423,21 @@ impl App {
         };
         let pane = self.layout.focus();
         // Every local Session action is applied to the view of the pane receiving the key.
-        let view = self.view_id(pane, self.session_tab_of(pane));
+        // A pane that shows no Session tab has no view to act on; the arms below keep the
+        // kinds that do not need one (Detail's pin and scroll, Answer's scroll).
+        let view = self.session_view(pane);
+        if matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_)) {
+            if let Some(view) = view {
+                self.note_session_input(view);
+            }
+        }
         if key.modifiers == KeyModifiers::SHIFT
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
         {
-            if self.views.get(view).in_context
-                && matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_))
-            {
+            if let Some(view) = view.filter(|&view| {
+                self.views.get(view).in_context
+                    && matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_))
+            }) {
                 self.session_input_geometry(view, pane, viewport_h);
                 self.pan_horizontal(view, key.code == KeyCode::Right);
             }
@@ -2250,18 +2468,23 @@ impl App {
             pane::Kind::Answer if self.answer_viewport(pane).handle_scroll_key(key.code) => return,
             _ => {}
         }
-        let viewport_h = self.session_input_geometry(view, pane, viewport_h);
+        let viewport_h = match view {
+            Some(view) => self.session_input_geometry(view, pane, viewport_h),
+            None => viewport_h,
+        };
         if matches!(
             key.code,
             KeyCode::Home | KeyCode::End | KeyCode::PageDown | KeyCode::PageUp
         ) {
-            self.views.get_mut(view).reveal_mapped = false;
+            if let Some(view) = view {
+                self.views.get_mut(view).reveal_mapped = false;
+            }
         }
 
         match key.code {
             KeyCode::Enter => {
                 // Show the detail of whatever is selected in *this* pane.
-                if self.views.get(view).sel.is_some() {
+                if view.is_some_and(|view| self.views.get(view).sel.is_some()) {
                     self.set_kind(pane::Kind::Detail);
                 }
             }
@@ -2269,7 +2492,7 @@ impl App {
                 let event = if self.kind() == pane::Kind::Detail {
                     self.detail_event(pane)
                 } else {
-                    let selected = self.views.get(view).sel;
+                    let selected = view.and_then(|view| self.views.get(view).sel);
                     selected.and_then(|i| self.events().get(i))
                 };
                 if let Some(ev) = event {
@@ -2289,8 +2512,10 @@ impl App {
                 };
             }
             KeyCode::Char('t') => {
-                let next = self.views.get(view).size.next();
-                self.views.get_mut(view).size = next;
+                if let Some(view) = view {
+                    let next = self.views.get(view).size.next();
+                    self.views.get_mut(view).size = next;
+                }
             }
             KeyCode::Char('s') => {
                 let next = match self.mode {
@@ -2304,31 +2529,55 @@ impl App {
                 self.restart_session(m);
             }
             KeyCode::Home => {
-                let view = self.views.get_mut(view);
-                view.follow = false;
-                view.scroll = 0;
+                if let Some(view) = view {
+                    let view = self.views.get_mut(view);
+                    view.follow = false;
+                    view.scroll = 0;
+                }
             }
             KeyCode::End => {
-                let max = self.views.get(view).max_scroll(viewport_h);
-                let view = self.views.get_mut(view);
-                view.follow = true;
-                view.scroll = max;
+                if let Some(id) = view {
+                    let max = self.views.get(id).max_scroll(viewport_h);
+                    let view = self.views.get_mut(id);
+                    view.follow = true;
+                    view.scroll = max;
+                }
             }
             KeyCode::PageDown => {
-                let view = self.views.get_mut(view);
-                view.follow = false;
-                view.scroll = view.scroll.saturating_add(viewport_h.into());
-                view.clamp_scroll(viewport_h);
+                if let Some(view) = view {
+                    let view = self.views.get_mut(view);
+                    view.follow = false;
+                    view.scroll = view.scroll.saturating_add(viewport_h.into());
+                    view.clamp_scroll(viewport_h);
+                }
             }
             KeyCode::PageUp => {
-                let view = self.views.get_mut(view);
-                view.follow = false;
-                view.scroll = view.scroll.saturating_sub(viewport_h.into());
+                if let Some(view) = view {
+                    let view = self.views.get_mut(view);
+                    view.follow = false;
+                    view.scroll = view.scroll.saturating_sub(viewport_h.into());
+                }
             }
-            KeyCode::Char('j') => self.move_sel(view, 1, viewport_h),
-            KeyCode::Char('k') => self.move_sel(view, -1, viewport_h),
-            KeyCode::Right => self.move_sel_linear(view, 1, viewport_h),
-            KeyCode::Left => self.move_sel_linear(view, -1, viewport_h),
+            KeyCode::Char('j') => {
+                if let Some(view) = view {
+                    self.move_sel(view, 1, viewport_h);
+                }
+            }
+            KeyCode::Char('k') => {
+                if let Some(view) = view {
+                    self.move_sel(view, -1, viewport_h);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(view) = view {
+                    self.move_sel_linear(view, 1, viewport_h);
+                }
+            }
+            KeyCode::Left => {
+                if let Some(view) = view {
+                    self.move_sel_linear(view, -1, viewport_h);
+                }
+            }
             _ => {
                 let _ = ctrl;
             }
@@ -2469,6 +2718,8 @@ impl App {
         {
             self.detail_scroll_drag = None;
         }
+        // Showing a Session tab is what opens it, so it gets a view of its own here.
+        self.sync_session_views();
     }
 
     /// Sets the kind of the focused pane.
@@ -2600,6 +2851,7 @@ impl App {
         for shell_id in shells_to_close {
             self.remove_unused_shell(shell_id);
         }
+        self.sync_session_views();
         self.invalidate_pane_geometry();
     }
 
@@ -2653,6 +2905,8 @@ impl App {
             }
             _ => {}
         }
+        // The closed tab's view goes with it; every other view keeps its state.
+        self.sync_session_views();
         self.hits = HitRects::default();
     }
 
@@ -2771,7 +3025,10 @@ impl App {
         {
             return;
         }
-        let view_id = self.view_id(drag.pane, self.session_tab_of(drag.pane));
+        let view_id = match self.session_view(drag.pane) {
+            Some(view) => view,
+            None => return,
+        };
         let height = self.session_input_geometry(view_id, drag.pane, viewport_h);
         let view = self.views.get_mut(view_id);
         let left = view.left_column();
@@ -3107,20 +3364,17 @@ impl App {
             matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_)).then_some(id)
         });
         // The responsive view is the one under the pointer, or the one that started a pan.
-        let pan_view = wall
-            .map(|pane| self.view_id(pane, self.session_tab_of(pane)))
-            .or_else(|| {
-                let drag = self.context_drag.as_ref()?;
-                Some(self.view_id(drag.pane, self.session_tab_of(drag.pane)))
-            });
+        let pan_view = wall.and_then(|pane| self.session_view(pane)).or_else(|| {
+            let drag = self.context_drag.as_ref()?;
+            self.session_view(drag.pane)
+        });
         if pan_view.is_some_and(|view| self.views.get(view).in_context) {
             if m.kind == MouseEventKind::Drag(MouseButton::Middle) {
                 self.drag_context(m.column, m.row, viewport_h);
                 return;
             }
             let shift = m.modifiers.contains(KeyModifiers::SHIFT);
-            if let Some(pane) = wall {
-                let view = self.view_id(pane, self.session_tab_of(pane));
+            if let (Some(pane), Some(view)) = (wall, pan_view) {
                 let right = match m.kind {
                     MouseEventKind::Down(MouseButton::Middle) => {
                         self.context_drag = Some(ContextDrag {
@@ -3153,8 +3407,10 @@ impl App {
                     .find(|(_, r, _)| r.contains(point))
                 {
                     self.layout.set_focus(pane);
-                    let view = self.view_id(pane, self.session_tab_of(pane));
-                    self.views.get_mut(view).size = size;
+                    if let Some(view) = self.session_view(pane) {
+                        self.note_session_input(view);
+                        self.views.get_mut(view).size = size;
+                    }
                     return;
                 }
                 if let Some(&(pane, _)) = self
@@ -3164,8 +3420,10 @@ impl App {
                     .find(|(_, r)| r.contains(point))
                 {
                     self.layout.set_focus(pane);
-                    let view = self.view_id(pane, self.session_tab_of(pane));
-                    self.toggle_wall_in(view);
+                    if let Some(view) = self.session_view(pane) {
+                        self.note_session_input(view);
+                        self.toggle_wall_in(view);
+                    }
                     return;
                 }
                 if let Some(&(shell_id, bar)) = self
@@ -3283,18 +3541,20 @@ impl App {
                     self.layout.set_focus(id);
                 }
                 if let Some(pane) = wall {
-                    let view = self.view_id(pane, self.session_tab_of(pane));
-                    let selected = self
-                        .hits
-                        .blocks
-                        .iter()
-                        .find(|(_, rect)| rect.contains(position))
-                        .map(|(event, _)| *event);
-                    let view = self.views.get_mut(view);
-                    if view.in_context {
-                        view.context_panned = false;
+                    if let Some(view) = self.session_view(pane) {
+                        self.note_session_input(view);
+                        let selected = self
+                            .hits
+                            .blocks
+                            .iter()
+                            .find(|(_, rect)| rect.contains(position))
+                            .map(|(event, _)| *event);
+                        let view = self.views.get_mut(view);
+                        if view.in_context {
+                            view.context_panned = false;
+                        }
+                        view.sel = selected;
                     }
-                    view.sel = selected;
                     return;
                 }
 
@@ -3351,8 +3611,10 @@ impl App {
                     }
                     pane::Kind::System => {}
                     pane::Kind::Wall | pane::Kind::SessionTab(_) => {
-                        let view = self.view_id(id, self.session_tab_of(id));
-                        self.scroll_session_wheel(view, id, viewport_h, rows)
+                        if let Some(view) = self.session_view(id) {
+                            self.note_session_input(view);
+                            self.scroll_session_wheel(view, id, viewport_h, rows)
+                        }
                     }
                 }
             }
@@ -5398,18 +5660,346 @@ mod viewport_tests {
         (left, right)
     }
 
-    // L4.0a contract: one Session view exists, so every Session tab and pane shares
-    // it. This is the existing behaviour, made explicit. L4.0b gives each (pane, tab)
-    // its own view and replaces this expectation on purpose.
+    // L4.0b: every open Session tab owns its view, so two panels or two tabs inspect
+    // independently. Identities are allocated per (pane, tab) and dropped with the tab,
+    // never derived from a pane's position or from the tab that currently has focus.
     #[test]
-    fn every_session_tab_and_pane_resolves_to_the_one_shared_view() {
-        let mut app = app_with_events(6);
-        let wall = app.view_id(0, None);
+    fn each_session_tab_and_pane_owns_a_distinct_session_view() {
+        let session =
+            crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+                .unwrap();
+        let mut app = App::from_session(session);
+        let wall = app
+            .view_id(0, None)
+            .expect("pane 0 opens on its Session tab");
         assert_eq!(app.views.len(), 1);
-        assert_eq!(app.view_id(0, Some(1)), wall);
+
+        app.add_session_tab(0);
+        let first_extra = app.view_id(0, Some(1)).unwrap();
+        app.add_session_tab(0);
+        let second_extra = app.view_id(0, Some(2)).unwrap();
+        assert!(
+            wall != first_extra && first_extra != second_extra && second_extra != wall,
+            "every Session tab has its own view"
+        );
+
         let (left, right) = two_panes(&mut app, Kind::Wall);
-        assert_eq!(app.view_id(left, None), wall);
-        assert_eq!(app.view_id(right, None), wall);
+        let left_view = app.view_id(left, None).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+        assert_eq!(left_view, wall, "the first pane keeps its Session view");
+        assert_ne!(right_view, wall, "a split pane does not share its view");
+        assert_ne!(left_view, right_view);
+        assert_eq!(app.view_id(0, Some(1)), Some(first_extra));
+        assert_eq!(app.view_id(0, Some(2)), Some(second_extra));
+
+        // Closing a Session tab takes its view with it and leaves the others untouched.
+        app.layout.set_focus(left);
+        app.set_kind_in(left, Kind::SessionTab(2));
+        app.toggle_wall_in(second_extra);
+        assert!(app.views.get(second_extra).in_context);
+        app.close_focused_tab();
+        assert_eq!(app.view_id(left, Some(2)), None);
+        assert!(!app.views.contains(second_extra));
+        assert_eq!(app.view_id(left, Some(1)), Some(first_extra));
+        assert!(!app.views.get(first_extra).in_context);
+
+        // Closing a pane takes every view it owned, and no other pane's.
+        app.layout.set_focus(right);
+        app.close_focused_pane();
+        assert!(!app.views.contains(right_view));
+        assert!(app.views.contains(left_view));
+        assert!(app.views.contains(first_extra));
+    }
+
+    // Two panels showing Execution and Context in the same frame, each at its own
+    // width, with each view's slot count and geometry matching the mode it draws.
+    #[test]
+    fn two_panes_render_different_modes_in_one_frame() {
+        let session =
+            crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+                .unwrap();
+        let mut app = App::from_session(session);
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        frame(&mut app, &mut terminal);
+
+        // The right pane switches itself to Context through its own mode control.
+        let button = app
+            .hits
+            .mode_buttons
+            .iter()
+            .find(|(pane, _)| *pane == right)
+            .unwrap()
+            .1;
+        click(&mut app, button);
+        frame(&mut app, &mut terminal);
+
+        let left_view = app.view_id(left, None).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+        assert_ne!(left_view, right_view);
+        assert!(
+            !app.views.get(left_view).in_context,
+            "the left pane kept Execution"
+        );
+        assert!(
+            app.views.get(right_view).in_context,
+            "the right pane shows Context"
+        );
+        assert_ne!(app.wall_ids.len(), app.context.count);
+        assert_eq!(app.views.get(left_view).slots, app.wall_ids.len());
+        assert_eq!(app.views.get(right_view).slots, app.context.count);
+
+        let body = |pane: PaneId| {
+            app.hits
+                .wall_bodies
+                .iter()
+                .find(|(id, _)| *id == pane)
+                .unwrap()
+                .1
+        };
+        assert_ne!(body(left).width, body(right).width);
+        assert_eq!(app.views.get(left_view).flow.width, body(left).width);
+        assert_eq!(app.views.get(right_view).flow.width, body(right).width);
+        assert_eq!(
+            app.views.get(left_view).flow.count,
+            app.views.get(left_view).slots
+        );
+        assert_eq!(
+            app.views.get(right_view).flow.count,
+            app.views.get(right_view).slots
+        );
+
+        // Context numbers its rows and indexes slots past the Execution projection.
+        let context_text = body_text(&app, &terminal, right);
+        assert!(context_text.contains("01"), "{context_text}");
+        assert!(app
+            .hits
+            .blocks
+            .iter()
+            .any(|(slot, _)| *slot >= app.wall_ids.len()));
+        assert!(app
+            .hits
+            .blocks
+            .iter()
+            .all(|(slot, _)| *slot < app.context.count));
+
+        // Leaving Context on the right leaves the left pane where it was.
+        click(&mut app, button);
+        frame(&mut app, &mut terminal);
+        assert!(!app.views.get(right_view).in_context);
+        assert_eq!(app.views.get(right_view).slots, app.wall_ids.len());
+        assert!(!app.views.get(left_view).in_context);
+        assert_eq!(app.views.get(left_view).slots, app.wall_ids.len());
+    }
+
+    // Two Session tabs in one pane, each with its own mode, restored on switch.
+    #[test]
+    fn two_session_tabs_in_one_pane_keep_their_own_modes() {
+        let session =
+            crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+                .unwrap();
+        let mut app = App::from_session(session);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.add_session_tab(0);
+        frame(&mut app, &mut terminal);
+
+        let wall = app.view_id(0, None).unwrap();
+        let extra = app.view_id(0, Some(1)).unwrap();
+        assert_ne!(wall, extra);
+
+        // S1 opens on Execution; only it switches to Context.
+        let button = app
+            .hits
+            .mode_buttons
+            .iter()
+            .find(|(pane, _)| *pane == 0)
+            .unwrap()
+            .1;
+        click(&mut app, button);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(extra).in_context);
+        assert_eq!(app.views.get(extra).slots, app.context.count);
+        assert!(
+            !app.views.get(wall).in_context,
+            "the pane's Session tab kept Execution"
+        );
+        assert_eq!(app.views.get(wall).slots, app.wall_ids.len());
+
+        let tab = |app: &App, kind: Kind| {
+            app.hits
+                .tabs
+                .iter()
+                .find(|(tab, pane, _)| *tab == kind && *pane == 0)
+                .unwrap()
+                .2
+        };
+        // Switching away and back restores each tab's own mode.
+        let wall_tab = tab(&app, Kind::Wall);
+        click(&mut app, wall_tab);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(0), Kind::Wall);
+        assert!(!app.views.get(wall).in_context);
+        assert!(app.views.get(extra).in_context);
+
+        let extra_tab = tab(&app, Kind::SessionTab(1));
+        click(&mut app, extra_tab);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(0), Kind::SessionTab(1));
+        assert!(
+            app.views.get(extra).in_context,
+            "S1 came back showing Context"
+        );
+        assert_eq!(app.views.get(extra).slots, app.context.count);
+        assert_eq!(app.views.get(extra).flow.count, app.context.count);
+        assert_eq!(app.views.get(wall).flow.count, app.wall_ids.len());
+    }
+
+    // New evidence reindexes every view once, without resetting an independent
+    // inspection position, and each view re-lays out at its own pane's width.
+    #[test]
+    fn a_session_update_reindexes_every_view_without_moving_its_position() {
+        use crate::session::Ingestor;
+        let first = br#"{"type":"response_item","payload":{"type":"message","role":"user","content":"start"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"checking"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"x"}}
+"#;
+        let second =
+            br#"{"type":"response_item","payload":{"type":"message","role":"user","content":"end"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"y"}}
+"#;
+        let ingest = |batches: &[&[u8]]| {
+            let mut reader =
+                Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+            for batch in batches {
+                reader.push(batch);
+            }
+            reader.finish()
+        };
+        let mut app = App::from_session(ingest(&[first]));
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        frame(&mut app, &mut terminal);
+        let button = app
+            .hits
+            .mode_buttons
+            .iter()
+            .find(|(pane, _)| *pane == right)
+            .unwrap()
+            .1;
+        click(&mut app, button);
+        frame(&mut app, &mut terminal);
+
+        let left_view = app.view_id(left, None).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+        assert!(app.views.get(right_view).in_context);
+        let execution_id = app
+            .views
+            .get(left_view)
+            .sel
+            .map(|slot| app.wall_ids[slot].clone())
+            .expect("the Execution view has a selection");
+        let context_slot = app
+            .views
+            .get(right_view)
+            .sel
+            .expect("the Context view has a selection");
+        let context_id = app.slot_id(right_view, context_slot);
+
+        let updated = ingest(&[first, second]);
+        let expected = (crate::execution::wall_order(&updated).len(), {
+            let context = crate::context::Context::new(&updated);
+            context.count
+        });
+        app.imported = Some(updated);
+        app.sync_wall();
+
+        assert_eq!(app.wall_ids.len(), expected.0);
+        assert_eq!(app.context.count, expected.1);
+        assert_eq!(app.views.get(left_view).slots, app.wall_ids.len());
+        assert_eq!(app.views.get(right_view).slots, app.context.count);
+        assert_eq!(
+            app.views
+                .get(left_view)
+                .sel
+                .map(|slot| app.wall_ids[slot].clone()),
+            Some(execution_id),
+            "the Execution view kept the activity it was inspecting"
+        );
+        assert_eq!(
+            app.views
+                .get(right_view)
+                .sel
+                .map(|slot| app.slot_id(right_view, slot)),
+            Some(context_id),
+            "the Context view kept the occurrence it was inspecting"
+        );
+
+        // Both views re-lay out for the pane that draws them, not for a shared width.
+        frame(&mut app, &mut terminal);
+        let body = |pane: PaneId| {
+            app.hits
+                .wall_bodies
+                .iter()
+                .find(|(id, _)| *id == pane)
+                .unwrap()
+                .1
+        };
+        assert_ne!(body(left).width, body(right).width);
+        assert_eq!(app.views.get(left_view).flow.width, body(left).width);
+        assert_eq!(app.views.get(right_view).flow.width, body(right).width);
+        assert_eq!(
+            app.views.get(left_view).flow.count,
+            app.views.get(left_view).slots
+        );
+        assert_eq!(
+            app.views.get(right_view).flow.count,
+            app.views.get(right_view).slots
+        );
+    }
+
+    // The intended default for an unpinned Detail: the Session view input last reached.
+    #[test]
+    fn an_unpinned_detail_reads_the_session_view_input_last_reached() {
+        let mut app = app_with_events(3);
+        let (left, right) = two_panes(&mut app, Kind::Detail);
+        let lower = app.layout.split(left, Dir::Vertical, 0.55).unwrap();
+        app.set_kind_in(lower, Kind::Wall);
+        app.layout.set_focus(lower);
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let block_in = |app: &App, pane: PaneId, nth: usize| {
+            let body = app
+                .hits
+                .wall_bodies
+                .iter()
+                .find(|(id, _)| *id == pane)
+                .unwrap()
+                .1;
+            app.hits
+                .blocks
+                .iter()
+                .filter(|(_, rect)| body.contains((rect.x, rect.y).into()))
+                .nth(nth)
+                .unwrap()
+                .1
+        };
+
+        let target = block_in(&app, lower, 1);
+        click(&mut app, target);
+        frame(&mut app, &mut terminal);
+        assert!(body_text(&app, &terminal, right).contains("Brick 1"));
+        assert!(body_text(&app, &terminal, left).contains("Brick 1"));
+
+        let upper = app.layout.split(lower, Dir::Horizontal, 0.4).unwrap();
+        app.set_kind_in(upper, Kind::Wall);
+        frame(&mut app, &mut terminal);
+        let target = block_in(&app, upper, 0);
+        click(&mut app, target);
+        frame(&mut app, &mut terminal);
+        assert!(body_text(&app, &terminal, right).contains("Brick 0"));
+        assert!(body_text(&app, &terminal, left).contains("Brick 0"));
+        assert_eq!(app.detail_event_index(right), Some(0));
     }
 
     // Regression guard for the defect the first L4.0 port hit while building an
@@ -6138,7 +6728,13 @@ mod viewport_tests {
             right_body.y,
         );
         assert_eq!(app.view().flow.width, right_body.width);
-        assert_eq!(app.view().sel, Some(expected));
+        // Independent views: the wheel re-flowed the pane it landed in and left the
+        // other pane's inspection position untouched.
+        let right_view = app.view_id(right, None).unwrap();
+        let left_view = app.view_id(left, None).unwrap();
+        assert_eq!(app.views.get(right_view).flow.width, right_body.width);
+        assert_eq!(app.views.get(right_view).sel, None);
+        assert_eq!(app.views.get(left_view).sel, Some(expected));
     }
     fn alt_z(app: &mut App) {
         app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT), 5);

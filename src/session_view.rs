@@ -6,10 +6,10 @@
 //! the recording clock stay in `App`, so another view never duplicates session data.
 //!
 //! Views have stable identities (`SessionViewId`), independent of the pane or tab
-//! that displays them. This stage creates exactly one view: every Session tab and
-//! every Session pane resolves to it, which preserves the existing shared-inspection
-//! behaviour. Rendering and input still name the view they act on, so L4.0b can give
-//! each (pane, tab) its own view without changing those call sites.
+//! that displays them. `App` allocates one per open Session tab — the pane's Session
+//! tab and each extra Session tab — and keeps the mapping, so two panels or two tabs
+//! in one panel each render and inspect their own view. Rendering and input name the
+//! view they act on; nothing is installed or swapped for the duration of a frame.
 //!
 //! Boundaries (see `app.rs` for the other side):
 //!
@@ -242,34 +242,40 @@ impl SessionView {
 
 /// Registry of Session views by stable identity.
 ///
-/// This stage creates exactly one view and reports it as the primary. Callers still
-/// select a view explicitly (`get`/`get_mut` take an id), so L4.0b only has to add
-/// per-(pane, tab) allocation and resolution here.
+/// `App` decides which (pane, tab) owns which id; this registry only allocates,
+/// looks up and drops views. Identities are never reused, so a stale id can only
+/// refer to a view that no longer exists, not to a different one.
 #[derive(Default)]
 pub(crate) struct Views {
-    primary: Option<SessionViewId>,
+    next: u64,
     views: BTreeMap<SessionViewId, SessionView>,
 }
 
 impl Views {
     pub(crate) fn new() -> Self {
-        let id = SessionViewId(0);
-        Self {
-            primary: Some(id),
-            views: BTreeMap::from([(id, SessionView::new(id))]),
-        }
+        Self::default()
     }
 
-    pub(crate) fn primary_id(&self) -> SessionViewId {
-        self.primary.expect("a workspace always has a Session view")
+    /// Give a new Session tab its own view. Numbers increase, so registry order is
+    /// allocation order.
+    pub(crate) fn allocate(&mut self) -> SessionViewId {
+        let id = SessionViewId(self.next);
+        self.next = self.next.checked_add(1).expect("session view ID exhausted");
+        self.views.insert(id, SessionView::new(id));
+        id
     }
 
-    pub(crate) fn primary(&self) -> &SessionView {
-        self.get(self.primary_id())
+    /// Drop a view whose tab, pane or layout is gone.
+    pub(crate) fn remove(&mut self, id: SessionViewId) {
+        self.views.remove(&id);
     }
 
-    pub(crate) fn primary_mut(&mut self) -> &mut SessionView {
-        self.get_mut(self.primary_id())
+    pub(crate) fn contains(&self, id: SessionViewId) -> bool {
+        self.views.contains_key(&id)
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = SessionViewId> + '_ {
+        self.views.keys().copied()
     }
 
     pub(crate) fn get(&self, id: SessionViewId) -> &SessionView {
@@ -291,12 +297,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_workspace_starts_with_exactly_one_session_view() {
-        let views = Views::new();
-        assert_eq!(views.len(), 1);
-        let id = views.primary_id();
-        assert_eq!(views.get(id).id(), id);
-        assert!(!views.get(id).in_context);
-        assert_eq!(views.get(id).slots, 0);
+    fn allocation_gives_each_view_a_distinct_live_identity() {
+        let mut views = Views::new();
+        let first = views.allocate();
+        let second = views.allocate();
+        assert_ne!(first, second);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.get(first).id(), first);
+        assert!(!views.get(first).in_context);
+        assert_eq!(views.get(first).slots, 0);
+        views.remove(first);
+        assert!(!views.contains(first));
+        assert!(views.contains(second));
+        // Identity is never reused, even after its view is dropped.
+        assert_ne!(views.allocate(), first);
     }
 }

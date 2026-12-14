@@ -195,12 +195,15 @@ impl App {
         self.clear_text_selection();
         self.arrived = 0;
         {
-            let view = self.views.primary_mut();
-            view.sel = None;
-            view.slots = 0;
-            view.scroll = 0;
-            view.wall_anchor = None;
-            view.flow = Default::default();
+            // A new recording resets inspection in every view, keeping their modes.
+            for id in self.views.ids().collect::<Vec<_>>() {
+                let view = self.views.get_mut(id);
+                view.sel = None;
+                view.slots = 0;
+                view.scroll = 0;
+                view.wall_anchor = None;
+                view.flow = Default::default();
+            }
         }
         for detail in self.details.values_mut() {
             detail.pinned = None;
