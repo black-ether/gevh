@@ -20,6 +20,8 @@
   `impl App` (4-space indentation preserved), so every moved body is byte-identical; the
   three exceptions are rustfmt re-wrapping signatures that grew past the line limit. Verified
   per step and globally against `HEAD:src/app.rs` by token comparison.
+- Accepted: R1.2 accepted as part of R1 (final acceptance `3437dac`, independent evaluation
+  by Hana and Ether); record archived at close-out.
 - Left over: none failing. Test inventory identical (282), the eight `--dump`
   configurations byte-identical, clippy/fmt/release clean. One pre-existing PTY test flake
   observed and recorded, not investigated. Deferred by design: Detail/playback extraction

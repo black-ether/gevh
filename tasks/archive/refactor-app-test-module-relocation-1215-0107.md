@@ -17,6 +17,8 @@
 - How: mechanical extraction (byte-exact dedent of each module body), `cargo fmt`, then
   verification against the original source: token-level equality, test-name inventory,
   full suite, Clippy and format check — all as recorded below.
+- Accepted: R1.1 accepted as part of R1 (final acceptance `3437dac`, independent evaluation
+  by Hana and Ether); record archived at close-out.
 - Left over: none failing. Nothing pushed yet at the moment of writing (push is the last
   step of this task and its result is recorded in the commit/CI follow-up). Not attempted
   by design: splitting `viewport_tests` internally, moving production clusters, L4.1 work.

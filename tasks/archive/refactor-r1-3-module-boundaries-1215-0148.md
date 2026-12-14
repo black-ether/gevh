@@ -23,7 +23,12 @@
   to `HEAD`. Verified per extraction with token comparisons, `cargo check`, `fmt`, strict clippy
   and `cargo test --lib`; one `--all-targets` checkpoint at the end.
 - Left over: none failing. One known PTY flake observed and recorded. `main` untouched, no L4.1
-  work started; the branch is at awaiting evaluation for Ether.
+  work started; the branch was pushed for independent evaluation.
+- Accepted: R1.3 accepted as part of R1 at `3437dac`; Hana and Ether both reported no blocking
+  defect. Close-out corrections applied after that revision: 59 baseline comment lines restored,
+  counting conventions written into [the map](../../docs/R1-RESPONSIBILITY-MAP.md#counting-conventions),
+  `insert_missing_shell` made private again and nine `Inspection` fields narrowed. Record
+  archived at close-out.
 
 ## Original prompt (verbatim)
 
