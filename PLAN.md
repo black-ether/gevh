@@ -38,6 +38,11 @@
 - L3 — Ordinary terminal attachment implemented locally, awaiting manual acceptance. [Task](tasks/archive/2026-12-13-l3.md) and [workflow, ownership and limitations](docs/SESSION-IMPORT.md#ordinary-terminal-panes). Future harnesses need explicit path registration and reliable session-end evidence.
 - Deferred — Clickable related-activity navigation after correctness evaluation, general recording discovery, Claude reader, profile and session discovery and runtime control.
 
+# Independent Session views
+
+- L4.0a — Provisionally accepted. Session presentation and inspection state lives per view in `src/session_view.rs`, and rendering and input name the view they act on. [Task](tasks/archive/refactor-session-view-state-1214-2051.md).
+- L4.0b — Implemented, awaiting evaluation. Each open Session tab owns its view, so two panels or two tabs in one panel render and inspect independently; an unpinned Detail reads the Session view input last reached. [Task](tasks/feat-independent-view-rendering-1214-2158.md).
+
 ## Trying the Session walls
 
 Run in PowerShell from the repository root. The final example selects the most recently modified rollout from the default local Codex sessions directory.
