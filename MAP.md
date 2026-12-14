@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Verified against the local source on 2026-12-15 through independent Session views and their integrated acceptance (L4.0). Refresh when the repository's structure or contracts change.
+Verified against the local source on 2026-12-15, the accepted L4.0 milestone (independent Session views, plus their integrated and physical acceptance). Refresh when the repository's structure or contracts change.
 
 ### What this repo is
 
