@@ -37,7 +37,13 @@ the map in the same commit.
 
 ## 2. Record
 
-Create or continue `tasks/YYYY-MM-DD-<slug>.md` with:
+Create `tasks/<type>-<name>-<MMDD-HHmm>.md`, or continue the file that
+already covers this request. `<type>` is usually `feat`, `fix` (changes code to solve a bug),
+`debug` (finds the cause only), `refactor`, `perf`, `test`, `docs`,
+`audit`, `evl` or `exp`. could contain multiple type depending on follow-up requests. 
+Use another short word only if none of these fits
+. `<name>` is 2–4 words saying what the task
+does, not an ID like `t1`. with:
 
 - The user's original prompt, verbatim (redact secrets), plus any
   follow-up that changes scope, requirements, or what "done" means. Add
