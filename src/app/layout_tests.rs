@@ -1,0 +1,840 @@
+use super::*;
+
+#[test]
+fn imported_layout_keeps_demo_tabs_and_presets_across_resize() {
+    use pane::Kind;
+    let mut demo = App::new();
+    demo.open_prompt_workspace();
+    let preset = demo.layout_preferences();
+    demo.layout_presets.push(("demo".into(), preset));
+    let saved = demo.layout_preferences();
+    let mut imported = App::from_session(crate::session::Session::default());
+    imported.restore_layout(&saved).unwrap();
+    assert_eq!(imported.layout_preferences(), saved);
+    assert_eq!(imported.kind_in(1), Kind::Detail);
+    assert_eq!(imported.kind_in(2), Kind::Detail);
+    assert!(!imported.tab_is_open(2, Kind::System));
+    imported.nudge_focused(1);
+    let changed = imported.layout_preferences();
+    assert_ne!(changed, saved);
+    demo.restore_layout(&changed).unwrap();
+    assert_eq!(demo.kind_in(1), Kind::Answer);
+    assert_eq!(demo.kind_in(2), Kind::System);
+    assert_eq!(demo.layout_preferences(), changed);
+}
+
+#[test]
+fn built_in_layout_replacement_releases_pane_shells_and_keeps_shared_shells() {
+    use pane::Kind;
+
+    let mut app = App::new();
+    app.split_focused(crate::bsp::Dir::Horizontal);
+    let owner = app.layout.focus();
+    let owned = app.focused_shell_id();
+    let shared = detached_terminal(&mut app);
+    app.set_kind(Kind::Detail);
+    assert!(app.tab_is_open(owner, Kind::Shell(owned)));
+
+    app.choose_layout(0);
+    assert_eq!(app.shells.keys().copied().collect::<Vec<_>>(), [shared]);
+    assert!(app.tab_is_open(0, Kind::Shell(shared)));
+    assert!(app.shells[&shared].owner.is_none());
+    assert!(!app.shells.get_mut(&shared).unwrap().exited());
+    app.set_kind(Kind::Shell(shared));
+    app.close_focused_tab();
+    assert!(app.shells.is_empty());
+}
+
+#[test]
+fn saved_layout_replacement_releases_shells_even_when_it_reuses_pane_ids() {
+    use pane::Kind;
+
+    let mut app = App::new();
+    app.split_focused(crate::bsp::Dir::Horizontal);
+    let owner = app.layout.focus();
+    let owned = app.focused_shell_id();
+    let shared = detached_terminal(&mut app);
+    app.set_kind(Kind::Shell(owned));
+    let saved = app.current_layout_preferences();
+    app.layout_presets.push(("Split".to_owned(), saved.clone()));
+
+    app.choose_layout(4);
+    assert_eq!(app.layout.focus(), owner);
+    assert_eq!(app.current_layout_preferences(), saved);
+    assert_eq!(app.layout_presets.len(), 1);
+    // The pane-owned shell is released with the old layout, the shared one survives and the
+    // preset's second terminal comes back as one fresh shell owned by that pane.
+    let shells = app.shells.keys().copied().collect::<Vec<_>>();
+    assert_eq!(shells.len(), 2);
+    assert_eq!(shells[0], shared);
+    assert!(app.shells[&shared].owner.is_none());
+    assert_eq!(app.shells[&shells[1]].owner, Some(owner));
+    assert!(app.tab_is_open(owner, Kind::Shell(shared)));
+    assert!(!app.tab_is_open(owner, Kind::Shell(owned)));
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    assert!(app.focused_shell_id() > shared);
+}
+
+#[test]
+fn rejected_layout_replacement_preserves_pane_shells() {
+    use pane::Kind;
+
+    let mut app = App::new();
+    app.split_focused(crate::bsp::Dir::Horizontal);
+    let owner = app.layout.focus();
+    let owned = app.focused_shell_id();
+    let saved = app.layout_preferences();
+    let area = Rect::new(0, 0, 80, 20);
+    app.hits.add_session_tabs.push((owner, area));
+    app.tab_menu = Some((owner, area));
+    app.shell_scroll_drag = Some((owner, owned, 0));
+
+    assert!(app.restore_layout(&format!("{saved}invalid\n")).is_none());
+    assert!(app
+        .restore_layout(&format!("{saved}\n[preset Bad]\ninvalid\n"))
+        .is_none());
+    assert_eq!(app.layout_preferences(), saved);
+    assert_eq!(app.layout.focus(), owner);
+    assert_eq!(app.kind(), Kind::Shell(owned));
+    assert_eq!(app.shells.len(), 1);
+    assert_eq!(app.shells[&owned].owner, Some(owner));
+    assert!(!app.shells.get_mut(&owned).unwrap().exited());
+    assert_eq!(app.hits.add_session_tabs, [(owner, area)]);
+    assert_eq!(app.tab_menu, Some((owner, area)));
+    assert_eq!(app.shell_scroll_drag, Some((owner, owned, 0)));
+}
+
+#[test]
+fn direct_restore_clears_input_targets_even_when_pane_ids_are_reused() {
+    let mut app = App::new();
+    app.choose_layout(1);
+    let pane = app.layout.focus();
+    let area = Rect::new(2, 2, 8, 1);
+    let saved = app.layout_preferences();
+    app.hits.add_session_tabs.push((pane, area));
+    app.tab_menu = Some((pane, area));
+    app.detail_scroll_drag = Some((pane, 0));
+
+    app.restore_layout(&saved).unwrap();
+
+    assert_eq!(app.layout.focus(), pane);
+    assert!(app.tab_menu.is_none());
+    assert!(app.detail_scroll_drag.is_none());
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        10,
+    );
+    assert_eq!(app.kind(), pane::Kind::Wall);
+    assert!(app.extra_session_tabs(pane).is_empty());
+}
+
+use crate::bsp::{Dir, PaneId};
+use pane::Kind;
+use ratatui::{backend::TestBackend, Terminal};
+
+/// Adds a shell no pane owns, for the layout-replacement contract that keeps detached shells.
+fn detached_terminal(app: &mut App) -> ShellId {
+    let tab = app.spawn_shell(&crate::shell::executable()).unwrap();
+    let id = app.insert_detached_shell(tab);
+    app.set_kind(Kind::Shell(id));
+    id
+}
+
+/// A shell that is not the launching shell, so a test can prove two types are kept apart.
+#[cfg(windows)]
+fn other_shell() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec is set"))
+}
+
+#[cfg(not(windows))]
+fn other_shell() -> std::path::PathBuf {
+    std::path::PathBuf::from("/bin/sh")
+}
+
+fn shells_of(app: &App, pane: PaneId) -> Vec<std::path::PathBuf> {
+    app.pane_terminals(pane)
+        .iter()
+        .map(|id| app.shells[id].shell_path().to_path_buf())
+        .collect()
+}
+
+#[test]
+fn terminal_tabs_remember_which_shell_they_run() {
+    let mut app = App::new();
+    let a = app.layout.focus();
+    app.split_focused(Dir::Horizontal);
+    let b = app.layout.focus();
+
+    let default = crate::shell::executable();
+    let other = other_shell();
+    app.layout.set_focus(a);
+    app.try_open_shell(&default).unwrap();
+    app.try_open_shell(&other).unwrap();
+    app.layout.set_focus(b);
+    app.try_open_shell(&other).unwrap();
+    // Pane A owns exactly the two types the test opened; pane B keeps the shell its split
+    // gave it and then the one opened there.
+    let before_a = shells_of(&app, a);
+    let before_b = shells_of(&app, b);
+    assert_eq!(before_a, [default.clone(), other.clone()]);
+    assert_eq!(before_b, [default.clone(), other.clone()]);
+    assert_ne!(before_a[0], before_a[1], "two different shell types");
+
+    let saved = app.layout_preferences();
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    reopened.open_restored_terminals();
+
+    assert_eq!(
+        shells_of(&reopened, a),
+        before_a,
+        "the two types in one panel come back in order"
+    );
+    assert_eq!(
+        shells_of(&reopened, b),
+        before_b,
+        "the other panel's terminals come back with their own types"
+    );
+}
+
+/// A saved layout with a single pane, written by hand so the file can say exactly what the
+/// test needs to read.
+fn hand_written(line: &str) -> String {
+    format!("focus 0\npane 0\n\n{line}")
+}
+
+fn shell_token(path: &std::path::Path) -> String {
+    format!("terminal@{}", escape_shell(&path.to_string_lossy()))
+}
+
+#[cfg(windows)]
+fn powershell_shell() -> Option<std::path::PathBuf> {
+    [
+        "C:/Program Files/PowerShell/7/pwsh.exe",
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|path| path.is_file())
+}
+
+#[cfg(not(windows))]
+fn powershell_shell() -> Option<std::path::PathBuf> {
+    None
+}
+
+#[test]
+fn an_explicit_saved_shell_ignores_the_default_shell() {
+    // Field 2 stays the generic name; the strip carries the shell.
+    let explicit = other_shell();
+    let line = format!(
+        "0|terminal||session,answer,system|detail,terminal,{}|1",
+        shell_token(&explicit)
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line))
+        .expect("the saved layout loads");
+    app.open_restored_terminals();
+
+    assert_eq!(
+        shells_of(&app, 0),
+        [crate::shell::executable(), explicit],
+        "the generic token follows the default, the explicit one does not"
+    );
+}
+
+#[test]
+fn a_generic_terminal_token_still_restores_the_default_shell() {
+    // Exactly the token 81257e6 wrote.
+    let mut app = App::new();
+    app.restore_layout(&hand_written(
+        "0|terminal||session,answer,system|detail,terminal|1",
+    ))
+    .expect("a pre-shell layout still loads");
+    app.open_restored_terminals();
+
+    assert_eq!(shells_of(&app, 0), [crate::shell::executable()]);
+    assert!(app.missing_shells.is_empty());
+}
+
+#[test]
+fn each_panel_restores_its_own_shell_type() {
+    let default = crate::shell::executable();
+    let other = other_shell();
+    let mut expected = vec![default.clone(), other.clone()];
+    if let Some(powershell) = powershell_shell() {
+        expected.push(powershell);
+    }
+    assert!(
+        expected
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            >= 2,
+        "the test needs at least two shell types"
+    );
+
+    let mut app = App::new();
+    let first = app.layout.focus();
+    let mut panes = vec![first];
+    for path in expected.iter().skip(1) {
+        app.layout.set_focus(*panes.last().unwrap());
+        app.split_focused(crate::bsp::Dir::Horizontal);
+        let pane = app.layout.focus();
+        app.try_open_shell(path).unwrap();
+        panes.push(pane);
+    }
+    // Pane one holds the default shell and the second type.
+    app.layout.set_focus(first);
+    app.try_open_shell(&expected[0]).unwrap();
+    app.try_open_shell(&expected[1]).unwrap();
+
+    let saved = app.layout_preferences();
+    let before: Vec<_> = panes.iter().map(|pane| shells_of(&app, *pane)).collect();
+    assert!(saved.contains(&shell_token(&expected[0])));
+    assert!(saved.contains(&shell_token(&expected[1])));
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    reopened.open_restored_terminals();
+    let after: Vec<_> = panes
+        .iter()
+        .map(|pane| shells_of(&reopened, *pane))
+        .collect();
+    assert_eq!(after, before, "every panel keeps its own shell types");
+    assert_eq!(shells_of(&reopened, first), [default, other]);
+}
+
+#[test]
+fn an_unavailable_saved_shell_is_reported_not_replaced() {
+    let present = crate::shell::executable();
+    let absent = if cfg!(windows) {
+        std::path::PathBuf::from("C:/gevh/definitely/not/here/missing.exe")
+    } else {
+        std::path::PathBuf::from("/gevh/definitely/not/here/missing")
+    };
+    let line = format!(
+        "0|terminal||session,answer,system|detail,{},{}|2",
+        shell_token(&present),
+        shell_token(&absent)
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line)).unwrap();
+    app.open_restored_terminals();
+
+    // The missing shell is a tab of its own, not a replacement and not a silent default.
+    let terminals = app.pane_terminals(0);
+    assert_eq!(terminals.len(), 2, "both slots are still there");
+    assert_eq!(app.shells[&terminals[0]].shell_path(), present.as_path());
+    assert!(
+        !app.shells.contains_key(&terminals[1]),
+        "nothing was started for the missing shell"
+    );
+    let missing = app
+        .missing_shell(terminals[1])
+        .expect("the failure is recorded");
+    assert_eq!(missing.path, absent);
+    assert_eq!(missing.owner, Some(0));
+    assert!(!missing.error.is_empty());
+    assert_eq!(app.kind_in(0), pane::Kind::Shell(terminals[1]));
+
+    // The strip names it, and the pane body explains it.
+    let title = app.terminal_title(terminals[1]).unwrap();
+    assert!(title.contains("unavailable"), "strip title: {title}");
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let text = terminal.backend().to_string();
+    assert!(text.contains("shell unavailable"), "body:\n{text}");
+    assert!(text.contains("missing.exe"));
+    // The working terminal in the same pane is untouched.
+    assert!(app.shells.contains_key(&terminals[0]));
+}
+
+#[test]
+fn presets_keep_each_terminals_shell() {
+    let mut app = App::new();
+    let pane = app.layout.focus();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    app.try_open_shell(&other_shell()).unwrap();
+    let before = shells_of(&app, pane);
+    let body = app.current_layout_preferences();
+    app.layout_presets.push(("Shells".to_owned(), body.clone()));
+
+    app.choose_layout(0);
+    assert!(app.shells.is_empty());
+    app.choose_layout(4);
+
+    assert_eq!(
+        shells_of(&app, pane),
+        before,
+        "the preset restores both types"
+    );
+    assert_eq!(app.current_layout_preferences(), body);
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&app.layout_preferences()).unwrap();
+    reopened.open_restored_terminals();
+    assert_eq!(shells_of(&reopened, pane), before);
+}
+
+#[test]
+fn zooming_does_not_change_a_terminals_shell() {
+    let mut app = App::new();
+    let pane = app.layout.focus();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    app.try_open_shell(&other_shell()).unwrap();
+    app.split_focused(crate::bsp::Dir::Horizontal);
+    let before = shells_of(&app, pane);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+
+    app.layout.set_focus(pane);
+    app.toggle_zoom();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.zoomed(), Some(pane));
+    assert_eq!(shells_of(&app, pane), before);
+
+    app.toggle_zoom();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert_eq!(shells_of(&app, pane), before);
+}
+
+/// One token per open tab, in strip order, using the persisted vocabulary.
+fn tab_tokens(app: &App, pane: PaneId) -> Vec<String> {
+    app.open_tabs(pane)
+        .map(|kind| match kind {
+            Kind::Shell(_) => "terminal".to_owned(),
+            kind => kind.config_name().expect("named tab"),
+        })
+        .collect()
+}
+
+fn active_token(app: &App, pane: PaneId) -> String {
+    match app.kind_in(pane) {
+        Kind::Shell(_) => "terminal".to_owned(),
+        kind => kind.config_name().expect("named tab"),
+    }
+}
+
+/// Adds a private shell tab to `pane` and returns its kind.
+fn open_terminal(app: &mut App, pane: PaneId) -> Kind {
+    let tab = app.spawn_shell(&crate::shell::executable()).unwrap();
+    let id = app.insert_shell(tab, pane);
+    let kind = Kind::Shell(id);
+    app.set_kind_in(pane, kind);
+    kind
+}
+
+#[test]
+fn session_tab_duplicates_and_active_index_survive() {
+    let mut app = App::new();
+    let a = app.layout.focus();
+    app.split_focused(Dir::Horizontal);
+    let b = app.layout.focus();
+    app.add_session_tab(b);
+    app.add_session_tab(b);
+    open_terminal(&mut app, b);
+    let saved = app.layout_preferences();
+    let before = (tab_tokens(&app, a), tab_tokens(&app, b));
+    assert_eq!(
+        before.1,
+        ["session-1", "session-2", "terminal", "terminal"],
+        "two Session views and two terminals, in creation order"
+    );
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    reopened.open_restored_terminals();
+
+    assert_eq!(tab_tokens(&reopened, a), before.0);
+    assert_eq!(tab_tokens(&reopened, b), before.1);
+    // The last terminal was active, and it is the last one again after the relaunch.
+    let terminals = reopened.pane_terminals(b);
+    assert_eq!(terminals.len(), 2);
+    assert_eq!(reopened.kind_in(b), Kind::Shell(terminals[1]));
+    assert_eq!(reopened.layout_preferences(), saved);
+}
+
+#[test]
+fn closed_default_tabs_stay_closed_across_a_relaunch() {
+    let mut app = App::new();
+    let a = app.layout.focus();
+    app.set_kind_in(a, Kind::Answer);
+    app.close_focused_tab();
+    app.set_kind_in(a, Kind::System);
+    app.close_focused_tab();
+    app.set_kind_in(a, Kind::Wall);
+    let saved = app.layout_preferences();
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    reopened.open_restored_terminals();
+
+    assert_eq!(reopened.kind_in(a), Kind::Wall);
+    assert!(reopened.tab_is_open(a, Kind::Wall));
+    assert!(reopened.tab_is_open(a, Kind::Detail));
+    assert!(
+        !reopened.tab_is_open(a, Kind::Answer),
+        "closed stays closed"
+    );
+    assert!(!reopened.tab_is_open(a, Kind::System));
+    assert_eq!(reopened.layout_preferences(), saved);
+
+    // They must not creep back on the next cycle either.
+    let mut third = App::new();
+    third
+        .restore_layout(&reopened.layout_preferences())
+        .unwrap();
+    assert!(!third.tab_is_open(a, Kind::Answer));
+    assert!(!third.tab_is_open(a, Kind::System));
+}
+
+#[test]
+fn saving_while_zoomed_keeps_the_split_layout() {
+    let mut app = App::new();
+    let a = app.layout.focus();
+    app.split_focused(Dir::Horizontal);
+    app.split_focused(Dir::Vertical);
+    app.layout.set_focus(a);
+    let saved = app.layout_preferences();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+
+    app.toggle_zoom();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.zoomed(), Some(a));
+
+    assert_eq!(
+        app.layout_preferences(),
+        saved,
+        "zoom is presentation only, so it cannot leak into the saved layout"
+    );
+    let mut reopened = App::new();
+    reopened.restore_layout(&app.layout_preferences()).unwrap();
+    reopened.open_restored_terminals();
+    assert_eq!(reopened.layout.pane_count(), 3, "the split, not the zoom");
+    assert_eq!(reopened.layout.preferences(), app.layout.preferences());
+}
+
+#[test]
+fn presets_carry_their_panels_tabs() {
+    let mut app = App::new();
+    let a = app.layout.focus();
+    app.split_focused(Dir::Horizontal);
+    let b = app.layout.focus();
+    app.set_kind_in(b, Kind::Detail);
+    app.add_session_tab(b);
+    open_terminal(&mut app, b);
+    app.set_kind_in(a, Kind::Wall);
+    let body = app.current_layout_preferences();
+    let tabs = tab_tokens(&app, b);
+    app.layout_presets.push(("Tabs".to_owned(), body.clone()));
+
+    app.choose_layout(0);
+    assert_eq!(app.layout.pane_count(), 1);
+    assert!(app.shells.is_empty());
+
+    app.choose_layout(4);
+    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.current_layout_preferences(), body);
+    assert_eq!(
+        tab_tokens(&app, b),
+        tabs,
+        "the preset brings its terminals back"
+    );
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&app.layout_preferences()).unwrap();
+    reopened.open_restored_terminals();
+    assert_eq!(reopened.current_layout_preferences(), body);
+    assert_eq!(reopened.layout_presets.len(), 1);
+}
+
+#[test]
+fn legacy_four_field_layouts_still_load() {
+    let mut app = App::new();
+    let legacy =
+        "focus 1\nhorizontal 0.5\npane 0\npane 1\n\n0|session||\n1|detail||answer,system\n";
+    app.restore_layout(legacy)
+        .expect("an older file still loads");
+
+    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.kind_in(0), Kind::Wall);
+    assert_eq!(app.kind_in(1), Kind::Detail);
+    assert!(app.tab_is_open(1, Kind::Wall));
+    assert!(!app.tab_is_open(1, Kind::Answer));
+    assert!(!app.tab_is_open(1, Kind::System));
+    assert!(app.shells.is_empty(), "an older file has no terminals");
+
+    // The next save writes the wider line without changing what it means.
+    let upgraded = app.layout_preferences();
+    assert!(upgraded.lines().all(|line| line.split('|').count() != 4));
+    let mut reopened = App::new();
+    reopened.restore_layout(&upgraded).unwrap();
+    assert_eq!(reopened.layout_preferences(), upgraded);
+    assert_eq!(reopened.kind_in(1), Kind::Detail);
+    assert!(!reopened.tab_is_open(1, Kind::Answer));
+}
+
+#[test]
+fn unreadable_tab_entries_fall_back_to_the_older_fields() {
+    let mut app = App::new();
+    let mixed = "focus 0\nhorizontal 0.5\npane 0\npane 1\n\n0|session|||session,detail|0\n1|detail|||garbage,body|0\n";
+    app.restore_layout(mixed)
+        .expect("one unreadable strip must not cost the workspace");
+
+    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.kind_in(0), Kind::Wall);
+    assert_eq!(app.kind_in(1), Kind::Detail);
+    assert!(app.tab_is_open(1, Kind::Wall));
+    assert!(app.tab_is_open(1, Kind::Answer));
+
+    // A line that is neither four nor six fields still rejects the file.
+    assert!(app
+        .restore_layout("focus 0\npane 0\n\n0|session|||\n")
+        .is_none());
+    assert_eq!(app.layout.pane_count(), 2);
+}
+
+#[test]
+fn repeated_relaunches_neither_duplicate_nor_lose_tabs() {
+    let mut app = App::new();
+    let a = app.layout.focus();
+    app.split_focused(Dir::Horizontal);
+    let b = app.layout.focus();
+    app.set_kind_in(b, Kind::Detail);
+    open_terminal(&mut app, b);
+    app.add_session_tab(b);
+    let expected = (tab_tokens(&app, a), tab_tokens(&app, b));
+    let mut saved = app.layout_preferences();
+
+    for cycle in 0..4 {
+        let mut next = App::new();
+        next.restore_layout(&saved).unwrap();
+        next.open_restored_terminals();
+        assert_eq!(tab_tokens(&next, a), expected.0, "cycle {cycle}");
+        assert_eq!(tab_tokens(&next, b), expected.1, "cycle {cycle}");
+        let resaved = next.layout_preferences();
+        assert_eq!(resaved, saved, "cycle {cycle} must be idempotent");
+        saved = resaved;
+    }
+}
+
+#[test]
+fn panel_tabs_survive_a_relaunch() {
+    let mut app = App::new();
+    let a = app.layout.focus();
+    app.split_focused(Dir::Horizontal);
+    let b = app.layout.focus();
+    app.split_focused(Dir::Vertical);
+    let c = app.layout.focus();
+
+    // Panel A: [Session] [Detail], Detail active.
+    app.set_kind_in(a, Kind::Detail);
+    // Panel B: [Detail] [Terminal] [Terminal], the second Terminal active.
+    let first = match app.kind_in(b) {
+        Kind::Shell(id) => Kind::Shell(id),
+        other => panic!("the split shell tab is missing: {other:?}"),
+    };
+    app.set_kind_in(b, Kind::Detail);
+    let second = open_terminal(&mut app, b);
+    assert_ne!(first, second);
+    // Panel C: [Session] [Detail], Session active.
+    app.set_kind_in(c, Kind::Detail);
+    app.set_kind_in(c, Kind::Wall);
+
+    let expected: Vec<_> = [a, b, c]
+        .into_iter()
+        .map(|pane| (tab_tokens(&app, pane), active_token(&app, pane)))
+        .collect();
+    assert_eq!(
+        expected[0],
+        (
+            // A pane that was never split keeps every default tab open.
+            ["session", "detail", "answer", "system"]
+                .map(str::to_owned)
+                .to_vec(),
+            "detail".to_owned()
+        )
+    );
+    assert_eq!(
+        expected[1],
+        (
+            vec![
+                "detail".to_owned(),
+                "terminal".to_owned(),
+                "terminal".to_owned()
+            ],
+            "terminal".to_owned()
+        ),
+        "two terminals and Detail, in strip order"
+    );
+    assert_eq!(
+        expected[2],
+        (
+            vec![
+                "session".to_owned(),
+                "detail".to_owned(),
+                "terminal".to_owned()
+            ],
+            "session".to_owned()
+        ),
+        "an inactive terminal tab still belongs to its pane"
+    );
+
+    let saved = app.layout_preferences();
+    let mut reopened = App::new();
+    reopened
+        .restore_layout(&saved)
+        .expect("the saved layout loads");
+    reopened.open_restored_terminals();
+
+    let actual: Vec<_> = [a, b, c]
+        .into_iter()
+        .map(|pane| (tab_tokens(&reopened, pane), active_token(&reopened, pane)))
+        .collect();
+    assert_eq!(actual, expected, "every panel comes back tab for tab");
+    assert_eq!(reopened.layout_preferences(), saved);
+}
+
+#[test]
+fn enter_accepts_quit_confirmation() {
+    let mut app = App::new();
+    app.confirm_quit = true;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+    assert!(app.quit);
+    assert!(!app.confirm_quit);
+}
+
+#[test]
+fn named_presets_round_trip_and_restore_geometry() {
+    let mut app = App::new();
+    app.choose_layout(1);
+    let columns = app.current_layout_preferences();
+    app.choose_layout(4);
+    app.handle_paste("My columns");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+    app.choose_layout(0);
+    let saved = app.layout_preferences();
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    assert_eq!(reopened.layout_preferences(), saved);
+    reopened.choose_layout(4);
+    assert_eq!(reopened.current_layout_preferences(), columns);
+    assert_eq!(reopened.layout_presets.len(), 1);
+    for index in 0..4 {
+        reopened.choose_layout(index);
+        assert_eq!(reopened.layout.pane_count(), [1, 2, 2, 3][index]);
+    }
+}
+
+#[test]
+fn layout_preferences_restore_splits_focus_and_panel_tabs() {
+    use crate::bsp::Dir;
+
+    let mut original = App::new();
+    original.open_prompt_workspace();
+    original.split_focused(Dir::Horizontal);
+    let focused = original.layout.focus();
+    original.nudge_focused(1);
+    original.set_kind(pane::Kind::Wall);
+    original.close_focused_tab();
+    original.add_session_tab(focused);
+    let saved = original.layout_preferences();
+
+    let path = std::env::temp_dir().join(format!("gevh-layout-test-{}.conf", std::process::id()));
+    crate::appearance::save_preferences(&path, &saved).unwrap();
+    let mut reopened = App::new();
+    reopened
+        .restore_layout(&std::fs::read_to_string(&path).unwrap())
+        .unwrap();
+    // Shells are processes, so a restored layout asks for them and this step starts them.
+    reopened.open_restored_terminals();
+    std::fs::remove_file(path).unwrap();
+
+    assert_eq!(reopened.layout_preferences(), saved);
+    assert_eq!(reopened.layout.focus(), focused);
+    assert_eq!(reopened.kind(), pane::Kind::SessionTab(1));
+    assert!(!reopened.tab_is_open(focused, pane::Kind::Wall));
+    assert!(reopened.restore_layout("focus 0\npane 1\n").is_none());
+    assert_eq!(reopened.layout_preferences(), saved);
+    reopened.split_focused(Dir::Vertical);
+    assert_ne!(reopened.layout.focus(), focused);
+    assert_eq!(
+        reopened.layout.pane_count(),
+        original.layout.pane_count() + 1
+    );
+}
+
+/// Pane 0 must be the wall from the first frame and stay that way through every way a session
+/// can be reset. This is the bug where the wall vanished and only the panes were left.
+#[test]
+fn the_wall_pane_survives_a_restart() {
+    let mut app = App::new();
+    assert_eq!(app.kind_in(0), pane::Kind::Wall, "fresh app shows the wall");
+    app.restart_session(Mode::Stress);
+    assert_eq!(
+        app.kind_in(0),
+        pane::Kind::Wall,
+        "stress mode keeps the wall"
+    );
+    app.restart_session(Mode::Live);
+    assert_eq!(
+        app.kind_in(0),
+        pane::Kind::Wall,
+        "restart by `r` keeps the wall"
+    );
+}
+
+#[test]
+fn clicking_a_wall_node_updates_the_detail_pane_in_place() {
+    use ratatui::backend::TestBackend;
+
+    let mut app = App::new();
+    app.restart_session(Mode::Stress);
+    assert!(app.shells.is_empty());
+    let detail = app
+        .layout
+        .split(0, crate::bsp::Dir::Horizontal, 0.62)
+        .unwrap();
+    app.set_kind_in(detail, pane::Kind::Detail);
+    assert_eq!(app.layout.pane_count(), 2);
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let (event, rect) = app.hits.blocks[0];
+
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        5,
+    );
+
+    assert_eq!(app.view().sel, Some(event));
+    assert_eq!(app.kind_in(0), pane::Kind::Wall);
+    assert_eq!(app.kind_in(detail), pane::Kind::Detail);
+    assert_eq!(app.layout.focus(), 0);
+    let marker = format!("#{} ", app.events()[event].id);
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    assert!(terminal.backend().to_string().contains(&marker));
+}
