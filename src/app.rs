@@ -6771,6 +6771,953 @@ mod viewport_tests {
         );
     }
 
+    // ---- L4.0d: shared updates, playback and Detail linking ----
+
+    fn recording(name: &str) -> App {
+        App::load_recording("codex", &std::path::Path::new("tests/fixtures").join(name)).unwrap()
+    }
+
+    /// Advance the one shared playback clock to `target`, delivering every batch due by
+    /// then. Bounded batches mean one call may not carry the whole prefix.
+    fn play_to(app: &mut App, target: Instant) {
+        for _ in 0..64 {
+            let before = app.wall_ids.len();
+            app.advance_playback(target);
+            if app.wall_ids.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// The slots one pane drew tiles for, in draw order.
+    fn drawn_slots(app: &App, pane: PaneId) -> Vec<usize> {
+        let body = wall_body(app, pane);
+        app.hits
+            .blocks
+            .iter()
+            .filter(|(_, rect)| body.contains((rect.x, rect.y).into()))
+            .map(|(slot, _)| *slot)
+            .collect()
+    }
+
+    fn playback_button(app: &App, action: PlaybackAction) -> Rect {
+        app.hits
+            .playback_buttons
+            .iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("no {action:?} transport control"))
+    }
+
+    // Two walls select the same activity. One shows it at the top; the other has been
+    // wheeled away from it. Drawing the first wall must not scroll the second: the
+    // question "is the selection visible?" has to be asked of the view that is drawn.
+    #[test]
+    fn a_parked_wall_keeps_its_selection_out_of_view_when_the_other_wall_draws_it() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let left_view = app.view_id(left, None).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+
+        let (slot, rect) = tile(&app, left, 3);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            identity(&app, left_view),
+            Some(app.slot_id(left_view, slot))
+        );
+
+        let (same, rect) = tile(&app, right, 3);
+        assert_eq!(same, slot, "both walls index the same projection");
+        click(&mut app, rect);
+        for _ in 0..6 {
+            wheel(&mut app, MouseEventKind::ScrollDown, right);
+        }
+        frame(&mut app, &mut terminal);
+        let parked = position(&app, right_view);
+        assert_eq!(parked.0, Some(slot));
+        assert!(
+            parked.1 > 0,
+            "the wheel parked the right wall below the top"
+        );
+        assert!(!parked.2);
+        assert!(
+            !drawn_slots(&app, right).contains(&slot),
+            "the parked wall scrolled away from its selection"
+        );
+
+        frame(&mut app, &mut terminal);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            position(&app, right_view),
+            parked,
+            "drawing the other wall pulled the parked selection back into view"
+        );
+        assert_eq!(position(&app, left_view), (Some(slot), 0, false));
+    }
+
+    // Resizing re-flows both walls. A wall that was wheeled away from its own selection
+    // must not be pulled back to it because the other wall happens to show that slot.
+    #[test]
+    fn a_resize_never_pulls_a_parked_selection_into_view() {
+        let mut app = App::from_session(imported_session());
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let right_view = app.view_id(right, None).unwrap();
+
+        // The left wall shows the top of the projection, including the slot the right
+        // wall will select.
+        let (slot, rect) = tile(&app, right, 4);
+        click(&mut app, rect);
+        for _ in 0..6 {
+            wheel(&mut app, MouseEventKind::ScrollDown, right);
+        }
+        frame(&mut app, &mut terminal);
+        assert_eq!(position(&app, right_view).0, Some(slot));
+        assert!(!position(&app, right_view).2);
+        assert!(
+            drawn_slots(&app, left).contains(&slot),
+            "the other wall draws the parked wall's selection"
+        );
+        assert!(!drawn_slots(&app, right).contains(&slot));
+
+        // Dragging the divider re-flows both walls at new widths.
+        let divider = app.hits.dividers[0].line;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            divider.x,
+            divider.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            divider.x - 8,
+            divider.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            divider.x - 8,
+            divider.y,
+        );
+        frame(&mut app, &mut terminal);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            position(&app, right_view).0,
+            Some(slot),
+            "the parked wall lost its selection"
+        );
+        assert!(
+            !drawn_slots(&app, right).contains(&slot),
+            "resizing pulled the parked selection back into view"
+        );
+    }
+
+    // A playing recording reaches every open view, including a tab that is not on
+    // display, and only the wall that follows advances with it.
+    #[test]
+    fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
+        for width in [120u16, 88] {
+            let mut app = recording("codex.jsonl");
+            let (left, right) = two_panes(&mut app, Kind::Wall);
+            app.add_session_tab(left);
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            frame(&mut app, &mut terminal);
+            let wall_tab = tab_rect(&app, left, Kind::Wall);
+            click(&mut app, wall_tab);
+            frame(&mut app, &mut terminal);
+            assert_eq!(app.kind_in(left), Kind::Wall);
+            let parked = app.view_id(left, None).unwrap();
+            let hidden = app.view_id(left, Some(1)).unwrap();
+            let following = app.view_id(right, None).unwrap();
+            assert_ne!(parked, hidden);
+            let full = app.wall_ids.len();
+            assert!(full > 0);
+
+            // The recording opens at its end, so Toggle restarts it from zero.
+            let t = Instant::now();
+            app.control_at(PlaybackAction::Toggle, t);
+            assert!(app.playback.as_ref().unwrap().playing());
+            play_to(&mut app, t + Duration::from_secs(5));
+            frame(&mut app, &mut terminal);
+            let early = app.wall_ids.len();
+            assert!(early > 0 && early < full);
+
+            // Park the left wall at the top; let the right one follow the newest rows.
+            app.layout.set_focus(left);
+            let (subject_slot, rect) = tile(&app, left, 0);
+            click(&mut app, rect);
+            key(&mut app, KeyCode::Home);
+            frame(&mut app, &mut terminal);
+            let parked_before = position(&app, parked);
+            let hidden_before = (
+                app.views.get(hidden).sel,
+                app.views.get(hidden).scroll,
+                app.views.get(hidden).follow,
+            );
+            // Restarting playback drops the geometry cache too; a tab that is out of
+            // sight is never laid out again, so it must stay empty.
+            let hidden_geometry = app.views.get(hidden).flow.width;
+            let subject = app.slot_id(parked, subject_slot);
+            app.layout.set_focus(right);
+            key(&mut app, KeyCode::End);
+            frame(&mut app, &mut terminal);
+            assert!(app.views.get(following).follow);
+
+            for at in [10u64, 20, 40, 80] {
+                play_to(&mut app, t + Duration::from_secs(at));
+                frame(&mut app, &mut terminal);
+                let slots = app.wall_ids.len();
+                assert!(slots > early, "{width}: no new data arrived at {at}s");
+                for view in [parked, following, hidden] {
+                    assert_eq!(
+                        app.views.get(view).slots,
+                        slots,
+                        "{width}: a view missed new data at {at}s"
+                    );
+                }
+                // The hidden tab was reindexed without being laid out or moved.
+                assert_eq!(
+                    app.views.get(hidden).flow.width,
+                    hidden_geometry,
+                    "{width}: the hidden Session tab was laid out at {at}s"
+                );
+                assert_eq!(hidden_geometry, 0);
+                assert_eq!(
+                    (
+                        app.views.get(hidden).sel,
+                        app.views.get(hidden).scroll,
+                        app.views.get(hidden).follow,
+                    ),
+                    hidden_before,
+                    "{width}: the hidden Session tab lost its inspection state at {at}s"
+                );
+                // The parked wall inspects the same activity from the same place.
+                assert_eq!(app.views.get(parked).sel, parked_before.0);
+                assert_eq!(app.slot_id(parked, subject_slot), subject);
+                assert_eq!(
+                    (app.views.get(parked).scroll, app.views.get(parked).follow,),
+                    (parked_before.1, parked_before.2),
+                    "{width}: the parked wall moved at {at}s"
+                );
+                // The following wall advances with the recording.
+                let view = app.views.get(following);
+                let window_h = view.wall_window_h(app.window_rows, wall_body(&app, right).height);
+                assert_eq!(view.scroll_rows(window_h), view.max_scroll(window_h));
+                assert!(
+                    drawn_slots(&app, right).contains(&(slots - 1)),
+                    "{width}: the follower did not reach the newest activity at {at}s"
+                );
+                assert_eq!(
+                    app.default_view_id(),
+                    Some(following),
+                    "{width}: background ingestion moved the Detail source"
+                );
+            }
+        }
+    }
+
+    // Execution and Context views — one visible, one in a hidden tab — each track their
+    // own domain of the one shared projection while the recording plays.
+    #[test]
+    fn execution_and_context_views_track_their_own_projections_during_playback() {
+        let mut app = recording("codex.jsonl");
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(130, 32)).unwrap();
+        frame(&mut app, &mut terminal);
+        let execution = app.view_id(left, None).unwrap();
+        let context = app.view_id(right, None).unwrap();
+        let mode = mode_button(&app, right);
+        click(&mut app, mode);
+        app.add_session_tab(left);
+        frame(&mut app, &mut terminal);
+        let hidden = app.view_id(left, Some(1)).unwrap();
+        let mode = mode_button(&app, left);
+        click(&mut app, mode);
+        let wall_tab = tab_rect(&app, left, Kind::Wall);
+        click(&mut app, wall_tab);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(left), Kind::Wall);
+        assert!(app.views.get(hidden).in_context);
+        assert!(app.views.get(context).in_context);
+        assert!(!app.views.get(execution).in_context);
+        // The toggle cleared this view's geometry and it has not been drawn since.
+        let drawn_width = app.views.get(hidden).flow.width;
+        assert_eq!(drawn_width, 0);
+
+        // Restarting playback drops every view's inspection position. The first
+        // occurrences then give every view slot 0, which is the position that must
+        // survive each later arrival.
+        let t = Instant::now();
+        app.control_at(PlaybackAction::Toggle, t);
+        play_to(&mut app, t + Duration::from_secs(10));
+        frame(&mut app, &mut terminal);
+        let hidden_before = (
+            app.views.get(hidden).sel.map(|i| app.slot_id(hidden, i)),
+            app.views.get(hidden).scroll,
+            app.views.get(hidden).left,
+        );
+        assert!(
+            hidden_before.0.is_some(),
+            "the Context view has no position"
+        );
+        let mut widened = false;
+        for at in [20u64, 40, 80] {
+            play_to(&mut app, t + Duration::from_secs(at));
+            frame(&mut app, &mut terminal);
+            assert_eq!(
+                app.views.get(execution).slots,
+                app.wall_ids.len(),
+                "{at}s: the Execution view missed new activities"
+            );
+            assert_eq!(
+                app.views.get(context).slots,
+                app.context.count,
+                "{at}s: the Context view missed new occurrences"
+            );
+            assert_eq!(
+                app.views.get(hidden).slots,
+                app.context.count,
+                "{at}s: the hidden Context view missed new occurrences"
+            );
+            assert_eq!(app.views.get(execution).flow.count, app.wall_ids.len());
+            assert_eq!(app.views.get(context).flow.count, app.context.count);
+            assert_eq!(
+                app.views.get(hidden).flow.width,
+                drawn_width,
+                "{at}s: the hidden Context view was laid out"
+            );
+            assert_eq!(
+                (
+                    app.views.get(hidden).sel.map(|i| app.slot_id(hidden, i)),
+                    app.views.get(hidden).scroll,
+                    app.views.get(hidden).left,
+                ),
+                hidden_before,
+                "{at}s: the hidden Context view lost its inspection state"
+            );
+            let blocks = drawn_slots(&app, right);
+            assert!(blocks.iter().all(|slot| *slot < app.context.count));
+            widened |= blocks.iter().any(|slot| *slot >= app.wall_ids.len());
+        }
+        assert!(
+            widened,
+            "the Context view never indexed its own, wider domain"
+        );
+    }
+
+    // Playback ingestion and passive rendering leave the unpinned Detail source and its
+    // subject alone; Live reads the newest recorded activity whatever the wall inspects.
+    #[test]
+    fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recording() {
+        let mut app = recording("codex.jsonl");
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        app.set_kind_in(right, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        frame(&mut app, &mut terminal);
+        let wall = app.view_id(left, None).unwrap();
+
+        let t = Instant::now();
+        app.control_at(PlaybackAction::Toggle, t);
+        play_to(&mut app, t + Duration::from_secs(5));
+        frame(&mut app, &mut terminal);
+        // The user picks an activity once playback is running.
+        let (slot, rect) = tile(&app, left, 2);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(wall));
+        let subject = app.slot_id(wall, slot);
+        assert_eq!(app.detail_id(right), Some(subject.clone()));
+        assert_eq!(app.details[&right].viewport.event, Some(subject.clone()));
+
+        for at in [10u64, 20, 40] {
+            play_to(&mut app, t + Duration::from_secs(at));
+            frame(&mut app, &mut terminal);
+            assert_eq!(
+                app.default_view_id(),
+                Some(wall),
+                "{at}s: ingestion moved the Detail source"
+            );
+            assert_eq!(app.views.get(wall).sel, Some(slot));
+            assert_eq!(app.detail_id(right), Some(subject.clone()));
+            assert_eq!(app.details[&right].viewport.event, Some(subject.clone()));
+        }
+
+        // Transport clicks are playback input, not Session input.
+        let toggle = playback_button(&app, PlaybackAction::Toggle);
+        click(&mut app, toggle);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            app.default_view_id(),
+            Some(wall),
+            "a transport click moved the source"
+        );
+
+        // Live reads the shared newest activity: it follows the projection as it grows,
+        // and neither the wall selection nor the Detail source steers it.
+        app.toggle_live(right);
+        frame(&mut app, &mut terminal);
+        let first_live = app
+            .live_id
+            .clone()
+            .expect("the recording has a live activity");
+        assert_eq!(app.detail_id(right), Some(first_live.clone()));
+        for at in [60u64, 120, 200] {
+            play_to(&mut app, t + Duration::from_secs(at));
+            frame(&mut app, &mut terminal);
+            let live = app.live_id.clone().expect("a live activity exists");
+            let DetailId::Imported(id) = &live else {
+                panic!("a recording's Live subject is an activity");
+            };
+            assert!(
+                app.wall_ids.contains(id),
+                "{at}s: Live named an activity the recording had not revealed"
+            );
+            assert_eq!(app.detail_id(right), Some(live));
+            let (other_slot, rect) = tile(&app, left, 1);
+            click(&mut app, rect);
+            frame(&mut app, &mut terminal);
+            assert_eq!(app.views.get(wall).sel, Some(other_slot));
+            assert_eq!(
+                app.detail_id(right),
+                Some(app.live_id.clone().unwrap()),
+                "{at}s: the wall selection steered Live"
+            );
+            assert_eq!(app.default_view_id(), Some(wall));
+        }
+    }
+
+    /// The rectangle one pane drew for a specific slot.
+    fn block_for(app: &App, pane: PaneId, slot: usize) -> Rect {
+        let body = wall_body(app, pane);
+        app.hits
+            .blocks
+            .iter()
+            .find(|(s, rect)| *s == slot && body.contains((rect.x, rect.y).into()))
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("pane {pane} did not draw slot {slot}"))
+    }
+
+    // The unpinned Detail takes both its subject and its presentation from the Session
+    // view that received the last input, so switching the source switches both.
+    #[test]
+    fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
+        let mut app = recording("codex.jsonl");
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let detail = app.layout.split(right, Dir::Vertical, 0.45).unwrap();
+        app.set_kind_in(detail, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        frame(&mut app, &mut terminal);
+        let left_view = app.view_id(left, None).unwrap();
+        let right_view = app.view_id(right, None).unwrap();
+
+        // Execution: a tile in the left wall.
+        let (slot, rect) = tile(&app, left, 2);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        let execution = app.slot_id(left_view, slot);
+        assert_eq!(app.default_view_id(), Some(left_view));
+        assert_eq!(app.detail_id(detail), Some(execution.clone()));
+        assert!(!app.detail_in_context());
+        assert!(app.detail_input(detail).is_none());
+        let execution_text = body_text(&app, &terminal, detail);
+
+        // Context: a round dot in the right wall.
+        let mode = mode_button(&app, right);
+        click(&mut app, mode);
+        frame(&mut app, &mut terminal);
+        let dot = app.context.rows[0].dot;
+        let rect = block_for(&app, right, dot);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        let round = app.slot_id(right_view, dot);
+        assert_eq!(app.default_view_id(), Some(right_view));
+        assert_eq!(app.detail_id(detail), Some(round.clone()));
+        assert!(app.detail_in_context());
+        assert_ne!(round, execution);
+        assert!(app.detail_input(detail).is_none());
+        assert_eq!(
+            app.detail_event_index(detail),
+            app.wall_ids.iter().position(|id| Some(id)
+                == match &round {
+                    DetailId::Imported(id) => Some(id),
+                    _ => None,
+                })
+        );
+        let round_text = body_text(&app, &terminal, detail);
+        assert_ne!(
+            round_text, execution_text,
+            "the Detail kept the Execution presentation"
+        );
+
+        // Context input: the same wall, a different kind of subject.
+        let start = app
+            .context
+            .rows
+            .iter()
+            .find(|row| row.start != row.dot)
+            .expect("the recording has a round with inputs")
+            .start;
+        let rect = block_for(&app, right, start);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        let input = app
+            .detail_id(detail)
+            .expect("the selected input is the subject");
+        assert!(matches!(input, DetailId::Input { .. }), "{input:?}");
+        assert_eq!(input, app.slot_id(right_view, start));
+        assert!(app.detail_input(detail).is_some());
+        assert!(app.detail_in_context());
+        assert_eq!(app.default_view_id(), Some(right_view));
+
+        // Back to Execution: presentation and subject follow the click again.
+        let (slot, rect) = tile(&app, left, 4);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(left_view));
+        assert!(!app.detail_in_context());
+        assert_eq!(app.detail_id(detail), Some(app.slot_id(left_view, slot)));
+        assert_ne!(app.detail_id(detail), Some(round.clone()));
+    }
+
+    // A pinned Detail keeps its own subject while the Session input moves between views,
+    // and waits for that identity through a seek that has not revealed it yet.
+    #[test]
+    fn a_pinned_detail_keeps_its_identity_across_sources_and_seeks() {
+        let mut app = recording("codex.jsonl");
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        app.set_kind_in(right, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        frame(&mut app, &mut terminal);
+        let wall = app.view_id(left, None).unwrap();
+        app.add_session_tab(left);
+        frame(&mut app, &mut terminal);
+        let extra = app.view_id(left, Some(1)).unwrap();
+        let wall_tab = tab_rect(&app, left, Kind::Wall);
+        click(&mut app, wall_tab);
+        frame(&mut app, &mut terminal);
+
+        // Pin an activity near the end of the recording.
+        let last = app.wall_ids.len() - 3;
+        app.views.get_mut(wall).sel = Some(last);
+        frame(&mut app, &mut terminal);
+        let pinned = app
+            .detail_id(right)
+            .expect("the wall selection is the subject");
+        let pin_button = app
+            .hits
+            .detail_pin_buttons
+            .iter()
+            .find(|(pane, _)| *pane == right)
+            .unwrap()
+            .1;
+        click(&mut app, pin_button);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.details[&right].pinned, Some(pinned.clone()));
+        assert!(!app.details[&right].live);
+
+        // Moving the Session input to the other tab does not move the pin.
+        let extra_tab = tab_rect(&app, left, Kind::SessionTab(1));
+        click(&mut app, extra_tab);
+        key(&mut app, KeyCode::Right);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(extra));
+        assert_eq!(app.detail_id(right), Some(pinned.clone()));
+        assert!(app.detail_in_context() == app.views.get(extra).in_context);
+
+        // A seek that has not revealed the pinned activity waits for it.
+        app.seek(Duration::from_secs(40));
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.details[&right].pinned, Some(pinned.clone()));
+        assert_eq!(app.detail_id(right), None);
+        assert!(body_text(&app, &terminal, right).contains("Waiting for pinned item"));
+        assert_eq!(
+            app.default_view_id(),
+            Some(extra),
+            "the seek moved the source"
+        );
+
+        // Seeking forward restores it by identity, not by slot.
+        app.seek(Duration::MAX);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.detail_id(right), Some(pinned.clone()));
+        assert!(!body_text(&app, &terminal, right).contains("Waiting for pinned item"));
+        assert_eq!(app.default_view_id(), Some(extra));
+    }
+
+    // Seeking with several independent views: a revealed subject keeps its identity, a
+    // dead one is clamped into the revealed prefix, and nothing is ever left out of
+    // bounds. The single shared clock is what every view reads.
+    #[test]
+    fn seeking_keeps_live_selections_and_clamps_dead_ones_in_every_view() {
+        let mut app = recording("codex.jsonl");
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        frame(&mut app, &mut terminal);
+        let execution = app.view_id(left, None).unwrap();
+        let context = app.view_id(right, None).unwrap();
+        let mode = mode_button(&app, right);
+        click(&mut app, mode);
+        frame(&mut app, &mut terminal);
+
+        // Late subjects, chosen through the walls after following to the end.
+        app.layout.set_focus(left);
+        key(&mut app, KeyCode::End);
+        frame(&mut app, &mut terminal);
+        let body = wall_body(&app, left);
+        let last_execution = app
+            .hits
+            .blocks
+            .iter()
+            .filter(|(_, rect)| body.contains((rect.x, rect.y).into()))
+            .map(|(slot, _)| *slot)
+            .next_back()
+            .unwrap();
+        let rect = block_for(&app, left, last_execution);
+        click(&mut app, rect);
+        app.layout.set_focus(right);
+        key(&mut app, KeyCode::End);
+        frame(&mut app, &mut terminal);
+        let body = wall_body(&app, right);
+        let last_context = app
+            .hits
+            .blocks
+            .iter()
+            .filter(|(_, rect)| body.contains((rect.x, rect.y).into()))
+            .map(|(slot, _)| *slot)
+            .next_back()
+            .unwrap();
+        let rect = block_for(&app, right, last_context);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        let late_execution = app.slot_id(execution, app.views.get(execution).sel.unwrap());
+        let late_context = app.slot_id(context, app.views.get(context).sel.unwrap());
+
+        // Backwards past both subjects: nothing survives, nothing panics.
+        app.seek(Duration::from_secs(40));
+        frame(&mut app, &mut terminal);
+        for view in [execution, context] {
+            let seen = app.views.get(view);
+            assert_eq!(seen.slots, app.slots(seen));
+            assert!(
+                seen.sel.is_none_or(|slot| slot < seen.slots),
+                "a seek left a selection out of bounds"
+            );
+            assert_eq!(seen.flow.count, seen.slots);
+        }
+        // The dead selection falls back to the last revealed slot, not to the old subject.
+        assert_eq!(
+            app.views.get(execution).sel,
+            Some(app.views.get(execution).slots - 1)
+        );
+        let clamped = app.slot_id(execution, app.views.get(execution).sel.unwrap());
+        assert_ne!(clamped, late_execution, "a dead subject came back");
+        assert!(app
+            .views
+            .get(context)
+            .sel
+            .is_none_or(|slot| slot < app.views.get(context).slots));
+
+        // Forward again: the clamped subject is preserved by identity; the old one is not
+        // restored by a manual selection (only a pin waits for its subject).
+        app.seek(Duration::MAX);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            app.views
+                .get(execution)
+                .sel
+                .map(|i| app.slot_id(execution, i)),
+            Some(clamped.clone())
+        );
+        assert_ne!(
+            app.views
+                .get(execution)
+                .sel
+                .map(|i| app.slot_id(execution, i)),
+            Some(late_execution)
+        );
+        assert!(app
+            .views
+            .get(context)
+            .sel
+            .is_none_or(|slot| slot < app.views.get(context).slots));
+        assert_ne!(
+            app.views.get(context).sel.map(|i| app.slot_id(context, i)),
+            Some(late_context),
+            "a dead occurrence came back"
+        );
+
+        // Empty recording: no selection anywhere until activities arrive again.
+        app.seek(Duration::ZERO);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.wall_ids.len(), 0);
+        for view in [execution, context] {
+            assert_eq!(app.views.get(view).sel, None);
+            assert_eq!(app.views.get(view).slots, 0);
+            assert_eq!(app.views.get(view).scroll, 0);
+        }
+        app.seek(Duration::from_secs(1));
+        frame(&mut app, &mut terminal);
+        for view in [execution, context] {
+            let seen = app.views.get(view);
+            if app.slots(seen) > 0 {
+                assert_eq!(seen.sel, Some(0), "the revealed activity was not selected");
+            } else {
+                assert_eq!(seen.sel, None, "an empty wall selected a slot");
+            }
+        }
+    }
+
+    // Playing to a time and seeking to it install the same projection in every view: one
+    // playback clock, one session, no per-view copy.
+    #[test]
+    fn playing_and_seeking_deliver_the_same_projection_to_every_view() {
+        let mut played = recording("codex.jsonl");
+        let mut sought = recording("codex.jsonl");
+        for app in [&mut played, &mut sought] {
+            let (_left, right) = two_panes(app, Kind::Wall);
+            let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+            frame(app, &mut terminal);
+            let mode = mode_button(app, right);
+            click(app, mode);
+            frame(app, &mut terminal);
+            assert!(app
+                .view_id(right, None)
+                .is_some_and(|id| app.views.get(id).in_context));
+        }
+        let t = Instant::now();
+        for app in [&mut played, &mut sought] {
+            app.control_at(PlaybackAction::Toggle, t);
+        }
+        play_to(&mut played, t + Duration::from_secs(40));
+        sought.seek(Duration::from_secs(40));
+        assert_eq!(
+            played.playback.as_ref().unwrap().elapsed(),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            sought.playback.as_ref().unwrap().elapsed(),
+            Duration::from_secs(40)
+        );
+        assert_eq!(played.wall_ids, sought.wall_ids);
+        assert_eq!(played.context.count, sought.context.count);
+        assert_eq!(played.context.references, sought.context.references);
+        assert_eq!(played.live_id, sought.live_id);
+        for (a, b) in [
+            (
+                played.view_id(0, None).unwrap(),
+                sought.view_id(0, None).unwrap(),
+            ),
+            (
+                played.view_id(1, None).unwrap(),
+                sought.view_id(1, None).unwrap(),
+            ),
+        ] {
+            let (left, right) = (played.views.get(a), sought.views.get(b));
+            assert_eq!(left.slots, right.slots);
+            assert_eq!(left.in_context, right.in_context);
+            assert_eq!(left.sel, right.sel);
+            assert_eq!(left.scroll, right.scroll);
+            assert_eq!(left.follow, right.follow);
+        }
+        assert_eq!(played.views.len(), 2);
+        assert_eq!(sought.views.len(), 2);
+    }
+
+    // Restart, seek and a replaced session reset different things. Restart drops every
+    // view's inspection position; completion keeps it; a new session starts fresh views.
+    #[test]
+    fn restart_completion_and_replacement_have_distinct_reset_rules() {
+        let mut app = recording("codex.jsonl");
+        let (left, right) = two_panes(&mut app, Kind::Wall);
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        frame(&mut app, &mut terminal);
+        let execution = app.view_id(left, None).unwrap();
+        let context = app.view_id(right, None).unwrap();
+        let mode = mode_button(&app, right);
+        click(&mut app, mode);
+        app.layout.set_focus(left);
+        key(&mut app, KeyCode::Char('t'));
+        frame(&mut app, &mut terminal);
+        let execution_size = app.views.get(execution).size;
+        let context_size = app.views.get(context).size;
+        assert_ne!(execution_size, context_size);
+
+        // Start playback, then give both views an inspection position to lose.
+        let t = Instant::now();
+        app.control_at(PlaybackAction::Toggle, t);
+        play_to(&mut app, t + Duration::from_secs(40));
+        frame(&mut app, &mut terminal);
+        let body = wall_body(&app, left);
+        let first = app
+            .hits
+            .blocks
+            .iter()
+            .filter(|(_, rect)| body.contains((rect.x, rect.y).into()))
+            .map(|(slot, _)| *slot)
+            .next()
+            .unwrap();
+        let rect = block_for(&app, left, first);
+        click(&mut app, rect);
+        key(&mut app, KeyCode::Home);
+        app.layout.set_focus(right);
+        key(&mut app, KeyCode::End);
+        frame(&mut app, &mut terminal);
+        assert!(app.views.get(context).follow);
+        assert_eq!(app.views.get(execution).sel, Some(first));
+        assert_eq!(app.views.get(execution).scroll, 0);
+
+        // Completion keeps every view's position and stops the clock.
+        play_to(&mut app, t + Duration::from_secs(3600));
+        frame(&mut app, &mut terminal);
+        assert!(!app.playback.as_ref().unwrap().playing());
+        assert!(app.snapshot().is_some());
+        assert_eq!(app.views.get(execution).sel, Some(first));
+        assert_eq!(app.views.get(execution).scroll, 0);
+        assert!(!app.views.get(execution).follow);
+        assert!(app.views.get(context).follow);
+        assert_eq!(
+            app.views.get(execution).slots,
+            app.wall_ids.len(),
+            "completion left a view short of the recording"
+        );
+
+        // Restarting drops inspection in every view, keeps appearance and the pins.
+        // Asserted before the next draw, which legitimately rebuilds geometry.
+        app.control_at(PlaybackAction::Toggle, t + Duration::from_secs(3601));
+        assert!(app.playback.as_ref().unwrap().playing());
+        for view in [execution, context] {
+            let seen = app.views.get(view);
+            assert!(seen.sel.is_none_or(|slot| slot < seen.slots));
+            assert_eq!(seen.scroll, 0, "restart kept a scroll position");
+            assert!(!seen.follow, "restart kept Follow");
+            assert_eq!(seen.left, 0, "restart kept a horizontal pan");
+            assert!(!seen.context_panned);
+            assert!(
+                seen.other_wall.is_none(),
+                "restart kept a saved mode position"
+            );
+            assert!(seen.wall_anchor.is_none());
+            assert_eq!(seen.flow.width, 0, "restart kept geometry");
+        }
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.views.get(execution).size, execution_size);
+        assert_eq!(app.views.get(context).size, context_size);
+        assert!(!app.views.get(execution).in_context);
+        assert!(app.views.get(context).in_context);
+        assert!(app.wall_ids.len() < 8);
+
+        // Seeking within the same recording keeps Follow and size; only positions move.
+        app.seek(Duration::from_secs(40));
+        frame(&mut app, &mut terminal);
+        assert!(app.wall_ids.len() > 8);
+        assert_eq!(app.views.get(execution).size, execution_size);
+        for view in [execution, context] {
+            let seen = app.views.get(view);
+            assert!(seen.sel.is_none_or(|slot| slot < seen.slots));
+            assert_eq!(seen.flow.count, seen.slots);
+        }
+
+        // A replaced session starts from fresh views, not from the old inspection state.
+        let fresh = App::from_session(imported_session());
+        assert_eq!(fresh.views.len(), 1);
+        let only = fresh.view_id(0, None).unwrap();
+        assert_eq!(fresh.default_view_id(), Some(only));
+        assert_eq!(fresh.views.get(only).sel, Some(0));
+        assert!(!fresh.views.get(only).follow);
+        assert!(fresh.views.get(only).other_wall.is_none());
+        assert_eq!(fresh.session_focus, None);
+        let demo = App::new();
+        let only = demo.view_id(0, None).unwrap();
+        assert_eq!(demo.views.get(only).sel, None);
+        assert!(demo.views.get(only).follow);
+    }
+
+    // The source can disappear under an unpinned Detail. The fallback is the first
+    // surviving view; with no Session view left the workspace still renders, and a
+    // reopened one resumes normal Detail operation.
+    #[test]
+    fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
+        let mut app = recording("codex.jsonl");
+        let mut terminal = Terminal::new(TestBackend::new(140, 34)).unwrap();
+        app.add_session_tab(0);
+        let detail = app.layout.split(0, Dir::Horizontal, 0.5).unwrap();
+        app.set_kind_in(detail, Kind::Detail);
+        frame(&mut app, &mut terminal);
+        let wall_view = app.view_id(0, None).unwrap();
+        let extra = app.view_id(0, Some(1)).unwrap();
+
+        // S1 is the interaction source.
+        let (slot, rect) = tile(&app, 0, 2);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(extra));
+        assert_eq!(app.detail_id(detail), Some(app.slot_id(extra, slot)));
+
+        // Closing S1 takes its view; the fallback is deterministic, not empty.
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
+        frame(&mut app, &mut terminal);
+        assert!(!app.views.contains(extra));
+        assert_eq!(app.default_view_id(), Some(wall_view));
+        let fallback = app
+            .views
+            .get(wall_view)
+            .sel
+            .expect("the survivor has a position");
+        assert_eq!(
+            app.detail_id(detail),
+            Some(app.slot_id(wall_view, fallback))
+        );
+
+        // Close this pane's surviving Session tab, then the one the Detail pane keeps
+        // open without showing it. Every open Session tab owns a view, shown or not, so
+        // only closing both leaves no Session view behind.
+        app.set_kind_in(0, Kind::Wall);
+        frame(&mut app, &mut terminal);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(0), Kind::Detail);
+        app.layout.set_focus(detail);
+        app.set_kind_in(detail, Kind::Wall);
+        frame(&mut app, &mut terminal);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.kind_in(detail), Kind::Detail);
+        assert_eq!(
+            app.views.ids().count(),
+            0,
+            "a Session view outlived its tab"
+        );
+        assert_eq!(app.default_view_id(), None);
+        assert!(!app.detail_in_context());
+        assert_eq!(app.detail_id(detail), None);
+        assert_eq!(app.details[&detail].viewport.event, None);
+        assert!(app.snapshot().is_some());
+        assert!(app
+            .hits
+            .bodies
+            .iter()
+            .any(|(pane, kind, _)| *pane == detail && *kind == Kind::Detail));
+
+        // Reopening a Session view seeds it from the projection and resumes Detail.
+        app.set_kind_in(0, Kind::Wall);
+        frame(&mut app, &mut terminal);
+        let reopened = app.view_id(0, None).unwrap();
+        assert_eq!(app.default_view_id(), Some(reopened));
+        assert_eq!(app.views.get(reopened).sel, Some(0));
+        assert_eq!(app.detail_id(detail), Some(app.slot_id(reopened, 0)));
+        let (slot, rect) = tile(&app, 0, 3);
+        click(&mut app, rect);
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.default_view_id(), Some(reopened));
+        assert_eq!(app.detail_id(detail), Some(app.slot_id(reopened, slot)));
+        assert!(app.hits.wall_bodies.iter().any(|(pane, _)| *pane == 0));
+    }
+
     fn frame(app: &mut App, terminal: &mut Terminal<TestBackend>) {
         terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
     }

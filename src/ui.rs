@@ -857,10 +857,26 @@ fn draw_wall_area(
 ///
 /// Geometry mutation happens here, before the paint pass reads the view: the renderer
 /// never edits a flow while it is indexing it.
+///
+/// Whether the selection was on screen is a question about this view, so it is answered
+/// from this view's own flow. Asking the frame's shared hit rectangles instead would let
+/// another pane — which drew earlier and may show the same slot index — pull this wall's
+/// parked selection back into view.
 fn prepare_wall(app: &mut App, view_id: crate::session_view::SessionViewId, area: Rect) {
-    let reflow = {
+    let (reflow, was_visible) = {
         let view = app.views.get(view_id);
-        view.flow.size != view.size || !app.hits.wall_bodies.iter().any(|(_, r)| *r == area)
+        let window_h = view.wall_window_h(app.window_rows, area.height);
+        let was_visible = view.sel.is_some_and(|slot| {
+            view.flow.block(slot).is_some_and(|block| {
+                let top = view.scroll_rows(window_h);
+                block.y >= top
+                    && block.y + usize::from(view.size.tile_h()) <= top + usize::from(window_h)
+            })
+        });
+        (
+            view.flow.size != view.size || !app.hits.wall_bodies.iter().any(|(_, r)| *r == area),
+            was_visible,
+        )
     };
     app.refresh_layout(view_id, area.width);
     let window_h = {
@@ -872,10 +888,7 @@ fn prepare_wall(app: &mut App, view_id: crate::session_view::SessionViewId, area
     // a manual pan away from it or disengaging Follow.
     let refollow = {
         let view = app.views.get(view_id);
-        reflow
-            && !view.follow
-            && !(view.in_context && view.context_panned)
-            && app.hits.blocks.iter().any(|(i, _)| Some(*i) == view.sel)
+        reflow && !view.follow && !(view.in_context && view.context_panned) && was_visible
     };
     if reveal_mapped || refollow {
         app.views.get_mut(view_id).ensure_visible(window_h);
