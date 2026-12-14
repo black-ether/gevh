@@ -1,3 +1,4 @@
+use super::persist::escape_shell;
 use super::*;
 
 #[test]

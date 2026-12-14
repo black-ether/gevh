@@ -183,3 +183,29 @@ earlier runs were green (272 passed / 0 failed / 10 ignored).
   re-wrapped signatures; check, fmt, clippy clean; `cargo test --lib` green on the
   step-commit run (the intermittent PTY failure above was seen in a later repeat, unchanged
   by this step).
+
+### Step 4 — `app/persist.rs`
+
+- Moved: `layout_preferences`, `current_layout_preferences`, `pane_tab_slots`,
+  `active_tab_index`, `restore_layout`, `replace_layout`, `layout_labels`, `choose_layout`,
+  `appearance_preferences`, `restore_appearance`; items `TabSlot` (+ `impl TabSlot`),
+  `TERMINAL_TOKEN`, `SHELL_SEPARATOR`, `escape_shell`, `unescape_shell`, `PendingTabs`,
+  `PaneTabs`, `parse_pane_tabs`, `parse_tab_strip`.
+  `app.rs` 2,748 → 2,161 lines; `persist.rs` 593 lines. `app.rs` gains
+  `use persist::PendingTabs;` for the `pending_shells` field type.
+- Visibility changes:
+  - `pub(super) fn current_layout_preferences` — called from `handle_key` (`input_key.rs`)
+    as well as from `layout_preferences`.
+  - `pub(super) fn choose_layout` — called from `input_key.rs`, `input_mouse.rs` and the
+    tests.
+  - `pub(super) fn escape_shell` — `layout_tests.rs` builds saved-layout tokens with it.
+  - `pub(super) struct PendingTabs` and its `shells`/`active` fields — `App`'s field names
+    the type and `terminals.rs::open_restored_terminals` reads both fields.
+  - Stays private: `pane_tab_slots`, `active_tab_index`, `replace_layout` (only the moved
+    persistence methods call them), `TabSlot`, `PaneTabs`, the two consts,
+    `unescape_shell`, `parse_pane_tabs`, `parse_tab_strip`. Public methods keep `pub`.
+- Non-mechanical: `layout_tests.rs` gains `use super::persist::escape_shell;`. The helper
+  now lives one module deeper, so the test module's `use super::*;` no longer reaches it.
+  That is an import line only — no assertion, fixture or body changed.
+- Verification: 10 methods + 9 items match the original; check, fmt, clippy clean;
+  `cargo test --lib` 272 passed / 0 failed / 10 ignored.
