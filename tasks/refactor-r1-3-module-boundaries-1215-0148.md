@@ -192,3 +192,67 @@ module path, and the path changes are listed explicitly in the record.
   and three fields, which then surfaced as 33 compile errors instead of a derived list.
 - Verification: `cargo check --all-targets`, `cargo fmt -- --check`, strict clippy clean;
   `cargo test --lib` 272 passed / 0 failed / 10 ignored.
+
+### Step B — split `app/viewport_tests.rs` by responsibility
+
+`viewport_tests.rs` (3,517 lines, 56 tests, 25 helpers) is now five modules plus one
+shared fixture module. Every test block, helper block and the `Inspection` fixture moved
+verbatim (column 0 stays column 0); `test_support` helpers and `Inspection` carry
+`pub(super)` so siblings can import them.
+
+| Module | Tests | Helpers | Lines |
+|---|---:|---:|---:|
+| `src/app/viewport_tests.rs` | 19 | 2 | 952 |
+| `src/app/view_tests.rs` | 10 | 0 | 644 |
+| `src/app/nav_tests.rs` | 12 | 1 | 750 |
+| `src/app/detail_tests.rs` | 10 | 0 | 464 |
+| `src/app/live_tests.rs` | 5 | 1 | 455 |
+| `src/app/test_support.rs` | 0 | 21 | 198 |
+
+Shared fixtures in `test_support.rs` (21): `app_with_events`, `two_panes`, `frame`,
+`body_text`, `key`, `mouse`, `click`, `wheel`, `tile`, `position`, `identity`,
+`inspection` (+ the `Inspection` fixture), `imported_session`, `wall_body`,
+`mode_button`, `tab_rect`, `recording`, `play_to`, `drawn_slots`, `block_for`, `alt_z`.
+Single-user helpers travel with their test: `shift_wheel` (nav), `empty_cell` and
+`row_text` (wall/geometry), `playback_button` (live). No helper is duplicated.
+
+Responsibility groups:
+
+- `view_tests` — Session view ownership and lifecycle: per-tab/pane allocation, mode
+  independence, projection reindexing, close/reopen, the four reset paths, the reveal
+  target, follow-vs-pin selection ownership.
+- `nav_tests` — navigation and input: per-view selection/scroll/follow, tab and mode
+  navigation, wheel dispatch, text selection, width-dependent key navigation.
+- `viewport_tests` (kept, narrowed) — viewport geometry and rendering: reprojection,
+  drawn-slot indices, saved positions across mode switches and resizes, parked-wall
+  selection, and the eleven pane-zoom tests.
+- `detail_tests` — Detail behaviour: unpinned source, pin/live independence, source
+  switching, identity across seeks, detail input/scrollbar geometry, redraw deadlines,
+  state survival, pin clearing, Answer viewports.
+- `live_tests` — live updates and playback: recorded playback reaching every view,
+  projection tracking during playback, detail source under playback, seek clamping,
+  play/seek equivalence.
+
+Test-path changes (37; every other test keeps its path):
+
+- `app::detail_tests` (10): `a_pinned_detail_keeps_its_identity_across_sources_and_seeks`, `an_unpinned_detail_reads_the_session_view_input_last_reached`, `answer_viewports_have_independent_wrap_limits_and_page_heights`, `clock_redraws_only_when_a_running_detail_is_visible`, `detail_input_and_scrollbars_use_the_receiving_panes_geometry`, `detail_state_survives_switching_and_is_discarded_by_close_or_replace`, `pinned_and_live_details_ignore_input_in_another_session_view`, `pinned_running_event_updates_without_animation_or_selection`, `removed_event_and_session_restart_clear_pins`, `switching_the_source_between_views_switches_the_details_mode_and_subject`
+- `app::live_tests` (5): `a_playing_recording_reaches_every_view_and_only_following_walls_advance`, `execution_and_context_views_track_their_own_projections_during_playback`, `playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recording`, `playing_and_seeking_deliver_the_same_projection_to_every_view`, `seeking_keeps_live_selections_and_clamps_dead_ones_in_every_view`
+- `app::nav_tests` (12): `brick_size_and_follow_stay_per_view`, `execution_and_context_panes_navigate_and_pan_independently`, `imported_codex_navigation_and_pin`, `imported_inference_slots_follow_and_pin_by_round`, `session_navigation_uses_the_receiving_pane_width`, `text_selection_invalidates_before_copy_after_view_changes`, `text_selection_stays_in_its_pane_in_both_split_directions`, `text_selection_yields_to_controls_and_shift_drag`, `two_session_panels_navigate_selection_scroll_and_follow_independently`, `two_session_tabs_in_one_panel_navigate_independently`, `wheel_dispatch_at_every_split_cell`, `wheel_ignores_chrome_and_never_retargets_keyboard`
+- `app::view_tests` (10): `a_session_update_reindexes_every_view_without_moving_its_position`, `closing_and_reopening_a_session_tab_leaves_surviving_views_alone`, `closing_the_source_falls_back_and_closing_every_session_view_is_safe`, `each_session_tab_and_pane_owns_a_distinct_session_view`, `follow_views_share_session_selection_until_one_is_pinned`, `restart_completion_and_replacement_have_distinct_reset_rules`, `restarting_the_demo_stream_drops_positions_that_name_the_old_session`, `two_panes_render_different_modes_in_one_frame`, `two_session_tabs_in_one_pane_keep_their_own_modes`, `typing_a_prompt_reveals_the_question_in_the_visible_session_view`
+
+Verification:
+
+- Partition: 81 items before (56 tests + 25 helpers) and 81 after, split across six
+  files; each item appears exactly once and every block equals the original byte for
+  byte modulo the added `pub(super) ` (`r13_verify_tests.py`).
+- `cargo test --lib -- --list`: 282 names; the multiset of test leaf names is identical
+  to the pre-R1 baseline, and the only path differences are the 37 listed above.
+- `cargo check --all-targets` with zero warnings (no unused imports survived the move),
+  `cargo fmt -- --check` clean, strict clippy clean.
+- `cargo test --lib`: one run hit the recorded pre-existing PTY flake
+  (`app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone`);
+  the targeted rerun was green (272 passed / 0 failed / 10 ignored). Not investigated.
+
+Visibility added (test-only code): `pub(super)` on the 21 shared helpers, on
+`struct Inspection` and its 13 fields (tests in other modules read `sel`, `slots`,
+`flow`, `mode`, `follow`), and no production visibility change at all.

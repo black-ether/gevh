@@ -1459,10 +1459,17 @@ mod terminals;
 
 // Test modules live beside this file in `src/app/`; the declarations stay here so
 // every test keeps its `app::<module>` path and access to private `App` internals.
+// `test_support` holds the fixtures several of them share; it is compiled only for tests.
 #[cfg(test)]
 mod close_tests;
 #[cfg(test)]
+mod detail_tests;
+#[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod live_tests;
+#[cfg(test)]
+mod nav_tests;
 #[cfg(test)]
 mod playback_tests;
 #[cfg(test)]
@@ -1471,6 +1478,10 @@ mod question_tests;
 mod shell_identity_tests;
 #[cfg(test)]
 mod shortcut_tests;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod view_tests;
 #[cfg(test)]
 mod viewport_tests;
 
