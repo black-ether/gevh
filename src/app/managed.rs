@@ -320,6 +320,9 @@ mod tests {
     // Attaching a different live recording replaces the model under every view. Anything
     // that names the old recording's slots goes; the display mode, the brick size and
     // Follow are the view's own preferences and stay.
+    //
+    // The binding's shell id is only a label here: the reset is what this test is about,
+    // so no child process is spawned and the test stays independent of PTY launch.
     #[test]
     fn attaching_a_different_recording_drops_positions_that_name_the_old_one() {
         use crate::app::DetailId;
@@ -327,10 +330,10 @@ mod tests {
         use crate::session_view::SavedWall;
         use std::io::Write;
         let mut app = App::new();
-        app.open_prompt_workspace();
-        let (id, root) = ordinary(&mut app);
+        let root = crate::pty::launch_root().unwrap();
+        let shell = ShellId(0);
         let first = recording(&root, "first");
-        app.register(id, "gev", first.clone());
+        app.register(shell, "gev", first.clone());
         until(&mut app, |a| {
             a.managed.as_ref().is_some_and(|m| m.reader.is_some())
         });
@@ -365,7 +368,7 @@ mod tests {
         }
 
         let second = recording(&root, "second");
-        app.register(id, "gev", second);
+        app.register(shell, "gev", second);
 
         let view = app.view();
         assert!(view.in_context, "the replacement changed the display mode");
