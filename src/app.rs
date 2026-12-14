@@ -650,17 +650,7 @@ impl App {
             self.clear_text_selection();
             // Restarting the recording drops every view's inspection position.
             for id in self.views.ids().collect::<Vec<_>>() {
-                let view = self.views.get_mut(id);
-                view.sel = None;
-                view.slots = 0;
-                view.wall_anchor = None;
-                view.other_wall = None;
-                view.reveal_mapped = false;
-                view.flow = Flow::default();
-                view.scroll = 0;
-                view.left = 0;
-                view.context_panned = false;
-                view.follow = false;
+                self.views.get_mut(id).reset_for_replacement(false);
             }
             self.context_drag = None;
             self.hits.blocks.clear();
@@ -915,9 +905,10 @@ impl App {
         self.details.clear();
         self.answers.clear();
         self.detail_scroll_drag = None;
-        // A new clock invalidates every view's inspection position, not just one.
+        // A new clock invalidates every view's inspection position, not just one. A
+        // live stream keeps following; there is no parked recording to preserve.
         for id in self.views.ids().collect::<Vec<_>>() {
-            self.views.get_mut(id).reset_inspection();
+            self.views.get_mut(id).reset_for_replacement(true);
         }
         self.last_tick = Instant::now();
     }
@@ -7635,6 +7626,47 @@ mod viewport_tests {
         let only = demo.view_id(0, None).unwrap();
         assert_eq!(demo.views.get(only).sel, None);
         assert!(demo.views.get(only).follow);
+    }
+
+    // Restarting the stream itself (`r`, or the `s` mode switch) is the same reset as a
+    // recording restart: positions that name the previous session's slots go, while the
+    // display mode and brick size stay. Follow stays on because a live stream should
+    // track the new one.
+    #[test]
+    fn restarting_the_demo_stream_drops_positions_that_name_the_old_session() {
+        let mut app = app_with_events(4);
+        let stale = DetailId::Demo(1);
+        {
+            let view = app.view_mut();
+            view.in_context = true;
+            view.size = Size::Large;
+            view.left = 6;
+            view.context_panned = true;
+            view.other_wall = Some(SavedWall {
+                selected: Some(stale.clone()),
+                anchor: Some((stale.clone(), 2)),
+                scroll: 4,
+                follow: false,
+            });
+            view.wall_anchor = Some((stale, 3));
+            view.reveal_mapped = true;
+        }
+
+        app.restart_session(Mode::Live);
+
+        let view = app.view();
+        assert!(view.in_context, "the restart changed the display mode");
+        assert_eq!(view.size, Size::Large, "the restart changed the brick size");
+        assert_eq!(view.left, 0, "a Context pan survived the restart");
+        assert!(!view.context_panned);
+        assert!(
+            view.other_wall.is_none(),
+            "a saved mode position survived the restart"
+        );
+        assert!(view.wall_anchor.is_none());
+        assert!(!view.reveal_mapped);
+        assert!(view.sel.is_none());
+        assert!(view.follow, "a live stream should follow after a restart");
     }
 
     // The source can disappear under an unpinned Detail. The fallback is the first

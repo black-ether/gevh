@@ -230,13 +230,25 @@ impl SessionView {
         self.ensure_visible(viewport_h);
     }
 
-    /// Drop the inspection position for a new session clock. Geometry stays: the next
-    /// draw refreshes it at the receiving pane's width.
-    pub(crate) fn reset_inspection(&mut self) {
+    /// Drop every position that names a session the view is no longer showing: the
+    /// selection, the saved other-mode position, the reflow anchor, a pending mapped
+    /// reveal, the Context pan and the geometry cache.
+    ///
+    /// Called when the stream is restarted or another recording is attached. The view's
+    /// identity, display mode and brick sizes are presentation preferences and stay, and
+    /// pins live on `App` because they are per Detail, not per view. `follow` is the
+    /// caller's decision: a live stream should keep following, a recording restarts parked.
+    pub(crate) fn reset_for_replacement(&mut self, follow: bool) {
         self.sel = None;
+        self.slots = 0;
         self.scroll = 0;
-        self.follow = true;
-        self.flow.width = 0;
+        self.follow = follow;
+        self.wall_anchor = None;
+        self.other_wall = None;
+        self.reveal_mapped = false;
+        self.left = 0;
+        self.context_panned = false;
+        self.flow = Flow::default();
     }
 }
 

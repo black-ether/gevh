@@ -193,16 +193,13 @@ impl App {
         // recording-local state, keeping layout, modes and Live views.
         self.session_started = false;
         self.clear_text_selection();
+        self.context_drag = None;
         self.arrived = 0;
         {
-            // A new recording resets inspection in every view, keeping their modes.
+            // A new recording drops every view's positions, keeping modes and Follow.
             for id in self.views.ids().collect::<Vec<_>>() {
-                let view = self.views.get_mut(id);
-                view.sel = None;
-                view.slots = 0;
-                view.scroll = 0;
-                view.wall_anchor = None;
-                view.flow = Default::default();
+                let follow = self.views.get(id).follow;
+                self.views.get_mut(id).reset_for_replacement(follow);
             }
         }
         for detail in self.details.values_mut() {
@@ -318,6 +315,73 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    // Attaching a different live recording replaces the model under every view. Anything
+    // that names the old recording's slots goes; the display mode, the brick size and
+    // Follow are the view's own preferences and stay.
+    #[test]
+    fn attaching_a_different_recording_drops_positions_that_name_the_old_one() {
+        use crate::app::DetailId;
+        use crate::layout::Size;
+        use crate::session_view::SavedWall;
+        use std::io::Write;
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let (id, root) = ordinary(&mut app);
+        let first = recording(&root, "first");
+        app.register(id, "gev", first.clone());
+        until(&mut app, |a| {
+            a.managed.as_ref().is_some_and(|m| m.reader.is_some())
+        });
+        // Finish the first recording so its reader releases the binding.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first)
+            .unwrap()
+            .write_all(b"{\"kind\":\"session_end\"}\n")
+            .unwrap();
+        until(&mut app, |a| {
+            a.managed.as_ref().is_some_and(|m| m.reader.is_none())
+        });
+
+        // A Context inspection position and a saved Execution position, both naming the
+        // recording that is about to be detached.
+        let stale = DetailId::Imported("stale-activity".into());
+        {
+            let view = app.view_mut();
+            view.in_context = true;
+            view.size = Size::Large;
+            view.left = 6;
+            view.context_panned = true;
+            view.other_wall = Some(SavedWall {
+                selected: Some(stale.clone()),
+                anchor: Some((stale.clone(), 4)),
+                scroll: 9,
+                follow: false,
+            });
+            view.wall_anchor = Some((stale, 2));
+            view.reveal_mapped = true;
+        }
+
+        let second = recording(&root, "second");
+        app.register(id, "gev", second);
+
+        let view = app.view();
+        assert!(view.in_context, "the replacement changed the display mode");
+        assert_eq!(
+            view.size,
+            Size::Large,
+            "the replacement changed the brick size"
+        );
+        assert_eq!(view.left, 0, "a Context pan survived the replacement");
+        assert!(!view.context_panned);
+        assert!(
+            view.other_wall.is_none(),
+            "a saved mode position survived the replacement"
+        );
+        assert!(view.wall_anchor.is_none());
+        assert!(!view.reveal_mapped);
     }
 
     #[test]
