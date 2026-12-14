@@ -43,7 +43,7 @@
 - L4.0a — Provisionally accepted. Session presentation and inspection state lives per view in `src/session_view.rs`, and rendering and input name the view they act on. [Task](tasks/archive/refactor-session-view-state-1214-2051.md).
 - L4.0b — Accepted (physical acceptance: independent display modes across Session tabs). Each open Session tab owns its view, so two panels or two tabs in one panel render and inspect independently; an unpinned Detail reads the Session view input last reached. [Task](tasks/archive/feat-independent-view-rendering-1214-2158.md).
 - L4.0c — Accepted. Navigation and input respect that ownership across two panels, two tabs in one panel, both modes at once, resizing, zoom, tab close/reopen and Detail routing; a Context pan now becomes the Detail source and the demo prompt reveal targets a Session view that is on display. [Task](tasks/archive/feat-independent-session-input-1214-2253.md).
-- L4.0d — In progress. Shared session updates, recorded playback and Detail linking across independent Session views. [Task](tasks/feat-live-detail-playback-1214-2326.md).
+- L4.0d — Implemented, awaiting evaluation. Shared session updates, recorded playback and Detail linking hold per view: one clock, one projection, a deterministic Detail source with a fallback when it closes, pins that wait through seeks, and restart/seek/replacement reset rules; a resize no longer re-scrolls a parked wall onto its own selection. [Task](tasks/feat-live-detail-playback-1214-2326.md).
 
 ## Trying the Session walls
 
