@@ -1,0 +1,132 @@
+# refactor — R1.2 production module decomposition of `app.rs`
+
+- Agent: Coder S
+- Started: 2026-12-15T00:54:01+08:00 (R1.1, same session) / R1.2 work began 2026-12-15T01:13:00+08:00
+- Completed: _pending_
+- Repository: https://github.com/black-ether/gevh
+- Branch: `r1-app-test-module-relocation` (continues R1.1 from `04b391c`)
+- Baseline: `04b391c` — R1.1 accepted (`src/app.rs` 4,286 lines, 282 tests green)
+
+## Original prompt (verbatim)
+
+> # R1.2 — Production Module Decomposition
+>
+> R1.1 accepted following reported verification and physical launch testing.
+>
+> Continue from `r1-app-test-module-relocation` at `04b391c` or its documentation-only descendant.
+>
+> Read Ether's REPORT.md and consult app-structure.txt as needed. Reuse the behavior-preserving extraction and verification procedure established during R1.1.
+>
+> ## Objective
+>
+> Physically separate stable operational responsibilities from src/app.rs without changing application architecture, state ownership or behavior.
+>
+> ## Extraction sequence
+>
+> 1. Keyboard dispatch → app/input_key.rs.
+> 2. Mouse dispatch and gesture handling → app/input_mouse.rs.
+> 3. Terminal ownership and lifecycle → app/terminals.rs.
+> 4. Layout and appearance persistence → app/persist.rs.
+> 5. Tab operations → app/tabs.rs.
+> 6. Pane operations, splitting and zoom → app/panes.rs.
+>
+> Use separate impl App blocks in child modules, following the existing managed.rs pattern.
+>
+> Reconcile supporting types and method boundaries against the actual source. Ether's proposed destinations are guidance, not rigid requirements.
+>
+> ## Constraints
+>
+> - Preserve all existing App fields and state ownership.
+> - Preserve existing public APIs and re-exports.
+> - Preserve input dispatch order, early returns and event-routing semantics.
+> - Preserve terminal ownership, negotiated input, shell restoration and process lifecycle.
+> - Preserve tab persistence, layout presets and panel zoom.
+> - Widen visibility only where required, using the narrowest appropriate Rust visibility.
+> - Document every necessary visibility change.
+> - Do not introduce traits, services, message buses or new abstraction layers.
+> - Do not reorganize test modules during this round.
+> - Do not change behavior to simplify extraction.
+>
+> Keep shared session projections, session registration, recording ownership, view-to-session binding, application initialization and frame scheduling in their existing ownership structures.
+>
+> Defer Detail and playback extraction to R1.3.
+>
+> ## Commit discipline
+>
+> Commit each coherent extraction separately.
+>
+> After each extraction:
+>
+> - Compare relocated function bodies against the original.
+> - Check formatting and compilation.
+> - Run relevant subsystem tests.
+> - Record necessary non-mechanical changes, if any.
+>
+> Run the complete regression suite, Clippy and release build at the final checkpoint rather than repeating every expensive check after every move.
+>
+> ## Final verification
+>
+> - Compare complete test inventories.
+> - Confirm existing test assertions remain unchanged.
+> - Account for all relocated production functions.
+> - Verify that no implementation logic changed.
+> - Compare the eight established bench --dump configurations against the baseline.
+> - Record binary size and before/after source line counts.
+> - Record pre-existing test failures without reopening unrelated investigations.
+>
+> Update MAP.md and the task record.
+>
+> Push the completed branch and stop at awaiting evaluation.
+>
+> If the work exceeds the available session budget, preserve verified intermediate commits and report the remaining extractions.
+>
+> Do not begin R1.3, L4.1 or new feature development.
+
+## Method
+
+Every extraction is mechanical: each `fn` block is cut from `src/app.rs` with its doc
+comments and inserted verbatim into a new child module as a fresh `impl App { … }` block,
+so the method text keeps its 4-space indentation and is byte-identical to the original.
+Supporting private items (types, consts, free functions) move the same way at column 0.
+`app.rs` gains `mod <name>;`. The only allowed edits to moved text are `pub(super) `
+prefixes, recorded below.
+
+Verification per step (`python r12_verify.py`, kept in the session scratch dir):
+1. every moved method/item body is byte-identical to `HEAD:src/app.rs` modulo the
+   `pub(super) ` prefix;
+2. no moved signature remains in `src/app.rs`;
+3. `cargo check --all-targets`, `cargo fmt -- --check`, `cargo clippy -D warnings`;
+4. `cargo test --lib` (the full unit suite — cheap here, and it covers every subsystem).
+
+## Plan
+
+1. `app/input_key.rs` ← `handle_key`, `handle_settings_key`.
+2. `app/input_mouse.rs` ← `handle_mouse`, `child_gesture`, `send_mouse`,
+   `scroll_session_wheel`, `pan_horizontal`, `drag_context`, `session_input_geometry`,
+   `Drag`, `ContextDrag`, `grabs`, `drag_axis`. (`TimelineDrag` stays: `timeline_preview`
+   and `next_wakeup` read it, and it belongs to the deferred playback cluster.)
+3. `app/terminals.rs` ← shell lifecycle and query methods + `MissingShell`.
+4. `app/persist.rs` ← layout/appearance persistence, `TabSlot`, `PendingTabs`, `PaneTabs`,
+   `TERMINAL_TOKEN`, `SHELL_SEPARATOR`, `escape_shell`, `unescape_shell`,
+   `parse_pane_tabs`, `parse_tab_strip`.
+5. `app/tabs.rs` ← tab operations, pane-kind accessors, tab close.
+6. `app/panes.rs` ← split, close, zoom, nudge, `open_prompt_workspace`,
+   `invalidate_pane_geometry`.
+
+Left in `app.rs` by design: the `App` struct and its fields, `new`/`from_session`/
+`load_recording`/`workspace`, `snapshot`, `tick`/`next_wakeup`, the wall/view cluster
+(`sync_wall`, `toggle_wall*`, `refresh_view_geometry`), playback transport, Detail/Answer/
+prompt/selection clusters, `pane::Kind`, `HitRects`, `Mode`, `Glyphs`, `SettingsPage`,
+`ShellId`, `ShellMenu`, `CustomShell`, `TimelineDrag`, `BottomField`, `open_snapshot`.
+
+## Log
+
+### Step 1 — `app/input_key.rs`
+
+- Moved: `handle_key` (468 lines), `handle_settings_key` (68 lines). `app.rs` 4,286 →
+  3,750 lines; `input_key.rs` 541 lines.
+- Visibility: none. `handle_key` was already `pub`; `handle_settings_key` is called only
+  from `handle_key`, which lands in the same file.
+- Verification: bodies byte-identical; `cargo check --all-targets`, `cargo fmt -- --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test --lib` (272 passed, 0 failed,
+  10 ignored).
