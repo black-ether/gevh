@@ -54,7 +54,7 @@ finally:
 
 ### Physical wheel diagnostics (opt-in)
 
-The `gevh` binary writes one JSON line per vertical wheel event when `GEVH_WHEEL_LOG` names a file. Nothing is drawn on screen, the shell is unchanged, and no keyboard input, conversation text or environment values are recorded. Each line carries the sequence number and timestamps, direction, the raw Crossterm cell, the outer terminal size and pixel size, the last drawn frame, keyboard focus and every pane body, the resolved pane and content rectangles, the pane-relative cell, the child's PTY and emulator sizes, its mouse tracking mode and encoding, the routing policy, the exact bytes written to the child, and the host scroll offset before and after. The first line describes the frame and panes at that moment.
+The `gevh` binary writes one JSON line per vertical wheel event when `GEVH_WHEEL_LOG` names a file. Nothing is drawn on screen, the shell is unchanged, and no keyboard input, conversation text or environment values are recorded. Each line carries the sequence number and timestamps, direction, the raw Crossterm cell, the outer terminal size and pixel size, the last drawn frame, keyboard focus and every pane body, the resolved pane and content rectangles, the pane-relative cell, the child's PTY and emulator sizes, its mouse tracking mode and encoding, the routing policy, the exact bytes written to the child, and the host scroll offset before and after. For the workspace's own panes it also records the target pane's scroll offset, maximum and follow/live state before and after routing, so a log shows the effect and not only the dispatch. The first line describes the frame and panes at that moment.
 
 ```
 $env:GEVH_WHEEL_LOG = "$env:TEMP\gevh-wheel-1.jsonl"

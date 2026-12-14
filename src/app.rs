@@ -2594,13 +2594,52 @@ impl App {
             viewport_h,
             self.layout.focus(),
         );
+        let before = self
+            .pending_wheel
+            .as_ref()
+            .and_then(|pending| pending.target())
+            .and_then(|(pane, kind, _)| self.wheel_view(pane, kind));
         self.route_mouse(m, viewport_h);
-        if let Some(pending) = self.pending_wheel.take() {
+        if let Some(mut pending) = self.pending_wheel.take() {
+            let after = pending
+                .target()
+                .and_then(|(pane, kind, _)| self.wheel_view(pane, kind));
+            pending.set_view(before, after);
             let trace = pending
                 .shell()
                 .and_then(|shell| self.shells.get(&shell))
                 .and_then(|tab| tab.last_mouse.as_ref());
             crate::wheel_diag::emit(&pending, trace);
+        }
+    }
+
+    /// The target pane's own scroll state, so a wheel log can show the effect, not just the
+    /// dispatch: (scroll, max, follow). Shells report through `MouseTrace` instead.
+    fn wheel_view(&self, pane: crate::bsp::PaneId, kind: pane::Kind) -> Option<(u16, u16, bool)> {
+        match kind {
+            pane::Kind::Wall | pane::Kind::SessionTab(_) => {
+                let height = self
+                    .hits
+                    .bodies
+                    .iter()
+                    .find(|(id, _, _)| *id == pane)
+                    .map_or(1, |(_, _, rect)| rect.height);
+                Some((
+                    self.scroll.min(usize::from(u16::MAX)) as u16,
+                    self.max_scroll(self.wall_window_h(height))
+                        .min(usize::from(u16::MAX)) as u16,
+                    self.follow,
+                ))
+            }
+            pane::Kind::Detail => self
+                .details
+                .get(&pane)
+                .map(|view| (view.viewport.scroll, view.viewport.max_scroll, view.live)),
+            pane::Kind::Answer => self
+                .answers
+                .get(&pane)
+                .map(|view| (view.scroll, view.max_scroll, false)),
+            _ => None,
         }
     }
 

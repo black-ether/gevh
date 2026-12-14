@@ -73,6 +73,8 @@ pub(crate) struct Pending {
     target: Option<(PaneId, Kind, Rect)>,
     content: Option<Rect>,
     dispatched: bool,
+    view_before: Option<(u16, u16, bool)>,
+    view_after: Option<(u16, u16, bool)>,
 }
 
 impl Pending {
@@ -81,6 +83,20 @@ impl Pending {
             Some((_, Kind::Shell(shell), _)) => Some(shell),
             _ => None,
         }
+    }
+
+    pub(crate) fn target(&self) -> Option<(PaneId, Kind, Rect)> {
+        self.target
+    }
+
+    /// The pane's own viewport before and after routing: (scroll, max, follow).
+    pub(crate) fn set_view(
+        &mut self,
+        before: Option<(u16, u16, bool)>,
+        after: Option<(u16, u16, bool)>,
+    ) {
+        self.view_before = before;
+        self.view_after = after;
     }
 }
 
@@ -153,6 +169,8 @@ fn build(
         target,
         content,
         dispatched: false,
+        view_before: None,
+        view_after: None,
     })
 }
 
@@ -256,6 +274,13 @@ pub(crate) fn emit(pending: &Pending, trace: Option<&MouseTrace>) {
         ),
         _ => "null".to_string(),
     };
+    let view = match (pending.view_before, pending.view_after) {
+        (Some(before), Some(after)) => format!(
+            "{{\"before\":[{},{},{}],\"after\":[{},{},{}]}}",
+            before.0, before.1, before.2, after.0, after.1, after.2
+        ),
+        _ => "null".to_string(),
+    };
     let (pty, screen, history, offset, modes, policy, report) = match trace {
         Some(trace) => (
             format!("[{},{}]", trace.pty.0, trace.pty.1),
@@ -278,17 +303,24 @@ pub(crate) fn emit(pending: &Pending, trace: Option<&MouseTrace>) {
             "null".to_string(),
             "null".to_string(),
             "null".to_string(),
-            if pending.dispatched {
-                "none".to_string()
-            } else {
+            if !pending.dispatched {
                 "not-dispatched".to_string()
+            } else {
+                match pending.target.map(|(_, kind, _)| kind) {
+                    Some(Kind::Wall | Kind::SessionTab(_)) => "session-wall".to_string(),
+                    Some(Kind::Detail) => "detail-viewport".to_string(),
+                    Some(Kind::Answer) => "answer-viewport".to_string(),
+                    Some(Kind::System) => "ignored-system".to_string(),
+                    Some(Kind::Shell(_)) => "shell-no-trace".to_string(),
+                    None => "no-pane".to_string(),
+                }
             },
             "null".to_string(),
         ),
     };
     let _ = writeln!(
         sink.file,
-        "{{\"kind\":\"wheel\",\"seq\":{},\"unix_ms\":{},\"elapsed_ms\":{},\"dir\":\"{}\",\"mods\":\"{}\",\"raw\":[{},{}],\"term\":{},\"pixels\":{},\"frame\":{},\"viewport_h\":{},\"target\":{},\"content\":{},\"relative\":{},\"pty\":{},\"screen\":{},\"history\":{},\"host\":{},\"modes\":{},\"policy\":\"{}\",\"report\":{}}}",
+        "{{\"kind\":\"wheel\",\"seq\":{},\"unix_ms\":{},\"elapsed_ms\":{},\"dir\":\"{}\",\"mods\":\"{}\",\"raw\":[{},{}],\"term\":{},\"pixels\":{},\"frame\":{},\"viewport_h\":{},\"target\":{},\"content\":{},\"relative\":{},\"pty\":{},\"screen\":{},\"history\":{},\"host\":{},\"modes\":{},\"policy\":\"{}\",\"report\":{},\"view\":{}}}",
         pending.seq,
         pending.unix_ms,
         pending.elapsed_ms,
@@ -309,7 +341,8 @@ pub(crate) fn emit(pending: &Pending, trace: Option<&MouseTrace>) {
         offset,
         modes,
         policy,
-        report
+        report,
+        view
     );
     let _ = sink.file.flush();
 }
