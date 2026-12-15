@@ -319,14 +319,8 @@ impl App {
             .panel
             .map(|p| (p.width.saturating_sub(1), p.height))
             .unwrap_or((79, 24));
-        if !self.ws.discovery_enabled() {
-            return crate::pty::PtyTab::spawn_command(
-                cols,
-                rows,
-                shell,
-                portable_pty::CommandBuilder::new(shell),
-            );
-        }
+        // Every user-spawned shell gets its own private recording root; the
+        // per-root `recording_root` on the terminal is the only discovery gate.
         crate::pty::PtyTab::spawn(cols, rows, shell)
     }
 

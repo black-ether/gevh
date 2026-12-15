@@ -38,8 +38,8 @@ fn session_ids_are_monotonic_and_never_reused() {
     let second = workspace.install(SessionSource::Demo(DemoSession::new(Mode::Live)));
     assert_eq!(first.value(), 0);
     assert_eq!(second.value(), 1);
-    // L4.1a keeps one current session: installing replaced the record, but the
-    // identity of the replacement is fresh.
+    // Session identities stay monotonic; a second demo retires the first
+    // demo placeholder rather than reusing its identity.
     assert_eq!(workspace.len(), 1);
     assert_ne!(first, second);
 }
@@ -258,11 +258,11 @@ fn the_record_is_the_only_owner_of_session_resources() {
     let snapshot = app.snapshot().expect("a recording installs its snapshot");
     assert!(std::ptr::eq(
         snapshot,
-        app.ws.current().installed_snapshot().unwrap()
+        app.ws.default_session().installed_snapshot().unwrap()
     ));
     assert!(std::ptr::eq(
         app.playback().unwrap(),
-        app.ws.current().playback().unwrap()
+        app.ws.default_session().playback().unwrap()
     ));
 
     // A second view reads the same record and projection; it owns neither.
@@ -271,7 +271,7 @@ fn the_record_is_the_only_owner_of_session_resources() {
     assert_eq!(app.session_count(), 1);
     assert!(std::ptr::eq(
         app.snapshot().unwrap(),
-        app.ws.current().installed_snapshot().unwrap()
+        app.ws.default_session().installed_snapshot().unwrap()
     ));
     for id in app.win.views.ids().collect::<Vec<_>>() {
         assert_eq!(
@@ -332,13 +332,13 @@ fn registering_a_second_recording_retains_the_first_session() {
         "the retained record keeps its own snapshot"
     );
     wait(&mut app);
-    let monitored = app.ws.get(app.current_session_id()).unwrap();
+    let current = app.ws.get(app.current_session_id()).unwrap();
     assert_eq!(
-        monitored
+        current
             .snapshot()
             .and_then(|snapshot| snapshot.session_id.as_deref()),
         Some("second"),
-        "the monitored record holds the newer recording"
+        "the new record holds the newer recording"
     );
 
     drop(app);

@@ -1,15 +1,13 @@
 //! Managed session launch, attachment registration and live polling.
 //!
-//! `launch_gev` starts a managed shell with a waiting live binding, discovery
-//! delegates to `Workspace`'s scan/policy stages, and `register` hands a
-//! selected recording to `Workspace::register_live` before binding retired
-//! placeholder views. The live binding itself lives on `SessionRecord`; the
-//! workspace can poll every live reader, but L4.2 still has to decouple entry,
-//! discovery/wakeup and waiting-launch association from the single monitored
-//! session and the single-reader guard.
+//! `launch_gev` starts a managed shell with a waiting live binding (the
+//! single-managed-launch restriction stays until L4.2b), discovery delegates to
+//! `Workspace`'s per-root scan and register-all policy, and `register` hands
+//! each candidate to `Workspace::register_live` before binding retired
+//! placeholder views. Polling runs every live reader and discovery runs
+//! independently of the default inspection session and its snapshots.
 
-use super::discovery::Selection;
-use super::workspace::{Lifecycle, LiveBinding, RegisterOutcome};
+use super::workspace::{LiveBinding, RegisterOutcome};
 use super::{pane, App, ShellId};
 use crate::{bsp::Dir, pty::PtyTab};
 use portable_pty::CommandBuilder;
@@ -49,80 +47,84 @@ impl App {
         let shell = self.insert_shell(tab, pane);
         self.set_kind_in(pane, pane::Kind::Shell(shell));
         self.win.layout.set_focus(pane);
-        // The session being monitored is the one the record already owns; the
-        // launch only replaces its source with a waiting live binding.
+        // The waiting session is the one the record already owns; the launch
+        // only replaces its source with a waiting live binding.
         self.ws
-            .current_mut()
+            .default_session_mut()
             .begin_live(LiveBinding::waiting(shell, "gev"));
-        self.ws.set_discovery_enabled(true);
         Ok(())
     }
 
-    // The PTY event loop already wakes for shell output. Scanning, selection
-    // policy and registration live in the workspace; this method preserves
-    // today's single-winner/ambiguity behavior for tests.
-    fn discover(&mut self) -> io::Result<Option<(ShellId, PathBuf)>> {
-        let scan = self.ws.scan_discovery()?;
-        match super::discovery::policy(scan) {
-            Selection::None => Ok(None),
-            Selection::Register(shell, path) => Ok(Some((shell, path))),
-            Selection::Error(message) => Err(io::Error::other(message)),
-        }
+    fn discover(&mut self) -> super::discovery::Selection {
+        let scan = self.ws.scan_discovery();
+        super::discovery::policy(scan)
     }
 
     fn scan(&mut self) -> bool {
-        if !self.ws.discovery_scan_due(Instant::now()) {
+        let now = Instant::now();
+        if !self.ws.discovery_scan_due(now) {
             return false;
         }
-        match self.discover() {
-            Ok(None) => false,
-            Ok(Some((shell, path))) => {
-                self.register(shell, "gev", path);
-                true
-            }
-            Err(error) => {
-                let message = format!("Recording error · {error}");
-                if let Some(live) = self.ws.monitored_mut().and_then(|record| record.live_mut()) {
-                    if live.status == message {
-                        return false;
-                    }
-                    live.status = message;
-                    live.state = Lifecycle::Disconnected;
-                } else if !self.ws.record_discovery_error(message) {
-                    return false;
-                }
-                true
+        let selection = self.discover();
+        let mut changed = false;
+        for shell in selection.scanned {
+            if !self.ws.pending_retry_for_shell(shell) {
+                changed |= self.ws.clear_discovery_error(shell);
             }
         }
+        for (shell, message) in selection.errors {
+            changed |= self.ws.record_root_error(shell, message);
+        }
+        for (shell, path) in selection.candidates {
+            if !self.ws.candidate_retry_ready(shell, &path, now) {
+                continue;
+            }
+            if self.ws.is_removed_recording(&path) {
+                self.ws.mark_candidate_processed(shell, &path);
+                let _ = self.ws.clear_discovery_error(shell);
+                continue;
+            }
+            match self.register(shell, "gev", path.clone()) {
+                RegisterOutcome::Registered { .. } => {
+                    self.ws.mark_candidate_processed(shell, &path);
+                    let _ = self.ws.clear_discovery_error(shell);
+                    changed = true;
+                }
+                RegisterOutcome::Duplicate => {
+                    self.ws.mark_candidate_processed(shell, &path);
+                    changed |= self.ws.clear_discovery_error(shell);
+                }
+                RegisterOutcome::Failed { message } => {
+                    // The candidate stays unseen and retries after the cooldown.
+                    self.ws.registration_failed(shell, &path, now);
+                    changed |= self.ws.record_root_error(shell, message);
+                }
+            }
+        }
+        changed
     }
 
-    pub(super) fn register(&mut self, shell: ShellId, harness: &'static str, path: PathBuf) {
-        let (id, placeholders) = match self.ws.register_live(shell, harness, path) {
-            RegisterOutcome::Registered { id, placeholders } => (id, placeholders),
-            RegisterOutcome::Duplicate | RegisterOutcome::Busy => return,
-        };
-        // Demo and waiting pre-recording placeholders auto-bind to the first
-        // real session. Views bound to retained real sessions stay put, and
-        // their Detail pins survive.
-        self.adopt_placeholders(&placeholders, id);
-        self.sync_session(id);
+    pub(super) fn register(
+        &mut self,
+        shell: ShellId,
+        harness: &'static str,
+        path: PathBuf,
+    ) -> RegisterOutcome {
+        let outcome = self.ws.register_live(shell, harness, path);
+        match outcome {
+            RegisterOutcome::Registered { id, placeholders } => {
+                // Demo and the matching waiting-launch placeholder auto-bind to
+                // the first real session. Views bound to retained real sessions
+                // stay put, and their Detail pins survive.
+                self.adopt_placeholders(&placeholders, id);
+                self.sync_session(id);
+                RegisterOutcome::Registered { id, placeholders }
+            }
+            other => other,
+        }
     }
 
     pub(super) fn poll_managed(&mut self) -> bool {
-        let live = self
-            .ws
-            .monitored()
-            .and_then(|record| record.live())
-            .map(|live| live.reader.is_none());
-        let Some(reader_none) = live else {
-            let free = self.ws.monitored().is_none_or(|record| {
-                record.installed_snapshot().is_none() && record.playback().is_none()
-            });
-            return free && self.scan();
-        };
-        if reader_none {
-            return self.scan();
-        }
         let polls = self.ws.poll_live_readers();
         let mut changed = false;
         for (session, polled) in polls {
@@ -131,13 +133,14 @@ impl App {
             }
             changed |= polled.changed;
         }
-        changed
+        changed | self.scan()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::workspace::Lifecycle;
     use crate::session::gev;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::{thread, time::Duration};
@@ -467,7 +470,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         file.write_all(b"}\n").unwrap();
         until(&mut app, |a| a.live().unwrap().state == Lifecycle::Ended);
         assert!(!app.ws.shells.get_mut(&id).unwrap().exited());
-        assert!(app.discover().unwrap().is_none());
+        assert!(app.discover().candidates.is_empty());
         assert_eq!(app.snapshot().unwrap().records.len(), 2);
         recording(&root, "second");
         until(&mut app, |a| {
@@ -492,10 +495,12 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             for i in 0..count {
                 recording(&root, &i.to_string());
             }
-            let _ = app.discover();
+            for (shell, path) in app.discover().candidates {
+                app.ws.mark_candidate_processed(shell, &path);
+            }
             let start = Instant::now();
             for _ in 0..2000 {
-                assert!(app.discover().unwrap().is_none());
+                assert!(app.discover().candidates.is_empty());
             }
             eprintln!("{count} seen, {:?} per scan", start.elapsed() / 2000);
         }
@@ -520,34 +525,32 @@ with open(sys.argv[1],'wb',buffering=0) as out:
     }
 
     #[test]
-    fn competing_panes() {
+    fn competing_panes_register_every_recording() {
         let mut app = App::new();
-        let (id, a) = ordinary(&mut app);
-        let (_, b) = ordinary(&mut app);
+        let (first_shell, a) = ordinary(&mut app);
+        let (second_shell, b) = ordinary(&mut app);
         recording(&a, "a");
         recording(&b, "b");
-        app.tick();
-        assert!(app
-            .ws
-            .discovery_error()
-            .is_some_and(|error| error.contains("ambiguous")));
-        assert!(app.live().is_none());
-        assert!(app.discover().unwrap().is_none());
+        until(&mut app, |app| app.session_count() == 2);
+        assert!(app.ws.discovery_error().is_none());
+        let entries = app.ws.session_entries();
+        assert_eq!(entries.len(), 2);
+        let shells: Vec<ShellId> = entries
+            .iter()
+            .filter_map(|entry| app.ws.get(entry.id).and_then(|r| r.live()).map(|l| l.shell))
+            .collect();
+        assert!(shells.contains(&first_shell) && shells.contains(&second_shell));
+        assert_eq!(app.live_reader_count(), 2);
+
+        // Two candidates in one root in the same pass both register as well.
         recording(&a, "one");
         recording(&a, "two");
-        assert!(app.discover().is_err());
-        recording(&a, "active");
-        until(&mut app, |a| {
-            a.snapshot().is_some_and(|s| s.records.len() == 1)
-        });
-        recording(&b, "other");
-        thread::sleep(Duration::from_millis(350));
-        app.tick();
-        assert_eq!(app.live().unwrap().shell, id);
-        assert_eq!(
-            app.snapshot().unwrap().session_id.as_deref(),
-            Some("active")
-        );
+        until(&mut app, |app| app.session_count() == 4);
+        assert!(app.ws.discovery_error().is_none());
+        assert_eq!(app.live_reader_count(), 4);
+        drop(app);
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //!
 //! Registered sessions are enumerated by identity, harness and lifecycle
 //! status. Choosing one binds a Session tab (its view) to that session without
-//! changing the monitored session; `x` explicitly removes a retained record
-//! without touching terminals or resolving references to another session.
+//! changing the default inspection target or active monitoring; `x` explicitly
+//! removes a retained record without touching terminals or resolving references
+//! to another session.
 
 use super::workspace::SessionEntry;
 use super::*;

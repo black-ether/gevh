@@ -6,10 +6,29 @@
   - H1.3 — Provisionally accepted. Built-in and saved layouts share a reset path, pane closure clears invalid input targets through the same cleanup, and tab closure detaches the closed tab before releasing an unselected shell. Ownership stays in `App` because these operations already coordinate tab and input state there.
 - H3 — Accepted. Both binaries use the package library in `src/lib.rs`. Shared inline tests run once in the library, and entry-point responsibilities stay in the binaries.
 - H4 — Accepted. Detail tabs follow shared Session selection or pin a live event by ID. Detail and Answer scroll independently per pane, and Session navigation uses the receiving pane’s tile geometry. Independent Session scroll positions are deferred.
-- H5 — Layout parsing and validation.
-- H6 — Modal input routing and tab enumeration.
-- H7 — Dead code, minor duplication and documentation cleanup.
-- H2 — Benchmark correctness, deferred until structural consolidation is complete. Preserve the synthetic rendering benchmark and visual fixtures in the meantime.
+## Current
+- L4.2a — Concurrent discovery and monitoring.
+
+## Next
+- L4.2b — Independent session lifecycle.
+- L4.3 — Multi-session interface.
+- L5 — Live Codex integration.
+
+## Future
+- Additional harness integrations.
+- Persistent workspace server.
+- Multiple windows.
+- Native gev integration.
+- Terminal recording and workspace-aware context.
+
+## Deferred maintenance
+- Cross-platform PTY reliability.
+- PTY launch-directory collisions.
+- Benchmark correctness.
+- Layout/workspace restoration semantics.
+
+## Completed
+See tasks/archive/ for implementation and acceptance records.
 
 # Feature development
 
@@ -53,6 +72,7 @@
 - L4.1d.1 — Implemented, awaiting evaluation. Terminal resources (`shells`, `missing_shells`, and the monotonic `next_shell_id` allocator) moved from `App` into `Workspace` (`src/app/workspace.rs`); workspace terminal entries contain no pane, tab, session or view identity. `PtyTab.owner` and `MissingShell.owner` are removed; explicit `TabKind::Shell(ShellId)` strip references are the sole placement authority, with debug/placement checks and `open_tab_for_kind` refusing implicit mirroring, while the test-only explicit-sharing model keeps its lifecycle without an owner field. `pending_shells` stays window-local; creation, input, rendering, polling, cleanup and persistence callers use workspace terminal ownership, preserving validated restores, monotonic `ShellId`s, live binding association, pane/layout termination behavior and all eight `bench --dump` outputs. [Task, ownership and evidence](tasks/refactor-workspace-terminal-ownership-1215-1456.md).
 - L4.1d.2 — Implemented, awaiting evaluation. Terminal lifetime is split into detach (remove the explicit `TabKind::Shell` tab), attach (add one in the focused pane) and terminate (remove the workspace resource) without a second detached collection: detached status is derived from absent strip placement, so closing a panel or applying a layout/preset retains displaced processes while closing a Terminal tab still terminates. Attaching preserves `ShellId`, process, emulator state, dimensions and scrollback; detached terminals keep processing PTY output and managed monitoring, exited output remains until dismissed, and application exit terminates all workspace-owned processes. The tab menu lists detached terminals by identity/title/status with attach, terminate/dismiss and explicit detach rows; the header shows the detached count and quit confirms detached running terminals. Saved slots still spawn fresh processes, invalid restores leave resources unchanged, and all eight `bench --dump` outputs are unchanged. [Task and evidence](tasks/feat-terminal-detachment-recovery-1215-1543.md).
 - L4.1e — Implemented, awaiting evaluation. Session registration is non-destructive: real `SessionRecord`s are retained across sequential, completed and disconnected lifecycles with their snapshots and projections, new recordings receive fresh `SessionId`s, canonical recording paths deduplicate, demo/waiting placeholders retire on the first real session, existing real-session views and Detail pins stay bound, and closing views/terminals or removing a session never erases retained history. A `monitored` session is distinct from per-view inspection; one live reader remains concentrated in `Workspace::register_live` (canonical dedupe, busy guard, debug assert, `live_reader_count`). Discovery coordination (`Discovery`, scan/policy/register stages) moved into `Workspace`, `poll_live_readers` iterates live records, and pane-level imported/read-only operations resolve through the pane's SessionId. The tab menu gains a minimal session picker (`s Sessions (N)`) listing identity/harness/lifecycle, binding a Session tab with per-view reset, and explicit removal without terminating terminals; removed view/pin references render unavailable without cross-session fallback. 11 focused retention tests added; all-target tests, strict Clippy, fmt, release build pass and all eight `bench --dump` hashes match L4.1d.2; default frames unchanged, picker/unavailable states are the intentional rendering changes. [Task, ownership and evidence](tasks/feat-session-retention-discovery-1215-1648.md).
+- L4.2a — Implemented, awaiting evaluation. Ordinary terminal discovery scans every eligible recording root independently and registers every valid distinct recording concurrently (canonical dedupe, per-root errors, post-success seen marking, 500 ms candidate retry cooldown, removed-path suppression, trusted-root boundaries unchanged). Every live session owns its own reader, snapshot, projection and lifecycle state; polling and 50 ms wakeups run for all readers regardless of the default inspection target, playback or open views, and detached terminals stay monitored. `default_session`, active multi-reader monitoring and the single `playback_session` transport are distinct; new registrations do not steal existing real-view bindings, pins, focus or playback, new inspection views follow the focused Session binding else the default, and removing the default promotes the newest remaining record or a fresh demo. Explicit managed launches remain single-launch and ordinary discovery preserves unrelated waiting records. 12 focused monitoring tests added (plus concurrent registration/rename updates); all-target tests, strict Clippy, fmt, release build pass and all eight `bench --dump` hashes match the L4.1a baseline. [Task, measurements and evidence](tasks/archive/feat-l4-2a-concurrent-monitoring-1215-2148.md).
 - Outstanding (maintenance) — PTY launch-directory collision: two shells spawned in one clock tick collide on `gevh-<pid>-<nanos>` and the second launch fails with `AlreadyExists`. Two full-suite test failures in L4.0e traced to PTY launches rather than Session views; `split_focused` also hides a `spawn_shell` error by showing Detail. Pre-existing, not investigated. [Record](tasks/fix-pty-launch-collision-1215-0018.md).
 - Outstanding (verification) — five opt-in tests still need prerequisites this host lacks: three private-rollout cases need `GEVH_REFERENCE`, and both `installed_gev` cases need an installed gev whose editor extension is registered with environment inheritance. [Prerequisites and results](tasks/archive/evl-l4-0e-acceptance-1215-0005.md#opt-in-tests).
 

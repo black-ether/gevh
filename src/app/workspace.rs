@@ -14,9 +14,10 @@
 //! collection exists. The test-only explicit sharing set is lifecycle state for
 //! that sharing model, not a detached-terminal registry. Registered sessions are
 //! retained: completed and disconnected records keep their snapshots and
-//! projections until explicitly removed, `monitored` names the one session being
-//! followed (distinct from per-view inspection), and demo/waiting placeholders
-//! are retired when the first real session installs.
+//! projections until explicitly removed. `default_session` names the default
+//! inspection target (distinct from per-view inspection), while active
+//! monitoring covers every live record with a reader. Demo and waiting
+//! placeholders retire only for the launch they belong to.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -69,22 +70,30 @@ pub(crate) struct MissingShell {
     pub(crate) error: String,
 }
 
-/// Workspace-wide discovery coordination: throttle, last error and whether new
-/// terminals receive private discovery roots. `discovery::scan` gathers
-/// candidates, `discovery::policy` selects at most one winner, and
-/// [`Workspace::register_live`] registers it.
+const REGISTRATION_RETRY: Duration = Duration::from_millis(500);
+
+/// Workspace-wide discovery coordination: throttle, per-root errors and
+/// recoverable candidate retry cooldown. `discovery::scan` gathers candidates
+/// and root-local errors, `discovery::policy` offers every candidate, and
+/// [`Workspace::register_live`] registers each one.
 pub(crate) struct Discovery {
     next_scan: Instant,
-    pub(crate) error: Option<String>,
-    enabled: bool,
+    /// Last error per originating root. One root's error never hides another.
+    errors: BTreeMap<ShellId, String>,
+    /// Earliest retry for a candidate whose registration failed recoverably.
+    retry: BTreeMap<(ShellId, PathBuf), Instant>,
+    #[cfg(test)]
+    injected_failures: BTreeMap<PathBuf, usize>,
 }
 
 impl Discovery {
     fn new() -> Self {
         Self {
             next_scan: Instant::now(),
-            error: None,
-            enabled: false,
+            errors: BTreeMap::new(),
+            retry: BTreeMap::new(),
+            #[cfg(test)]
+            injected_failures: BTreeMap::new(),
         }
     }
 }
@@ -94,7 +103,8 @@ pub(crate) struct SessionEntry {
     pub(crate) id: SessionId,
     pub(crate) harness: String,
     pub(crate) status: &'static str,
-    pub(crate) monitored: bool,
+    /// Whether this is the default inspection target.
+    pub(crate) default: bool,
 }
 
 /// What registering a recording did.
@@ -103,18 +113,35 @@ pub(crate) enum RegisterOutcome {
         id: SessionId,
         placeholders: Vec<SessionId>,
     },
+    /// The canonical recording path already has a session record.
     Duplicate,
-    Busy,
+    /// Registration failed before inserting a record; the candidate stays
+    /// retryable under the discovery cooldown.
+    Failed { message: String },
 }
 
-/// The session registry, the monitored session and workspace terminal resources.
+/// Which waiting placeholder a real insertion may retire.
+enum WaitingRetirement {
+    MatchingShell(ShellId),
+    All,
+}
+
+/// The session registry, the default inspection target and workspace terminal
+/// resources.
 pub(crate) struct Workspace {
     sessions: Sessions,
-    /// The session currently being monitored (the most recently installed or
-    /// registered real session). Inspection selection lives on Session views and
-    /// never moves this pointer.
-    monitored: Option<SessionId>,
-    /// Discovery throttle, last error and root-generation policy.
+    /// The default inspection target for new inspection views and Detail
+    /// fallbacks. Distinct from active monitoring, which covers every live
+    /// record with a reader. New descriptors update it; existing views, pins,
+    /// focus and playback transport are not stolen.
+    default_session: Option<SessionId>,
+    /// The one recorded session whose playback transport is active. Installing
+    /// a recording selects it; registering a live session never redirects it.
+    playback_session: Option<SessionId>,
+    /// Canonical paths of explicitly removed recordings. Discovery never
+    /// resurrects them automatically.
+    removed_recordings: BTreeSet<PathBuf>,
+    /// Discovery throttle, per-root errors and registration retry cooldown.
     discovery: Discovery,
     /// Terminal processes, keyed by monotonically assigned, workspace-local
     /// [`ShellId`]. Key order is creation order.
@@ -133,7 +160,9 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             sessions: Sessions::default(),
-            monitored: None,
+            default_session: None,
+            playback_session: None,
+            removed_recordings: BTreeSet::new(),
             discovery: Discovery::new(),
             shells: BTreeMap::new(),
             missing_shells: BTreeMap::new(),
@@ -191,18 +220,20 @@ impl Workspace {
     }
 
     /// Remove a terminal process or failure placeholder and forget its sharing
-    /// class.
+    /// class and any discovery error/retry attached to its root.
     pub(crate) fn remove_terminal(&mut self, id: ShellId) {
         self.shells.remove(&id);
         self.missing_shells.remove(&id);
         self.shared.remove(&id);
+        self.discovery.errors.remove(&id);
+        self.discovery.retry.retain(|(shell, _), _| *shell != id);
     }
 
-    /// Install a source and make it the monitored session. Real records are
-    /// retained; installing any source retires the demo placeholder (and a
-    /// waiting pre-recording placeholder for a real source).
+    /// Install a source and make it the default inspection target. Real records
+    /// are retained; installing any source retires the demo placeholder and,
+    /// when replacing explicitly, waiting placeholders.
     pub(crate) fn install(&mut self, source: SessionSource) -> SessionId {
-        self.insert_session(source, None).0
+        self.insert_session(source, None, WaitingRetirement::All).0
     }
 
     /// Install a source and report the placeholder records it retired so the
@@ -212,40 +243,56 @@ impl Workspace {
         &mut self,
         source: SessionSource,
     ) -> (SessionId, Vec<SessionId>) {
-        self.insert_session(source, None)
+        self.insert_session(source, None, WaitingRetirement::All)
     }
 
     fn insert_session(
         &mut self,
         source: SessionSource,
         recording_key: Option<PathBuf>,
+        retire_waiting: WaitingRetirement,
     ) -> (SessionId, Vec<SessionId>) {
         let real = !matches!(source, SessionSource::Demo(_));
+        let has_playback = matches!(source, SessionSource::Recorded(_));
         let placeholders: Vec<SessionId> = self
             .sessions
             .records
             .iter()
-            .filter(|(_, record)| record.is_demo() || (real && record.is_waiting_placeholder()))
+            .filter(|(_, record)| {
+                record.is_demo()
+                    || (real
+                        && match retire_waiting {
+                            WaitingRetirement::All => record.is_waiting_placeholder(),
+                            WaitingRetirement::MatchingShell(shell) => {
+                                record.is_waiting_placeholder()
+                                    && record.live().is_some_and(|live| live.shell == shell)
+                            }
+                        })
+            })
             .map(|(id, _)| *id)
             .collect();
-        let enabled = matches!(source, SessionSource::Demo(_) | SessionSource::Live(_));
         let id = self.sessions.allocate();
         self.sessions
             .insert(SessionRecord::new(id, source).with_recording_key(recording_key));
-        self.monitored = Some(id);
+        self.default_session = Some(id);
+        if has_playback {
+            self.playback_session = Some(id);
+        }
         for placeholder in &placeholders {
             self.sessions.remove(*placeholder);
+            if self.playback_session == Some(*placeholder) {
+                self.playback_session = None;
+            }
         }
-        self.discovery.enabled = enabled;
         (id, placeholders)
     }
 
-    /// Register a live recording under the single-reader contract.
+    /// Register a live recording, concurrently with any other live reader.
     ///
     /// Duplicate canonical paths resolve to the existing record without a new
-    /// reader; a live reader elsewhere refuses registration. Only the reader
-    /// count is guarded here: L4.2 also changes discovery gating/polling,
-    /// monitored-session policy and waiting-launch association.
+    /// reader. A failed attachment inserts nothing, leaving the candidate
+    /// recoverable; only a waiting launch owned by `shell` retires its own
+    /// placeholder, never an unrelated waiting record.
     pub(crate) fn register_live(
         &mut self,
         shell: ShellId,
@@ -256,63 +303,93 @@ impl Workspace {
         if self.sessions.find_by_recording(&key).is_some() {
             return RegisterOutcome::Duplicate;
         }
-        if self.live_reader_count() > 0 {
-            return RegisterOutcome::Busy;
+        #[cfg(test)]
+        if let Some(remaining) = self.discovery.injected_failures.get_mut(&key) {
+            if *remaining > 0 {
+                *remaining -= 1;
+                return RegisterOutcome::Failed {
+                    message: "injected registration failure".into(),
+                };
+            }
         }
         let mut binding = LiveBinding::waiting(shell, harness);
-        if let Some(previous) = self.monitored().and_then(SessionRecord::live) {
+        if let Some(previous) = self
+            .sessions
+            .records
+            .values()
+            .filter_map(SessionRecord::live)
+            .find(|live| live.state == Lifecycle::Waiting && live.shell == shell)
+        {
             binding.adopt_start(previous);
         }
         // From the moment of attachment the session is live with an empty snapshot.
         binding.installed = Some(Default::default());
         if let Err(error) = binding.attach(path) {
-            binding.state = Lifecycle::Disconnected;
-            binding.status = format!("Recording error · {error}");
+            return RegisterOutcome::Failed {
+                message: error.to_string(),
+            };
         }
-        self.discovery.error = None;
-        let (id, placeholders) = self.insert_session(SessionSource::Live(binding), Some(key));
-        debug_assert!(
-            self.live_reader_count() <= 1,
-            "L4.1 keeps at most one live reader"
+        let suppressed_key = key.clone();
+        let (id, placeholders) = self.insert_session(
+            SessionSource::Live(binding),
+            Some(key),
+            WaitingRetirement::MatchingShell(shell),
         );
+        self.removed_recordings.remove(&suppressed_key);
         RegisterOutcome::Registered { id, placeholders }
     }
 
     /// Explicitly remove one session record. Processes and terminals are not
     /// touched; views and Detail targets naming this identity stay unresolved
-    /// rather than resolving against another record.
+    /// rather than resolving against another record. The canonical recording
+    /// path is suppressed from automatic rediscovery.
     pub(crate) fn remove_session(&mut self, id: SessionId) -> bool {
         if !self.sessions.contains(id) {
             return false;
         }
-        let was_monitored = self.monitored == Some(id);
+        let record = self.sessions.records.get(&id).expect("checked just above");
+        let recording_key = record.recording_key().map(Path::to_path_buf);
+        let was_default = self.default_session == Some(id);
+        let was_playback = self.playback_session == Some(id);
         self.sessions.remove(id);
-        if was_monitored {
-            self.monitored = self.sessions.records.keys().next_back().copied();
-            if self.monitored.is_none() {
+        if let Some(key) = recording_key {
+            self.removed_recordings.insert(key);
+        }
+        if was_playback {
+            self.playback_session = self
+                .sessions
+                .records
+                .values()
+                .rev()
+                .find(|record| record.playback().is_some())
+                .map(|record| record.id);
+        }
+        if was_default {
+            self.default_session = self.sessions.records.keys().next_back().copied();
+            if self.default_session.is_none() {
                 let next = self.sessions.allocate();
                 self.sessions.insert(SessionRecord::new(
                     next,
                     SessionSource::Demo(DemoSession::new(super::Mode::Live)),
                 ));
-                self.monitored = Some(next);
+                self.default_session = Some(next);
             }
-            self.discovery.enabled = self
-                .monitored()
-                .is_some_and(|record| record.is_demo() || record.live().is_some());
         }
         true
     }
 
-    /// The number of live readers currently held by the registry. L4.1 keeps
-    /// this at most one; L4.2 must also change discovery, polling and lifecycle
-    /// policy rather than only lifting this guard.
+    /// The number of live readers currently held by the registry.
     pub(crate) fn live_reader_count(&self) -> usize {
         self.sessions
             .records
             .values()
             .filter(|record| record.live().is_some_and(|live| live.reader.is_some()))
             .count()
+    }
+
+    /// Whether any live reader needs the event loop to wake for polling.
+    pub(crate) fn has_live_reader(&self) -> bool {
+        self.live_reader_count() > 0
     }
 
     /// Registered sessions in creation order, for the session picker.
@@ -324,59 +401,104 @@ impl Workspace {
                 id: record.id,
                 harness: record.harness(),
                 status: record.lifecycle_status(),
-                monitored: self.monitored == Some(record.id),
+                default: self.default_session == Some(record.id),
             })
             .collect()
     }
 
-    pub(crate) fn monitored(&self) -> Option<&SessionRecord> {
-        self.monitored.and_then(|id| self.sessions.records.get(&id))
+    /// The default inspection target. This is not the set of monitored
+    /// sessions: every live record with a reader is monitored independently.
+    pub(crate) fn default_session(&self) -> &SessionRecord {
+        self.sessions.get(self.default_id())
     }
 
-    pub(crate) fn monitored_mut(&mut self) -> Option<&mut SessionRecord> {
-        let id = self.monitored?;
-        self.sessions.records.get_mut(&id)
-    }
-
-    pub(crate) fn current(&self) -> &SessionRecord {
-        self.sessions.get(self.current_id())
-    }
-
-    pub(crate) fn current_mut(&mut self) -> &mut SessionRecord {
-        let id = self.current_id();
+    pub(crate) fn default_session_mut(&mut self) -> &mut SessionRecord {
+        let id = self.default_id();
         self.sessions.get_mut(id)
     }
 
-    pub(crate) fn current_id(&self) -> SessionId {
-        self.monitored
-            .expect("the workspace has a monitored session")
+    pub(crate) fn default_id(&self) -> SessionId {
+        self.default_session
+            .expect("the workspace has a default session")
     }
 
-    /// The monitored session, when one exists.
-    pub(crate) fn monitored_id(&self) -> Option<SessionId> {
-        self.monitored
+    /// The default inspection target, when one exists.
+    pub(crate) fn default_session_id(&self) -> Option<SessionId> {
+        self.default_session
+    }
+
+    /// The recorded session whose playback transport is active, when any.
+    pub(crate) fn playback_id(&self) -> Option<SessionId> {
+        self.playback_session
+            .filter(|id| self.sessions.records.contains_key(id))
+    }
+
+    pub(crate) fn playback_record(&self) -> Option<&SessionRecord> {
+        self.playback_id()
+            .and_then(|id| self.sessions.records.get(&id))
     }
 
     pub(crate) fn discovery_scan_due(&mut self, now: Instant) -> bool {
         if now < self.discovery.next_scan {
             return false;
         }
-        if self.shells.is_empty() && self.monitored_live_waiting_shell().is_none() {
+        if self.shells.is_empty() && !self.has_waiting_live() {
             return false;
         }
         self.discovery.next_scan = now + Duration::from_millis(250);
         true
     }
 
-    pub(crate) fn scan_discovery(&mut self) -> io::Result<super::discovery::Scan> {
-        let waiting = self.monitored_live_waiting_shell();
-        super::discovery::scan(&mut self.shells, waiting)
+    pub(crate) fn scan_discovery(&mut self) -> super::discovery::Scan {
+        let waiting: Vec<ShellId> = self
+            .sessions
+            .records
+            .values()
+            .filter_map(SessionRecord::live)
+            .filter(|live| live.state == Lifecycle::Waiting)
+            .map(|live| live.shell)
+            .collect();
+        super::discovery::scan(&mut self.shells, &waiting)
     }
 
-    /// Poll every session with a live reader. L4.1's single-reader guard keeps
-    /// this list at most one; the loop itself is per-session, but
-    /// `App::poll_managed` currently reaches it only while the monitored record
-    /// has a live reader.
+    /// A recovered registration failure keeps its candidate unseen and skips
+    /// the next scan cycle so retries stay throttled.
+    pub(crate) fn candidate_retry_ready(&self, shell: ShellId, path: &Path, now: Instant) -> bool {
+        self.discovery
+            .retry
+            .get(&(shell, path.to_path_buf()))
+            .is_none_or(|retry_at| now >= *retry_at)
+    }
+
+    pub(crate) fn registration_failed(&mut self, shell: ShellId, path: &Path, now: Instant) {
+        self.discovery
+            .retry
+            .insert((shell, path.to_path_buf()), now + REGISTRATION_RETRY);
+    }
+
+    pub(crate) fn pending_retry_for_shell(&self, shell: ShellId) -> bool {
+        self.discovery
+            .retry
+            .keys()
+            .any(|(retry_shell, _)| *retry_shell == shell)
+    }
+
+    /// Mark a candidate processed only after registration succeeded, resolved
+    /// as a duplicate, or was suppressed as an explicitly removed recording.
+    pub(crate) fn mark_candidate_processed(&mut self, shell: ShellId, path: &Path) {
+        if let Some(tab) = self.shells.get_mut(&shell) {
+            tab.seen.insert(path.to_path_buf());
+        }
+        self.discovery.retry.remove(&(shell, path.to_path_buf()));
+    }
+
+    pub(crate) fn is_removed_recording(&self, path: &Path) -> bool {
+        self.removed_recordings
+            .contains(&canonical_recording_path(path))
+    }
+
+    /// Poll every session with a live reader. Each poll's result stays
+    /// qualified by its own session so the caller syncs only that projection.
     pub(crate) fn poll_live_readers(&mut self) -> Vec<(SessionId, LivePoll)> {
         let ids: Vec<SessionId> = self
             .sessions
@@ -410,35 +532,58 @@ impl Workspace {
         polls
     }
 
-    fn monitored_live_waiting_shell(&self) -> Option<ShellId> {
-        self.monitored()
-            .and_then(SessionRecord::live)
-            .filter(|live| live.state == Lifecycle::Waiting)
-            .map(|live| live.shell)
+    fn has_waiting_live(&self) -> bool {
+        self.sessions.records.values().any(|record| {
+            record
+                .live()
+                .is_some_and(|live| live.state == Lifecycle::Waiting)
+        })
     }
 
     pub(crate) fn discovery_error(&self) -> Option<&str> {
-        self.discovery.error.as_deref()
+        self.discovery.errors.values().next().map(String::as_str)
     }
 
-    pub(crate) fn record_discovery_error(&mut self, message: String) -> bool {
-        if self.discovery.error.as_ref() == Some(&message) {
+    #[cfg(test)]
+    pub(crate) fn discovery_error_for(&self, shell: ShellId) -> Option<&str> {
+        self.discovery.errors.get(&shell).map(String::as_str)
+    }
+
+    pub(crate) fn record_discovery_error(&mut self, shell: ShellId, message: String) -> bool {
+        if self.discovery.errors.get(&shell) == Some(&message) {
             return false;
         }
-        self.discovery.error = Some(message);
+        self.discovery.errors.insert(shell, message);
         true
     }
 
-    pub(crate) fn discovery_enabled(&self) -> bool {
-        self.discovery.enabled
+    /// Route a root-local discovery failure. A waiting managed shell keeps its
+    /// own live status; every other error is stored per root.
+    pub(crate) fn record_root_error(&mut self, shell: ShellId, message: String) -> bool {
+        let formatted = format!("Recording error · {message}");
+        if let Some(live) = self
+            .sessions
+            .records
+            .values_mut()
+            .filter_map(SessionRecord::live_mut)
+            .find(|live| live.shell == shell && live.state == Lifecycle::Waiting)
+        {
+            if live.status == formatted {
+                return false;
+            }
+            live.status = formatted;
+            live.state = Lifecycle::Disconnected;
+            return true;
+        }
+        self.record_discovery_error(shell, formatted)
     }
 
-    pub(crate) fn set_discovery_enabled(&mut self, enabled: bool) {
-        self.discovery.enabled = enabled;
+    pub(crate) fn clear_discovery_error(&mut self, shell: ShellId) -> bool {
+        self.discovery.errors.remove(&shell).is_some()
     }
 
     /// Look up a session by identity. A stale or unknown identity resolves to
-    /// nothing instead of the monitored session.
+    /// nothing instead of the default session.
     pub(crate) fn get(&self, id: SessionId) -> Option<&SessionRecord> {
         self.sessions.records.get(&id)
     }
@@ -448,12 +593,19 @@ impl Workspace {
     }
 
     #[cfg(test)]
-    pub(crate) fn current_id_for_test(&self) -> SessionId {
-        self.current_id()
+    pub(crate) fn default_id_for_test(&self) -> SessionId {
+        self.default_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_registrations(&mut self, path: &Path, times: usize) {
+        self.discovery
+            .injected_failures
+            .insert(canonical_recording_path(path), times);
     }
 
     /// Insert a synthetic record into the registry for identity-isolation
-    /// tests. The monitored session is unchanged.
+    /// tests. The default inspection target is unchanged.
     #[cfg(test)]
     pub(crate) fn insert_synthetic(&mut self, source: SessionSource) -> SessionId {
         let id = self.sessions.allocate();
@@ -962,6 +1114,9 @@ impl LiveBinding {
         if self.path.is_some() {
             return Err(io::Error::other("already attached"));
         }
+        // Validate the candidate before a session record claims its path. A
+        // failed registration leaves the candidate recoverable for discovery.
+        std::fs::File::open(&path)?;
         let source = path.clone();
         self.reader = Some(Reader::start(self.harness, move || {
             Ok(Some(source.clone()))

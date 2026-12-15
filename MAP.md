@@ -36,11 +36,11 @@ Dependency direction:
 - `ui` draws `App` state, resolves each pane's Session view and records hit rectangles for input; it reads and writes `App` presentation fields directly while drawing.
 - `App` coordinates `Workspace` and `WindowState`; neither owner holds a reference to `App` or the other, though `Workspace` still names shared `DetailId`/`Mode` types.
 - `SessionView` binds one `SessionId` and lives in `WindowState`; workspace entries never name panes, tabs or views.
-- Discovery is split into scanning (`discovery::scan`), selection policy (`discovery::policy`) and registration (`Workspace::register_live`).
+- Discovery is split into per-root scanning (`discovery::scan`), register-all policy (`discovery::policy`) and concurrent registration (`Workspace::register_live`).
 
 ### Ownership invariants
 
-- `Workspace` owns every `SessionRecord`: its single `SessionSource` (`Demo`, `Static`, `Recorded`, `Live`), installed snapshot, shared projection, picker metadata and lifecycle. Real records and their snapshots are retained for the lifetime of the run until explicitly removed; installing a real source retires demo/waiting placeholders, and removing the monitored record promotes the newest remaining record or creates a fresh demo. `monitored` names the followed session and is distinct from per-view inspection. `SessionId` is monotonic, never reused and never derived from another identity; views and stored Detail targets name sessions by `SessionId`, and a missing session resolves to nothing rather than falling back.
+- `Workspace` owns every `SessionRecord`: its single `SessionSource` (`Demo`, `Static`, `Recorded`, `Live`), installed snapshot, shared projection, picker metadata and lifecycle. Real records and their snapshots are retained for the lifetime of the run until explicitly removed; installing a real source retires demo placeholders, a live registration retires only its own matching waiting-launch placeholder, and removing the default promotes the newest remaining record or creates a fresh demo. `default_session` names the default inspection target for new views and fallbacks, while active monitoring covers every live record with its own reader. `playback_session` selects the one recorded playback transport and is not redirected by live registrations. `removed_recordings` suppresses automatic rediscovery of explicitly removed paths. Discovery is per-root and register-all with candidate retry cooldown. `SessionId` is monotonic, never reused and never derived from another identity; views and stored Detail targets name sessions by `SessionId`, and a missing session resolves to nothing rather than falling back.
 - `Workspace` owns every terminal resource and the monotonic `ShellId` allocator. Placement lives only in explicit `TabKind::Shell(ShellId)` strip tabs; a resource without placement is detached, with no second collection. Closing a Terminal tab terminates that terminal; closing a panel or replacing a layout detaches its pane-owned terminals. `pending_shells` is a restoration plan, not a terminal resource.
 - `WindowState` owns the single window's layout, explicit ordered `TabStrip`s with window-local `TabId`s, view registry, interaction focus, tab-keyed Detail/Answer state and zoom. It owns no session data, snapshot, reader, playback engine or projection.
 - Each open Session tab owns a distinct `SessionView` with its own mode, selection, scroll, Follow, pan, saved other-mode position and geometry cache; rendering and input always name the view they act on.
@@ -61,12 +61,12 @@ Dependency direction:
 | `src/app/window.rs` | `WindowState`: layout, strips, views, focus, inspection state, zoom, restoration slots and render knobs |
 | `src/app/tab_strip.rs` | `TabId`, `Tab`, `TabKind` and ordered active `TabStrip` invariants |
 | `src/session_view.rs` | Per-view Session presentation/inspection state and the `Views` registry |
-| `src/app/discovery.rs` | Discovery stages: candidate scan, single-winner/ambiguity policy, registration handoff |
+| `src/app/discovery.rs` | Discovery stages: independent per-root candidate scan, register-all policy, per-root error collection |
 | `src/app/sessions.rs` | Session picker: enumerate, bind one view, explicitly remove a record |
 | `src/app/terminals.rs` | Terminal spawn/restore, explicit placement, detach/attach/terminate and detached recovery menu |
 | `src/app/detail.rs` | Detail/Answer coordination over session-qualified targets and viewports |
 | `src/app/playback.rs` | Playback transport, timeline preview, seek and restart/replacement transitions |
-| `src/app/managed.rs` | Managed session launch, registration and monitored-gated live polling |
+| `src/app/managed.rs` | Managed session launch, concurrent registration and unconditional live-reader polling |
 | `src/app/tabs.rs` | Explicit-strip tab operations and compatibility accessors derived from strips |
 | `src/app/panes.rs` | Split, close, nudge, zoom and `pane_areas` geometry |
 | `src/app/persist.rs` | Layout/appearance serialization, validation, restore/replace and presets |

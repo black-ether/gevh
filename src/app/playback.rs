@@ -36,7 +36,9 @@ impl App {
         let Some(player) = self.playback() else {
             return;
         };
-        let session = self.ws.current_id();
+        let Some(session) = self.ws.playback_id() else {
+            return;
+        };
         if player.restarting(action) {
             self.clear_text_selection();
             // Restarting the recording drops only the views bound to that session.
@@ -67,7 +69,9 @@ impl App {
     }
 
     pub(super) fn seek(&mut self, target: Duration) {
-        let session = self.ws.current_id();
+        let Some(session) = self.ws.playback_id() else {
+            return;
+        };
         // Capture each bound view's selection before the projection is replaced: the
         // slot index is only meaningful against the projection it was read from.
         let before: Vec<(SessionViewId, Option<usize>)> = self
@@ -148,7 +152,9 @@ impl App {
         if self.timeline_drag.is_some() {
             return false;
         }
-        let session = self.ws.current_id();
+        let Some(session) = self.ws.playback_id() else {
+            return false;
+        };
         let advanced = self
             .ws
             .get_mut(session)

@@ -245,10 +245,13 @@ Registered sessions are retained after completion or disconnection, with their s
 projections. Right-click a tab and press `s` (or click **s Sessions (N)**) to list them by
 identity, harness and lifecycle status; press Enter or click a row to bind that pane's Session
 tab to the selected session, and press `x`, Delete or Backspace (or click the row's `×`) to
-remove a retained session. A new recording gets a new `SessionId` and becomes the one monitored
-session; existing real-session views and pins stay bound to their original sessions, while the
-initial demo placeholder view binds to the first real session. Inspecting a retained session or
-removing one does not stop live monitoring or terminate an associated terminal, and a view or
+remove a retained session. A new recording gets a new `SessionId` and becomes the default inspection
+target; each live recording has its own reader and is monitored concurrently. Ordinary discovery
+registers every valid distinct recording from every eligible terminal root, and existing
+real-session views and pins stay bound to their original sessions, while the initial demo
+placeholder view binds to the first real session. A new Session tab follows the focused Session
+view's binding when available, otherwise the default session. Inspecting a retained session or
+removing one does not stop other live monitoring or terminate an associated terminal, and a view or
 pinned Detail whose session was removed shows an unavailable state.
 
 See [terminal input and Windows acceptance](docs/TERMINAL.md). The wheel sends one report per event to a mouse-enabled child. With alternate screen and explicit alternate scroll it sends one cursor key. Otherwise the wheel scrolls host history by three lines. Drag the right scrollbar to review history. Paste is bracketed when the child requests it. Each tab

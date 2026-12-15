@@ -1,83 +1,95 @@
 //! Workspace-wide discovery coordination.
 //!
-//! The three stages are deliberately separate so L4.2 can replace the policy
-//! without another ownership refactor:
+//! The stages stay separate:
 //!
-//! - [`scan`] walks the roots of eligible terminals and gathers unseen
-//!   recording paths, marking them seen as today.
-//! - [`policy`] is the only place that encodes the L4.1 single-winner and
-//!   ambiguity-skip rules; register-all replaces this one function.
-//! - [`super::workspace::Workspace::register_live`] registers the selected
-//!   recording under the single-reader contract.
+//! - [`scan`] walks every eligible terminal recording root independently,
+//!   gathering candidates and per-root errors without marking anything seen.
+//!   Trusted-root boundaries remain inside `gev::recordings`.
+//! - [`policy`] turns one scan into a register-all pass: every valid, distinct
+//!   candidate is offered to registration, and errors stay attached to their
+//!   originating root.
+//! - [`super::workspace::Workspace::register_live`] registers each candidate
+//!   under canonical-path deduplication. The caller marks a candidate seen only
+//!   after registration succeeds (or resolves as a duplicate/suppressed record).
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::PathBuf;
 
 use super::ShellId;
 use crate::pty::PtyTab;
 use crate::session::gev;
 
-/// Candidate paths gathered in one discovery pass.
+/// Candidate paths and per-root failures gathered in one discovery pass.
 pub(crate) struct Scan {
     pub(crate) candidates: Vec<(ShellId, PathBuf)>,
-    /// The waiting managed shell exited without ever producing a recording.
-    pub(crate) waiting_exited: bool,
+    /// Roots whose scan completed successfully; prior root errors can clear.
+    pub(crate) scanned: Vec<ShellId>,
+    /// Root-local scan errors, isolated to the shell that owns the root.
+    pub(crate) errors: Vec<(ShellId, String)>,
+    /// Waiting managed shells whose process ended without a candidate.
+    pub(crate) waiting_exited: Vec<ShellId>,
 }
 
-/// What one discovery pass should do.
-pub(crate) enum Selection {
-    None,
-    Register(ShellId, PathBuf),
-    Error(String),
+/// What one discovery pass offers the registration stage.
+pub(crate) struct Selection {
+    pub(crate) candidates: Vec<(ShellId, PathBuf)>,
+    /// Successful roots, for clearing their prior errors.
+    pub(crate) scanned: Vec<ShellId>,
+    /// Root-local errors, including waiting-shell exits.
+    pub(crate) errors: Vec<(ShellId, String)>,
 }
 
-/// Gather unseen recording candidates from eligible terminal roots.
+/// Gather unseen recording candidates from every eligible terminal root.
 ///
-/// Today's semantics are preserved: a waiting managed launch restricts the
-/// pass to its own shell, candidates are marked seen before the policy runs,
-/// and a terminal that exits drops its recording root.
-pub(crate) fn scan(
-    shells: &mut BTreeMap<ShellId, PtyTab>,
-    waiting: Option<ShellId>,
-) -> io::Result<Scan> {
+/// Roots are independent: one unreadable or malformed root records its own
+/// error and never prevents another root from yielding candidates. Candidates
+/// are not marked seen here; registration success decides that.
+pub(crate) fn scan(shells: &mut BTreeMap<ShellId, PtyTab>, waiting: &[ShellId]) -> Scan {
     let mut candidates = Vec::new();
+    let mut scanned = Vec::new();
+    let mut errors = Vec::new();
     for (&id, tab) in shells.iter_mut() {
-        if waiting.is_some_and(|owner| owner != id) {
-            continue;
-        }
         let Some(root) = &tab.recording_root else {
             continue;
         };
-        let paths = gev::recordings(root, &tab.seen)?;
-        candidates.extend(paths.into_iter().map(|path| (id, path)));
-        if tab.exited() {
-            tab.recording_root = None;
+        match gev::recordings(root, &tab.seen) {
+            Ok(paths) => {
+                scanned.push(id);
+                candidates.extend(paths.into_iter().map(|path| (id, path)));
+                if tab.exited() {
+                    tab.recording_root = None;
+                }
+            }
+            Err(error) => errors.push((id, error.to_string())),
         }
     }
-    for (id, path) in &candidates {
-        if let Some(tab) = shells.get_mut(id) {
-            tab.seen.insert(path.clone());
-        }
-    }
-    let waiting_exited =
-        waiting.is_some_and(|id| shells.get(&id).is_none_or(|tab| tab.exit.is_some()));
-    Ok(Scan {
+    candidates.sort();
+    let waiting_exited = waiting
+        .iter()
+        .copied()
+        .filter(|id| {
+            shells.get(id).is_none_or(|tab| tab.exit.is_some())
+                && !candidates.iter().any(|(shell, _)| shell == id)
+        })
+        .collect();
+    Scan {
         candidates,
+        scanned,
+        errors,
         waiting_exited,
-    })
+    }
 }
 
-/// L4.1 candidate selection: no candidates, one winner, or ambiguity-skip.
-/// Waiting launches report an exited shell with no recording as an error.
-pub(crate) fn policy(mut scan: Scan) -> Selection {
-    match scan.candidates.len() {
-        0 if scan.waiting_exited => Selection::Error("exited without recording".into()),
-        0 => Selection::None,
-        1 => {
-            let (shell, path) = scan.candidates.pop().unwrap();
-            Selection::Register(shell, path)
-        }
-        _ => Selection::Error("ambiguous recordings skipped".into()),
+/// Register-all policy: every candidate is offered to registration and errors
+/// remain qualified by the root that produced them.
+pub(crate) fn policy(scan: Scan) -> Selection {
+    let mut errors = scan.errors;
+    for shell in scan.waiting_exited {
+        errors.push((shell, "exited without recording".into()));
+    }
+    Selection {
+        candidates: scan.candidates,
+        scanned: scan.scanned,
+        errors,
     }
 }

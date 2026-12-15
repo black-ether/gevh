@@ -299,7 +299,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             .take(count)
                             .enumerate()
                             .map(|(offset, entry)| {
-                                let marker = if entry.monitored { " · monitored" } else { "" };
+                                let marker = if entry.default { " · default" } else { "" };
                                 let line = Line::from(trunc(
                                     &format!(
                                         " #{} {} · {}{}",
@@ -2763,7 +2763,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         Some(view) => app.view_record(view),
         None => app
             .ws
-            .monitored_id()
+            .default_session_id()
             .and_then(|session| app.ws.get(session)),
     };
     let position = if let Some(record) = focused_record {

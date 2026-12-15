@@ -1,0 +1,12 @@
+=== readers=1 ===
+readers=1 wall_s=5.044 ticks=100 tick_avg_us=131.7 tick_max_us=869 polls_per_s=19.8 wakeup_ms=50 cpu_s=0.0000 cpu_pct_one_core=0.00 rss_kb_base=5556 rss_kb_loaded=8868 rss_kb_after=8912 rss_delta_kb=3356 peak_rss_kb=22568
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 354 filtered out; finished in 5.46s
+=== readers=2 ===
+readers=2 wall_s=5.046 ticks=100 tick_avg_us=128.5 tick_max_us=697 polls_per_s=39.6 wakeup_ms=50 cpu_s=0.0781 cpu_pct_one_core=1.55 rss_kb_base=5656 rss_kb_loaded=8916 rss_kb_after=8952 rss_delta_kb=3296 peak_rss_kb=22588
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 354 filtered out; finished in 5.48s
+=== readers=5 ===
+readers=5 wall_s=5.046 ticks=100 tick_avg_us=180.9 tick_max_us=1533 polls_per_s=99.1 wakeup_ms=50 cpu_s=0.0156 cpu_pct_one_core=0.31 rss_kb_base=5540 rss_kb_loaded=9036 rss_kb_after=9140 rss_delta_kb=3600 peak_rss_kb=22544
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 354 filtered out; finished in 5.48s
+=== readers=10 ===
+readers=10 wall_s=5.002 ticks=99 tick_avg_us=225.6 tick_max_us=1131 polls_per_s=197.9 wakeup_ms=50 cpu_s=0.0469 cpu_pct_one_core=0.94 rss_kb_base=5580 rss_kb_loaded=8980 rss_kb_after=9088 rss_delta_kb=3508 peak_rss_kb=22560
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 354 filtered out; finished in 5.44s

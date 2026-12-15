@@ -216,7 +216,7 @@ impl App {
     /// explicitly: primary Session tab, Detail, Answer, System, plus explicit
     /// tabs for explicitly shared shells, with Detail active.
     pub(super) fn add_default_strip(&mut self, pane: crate::bsp::PaneId) -> TabId {
-        let session = self.ws.current_id();
+        let session = self.inspection_session_in(pane);
         let view = self.allocate_session_view(session);
         let mut strip = TabStrip::new();
         let session_id = self.win.allocate_tab_id();
@@ -318,7 +318,7 @@ impl App {
     pub(super) fn add_session_tab(&mut self, id: crate::bsp::PaneId) {
         self.ensure_strip(id);
         let next = self.extra_session_tabs(id).into_iter().max().unwrap_or(0) + 1;
-        let session = self.ws.current_id();
+        let session = self.inspection_session_in(id);
         let view = self.allocate_session_view(session);
         let tab_id = self.win.allocate_tab_id();
         let tab = Tab::session(tab_id, view, next);
@@ -348,13 +348,13 @@ impl App {
     fn open_tab_for_kind(&mut self, pane: crate::bsp::PaneId, kind: pane::Kind) -> Option<TabId> {
         let (tab, id) = match kind {
             pane::Kind::Wall => {
-                let session = self.ws.current_id();
+                let session = self.inspection_session_in(pane);
                 let view = self.allocate_session_view(session);
                 let id = self.win.allocate_tab_id();
                 (Tab::session(id, view, 0), id)
             }
             pane::Kind::SessionTab(slot) if slot > 0 => {
-                let session = self.ws.current_id();
+                let session = self.inspection_session_in(pane);
                 let view = self.allocate_session_view(session);
                 let id = self.win.allocate_tab_id();
                 (Tab::session(id, view, slot), id)

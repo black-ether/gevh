@@ -118,16 +118,18 @@ fn sequential_recordings_remain_independently_inspectable() {
         "the fixtures have distinct histories"
     );
 
-    // A second Session tab binds to the monitored second session; each view
-    // inspects its own retained snapshot and projection.
+    // A second Session tab reuses the focused Session view's binding; the
+    // retained second session is inspected by binding a view explicitly.
     app.add_session_tab(0);
     let second_view = app.win.views.ids().find(|&id| id != demo_view).unwrap();
-    assert_eq!(app.view_session(second_view), second);
+    assert_eq!(app.view_session(second_view), first);
     assert_eq!(
         app.win.views.get(demo_view).slots,
         first_ids.len(),
         "the first view keeps the first projection length"
     );
+    assert!(app.bind_session_view(second_view, second));
+    assert_eq!(app.view_session(second_view), second);
     assert_eq!(
         app.win.views.get(second_view).slots,
         second_ids.len(),
@@ -330,7 +332,7 @@ fn selecting_historical_sessions_does_not_stop_live_monitoring() {
     });
     let view = app.view().id();
     assert_eq!(app.view_session(view), first, "the view inspects history");
-    assert_eq!(app.ws.monitored_id(), Some(second));
+    assert_eq!(app.ws.default_session_id(), Some(second));
 
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -391,17 +393,22 @@ fn duplicate_registration_does_not_create_duplicate_readers_or_records() {
     assert_eq!(app.live_reader_count(), 1);
     assert_eq!(app.current_session_id(), first);
 
-    // A different path while a reader is active is refused by the single-reader
-    // restriction; it does not register a second record.
+    // A distinct path registers concurrently with its own record and reader.
     let other = write_recording(
         &root,
         "other",
         "{\"kind\":\"session_start\",\"session_id\":\"other\"}\n",
     );
-    app.register(ShellId(0), "gev", other);
-    assert_eq!(app.session_count(), 1);
-    assert_eq!(app.live_reader_count(), 1);
-    assert_eq!(app.current_session_id(), first);
+    app.register(ShellId(0), "gev", other.clone());
+    let other_id = app.current_session_id();
+    assert_ne!(other_id, first);
+    assert_eq!(app.session_count(), 2);
+    assert_eq!(app.live_reader_count(), 2);
+
+    // Another spelling of the second path is still a duplicate.
+    app.register(ShellId(0), "gev", root.join("other/../other/events.jsonl"));
+    assert_eq!(app.session_count(), 2);
+    assert_eq!(app.live_reader_count(), 2);
 
     std::fs::OpenOptions::new()
         .append(true)
@@ -414,17 +421,18 @@ fn duplicate_registration_does_not_create_duplicate_readers_or_records() {
             .get(first)
             .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_none()))
     });
+    assert_eq!(app.live_reader_count(), 0);
     // Same path after the first reader ended is still the same session record.
     app.register(ShellId(0), "gev", path);
-    assert_eq!(app.session_count(), 1);
+    assert_eq!(app.session_count(), 2);
     assert_eq!(app.live_reader_count(), 0);
-    assert_eq!(app.current_session_id(), first);
+    assert_eq!(app.ws.default_session_id(), Some(other_id));
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn at_most_one_live_reader_exists_and_busy_registration_is_refused() {
+fn concurrent_registrations_create_independent_live_readers() {
     let root = crate::pty::launch_root().unwrap();
     let first = write_recording(
         &root,
@@ -438,11 +446,18 @@ fn at_most_one_live_reader_exists_and_busy_registration_is_refused() {
     );
     let mut app = App::new();
     app.register(ShellId(0), "gev", first);
-    assert_eq!(app.live_reader_count(), 1);
-    app.register(ShellId(0), "gev", second);
-    assert_eq!(app.live_reader_count(), 1);
-    assert_eq!(app.session_count(), 1);
-    assert!(app.ws.len() == 1);
+    let first_id = app.current_session_id();
+    app.register(ShellId(1), "gev", second);
+    let second_id = app.current_session_id();
+    assert_ne!(first_id, second_id);
+    assert_eq!(app.session_count(), 2, "the demo placeholder was retired");
+    assert_eq!(app.live_reader_count(), 2);
+    for id in [first_id, second_id] {
+        let live = app.ws.get(id).and_then(|record| record.live()).unwrap();
+        assert_eq!(live.state, super::workspace::Lifecycle::Following);
+        assert!(live.reader.is_some());
+        assert!(live.installed.is_some(), "each record owns its snapshot");
+    }
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -573,7 +588,7 @@ fn session_picker_lists_identity_harness_status_and_binds_and_removes() {
     assert!(list.contains(&format!("#{second} gev")), "{list}");
     assert!(list.contains("ended"), "{list}");
     assert!(list.contains("following"), "{list}");
-    assert!(list.contains("monitored"), "{list}");
+    assert!(list.contains("default"), "{list}");
 
     // Select the second session and bind this Session tab to it.
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10);
@@ -588,7 +603,7 @@ fn session_picker_lists_identity_harness_status_and_binds_and_removes() {
     assert!(app.ws.get(first).is_none());
     assert!(app.ws.get(second).is_some());
     assert_eq!(app.view_session(view), second);
-    assert_eq!(app.ws.monitored_id(), Some(second));
+    assert_eq!(app.ws.default_session_id(), Some(second));
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }

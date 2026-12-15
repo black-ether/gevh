@@ -26,7 +26,7 @@ pub(crate) enum DetailId {
 ///
 /// Stored references — Detail pins, viewports, selections, anchors and saved
 /// positions — carry the session identity so resolution checks the session first
-/// and never falls back to the workspace's monitored session.
+/// and never falls back to the workspace's default inspection session.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DetailTarget {
     pub(crate) session: SessionId,
@@ -167,7 +167,7 @@ impl App {
 
     /// Resolve a qualified target to its index in the named session's own
     /// projection. The session is resolved first; a missing session never falls
-    /// back to the workspace's monitored session.
+    /// back to the workspace's default inspection session.
     pub(crate) fn target_event_index(&self, target: &DetailTarget) -> Option<usize> {
         let record = self.ws.get(target.session)?;
         match &target.id {
@@ -192,7 +192,7 @@ impl App {
     pub(super) fn detail_source_session(&self) -> Option<SessionId> {
         self.default_view_id()
             .map(|id| self.win.views.get(id).session)
-            .or_else(|| self.ws.monitored_id())
+            .or_else(|| self.ws.default_session_id())
     }
 
     /// The session a Detail pane's target belongs to, independent of whether the
@@ -392,7 +392,7 @@ impl App {
     fn answer_session(&self) -> Option<SessionId> {
         self.default_view_id()
             .map(|id| self.win.views.get(id).session)
-            .or_else(|| self.ws.monitored_id())
+            .or_else(|| self.ws.default_session_id())
     }
 
     /// The demo clock of the session the Answer pane belongs to.

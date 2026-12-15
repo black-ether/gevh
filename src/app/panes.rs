@@ -14,8 +14,17 @@ impl App {
         ratio: f32,
     ) -> Option<crate::bsp::PaneId> {
         let target = self.win.layout.focus();
+        let origin = self
+            .pane_session_view(target)
+            .map(|view| self.win.views.get(view).session)
+            .filter(|session| self.ws.get(*session).is_some());
         let pane = self.win.layout.split(target, dir, ratio)?;
         self.ensure_strip(pane);
+        if let Some(session) = origin {
+            if let Some(view) = self.pane_session_view(pane) {
+                self.bind_session_view(view, session);
+            }
+        }
         Some(pane)
     }
 

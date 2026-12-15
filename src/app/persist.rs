@@ -388,7 +388,7 @@ impl App {
         // Build every strip only after the whole file validated. Session tabs allocate
         // fresh views bound to the session they inspect; terminal slots reserve fresh
         // ShellIds and a pending executable without starting any process.
-        let session = self.ws.current_id();
+        let session = self.ws.default_id();
         let mut pane_ids: Vec<crate::bsp::PaneId> = panes.iter().map(|pane| pane.id).collect();
         pane_ids.sort_unstable();
         for id in pane_ids {

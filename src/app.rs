@@ -352,7 +352,7 @@ impl App {
     /// A temporary current-session accessor: it delegates to the workspace's
     /// current record rather than holding a snapshot of its own.
     pub fn snapshot(&self) -> Option<&crate::session::Session> {
-        self.ws.current().snapshot()
+        self.ws.default_session().snapshot()
     }
 
     // ---- the shared projection, owned by the current session's record ----
@@ -362,25 +362,25 @@ impl App {
     /// Activity ids in display order; the Execution wall's slots.
     #[cfg(test)]
     pub(crate) fn wall_ids(&self) -> &[String] {
-        &self.ws.current().projection().wall_ids
+        &self.ws.default_session().projection().wall_ids
     }
 
     /// The round group of each Execution slot.
     #[cfg(test)]
     pub(crate) fn wall_groups(&self) -> &[usize] {
-        &self.ws.current().projection().wall_groups
+        &self.ws.default_session().projection().wall_groups
     }
 
     /// The Context wall's index, rows and references.
     #[cfg(test)]
     pub(crate) fn context(&self) -> &crate::context::Context {
-        &self.ws.current().projection().context
+        &self.ws.default_session().projection().context
     }
 
     /// The newest activity of the current session, for test assertions.
     #[cfg(test)]
     pub(crate) fn live_id(&self) -> Option<DetailId> {
-        self.ws.current().projection().live_id.clone()
+        self.ws.default_session().projection().live_id.clone()
     }
 
     // ---- Session views ----
@@ -415,6 +415,21 @@ impl App {
     pub(crate) fn focused_session_view(&self) -> Option<SessionViewId> {
         self.session_view(self.win.layout.focus())
             .or_else(|| self.view_id(self.win.layout.focus(), None))
+    }
+
+    /// The session a new inspection view in `pane` should inspect: the pane's
+    /// existing Session view binding when available, else the focused Session
+    /// view's binding, else the workspace's default inspection target.
+    pub(crate) fn inspection_session_in(&self, pane: crate::bsp::PaneId) -> SessionId {
+        let bound = self
+            .pane_session_view(pane)
+            .map(|view| self.win.views.get(view).session)
+            .or_else(|| {
+                self.focused_session_view()
+                    .map(|view| self.win.views.get(view).session)
+            })
+            .filter(|session| self.ws.get(*session).is_some());
+        bound.unwrap_or_else(|| self.ws.default_id())
     }
 
     /// Whether the Session view an unpinned Detail reads is showing Context. Detail
@@ -478,8 +493,8 @@ impl App {
     }
 
     /// Whether the pane's Session view shows an installed snapshot. Pane
-    /// operations resolve through the pane's SessionId, never the monitored
-    /// session when a view exists.
+    /// operations resolve through the pane's SessionId, never the default
+    /// inspection session when a view exists.
     pub(crate) fn pane_imported(&self, pane: crate::bsp::PaneId) -> bool {
         match self.pane_session_view(pane) {
             Some(view) => self
@@ -701,12 +716,12 @@ impl App {
         app
     }
 
-    // ---- the current session's owned data ----
+    // ---- the default inspection session's owned data ----
 
     /// The snapshot the record installed directly, ignoring a playback engine's
     /// open prefix. Formerly the `imported` field.
     pub(crate) fn installed_snapshot(&self) -> Option<&crate::session::Session> {
-        self.ws.current().installed_snapshot()
+        self.ws.default_session().installed_snapshot()
     }
 
     /// Install a snapshot into the record that owns the session data.
@@ -715,8 +730,8 @@ impl App {
     /// evidence replaces it with a static import — the pre-ownership behaviour.
     #[cfg(test)]
     pub(crate) fn install_snapshot(&mut self, session: crate::session::Session) {
-        if self.ws.current().demo().is_some() {
-            let old = self.ws.current_id();
+        if self.ws.default_session().demo().is_some() {
+            let old = self.ws.default_id();
             let (new, _) =
                 self.ws
                     .install_with_placeholders(SessionSource::Static(StaticSession {
@@ -724,7 +739,7 @@ impl App {
                     }));
             self.adopt_placeholders(&[old], new);
         } else {
-            self.ws.current_mut().install_snapshot(session);
+            self.ws.default_session_mut().install_snapshot(session);
         }
     }
 
@@ -766,20 +781,20 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn installed_snapshot_mut(&mut self) -> Option<&mut crate::session::Session> {
-        self.ws.current_mut().installed_snapshot_mut()
+        self.ws.default_session_mut().installed_snapshot_mut()
     }
 
     pub(crate) fn demo(&self) -> Option<&DemoSession> {
-        self.ws.current().demo()
+        self.ws.default_session().demo()
     }
 
     pub(crate) fn demo_mut(&mut self) -> Option<&mut DemoSession> {
-        self.ws.current_mut().demo_mut()
+        self.ws.default_session_mut().demo_mut()
     }
 
     /// The demo simulation clock. Zero when the current session is not the demo.
     pub fn demo_clock(&self) -> u64 {
-        self.ws.current().demo_clock()
+        self.ws.default_session().demo_clock()
     }
 
     /// How many demo events have arrived. Zero when the session is not the demo.
@@ -803,14 +818,17 @@ impl App {
         demo.clock_ms = demo.clock_ms.wrapping_add(ms);
     }
 
-    /// The playback engine of the current session, when it is a recording.
+    /// The playback engine of the active recorded session, when any.
+    ///
+    /// Installing a recording selects the single playback transport; registering
+    /// or discovering a live session never redirects it.
     pub(crate) fn playback(&self) -> Option<&Playback> {
-        self.ws.current().playback()
+        self.ws.playback_record().and_then(SessionRecord::playback)
     }
 
-    /// The live binding of the current session, when it is being recorded.
+    /// The live binding of the default inspection session, when it is live.
     pub(crate) fn live(&self) -> Option<&LiveBinding> {
-        self.ws.current().live()
+        self.ws.default_session().live()
     }
 
     #[cfg(test)]
@@ -820,7 +838,7 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn current_session_id(&self) -> SessionId {
-        self.ws.current_id_for_test()
+        self.ws.default_id_for_test()
     }
 
     #[cfg(test)]
@@ -832,11 +850,11 @@ impl App {
     /// workspace-level callers that already hold a bare identity.
     #[cfg(test)]
     pub(crate) fn current_target(&self, id: DetailId) -> DetailTarget {
-        DetailTarget::new(self.ws.current_id(), id)
+        DetailTarget::new(self.ws.default_id(), id)
     }
 
     pub fn restart_session(&mut self, mode: Mode) {
-        let session = self.ws.current_id();
+        let session = self.ws.default_id();
         if self
             .ws
             .get(session)
@@ -1051,7 +1069,7 @@ impl App {
     // inspecting an older part of the recording therefore survives new evidence
     // without losing its position, and views of other sessions are untouched.
     pub(crate) fn sync_wall(&mut self) {
-        let session = self.ws.current_id();
+        let session = self.ws.default_id();
         self.sync_session(session);
     }
 
@@ -1227,7 +1245,7 @@ impl App {
         // Reveal the new question in a Session view the user can see: the receiving
         // pane's own when it shows one, else the view input last reached. A pane that
         // only keeps a hidden Session tab must not absorb the reveal.
-        let demo_session = self.ws.current_id();
+        let demo_session = self.ws.default_id();
         let shown = match self.kind() {
             pane::Kind::Wall | pane::Kind::SessionTab(_) => {
                 self.session_view(self.win.layout.focus())
@@ -1385,7 +1403,7 @@ impl App {
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
-        if self.live().is_some_and(|live| live.reader.is_some()) {
+        if self.ws.has_live_reader() {
             return Some(Duration::from_millis(50));
         }
         if self.timeline_drag.is_some() {
@@ -1442,7 +1460,7 @@ impl App {
     /// The "current" node: the newest event that is still running. This is the only block that
     /// gets a border, so the board always has exactly one live position to look at.
     pub fn current_running(&self) -> Option<usize> {
-        self.ws.current().current_running()
+        self.ws.default_session().current_running()
     }
 
     pub fn pump_shells(&mut self) -> bool {
@@ -1710,6 +1728,8 @@ mod detail_tests;
 mod layout_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod monitoring_tests;
 #[cfg(test)]
 mod nav_tests;
 #[cfg(test)]
