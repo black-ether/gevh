@@ -2,7 +2,7 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T13:36:07+08:00
-- Completed: 2026-12-15T14:37:58+08:00
+- Completed: 2026-12-15T14:38:53+08:00
 
 Baseline: `eaca4aeaf5b22a26c25f4e8367269c60350df569` (L4.1c.1 documentation tip, branch `l4-1a-session-ownership`). The source tree is identical to the L4.1c.1 implementation verified in `tasks/l4-1c1-final/` (the tip only adds that record, MAP/PLAN lines and final artifacts), so that final verification is reused as the starting baseline: test inventory 302 names, release sizes `gevh.exe` 2,664,960, `bench.exe` 1,590,272, `inspect.exe` 495,104, and eight `bench --dump` SHA-256 hashes.
 
@@ -281,6 +281,8 @@ implemented as one bounded worktree migration because the type change was
 interdependent, with checkpoint gates after each logical stage; no temporary
 installed/swapped tab state or duplicate authoritative collection was added.
 Stopped before L4.1d and without merging `main`.
+
+Functional commit: `94a0498` (`refactor: represent pane tabs as explicit ordered TabStrip objects`); this documentation/verification update follows separately on the same branch.
 
 ## Original prompt (verbatim)
 

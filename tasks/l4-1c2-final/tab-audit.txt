@@ -1,0 +1,31 @@
+L4.1c.2 explicit-tab audit (2026-12-15)
+
+Removed authoritative derived collections (no matches under src/):
+  kinds, session_tabs, closed_tabs, view_ids (as WindowState/App fields)
+Removed superseded persistence helpers (no matches under src/):
+  PendingTabs, PaneTabs, terminal_tab_labels, session_tab_of
+
+Authoritative tab state:
+  WindowState.tabs: HashMap<PaneId, TabStrip>
+  TabStrip { tabs: Vec<Tab>, active: Option<TabId> }
+  Tab { id: TabId, kind: TabKind, session_slot: usize }
+  TabKind::Session(SessionViewId) | Shell(ShellId) | Detail | Answer | System
+  WindowState.next_tab_id: u64 (monotonic, window-local, never reused)
+
+Inspection state keys:
+  WindowState.details: HashMap<TabId, DetailView>
+  WindowState.answers: HashMap<TabId, TextViewport>
+  WindowState.pending_shells: HashMap<ShellId, Option<PathBuf>>
+
+Compatibility derivations only:
+  App::kind / kind_in / active_pane_kind -> Tab::legacy_kind() from active strip tab
+  App::view_id / session_view -> scan TabKind::Session(_) in strip
+  App::tab_is_open / open_tabs / extra_session_tabs -> scan strip tabs
+  pane::Kind::Wall / SessionTab(n) -> derived from TabKind::Session + session_slot
+
+Terminal placement authorities:
+  Authoritative: explicit TabKind::Shell(ShellId) tab in pane strips.
+  Mirror until L4.1d: PtyTab.owner / MissingShell.owner (debug-asserted in
+  add_shell_tab; tested by app::tab_strip_tests::terminal_tabs_reference_shells_and_match_owner_placement).
+  Restore plan: pending_shells maps reserved ShellId -> executable; the tab is
+  already present in the strip before open_restored_terminals spawns.
