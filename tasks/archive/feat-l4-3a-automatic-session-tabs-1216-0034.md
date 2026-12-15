@@ -115,9 +115,9 @@
 - [x] Preserve concurrent monitoring and existing layout compatibility.
   - Where: no changes to polling/reader ownership or `layout.conf` vocabulary; restored default views keep automatic provenance.
   - Evidence: full suite passes; all eight bench dumps identical to `tasks/archive/l4-3a-followup-final/`; persistence test passes.
-- [ ] Run targeted verification, commit and push according to AGENTS.md.
+- [x] Run targeted verification, commit and push according to AGENTS.md.
   - Where: `tasks/archive/l4-3a-history-final/` (`fmt.log`, `clippy.log`, `test.log`, `build.log`, `test-inventory.txt`, `sizes.txt`, `dump-final.sha256`, dump files); `README.md`, `docs/SESSION-IMPORT.md`, `AGENTS.md`.
-  - Evidence: fmt/clippy/test/release build exits 0; all eight dump hashes identical to follow-up 1 baseline; pending closure commit and push evidence update.
+  - Evidence: fmt/clippy/test/release build exits 0; final full gate lib 373 passed / 0 failed / 11 ignored, main 4, duration_terminal 1; all eight dump hashes identical to follow-up 1 baseline; feature commit `917b1ab` (`docs` correction `a52f764`); `git push origin l4-2a-concurrent-monitoring` updated `7bf5765..917b1ab`; `git ls-remote` confirmed `917b1ab` on the remote branch.
 
 ## Report
 
