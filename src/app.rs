@@ -355,23 +355,29 @@ impl App {
     }
 
     // ---- the shared projection, owned by the current session's record ----
+    // Test-facing views of the workspace's current session; production rendering
+    // and interpretation resolve through the receiving view's own record.
 
     /// Activity ids in display order; the Execution wall's slots.
+    #[cfg(test)]
     pub(crate) fn wall_ids(&self) -> &[String] {
         &self.ws.current().projection().wall_ids
     }
 
     /// The round group of each Execution slot.
+    #[cfg(test)]
     pub(crate) fn wall_groups(&self) -> &[usize] {
         &self.ws.current().projection().wall_groups
     }
 
     /// The Context wall's index, rows and references.
+    #[cfg(test)]
     pub(crate) fn context(&self) -> &crate::context::Context {
         &self.ws.current().projection().context
     }
 
-    /// The newest activity of the current session, for Live Detail.
+    /// The newest activity of the current session, for test assertions.
+    #[cfg(test)]
     pub(crate) fn live_id(&self) -> Option<DetailId> {
         self.ws.current().projection().live_id.clone()
     }
@@ -507,13 +513,14 @@ impl App {
         }
     }
 
-    /// Slots in the view's current mode. An installed snapshot projects its own count;
-    /// the live demo wall reads the shared clock.
+    /// Slots in the view's current mode, read from the record the view is bound to.
+    /// An installed snapshot projects its own count; a demo record reads its shared
+    /// arrival count.
     pub(crate) fn slots(&self, view: &SessionView) -> usize {
-        if self.snapshot().is_some() {
-            view.slots
-        } else {
-            self.demo_arrived()
+        match self.ws.get(view.session) {
+            Some(record) if record.snapshot().is_some() => view.slots,
+            Some(record) => record.events().len(),
+            None => 0,
         }
     }
 
@@ -575,7 +582,10 @@ impl App {
             return;
         };
         self.refresh_layout(view_id, body.width);
-        let context_empty = self.context().rows.is_empty();
+        let context_empty = self
+            .ws
+            .get(self.views.get(view_id).session)
+            .is_none_or(|record| record.projection().context.rows.is_empty());
         let view = self.views.get_mut(view_id);
         let window_h = view.wall_window_h(self.window_rows, body.height);
         view.clamp_scroll(window_h);
@@ -693,6 +703,12 @@ impl App {
     pub(crate) fn install_snapshot(&mut self, session: crate::session::Session) {
         if self.ws.current().demo().is_some() {
             let old = self.ws.current_id();
+            for id in self.views.ids().collect::<Vec<_>>() {
+                if self.views.get(id).session == old {
+                    let follow = self.views.get(id).follow;
+                    self.views.get_mut(id).reset_for_replacement(follow);
+                }
+            }
             let new = self
                 .ws
                 .install(SessionSource::Static(StaticSession { snapshot: session }));
@@ -769,21 +785,49 @@ impl App {
     }
 
     pub fn restart_session(&mut self, mode: Mode) {
-        if self.snapshot().is_some() {
+        let session = self.ws.current_id();
+        if self
+            .ws
+            .get(session)
+            .is_none_or(|record| record.snapshot().is_some())
+        {
             return;
         }
         self.clear_text_selection();
         self.mode = mode;
-        if let Some(demo) = self.demo_mut() {
+        if let Some(demo) = self.ws.get_mut(session).and_then(|r| r.demo_mut()) {
             demo.restart(mode);
         }
-        self.details.clear();
-        self.answers.clear();
+        let stale_details: Vec<crate::bsp::PaneId> = self
+            .details
+            .keys()
+            .copied()
+            .filter(|&pane| self.detail_session(pane) == Some(session))
+            .collect();
+        for pane in stale_details {
+            self.details.remove(&pane);
+        }
+        let stale_answers: Vec<crate::bsp::PaneId> = self
+            .answers
+            .iter()
+            .filter(|(_, viewport)| {
+                viewport
+                    .event
+                    .as_ref()
+                    .is_none_or(|target| target.session == session)
+            })
+            .map(|(&pane, _)| pane)
+            .collect();
+        for pane in stale_answers {
+            self.answers.remove(&pane);
+        }
         self.detail_scroll_drag = None;
-        // A new clock invalidates every view's inspection position, not just one. A
-        // live stream keeps following; there is no parked recording to preserve.
+        // A new clock invalidates every bound view's inspection position. A live
+        // stream keeps following; there is no parked recording to preserve.
         for id in self.views.ids().collect::<Vec<_>>() {
-            self.views.get_mut(id).reset_for_replacement(true);
+            if self.views.get(id).session == session {
+                self.views.get_mut(id).reset_for_replacement(true);
+            }
         }
         self.last_tick = Instant::now();
     }
@@ -852,17 +896,20 @@ impl App {
     ///
     /// Mode, brick size, slot count and geometry change in one step, so a renderer can
     /// never build tiles from one mode's geometry against the other mode's projection.
+    /// Toggle a wall between Execution and Context for the view's bound session.
     pub(crate) fn toggle_wall_in(&mut self, view_id: SessionViewId) {
-        let Some(s) = self.snapshot() else {
-            return;
-        };
-        let session = self.ws.current_id();
+        let session = self.views.get(view_id).session;
         let mapped = {
             let view = self.views.get(view_id);
+            let record = self.ws.get(session);
+            let Some((record, snapshot)) = record.and_then(|r| r.snapshot().map(|s| (r, s))) else {
+                return;
+            };
+            let projection = record.projection();
             view.sel.and_then(|slot| {
                 if view.in_context {
-                    let id = self.context().execution_id(s, slot)?;
-                    self.wall_ids().iter().position(|v| v == id)
+                    let id = projection.context.execution_id(snapshot, slot)?;
+                    projection.wall_ids.iter().position(|v| v == id)
                 } else {
                     let previous = view
                         .other_wall
@@ -872,13 +919,16 @@ impl App {
                         .map(|target| &target.id);
                     let preferred = match previous {
                         Some(DetailId::Input { round, source }) => {
-                            self.context().slot(round, Some(*source))
+                            projection.context.slot(round, Some(*source))
                         }
-                        Some(DetailId::Imported(id)) => self.context().slot(id, None),
+                        Some(DetailId::Imported(id)) => projection.context.slot(id, None),
                         _ => None,
                     };
-                    self.context()
-                        .matching_slot(s, self.wall_ids().get(slot)?, preferred)
+                    projection.context.matching_slot(
+                        snapshot,
+                        projection.wall_ids.get(slot)?,
+                        preferred,
+                    )
                 }
             })
         };
@@ -897,7 +947,13 @@ impl App {
             view.other_wall
                 .as_ref()
                 .and_then(|state| state.selected.as_ref())
-                .and_then(|id| self.slot_in_wall(id, !was_context))
+                .and_then(|target| {
+                    if target.session != session {
+                        return None;
+                    }
+                    let record = self.ws.get(target.session)?;
+                    record.slot_in_wall(&target.id, !was_context)
+                })
         };
         let saved = SavedWall {
             selected,
@@ -909,11 +965,13 @@ impl App {
         let previous = self.views.get_mut(view_id).other_wall.replace(saved);
         self.context_drag = None;
         let state = previous.unwrap_or_default();
-        let slots = if was_context {
-            self.wall_ids().len()
-        } else {
-            self.context().count
-        };
+        let slots = self.ws.get(session).map_or(0, |record| {
+            if was_context {
+                record.projection().wall_ids.len()
+            } else {
+                record.projection().context.count
+            }
+        });
         let view = self.views.get_mut(view_id);
         view.in_context = !view.in_context;
         std::mem::swap(&mut view.size, &mut view.other_size);
@@ -935,16 +993,34 @@ impl App {
 
     // Reindex on snapshot installation, never on a static redraw.
     //
-    // The projection is built once and every view is reindexed from it: the ids are
-    // mode-independent, while each view keeps its own slot count, selection by
-    // identity and geometry. A view inspecting an older part of the recording
-    // therefore survives new evidence without losing its position.
+    // The projection is built once per record and only the views bound to that
+    // session are reindexed from it: the ids are mode-independent, while each view
+    // keeps its own slot count, selection by identity and geometry. A view
+    // inspecting an older part of the recording therefore survives new evidence
+    // without losing its position, and views of other sessions are untouched.
     pub(crate) fn sync_wall(&mut self) {
-        let ids: Vec<SessionViewId> = self.views.ids().collect();
+        let session = self.ws.current_id();
+        self.sync_session(session);
+    }
+
+    /// Rebuild one session's projection and reindex only the views bound to it.
+    pub(crate) fn sync_session(&mut self, session: SessionId) {
+        if self.ws.get(session).is_none() {
+            return;
+        }
+        let ids: Vec<SessionViewId> = self
+            .views
+            .ids()
+            .filter(|&id| self.views.get(id).session == session)
+            .collect();
         for &view_id in &ids {
             self.remember_wall_anchor(view_id);
         }
-        if self.snapshot().is_none() {
+        if self
+            .ws
+            .get(session)
+            .is_none_or(|record| record.snapshot().is_none())
+        {
             return;
         }
         let before: Vec<(SessionViewId, bool, Option<DetailTarget>, bool)> = ids
@@ -963,9 +1039,18 @@ impl App {
             .collect();
         // The record rebuilds its projection once; every view of this session
         // reindexes from that same projection.
-        let lengths_changed = self.ws.current_mut().reproject();
-        let exec_slots = self.wall_ids().len();
-        let context_slots = self.context().count;
+        let lengths_changed = self
+            .ws
+            .get_mut(session)
+            .expect("the record exists")
+            .reproject();
+        let (exec_slots, context_slots) = {
+            let record = self.ws.get(session).expect("the record exists");
+            (
+                record.projection().wall_ids.len(),
+                record.projection().context.count,
+            )
+        };
         for (view_id, was_empty, selected, in_context) in before {
             let slots = if in_context {
                 context_slots
@@ -974,7 +1059,12 @@ impl App {
             };
             let sel = selected
                 .as_ref()
-                .and_then(|id| self.slot_in_wall(id, in_context))
+                .filter(|target| target.session == session)
+                .and_then(|target| {
+                    self.ws
+                        .get(target.session)
+                        .and_then(|record| record.slot_in_wall(&target.id, in_context))
+                })
                 .or_else(|| (was_empty && slots > 0).then_some(0));
             let reset = in_context && lengths_changed;
             {
@@ -999,13 +1089,18 @@ impl App {
         }
         let next = {
             let view = self.views.get(view_id);
+            let session = view.session;
+            let snapshot = self
+                .ws
+                .get(session)
+                .is_some_and(|record| record.snapshot().is_some());
             if view.follow {
                 Next::Set(None)
-            } else if self.snapshot().is_some()
+            } else if snapshot
                 && view
                     .wall_anchor
                     .as_ref()
-                    .is_none_or(|(_, y)| *y != view.scroll)
+                    .is_none_or(|(target, y)| *y != view.scroll || target.session != session)
             {
                 let top = view.scroll - view.scroll % usize::from(view.flow.size.pitch());
                 Next::Set(
@@ -1026,8 +1121,15 @@ impl App {
     fn restore_wall_anchor(&mut self, view_id: SessionViewId) {
         let target = {
             let view = self.views.get(view_id);
+            let session = view.session;
             view.wall_anchor.as_ref().and_then(|(id, _)| {
-                let slot = self.slot_in_wall(id, view.in_context)?;
+                if id.session != session {
+                    return None;
+                }
+                let slot = self
+                    .ws
+                    .get(id.session)?
+                    .slot_in_wall(&id.id, view.in_context)?;
                 let block = view.flow.block(slot)?;
                 Some((id.clone(), block.y))
             })
@@ -1072,14 +1174,17 @@ impl App {
         // Reveal the new question in a Session view the user can see: the receiving
         // pane's own when it shows one, else the view input last reached. A pane that
         // only keeps a hidden Session tab must not absorb the reveal.
+        let demo_session = self.ws.current_id();
         let shown = match self.kind() {
             pane::Kind::Wall | pane::Kind::SessionTab(_) => self.session_view(self.layout.focus()),
             _ => None,
         };
         if let Some(view) = shown.or_else(|| self.default_view_id()) {
-            let view = self.views.get_mut(view);
-            view.sel = Some(index);
-            view.follow = true;
+            if self.views.get(view).session == demo_session {
+                let view = self.views.get_mut(view);
+                view.sel = Some(index);
+                view.follow = true;
+            }
         }
     }
 
@@ -1121,7 +1226,10 @@ impl App {
     }
 
     pub fn tile_glyph(&self, size: Size, ev: &Event) -> String {
-        let clock = self.demo_clock();
+        self.tile_glyph_at(size, ev, self.demo_clock())
+    }
+
+    pub(crate) fn tile_glyph_at(&self, size: Size, ev: &Event, clock: u64) -> String {
         let st = ev.status_at(clock);
         if st == Status::Failed
             || (st == Status::Running
@@ -1153,20 +1261,30 @@ impl App {
             }
         }
         self.remember_wall_anchor(view_id);
-        let slots = self.slots(self.views.get(view_id));
-        let mut flow = std::mem::take(&mut self.views.get_mut(view_id).flow);
-        let view = self.views.get(view_id);
-        if view.in_context {
-            flow.recompute_rows(
-                slots,
-                width,
-                view.size,
-                glyphs,
-                Some(self.context().margin(width, view.size.dims().0)),
-                self.context().rows.iter().map(|r| r.dot + 1 - r.start),
-            );
+        let (session, in_context, size, slots) = {
+            let view = self.views.get(view_id);
+            (view.session, view.in_context, view.size, self.slots(view))
+        };
+        let margin_and_lengths = if in_context {
+            self.ws.get(session).map(|record| {
+                let context = &record.projection().context;
+                (
+                    Some(context.margin(width, size.dims().0)),
+                    context
+                        .rows
+                        .iter()
+                        .map(|r| r.dot + 1 - r.start)
+                        .collect::<Vec<_>>(),
+                )
+            })
         } else {
-            flow.recompute(slots, width, view.size, glyphs);
+            None
+        };
+        let mut flow = std::mem::take(&mut self.views.get_mut(view_id).flow);
+        if let Some((margin, lengths)) = margin_and_lengths {
+            flow.recompute_rows(slots, width, size, glyphs, margin, lengths);
+        } else {
+            flow.recompute(slots, width, size, glyphs);
         }
         self.views.get_mut(view_id).flow = flow;
         self.restore_wall_anchor(view_id);
@@ -1358,7 +1476,8 @@ impl App {
     fn move_sel(&mut self, view_id: SessionViewId, dir: i8, viewport_h: u16) {
         let (slots, imported) = (
             self.slots(self.views.get(view_id)),
-            self.snapshot().is_some(),
+            self.view_record(view_id)
+                .is_some_and(|record| record.snapshot().is_some()),
         );
         self.views
             .get_mut(view_id)
@@ -1368,7 +1487,8 @@ impl App {
     fn move_sel_linear(&mut self, view_id: SessionViewId, dir: i8, viewport_h: u16) {
         let (slots, imported) = (
             self.slots(self.views.get(view_id)),
-            self.snapshot().is_some(),
+            self.view_record(view_id)
+                .is_some_and(|record| record.snapshot().is_some()),
         );
         self.views
             .get_mut(view_id)

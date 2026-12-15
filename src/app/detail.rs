@@ -95,6 +95,7 @@ impl App {
             .is_none_or(|v| !v.live && v.pinned.is_none())
             && !view.in_context
         {
+            self.ws.get(view.session)?;
             return view.sel.filter(|&i| i < self.slots(view));
         }
         let target = self.detail_id(pane)?;
@@ -122,15 +123,45 @@ impl App {
         self.ws.get(target.session)?.events().get(index)
     }
 
+    /// The session whose activity an unpinned or live Detail follows: the last
+    /// interacted Session view's session, falling back to the workspace's current
+    /// session only when no Session view exists at all.
+    fn detail_source_session(&self) -> Option<SessionId> {
+        self.default_view_id()
+            .map(|id| self.views.get(id).session)
+            .or_else(|| self.ws.active_id())
+    }
+
+    /// The session a Detail pane's target belongs to, independent of whether the
+    /// target is currently available. A pin names its session even when the
+    /// session or activity is missing, so resolution cannot fall back.
+    pub(crate) fn detail_session(&self, pane: crate::bsp::PaneId) -> Option<SessionId> {
+        if let Some(detail) = self.details.get(&pane) {
+            if detail.live {
+                return self.detail_source_session();
+            }
+            if let Some(target) = &detail.pinned {
+                return Some(target.session);
+            }
+        }
+        self.detail_source_session()
+    }
+
     pub(super) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailTarget> {
         if self.details.get(&pane).is_some_and(|v| v.live) {
-            let session = self.ws.current_id();
-            return self.live_id().map(|id| DetailTarget::new(session, id));
+            let session = self.detail_source_session()?;
+            let record = self.ws.get(session)?;
+            return record
+                .projection()
+                .live_id
+                .clone()
+                .map(|id| DetailTarget::new(session, id));
         }
         if let Some(target) = self.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
             return self.resolve_target(target);
         }
         let view = self.views.get(self.default_view_id()?);
+        self.ws.get(view.session)?;
         view.sel
             .filter(|&i| i < self.slots(view))
             .map(|i| self.slot_id(view.id(), i))
@@ -162,12 +193,21 @@ impl App {
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
         let mut event = self.detail_id(pane);
-        if event.is_none() && self.playback().is_none() {
-            // A pin whose event disappeared becomes a Follow view.
-            if let Some(view) = self.details.get_mut(&pane) {
-                view.pinned = None;
+        if event.is_none() {
+            // A pin whose event disappeared becomes a Follow view, unless its own
+            // session is a recording that may still reveal the pinned activity.
+            let waiting_on_playback = self
+                .details
+                .get(&pane)
+                .and_then(|view| view.pinned.as_ref())
+                .and_then(|target| self.ws.get(target.session))
+                .is_some_and(|record| record.playback().is_some());
+            if !waiting_on_playback {
+                if let Some(view) = self.details.get_mut(&pane) {
+                    view.pinned = None;
+                }
+                event = self.detail_id(pane);
             }
-            event = self.detail_id(pane);
         }
         let view = self.details.entry(pane).or_default();
         view.viewport.show(event);
@@ -254,30 +294,47 @@ impl App {
     }
 
     pub(crate) fn answer_viewport(&mut self, pane: crate::bsp::PaneId) -> &mut TextViewport {
-        let event = self
-            .answer_event()
-            .map(|event| DetailTarget::new(self.ws.current_id(), DetailId::Demo(event.id)));
+        let event = self.answer_session().and_then(|session| {
+            let id = self.answer_event()?.id;
+            Some(DetailTarget::new(session, DetailId::Demo(id)))
+        });
         let viewport = self.answers.entry(pane).or_default();
         viewport.show(event);
         viewport
     }
 
+    fn answer_session(&self) -> Option<SessionId> {
+        self.default_view_id()
+            .map(|id| self.views.get(id).session)
+            .or_else(|| self.ws.active_id())
+    }
+
+    /// The demo clock of the session the Answer pane belongs to.
+    pub(crate) fn answer_clock(&self) -> u64 {
+        self.answer_session()
+            .and_then(|session| self.ws.get(session))
+            .map_or(0, SessionRecord::demo_clock)
+    }
+
     pub fn answer_event(&self) -> Option<&Event> {
-        let view = self.views.get(self.default_view_id()?);
-        view.sel
-            .and_then(|index| self.events().get(index))
+        let record = self.ws.get(self.answer_session()?)?;
+        let events = record.events();
+        self.default_view_id()
+            .and_then(|id| self.views.get(id).sel)
+            .and_then(|index| events.get(index))
             .and_then(|event| {
                 if event.kind == data::Kind::Answer {
                     let parent = event.parent?;
-                    self.events().iter().find(|request| request.id == parent)
+                    events.iter().find(|request| request.id == parent)
                 } else {
                     event.question.as_ref().map(|_| event)
                 }
             })
             .or_else(|| {
-                self.demo()
+                record
+                    .demo()
                     .and_then(|demo| demo.latest_question)
-                    .and_then(|index| self.events().get(index))
+                    .and_then(|index| events.get(index))
             })
     }
 }

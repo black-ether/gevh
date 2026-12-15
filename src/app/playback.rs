@@ -27,11 +27,14 @@ impl App {
         let Some(player) = self.playback() else {
             return;
         };
+        let session = self.ws.current_id();
         if player.restarting(action) {
             self.clear_text_selection();
-            // Restarting the recording drops every view's inspection position.
+            // Restarting the recording drops only the views bound to that session.
             for id in self.views.ids().collect::<Vec<_>>() {
-                self.views.get_mut(id).reset_for_replacement(false);
+                if self.views.get(id).session == session {
+                    self.views.get_mut(id).reset_for_replacement(false);
+                }
             }
             self.context_drag = None;
             self.hits.blocks.clear();
@@ -42,7 +45,8 @@ impl App {
             }
         }
         self.ws
-            .current_mut()
+            .get_mut(session)
+            .expect("the recorded session exists")
             .recorded_mut()
             .unwrap()
             .control(action, now);
@@ -54,16 +58,23 @@ impl App {
     }
 
     pub(super) fn seek(&mut self, target: Duration) {
-        // Capture every view's selection before the projection is replaced: the slot
-        // index is only meaningful against the projection it was read from.
+        let session = self.ws.current_id();
+        // Capture each bound view's selection before the projection is replaced: the
+        // slot index is only meaningful against the projection it was read from.
         let before: Vec<(SessionViewId, Option<usize>)> = self
             .views
             .ids()
+            .filter(|&id| self.views.get(id).session == session)
             .map(|id| (id, self.views.get(id).sel))
             .collect();
-        self.ws.current_mut().recorded_mut().unwrap().seek(target);
+        self.ws
+            .get_mut(session)
+            .expect("the recorded session exists")
+            .recorded_mut()
+            .unwrap()
+            .seek(target);
         self.playback_frame = None;
-        self.sync_wall();
+        self.sync_session(session);
         // Preserve surviving identities. Only the manual selection can
         // fall back to a nearby slot. Pins wait for their exact identity.
         for (view_id, selected) in before {
@@ -75,17 +86,24 @@ impl App {
             let (anchor_alive, saved_anchor_alive, saved_selected_alive) = {
                 let view = self.views.get(view_id);
                 (
-                    view.wall_anchor
-                        .as_ref()
-                        .is_none_or(|(id, _)| self.slot_in_wall(id, view.in_context).is_some()),
+                    view.wall_anchor.as_ref().is_none_or(|(target, _)| {
+                        target.session == session
+                            && self.slot_in_wall(target, view.in_context).is_some()
+                    }),
                     view.other_wall
                         .as_ref()
                         .and_then(|saved| saved.anchor.as_ref())
-                        .is_none_or(|(id, _)| self.slot_in_wall(id, !view.in_context).is_some()),
+                        .is_none_or(|(target, _)| {
+                            target.session == session
+                                && self.slot_in_wall(target, !view.in_context).is_some()
+                        }),
                     view.other_wall
                         .as_ref()
                         .and_then(|saved| saved.selected.as_ref())
-                        .is_none_or(|id| self.slot_in_wall(id, !view.in_context).is_some()),
+                        .is_none_or(|target| {
+                            target.session == session
+                                && self.slot_in_wall(target, !view.in_context).is_some()
+                        }),
                 )
             };
             let view = self.views.get_mut(view_id);
@@ -110,7 +128,9 @@ impl App {
         self.hits.file_links.clear();
         self.hits.text_areas.clear();
         for id in self.views.ids().collect::<Vec<_>>() {
-            self.refresh_view_geometry(id);
+            if self.views.get(id).session == session {
+                self.refresh_view_geometry(id);
+            }
         }
     }
 
@@ -118,13 +138,14 @@ impl App {
         if self.timeline_drag.is_some() {
             return false;
         }
+        let session = self.ws.current_id();
         let advanced = self
             .ws
-            .current_mut()
-            .recorded_mut()
+            .get_mut(session)
+            .and_then(|record| record.recorded_mut())
             .is_some_and(|recorded| recorded.advance(now));
         if advanced {
-            self.sync_wall();
+            self.sync_session(session);
             true
         } else {
             self.playback_frame.is_some_and(|deadline| now >= deadline)

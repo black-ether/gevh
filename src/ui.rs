@@ -704,6 +704,8 @@ fn draw_wall_area(
         area.height -= 1;
     }
     prepare_wall(app, view_id, area);
+    let session = app.view_session(view_id);
+    let record = app.ws.get(session);
     let view = app.views.get(view_id);
     let window_h = view.wall_window_h(app.window_rows, area.height);
     hits.wall_scroll = view.scroll_rows(window_h);
@@ -711,10 +713,10 @@ fn draw_wall_area(
     hits.wall = area;
 
     let tile_h = view.size.tile_h();
-    let now = app.demo_clock();
+    let now = record.map_or(0, |record| record.demo_clock());
     let sel = view.sel;
     let glyphs = app.glyphs;
-    let current = app.current_running();
+    let current = record.and_then(|record| record.current_running());
     let animate = app.animate;
     let buf = frame.buffer_mut();
     if view.in_context && app.slots(view) == 0 {
@@ -734,7 +736,9 @@ fn draw_wall_area(
         } else {
             palette.border
         };
-        draw_input_references(buf, app, view, area, ink);
+        if let Some(record) = record {
+            draw_input_references(buf, &record.projection().context, view, area, ink);
+        }
     }
     let margin = view.flow.margin;
     let first = hits.wall_scroll / pitch;
@@ -768,11 +772,15 @@ fn draw_wall_area(
             let x = area.x + view.flow.screen_x(block, left).unwrap();
             let vis = Rect::new(x, top, block.w, bottom - top);
             hits.blocks.push((ev_idx, vis));
-            if let Some(session) = app.snapshot() {
+            let Some(record) = record else {
+                continue;
+            };
+            if let Some(session) = record.snapshot() {
                 let tile = if view.in_context {
-                    let row = &app.context().rows[n];
+                    let context = &record.projection().context;
+                    let row = &context.rows[n];
                     let round = row.round(session);
-                    if let Some(input) = app.context().input(session, ev_idx) {
+                    if let Some(input) = context.input(session, ev_idx) {
                         WallTile {
                             heat: None,
                             group: input.origin,
@@ -798,7 +806,7 @@ fn draw_wall_area(
                 } else {
                     // The geometry and the projection have the same length by
                     // construction; a checked lookup keeps a stale pair harmless.
-                    let Some(id) = app.wall_ids().get(ev_idx) else {
+                    let Some(id) = record.projection().wall_ids.get(ev_idx) else {
                         debug_assert!(false, "wall geometry outlived its projection");
                         continue;
                     };
@@ -806,7 +814,7 @@ fn draw_wall_area(
                         debug_assert!(false, "projected activity is missing");
                         continue;
                     };
-                    let Some(&group) = app.wall_groups().get(ev_idx) else {
+                    let Some(&group) = record.projection().wall_groups.get(ev_idx) else {
                         debug_assert!(false, "wall geometry outlived its projection");
                         continue;
                     };
@@ -829,7 +837,10 @@ fn draw_wall_area(
                 draw_execution_tile(buf, app, view, &palette, vis, ev_idx, tile, bg);
                 continue;
             }
-            let ev = &app.events()[ev_idx];
+            let Some(ev) = record.events().get(ev_idx) else {
+                debug_assert!(false, "demo wall geometry outlived its events");
+                continue;
+            };
             draw_tile(
                 buf,
                 ev.io,
@@ -841,7 +852,7 @@ fn draw_wall_area(
                 glyphs,
                 animate,
                 now,
-                &app.tile_glyph(view.size, ev),
+                &app.tile_glyph_at(view.size, ev, now),
                 ev.tokens > crate::data::EXPENSIVE_TOKENS,
                 palette.accent,
                 app.session_colors.selection.color(),
@@ -907,7 +918,7 @@ fn input_label(tokens: u64) -> String {
 /// Try the other side of the arrow at edges and keep a cell between labels.
 fn draw_input_references(
     buf: &mut Buffer,
-    app: &App,
+    context: &crate::context::Context,
     view: &crate::session_view::SessionView,
     wall: Rect,
     ink: Color,
@@ -915,7 +926,7 @@ fn draw_input_references(
     let width = usize::from(wall.width);
     let y = wall.bottom();
     let style = Style::new().fg(ink);
-    if app.context().references.is_empty() {
+    if context.references.is_empty() {
         let label = if width >= 28 {
             "Input tok refs · unavailable"
         } else {
@@ -933,8 +944,8 @@ fn draw_input_references(
                 .all(|&(start, end)| x > end || x + len < start)
     };
     let left = view.left_column();
-    for (priority, &(n, tokens)) in app.context().references.iter().enumerate() {
-        let dot = &view.flow.blocks[app.context().rows[n].dot];
+    for (priority, &(n, tokens)) in context.references.iter().enumerate() {
+        let dot = &view.flow.blocks[context.rows[n].dot];
         let Some(x) = view.flow.screen_x(dot, left) else {
             // The first sample is the newest recorded input. Reserve its
             // right-edge label before fitting any secondary arrows.
@@ -1583,7 +1594,9 @@ fn draw_pane(
         };
         // Use the existing border when tabs occupy the toolbar.
         let free = inner.right().saturating_sub(x);
-        let imported = app.snapshot().is_some();
+        let imported = app
+            .view_record(view)
+            .is_some_and(|record| record.snapshot().is_some());
         let needed = if imported { 11 } else { 5 };
         let y = if free >= needed { inner.y } else { area.y };
         let room = if y == inner.y { free } else { inner.width };
@@ -1765,7 +1778,7 @@ fn draw_answer(f: &mut Frame, app: &mut App, pane: crate::bsp::PaneId, body: Rec
         Line::raw(trunc(&event.title, body.width as usize)),
         Line::default(),
     ];
-    if event.status_at(app.demo_clock()) == Status::Running {
+    if event.status_at(app.answer_clock()) == Status::Running {
         lines.push(Line::raw("Waiting for a reply…"));
     } else {
         lines.push(Line::styled("Prototype answer", label_style));
@@ -1854,6 +1867,17 @@ fn draw_detail_tab(
     let in_context = app.detail_in_context();
     let pinned = app.prepare_detail(pane).pinned.is_some();
     let event_index = app.detail_event_index(pane);
+    let detail_session = app.detail_session(pane);
+    let (has_snapshot, has_playback, has_live) = detail_session
+        .and_then(|session| app.ws.get(session))
+        .map_or((false, false, false), |record| {
+            (
+                record.snapshot().is_some(),
+                record.playback().is_some(),
+                record.live().is_some(),
+            )
+        });
+    let detail_live = app.details.get(&pane).is_some_and(|view| view.live);
     let palette = app.theme.palette();
     let placeholder_style = key_style(&palette).fg(Color::Rgb(151, 158, 176));
     let pin_label = "";
@@ -1872,17 +1896,17 @@ fn draw_detail_tab(
         hits.detail_pin_buttons.push((pane, button));
     }
     let mut actions_end = button.x;
-    if app.snapshot().is_some() && body.width >= pin_width + 5 {
+    if has_snapshot && body.width >= pin_width + 5 {
         let width = if body.width >= 34 { 6 } else { 4 };
         let live = Rect::new(button.x - width - 1, body.y, width, 1);
-        let style = if app.details[&pane].live {
+        let style = if detail_live {
             key_style(&palette).fg(palette.accent).bold().reversed()
-        } else if app.playback().is_some() || app.live().is_some() {
+        } else if has_playback || has_live {
             key_style(&palette)
         } else {
             placeholder_style
         };
-        if app.playback().is_some() || app.live().is_some() {
+        if has_playback || has_live {
             hits.live_buttons.push((pane, live));
         }
         f.render_widget(Paragraph::new("Live").centered().style(style), live);
@@ -1906,14 +1930,17 @@ fn draw_detail_tab(
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
     let Some(index) = event_index else {
-        if let Some(live) = app.live() {
+        if let Some(live) = detail_session
+            .and_then(|session| app.ws.get(session))
+            .and_then(|record| record.live())
+        {
             f.render_widget(
                 Paragraph::new(live.status.as_str()).style(placeholder_style),
                 body,
             );
             return;
         }
-        if app.playback().is_some() && (pinned || app.details[&pane].live) {
+        if has_playback && (pinned || detail_live) {
             let wait = if pinned {
                 "Waiting for pinned item"
             } else {
@@ -1946,13 +1973,19 @@ fn draw_detail_tab(
         return;
     };
     let input = app.detail_input(pane);
-    let imported = app.snapshot().map(|s| {
+    let detail_record = detail_session.and_then(|session| app.ws.get(session));
+    let imported = detail_record.and_then(|record| {
+        let s = record.snapshot()?;
         let view = match input {
             Some(i) => s.semantic_input(i.model, i.item),
-            None => s.semantic_activity(&app.wall_ids()[index]).unwrap(),
+            None => s.semantic_activity(record.projection().wall_ids.get(index)?)?,
         };
-        (s, view)
+        Some((s, view))
     });
+    let demo_clock = detail_record.map_or(0, |record| record.demo_clock());
+    let demo_io = detail_record
+        .and_then(|record| record.events().get(index))
+        .map_or("", |event| event.io.label());
     let (id, title, st, tokens, timing, file) = if let Some((_, view)) = &imported {
         use crate::execution;
         (
@@ -1964,15 +1997,17 @@ fn draw_detail_tab(
             execution::target(&view.content),
         )
     } else {
-        let ev = &app.events()[index];
+        let ev = detail_record
+            .and_then(|record| record.events().get(index))
+            .expect("a resolved demo detail names a live event");
         (
             ev.id,
             ev.title.clone(),
-            ev.status_at(app.demo_clock()),
+            ev.status_at(demo_clock),
             Some(ev.tokens),
             format!(
                 "{:.1}s / {:.1}s  ",
-                (app.demo_clock().saturating_sub(ev.start_ms).min(ev.dur_ms)) as f64 / 1000.0,
+                (demo_clock.saturating_sub(ev.start_ms).min(ev.dur_ms)) as f64 / 1000.0,
                 ev.dur_ms as f64 / 1000.0
             ),
             ev.file.clone(),
@@ -2006,7 +2041,7 @@ fn draw_detail_tab(
         };
         format!("{label}  ")
     } else {
-        format!("{} {}  ", st_label(st), app.events()[index].io.label())
+        format!("{} {}  ", st_label(st), demo_io)
     };
     let number = input.map_or_else(
         || format!("#{id} "),
@@ -2162,8 +2197,9 @@ fn draw_detail_tab(
     if let Some((s, view)) = imported {
         let mut pending = false;
         let mut progress_row = 0;
+        let playback_for_detail = detail_record.and_then(|record| record.playback());
         let mut lines = if let Some(i) = input {
-            crate::execution::input_detail(s, i, &view, &palette, expanded, app.playback())
+            crate::execution::input_detail(s, i, &view, &palette, expanded, playback_for_detail)
         } else if expanded {
             crate::execution::metadata(s, s.resolve(view.id).unwrap())
         } else {
@@ -2171,13 +2207,17 @@ fn draw_detail_tab(
                 s,
                 &view,
                 &palette,
-                app.playback(),
+                playback_for_detail,
                 app.reveal_rate,
             );
             pending = unfinished;
             if in_context {
                 if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
-                    let n = app.wall_groups()[index] + 1;
+                    let n = detail_record
+                        .and_then(|record| record.projection().wall_groups.get(index))
+                        .copied()
+                        .unwrap_or(0)
+                        + 1;
                     let summary =
                         std::iter::once(format!("Round {n:02} · {} inputs", round.inputs.len()))
                             .chain(
@@ -2210,19 +2250,20 @@ fn draw_detail_tab(
             }
             lines
         };
-        let progress = if let Some(live) = app.live() {
+        let wall_count = detail_record.map_or(0, |record| record.projection().wall_ids.len());
+        let progress = if let Some(live) = detail_record.and_then(|record| record.live()) {
             vec![format!(
                 "Observed · {}/{} · {}s elapsed",
                 index + 1,
-                app.wall_ids().len(),
+                wall_count,
                 live.seconds
             )]
         } else {
             crate::execution::session_progress(
-                app.playback(),
+                playback_for_detail,
                 s.resolve(view.id).unwrap(),
                 index + 1,
-                app.wall_ids().len(),
+                wall_count,
                 out.width.saturating_sub(1),
             )
         };
@@ -2233,7 +2274,8 @@ fn draw_detail_tab(
                 .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
         );
         if pending {
-            app.playback_frame = app.playback().and_then(|p| p.frame_deadline());
+            let deadline = playback_for_detail.and_then(|player| player.frame_deadline());
+            app.playback_frame = deadline;
         }
         draw_detail_text(
             f,
@@ -2247,7 +2289,9 @@ fn draw_detail_tab(
         return;
     }
     let lines: Vec<Line> = {
-        let ev = &app.events()[index];
+        let ev = detail_record
+            .and_then(|record| record.events().get(index))
+            .expect("a resolved demo detail names a live event");
         let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
         lines.push(Line::from(Span::styled(
             format!(
@@ -2499,31 +2543,37 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         f.render_widget(Paragraph::new(message.as_str()), area);
         return;
     }
-    let position = if let Some(live) = app.live() {
-        Some(format!(
-            "gev · {} · {} observed · {}s elapsed",
-            live.status,
-            app.wall_ids().len(),
-            live.seconds
-        ))
-    } else {
-        app.snapshot().map(|_| {
-            let focus = app.layout.focus();
-            let tab = match app.kind_in(focus) {
-                crate::app::pane::Kind::SessionTab(tab) => Some(tab),
-                _ => None,
-            };
-            match app
-                .view_id(focus, tab)
-                .or_else(|| app.focused_session_view())
-            {
+    let focus = app.layout.focus();
+    let focus_tab = match app.kind_in(focus) {
+        crate::app::pane::Kind::SessionTab(tab) => Some(tab),
+        _ => None,
+    };
+    let focused_view = app
+        .view_id(focus, focus_tab)
+        .or_else(|| app.focused_session_view());
+    let focused_record = match focused_view {
+        Some(view) => app.view_record(view),
+        None => app.ws.active_id().and_then(|session| app.ws.get(session)),
+    };
+    let position = if let Some(record) = focused_record {
+        if let Some(live) = record.live() {
+            Some(format!(
+                "gev · {} · {} observed · {}s elapsed",
+                live.status,
+                record.projection().wall_ids.len(),
+                live.seconds
+            ))
+        } else {
+            record.snapshot().map(|_| match focused_view {
                 Some(id) => {
                     let view = app.views.get(id);
                     format!("{}/{}", view.sel.map_or(0, |i| i + 1), app.slots(view))
                 }
                 None => "0/0".to_owned(),
-            }
-        })
+            })
+        }
+    } else {
+        None
     };
     let available = area
         .right()
@@ -2569,40 +2619,42 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         hits.bottom_buttons.push((field, rect));
         x = rect.right() + 1;
     }
-    if let (Some(s), Some(position)) = (app.snapshot(), position) {
-        let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
-        let count = s.diagnostics.len();
-        let free = area.right().saturating_sub(x);
-        // The status text reports the Session wall the focused pane is showing.
-        let in_context = app
-            .focused_session_view()
-            .is_some_and(|id| app.views.get(id).in_context);
-        let mode = if in_context { "Context" } else { "Execution" };
-        if app.live().is_some() {
-            f.render_widget(
-                Paragraph::new(position)
-                    .right_aligned()
-                    .style(Style::new().fg(palette.accent)),
-                Rect::new(x, area.y, free, 1),
-            );
-            return;
-        }
-        let labels = [
-            format!("{adapter} · {mode} · {position} · read only · {count} diagnostics"),
-            format!("{adapter} · {position} · {count} diag"),
-            format!("{adapter} {position}"),
-            position,
-        ];
-        if let Some(label) = labels
-            .iter()
-            .find(|label| label.width() <= usize::from(free))
-        {
-            f.render_widget(
-                Paragraph::new(label.as_str())
-                    .right_aligned()
-                    .style(Style::new().fg(palette.muted)),
-                Rect::new(x, area.y, free, 1),
-            );
+    if let (Some(record), Some(position)) = (focused_record, position.clone()) {
+        if let Some(s) = record.snapshot() {
+            let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
+            let count = s.diagnostics.len();
+            let free = area.right().saturating_sub(x);
+            // The status text reports the Session wall the focused pane is showing.
+            let in_context = app
+                .focused_session_view()
+                .is_some_and(|id| app.views.get(id).in_context);
+            let mode = if in_context { "Context" } else { "Execution" };
+            if record.live().is_some() {
+                f.render_widget(
+                    Paragraph::new(position)
+                        .right_aligned()
+                        .style(Style::new().fg(palette.accent)),
+                    Rect::new(x, area.y, free, 1),
+                );
+                return;
+            }
+            let labels = [
+                format!("{adapter} · {mode} · {position} · read only · {count} diagnostics"),
+                format!("{adapter} · {position} · {count} diag"),
+                format!("{adapter} {position}"),
+                position,
+            ];
+            if let Some(label) = labels
+                .iter()
+                .find(|label| label.width() <= usize::from(free))
+            {
+                f.render_widget(
+                    Paragraph::new(label.as_str())
+                        .right_aligned()
+                        .style(Style::new().fg(palette.muted)),
+                    Rect::new(x, area.y, free, 1),
+                );
+            }
         }
     }
     if let Some((field, selected)) = app.bottom_menu {

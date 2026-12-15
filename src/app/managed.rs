@@ -140,21 +140,37 @@ impl App {
         self.clear_text_selection();
         self.context_drag = None;
         {
-            // A new recording drops every view's positions, keeping modes and Follow.
+            // A new recording drops positions of views bound to the replaced
+            // session, keeping modes and each view's Follow preference.
             for id in self.views.ids().collect::<Vec<_>>() {
-                let follow = self.views.get(id).follow;
-                self.views.get_mut(id).reset_for_replacement(follow);
+                if self.views.get(id).session == old {
+                    let follow = self.views.get(id).follow;
+                    self.views.get_mut(id).reset_for_replacement(follow);
+                }
             }
         }
         for detail in self.details.values_mut() {
-            detail.pinned = None;
-            detail.viewport = Default::default();
+            if detail
+                .pinned
+                .as_ref()
+                .is_some_and(|target| target.session == old)
+            {
+                detail.pinned = None;
+            }
+            if detail
+                .viewport
+                .event
+                .as_ref()
+                .is_none_or(|target| target.session == old)
+            {
+                detail.viewport = Default::default();
+            }
         }
         // L4.1a keeps one current session: the live record replaces whatever the
         // workspace held. A fresh record identity belongs to the new session.
         let new = self.ws.install(SessionSource::Live(binding));
         self.rebind_views(old, new);
-        self.sync_wall();
+        self.sync_session(new);
     }
 
     pub(super) fn poll_managed(&mut self) -> bool {
@@ -165,14 +181,16 @@ impl App {
             return self.scan();
         }
         let shell_exited = self.shells.get_mut(&shell).is_none_or(PtyTab::exited);
+        let session = self.ws.current_id();
         let polled = self
             .ws
-            .current_mut()
+            .get_mut(session)
+            .expect("the current record exists")
             .live_mut()
             .expect("the recorded source is live")
             .poll(shell_exited);
         if polled.installed {
-            self.sync_wall();
+            self.sync_session(session);
         }
         polled.changed
     }

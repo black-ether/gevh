@@ -262,3 +262,23 @@ Gate: `cargo check --all-targets` clean (two helper warnings resolved by checkpo
 `cargo fmt` applied, `workspace_tests` 9 passed / 0 failed and `view_tests` 10 passed /
 0 failed.
 
+### Checkpoint 3 — view-resolved rendering, navigation, Detail and projection
+
+Execution and Context rendering (`draw_wall_area`, `draw_input_references`, toolbar
+controls), selection/navigation/geometry (`refresh_layout`, `refresh_view_geometry`,
+`slots`, `move_sel*`, `toggle_wall_in`), Detail resolution (`detail_id`,
+`target_event_index`, `detail_session`, `detail_input`, `open_imported_file`,
+`prepare_detail`), Answer lookup/clock and live/playback projection updates now resolve
+through `SessionView.session` and that session's record. `sync_session` rebuilds one
+record and reindexes only its bound views; focus/input routing, follow updates, seek,
+restart and managed polling use it. `restart_session` resets only the demo session's
+bound views and clears only its Detail/Answer state; `register` resets only the replaced
+session's views and qualified pins. Remaining current-session accessors are workspace
+policy: main/bench snapshot, tab capability, demo prompt/clock, playback transport,
+discovery/spawn flavour and bottom-bar fallback when no Session view exists. Test-facing
+current projection accessors are `#[cfg(test)]` and production rendering no longer uses
+them.
+
+Gate: `cargo check --all-targets` clean, `cargo fmt` applied, full lib suite 281 passed /
+0 failed / 10 ignored.
+

@@ -362,7 +362,13 @@ impl App {
             return;
         }
         if self.kind() == pane::Kind::System {
-            if self.snapshot().is_some() {
+            let imported = self
+                .default_view_id()
+                .map_or(self.snapshot().is_some(), |id| {
+                    self.view_record(id)
+                        .is_some_and(|record| record.snapshot().is_some())
+                });
+            if imported {
                 return;
             }
             match self.shortcuts.resolve(key, Scope::Prompt) {
@@ -400,11 +406,15 @@ impl App {
         }
         match self.kind() {
             pane::Kind::Detail => {
-                if self.snapshot().is_some() && key.code == KeyCode::Enter {
+                let imported = self
+                    .detail_session(pane)
+                    .and_then(|session| self.ws.get(session))
+                    .is_some_and(|record| record.snapshot().is_some());
+                if imported && key.code == KeyCode::Enter {
                     self.toggle_metadata(pane);
                     return;
                 }
-                if self.snapshot().is_some() && key.code == KeyCode::Char('o') {
+                if imported && key.code == KeyCode::Char('o') {
                     self.open_imported_file(pane);
                     return;
                 }
@@ -448,7 +458,10 @@ impl App {
                     self.detail_event(pane)
                 } else {
                     let selected = view.and_then(|view| self.views.get(view).sel);
-                    selected.and_then(|i| self.events().get(i))
+                    selected.and_then(|i| {
+                        view.and_then(|view| self.view_record(view))
+                            .and_then(|record| record.events().get(i))
+                    })
                 };
                 if let Some(ev) = event {
                     if let Some(f) = ev.file.clone() {
@@ -456,7 +469,11 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('a') if self.snapshot().is_none() => {
+            KeyCode::Char('a')
+                if view
+                    .and_then(|view| self.view_record(view))
+                    .is_some_and(|record| record.snapshot().is_none()) =>
+            {
                 self.animate = !self.animate;
                 self.last_tick = Instant::now();
             }

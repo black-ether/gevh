@@ -1,0 +1,20 @@
+    Checking gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+warning: methods `wall_groups`, `context`, and `live_id` are never used
+   --> src\app.rs:365:19
+    |
+321 | impl App {
+    | -------- methods in this implementation
+...
+365 |     pub(crate) fn wall_groups(&self) -> &[usize] {
+    |                   ^^^^^^^^^^^
+...
+370 |     pub(crate) fn context(&self) -> &crate::context::Context {
+    |                   ^^^^^^^
+...
+375 |     pub(crate) fn live_id(&self) -> Option<DetailId> {
+    |                   ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `gevh` (lib) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.24s

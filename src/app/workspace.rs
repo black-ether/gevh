@@ -80,6 +80,11 @@ impl Workspace {
         self.active.expect("the workspace has a current session")
     }
 
+    /// The workspace's current session, when one exists.
+    pub(crate) fn active_id(&self) -> Option<SessionId> {
+        self.active
+    }
+
     /// Look up a session by identity. A stale or unknown identity resolves to
     /// nothing instead of the current session.
     pub(crate) fn get(&self, id: SessionId) -> Option<&SessionRecord> {
