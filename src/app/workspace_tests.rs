@@ -286,7 +286,7 @@ fn the_record_is_the_only_owner_of_session_resources() {
 }
 
 #[test]
-fn registering_a_second_recording_keeps_one_current_session() {
+fn registering_a_second_recording_retains_the_first_session() {
     use std::time::{Duration, Instant};
     let mut app = App::new();
     let (root, first) = recording(
@@ -314,18 +314,31 @@ fn registering_a_second_recording_keeps_one_current_session() {
     )
     .unwrap();
     app.register(ShellId(0), "gev", second);
-    assert_eq!(app.session_count(), 1, "no retained history in L4.1a");
+    assert_eq!(app.session_count(), 2, "sequential sessions are retained");
     assert_ne!(
         app.current_session_id(),
         first_id,
         "a new recording is a new session identity"
     );
-    wait(&mut app);
+    let retained = app
+        .ws
+        .get(first_id)
+        .expect("the first recording is retained");
     assert_eq!(
-        app.installed_snapshot()
+        retained
+            .snapshot()
+            .and_then(|snapshot| snapshot.session_id.as_deref()),
+        Some("first"),
+        "the retained record keeps its own snapshot"
+    );
+    wait(&mut app);
+    let monitored = app.ws.get(app.current_session_id()).unwrap();
+    assert_eq!(
+        monitored
+            .snapshot()
             .and_then(|snapshot| snapshot.session_id.as_deref()),
         Some("second"),
-        "the current record holds the newer recording"
+        "the monitored record holds the newer recording"
     );
 
     drop(app);

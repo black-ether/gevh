@@ -1,0 +1,17 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.45s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 10 tests
+test app::managed::tests::discovery_cost ... ignored, release directory polling cost
+test app::managed::tests::installed_gev ... ignored, requires installed gev with environment-enabled editor
+test app::managed::tests::installed_gev_ordinary ... ignored, requires installed gev with environment-enabled editor
+test app::managed::tests::terminal_input_bytes ... ignored, requires Python 3 on PATH and a VT-capable native PTY
+test app::managed::tests::discovery_boundary ... ok
+test app::managed::tests::a_second_registration_keeps_existing_real_session_views_and_positions ... ok
+test app::managed::tests::monitoring_continues_while_detached_and_after_reattachment ... ok
+test app::managed::tests::competing_panes ... ok
+test app::managed::tests::growing_pty ... ok
+test app::managed::tests::sequential_and_disconnected ... ok
+
+test result: ok. 6 passed; 0 failed; 4 ignored; 0 measured; 329 filtered out; finished in 0.95s
+

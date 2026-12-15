@@ -1,11 +1,12 @@
-use super::workspace::{Lifecycle, LiveBinding, SessionSource};
+use super::discovery::Selection;
+use super::workspace::{Lifecycle, LiveBinding, RegisterOutcome};
 use super::{pane, App, ShellId};
-use crate::{bsp::Dir, pty::PtyTab, session::gev};
+use crate::{bsp::Dir, pty::PtyTab};
 use portable_pty::CommandBuilder;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 impl App {
@@ -43,168 +44,91 @@ impl App {
         self.ws
             .current_mut()
             .begin_live(LiveBinding::waiting(shell, "gev"));
+        self.ws.set_discovery_enabled(true);
         Ok(())
     }
 
-    // The PTY event loop already wakes for shell output. Scan only when
-    // the workspace is free, considering all panes in the same pass.
+    // The PTY event loop already wakes for shell output. Scanning, selection
+    // policy and registration live in the workspace; this method preserves
+    // today's single-winner/ambiguity behavior for tests.
     fn discover(&mut self) -> io::Result<Option<(ShellId, PathBuf)>> {
-        let waiting = self
-            .live()
-            .filter(|live| live.state == Lifecycle::Waiting)
-            .map(|live| live.shell);
-        let mut candidates = Vec::new();
-        for (&id, tab) in &mut self.ws.shells {
-            if waiting.is_some_and(|owner| owner != id) {
-                continue;
-            }
-            let Some(root) = &tab.recording_root else {
-                continue;
-            };
-            let paths = gev::recordings(root, &tab.seen)?;
-            candidates.extend(paths.into_iter().map(|path| (id, path)));
-            if tab.exited() {
-                tab.recording_root = None;
-            }
-        }
-        for (id, path) in &candidates {
-            self.ws
-                .shells
-                .get_mut(id)
-                .unwrap()
-                .seen
-                .insert(path.clone());
-        }
-        match candidates.len() {
-            0 if waiting
-                .is_some_and(|id| self.ws.shells.get(&id).is_none_or(|tab| tab.exit.is_some())) =>
-            {
-                Err(io::Error::other("exited without recording"))
-            }
-            0 => Ok(None),
-            1 => Ok(candidates.pop()),
-            _ => Err(io::Error::other("ambiguous recordings skipped")),
+        let scan = self.ws.scan_discovery()?;
+        match super::discovery::policy(scan) {
+            Selection::None => Ok(None),
+            Selection::Register(shell, path) => Ok(Some((shell, path))),
+            Selection::Error(message) => Err(io::Error::other(message)),
         }
     }
 
     fn scan(&mut self) -> bool {
-        if self.ws.shells.is_empty()
-            && !self
-                .live()
-                .is_some_and(|live| live.state == Lifecycle::Waiting)
-            || Instant::now() < self.next_scan
-        {
+        if !self.ws.discovery_scan_due(Instant::now()) {
             return false;
         }
-        self.next_scan = Instant::now() + Duration::from_millis(250);
         match self.discover() {
-            Ok(None) => return false,
+            Ok(None) => false,
             Ok(Some((shell, path))) => {
                 self.register(shell, "gev", path);
+                true
             }
             Err(error) => {
                 let message = format!("Recording error · {error}");
-                if let Some(live) = self.ws.current_mut().live_mut() {
+                if let Some(live) = self.ws.monitored_mut().and_then(|record| record.live_mut()) {
                     if live.status == message {
                         return false;
                     }
                     live.status = message;
                     live.state = Lifecycle::Disconnected;
-                } else {
-                    if self.discovery_error.as_ref() == Some(&message) {
-                        return false;
-                    }
-                    self.discovery_error = Some(message);
+                } else if !self.ws.record_discovery_error(message) {
+                    return false;
                 }
+                true
             }
         }
-        true
     }
 
     pub(super) fn register(&mut self, shell: ShellId, harness: &'static str, path: PathBuf) {
-        if self
-            .live()
-            .is_some_and(|live| live.reader.is_some() || live.path.as_ref() == Some(&path))
-        {
-            return;
-        }
-        let mut binding = LiveBinding::waiting(shell, harness);
-        if let Some(previous) = self.live() {
-            binding.adopt_start(previous);
-        }
-        // The attached recording becomes this session: from the moment of
-        // attachment the workspace is in imported mode with an empty snapshot.
-        binding.installed = Some(Default::default());
-        if let Err(error) = binding.attach(path) {
-            binding.state = Lifecycle::Disconnected;
-            binding.status = format!("Recording error · {error}");
-        }
-        self.discovery_error = None;
-        // Projection IDs can repeat across recordings. Reset only
-        // recording-local state, keeping layout, modes and Live views.
-        let old = self.ws.current_id();
-        self.clear_text_selection();
-        self.context_drag = None;
-        {
-            // A new recording drops positions of views bound to the replaced
-            // session, keeping modes and each view's Follow preference.
-            for id in self.win.views.ids().collect::<Vec<_>>() {
-                if self.win.views.get(id).session == old {
-                    let follow = self.win.views.get(id).follow;
-                    self.win.views.get_mut(id).reset_for_replacement(follow);
-                }
-            }
-        }
-        for detail in self.win.details.values_mut() {
-            if detail
-                .pinned
-                .as_ref()
-                .is_some_and(|target| target.session == old)
-            {
-                detail.pinned = None;
-            }
-            if detail
-                .viewport
-                .event
-                .as_ref()
-                .is_none_or(|target| target.session == old)
-            {
-                detail.viewport = Default::default();
-            }
-        }
-        // L4.1a keeps one current session: the live record replaces whatever the
-        // workspace held. A fresh record identity belongs to the new session.
-        let new = self.ws.install(SessionSource::Live(binding));
-        self.rebind_views(old, new);
-        self.sync_session(new);
+        let (id, placeholders) = match self.ws.register_live(shell, harness, path) {
+            RegisterOutcome::Registered { id, placeholders } => (id, placeholders),
+            RegisterOutcome::Duplicate | RegisterOutcome::Busy => return,
+        };
+        // Demo and waiting pre-recording placeholders auto-bind to the first
+        // real session. Views bound to retained real sessions stay put, and
+        // their Detail pins survive.
+        self.adopt_placeholders(&placeholders, id);
+        self.sync_session(id);
     }
 
     pub(super) fn poll_managed(&mut self) -> bool {
-        let Some(shell) = self.live().map(|live| live.shell) else {
-            return self.installed_snapshot().is_none() && self.playback().is_none() && self.scan();
+        let live = self
+            .ws
+            .monitored()
+            .and_then(|record| record.live())
+            .map(|live| live.reader.is_none());
+        let Some(reader_none) = live else {
+            let free = self.ws.monitored().is_none_or(|record| {
+                record.installed_snapshot().is_none() && record.playback().is_none()
+            });
+            return free && self.scan();
         };
-        if self.live().is_some_and(|live| live.reader.is_none()) {
+        if reader_none {
             return self.scan();
         }
-        let shell_exited = self.ws.shells.get_mut(&shell).is_none_or(PtyTab::exited);
-        let session = self.ws.current_id();
-        let polled = self
-            .ws
-            .get_mut(session)
-            .expect("the current record exists")
-            .live_mut()
-            .expect("the recorded source is live")
-            .poll(shell_exited);
-        if polled.installed {
-            self.sync_session(session);
+        let polls = self.ws.poll_live_readers();
+        let mut changed = false;
+        for (session, polled) in polls {
+            if polled.installed {
+                self.sync_session(session);
+            }
+            changed |= polled.changed;
         }
-        polled.changed
+        changed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::gev;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::{thread, time::Duration};
     fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
@@ -257,7 +181,7 @@ mod tests {
     // The binding's shell id is only a label here: the reset is what this test is about,
     // so no child process is spawned and the test stays independent of PTY launch.
     #[test]
-    fn attaching_a_different_recording_drops_positions_that_name_the_old_one() {
+    fn a_second_registration_keeps_existing_real_session_views_and_positions() {
         use crate::app::DetailId;
         use crate::layout::Size;
         use crate::session_view::SavedWall;
@@ -267,6 +191,7 @@ mod tests {
         let shell = ShellId(0);
         let first = recording(&root, "first");
         app.register(shell, "gev", first.clone());
+        let first_session = app.current_session_id();
         until(&mut app, |a| a.live().is_some_and(|m| m.reader.is_some()));
         // Finish the first recording so its reader releases the binding.
         std::fs::OpenOptions::new()
@@ -277,11 +202,10 @@ mod tests {
             .unwrap();
         until(&mut app, |a| a.live().is_some_and(|m| m.reader.is_none()));
 
-        // A Context inspection position and a saved Execution position, both naming the
-        // recording that is about to be detached.
-        let stale = crate::app::DetailTarget::new(
-            app.current_session_id(),
-            DetailId::Imported("stale-activity".into()),
+        // Inspection positions qualified to the retained first session.
+        let retained = crate::app::DetailTarget::new(
+            first_session,
+            DetailId::Imported("retained-activity".into()),
         );
         {
             let view = app.view_mut();
@@ -290,33 +214,37 @@ mod tests {
             view.left = 6;
             view.context_panned = true;
             view.other_wall = Some(SavedWall {
-                selected: Some(stale.clone()),
-                anchor: Some((stale.clone(), 4)),
+                selected: Some(retained.clone()),
+                anchor: Some((retained.clone(), 4)),
                 scroll: 9,
                 follow: false,
             });
-            view.wall_anchor = Some((stale, 2));
+            view.wall_anchor = Some((retained, 2));
             view.reveal_mapped = true;
         }
 
         let second = recording(&root, "second");
         app.register(shell, "gev", second);
 
+        assert_eq!(app.session_count(), 2, "both recordings are retained");
+        assert_eq!(app.win.views.get(app.view().id()).session, first_session);
         let view = app.view();
-        assert!(view.in_context, "the replacement changed the display mode");
+        assert!(view.in_context, "a new session changed the display mode");
         assert_eq!(
             view.size,
             Size::Large,
-            "the replacement changed the brick size"
+            "a new session changed the brick size"
         );
-        assert_eq!(view.left, 0, "a Context pan survived the replacement");
-        assert!(!view.context_panned);
+        assert_eq!(view.left, 6, "a Context pan was reset by another session");
+        assert!(view.context_panned);
         assert!(
-            view.other_wall.is_none(),
-            "a saved mode position survived the replacement"
+            view.other_wall.is_some(),
+            "a saved mode position was dropped by another session"
         );
-        assert!(view.wall_anchor.is_none());
-        assert!(!view.reveal_mapped);
+        assert!(view.wall_anchor.is_some());
+        assert!(view.reveal_mapped);
+        assert_ne!(app.current_session_id(), first_session);
+        assert!(app.ws.get(first_session).is_some());
     }
 
     #[test]
@@ -589,7 +517,10 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         recording(&a, "a");
         recording(&b, "b");
         app.tick();
-        assert!(app.discovery_error.as_ref().unwrap().contains("ambiguous"));
+        assert!(app
+            .ws
+            .discovery_error()
+            .is_some_and(|error| error.contains("ambiguous")));
         assert!(app.live().is_none());
         assert!(app.discover().unwrap().is_none());
         recording(&a, "one");

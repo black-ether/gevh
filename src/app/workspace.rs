@@ -12,13 +12,16 @@
 //! a pane strip, and nothing in a workspace terminal entry names a pane, tab or
 //! view. A resource with no strip placement is detached, so no second detached
 //! collection exists. The test-only explicit sharing set is lifecycle state for
-//! that sharing model, not a detached-terminal registry. L4.1a operates on one
-//! current session, so installing a new source replaces the record rather than
-//! retaining history.
+//! that sharing model, not a detached-terminal registry. Registered sessions are
+//! retained: completed and disconnected records keep their snapshots and
+//! projections until explicitly removed, `monitored` names the one session being
+//! followed (distinct from per-view inspection), and demo/waiting placeholders
+//! are retired when the first real session installs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{DetailId, ShellId};
@@ -38,6 +41,12 @@ use crate::session::Session as Snapshot;
 /// conversion to any of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct SessionId(u64);
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 #[cfg(test)]
 impl SessionId {
@@ -60,11 +69,53 @@ pub(crate) struct MissingShell {
     pub(crate) error: String,
 }
 
-/// The session registry, the current session and workspace terminal resources.
-#[derive(Default)]
+/// Workspace-wide discovery coordination: throttle, last error and whether new
+/// terminals receive private discovery roots. `discovery::scan` gathers
+/// candidates, `discovery::policy` selects at most one winner, and
+/// [`Workspace::register_live`] registers it.
+pub(crate) struct Discovery {
+    next_scan: Instant,
+    pub(crate) error: Option<String>,
+    enabled: bool,
+}
+
+impl Discovery {
+    fn new() -> Self {
+        Self {
+            next_scan: Instant::now(),
+            error: None,
+            enabled: false,
+        }
+    }
+}
+
+/// One registered session as the picker displays it.
+pub(crate) struct SessionEntry {
+    pub(crate) id: SessionId,
+    pub(crate) harness: String,
+    pub(crate) status: &'static str,
+    pub(crate) monitored: bool,
+}
+
+/// What registering a recording did.
+pub(crate) enum RegisterOutcome {
+    Registered {
+        id: SessionId,
+        placeholders: Vec<SessionId>,
+    },
+    Duplicate,
+    Busy,
+}
+
+/// The session registry, the monitored session and workspace terminal resources.
 pub(crate) struct Workspace {
     sessions: Sessions,
-    active: Option<SessionId>,
+    /// The session currently being monitored (the most recently installed or
+    /// registered real session). Inspection selection lives on Session views and
+    /// never moves this pointer.
+    monitored: Option<SessionId>,
+    /// Discovery throttle, last error and root-generation policy.
+    discovery: Discovery,
     /// Terminal processes, keyed by monotonically assigned, workspace-local
     /// [`ShellId`]. Key order is creation order.
     pub(crate) shells: BTreeMap<ShellId, PtyTab>,
@@ -76,6 +127,20 @@ pub(crate) struct Workspace {
     /// from detachment, which is derived from missing strip placement.
     shared: BTreeSet<ShellId>,
     next_shell_id: u64,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            sessions: Sessions::default(),
+            monitored: None,
+            discovery: Discovery::new(),
+            shells: BTreeMap::new(),
+            missing_shells: BTreeMap::new(),
+            shared: BTreeSet::new(),
+            next_shell_id: 0,
+        }
+    }
 }
 
 impl Workspace {
@@ -133,16 +198,142 @@ impl Workspace {
         self.shared.remove(&id);
     }
 
-    /// Install a record for a source and make it the current session.
-    ///
-    /// L4.1a keeps one current session: a new source replaces the current record
-    /// instead of accumulating history, and the replacement gets a fresh id.
+    /// Install a source and make it the monitored session. Real records are
+    /// retained; installing any source retires the demo placeholder (and a
+    /// waiting pre-recording placeholder for a real source).
     pub(crate) fn install(&mut self, source: SessionSource) -> SessionId {
+        self.insert_session(source, None).0
+    }
+
+    /// Install a source and report the placeholder records it retired so the
+    /// window can auto-bind placeholder views to the first real session.
+    #[cfg(test)]
+    pub(crate) fn install_with_placeholders(
+        &mut self,
+        source: SessionSource,
+    ) -> (SessionId, Vec<SessionId>) {
+        self.insert_session(source, None)
+    }
+
+    fn insert_session(
+        &mut self,
+        source: SessionSource,
+        recording_key: Option<PathBuf>,
+    ) -> (SessionId, Vec<SessionId>) {
+        let real = !matches!(source, SessionSource::Demo(_));
+        let placeholders: Vec<SessionId> = self
+            .sessions
+            .records
+            .iter()
+            .filter(|(_, record)| record.is_demo() || (real && record.is_waiting_placeholder()))
+            .map(|(id, _)| *id)
+            .collect();
+        let enabled = matches!(source, SessionSource::Demo(_) | SessionSource::Live(_));
         let id = self.sessions.allocate();
-        self.sessions.clear();
-        self.sessions.insert(SessionRecord::new(id, source));
-        self.active = Some(id);
-        id
+        self.sessions
+            .insert(SessionRecord::new(id, source).with_recording_key(recording_key));
+        self.monitored = Some(id);
+        for placeholder in &placeholders {
+            self.sessions.remove(*placeholder);
+        }
+        self.discovery.enabled = enabled;
+        (id, placeholders)
+    }
+
+    /// Register a live recording under the single-reader contract.
+    ///
+    /// Duplicate canonical paths resolve to the existing record without a new
+    /// reader; a live reader elsewhere refuses registration. Both restrictions
+    /// live here for L4.2 to lift in one place.
+    pub(crate) fn register_live(
+        &mut self,
+        shell: ShellId,
+        harness: &'static str,
+        path: PathBuf,
+    ) -> RegisterOutcome {
+        let key = canonical_recording_path(&path);
+        if self.sessions.find_by_recording(&key).is_some() {
+            return RegisterOutcome::Duplicate;
+        }
+        if self.live_reader_count() > 0 {
+            return RegisterOutcome::Busy;
+        }
+        let mut binding = LiveBinding::waiting(shell, harness);
+        if let Some(previous) = self.monitored().and_then(SessionRecord::live) {
+            binding.adopt_start(previous);
+        }
+        // From the moment of attachment the session is live with an empty snapshot.
+        binding.installed = Some(Default::default());
+        if let Err(error) = binding.attach(path) {
+            binding.state = Lifecycle::Disconnected;
+            binding.status = format!("Recording error · {error}");
+        }
+        self.discovery.error = None;
+        let (id, placeholders) = self.insert_session(SessionSource::Live(binding), Some(key));
+        debug_assert!(
+            self.live_reader_count() <= 1,
+            "L4.1 keeps at most one live reader"
+        );
+        RegisterOutcome::Registered { id, placeholders }
+    }
+
+    /// Explicitly remove one session record. Processes and terminals are not
+    /// touched; views and Detail targets naming this identity stay unresolved
+    /// rather than resolving against another record.
+    pub(crate) fn remove_session(&mut self, id: SessionId) -> bool {
+        if !self.sessions.contains(id) {
+            return false;
+        }
+        let was_monitored = self.monitored == Some(id);
+        self.sessions.remove(id);
+        if was_monitored {
+            self.monitored = self.sessions.records.keys().next_back().copied();
+            if self.monitored.is_none() {
+                let next = self.sessions.allocate();
+                self.sessions.insert(SessionRecord::new(
+                    next,
+                    SessionSource::Demo(DemoSession::new(super::Mode::Live)),
+                ));
+                self.monitored = Some(next);
+            }
+            self.discovery.enabled = self
+                .monitored()
+                .is_some_and(|record| record.is_demo() || record.live().is_some());
+        }
+        true
+    }
+
+    /// The number of live readers currently held by the registry. L4.1 keeps
+    /// this at most one; L4.2 lifts the restriction concentrated here.
+    pub(crate) fn live_reader_count(&self) -> usize {
+        self.sessions
+            .records
+            .values()
+            .filter(|record| record.live().is_some_and(|live| live.reader.is_some()))
+            .count()
+    }
+
+    /// Registered sessions in creation order, for the session picker.
+    pub(crate) fn session_entries(&self) -> Vec<SessionEntry> {
+        self.sessions
+            .records
+            .values()
+            .map(|record| SessionEntry {
+                id: record.id,
+                harness: record.harness(),
+                status: record.lifecycle_status(),
+                monitored: self.monitored == Some(record.id),
+            })
+            .collect()
+    }
+
+    pub(crate) fn monitored(&self) -> Option<&SessionRecord> {
+        self.monitored.and_then(|id| self.sessions.records.get(&id))
+    }
+
+    pub(crate) fn monitored_mut(&mut self) -> Option<&mut SessionRecord> {
+        let id = self.monitored?;
+        self.sessions.records.get_mut(&id)
     }
 
     pub(crate) fn current(&self) -> &SessionRecord {
@@ -155,16 +346,96 @@ impl Workspace {
     }
 
     pub(crate) fn current_id(&self) -> SessionId {
-        self.active.expect("the workspace has a current session")
+        self.monitored
+            .expect("the workspace has a monitored session")
     }
 
-    /// The workspace's current session, when one exists.
-    pub(crate) fn active_id(&self) -> Option<SessionId> {
-        self.active
+    /// The monitored session, when one exists.
+    pub(crate) fn monitored_id(&self) -> Option<SessionId> {
+        self.monitored
+    }
+
+    pub(crate) fn discovery_scan_due(&mut self, now: Instant) -> bool {
+        if now < self.discovery.next_scan {
+            return false;
+        }
+        if self.shells.is_empty() && self.monitored_live_waiting_shell().is_none() {
+            return false;
+        }
+        self.discovery.next_scan = now + Duration::from_millis(250);
+        true
+    }
+
+    pub(crate) fn scan_discovery(&mut self) -> io::Result<super::discovery::Scan> {
+        let waiting = self.monitored_live_waiting_shell();
+        super::discovery::scan(&mut self.shells, waiting)
+    }
+
+    /// Poll every session with a live reader. L4.1's single-reader guard keeps
+    /// this list at most one; L4.2 lifts the guard and this loop already covers
+    /// any number of live sessions.
+    pub(crate) fn poll_live_readers(&mut self) -> Vec<(SessionId, LivePoll)> {
+        let ids: Vec<SessionId> = self
+            .sessions
+            .records
+            .iter()
+            .filter(|(_, record)| record.live().is_some_and(|live| live.reader.is_some()))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut polls = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(shell) = self
+                .sessions
+                .records
+                .get(&id)
+                .and_then(SessionRecord::live)
+                .map(|live| live.shell)
+            else {
+                continue;
+            };
+            let shell_exited = self.shells.get_mut(&shell).is_none_or(PtyTab::exited);
+            if let Some(polled) = self
+                .sessions
+                .records
+                .get_mut(&id)
+                .and_then(SessionRecord::live_mut)
+                .map(|live| live.poll(shell_exited))
+            {
+                polls.push((id, polled));
+            }
+        }
+        polls
+    }
+
+    fn monitored_live_waiting_shell(&self) -> Option<ShellId> {
+        self.monitored()
+            .and_then(SessionRecord::live)
+            .filter(|live| live.state == Lifecycle::Waiting)
+            .map(|live| live.shell)
+    }
+
+    pub(crate) fn discovery_error(&self) -> Option<&str> {
+        self.discovery.error.as_deref()
+    }
+
+    pub(crate) fn record_discovery_error(&mut self, message: String) -> bool {
+        if self.discovery.error.as_ref() == Some(&message) {
+            return false;
+        }
+        self.discovery.error = Some(message);
+        true
+    }
+
+    pub(crate) fn discovery_enabled(&self) -> bool {
+        self.discovery.enabled
+    }
+
+    pub(crate) fn set_discovery_enabled(&mut self, enabled: bool) {
+        self.discovery.enabled = enabled;
     }
 
     /// Look up a session by identity. A stale or unknown identity resolves to
-    /// nothing instead of the current session.
+    /// nothing instead of the monitored session.
     pub(crate) fn get(&self, id: SessionId) -> Option<&SessionRecord> {
         self.sessions.records.get(&id)
     }
@@ -178,8 +449,8 @@ impl Workspace {
         self.current_id()
     }
 
-    /// Insert a second synthetic record into the registry for identity-isolation
-    /// tests. Production keeps one current session; this never changes `active`.
+    /// Insert a synthetic record into the registry for identity-isolation
+    /// tests. The monitored session is unchanged.
     #[cfg(test)]
     pub(crate) fn insert_synthetic(&mut self, source: SessionSource) -> SessionId {
         let id = self.sessions.allocate();
@@ -195,11 +466,27 @@ impl Workspace {
     }
 }
 
+/// Canonical registration key for a recording file. Missing files fall back to
+/// an absolute path so repeated registrations still deduplicate.
+pub(crate) fn canonical_recording_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn adapter_name(snapshot: &Snapshot) -> &str {
+    snapshot
+        .source
+        .split_once(':')
+        .map_or("session", |(name, _)| name)
+}
+
 /// The registry of session records, keyed by a never-reused identity.
 #[derive(Default)]
 struct Sessions {
     next: u64,
     records: BTreeMap<SessionId, SessionRecord>,
+    by_recording: BTreeMap<PathBuf, SessionId>,
 }
 
 impl Sessions {
@@ -210,11 +497,26 @@ impl Sessions {
     }
 
     fn insert(&mut self, record: SessionRecord) {
+        if let Some(key) = record.recording_key() {
+            self.by_recording.insert(key.to_path_buf(), record.id);
+        }
         self.records.insert(record.id, record);
     }
 
-    fn clear(&mut self) {
-        self.records.clear();
+    fn remove(&mut self, id: SessionId) -> Option<SessionRecord> {
+        let record = self.records.remove(&id)?;
+        if let Some(key) = record.recording_key() {
+            self.by_recording.remove(key);
+        }
+        Some(record)
+    }
+
+    fn contains(&self, id: SessionId) -> bool {
+        self.records.contains_key(&id)
+    }
+
+    fn find_by_recording(&self, key: &Path) -> Option<SessionId> {
+        self.by_recording.get(key).copied()
     }
 
     fn get(&self, id: SessionId) -> &SessionRecord {
@@ -249,6 +551,9 @@ pub(crate) struct Projection {
 pub(crate) struct SessionRecord {
     id: SessionId,
     source: SessionSource,
+    /// Canonical recording path used to deduplicate live registrations. One
+    /// recording path is one session record.
+    recording_key: Option<PathBuf>,
     /// The mode-independent projection of the installed snapshot: the same
     /// activity ids, round groups, Context index and Live target for every view.
     projection: Projection,
@@ -259,7 +564,70 @@ impl SessionRecord {
         Self {
             id,
             source,
+            recording_key: None,
             projection: Projection::default(),
+        }
+    }
+
+    fn with_recording_key(mut self, key: Option<PathBuf>) -> Self {
+        self.recording_key = key;
+        self
+    }
+
+    pub(crate) fn recording_key(&self) -> Option<&Path> {
+        self.recording_key.as_deref()
+    }
+
+    pub(crate) fn is_demo(&self) -> bool {
+        self.demo().is_some()
+    }
+
+    fn is_waiting_placeholder(&self) -> bool {
+        self.live()
+            .is_some_and(|live| live.state == Lifecycle::Waiting && live.path.is_none())
+    }
+
+    /// Harness label for the picker: `demo`, the adapter that produced a
+    /// snapshot, or the live binding's harness.
+    pub(crate) fn harness(&self) -> String {
+        match &self.source {
+            SessionSource::Demo(_) => "demo".into(),
+            SessionSource::Static(static_session) => {
+                adapter_name(&static_session.snapshot).to_owned()
+            }
+            SessionSource::Recorded(recorded) => recorded
+                .snapshot()
+                .map_or("session", adapter_name)
+                .to_owned(),
+            SessionSource::Live(live) => live.harness.to_owned(),
+        }
+    }
+
+    /// Coarse lifecycle label for the picker.
+    pub(crate) fn lifecycle_status(&self) -> &'static str {
+        match &self.source {
+            SessionSource::Demo(demo) => {
+                if demo.started {
+                    "running"
+                } else {
+                    "idle"
+                }
+            }
+            SessionSource::Static(_) => "loaded",
+            SessionSource::Recorded(recorded) => {
+                if recorded.playback.playing() {
+                    "playing"
+                } else {
+                    "recorded"
+                }
+            }
+            SessionSource::Live(live) => match live.state {
+                Lifecycle::Waiting => "waiting",
+                Lifecycle::Following => "following",
+                Lifecycle::Draining => "draining",
+                Lifecycle::Ended => "ended",
+                Lifecycle::Disconnected => "disconnected",
+            },
         }
     }
 

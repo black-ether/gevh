@@ -42,7 +42,7 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 | `F12` | open Settings |
 | `Ctrl-R` | open a new PTY tab using the shell that launched gevh |
 | `Alt+W` | close the active tab in the focused pane (a Terminal tab terminates its process) |
-| Right-click a tab | open its type dropdown, then click a type or press 1–5; `d` detaches the pane's active terminal, `t` lists detached terminals |
+| Right-click a tab | open its type dropdown, then click a type or press 1–5; `d` detaches the pane's active terminal, `t` lists detached terminals, `s` lists registered sessions |
 | Shift-click `+` | restore hidden tabs in that pane |
 | `Ctrl-W` | close the focused pane (its terminals detach) or open the quit prompt if it is the last pane |
 | `Ctrl-←` / `Ctrl-→` | previous / next terminal tab |
@@ -239,6 +239,16 @@ effective dimensions and continue managed-session monitoring; the top bar shows 
 while they exist, the quit prompt counts detached running terminals, and exited output stays
 until dismissed. Exiting gevh terminates every workspace-owned process. Saved terminal slots
 still reopen fresh shells; detached processes are never persisted.
+
+Registered sessions are retained after completion or disconnection, with their snapshots and
+projections. Right-click a tab and press `s` (or click **s Sessions (N)**) to list them by
+identity, harness and lifecycle status; press Enter or click a row to bind that pane's Session
+tab to the selected session, and press `x`, Delete or Backspace (or click the row's `×`) to
+remove a retained session. A new recording gets a new `SessionId` and becomes the one monitored
+session; existing real-session views and pins stay bound to their original sessions, while the
+initial demo placeholder view binds to the first real session. Inspecting a retained session or
+removing one does not stop live monitoring or terminate an associated terminal, and a view or
+pinned Detail whose session was removed shows an unavailable state.
 
 See [terminal input and Windows acceptance](docs/TERMINAL.md). The wheel sends one report per event to a mouse-enabled child. With alternate screen and explicit alternate scroll it sends one cursor key. Otherwise the wheel scrolls host history by three lines. Drag the right scrollbar to review history. Paste is bracketed when the child requests it. Each tab
 keeps up to 2,000 lines of scrollback and returns to the live view when you type.

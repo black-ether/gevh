@@ -1,0 +1,109 @@
+    Checking gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+error[E0433]: cannot find module or crate `gev` in this scope
+   --> src\app\workspace.rs:969:24
+    |
+969 |                     && gev::ended(&session)
+    |                        ^^^ use of unresolved module or unlinked crate `gev`
+    |
+    = help: if you wanted to use a crate named `gev`, use `cargo add gev` to add it to your `Cargo.toml`
+help: consider importing this module
+    |
+ 19 + use crate::session::gev;
+    |
+
+error[E0433]: cannot find module or crate `gev` in this scope
+   --> src\app\workspace.rs:983:24
+    |
+983 |                     && gev::ended(&session)
+    |                        ^^^ use of unresolved module or unlinked crate `gev`
+    |
+    = help: if you wanted to use a crate named `gev`, use `cargo add gev` to add it to your `Cargo.toml`
+help: consider importing this module
+    |
+ 19 + use crate::session::gev;
+    |
+
+warning: unused import: `Duration`
+ --> src\app\managed.rs:9:12
+  |
+9 |     time::{Duration, Instant},
+  |            ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0061]: this enum variant takes 2 arguments but 1 argument was supplied
+  --> src\app\discovery.rs:77:14
+   |
+77 |         1 => Selection::Register(scan.candidates.pop().unwrap()),
+   |              ^^^^^^^^^^^^^^^^^^^-------------------------------- argument #2 of type `std::path::PathBuf` is missing
+   |
+note: expected `ShellId`, found `(ShellId, PathBuf)`
+  --> src\app\discovery.rs:77:34
+   |
+77 |         1 => Selection::Register(scan.candidates.pop().unwrap()),
+   |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: expected struct `app::ShellId`
+               found tuple `(app::ShellId, std::path::PathBuf)`
+note: tuple variant defined here
+  --> src\app\discovery.rs:31:5
+   |
+31 |     Register(ShellId, PathBuf),
+   |     ^^^^^^^^
+help: provide the argument
+   |
+77 -         1 => Selection::Register(scan.candidates.pop().unwrap()),
+77 +         1 => Selection::Register(/* ShellId */, /* PathBuf */),
+   |
+
+error[E0433]: cannot find module or crate `gev` in this scope
+   --> src\app\managed.rs:503:17
+    |
+503 |         assert!(gev::recordings(&root, &seen).unwrap().is_empty());
+    |                 ^^^ use of unresolved module or unlinked crate `gev`
+    |
+    = help: if you wanted to use a crate named `gev`, use `cargo add gev` to add it to your `Cargo.toml`
+help: consider importing this module
+    |
+134 +     use crate::session::gev;
+    |
+
+error[E0433]: cannot find module or crate `gev` in this scope
+   --> src\app\managed.rs:505:20
+    |
+505 |         assert_eq!(gev::recordings(&root, &seen).unwrap(), vec![file]);
+    |                    ^^^ use of unresolved module or unlinked crate `gev`
+    |
+    = help: if you wanted to use a crate named `gev`, use `cargo add gev` to add it to your `Cargo.toml`
+help: consider importing this module
+    |
+134 +     use crate::session::gev;
+    |
+
+error[E0433]: cannot find module or crate `gev` in this scope
+   --> src\app\managed.rs:508:17
+    |
+508 |         assert!(gev::recordings(&root, &seen).is_err());
+    |                 ^^^ use of unresolved module or unlinked crate `gev`
+    |
+    = help: if you wanted to use a crate named `gev`, use `cargo add gev` to add it to your `Cargo.toml`
+help: consider importing this module
+    |
+134 +     use crate::session::gev;
+    |
+
+error[E0609]: no field `discovery_error` on type `app::App`
+   --> src\app\managed.rs:519:21
+    |
+519 |         assert!(app.discovery_error.as_ref().unwrap().contains("ambiguous"));
+    |                     ^^^^^^^^^^^^^^^ unknown field
+    |
+    = note: available fields are: `ws`, `win`, `mode`, `glyphs`, `animate` ... and 37 others
+
+Some errors have detailed explanations: E0061, E0433.
+For more information about an error, try `rustc --explain E0061`.
+warning: `gevh` (lib) generated 1 warning
+error: could not compile `gevh` (lib) due to 3 previous errors; 1 warning emitted
+warning: build failed, waiting for other jobs to finish...
+Some errors have detailed explanations: E0061, E0433, E0609.
+warning: `gevh` (lib test) generated 1 warning (1 duplicate)
+error: could not compile `gevh` (lib test) due to 7 previous errors; 1 warning emitted

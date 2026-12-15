@@ -106,7 +106,7 @@ impl App {
                     ));
                 }
                 KeyCode::Enter => {
-                    if self.snapshot().is_none() {
+                    if !self.pane_imported(self.win.layout.focus()) {
                         self.bottom_values[field as usize] = selected;
                     }
                     self.bottom_menu = None;
@@ -124,6 +124,7 @@ impl App {
                     self.tab_menu = None;
                     self.shell_menu = None;
                     self.detached_menu = None;
+                    self.session_menu = None;
                 }
                 KeyCode::Enter => {
                     let text = prompt.input.text.iter().collect::<String>();
@@ -245,6 +246,29 @@ impl App {
                 }
                 return;
             }
+            if self.session_menu.is_some() {
+                let count = self.session_entries().len();
+                let selected = self.session_menu.as_ref().map_or(0, |menu| menu.selected);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Left => self.session_menu = None,
+                    KeyCode::Up => {
+                        if let Some(menu) = &mut self.session_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if let Some(menu) = &mut self.session_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Enter => self.choose_session(selected, false),
+                    KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
+                        self.choose_session(selected, true);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if let Some(menu) = &mut self.shell_menu {
                 match key.code {
                     KeyCode::Esc | KeyCode::Left => self.shell_menu = None,
@@ -265,10 +289,12 @@ impl App {
                     self.tab_menu = None;
                     self.shell_menu = None;
                     self.detached_menu = None;
+                    self.session_menu = None;
                 }
                 KeyCode::Right => self.open_shell_menu(),
                 KeyCode::Char('d') if key.modifiers.is_empty() => self.detach_from_tab_menu(),
                 KeyCode::Char('t') if key.modifiers.is_empty() => self.open_detached_menu(),
+                KeyCode::Char('s') if key.modifiers.is_empty() => self.open_session_menu(),
                 KeyCode::Char(number @ '1'..='5') if key.modifiers.is_empty() => {
                     self.choose_tab_type((number as u8 - b'1') as usize);
                 }
@@ -402,13 +428,7 @@ impl App {
             return;
         }
         if self.kind() == pane::Kind::System {
-            let imported = self
-                .default_view_id()
-                .map_or(self.snapshot().is_some(), |id| {
-                    self.view_record(id)
-                        .is_some_and(|record| record.snapshot().is_some())
-                });
-            if imported {
+            if self.pane_imported(self.win.layout.focus()) {
                 return;
             }
             match self.shortcuts.resolve(key, Scope::Prompt) {

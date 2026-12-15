@@ -125,8 +125,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         hits.file_links.clear();
     }
     if let Some((id, anchor)) = app.tab_menu {
-        let types = app.tab_types();
-        let height = types.len() as u16 + 4;
+        let types = app.tab_types_in(id);
+        let height = types.len() as u16 + 5;
         let width = 18;
         let shell_width = 22;
         let x = anchor
@@ -151,6 +151,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             rows.push(Line::from(format!(
                 " t Detached ({})",
                 app.detached_count()
+            )));
+            rows.push(Line::from(format!(
+                " s Sessions ({})",
+                app.session_entries().len()
             )));
             frame.render_widget(Clear, popup);
             frame.render_widget(
@@ -267,6 +271,70 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             );
                         }
                         hits.detached_menu = Some((detached_popup, first));
+                    }
+                }
+            }
+            if app.session_menu.is_some() {
+                let selected = app.session_menu.as_ref().map_or(0, |menu| menu.selected);
+                let entries = app.session_entries();
+                if !entries.is_empty() {
+                    let selected = selected.min(entries.len() - 1);
+                    let session_width = 42u16.min(area.right().saturating_sub(popup.right()));
+                    if session_width >= 10 {
+                        let count = entries
+                            .len()
+                            .min(usize::from(area.height.saturating_sub(2)));
+                        let first = (selected + 1).saturating_sub(count);
+                        let height = count as u16 + 2;
+                        let session_popup = Rect::new(
+                            popup.right(),
+                            (y + types.len() as u16 + 2).min(area.bottom().saturating_sub(height)),
+                            session_width,
+                            height,
+                        );
+                        let text_width = usize::from(session_width.saturating_sub(3));
+                        let rows = entries
+                            .iter()
+                            .skip(first)
+                            .take(count)
+                            .enumerate()
+                            .map(|(offset, entry)| {
+                                let marker = if entry.monitored { " · monitored" } else { "" };
+                                let line = Line::from(trunc(
+                                    &format!(
+                                        " #{} {} · {}{}",
+                                        entry.id, entry.harness, entry.status, marker
+                                    ),
+                                    text_width,
+                                ));
+                                if first + offset == selected {
+                                    line.style(
+                                        Style::new().fg(palette.background).bg(palette.accent),
+                                    )
+                                } else {
+                                    line
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        frame.render_widget(Clear, session_popup);
+                        frame.render_widget(
+                            Paragraph::new(rows)
+                                .block(
+                                    Block::bordered().title(" Sessions (Enter bind · x remove) "),
+                                )
+                                .style(Style::new().fg(Color::White).bg(palette.surface)),
+                            session_popup,
+                        );
+                        for offset in 0..count {
+                            frame.buffer_mut().set_stringn(
+                                session_popup.right() - 2,
+                                session_popup.y + 1 + offset as u16,
+                                "×",
+                                1,
+                                Style::new().fg(Color::LightRed).bg(palette.surface),
+                            );
+                        }
+                        hits.session_menu = Some((session_popup, first));
                     }
                 }
             }
@@ -813,6 +881,16 @@ fn draw_wall_area(
     let current = record.and_then(|record| record.current_running());
     let animate = app.animate;
     let buf = frame.buffer_mut();
+    if record.is_none() {
+        buf.set_stringn(
+            area.x,
+            area.y,
+            "Session unavailable",
+            area.width as usize,
+            Style::new().fg(palette.muted),
+        );
+        return;
+    }
     if view.in_context && app.slots(view) == 0 {
         buf.set_stringn(
             area.x,
@@ -1642,7 +1720,7 @@ fn draw_pane(
         entries.insert(0, Entry::Plus);
     }
     let active_tab = app.effective_tab_id(id);
-    let imported = app.snapshot().is_some();
+    let imported = app.pane_imported(id);
     let mut extra_position = 0usize;
     for entry in entries {
         match entry {
@@ -2073,10 +2151,16 @@ fn draw_detail_tab(
             return;
         }
         if pinned {
-            f.render_widget(
-                Paragraph::new("Pinned input unavailable in this snapshot"),
-                body,
-            );
+            let removed = app
+                .detail_view(pane)
+                .and_then(|view| view.pinned.as_ref())
+                .is_some_and(|target| app.ws.get(target.session).is_none());
+            let message = if removed {
+                "Session unavailable · pinned item unavailable"
+            } else {
+                "Pinned input unavailable in this snapshot"
+            };
+            f.render_widget(Paragraph::new(message), body);
             return;
         }
         f.render_widget(
@@ -2663,8 +2747,8 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     if app.playback().is_some() && !app.show_timeline {
         area.width -= timeline_toggle(f, app, area, hits).width;
     }
-    if let Some(message) = &app.discovery_error {
-        f.render_widget(Paragraph::new(message.as_str()), area);
+    if let Some(message) = app.ws.discovery_error() {
+        f.render_widget(Paragraph::new(message), area);
         return;
     }
     let focus = app.win.layout.focus();
@@ -2677,7 +2761,10 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         .or_else(|| app.focused_session_view());
     let focused_record = match focused_view {
         Some(view) => app.view_record(view),
-        None => app.ws.active_id().and_then(|session| app.ws.get(session)),
+        None => app
+            .ws
+            .monitored_id()
+            .and_then(|session| app.ws.get(session)),
     };
     let position = if let Some(record) = focused_record {
         if let Some(live) = record.live() {

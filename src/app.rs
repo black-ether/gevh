@@ -76,6 +76,12 @@ pub struct DetachedMenu {
     pub selected: usize,
 }
 
+/// Selection state of the session-picker submenu of the tab menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionMenu {
+    pub selected: usize,
+}
+
 #[derive(Default)]
 pub struct CustomShell {
     pub input: PromptInput,
@@ -127,6 +133,8 @@ pub struct HitRects {
     pub shell_menu: Option<(Rect, usize)>,
     /// (popup, first visible row) for the detached-terminal submenu.
     pub detached_menu: Option<(Rect, usize)>,
+    /// (popup, first visible row) for the session-picker submenu.
+    pub session_menu: Option<(Rect, usize)>,
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
@@ -250,10 +258,6 @@ pub struct App {
     /// The window's layout, panes, tabs, views and inspection state.
     pub(crate) win: WindowState,
 
-    // ---- workspace coordination and discovery ----
-    next_scan: Instant,
-    pub(crate) discovery_error: Option<String>,
-
     // ---- shared preferences and process configuration ----
     // These are shared across windows, not window-local presentation state.
     pub mode: Mode,
@@ -294,9 +298,13 @@ pub struct App {
     pub layout_name: Option<CustomShell>,
     pub settings_open: bool,
     pub tab_menu: Option<(crate::bsp::PaneId, Rect)>,
+    /// The Session/tab identity whose tab menu is open, when opened by a click.
+    pub tab_menu_tab: Option<TabId>,
     pub shell_menu: Option<ShellMenu>,
     /// Open detached-terminal picker beneath the tab menu.
     pub detached_menu: Option<DetachedMenu>,
+    /// Open session picker beneath the tab menu.
+    pub session_menu: Option<SessionMenu>,
     pub custom_shell: Option<CustomShell>,
     pub settings_page: SettingsPage,
     pub(crate) prompt: PromptInput,
@@ -442,6 +450,42 @@ impl App {
         match self.kind_in(pane) {
             pane::Kind::SessionTab(tab) => self.view_id(pane, Some(tab)),
             _ => self.view_id(pane, None),
+        }
+    }
+
+    /// A pane's Session view: the displayed one, else its primary Session tab,
+    /// else any Session tab it keeps open.
+    pub(crate) fn pane_session_view(&self, pane: crate::bsp::PaneId) -> Option<SessionViewId> {
+        let strip = self.win.tab_strip(pane)?;
+        if let Some(tab) = strip.active_tab() {
+            if let TabKind::Session(view) = tab.kind() {
+                return Some(view);
+            }
+        }
+        strip
+            .tabs()
+            .iter()
+            .find_map(|tab| match tab.kind() {
+                TabKind::Session(view) if tab.session_slot() == 0 => Some(view),
+                _ => None,
+            })
+            .or_else(|| {
+                strip.tabs().iter().find_map(|tab| match tab.kind() {
+                    TabKind::Session(view) => Some(view),
+                    _ => None,
+                })
+            })
+    }
+
+    /// Whether the pane's Session view shows an installed snapshot. Pane
+    /// operations resolve through the pane's SessionId, never the monitored
+    /// session when a view exists.
+    pub(crate) fn pane_imported(&self, pane: crate::bsp::PaneId) -> bool {
+        match self.pane_session_view(pane) {
+            Some(view) => self
+                .view_record(view)
+                .is_some_and(|record| record.snapshot().is_some()),
+            None => self.snapshot().is_some(),
         }
     }
 
@@ -603,8 +647,6 @@ impl App {
         let mut app = Self {
             ws,
             win: WindowState::new(),
-            next_scan: Instant::now(),
-            discovery_error: None,
             timeline_drag: None,
             playback_frame: None,
             mode: Mode::Live,
@@ -627,8 +669,10 @@ impl App {
             layout_presets: Vec::new(),
             settings_open: false,
             tab_menu: None,
+            tab_menu_tab: None,
             shell_menu: None,
             detached_menu: None,
+            session_menu: None,
             custom_shell: None,
             settings_page: SettingsPage::default(),
             theme: crate::appearance::Theme::default(),
@@ -673,18 +717,50 @@ impl App {
     pub(crate) fn install_snapshot(&mut self, session: crate::session::Session) {
         if self.ws.current().demo().is_some() {
             let old = self.ws.current_id();
-            for id in self.win.views.ids().collect::<Vec<_>>() {
-                if self.win.views.get(id).session == old {
-                    let follow = self.win.views.get(id).follow;
-                    self.win.views.get_mut(id).reset_for_replacement(follow);
-                }
-            }
-            let new = self
-                .ws
-                .install(SessionSource::Static(StaticSession { snapshot: session }));
-            self.rebind_views(old, new);
+            let (new, _) =
+                self.ws
+                    .install_with_placeholders(SessionSource::Static(StaticSession {
+                        snapshot: session,
+                    }));
+            self.adopt_placeholders(&[old], new);
         } else {
             self.ws.current_mut().install_snapshot(session);
+        }
+    }
+
+    /// Reset and rebind only views and Detail state naming retired placeholder
+    /// records (demo and waiting pre-recording placeholders). Real-session views
+    /// and pins are untouched.
+    pub(crate) fn adopt_placeholders(&mut self, placeholders: &[SessionId], new: SessionId) {
+        if placeholders.is_empty() {
+            return;
+        }
+        self.clear_text_selection();
+        self.context_drag = None;
+        for id in self.win.views.ids().collect::<Vec<_>>() {
+            let view = self.win.views.get_mut(id);
+            if placeholders.contains(&view.session) {
+                let follow = view.follow;
+                view.session = new;
+                view.reset_for_replacement(follow);
+            }
+        }
+        for detail in self.win.details.values_mut() {
+            if detail
+                .pinned
+                .as_ref()
+                .is_some_and(|target| placeholders.contains(&target.session))
+            {
+                detail.pinned = None;
+            }
+            if detail
+                .viewport
+                .event
+                .as_ref()
+                .is_none_or(|target| placeholders.contains(&target.session))
+            {
+                detail.viewport = Default::default();
+            }
         }
     }
 
@@ -745,6 +821,11 @@ impl App {
     #[cfg(test)]
     pub(crate) fn current_session_id(&self) -> SessionId {
         self.ws.current_id_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_reader_count(&self) -> usize {
+        self.ws.live_reader_count()
     }
 
     /// Qualify a `DetailId` with the workspace's current session, for tests and
@@ -830,16 +911,6 @@ impl App {
     /// The session identity a Session view is bound to.
     pub(crate) fn view_session(&self, view_id: SessionViewId) -> SessionId {
         self.win.views.get(view_id).session
-    }
-
-    /// Rebind views that inspected `old` to the replacement session `new`.
-    fn rebind_views(&mut self, old: SessionId, new: SessionId) {
-        for id in self.win.views.ids().collect::<Vec<_>>() {
-            let view = self.win.views.get_mut(id);
-            if view.session == old {
-                view.session = new;
-            }
-        }
     }
 
     /// Identity of slot `i` in the projection `view_id` is showing, qualified with
@@ -1390,6 +1461,7 @@ impl App {
 
     fn open_shell_menu(&mut self) {
         self.detached_menu = None;
+        self.session_menu = None;
         self.shell_menu = Some(ShellMenu {
             choices: crate::shell::detected(),
             selected: 0,
@@ -1411,6 +1483,7 @@ impl App {
         if let Some((id, _)) = self.tab_menu.take() {
             self.shell_menu = None;
             self.detached_menu = None;
+            self.session_menu = None;
             self.win.layout.set_focus(id);
             self.open_shell_with(&path);
         }
@@ -1436,6 +1509,7 @@ impl App {
         self.tab_menu = None;
         self.shell_menu = None;
         self.detached_menu = None;
+        self.session_menu = None;
         Ok(())
     }
 
@@ -1453,7 +1527,7 @@ impl App {
     }
 
     pub(crate) fn bottom_options(&self, field: BottomField) -> &'static [&'static str] {
-        if self.snapshot().is_some() {
+        if self.pane_imported(self.win.layout.focus()) {
             &["Read only"]
         } else {
             field.options()
@@ -1506,7 +1580,9 @@ impl App {
             return;
         }
         match self.kind() {
-            pane::Kind::System if self.snapshot().is_none() => self.prompt.paste(text),
+            pane::Kind::System if !self.pane_imported(self.win.layout.focus()) => {
+                self.prompt.paste(text)
+            }
             pane::Kind::Shell(shell_id) => {
                 if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
                     tab.paste(text);
@@ -1608,11 +1684,13 @@ pub mod pane {
 }
 
 mod detail;
+mod discovery;
 mod input_key;
 mod input_mouse;
 mod panes;
 mod persist;
 mod playback;
+mod sessions;
 mod tab_strip;
 mod tabs;
 mod terminals;
@@ -1638,6 +1716,8 @@ mod nav_tests;
 mod playback_tests;
 #[cfg(test)]
 mod question_tests;
+#[cfg(test)]
+mod retention_tests;
 #[cfg(test)]
 mod session_target_tests;
 #[cfg(test)]

@@ -1,0 +1,41 @@
+   Compiling gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.73s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 10 tests
+test app::retention_tests::binding_one_view_resets_only_that_view ... FAILED
+test app::retention_tests::pins_survive_subsequent_registrations ... ok
+test app::retention_tests::at_most_one_live_reader_exists_and_busy_registration_is_refused ... ok
+test app::retention_tests::new_registration_does_not_rebind_existing_real_session_views ... ok
+test app::retention_tests::removing_a_session_invalidates_references_without_cross_session_fallback ... ok
+test app::retention_tests::duplicate_registration_does_not_create_duplicate_readers_or_records ... ok
+test app::retention_tests::selecting_historical_sessions_does_not_stop_live_monitoring ... FAILED
+test app::retention_tests::session_picker_lists_identity_harness_status_and_binds_and_removes ... ok
+test app::retention_tests::sequential_recordings_remain_independently_inspectable ... ok
+test app::retention_tests::removing_a_live_session_record_keeps_its_terminal ... ok
+
+failures:
+
+---- app::retention_tests::binding_one_view_resets_only_that_view stdout ----
+
+thread 'app::retention_tests::binding_one_view_resets_only_that_view' (28832) panicked at src\app\retention_tests.rs:555:5:
+assertion `left == right` failed
+  left: 8
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- app::retention_tests::selecting_historical_sessions_does_not_stop_live_monitoring stdout ----
+
+thread 'app::retention_tests::selecting_historical_sessions_does_not_stop_live_monitoring' (23816) panicked at src\app\retention_tests.rs:284:5:
+assertion failed: app.live().is_some_and(|live|
+        live.state == super::workspace::Lifecycle::Following &&
+            live.reader.is_some())
+
+
+failures:
+    app::retention_tests::binding_one_view_resets_only_that_view
+    app::retention_tests::selecting_historical_sessions_does_not_stop_live_monitoring
+
+test result: FAILED. 8 passed; 2 failed; 0 ignored; 0 measured; 329 filtered out; finished in 0.26s
+
+error: test failed, to rerun pass `--lib`

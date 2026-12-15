@@ -1,0 +1,65 @@
+    Checking gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+warning: field `0` is never read
+   --> src\app\workspace.rs:104:15
+    |
+104 |     Duplicate(SessionId),
+    |     --------- ^^^^^^^^^
+    |     |
+    |     field in this variant
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+104 -     Duplicate(SessionId),
+104 +     Duplicate(()),
+    |
+
+warning: methods `install_with_placeholders` and `clear_discovery_error` are never used
+   --> src\app\workspace.rs:208:19
+    |
+144 | impl Workspace {
+    | -------------- methods in this implementation
+...
+208 |     pub(crate) fn install_with_placeholders(
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+394 |     pub(crate) fn clear_discovery_error(&mut self) {
+    |                   ^^^^^^^^^^^^^^^^^^^^^
+
+warning: `gevh` (lib) generated 2 warnings
+warning: method `live_reader_count` is never used
+   --> src\app.rs:813:19
+    |
+320 | impl App {
+    | -------- method in this implementation
+...
+813 |     pub(crate) fn live_reader_count(&self) -> usize {
+    |                   ^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `0` is never read
+   --> src\app\workspace.rs:104:15
+    |
+104 |     Duplicate(SessionId),
+    |     --------- ^^^^^^^^^
+    |     |
+    |     field in this variant
+    |
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+104 -     Duplicate(SessionId),
+104 +     Duplicate(()),
+    |
+
+warning: method `clear_discovery_error` is never used
+   --> src\app\workspace.rs:394:19
+    |
+144 | impl Workspace {
+    | -------------- method in this implementation
+...
+394 |     pub(crate) fn clear_discovery_error(&mut self) {
+    |                   ^^^^^^^^^^^^^^^^^^^^^
+
+warning: `gevh` (lib test) generated 3 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.46s

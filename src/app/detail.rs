@@ -14,7 +14,7 @@ pub(crate) enum DetailId {
 ///
 /// Stored references — Detail pins, viewports, selections, anchors and saved
 /// positions — carry the session identity so resolution checks the session first
-/// and never falls back to the workspace's current session.
+/// and never falls back to the workspace's monitored session.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DetailTarget {
     pub(crate) session: SessionId,
@@ -155,7 +155,7 @@ impl App {
 
     /// Resolve a qualified target to its index in the named session's own
     /// projection. The session is resolved first; a missing session never falls
-    /// back to the workspace's current session.
+    /// back to the workspace's monitored session.
     pub(crate) fn target_event_index(&self, target: &DetailTarget) -> Option<usize> {
         let record = self.ws.get(target.session)?;
         match &target.id {
@@ -180,7 +180,7 @@ impl App {
     pub(super) fn detail_source_session(&self) -> Option<SessionId> {
         self.default_view_id()
             .map(|id| self.win.views.get(id).session)
-            .or_else(|| self.ws.active_id())
+            .or_else(|| self.ws.monitored_id())
     }
 
     /// The session a Detail pane's target belongs to, independent of whether the
@@ -247,13 +247,18 @@ impl App {
         let mut event = self.detail_id(pane);
         if event.is_none() {
             // A pin whose event disappeared becomes a Follow view, unless its own
-            // session is a recording that may still reveal the pinned activity.
-            let waiting_on_playback = self
+            // session is a recording that may still reveal the pinned activity or
+            // its session record was explicitly removed (then it stays pinned and
+            // shows an unavailable state instead of resolving elsewhere).
+            let retain_pin = self
                 .detail_view(pane)
                 .and_then(|view| view.pinned.as_ref())
-                .and_then(|target| self.ws.get(target.session))
-                .is_some_and(|record| record.playback().is_some());
-            if !waiting_on_playback {
+                .is_some_and(|target| {
+                    self.ws
+                        .get(target.session)
+                        .is_none_or(|record| record.playback().is_some())
+                });
+            if !retain_pin {
                 if let Some(tab) = self.detail_tab_id(pane) {
                     if let Some(view) = self.win.details.get_mut(&tab) {
                         view.pinned = None;
@@ -376,7 +381,7 @@ impl App {
     fn answer_session(&self) -> Option<SessionId> {
         self.default_view_id()
             .map(|id| self.win.views.get(id).session)
-            .or_else(|| self.ws.active_id())
+            .or_else(|| self.ws.monitored_id())
     }
 
     /// The demo clock of the session the Answer pane belongs to.

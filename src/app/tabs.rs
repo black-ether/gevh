@@ -50,25 +50,33 @@ pub(super) fn insert_tab_canonical(strip: &mut TabStrip, tab: Tab) {
 }
 
 impl App {
-    pub(crate) fn tab_types(&self) -> &'static [(&'static str, Option<pane::Kind>)] {
-        if self.snapshot().is_some() {
+    pub(crate) fn tab_types_in(
+        &self,
+        pane: crate::bsp::PaneId,
+    ) -> &'static [(&'static str, Option<pane::Kind>)] {
+        if self.pane_imported(pane) {
             &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4]]
         } else {
             &TAB_TYPES
         }
     }
 
+    pub(crate) fn tab_types(&self) -> &'static [(&'static str, Option<pane::Kind>)] {
+        self.tab_types_in(self.win.layout.focus())
+    }
+
     pub(super) fn choose_tab_type(&mut self, index: usize) {
-        if let (Some((id, _)), Some((_, kind))) =
-            (self.tab_menu.take(), self.tab_types().get(index))
-        {
-            self.shell_menu = None;
-            self.detached_menu = None;
-            self.win.layout.set_focus(id);
-            if let Some(kind) = kind {
-                self.set_kind_in(id, *kind);
-            } else {
-                self.open_shell();
+        if let Some((id, _)) = self.tab_menu.take() {
+            if let Some((_, kind)) = self.tab_types_in(id).get(index).copied() {
+                self.shell_menu = None;
+                self.detached_menu = None;
+                self.session_menu = None;
+                self.win.layout.set_focus(id);
+                if let Some(kind) = kind {
+                    self.set_kind_in(id, kind);
+                } else {
+                    self.open_shell();
+                }
             }
         }
     }
@@ -107,7 +115,7 @@ impl App {
             .flat_map(|strip| strip.tabs().iter())
             .filter_map(move |tab| {
                 let kind = tab.legacy_kind();
-                self.supports_tab(kind).then_some(kind)
+                self.supports_tab_in(id, kind).then_some(kind)
             })
     }
 
@@ -117,8 +125,8 @@ impl App {
             .any(|tab| tab != kind)
     }
 
-    fn supports_tab(&self, kind: pane::Kind) -> bool {
-        self.snapshot().is_none() || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
+    fn supports_tab_in(&self, pane: crate::bsp::PaneId, kind: pane::Kind) -> bool {
+        !self.pane_imported(pane) || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
     }
 
     #[cfg(test)]
@@ -146,7 +154,7 @@ impl App {
                 .iter()
                 .any(|tab| tab.kind() == TabKind::Shell(shell));
         }
-        if !self.supports_tab(kind) {
+        if !self.supports_tab_in(id, kind) {
             return false;
         }
         if strip.tabs().iter().any(|tab| tab.legacy_kind() == kind) {
@@ -154,7 +162,7 @@ impl App {
         }
         // An imported pane whose configured tab is unsupported displays its
         // Detail fallback even when that fallback was the closed default.
-        !self.supports_tab(self.active_pane_kind(id)) && self.kind_in(id) == kind
+        !self.supports_tab_in(id, self.active_pane_kind(id)) && self.kind_in(id) == kind
     }
 
     /// The focused pane's displayed kind, defaulting to Detail for a pane with
@@ -261,7 +269,7 @@ impl App {
     fn effective_tab(&self, pane: crate::bsp::PaneId) -> Option<Tab> {
         let strip = self.win.tab_strip(pane)?;
         let active = strip.active_tab()?;
-        if self.supports_tab(active.legacy_kind()) {
+        if self.supports_tab_in(pane, active.legacy_kind()) {
             return Some(active);
         }
         if let Some(detail) = strip
@@ -281,7 +289,7 @@ impl App {
         strip
             .tabs()
             .iter()
-            .find(|tab| self.supports_tab(tab.legacy_kind()))
+            .find(|tab| self.supports_tab_in(pane, tab.legacy_kind()))
             .copied()
             .or(Some(active))
     }
@@ -294,7 +302,7 @@ impl App {
     /// tab to Detail (or Wall when Detail is not in the strip).
     pub fn kind_in(&self, id: crate::bsp::PaneId) -> pane::Kind {
         let active = self.active_pane_kind(id);
-        if self.supports_tab(active) {
+        if self.supports_tab_in(id, active) {
             active
         } else if self
             .win
@@ -405,7 +413,7 @@ impl App {
             return false;
         };
         let kind = entry.legacy_kind();
-        if !self.supports_tab(kind) {
+        if !self.supports_tab_in(pane, kind) {
             return false;
         }
         if self
@@ -442,7 +450,7 @@ impl App {
 
     pub fn set_kind_in(&mut self, id: crate::bsp::PaneId, kind: pane::Kind) {
         self.ensure_strip(id);
-        if !self.supports_tab(kind) {
+        if !self.supports_tab_in(id, kind) {
             return;
         }
         let existing = self

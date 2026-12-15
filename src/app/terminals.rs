@@ -259,6 +259,7 @@ impl App {
     pub(super) fn open_detached_menu(&mut self) {
         if self.tab_menu.is_some() && !self.detached_terminals().is_empty() {
             self.shell_menu = None;
+            self.session_menu = None;
             self.detached_menu = Some(DetachedMenu { selected: 0 });
         }
     }
@@ -270,6 +271,7 @@ impl App {
         self.tab_menu = None;
         self.shell_menu = None;
         self.detached_menu = None;
+        self.session_menu = None;
         let Some(shell_id) = shell_id else {
             return;
         };
@@ -291,6 +293,7 @@ impl App {
         };
         self.shell_menu = None;
         self.detached_menu = None;
+        self.session_menu = None;
         self.win.layout.set_focus(pane);
         self.detach_active_terminal(pane);
         self.hits = HitRects::default();
@@ -305,7 +308,7 @@ impl App {
             .panel
             .map(|p| (p.width.saturating_sub(1), p.height))
             .unwrap_or((79, 24));
-        if self.playback().is_some() || (self.live().is_none() && self.snapshot().is_some()) {
+        if !self.ws.discovery_enabled() {
             return crate::pty::PtyTab::spawn_command(
                 cols,
                 rows,

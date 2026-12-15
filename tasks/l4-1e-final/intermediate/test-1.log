@@ -1,0 +1,26 @@
+   Compiling gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+warning: method `live_reader_count` is never used
+   --> src\app.rs:813:19
+    |
+320 | impl App {
+    | -------- method in this implementation
+...
+813 |     pub(crate) fn live_reader_count(&self) -> usize {
+    |                   ^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `gevh` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.12s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 329 tests
+test answer::tests::markdown_renders_headings_lists_and_code ... ok
+test answer::tests::html_renders_static_content_and_skips_script_and_style ... ok
+
+thread 'app::close_tests::closing_a_tab_returns_to_session_without_closing_its_pane' (22584) has overflowed its stack
+error: test failed, to rerun pass `--lib`
+
+Caused by:
+  process didn't exit successfully: `C:\Users\ncode\scripts\gevh\target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe` (exit code: 0xc00000fd, STATUS_STACK_OVERFLOW)
+note: test exited abnormally; to see the full output pass --no-capture to the harness.

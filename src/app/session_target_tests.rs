@@ -131,16 +131,20 @@ fn matching_activity_ids_in_two_records_never_resolve_across_sessions() {
 }
 
 #[test]
-fn a_stale_session_id_never_resolves_against_a_newly_allocated_session() {
+fn a_removed_session_id_never_resolves_against_a_newly_allocated_session() {
     let snapshot = codex_session();
     let mut app = App::from_session(snapshot.clone());
     let old_session = app.current_session_id();
     let old_target = app.slot_id(app.view().id(), 0);
     assert_eq!(old_target.session, old_session);
 
-    let new_session = app.ws.install(synthetic(snapshot));
+    let new_session = app.ws.insert_synthetic(synthetic(snapshot));
     app.ws.get_mut(new_session).unwrap().reproject();
     assert_ne!(new_session, old_session);
+    assert!(
+        app.ws.remove_session(old_session),
+        "the old session is explicitly removed"
+    );
     assert!(app.ws.get(old_session).is_none());
     assert!(app.ws.get(new_session).is_some());
 

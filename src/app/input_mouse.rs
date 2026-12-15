@@ -240,6 +240,7 @@ impl App {
                 self.tab_menu = None;
                 self.shell_menu = None;
                 self.detached_menu = None;
+                self.session_menu = None;
                 self.playback_control(action);
                 return;
             }
@@ -259,13 +260,14 @@ impl App {
                 self.tab_menu = None;
                 self.shell_menu = None;
                 self.detached_menu = None;
+                self.session_menu = None;
                 return;
             }
         }
         if let Some((field, _)) = self.bottom_menu {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 if let Some(rect) = self.hits.bottom_popup.filter(|rect| rect.contains(point)) {
-                    if self.snapshot().is_none()
+                    if !self.pane_imported(self.win.layout.focus())
                         && m.row > rect.y
                         && m.row < rect.bottom() - 1
                         && m.column > rect.x
@@ -293,6 +295,7 @@ impl App {
             self.tab_menu = None;
             self.shell_menu = None;
             self.detached_menu = None;
+            self.session_menu = None;
             return;
         }
         if self.layout_menu.is_some() {
@@ -356,10 +359,45 @@ impl App {
                 }
                 return;
             }
+            if let Some((popup, first)) = self
+                .hits
+                .session_menu
+                .filter(|(area, _)| area.contains(point))
+            {
+                let count = self.session_entries().len();
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        if let Some(menu) = &mut self.session_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(menu) = &mut self.session_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if m.row > popup.y
+                            && m.row < popup.bottom() - 1
+                            && m.column > popup.x
+                            && m.column < popup.right() - 1 =>
+                    {
+                        let index = first + usize::from(m.row - popup.y - 1);
+                        let remove = m.column == popup.right().saturating_sub(2);
+                        self.choose_session(index, remove);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if self.detached_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
                 return;
             }
             self.detached_menu = None;
+            if self.session_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
+                return;
+            }
+            self.session_menu = None;
             if let Some((popup, first)) = self
                 .hits
                 .shell_menu
@@ -415,6 +453,8 @@ impl App {
                         self.detach_from_tab_menu();
                     } else if row == types + 2 {
                         self.open_detached_menu();
+                    } else if row == types + 3 {
+                        self.open_session_menu();
                     }
                 }
                 return;
@@ -422,6 +462,7 @@ impl App {
             self.tab_menu = None;
             self.shell_menu = None;
             self.detached_menu = None;
+            self.session_menu = None;
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 return;
             }
@@ -469,7 +510,7 @@ impl App {
             }
         }
         if m.kind == MouseEventKind::Down(MouseButton::Right) {
-            if let Some(&(_, id, anchor)) = self
+            if let Some(&(tab_id, id, anchor)) = self
                 .hits
                 .tabs
                 .iter()
@@ -477,8 +518,10 @@ impl App {
             {
                 self.win.layout.set_focus(id);
                 self.tab_menu = Some((id, anchor));
+                self.tab_menu_tab = Some(tab_id);
                 self.shell_menu = None;
                 self.detached_menu = None;
+                self.session_menu = None;
             }
             return;
         }

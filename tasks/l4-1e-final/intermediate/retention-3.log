@@ -1,0 +1,18 @@
+   Compiling gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.60s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 10 tests
+test app::retention_tests::binding_one_view_resets_only_that_view ... ok
+test app::retention_tests::pins_survive_subsequent_registrations ... ok
+test app::retention_tests::at_most_one_live_reader_exists_and_busy_registration_is_refused ... ok
+test app::retention_tests::removing_a_session_invalidates_references_without_cross_session_fallback ... ok
+test app::retention_tests::duplicate_registration_does_not_create_duplicate_readers_or_records ... ok
+test app::retention_tests::new_registration_does_not_rebind_existing_real_session_views ... ok
+test app::retention_tests::session_picker_lists_identity_harness_status_and_binds_and_removes ... ok
+test app::retention_tests::sequential_recordings_remain_independently_inspectable ... ok
+test app::retention_tests::removing_a_live_session_record_keeps_its_terminal ... ok
+test app::retention_tests::selecting_historical_sessions_does_not_stop_live_monitoring ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 329 filtered out; finished in 0.23s
+

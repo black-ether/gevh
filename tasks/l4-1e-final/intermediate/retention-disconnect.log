@@ -1,0 +1,9 @@
+   Compiling gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.32s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 1 test
+test app::retention_tests::disconnected_sessions_retain_snapshots_and_projections_across_registration ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 339 filtered out; finished in 0.11s
+

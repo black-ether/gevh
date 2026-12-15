@@ -23,7 +23,7 @@ impl App {
         use crate::bsp::Dir;
 
         let wall = self.win.layout.focus();
-        if self.snapshot().is_some() {
+        if self.pane_imported(wall) {
             if let Some(detail) = self.win.layout.split(wall, Dir::Horizontal, 0.45) {
                 self.set_kind_in(detail, pane::Kind::Detail);
             }
@@ -166,6 +166,7 @@ impl App {
         self.tab_menu = None;
         self.shell_menu = None;
         self.detached_menu = None;
+        self.session_menu = None;
         self.custom_shell = None;
         // Zoom is presentation over one tree, so a structural change drops it, and so does a tab
         // plan that belonged to the replaced layout.
