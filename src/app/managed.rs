@@ -136,7 +136,9 @@ impl App {
             }
             changed |= polled.changed;
         }
-        changed | self.scan()
+        changed |= self.scan();
+        changed |= self.prune_terminal_automatic_tabs();
+        changed
     }
 }
 
@@ -513,6 +515,14 @@ mod tests {
             .write_all(b"{\"kind\":\"session_end\"}\n")
             .unwrap();
         until(&mut app, |a| a.live().is_some_and(|m| m.reader.is_none()));
+        assert_eq!(
+            app.ws.get(first_session).unwrap().live().unwrap().state,
+            Lifecycle::Ended
+        );
+        // The automatic demo-adopted tab closed at completion; a manual view
+        // keeps inspecting the retained history.
+        app.add_session_tab(0);
+        assert_eq!(app.win.views.get(app.view().id()).session, first_session);
 
         // Inspection positions qualified to the retained first session.
         let retained = crate::app::DetailTarget::new(

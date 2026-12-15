@@ -67,7 +67,8 @@ impl App {
 
     /// Change one view's session binding. Only that view's inspection state is
     /// reset, using the established replacement reset; its mode and brick sizes
-    /// stay, and no other view is touched.
+    /// stay, and no other view is touched. A deliberate rebind makes the view
+    /// manual so it survives the newly bound session's completion.
     pub(crate) fn bind_session_view(&mut self, view_id: SessionViewId, session: SessionId) -> bool {
         if self.ws.get(session).is_none() {
             return false;
@@ -78,6 +79,7 @@ impl App {
         let follow = self.win.views.get(view_id).follow;
         let view = self.win.views.get_mut(view_id);
         view.session = session;
+        view.automatic = false;
         view.reset_for_replacement(follow);
         self.sync_session(session);
         self.hits.blocks.clear();

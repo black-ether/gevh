@@ -661,7 +661,42 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
 }
 
 #[test]
-fn completed_sessions_keep_tabs_and_explicit_removal_leaves_views_unresolved() {
+fn ordinary_editor_exit_ends_following_while_shell_remains_running() {
+    let mut app = App::new();
+    let (shell, root) = rooted_shell(&mut app);
+    let path = recording(&root, "ordinary", "");
+    app.register(shell, "gev", path.clone());
+    let session = newest_id(&app);
+    until(&mut app, |app| {
+        app.ws
+            .get(session)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some("ordinary"))
+    });
+    assert_eq!(
+        app.ws.get(session).unwrap().live().unwrap().state,
+        Lifecycle::Following
+    );
+    // An ordinary editor exit writes session_end while its parent shell stays
+    // running; the session must leave `following` for a terminal state.
+    append(&path, "{\"kind\":\"session_end\"}\n");
+    until(&mut app, |app| {
+        app.ws.get(session).is_some_and(|record| {
+            record
+                .live()
+                .is_some_and(|live| live.state == Lifecycle::Ended)
+        })
+    });
+    let live = app.ws.get(session).unwrap().live().unwrap();
+    assert!(live.reader.is_none());
+    assert!(live.state != Lifecycle::Following);
+    assert!(!app.ws.shells.get_mut(&shell).unwrap().exited());
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn completed_session_closes_its_automatic_tab_and_removal_leaves_manual_views_unresolved() {
     let mut app = App::new();
     let (shell, root) = rooted_shell(&mut app);
     let pane = app.win.layout.focus();
@@ -680,22 +715,43 @@ fn completed_sessions_keep_tabs_and_explicit_removal_leaves_views_unresolved() {
         })
     });
     let done_label = app.ws.get(done_id).unwrap().tab_label();
-    let tabs = session_tabs(&app, pane);
-    assert_eq!(tabs.len(), 2, "a completed session keeps its tab");
-    assert_eq!(app.view_session(tabs[0].1), done_id);
-    assert_eq!(app.view_session(tabs[1].1), live_id);
+    assert_eq!(
+        app.ws.get(done_id).unwrap().live().unwrap().state,
+        Lifecycle::Ended
+    );
     assert_eq!(app.ws.get(done_id).unwrap().tab_label(), done_label);
+    let tabs = session_tabs(&app, pane);
+    assert_eq!(
+        tabs.len(),
+        1,
+        "the completed session's automatic tab closes while the live tab stays"
+    );
+    assert_eq!(app.view_session(tabs[0].1), live_id);
+
+    // A manual view can still inspect the retained completed history.
+    let views_before: Vec<_> = app.win.views.ids().collect();
+    app.add_session_tab(pane);
+    let manual_view = app
+        .win
+        .views
+        .ids()
+        .find(|id| !views_before.contains(id))
+        .expect("a manual Session tab allocates a new view");
+    assert!(app.bind_session_view(manual_view, done_id));
+    assert!(!app.win.views.get(manual_view).automatic);
 
     assert!(app.remove_session_record(done_id));
     assert!(app.ws.get(done_id).is_none());
-    let tabs = session_tabs(&app, pane);
-    assert_eq!(tabs.len(), 2, "explicit removal does not close tabs");
-    assert_eq!(
-        app.view_session(tabs[0].1),
-        done_id,
-        "the view stays bound to the removed identity"
+    assert!(
+        app.win.views.contains(manual_view),
+        "explicit removal keeps manual views"
     );
-    assert_eq!(app.view_session(tabs[1].1), live_id);
+    assert_eq!(
+        app.view_session(manual_view),
+        done_id,
+        "the manual view stays bound to the removed identity"
+    );
+    assert_eq!(app.view_session(tabs[0].1), live_id);
     assert_eq!(
         app.ws
             .session_entries()

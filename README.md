@@ -256,7 +256,11 @@ automatically: an existing demo or waiting-placeholder view is reused, otherwise
 appended to the focused Session pane, else the last-interacted Session pane, else any
 Session-containing pane, else the focused pane, without changing focus or active tabs. Duplicate
 registration and continued recording updates never add or recreate an automatic tab, and closing it
-closes only its view while monitoring continues. Session tabs are labelled with a short harness
+closes only its view while monitoring continues. Automatic Session tabs, including a demo or
+restored default view adopted by the first discovered session, close when their session reaches a
+confirmed terminal state (ended or disconnected); manually created or deliberately rebound views
+stay open, and completed records and their pins remain inspectable through the session picker.
+Temporary ingestion gaps and inactivity never close a tab. Session tabs are labelled with a short harness
 prefix and workspace session id (for example `gev1`, `gev2`); every view of one session shows the
 same label. Selecting a recorded session in the picker makes it the active
 playback target and pauses the previous transport at its position; live discovery and inspection

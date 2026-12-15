@@ -90,10 +90,17 @@ fn sequential_recordings_remain_independently_inspectable() {
         "the demo placeholder view binds to the first real session"
     );
     until(&mut app, |app| {
-        app.ws
-            .get(first)
-            .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_none()))
+        app.ws.get(first).is_some_and(|record| {
+            record.live().is_some_and(|live| {
+                live.state == super::workspace::Lifecycle::Ended && live.reader.is_none()
+            })
+        })
     });
+    assert!(
+        !app.win.views.contains(demo_view),
+        "the automatic demo-adopted view closes when the session ends"
+    );
+    assert!(app.ws.get(first).is_some(), "the record stays retained");
 
     app.register(ShellId(0), "gev", second_path);
     let second = newest_session(&app);
@@ -104,19 +111,23 @@ fn sequential_recordings_remain_independently_inspectable() {
         "a later registration keeps the established real default"
     );
     until(&mut app, |app| {
-        app.ws
-            .get(second)
-            .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_none()))
+        app.ws.get(second).is_some_and(|record| {
+            record.live().is_some_and(|live| {
+                live.state == super::workspace::Lifecycle::Ended && live.reader.is_none()
+            })
+        })
     });
     assert_eq!(
         app.session_count(),
         2,
         "both sequential sessions are retained"
     );
-    assert_eq!(
-        app.view_session(demo_view),
-        first,
-        "the existing view keeps its original real session"
+    assert!(
+        app.win.tab_strip(0).is_some_and(|strip| !strip
+            .tabs()
+            .iter()
+            .any(|tab| matches!(tab.kind(), TabKind::Session(_)))),
+        "both automatic Session tabs closed on completion"
     );
 
     let first_ids = app.ws.get(first).unwrap().projection().wall_ids.clone();
@@ -127,23 +138,21 @@ fn sequential_recordings_remain_independently_inspectable() {
         "the fixtures have distinct histories"
     );
 
-    // Registration of the second session created its automatic Session tab,
-    // while the demo placeholder view kept the first session's binding.
-    let auto_view = app
+    // Manual views inspect each retained history independently.
+    let views_before: Vec<_> = app.win.views.ids().collect();
+    app.add_session_tab(0);
+    let first_view = app
         .win
         .views
         .ids()
-        .find(|&id| id != demo_view)
-        .expect("the second session has an automatic view");
-    assert_eq!(app.view_session(auto_view), second);
+        .find(|id| !views_before.contains(id))
+        .expect("a manual Session tab allocates a new view");
+    assert_eq!(app.view_session(first_view), first);
     assert_eq!(
-        app.win.views.get(auto_view).slots,
-        second_ids.len(),
-        "the automatic view uses the second projection length"
+        app.win.views.get(first_view).slots,
+        first_ids.len(),
+        "the first view keeps the first projection length"
     );
-
-    // A manually opened Session tab still reuses the focused Session view's
-    // binding; the retained second session is also inspected explicitly.
     let views_before: Vec<_> = app.win.views.ids().collect();
     app.add_session_tab(0);
     let second_view = app
@@ -152,12 +161,6 @@ fn sequential_recordings_remain_independently_inspectable() {
         .ids()
         .find(|id| !views_before.contains(id))
         .expect("a manual Session tab allocates a new view");
-    assert_eq!(app.view_session(second_view), first);
-    assert_eq!(
-        app.win.views.get(demo_view).slots,
-        first_ids.len(),
-        "the first view keeps the first projection length"
-    );
     assert!(app.bind_session_view(second_view, second));
     assert_eq!(app.view_session(second_view), second);
     assert_eq!(
@@ -165,7 +168,7 @@ fn sequential_recordings_remain_independently_inspectable() {
         second_ids.len(),
         "the second view uses the second projection length"
     );
-    assert_eq!(app.slot_id(demo_view, 0).session, first);
+    assert_eq!(app.slot_id(first_view, 0).session, first);
     assert_eq!(app.slot_id(second_view, 0).session, second);
     assert_eq!(
         app.ws
@@ -220,6 +223,11 @@ fn disconnected_sessions_retain_snapshots_and_projections_across_registration() 
             .as_deref(),
         Some("first")
     );
+    // The automatic view closed at disconnection; a manual view keeps
+    // inspecting the retained history.
+    app.add_session_tab(0);
+    let first_view = app.view().id();
+    assert_eq!(app.view_session(first_view), first);
 
     let second_path = write_recording(
         &root,
@@ -242,9 +250,9 @@ fn disconnected_sessions_retain_snapshots_and_projections_across_registration() 
     );
     assert_eq!(retained.projection().wall_ids.len(), first_projection);
     assert_eq!(
-        app.view_session(app.view().id()),
+        app.view_session(first_view),
         first,
-        "the view still inspects the disconnected session"
+        "the manual view still inspects the disconnected session"
     );
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
@@ -266,6 +274,9 @@ fn new_registration_does_not_rebind_existing_real_session_views() {
             .get(first)
             .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_none()))
     });
+    // The automatic demo view closed at completion; a manual view keeps
+    // inspecting the retained session across the new registration.
+    app.add_session_tab(0);
     let view = app.view().id();
     let before = inspection(&app, view);
 
@@ -347,6 +358,9 @@ fn selecting_historical_sessions_does_not_stop_live_monitoring() {
             .get(first)
             .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_none()))
     });
+    // The automatic view closed at completion; a manual view keeps the
+    // historical session under inspection.
+    app.add_session_tab(0);
 
     let second_path = write_recording(
         &root,

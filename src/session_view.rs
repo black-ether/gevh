@@ -77,6 +77,12 @@ pub(crate) struct SessionView {
     /// is installed. The live demo wall uses the demo record's arrival count
     /// instead, because its length is a clock reading rather than a projection.
     pub(crate) slots: usize,
+    /// Window-local provenance: an automatic Session tab (created by automatic
+    /// tab creation, a default pane strip or layout restore of the default
+    /// Session slot) is removed when its session reaches a terminal lifecycle
+    /// state; a manually created or deliberately rebound view is kept. Never
+    /// stored on `SessionRecord` and never persisted.
+    pub(crate) automatic: bool,
 }
 
 impl SessionView {
@@ -97,6 +103,7 @@ impl SessionView {
             reveal_mapped: false,
             flow: Flow::default(),
             slots: 0,
+            automatic: false,
         }
     }
 

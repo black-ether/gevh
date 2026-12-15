@@ -1,5 +1,7 @@
 use super::*;
 
+use super::workspace::Lifecycle;
+
 fn tab_rank(kind: TabKind) -> u8 {
     match kind {
         TabKind::Session(_) => 0,
@@ -217,7 +219,7 @@ impl App {
     /// tabs for explicitly shared shells, with Detail active.
     pub(super) fn add_default_strip(&mut self, pane: crate::bsp::PaneId) -> TabId {
         let session = self.inspection_session_in(pane);
-        let view = self.allocate_session_view(session);
+        let view = self.allocate_session_view_with(session, true);
         let mut strip = TabStrip::new();
         let session_id = self.win.allocate_tab_id();
         strip.push(Tab::session(session_id, view, 0));
@@ -249,7 +251,17 @@ impl App {
     /// Allocate a SessionView bound to `session` and seed it from the current
     /// projection when the session already has an installed snapshot.
     pub(super) fn allocate_session_view(&mut self, session: SessionId) -> SessionViewId {
+        self.allocate_session_view_with(session, false)
+    }
+
+    /// Allocate a Session view with explicit automatic/manual provenance.
+    pub(super) fn allocate_session_view_with(
+        &mut self,
+        session: SessionId,
+        automatic: bool,
+    ) -> SessionViewId {
         let id = self.win.views.allocate(session);
+        self.win.views.get_mut(id).automatic = automatic;
         if let Some(record) = self.ws.get(session) {
             if record.snapshot().is_some() {
                 let slots = record.projection().wall_ids.len();
@@ -339,11 +351,80 @@ impl App {
                 slots.iter().max().copied().unwrap_or(0) + 1
             }
         });
-        let view = self.allocate_session_view(session);
+        let view = self.allocate_session_view_with(session, true);
         let tab_id = self.win.allocate_tab_id();
         let tab = Tab::session(tab_id, view, slot);
         let strip = self.win.tabs.entry(pane).or_default();
         insert_tab_canonical(strip, tab);
+    }
+
+    /// Remove automatic Session tabs whose session reached a terminal
+    /// lifecycle state; manual views and retained records stay. Active tabs
+    /// switch through the existing tab fallback and focus never moves.
+    /// Returns whether any tab was removed.
+    pub(super) fn prune_terminal_automatic_tabs(&mut self) -> bool {
+        let mut removed = false;
+        let mut blocked: Vec<TabId> = Vec::new();
+        loop {
+            let target = self.win.tabs.iter().find_map(|(&pane, strip)| {
+                strip.tabs().iter().find_map(|tab| {
+                    if blocked.contains(&tab.id()) {
+                        return None;
+                    }
+                    let TabKind::Session(view) = tab.kind() else {
+                        return None;
+                    };
+                    self.automatic_terminal_view(view)
+                        .then_some((pane, tab.id()))
+                })
+            });
+            let Some((pane, tab_id)) = target else {
+                break;
+            };
+            if self.remove_automatic_session_tab(pane, tab_id) {
+                removed = true;
+            } else {
+                blocked.push(tab_id);
+            }
+        }
+        if removed {
+            self.sync_session_views();
+            self.hits = HitRects::default();
+        }
+        removed
+    }
+
+    fn automatic_terminal_view(&self, view: SessionViewId) -> bool {
+        if !self.win.views.contains(view) || !self.win.views.get(view).automatic {
+            return false;
+        }
+        let session = self.win.views.get(view).session;
+        self.ws
+            .get(session)
+            .and_then(SessionRecord::live)
+            .is_some_and(|live| matches!(live.state, Lifecycle::Ended | Lifecycle::Disconnected))
+    }
+
+    fn remove_automatic_session_tab(&mut self, pane: crate::bsp::PaneId, tab_id: TabId) -> bool {
+        let Some(tab) = self.win.tab_strip(pane).and_then(|strip| strip.tab(tab_id)) else {
+            return false;
+        };
+        let TabKind::Session(_) = tab.kind() else {
+            return false;
+        };
+        let active = self
+            .win
+            .tab_strip(pane)
+            .and_then(TabStrip::active_tab)
+            .is_some_and(|active| active.id() == tab_id);
+        if active {
+            let kind = tab.legacy_kind();
+            let Some(fallback) = self.open_tabs(pane).find(|&candidate| candidate != kind) else {
+                return false;
+            };
+            self.set_kind_in(pane, fallback);
+        }
+        self.remove_tab(pane, tab_id).is_some()
     }
 
     /// Whether any open strip holds a Session tab whose view is bound to

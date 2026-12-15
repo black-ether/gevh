@@ -399,7 +399,7 @@ impl App {
                 let tab = match slot {
                     TabSlot::Named(kind) => match kind {
                         pane::Kind::Wall => {
-                            let view = self.allocate_session_view(session);
+                            let view = self.allocate_session_view_with(session, true);
                             let tab_id = self.win.allocate_tab_id();
                             Tab::session(tab_id, view, 0)
                         }
