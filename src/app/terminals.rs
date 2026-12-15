@@ -56,7 +56,7 @@ impl App {
             .panel
             .map(|p| (p.width.saturating_sub(1), p.height))
             .unwrap_or((79, 24));
-        if self.playback().is_some() || (self.managed.is_none() && self.snapshot().is_some()) {
+        if self.playback().is_some() || (self.live().is_none() && self.snapshot().is_some()) {
             return crate::pty::PtyTab::spawn_command(
                 cols,
                 rows,

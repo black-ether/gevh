@@ -1877,12 +1877,12 @@ fn draw_detail_tab(
         let live = Rect::new(button.x - width - 1, body.y, width, 1);
         let style = if app.details[&pane].live {
             key_style(&palette).fg(palette.accent).bold().reversed()
-        } else if app.playback().is_some() || app.managed.is_some() {
+        } else if app.playback().is_some() || app.live().is_some() {
             key_style(&palette)
         } else {
             placeholder_style
         };
-        if app.playback().is_some() || app.managed.is_some() {
+        if app.playback().is_some() || app.live().is_some() {
             hits.live_buttons.push((pane, live));
         }
         f.render_widget(Paragraph::new("Live").centered().style(style), live);
@@ -1906,7 +1906,7 @@ fn draw_detail_tab(
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
     let Some(index) = event_index else {
-        if let Some(live) = &app.managed {
+        if let Some(live) = app.live() {
             f.render_widget(
                 Paragraph::new(live.status.as_str()).style(placeholder_style),
                 body,
@@ -2210,7 +2210,7 @@ fn draw_detail_tab(
             }
             lines
         };
-        let progress = if let Some(live) = &app.managed {
+        let progress = if let Some(live) = app.live() {
             vec![format!(
                 "Observed · {}/{} · {}s elapsed",
                 index + 1,
@@ -2499,7 +2499,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         f.render_widget(Paragraph::new(message.as_str()), area);
         return;
     }
-    let position = if let Some(live) = &app.managed {
+    let position = if let Some(live) = app.live() {
         Some(format!(
             "gev · {} · {} observed · {}s elapsed",
             live.status,
@@ -2578,7 +2578,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
             .focused_session_view()
             .is_some_and(|id| app.views.get(id).in_context);
         let mode = if in_context { "Context" } else { "Execution" };
-        if app.managed.is_some() {
+        if app.live().is_some() {
             f.render_widget(
                 Paragraph::new(position)
                     .right_aligned()

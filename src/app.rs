@@ -21,7 +21,9 @@ use playback::TimelineDrag;
 use terminals::MissingShell;
 #[cfg(test)]
 use workspace::SessionId;
-use workspace::{DemoSession, RecordedSession, SessionSource, StaticSession, Workspace};
+use workspace::{
+    DemoSession, LiveBinding, RecordedSession, SessionSource, StaticSession, Workspace,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -225,7 +227,6 @@ impl SettingsPage {
 pub struct App {
     /// Sessions and the one current session. Session data outlives every view.
     pub(crate) ws: Workspace,
-    pub(crate) managed: Option<managed::Binding>,
     next_scan: Instant,
     pub(crate) discovery_error: Option<String>,
     timeline_drag: Option<TimelineDrag>,
@@ -597,7 +598,6 @@ impl App {
         ws.install(source);
         let mut app = Self {
             ws,
-            managed: None,
             next_scan: Instant::now(),
             discovery_error: None,
             timeline_drag: None,
@@ -685,6 +685,7 @@ impl App {
     ///
     /// A synthetic session has no installed snapshot to update, so imported
     /// evidence replaces it with a static import — the pre-ownership behaviour.
+    #[cfg(test)]
     pub(crate) fn install_snapshot(&mut self, session: crate::session::Session) {
         if self.ws.current().demo().is_some() {
             self.ws
@@ -736,6 +737,11 @@ impl App {
     /// The playback engine of the current session, when it is a recording.
     pub(crate) fn playback(&self) -> Option<&Playback> {
         self.ws.current().playback()
+    }
+
+    /// The live binding of the current session, when it is being recorded.
+    pub(crate) fn live(&self) -> Option<&LiveBinding> {
+        self.ws.current().live()
     }
 
     #[cfg(test)]
@@ -1161,7 +1167,7 @@ impl App {
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
-        if self.managed.as_ref().is_some_and(|m| m.reader.is_some()) {
+        if self.live().is_some_and(|live| live.reader.is_some()) {
             return Some(Duration::from_millis(50));
         }
         if self.timeline_drag.is_some() {

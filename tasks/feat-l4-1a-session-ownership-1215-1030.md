@@ -227,3 +227,21 @@ shared by every view, and the record surviving every view closing), clippy and f
 eight dumps byte-identical. Sizes: `gevh.exe` 2,650,624, `bench.exe` 1,592,832,
 `inspect.exe` 501,760.
 
+### Checkpoint 3 — live binding, reader and lifecycle ownership
+
+`SessionSource::Live(LiveBinding)` now owns the reader, the binding state machine, the
+status text, the elapsed counter, the native session id, the recording path, the shell
+association and the installed snapshot. `managed::Binding`/`State` are gone; the old
+`State` values survive as `workspace::Lifecycle`. `LiveBinding::poll` is the moved
+`poll_managed` body and reports `{changed, installed}` so `App` knows when to rebuild the
+projection. `launch_gev` turns the record's source into a waiting live binding (keeping
+its snapshot); `register` installs a fresh live record with an empty installed snapshot;
+`App` deleted `managed` and reads `live()` through the record. The old `managed` status
+text, discovery gates and replacement resets are unchanged.
+
+Gate: 281 tests passed / 0 failed / 10 ignored (four further ownership tests: snapshot
+survives reader teardown, monitoring continues with no views, one record owns
+snapshot/playback/projection, a second recording keeps one current session), clippy and
+fmt clean, eight dumps byte-identical. Sizes: `gevh.exe` 2,658,304, `bench.exe` 1,588,736,
+`inspect.exe` 495,104.
+

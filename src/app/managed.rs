@@ -1,13 +1,6 @@
-use super::workspace::{SessionSource, StaticSession};
+use super::workspace::{Lifecycle, LiveBinding, SessionSource};
 use super::{pane, App, ShellId};
-use crate::{
-    bsp::Dir,
-    pty::PtyTab,
-    session::{
-        gev,
-        live::{Reader, Update},
-    },
-};
+use crate::{bsp::Dir, pty::PtyTab, session::gev};
 use portable_pty::CommandBuilder;
 use std::{
     io,
@@ -15,62 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(PartialEq)]
-enum State {
-    Waiting,
-    Following,
-    Draining,
-    Ended,
-    Disconnected,
-}
-
-pub(crate) struct Binding {
-    shell: ShellId,
-    pub(super) reader: Option<Reader>,
-    harness: &'static str,
-    native_id: Option<String>,
-    path: Option<PathBuf>,
-    state: State,
-    pub(crate) status: String,
-    start: Instant,
-    pub(crate) seconds: u64,
-}
-
-impl Binding {
-    fn waiting(shell: ShellId, harness: &'static str) -> Self {
-        Self {
-            shell,
-            harness,
-            native_id: None,
-            path: None,
-            reader: None,
-            state: State::Waiting,
-            status: "Waiting for recording".into(),
-            start: Instant::now(),
-            seconds: 0,
-        }
-    }
-
-    // Explicit registration needs no directory resolver.
-    fn attach(&mut self, path: PathBuf) -> io::Result<()> {
-        if self.path.is_some() {
-            return Err(io::Error::other("already attached"));
-        }
-        let source = path.clone();
-        self.reader = Some(Reader::start(self.harness, move || {
-            Ok(Some(source.clone()))
-        })?);
-        self.path = Some(path);
-        self.state = State::Following;
-        Ok(())
-    }
-}
-
 impl App {
     pub fn launch_gev(&mut self, path: &Path) -> io::Result<()> {
-        if self.managed.is_some()
-            || self.playback().is_some()
-            || self.installed_snapshot().is_none()
+        if self.live().is_some() || self.playback().is_some() || self.installed_snapshot().is_none()
         {
             return Err(io::Error::other("expected a free session workspace"));
         }
@@ -97,7 +37,11 @@ impl App {
         let shell = self.insert_shell(tab, pane);
         self.set_kind_in(pane, pane::Kind::Shell(shell));
         self.layout.set_focus(pane);
-        self.managed = Some(Binding::waiting(shell, "gev"));
+        // The session being monitored is the one the record already owns; the
+        // launch only replaces its source with a waiting live binding.
+        self.ws
+            .current_mut()
+            .begin_live(LiveBinding::waiting(shell, "gev"));
         Ok(())
     }
 
@@ -105,10 +49,9 @@ impl App {
     // the workspace is free, considering all panes in the same pass.
     fn discover(&mut self) -> io::Result<Option<(ShellId, PathBuf)>> {
         let waiting = self
-            .managed
-            .as_ref()
-            .filter(|m| m.state == State::Waiting)
-            .map(|m| m.shell);
+            .live()
+            .filter(|live| live.state == Lifecycle::Waiting)
+            .map(|live| live.shell);
         let mut candidates = Vec::new();
         for (&id, tab) in &mut self.shells {
             if waiting.is_some_and(|owner| owner != id) {
@@ -141,9 +84,8 @@ impl App {
     fn scan(&mut self) -> bool {
         if self.shells.is_empty()
             && !self
-                .managed
-                .as_ref()
-                .is_some_and(|m| m.state == State::Waiting)
+                .live()
+                .is_some_and(|live| live.state == Lifecycle::Waiting)
             || Instant::now() < self.next_scan
         {
             return false;
@@ -156,12 +98,12 @@ impl App {
             }
             Err(error) => {
                 let message = format!("Recording error · {error}");
-                if let Some(m) = &mut self.managed {
-                    if m.status == message {
+                if let Some(live) = self.ws.current_mut().live_mut() {
+                    if live.status == message {
                         return false;
                     }
-                    m.status = message;
-                    m.state = State::Disconnected;
+                    live.status = message;
+                    live.state = Lifecycle::Disconnected;
                 } else {
                     if self.discovery_error.as_ref() == Some(&message) {
                         return false;
@@ -173,26 +115,25 @@ impl App {
         true
     }
 
-    fn register(&mut self, shell: ShellId, harness: &'static str, path: PathBuf) {
+    pub(super) fn register(&mut self, shell: ShellId, harness: &'static str, path: PathBuf) {
         if self
-            .managed
-            .as_ref()
-            .is_some_and(|m| m.reader.is_some() || m.path.as_ref() == Some(&path))
+            .live()
+            .is_some_and(|live| live.reader.is_some() || live.path.as_ref() == Some(&path))
         {
             return;
         }
-        let mut binding = Binding::waiting(shell, harness);
-        if let Some(previous) = &self.managed {
-            if previous.state == State::Waiting && previous.shell == shell {
-                binding.start = previous.start;
-            }
+        let mut binding = LiveBinding::waiting(shell, harness);
+        if let Some(previous) = self.live() {
+            binding.adopt_start(previous);
         }
+        // The attached recording becomes this session: from the moment of
+        // attachment the workspace is in imported mode with an empty snapshot.
+        binding.installed = Some(Default::default());
         if let Err(error) = binding.attach(path) {
-            binding.state = State::Disconnected;
+            binding.state = Lifecycle::Disconnected;
             binding.status = format!("Recording error · {error}");
         }
         self.discovery_error = None;
-        self.managed = Some(binding);
         // Projection IDs can repeat across recordings. Reset only
         // recording-local state, keeping layout, modes and Live views.
         self.clear_text_selection();
@@ -208,71 +149,30 @@ impl App {
             detail.pinned = None;
             detail.viewport = Default::default();
         }
-        // The attached recording becomes the workspace's session: a fresh record
-        // replaces the previous one, starting from an empty installed snapshot.
-        self.ws.install(SessionSource::Static(StaticSession {
-            snapshot: Default::default(),
-        }));
+        // L4.1a keeps one current session: the live record replaces whatever the
+        // workspace held. A fresh record identity belongs to the new session.
+        self.ws.install(SessionSource::Live(binding));
         self.sync_wall();
     }
 
     pub(super) fn poll_managed(&mut self) -> bool {
-        let Some(m) = &mut self.managed else {
+        let Some(shell) = self.live().map(|live| live.shell) else {
             return self.installed_snapshot().is_none() && self.playback().is_none() && self.scan();
         };
-        let Some(reader) = &m.reader else {
+        if self.live().is_some_and(|live| live.reader.is_none()) {
             return self.scan();
-        };
-        if m.state == State::Following && self.shells.get_mut(&m.shell).is_none_or(PtyTab::exited) {
-            // Loss of a pane ends observation, never proves harness completion.
-            reader.finish();
-            m.state = State::Draining;
         }
-        let elapsed = m.start.elapsed().as_secs();
-        let changed = m.seconds != elapsed;
-        m.seconds = elapsed;
-        let Some(update) = reader.take() else {
-            return changed;
-        };
-        let session = match update {
-            Update::Snapshot(s) => {
-                if m.state == State::Following && m.harness == "gev" && gev::ended(&s) {
-                    reader.finish();
-                    m.state = State::Draining;
-                }
-                m.status = "Monitoring".into();
-                s
-            }
-            Update::Finished(s, partial) => {
-                m.reader = None;
-                m.status = if m.harness == "gev"
-                    && !partial
-                    && gev::ended(&s)
-                    && !s
-                        .diagnostics
-                        .iter()
-                        .any(|(_, msg)| msg == "malformed record")
-                {
-                    m.state = State::Ended;
-                    "Session ended"
-                } else {
-                    m.state = State::Disconnected;
-                    "Disconnected · incomplete recording"
-                }
-                .into();
-                s
-            }
-            Update::Error(error) => {
-                m.reader = None;
-                m.state = State::Disconnected;
-                m.status = format!("Recording error · {error}");
-                return true;
-            }
-        };
-        m.native_id.clone_from(&session.session_id);
-        self.install_snapshot(session);
-        self.sync_wall();
-        true
+        let shell_exited = self.shells.get_mut(&shell).is_none_or(PtyTab::exited);
+        let polled = self
+            .ws
+            .current_mut()
+            .live_mut()
+            .expect("the recorded source is live")
+            .poll(shell_exited);
+        if polled.installed {
+            self.sync_wall();
+        }
+        polled.changed
     }
 }
 
@@ -287,7 +187,7 @@ mod tests {
             assert!(
                 start.elapsed() < Duration::from_secs(8),
                 "{}",
-                app.managed.as_ref().map_or("no binding", |m| &m.status)
+                app.live().map_or("no binding", |m| &m.status)
             );
             thread::sleep(Duration::from_millis(16));
             app.tick();
@@ -340,9 +240,7 @@ mod tests {
         let shell = ShellId(0);
         let first = recording(&root, "first");
         app.register(shell, "gev", first.clone());
-        until(&mut app, |a| {
-            a.managed.as_ref().is_some_and(|m| m.reader.is_some())
-        });
+        until(&mut app, |a| a.live().is_some_and(|m| m.reader.is_some()));
         // Finish the first recording so its reader releases the binding.
         std::fs::OpenOptions::new()
             .append(true)
@@ -350,9 +248,7 @@ mod tests {
             .unwrap()
             .write_all(b"{\"kind\":\"session_end\"}\n")
             .unwrap();
-        until(&mut app, |a| {
-            a.managed.as_ref().is_some_and(|m| m.reader.is_none())
-        });
+        until(&mut app, |a| a.live().is_some_and(|m| m.reader.is_none()));
 
         // A Context inspection position and a saved Execution position, both naming the
         // recording that is about to be detached.
@@ -504,9 +400,9 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         key(&mut app, KeyCode::Esc);
         let log = recording(&root, "child");
         until(&mut app, |a| {
-            a.managed
+            a.live()
                 .as_ref()
-                .is_some_and(|m| m.state == State::Following)
+                .is_some_and(|m| m.state == Lifecycle::Following)
         });
         key(&mut app, KeyCode::Esc);
         std::fs::OpenOptions::new()
@@ -515,9 +411,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             .unwrap()
             .write_all(b"{\"kind\":\"session_end\"}\n")
             .unwrap();
-        until(&mut app, |a| {
-            a.managed.as_ref().unwrap().state == State::Ended
-        });
+        until(&mut app, |a| a.live().unwrap().state == Lifecycle::Ended);
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Char('z'));
         let expected=b"\x1b[<35;3;1M\x1b[<64;2;1M\x1b[<0;1;1M\x1b[<32;1;2M\x1b[<0;1;3m\x1bOA\x1b[200~foo\nbar\x1b[201~\x03\x1b\x1b\x1bz";
@@ -539,7 +433,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         app.open_prompt_workspace();
         let (id, root) = ordinary(&mut app);
         app.tick();
-        assert!(app.managed.is_none());
+        assert!(app.live().is_none());
         let path = recording(&root, "first");
         until(&mut app, |a| {
             a.snapshot().is_some_and(|s| s.records.len() == 1)
@@ -550,22 +444,20 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         file.write_all(b"{\"kind\":\"session_end\"").unwrap();
         thread::sleep(Duration::from_millis(400));
         app.tick();
-        assert!(app.managed.as_ref().unwrap().state == State::Following);
+        assert!(app.live().unwrap().state == Lifecycle::Following);
         file.write_all(b"}\n").unwrap();
-        until(&mut app, |a| {
-            a.managed.as_ref().unwrap().state == State::Ended
-        });
+        until(&mut app, |a| a.live().unwrap().state == Lifecycle::Ended);
         assert!(!app.shells.get_mut(&id).unwrap().exited());
         assert!(app.discover().unwrap().is_none());
         assert_eq!(app.snapshot().unwrap().records.len(), 2);
         recording(&root, "second");
         until(&mut app, |a| {
-            a.managed.as_ref().unwrap().native_id.as_deref() == Some("second")
+            a.live().unwrap().native_id.as_deref() == Some("second")
         });
         assert_eq!(app.snapshot().unwrap().records.len(), 1);
         app.close_focused_pane();
-        until(&mut app, |a| a.managed.as_ref().unwrap().reader.is_none());
-        assert!(app.managed.unwrap().state == State::Disconnected);
+        until(&mut app, |a| a.live().unwrap().reader.is_none());
+        assert!(app.live().unwrap().state == Lifecycle::Disconnected);
         assert!(app.shells.is_empty());
     }
 
@@ -614,7 +506,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         recording(&b, "b");
         app.tick();
         assert!(app.discovery_error.as_ref().unwrap().contains("ambiguous"));
-        assert!(app.managed.is_none());
+        assert!(app.live().is_none());
         assert!(app.discover().unwrap().is_none());
         recording(&a, "one");
         recording(&a, "two");
@@ -626,7 +518,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         recording(&b, "other");
         thread::sleep(Duration::from_millis(350));
         app.tick();
-        assert_eq!(app.managed.as_ref().unwrap().shell, id);
+        assert_eq!(app.live().unwrap().shell, id);
         assert_eq!(
             app.snapshot().unwrap().session_id.as_deref(),
             Some("active")
@@ -651,15 +543,15 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             key(&mut app, KeyCode::Enter);
             thread::sleep(Duration::from_millis(1200));
             app.tick();
-            assert!(app.managed.as_ref().is_none_or(|m| m.reader.is_none()));
+            assert!(app.live().is_none_or(|m| m.reader.is_none()));
             app.shells.get_mut(&id).unwrap().resize(106, 34);
             key(&mut app, KeyCode::Char('a'));
             until(&mut app, |a| {
-                a.managed
+                a.live()
                     .as_ref()
                     .is_some_and(|m| m.status == "Monitoring" && m.native_id.is_some())
             });
-            let m = app.managed.as_ref().unwrap();
+            let m = app.live().unwrap();
             assert_ne!(m.native_id, last);
             last = m.native_id.clone();
             assert_eq!(
@@ -672,9 +564,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             assert_eq!(app.kind(), pane::Kind::Shell(id));
             thread::sleep(Duration::from_millis(300));
             key(&mut app, KeyCode::Char('q'));
-            until(&mut app, |a| {
-                a.managed.as_ref().unwrap().state == State::Ended
-            });
+            until(&mut app, |a| a.live().unwrap().state == Lifecycle::Ended);
             assert!(!app.shells.get_mut(&id).unwrap().exited());
             thread::sleep(Duration::from_millis(500));
         }
@@ -703,7 +593,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             #[cfg(unix)]
             let cmd = CommandBuilder::new("/bin/sh");
             app.attach_gev(cmd, root).unwrap();
-            let id = app.managed.as_ref().unwrap().shell;
+            let id = app.live().unwrap().shell;
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 32);
             assert_eq!(app.kind(), pane::Kind::Shell(id));
             let mut term = Terminal::new(TestBackend::new(160, 55)).unwrap();
@@ -790,9 +680,9 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 .get_mut(&id)
                 .unwrap()
                 .paste(if complete { "exit\r" } else { "exit 7\r" });
-            until(&mut app, |a| a.managed.as_ref().unwrap().reader.is_none());
+            until(&mut app, |a| a.live().unwrap().reader.is_none());
             assert_eq!(app.detail_id(detail), Some(first));
-            let status = &app.managed.as_ref().unwrap().status;
+            let status = &app.live().unwrap().status;
             if complete {
                 assert_eq!(status, "Session ended");
                 let expected = crate::session::import("gev", &path).unwrap();
@@ -812,12 +702,12 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         let mut app = App::from_session(Default::default());
         app.open_prompt_workspace();
         app.launch_gev(Path::new("Cargo.toml")).unwrap();
-        let id = app.managed.as_ref().unwrap().shell;
+        let id = app.live().unwrap().shell;
         let wait = |app: &mut App, monitor: bool| {
             for _ in 0..200 {
                 thread::sleep(Duration::from_millis(30));
                 app.tick();
-                let m = app.managed.as_ref().unwrap();
+                let m = app.live().unwrap();
                 if (m.path.is_some() && m.reader.is_none()) || (monitor && m.status == "Monitoring")
                 {
                     break;
@@ -828,7 +718,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         app.shells.get_mut(&id).unwrap().resize(95, 32);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 32);
         wait(&mut app, true);
-        let m = app.managed.as_ref().unwrap();
+        let m = app.live().unwrap();
         if m.status != "Monitoring" {
             for line in app.shells[&id].screen_snapshot().lines.iter().take(5) {
                 eprintln!(
@@ -845,7 +735,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         thread::sleep(Duration::from_millis(300));
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), 32);
         wait(&mut app, false);
-        assert_eq!(app.managed.as_ref().unwrap().status, "Session ended");
-        assert!(app.managed.as_ref().unwrap().reader.is_none());
+        assert_eq!(app.live().unwrap().status, "Session ended");
+        assert!(app.live().unwrap().reader.is_none());
     }
 }

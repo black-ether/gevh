@@ -11,11 +11,15 @@
 //! replaces the record rather than retaining history.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::DetailId;
+use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
+use crate::session::gev;
+use crate::session::live::{Reader, Update};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Session as Snapshot;
 
@@ -258,6 +262,7 @@ impl SessionRecord {
             SessionSource::Demo(_) => None,
             SessionSource::Static(static_session) => Some(&static_session.snapshot),
             SessionSource::Recorded(recorded) => recorded.snapshot(),
+            SessionSource::Live(live) => live.snapshot(),
         }
     }
 
@@ -269,15 +274,18 @@ impl SessionRecord {
             SessionSource::Demo(_) => None,
             SessionSource::Static(static_session) => Some(&static_session.snapshot),
             SessionSource::Recorded(recorded) => recorded.installed.as_ref(),
+            SessionSource::Live(live) => live.installed.as_ref(),
         }
     }
 
     /// Install a snapshot into the record that owns the session data.
+    #[cfg(test)]
     pub(crate) fn install_snapshot(&mut self, session: Snapshot) {
         match &mut self.source {
             SessionSource::Demo(_) => {}
             SessionSource::Static(static_session) => static_session.snapshot = session,
             SessionSource::Recorded(recorded) => recorded.installed = Some(session),
+            SessionSource::Live(live) => live.installed = Some(session),
         }
     }
 
@@ -288,6 +296,30 @@ impl SessionRecord {
             SessionSource::Demo(_) => None,
             SessionSource::Static(static_session) => Some(&mut static_session.snapshot),
             SessionSource::Recorded(recorded) => recorded.installed.as_mut(),
+            SessionSource::Live(live) => live.installed.as_mut(),
+        }
+    }
+
+    /// Turn this record into a live one, keeping the snapshot it already owns.
+    ///
+    /// A managed launch begins without a recording, so the workspace's current
+    /// (empty) import must stay visible while the reader waits.
+    pub(crate) fn begin_live(&mut self, mut binding: LiveBinding) {
+        binding.installed = self.installed_snapshot().cloned();
+        self.source = SessionSource::Live(binding);
+    }
+
+    pub(crate) fn live(&self) -> Option<&LiveBinding> {
+        match &self.source {
+            SessionSource::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn live_mut(&mut self) -> Option<&mut LiveBinding> {
+        match &mut self.source {
+            SessionSource::Live(live) => Some(live),
+            _ => None,
         }
     }
 
@@ -333,6 +365,8 @@ pub(crate) enum SessionSource {
     Static(StaticSession),
     /// A recorded session playing back through an `Ingestor`.
     Recorded(RecordedSession),
+    /// A recording followed by a live reader.
+    Live(LiveBinding),
 }
 
 /// A completed import, owned by the record.
@@ -361,6 +395,158 @@ impl RecordedSession {
 
     pub(crate) fn advance(&mut self, now: Instant) -> bool {
         self.playback.advance(now, &mut self.installed)
+    }
+}
+
+/// A recording followed by a reader.
+///
+/// The binding state machine and the installed snapshot belong to the record, not
+/// to the reader: the snapshot is this session's data, so it stays owned and
+/// readable after the reader finishes, disconnects or is dropped.
+pub(crate) struct LiveBinding {
+    /// The shell whose process was launched to produce the recording; an
+    /// association, never an identity.
+    pub(crate) shell: ShellId,
+    pub(crate) reader: Option<Reader>,
+    harness: &'static str,
+    /// The harness's own session id. Evidence and display only, never identity.
+    pub(crate) native_id: Option<String>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) state: Lifecycle,
+    pub(crate) status: String,
+    start: Instant,
+    pub(crate) seconds: u64,
+    /// The reader's latest published snapshot.
+    pub(crate) installed: Option<Snapshot>,
+}
+
+/// What a live binding is doing. Completion, process exit and recording failure
+/// remain distinct outcomes; the old `managed::State` values are preserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    Waiting,
+    Following,
+    Draining,
+    Ended,
+    Disconnected,
+}
+
+/// What one poll changed, so the caller knows whether to rebuild the projection.
+pub(crate) struct LivePoll {
+    pub(crate) changed: bool,
+    pub(crate) installed: bool,
+}
+
+impl LiveBinding {
+    pub(crate) fn waiting(shell: ShellId, harness: &'static str) -> Self {
+        Self {
+            shell,
+            harness,
+            native_id: None,
+            path: None,
+            reader: None,
+            state: Lifecycle::Waiting,
+            status: "Waiting for recording".into(),
+            start: Instant::now(),
+            seconds: 0,
+            installed: None,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<&Snapshot> {
+        self.installed.as_ref()
+    }
+
+    // Explicit registration needs no directory resolver.
+    pub(crate) fn attach(&mut self, path: PathBuf) -> io::Result<()> {
+        if self.path.is_some() {
+            return Err(io::Error::other("already attached"));
+        }
+        let source = path.clone();
+        self.reader = Some(Reader::start(self.harness, move || {
+            Ok(Some(source.clone()))
+        })?);
+        self.path = Some(path);
+        self.state = Lifecycle::Following;
+        Ok(())
+    }
+
+    /// Keep the pre-recording timestamp when a waiting launch registers.
+    pub(crate) fn adopt_start(&mut self, previous: &LiveBinding) {
+        if previous.state == Lifecycle::Waiting && previous.shell == self.shell {
+            self.start = previous.start;
+        }
+    }
+
+    /// Drain the reader and install whatever it published.
+    ///
+    /// Loss of the shell ends observation but never proves harness completion.
+    pub(crate) fn poll(&mut self, shell_exited: bool) -> LivePoll {
+        if self.state == Lifecycle::Following && shell_exited {
+            if let Some(reader) = &self.reader {
+                reader.finish();
+            }
+            self.state = Lifecycle::Draining;
+        }
+        let elapsed = self.start.elapsed().as_secs();
+        let mut changed = self.seconds != elapsed;
+        self.seconds = elapsed;
+        let Some(update) = self.reader.as_ref().and_then(Reader::take) else {
+            return LivePoll {
+                changed,
+                installed: false,
+            };
+        };
+        let session = match update {
+            Update::Snapshot(session) => {
+                if self.state == Lifecycle::Following
+                    && self.harness == "gev"
+                    && gev::ended(&session)
+                {
+                    if let Some(reader) = &self.reader {
+                        reader.finish();
+                    }
+                    self.state = Lifecycle::Draining;
+                }
+                self.status = "Monitoring".into();
+                session
+            }
+            Update::Finished(session, partial) => {
+                self.reader = None;
+                self.status = if self.harness == "gev"
+                    && !partial
+                    && gev::ended(&session)
+                    && !session
+                        .diagnostics
+                        .iter()
+                        .any(|(_, message)| message == "malformed record")
+                {
+                    self.state = Lifecycle::Ended;
+                    "Session ended"
+                } else {
+                    self.state = Lifecycle::Disconnected;
+                    "Disconnected · incomplete recording"
+                }
+                .into();
+                session
+            }
+            Update::Error(error) => {
+                self.reader = None;
+                self.state = Lifecycle::Disconnected;
+                self.status = format!("Recording error · {error}");
+                return LivePoll {
+                    changed: true,
+                    installed: false,
+                };
+            }
+        };
+        self.native_id.clone_from(&session.session_id);
+        self.installed = Some(session);
+        changed = true;
+        LivePoll {
+            changed,
+            installed: true,
+        }
     }
 }
 

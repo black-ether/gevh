@@ -134,3 +134,160 @@ fn session_identity_is_independent_of_view_and_shell_identity() {
     assert_eq!(app.current_session_id().value(), 1);
     assert_eq!(app.session_count(), 1);
 }
+
+/// Write a recording under a fresh launch root and return its directory.
+fn recording(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = crate::pty::launch_root().unwrap();
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.jsonl");
+    std::fs::write(&path, body).unwrap();
+    (root, path)
+}
+
+#[test]
+fn the_installed_live_snapshot_survives_reader_teardown() {
+    use std::time::{Duration, Instant};
+    let mut app = App::new();
+    let (root, path) = recording(
+        "live-ended",
+        "{\"kind\":\"session_start\",\"session_id\":\"live\"}\n{\"kind\":\"session_end\"}\n",
+    );
+    app.register(ShellId(0), "gev", path);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.live().is_some_and(|live| live.reader.is_some()) {
+        assert!(Instant::now() < deadline, "the reader never finished");
+        std::thread::sleep(Duration::from_millis(16));
+        app.tick();
+    }
+
+    let live = app.live().expect("the record keeps its live source");
+    assert_eq!(live.state, super::workspace::Lifecycle::Ended);
+    assert_eq!(live.status, "Session ended");
+    assert!(live.reader.is_none(), "the reader has been dropped");
+    assert_eq!(app.session_count(), 1);
+
+    // The snapshot belongs to the record, not to the reader that produced it.
+    let installed = app
+        .installed_snapshot()
+        .expect("the installed snapshot outlives its reader");
+    assert_eq!(installed.session_id.as_deref(), Some("live"));
+    assert_eq!(installed.records.len(), 2);
+    assert!(std::ptr::eq(
+        installed,
+        app.snapshot().expect("the session is still readable")
+    ));
+
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn closing_every_view_keeps_a_live_session_monitored() {
+    use std::time::Duration;
+    let mut app = App::new();
+    let (root, path) = recording(
+        "live-open",
+        "{\"kind\":\"session_start\",\"session_id\":\"live\"}\n",
+    );
+    app.register(ShellId(0), "gev", path);
+
+    // The Session tab takes its view; the record and its reader stay.
+    app.close_focused_tab();
+    assert_eq!(app.views.len(), 0);
+    assert_eq!(app.session_count(), 1);
+    let live = app.live().expect("the session is still live");
+    assert_eq!(live.state, super::workspace::Lifecycle::Following);
+    assert!(live.reader.is_some(), "monitoring continues without a view");
+    assert_eq!(
+        app.next_wakeup(),
+        Some(Duration::from_millis(50)),
+        "the event loop still wakes for the reader"
+    );
+
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_record_is_the_only_owner_of_session_resources() {
+    use std::path::Path;
+    let mut app = App::load_recording("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    assert_eq!(app.session_count(), 1);
+    let snapshot = app.snapshot().expect("a recording installs its snapshot");
+    assert!(std::ptr::eq(
+        snapshot,
+        app.ws.current().installed_snapshot().unwrap()
+    ));
+    assert!(std::ptr::eq(
+        app.playback().unwrap(),
+        app.ws.current().playback().unwrap()
+    ));
+
+    // A second view reads the same record and projection; it owns neither.
+    app.add_session_tab(0);
+    assert_eq!(app.views.len(), 2);
+    assert_eq!(app.session_count(), 1);
+    assert!(std::ptr::eq(
+        app.snapshot().unwrap(),
+        app.ws.current().installed_snapshot().unwrap()
+    ));
+    for id in app.views.ids().collect::<Vec<_>>() {
+        assert_eq!(
+            app.views.get(id).slots,
+            if app.views.get(id).in_context {
+                app.context().count
+            } else {
+                app.wall_ids().len()
+            }
+        );
+    }
+}
+
+#[test]
+fn registering_a_second_recording_keeps_one_current_session() {
+    use std::time::{Duration, Instant};
+    let mut app = App::new();
+    let (root, first) = recording(
+        "first-live",
+        "{\"kind\":\"session_start\",\"session_id\":\"first\"}\n{\"kind\":\"session_end\"}\n",
+    );
+    app.register(ShellId(0), "gev", first);
+    let first_id = app.current_session_id();
+    let wait = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.live().is_some_and(|live| live.reader.is_some()) {
+            assert!(Instant::now() < deadline, "the reader never finished");
+            std::thread::sleep(Duration::from_millis(16));
+            app.tick();
+        }
+    };
+    wait(&mut app);
+    assert_eq!(app.session_count(), 1);
+
+    let second = root.join("second-live/events.jsonl");
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::write(
+        &second,
+        "{\"kind\":\"session_start\",\"session_id\":\"second\"}\n",
+    )
+    .unwrap();
+    app.register(ShellId(0), "gev", second);
+    assert_eq!(app.session_count(), 1, "no retained history in L4.1a");
+    assert_ne!(
+        app.current_session_id(),
+        first_id,
+        "a new recording is a new session identity"
+    );
+    wait(&mut app);
+    assert_eq!(
+        app.installed_snapshot()
+            .and_then(|snapshot| snapshot.session_id.as_deref()),
+        Some("second"),
+        "the current record holds the newer recording"
+    );
+
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}
