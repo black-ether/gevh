@@ -35,8 +35,7 @@ fn imported_codex_navigation_and_pin() {
         .blocks
         .iter()
         .find(|(i, _)| {
-            app.imported
-                .as_ref()
+            app.installed_snapshot()
                 .unwrap()
                 .resolve(&app.wall_ids[*i])
                 .unwrap()
@@ -48,7 +47,7 @@ fn imported_codex_navigation_and_pin() {
     assert_eq!(app.view().sel, Some(i));
     key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
-    let session = app.imported.as_ref().unwrap();
+    let session = app.installed_snapshot().unwrap();
     let id = app.wall_ids[i].clone();
     let native = session.execution().position(|a| a.id == id).unwrap();
     assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
@@ -59,12 +58,15 @@ fn imported_codex_navigation_and_pin() {
     );
     key(&mut app, KeyCode::Char('p'));
     app.view_mut().sel = Some(3);
-    app.imported.as_mut().unwrap().activities.swap(native, 4);
+    app.installed_snapshot_mut()
+        .unwrap()
+        .activities
+        .swap(native, 4);
     app.sync_wall();
     frame(&mut app, &mut terminal);
     assert_eq!(app.detail_event_index(0), Some(4));
     assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
-    assert_eq!(app.imported.as_ref().unwrap().activities[4].id, id);
+    assert_eq!(app.installed_snapshot().unwrap().activities[4].id, id);
     key(&mut app, KeyCode::Char('p'));
     assert_eq!(app.detail_event_index(0), Some(3));
     assert!(app.hits.file_links.is_empty());
@@ -738,7 +740,7 @@ fn session_navigation_uses_the_receiving_pane_width() {
     let expected = per_row(left_body.width);
     assert_ne!(expected, per_row(right_body.width));
     assert_eq!(app.hits.wall, left_body);
-    let expected_max = (app.arrived.div_ceil(expected) as u16)
+    let expected_max = (app.demo_arrived().div_ceil(expected) as u16)
         .saturating_sub(app.view().wall_window_h(app.window_rows, left_body.height));
     assert_eq!(app.hits.wall_max_scroll, usize::from(expected_max));
     key(&mut app, KeyCode::Char('j'));

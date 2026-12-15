@@ -25,7 +25,7 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
     app.view_mut().sel = Some(1);
     app.view_mut().scroll = 1;
     app.prepare_detail(1).viewport.scroll = 7;
-    app.imported.as_mut().unwrap().activities[1].links = links;
+    app.installed_snapshot_mut().unwrap().activities[1].links = links;
     app.sync_wall();
     assert_eq!(app.view().sel, Some(2));
     assert_eq!(app.view().scroll, 2);
@@ -41,8 +41,7 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
     app.toggle_detail_pin(0);
     assert_eq!(app.detail_id(0), app.detail_id(1));
     assert!(app
-        .imported
-        .as_ref()
+        .installed_snapshot()
         .unwrap()
         .execution()
         .map(|a| &a.id)
@@ -229,7 +228,7 @@ fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
     assert!(app.detail_in_context());
 
     // Background ingestion re-indexes every view but keeps the source.
-    let mut grown = app.imported.clone().unwrap();
+    let mut grown = app.installed_snapshot().unwrap().clone();
     let mut reader =
         crate::session::Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
             .unwrap();
@@ -239,7 +238,7 @@ fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
     );
     let extra_session = reader.finish();
     grown.activities.extend(extra_session.activities);
-    app.imported = Some(grown);
+    app.install_snapshot(grown);
     app.sync_wall();
     assert_eq!(app.default_view_id(), source, "ingestion moved the source");
     assert!(app.detail_in_context());

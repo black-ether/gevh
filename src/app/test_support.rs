@@ -25,14 +25,19 @@ use ratatui::{backend::TestBackend, Terminal};
 
 pub(super) fn app_with_events(count: usize) -> App {
     let mut app = App::new();
-    app.session = Session::generate_stress(count);
-    app.arrived = count;
-    app.clock_ms = app.session.total_ms;
-    for (index, event) in app.session.events.iter_mut().enumerate() {
-        event.title = format!("Brick {index}");
-        event.output = (0..48)
-            .map(|row| format!("Brick {index}, context row {row} with wrapping at narrow widths"))
-            .collect();
+    {
+        let demo = app.demo_mut().expect("a fresh workspace runs the demo");
+        demo.session = crate::data::Session::generate_stress(count);
+        demo.arrived = count;
+        demo.clock_ms = demo.session.total_ms;
+        for (index, event) in demo.session.events.iter_mut().enumerate() {
+            event.title = format!("Brick {index}");
+            event.output = (0..48)
+                .map(|row| {
+                    format!("Brick {index}, context row {row} with wrapping at narrow widths")
+                })
+                .collect();
+        }
     }
     app.view_mut().sel = Some(0);
     app

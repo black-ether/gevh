@@ -394,7 +394,7 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
     let pinned = app.details[&pane].pinned.clone().unwrap();
     assert_eq!(app.detail_input(pane).unwrap().item.line, 3);
     for count in [5, 6] {
-        app.imported = Some(snapshot(count));
+        app.install_snapshot(snapshot(count));
         app.sync_wall();
         let screen = render(&mut app, 90, 18);
         assert_eq!(app.view().sel, Some(3));
@@ -402,7 +402,7 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
         assert_eq!(app.details[&pane].pinned.as_ref(), Some(&pinned));
         assert!(screen.to_string().contains("Round 02 · input 2"));
     }
-    app.imported = Some(snapshot(2));
+    app.install_snapshot(snapshot(2));
     app.sync_wall();
     assert!(render(&mut app, 90, 18)
         .to_string()
@@ -786,7 +786,7 @@ fn demo_emoji_zoom_keeps_shell_grid_and_fits_each_glyph() {
         assert_eq!(dimensions(&app), initial);
         let mut fallback = false;
         for &(i, r) in &app.hits.blocks {
-            let event = &app.session.events[i];
+            let event = &app.events()[i];
             let symbol = app.tile_glyph(app.view().size, event);
             let width = unicode_width::UnicodeWidthStr::width(symbol.as_str()) as u16;
             assert!((1..=r.width).contains(&width));
@@ -983,8 +983,7 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
     assert!(!axis(&app, &frame).contains('→')); // Latest is to the left.
     app.view_mut().left = 0;
     let latest = app
-        .imported
-        .as_mut()
+        .installed_snapshot_mut()
         .unwrap()
         .activities
         .iter_mut()
@@ -1007,8 +1006,7 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
     let frame = render(&mut app, 60, 12);
     assert!(axis(&app, &frame).ends_with("106.9k →"));
     for r in app
-        .imported
-        .as_mut()
+        .installed_snapshot_mut()
         .unwrap()
         .activities
         .iter_mut()

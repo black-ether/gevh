@@ -45,7 +45,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    let timeline = app.playback.is_some() && app.show_timeline;
+    let timeline = app.playback().is_some() && app.show_timeline;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -114,7 +114,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if timeline {
         draw_timeline(frame, app, chunks[3], &mut hits);
-        app.playback_frame = app.playback.as_ref().and_then(|p| p.frame_deadline());
+        app.playback_frame = app.playback().and_then(|p| p.frame_deadline());
     }
     if app.show_bottom_bar {
         draw_bottom_bar(frame, app, chunks[4], &mut hits);
@@ -711,7 +711,7 @@ fn draw_wall_area(
     hits.wall = area;
 
     let tile_h = view.size.tile_h();
-    let now = app.clock_ms;
+    let now = app.demo_clock();
     let sel = view.sel;
     let glyphs = app.glyphs;
     let current = app.current_running();
@@ -829,7 +829,7 @@ fn draw_wall_area(
                 draw_execution_tile(buf, app, view, &palette, vis, ev_idx, tile, bg);
                 continue;
             }
-            let ev = &app.session.events[ev_idx];
+            let ev = &app.events()[ev_idx];
             draw_tile(
                 buf,
                 ev.io,
@@ -1765,7 +1765,7 @@ fn draw_answer(f: &mut Frame, app: &mut App, pane: crate::bsp::PaneId, body: Rec
         Line::raw(trunc(&event.title, body.width as usize)),
         Line::default(),
     ];
-    if event.status_at(app.clock_ms) == Status::Running {
+    if event.status_at(app.demo_clock()) == Status::Running {
         lines.push(Line::raw("Waiting for a reply…"));
     } else {
         lines.push(Line::styled("Prototype answer", label_style));
@@ -1877,12 +1877,12 @@ fn draw_detail_tab(
         let live = Rect::new(button.x - width - 1, body.y, width, 1);
         let style = if app.details[&pane].live {
             key_style(&palette).fg(palette.accent).bold().reversed()
-        } else if app.playback.is_some() || app.managed.is_some() {
+        } else if app.playback().is_some() || app.managed.is_some() {
             key_style(&palette)
         } else {
             placeholder_style
         };
-        if app.playback.is_some() || app.managed.is_some() {
+        if app.playback().is_some() || app.managed.is_some() {
             hits.live_buttons.push((pane, live));
         }
         f.render_widget(Paragraph::new("Live").centered().style(style), live);
@@ -1913,7 +1913,7 @@ fn draw_detail_tab(
             );
             return;
         }
-        if app.playback.is_some() && (pinned || app.details[&pane].live) {
+        if app.playback().is_some() && (pinned || app.details[&pane].live) {
             let wait = if pinned {
                 "Waiting for pinned item"
             } else {
@@ -1964,15 +1964,15 @@ fn draw_detail_tab(
             execution::target(&view.content),
         )
     } else {
-        let ev = &app.session.events[index];
+        let ev = &app.events()[index];
         (
             ev.id,
             ev.title.clone(),
-            ev.status_at(app.clock_ms),
+            ev.status_at(app.demo_clock()),
             Some(ev.tokens),
             format!(
                 "{:.1}s / {:.1}s  ",
-                (app.clock_ms.saturating_sub(ev.start_ms).min(ev.dur_ms)) as f64 / 1000.0,
+                (app.demo_clock().saturating_sub(ev.start_ms).min(ev.dur_ms)) as f64 / 1000.0,
                 ev.dur_ms as f64 / 1000.0
             ),
             ev.file.clone(),
@@ -2006,11 +2006,7 @@ fn draw_detail_tab(
         };
         format!("{label}  ")
     } else {
-        format!(
-            "{} {}  ",
-            st_label(st),
-            app.session.events[index].io.label()
-        )
+        format!("{} {}  ", st_label(st), app.events()[index].io.label())
     };
     let number = input.map_or_else(
         || format!("#{id} "),
@@ -2167,7 +2163,7 @@ fn draw_detail_tab(
         let mut pending = false;
         let mut progress_row = 0;
         let mut lines = if let Some(i) = input {
-            crate::execution::input_detail(s, i, &view, &palette, expanded, app.playback.as_ref())
+            crate::execution::input_detail(s, i, &view, &palette, expanded, app.playback())
         } else if expanded {
             crate::execution::metadata(s, s.resolve(view.id).unwrap())
         } else {
@@ -2175,7 +2171,7 @@ fn draw_detail_tab(
                 s,
                 &view,
                 &palette,
-                app.playback.as_ref(),
+                app.playback(),
                 app.reveal_rate,
             );
             pending = unfinished;
@@ -2223,7 +2219,7 @@ fn draw_detail_tab(
             )]
         } else {
             crate::execution::session_progress(
-                app.playback.as_ref(),
+                app.playback(),
                 s.resolve(view.id).unwrap(),
                 index + 1,
                 app.wall_ids.len(),
@@ -2237,7 +2233,7 @@ fn draw_detail_tab(
                 .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
         );
         if pending {
-            app.playback_frame = app.playback.as_ref().and_then(|p| p.frame_deadline());
+            app.playback_frame = app.playback().and_then(|p| p.frame_deadline());
         }
         draw_detail_text(
             f,
@@ -2250,21 +2246,24 @@ fn draw_detail_tab(
         );
         return;
     }
-    let ev = &app.session.events[index];
-    let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
-    lines.push(Line::from(Span::styled(
-        format!(
-            "Model context · {} lines · j/k scroll · Home/End",
-            ev.output.len()
-        ),
-        Style::new().fg(app.theme.palette().muted).bg(bg),
-    )));
-    for l in &ev.output {
+    let lines: Vec<Line> = {
+        let ev = &app.events()[index];
+        let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
         lines.push(Line::from(Span::styled(
-            l.as_str(),
-            Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
+            format!(
+                "Model context · {} lines · j/k scroll · Home/End",
+                ev.output.len()
+            ),
+            Style::new().fg(app.theme.palette().muted).bg(bg),
         )));
-    }
+        for l in &ev.output {
+            lines.push(Line::from(Span::styled(
+                l.clone(),
+                Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
+            )));
+        }
+        lines
+    };
     draw_detail_text(
         f,
         (&mut app.details.entry(pane).or_default().viewport, palette),
@@ -2404,7 +2403,7 @@ fn timeline_toggle(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) ->
 
 fn draw_timeline(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     use crate::PlaybackAction::*;
-    let player = app.playback.as_ref().unwrap();
+    let player = app.playback().unwrap();
     let speed = player.speed();
     let playing = player.playing();
     let icons = ["", "", "", ""];
@@ -2493,7 +2492,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     );
     let mut x = area.x + glyphs.len() as u16;
     let mut area = area;
-    if app.playback.is_some() && !app.show_timeline {
+    if app.playback().is_some() && !app.show_timeline {
         area.width -= timeline_toggle(f, app, area, hits).width;
     }
     if let Some(message) = &app.discovery_error {
@@ -2909,7 +2908,7 @@ mod tests {
             let mut reader =
                 Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
             reader.push(bytes.as_bytes());
-            app.imported = Some(reader.finish());
+            app.install_snapshot(reader.finish());
             app.sync_wall();
             app.view_mut().sel = None;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -3477,7 +3476,7 @@ mod tests {
         use crossterm::event::KeyEvent;
 
         let mut app = App::new();
-        app.arrived = 1; // Seed a context brick for the rendering fixture.
+        app.demo_mut().unwrap().arrived = 1; // Seed a context brick for the rendering fixture.
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let initial_background = terminal.backend().buffer()[(79, 0)].bg;
@@ -3518,7 +3517,7 @@ mod tests {
         use crossterm::event::KeyEvent;
 
         let mut app = App::new();
-        app.arrived = 1; // Seed a context brick for the rendering fixture.
+        app.demo_mut().unwrap().arrived = 1; // Seed a context brick for the rendering fixture.
         app.glyphs = Glyphs::Emoji;
         app.view_mut().sel = Some(0);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();

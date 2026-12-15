@@ -125,7 +125,7 @@ impl App {
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
         let mut event = self.detail_id(pane);
-        if event.is_none() && self.playback.is_none() {
+        if event.is_none() && self.playback().is_none() {
             // A pin whose event disappeared becomes a Follow view.
             if let Some(view) = self.details.get_mut(&pane) {
                 view.pinned = None;
@@ -217,7 +217,8 @@ impl App {
                 }
             })
             .or_else(|| {
-                self.latest_question
+                self.demo()
+                    .and_then(|demo| demo.latest_question)
                     .and_then(|index| self.events().get(index))
             })
     }

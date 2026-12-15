@@ -383,7 +383,7 @@ impl App {
             if let Some(track) = self.hits.timeline_track.filter(|r| r.contains(point)) {
                 let mut drag = TimelineDrag {
                     track,
-                    total: self.playback.as_ref().unwrap().total().unwrap().0,
+                    total: self.playback().unwrap().total().unwrap().0,
                     target: Duration::ZERO,
                 };
                 drag.update(m.column);

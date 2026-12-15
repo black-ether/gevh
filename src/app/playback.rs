@@ -24,7 +24,9 @@ impl App {
     }
 
     pub(super) fn control_at(&mut self, action: PlaybackAction, now: Instant) {
-        let Some(player) = &self.playback else { return };
+        let Some(player) = self.playback() else {
+            return;
+        };
         if player.restarting(action) {
             self.clear_text_selection();
             // Restarting the recording drops every view's inspection position.
@@ -35,14 +37,15 @@ impl App {
             self.hits.blocks.clear();
         } else {
             self.advance_playback(now);
-            if self.playback.as_ref().unwrap().restarting(action) {
+            if self.playback().is_some_and(|p| p.restarting(action)) {
                 return; // The pause click coincided with EOF.
             }
         }
-        self.playback
-            .as_mut()
+        self.ws
+            .current_mut()
+            .recorded_mut()
             .unwrap()
-            .control(action, now, &mut self.imported);
+            .control(action, now);
         self.advance_playback(now);
     }
 
@@ -58,10 +61,7 @@ impl App {
             .ids()
             .map(|id| (id, self.views.get(id).sel))
             .collect();
-        self.playback
-            .as_mut()
-            .unwrap()
-            .seek(target, &mut self.imported);
+        self.ws.current_mut().recorded_mut().unwrap().seek(target);
         self.playback_frame = None;
         self.sync_wall();
         // Preserve surviving identities. Only the manual selection can
@@ -118,16 +118,17 @@ impl App {
         if self.timeline_drag.is_some() {
             return false;
         }
-        if self
-            .playback
-            .as_mut()
-            .is_some_and(|player| player.advance(now, &mut self.imported))
-        {
+        let advanced = self
+            .ws
+            .current_mut()
+            .recorded_mut()
+            .is_some_and(|recorded| recorded.advance(now));
+        if advanced {
             self.sync_wall();
             true
         } else {
             self.playback_frame.is_some_and(|deadline| now >= deadline)
-                && self.playback.as_ref().is_some_and(Playback::playing)
+                && self.playback().is_some_and(Playback::playing)
         }
     }
 }

@@ -77,7 +77,7 @@ fn timeline_controls_across_splits_resize_and_replaced_tabs() {
                 .contains("2.0"));
             let reset = button(&app, Reset);
             click(&mut app, reset);
-            assert_eq!(app.playback.as_ref().unwrap().speed(), 1.);
+            assert_eq!(app.playback().unwrap().speed(), 1.);
             app.set_kind(pane::Kind::Detail);
             app.layout
                 .split(app.layout.focus(), crate::bsp::Dir::Horizontal, 0.5)
@@ -134,7 +134,7 @@ fn timeline_visibility_clock_and_display_preferences() {
         row.contains("2.0") && row.contains("≈00:00:00:750") && row.ends_with('▼'),
         "{row}"
     );
-    assert!(app.playback.as_ref().unwrap().playing());
+    assert!(app.playback().unwrap().playing());
     assert_eq!(app.snapshot().unwrap().raw_records.len(), 4);
     let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
@@ -216,7 +216,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     let t = Instant::now();
     app.control_at(Toggle, t);
     let mut steps = 0;
-    while app.playback.as_ref().unwrap().playing() {
+    while app.playback().unwrap().playing() {
         steps += 1;
         app.advance_playback(t + Duration::from_millis(steps * 250));
         if app.context.rows.len() > 18 {
@@ -360,7 +360,7 @@ fn session_progress_follows_the_target_not_the_playhead() {
     );
     assert!(!narrow.contains("8/8 ") && !narrow.contains("8/169"));
     app.advance_playback(t + Duration::from_secs(700));
-    while app.playback.as_ref().unwrap().playing() {
+    while app.playback().unwrap().playing() {
         app.advance_playback(t + Duration::from_secs(700));
     }
     assert!(frame(&mut app, 120).contains("Session · 8/169 (5%) · 00:00:07 / 00:11:09"));
@@ -461,7 +461,7 @@ fn playback_with_a_real_shell_and_resized_workspace() {
     app.advance_playback(t + Duration::from_secs(8));
     frame(&mut app, 96);
     assert_eq!(app.hits.playback_buttons.len(), 4);
-    assert!(app.playback.as_ref().unwrap().playing());
+    assert!(app.playback().unwrap().playing());
     // The playback clock is fixed. Wait only for the real PTY's echo.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -508,7 +508,7 @@ fn private_reference_walls_and_live_detail() {
     let mut now = Instant::now();
     app.control_at(Toggle, now);
     let mut frames = 0;
-    while let Some(delay) = app.playback.as_ref().unwrap().wakeup(now) {
+    while let Some(delay) = app.playback().unwrap().wakeup(now) {
         now += delay;
         app.advance_playback(now);
         if frames % 8 == 0 {
@@ -537,7 +537,7 @@ fn duration_colors_follow_incremental_snapshots() {
     app.control_at(Toggle, now);
     let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
     let mut seen = [false; 3];
-    while let Some(delay) = app.playback.as_ref().unwrap().wakeup(now) {
+    while let Some(delay) = app.playback().unwrap().wakeup(now) {
         now += delay;
         app.advance_playback(now);
         app.view_mut().sel = None;
@@ -596,10 +596,10 @@ fn track_click_drag_and_release_freeze_the_clock_until_commit() {
     let (pane, live) = app.hits.live_buttons[0];
     click(&mut app, live);
     pointer(&mut app, Down(Left), x(3), r.y);
-    assert!(app.imported.is_some());
+    assert!(app.installed_snapshot().is_some());
     pointer(&mut app, Up(Left), x(3), r.y);
-    assert!(app.imported.is_none());
-    assert_eq!(app.playback.as_ref().unwrap().elapsed(), at(750));
+    assert!(app.installed_snapshot().is_none());
+    assert_eq!(app.playback().unwrap().elapsed(), at(750));
     let tool = app.detail_id(pane).unwrap();
     assert_eq!(app.snapshot().unwrap().raw_records.len(), 4);
     assert_eq!(app.next_wakeup(), None);
@@ -625,7 +625,7 @@ fn track_click_drag_and_release_freeze_the_clock_until_commit() {
         assert_eq!(app.detail_id(pane), Some(tool.clone()));
     }
     pointer(&mut app, Up(Left), x(2), 0);
-    let player = app.playback.as_ref().unwrap();
+    let player = app.playback().unwrap();
     assert_eq!(
         (player.elapsed(), player.speed(), player.playing()),
         (at(500), 2., true)
@@ -650,18 +650,18 @@ fn track_click_drag_and_release_freeze_the_clock_until_commit() {
     pointer(&mut app, Down(Left), x(2), r.y);
     pointer(&mut app, Up(Left), x(2), r.y);
     assert_eq!(details(&app), 1);
-    assert!(!app.playback.as_ref().unwrap().playing());
+    assert!(!app.playback().unwrap().playing());
     app.playback_control(Toggle);
     pointer(&mut app, Down(Left), x(2), r.y);
     pointer(&mut app, Drag(Left), 109, 0);
     assert_eq!(app.timeline_preview(), Some(at(2250)));
     pointer(&mut app, Up(Left), 109, 0);
-    assert!(app.imported.is_some());
-    assert!(!app.playback.as_ref().unwrap().playing());
+    assert!(app.installed_snapshot().is_some());
+    assert!(!app.playback().unwrap().playing());
     pointer(&mut app, Down(Left), x(9), r.y);
     pointer(&mut app, Up(Left), 0, r.y);
     assert_eq!(app.snapshot().unwrap().raw_records.len(), 1);
-    assert!(!app.playback.as_ref().unwrap().playing());
+    assert!(!app.playback().unwrap().playing());
     assert_ne!(app.detail_id(pane), Some(tool));
 }
 
@@ -770,7 +770,7 @@ fn millisecond_track_clicks_are_time_based() {
         pointer(&mut app, MouseEventKind::Down(Left), x, r.y);
         pointer(&mut app, MouseEventKind::Up(Left), x, r.y);
         assert_eq!(
-            app.playback.as_ref().unwrap().elapsed(),
+            app.playback().unwrap().elapsed(),
             Duration::from_millis(ms.into())
         );
         assert!(frame(&mut app, 106).contains(&format!("00:00:00:{ms:03} / 00:00:00:013")));
@@ -807,7 +807,7 @@ fn measure_seek_latency() {
         let mut app = App::load_recording(adapter, path).unwrap();
         app.open_prompt_workspace();
         frame(&mut app, 112);
-        let total = app.playback.as_ref().unwrap().total().unwrap().0;
+        let total = app.playback().unwrap().total().unwrap().0;
         let mut samples = [vec![], vec![], vec![]];
         for run in 0..=30 {
             for (group, target) in samples.iter_mut().zip([total / 2, total * 9 / 10, total]) {
@@ -817,7 +817,7 @@ fn measure_seek_latency() {
                 if run > 0 {
                     group.push(latency);
                 }
-                assert_eq!(app.imported.is_some(), target == total);
+                assert_eq!(app.installed_snapshot().is_some(), target == total);
             }
         }
         print!("{name} {total:?}");

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-use crate::data::{self, Event, Question, QuestionSource, Session, Status};
+use crate::data::{self, Event, Question, QuestionSource, Status};
 use crate::layout::{Flow, Size};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
@@ -19,6 +19,9 @@ use input_mouse::{ContextDrag, Drag};
 use persist::PendingTabs;
 use playback::TimelineDrag;
 use terminals::MissingShell;
+#[cfg(test)]
+use workspace::SessionId;
+use workspace::{DemoSession, RecordedSession, SessionSource, StaticSession, Workspace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -220,12 +223,11 @@ impl SettingsPage {
 }
 
 pub struct App {
+    /// Sessions and the one current session. Session data outlives every view.
+    pub(crate) ws: Workspace,
     pub(crate) managed: Option<managed::Binding>,
     next_scan: Instant,
     pub(crate) discovery_error: Option<String>,
-    pub session: Session,
-    pub(crate) imported: Option<crate::session::Session>,
-    pub(crate) playback: Option<Playback>,
     timeline_drag: Option<TimelineDrag>,
     pub(crate) ascii_playback: bool,
     live_id: Option<DetailId>,
@@ -253,11 +255,6 @@ pub struct App {
     pub mode: Mode,
     pub glyphs: Glyphs,
     pub animate: bool,
-    /// Simulated session clock.
-    pub clock_ms: u64,
-    /// How many events of the live demo session have "arrived" (they arrive in order).
-    /// Imported walls take their length from the view's projection instead.
-    pub arrived: usize,
     /// What each panel pane is showing, by pane id. Per-pane, so splitting can give the new pane a
     /// shell while the first keeps the detail — or vice versa.
     session_tabs: std::collections::HashMap<crate::bsp::PaneId, Vec<usize>>,
@@ -315,8 +312,6 @@ pub struct App {
     pub shells: BTreeMap<ShellId, crate::pty::PtyTab>,
     next_shell_id: u64,
     pub(crate) prompt: PromptInput,
-    latest_question: Option<usize>,
-    session_started: bool,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
     spinner_phase: u64,
     /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
@@ -328,16 +323,6 @@ impl Default for App {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// The installed snapshot, borrowed from the two fields that own one. Callers that
-/// also hold a mutable borrow of a Session view can use this instead of
-/// `App::snapshot`, which borrows the whole app.
-fn open_snapshot<'a>(
-    imported: &'a Option<crate::session::Session>,
-    playback: &'a Option<Playback>,
-) -> Option<&'a crate::session::Session> {
-    imported.as_ref().or_else(|| playback.as_ref()?.open())
 }
 
 impl App {
@@ -360,13 +345,20 @@ impl App {
                 ),
             ));
         }
-        let mut app = Self::from_session(session);
-        app.playback = Some(playback);
-        Ok(app)
+        Ok(Self::with_source(SessionSource::Recorded(
+            RecordedSession {
+                playback,
+                installed: Some(session),
+            },
+        )))
     }
 
+    /// The installed snapshot, borrowed from the record that owns it.
+    ///
+    /// A temporary current-session accessor: it delegates to the workspace's
+    /// current record rather than holding a snapshot of its own.
     pub fn snapshot(&self) -> Option<&crate::session::Session> {
-        open_snapshot(&self.imported, &self.playback)
+        self.ws.current().snapshot()
     }
 
     // ---- Session views ----
@@ -502,7 +494,7 @@ impl App {
         if self.snapshot().is_some() {
             view.slots
         } else {
-            self.arrived
+            self.demo_arrived()
         }
     }
 
@@ -578,14 +570,18 @@ impl App {
     }
 
     fn workspace(imported: Option<crate::session::Session>) -> Self {
-        let session = Session {
-            events: vec![],
-            total_ms: 0,
-        };
+        let source = imported.map_or_else(
+            || SessionSource::Demo(DemoSession::new(Mode::Live)),
+            |snapshot| SessionSource::Static(StaticSession { snapshot }),
+        );
+        Self::with_source(source)
+    }
+
+    fn with_source(source: SessionSource) -> Self {
+        let mut ws = Workspace::new();
+        ws.install(source);
         let mut app = Self {
-            session,
-            imported,
-            playback: None,
+            ws,
             managed: None,
             next_scan: Instant::now(),
             discovery_error: None,
@@ -608,8 +604,6 @@ impl App {
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             animate: true,
-            clock_ms: 0,
-            arrived: 0,
             // The wall is pane 0: same tree, same dividers, same drag-to-resize as everything else.
             session_tabs: std::collections::HashMap::new(),
             closed_tabs: std::collections::HashSet::new(),
@@ -656,21 +650,91 @@ impl App {
             shells: BTreeMap::new(),
             next_shell_id: 0,
             prompt: PromptInput::default(),
-            latest_question: None,
-            session_started: false,
         };
-        if app.imported.is_some() {
-            app.sync_session_views();
+        app.sync_session_views();
+        if app.installed_snapshot().is_some() {
             // A recording starts parked at the top until the user follows it.
             for id in app.views.ids().collect::<Vec<_>>() {
                 app.views.get_mut(id).follow = false;
             }
-            app.sync_wall();
-        } else {
-            app.sync_session_views();
-            app.restart_session(app.mode);
         }
+        app.sync_wall();
         app
+    }
+
+    // ---- the current session's owned data ----
+
+    /// The snapshot the record installed directly, ignoring a playback engine's
+    /// open prefix. Formerly the `imported` field.
+    pub(crate) fn installed_snapshot(&self) -> Option<&crate::session::Session> {
+        self.ws.current().installed_snapshot()
+    }
+
+    /// Install a snapshot into the record that owns the session data.
+    ///
+    /// A synthetic session has no installed snapshot to update, so imported
+    /// evidence replaces it with a static import — the pre-ownership behaviour.
+    pub(crate) fn install_snapshot(&mut self, session: crate::session::Session) {
+        if self.ws.current().demo().is_some() {
+            self.ws
+                .install(SessionSource::Static(StaticSession { snapshot: session }));
+        } else {
+            self.ws.current_mut().install_snapshot(session);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn installed_snapshot_mut(&mut self) -> Option<&mut crate::session::Session> {
+        self.ws.current_mut().installed_snapshot_mut()
+    }
+
+    pub(crate) fn demo(&self) -> Option<&DemoSession> {
+        self.ws.current().demo()
+    }
+
+    pub(crate) fn demo_mut(&mut self) -> Option<&mut DemoSession> {
+        self.ws.current_mut().demo_mut()
+    }
+
+    /// The demo simulation clock. Zero when the current session is not the demo.
+    pub fn demo_clock(&self) -> u64 {
+        self.demo().map_or(0, |demo| demo.clock_ms)
+    }
+
+    /// How many demo events have arrived. Zero when the session is not the demo.
+    pub fn demo_arrived(&self) -> usize {
+        self.demo().map_or(0, |demo| demo.arrived)
+    }
+
+    /// Fast-forward the demo to `clock_ms`, arriving every event it reaches.
+    pub fn seek_demo(&mut self, clock_ms: u64) {
+        let Some(demo) = self.demo_mut() else { return };
+        demo.clock_ms = clock_ms;
+        demo.arrived = demo
+            .session
+            .events
+            .partition_point(|event| event.start_ms <= clock_ms);
+    }
+
+    /// Move the demo clock without changing which events have arrived.
+    pub fn advance_demo_clock(&mut self, ms: u64) {
+        let Some(demo) = self.demo_mut() else { return };
+        demo.clock_ms = demo.clock_ms.wrapping_add(ms);
+    }
+
+    /// The playback engine of the current session, when it is a recording.
+    pub(crate) fn playback(&self) -> Option<&Playback> {
+        self.ws.current().playback()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.ws.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_session_id(&self) -> SessionId {
+        self.ws.current_id_for_test()
     }
 
     pub fn restart_session(&mut self, mode: Mode) {
@@ -679,21 +743,9 @@ impl App {
         }
         self.clear_text_selection();
         self.mode = mode;
-        self.session = match mode {
-            Mode::Live => Session::generate_live(0x5EED),
-            Mode::Stress => Session::generate_stress(5000),
-        };
-        self.clock_ms = match mode {
-            Mode::Live => 0,
-            Mode::Stress => self.session.total_ms,
-        };
-        self.session_started = mode == Mode::Stress;
-        self.arrived = if self.session_started {
-            self.session.events.len()
-        } else {
-            0
-        };
-        self.latest_question = None;
+        if let Some(demo) = self.demo_mut() {
+            demo.restart(mode);
+        }
         self.details.clear();
         self.answers.clear();
         self.detail_scroll_drag = None;
@@ -709,7 +761,7 @@ impl App {
         if self.snapshot().is_some() {
             return &[];
         }
-        &self.session.events[..self.arrived]
+        self.demo().map_or(&[], DemoSession::events)
     }
 
     /// Identity of slot `i` in the projection `view_id` is showing. The view's mode
@@ -726,10 +778,10 @@ impl App {
                     source: row.source(i),
                 }
             }
-        } else if open_snapshot(&self.imported, &self.playback).is_some() {
+        } else if self.snapshot().is_some() {
             DetailId::Imported(self.wall_ids[i].clone())
         } else {
-            DetailId::Demo(self.session.events[i].id)
+            DetailId::Demo(self.demo().expect("demo session").events()[i].id)
         }
     }
 
@@ -760,7 +812,7 @@ impl App {
     /// Mode, brick size, slot count and geometry change in one step, so a renderer can
     /// never build tiles from one mode's geometry against the other mode's projection.
     pub(crate) fn toggle_wall_in(&mut self, view_id: SessionViewId) {
-        let Some(s) = open_snapshot(&self.imported, &self.playback) else {
+        let Some(s) = self.snapshot() else {
             return;
         };
         let mapped = {
@@ -848,7 +900,7 @@ impl App {
         for &view_id in &ids {
             self.remember_wall_anchor(view_id);
         }
-        let Some(s) = open_snapshot(&self.imported, &self.playback) else {
+        let Some(s) = self.snapshot() else {
             return;
         };
         let before: Vec<(SessionViewId, bool, Option<DetailId>, bool)> = ids
@@ -876,7 +928,7 @@ impl App {
         // Count preceding boundaries in display order, including those above the viewport.
         // The dot closes its interval. This says nothing about the round's actual inputs.
         let mut group = 0;
-        (self.wall_ids, self.wall_groups) = order
+        let (wall_ids, wall_groups) = order
             .into_iter()
             .map(|activity| {
                 let slot = (activity.id.clone(), group);
@@ -884,7 +936,7 @@ impl App {
                 slot
             })
             .unzip();
-        self.live_id = s
+        let live_id = s
             .execution()
             .max_by_key(|a| {
                 // A message or tool and its model can share an observation.
@@ -904,7 +956,10 @@ impl App {
                 )
             })
             .map(|a| DetailId::Imported(a.id.clone()));
+        self.wall_ids = wall_ids;
+        self.wall_groups = wall_groups;
         self.context = context;
+        self.live_id = live_id;
         let exec_slots = self.wall_ids.len();
         let context_slots = self.context.count;
         for (view_id, was_empty, selected, in_context) in before {
@@ -942,7 +997,7 @@ impl App {
             let view = self.views.get(view_id);
             if view.follow {
                 Next::Set(None)
-            } else if open_snapshot(&self.imported, &self.playback).is_some()
+            } else if self.snapshot().is_some()
                 && view
                     .wall_anchor
                     .as_ref()
@@ -980,18 +1035,19 @@ impl App {
         }
     }
 
-    fn submit_question(&mut self, prompt: String, question: Question) -> usize {
-        self.session_started = true;
+    fn submit_question(&mut self, prompt: String, question: Question) -> Option<usize> {
         self.last_tick = Instant::now();
-        let index = self
+        let demo = self.demo_mut()?;
+        demo.started = true;
+        let index = demo
             .session
-            .submit_question(self.clock_ms, prompt, question);
-        self.arrived = self
+            .submit_question(demo.clock_ms, prompt, question);
+        demo.arrived = demo
             .session
             .events
-            .partition_point(|event| event.start_ms <= self.clock_ms);
-        self.latest_question = Some(index);
-        index
+            .partition_point(|event| event.start_ms <= demo.clock_ms);
+        demo.latest_question = Some(index);
+        Some(index)
     }
 
     fn submit_prompt(&mut self) {
@@ -1001,13 +1057,15 @@ impl App {
             return;
         }
         self.prompt = PromptInput::default();
-        let index = self.submit_question(
+        let Some(index) = self.submit_question(
             prompt.to_owned(),
             Question {
                 source: QuestionSource::User,
                 answer: data::prototype_answer(),
             },
-        );
+        ) else {
+            return;
+        };
         // Reveal the new question in a Session view the user can see: the receiving
         // pane's own when it shows one, else the view input last reached. A pane that
         // only keeps a hidden Session tab must not absorb the reveal.
@@ -1060,14 +1118,13 @@ impl App {
     }
 
     pub fn tile_glyph(&self, size: Size, ev: &Event) -> String {
-        let st = ev.status_at(self.clock_ms);
+        let clock = self.demo_clock();
+        let st = ev.status_at(clock);
         if st == Status::Failed
             || (st == Status::Running
                 && !matches!(ev.kind, data::Kind::Context | data::Kind::Question))
         {
-            return self
-                .status_glyph(size, st, (self.clock_ms / 90) as usize)
-                .into();
+            return self.status_glyph(size, st, (clock / 90) as usize).into();
         }
         self.kind_glyph(size, ev.kind, ev.glyph)
     }
@@ -1122,35 +1179,32 @@ impl App {
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
-        if !self.session_started || elapsed_ms == 0 || self.clock_ms == self.session.total_ms {
-            return false;
-        }
-        let target = (self.clock_ms + elapsed_ms).min(self.session.total_ms);
-        let before_arrived = self.arrived;
         let detail_end = self.next_detail_completion();
-        let detail_finished = detail_end.is_some_and(|end| end <= target);
-        let previous_clock = self.clock_ms;
-        self.clock_ms = target.min(self.session.total_ms);
-        while self.arrived < self.session.events.len()
-            && self.session.events[self.arrived].start_ms <= self.clock_ms
-        {
-            self.arrived += 1;
-        }
         // Avoid animation-driven redraws while typing in a shell.
         let quiet = self.kind_is_shell();
-        let phase = self.spinner_phase_at(self.clock_ms);
-        let phase_changed =
-            !quiet && self.animate && self.any_running() && phase != self.spinner_phase;
+        let (arrived_changed, previous_clock, clock, running) = {
+            let Some(demo) = self.demo_mut() else {
+                return false;
+            };
+            if !demo.started || elapsed_ms == 0 || demo.clock_ms == demo.session.total_ms {
+                return false;
+            }
+            let before_arrived = demo.arrived;
+            let previous_clock = demo.clock_ms;
+            demo.advance(elapsed_ms);
+            (
+                demo.arrived != before_arrived,
+                previous_clock,
+                demo.clock_ms,
+                demo.any_running(),
+            )
+        };
+        let phase = clock / 90;
+        let phase_changed = !quiet && self.animate && running && phase != self.spinner_phase;
         self.spinner_phase = phase;
-        let detail_changed =
-            !quiet && detail_end.is_some() && previous_clock / 100 != self.clock_ms / 100;
-        self.arrived != before_arrived || phase_changed || detail_changed || detail_finished
-    }
-
-    /// The spinner glyph only changes every 90 ms; comparing the phase rather than the clock means
-    /// a tick that does not cross a frame boundary is not a reason to redraw.
-    fn spinner_phase_at(&self, clock: u64) -> u64 {
-        clock / 90
+        let detail_changed = !quiet && detail_end.is_some() && previous_clock / 100 != clock / 100;
+        let detail_finished = detail_end.is_some_and(|end| end <= clock);
+        arrived_changed || phase_changed || detail_changed || detail_finished
     }
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
@@ -1161,37 +1215,36 @@ impl App {
         if self.timeline_drag.is_some() {
             return None;
         }
-        if let Some(player) = &self.playback {
+        if let Some(player) = self.playback() {
             let now = Instant::now();
             let next = player.wakeup(now)?;
             return Some(self.playback_frame.map_or(next, |deadline| {
                 next.min(deadline.saturating_duration_since(now))
             }));
         }
-        if !self.session_started {
-            return None;
-        }
+        let demo = self.demo().filter(|demo| demo.started)?;
+        let clock = demo.clock_ms;
         let mut next = [
-            self.session
+            demo.session
                 .events
-                .get(self.arrived)
+                .get(demo.arrived)
                 .map(|event| event.start_ms),
             self.next_detail_completion().map(|end| {
                 if self.kind_is_shell() {
                     end
                 } else {
-                    end.min(self.clock_ms + 100 - self.clock_ms % 100)
+                    end.min(clock + 100 - clock % 100)
                 }
             }),
         ]
         .into_iter()
         .flatten()
         .min()
-        .map(|at| Duration::from_millis(at.saturating_sub(self.clock_ms).max(1)));
+        .map(|at| Duration::from_millis(at.saturating_sub(clock).max(1)));
         // spinner: only while something is running and motion is allowed, and never while a real
         // shell has focus (see `tick`).
-        if self.animate && self.any_running() && !self.kind_is_shell() {
-            let to_next_frame = 90 - (self.clock_ms % 90);
+        if self.animate && demo.any_running() && !self.kind_is_shell() {
+            let to_next_frame = 90 - (clock % 90);
             let d = Duration::from_millis(to_next_frame.max(1));
             next = Some(next.map_or(d, |n| n.min(d)));
         }
@@ -1199,11 +1252,12 @@ impl App {
     }
 
     fn next_detail_completion(&self) -> Option<u64> {
+        let clock = self.demo_clock();
         self.kinds
             .iter()
             .filter(|(_, kind)| **kind == pane::Kind::Detail)
             .filter_map(|(&pane, _)| self.detail_event(pane))
-            .filter(|event| event.status_at(self.clock_ms) == Status::Running)
+            .filter(|event| event.status_at(clock) == Status::Running)
             .map(Event::end_ms)
             .min()
     }
@@ -1211,11 +1265,12 @@ impl App {
     /// The "current" node: the newest event that is still running. This is the only block that
     /// gets a border, so the board always has exactly one live position to look at.
     pub fn current_running(&self) -> Option<usize> {
+        let clock = self.demo_clock();
         self.events()
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, e)| e.status_at(self.clock_ms) == Status::Running)
+            .find(|(_, e)| e.status_at(clock) == Status::Running)
             .map(|(i, _)| i)
     }
 
@@ -1228,11 +1283,7 @@ impl App {
     }
 
     pub fn any_running(&self) -> bool {
-        self.events()
-            .iter()
-            .rev()
-            .take(64)
-            .any(|e| e.status_at(self.clock_ms) == Status::Running)
+        self.demo().is_some_and(DemoSession::any_running)
     }
 
     // ---- input ----
@@ -1361,7 +1412,7 @@ impl App {
         [
             self.show_top_bar,
             self.show_shortcut_hints,
-            self.playback.is_some() && self.show_timeline,
+            self.playback().is_some() && self.show_timeline,
             self.show_bottom_bar,
         ]
     }
@@ -1456,6 +1507,7 @@ mod persist;
 mod playback;
 mod tabs;
 mod terminals;
+mod workspace;
 
 // Test modules live beside this file in `src/app/`; the declarations stay here so
 // every test keeps its `app::<module>` path and access to private `App` internals.
@@ -1484,5 +1536,7 @@ mod test_support;
 mod view_tests;
 #[cfg(test)]
 mod viewport_tests;
+#[cfg(test)]
+mod workspace_tests;
 
 mod managed;

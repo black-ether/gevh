@@ -255,7 +255,7 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
         let context = crate::context::Context::new(&updated);
         context.count
     });
-    app.imported = Some(updated);
+    app.install_snapshot(updated);
     app.sync_wall();
 
     assert_eq!(app.wall_ids.len(), expected.0);
@@ -362,7 +362,7 @@ fn typing_a_prompt_reveals_the_question_in_the_visible_session_view() {
     app.handle_paste("Explain this change");
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
     frame(&mut app, &mut terminal);
-    assert!(app.session_started);
+    assert!(app.demo().unwrap().started);
     let question = app.events().len() - 1;
     assert_eq!(app.views.get(wall_view).sel, Some(question));
     assert!(app.views.get(wall_view).follow);
@@ -419,7 +419,7 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     // Completion keeps every view's position and stops the clock.
     play_to(&mut app, t + Duration::from_secs(3600));
     frame(&mut app, &mut terminal);
-    assert!(!app.playback.as_ref().unwrap().playing());
+    assert!(!app.playback().unwrap().playing());
     assert!(app.snapshot().is_some());
     assert_eq!(app.views.get(execution).sel, Some(first));
     assert_eq!(app.views.get(execution).scroll, 0);
@@ -434,7 +434,7 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     // Restarting drops inspection in every view, keeps appearance and the pins.
     // Asserted before the next draw, which legitimately rebuilds geometry.
     app.control_at(PlaybackAction::Toggle, t + Duration::from_secs(3601));
-    assert!(app.playback.as_ref().unwrap().playing());
+    assert!(app.playback().unwrap().playing());
     for view in [execution, context] {
         let seen = app.views.get(view);
         assert!(seen.sel.is_none_or(|slot| slot < seen.slots));

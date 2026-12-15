@@ -1,3 +1,4 @@
+use super::workspace::{SessionSource, StaticSession};
 use super::{pane, App, ShellId};
 use crate::{
     bsp::Dir,
@@ -67,7 +68,10 @@ impl Binding {
 
 impl App {
     pub fn launch_gev(&mut self, path: &Path) -> io::Result<()> {
-        if self.managed.is_some() || self.playback.is_some() || self.imported.is_none() {
+        if self.managed.is_some()
+            || self.playback().is_some()
+            || self.installed_snapshot().is_none()
+        {
             return Err(io::Error::other("expected a free session workspace"));
         }
         if !path.is_file() {
@@ -191,10 +195,8 @@ impl App {
         self.managed = Some(binding);
         // Projection IDs can repeat across recordings. Reset only
         // recording-local state, keeping layout, modes and Live views.
-        self.session_started = false;
         self.clear_text_selection();
         self.context_drag = None;
-        self.arrived = 0;
         {
             // A new recording drops every view's positions, keeping modes and Follow.
             for id in self.views.ids().collect::<Vec<_>>() {
@@ -206,13 +208,17 @@ impl App {
             detail.pinned = None;
             detail.viewport = Default::default();
         }
-        self.imported = Some(Default::default());
+        // The attached recording becomes the workspace's session: a fresh record
+        // replaces the previous one, starting from an empty installed snapshot.
+        self.ws.install(SessionSource::Static(StaticSession {
+            snapshot: Default::default(),
+        }));
         self.sync_wall();
     }
 
     pub(super) fn poll_managed(&mut self) -> bool {
         let Some(m) = &mut self.managed else {
-            return self.imported.is_none() && self.playback.is_none() && self.scan();
+            return self.installed_snapshot().is_none() && self.playback().is_none() && self.scan();
         };
         let Some(reader) = &m.reader else {
             return self.scan();
@@ -264,7 +270,7 @@ impl App {
             }
         };
         m.native_id.clone_from(&session.session_id);
-        self.imported = Some(session);
+        self.install_snapshot(session);
         self.sync_wall();
         true
     }

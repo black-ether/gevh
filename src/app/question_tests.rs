@@ -7,16 +7,16 @@ fn simulation_waits_for_a_nonempty_request_and_resets_to_idle() {
     assert!(app.events().is_empty());
     assert!(app.next_wakeup().is_none());
     assert!(!app.advance_session(60_000));
-    assert_eq!(app.clock_ms, 0);
+    assert_eq!(app.demo_clock(), 0);
     app.set_kind(pane::Kind::System);
     app.handle_paste("   ");
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     app.handle_key(enter, 20);
-    assert!(!app.session_started);
+    assert!(!app.demo().unwrap().started);
     assert!(app.events().is_empty());
     app.handle_paste("Explain this change");
     app.handle_key(enter, 20);
-    assert!(app.session_started);
+    assert!(app.demo().unwrap().started);
     assert!(app.next_wakeup().is_some());
     assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
     app.advance_session(15_000);
@@ -33,26 +33,29 @@ fn demo_question_stops_context_and_reveals_its_answer() {
     app.open_prompt_workspace();
     let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
 
-    app.session_started = true;
+    app.demo_mut().unwrap().started = true;
     app.advance_session(6499);
-    assert_eq!(app.events()[0].status_at(app.clock_ms), Status::Running);
+    assert_eq!(app.events()[0].status_at(app.demo_clock()), Status::Running);
     assert!(app.answer_event().is_none());
 
     app.advance_session(1);
     let (prompt, answer) = data::demo_question(0x5EED);
-    app.submit_question(
+    let _ = app.submit_question(
         prompt.into(),
         Question {
             source: QuestionSource::Demo,
             answer,
         },
     );
-    assert_eq!(app.events()[0].status_at(app.clock_ms), Status::Cancelled);
+    assert_eq!(
+        app.events()[0].status_at(app.demo_clock()),
+        Status::Cancelled
+    );
     assert_eq!(app.events().last().unwrap().kind, data::Kind::Question);
     let event = app.answer_event().unwrap();
     let answer = event.question.as_ref().unwrap();
     assert_eq!(answer.source, QuestionSource::Demo);
-    let remaining = event.end_ms() - app.clock_ms;
+    let remaining = event.end_ms() - app.demo_clock();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     assert!(terminal
         .backend()
@@ -77,16 +80,16 @@ fn overlapping_requests_keep_separate_answer_bricks() {
                 answer: data::prototype_answer(),
             },
         )
+        .unwrap()
     };
     let first = submit(&mut app, "First");
     app.advance_session(200);
     let second = submit(&mut app, "Second");
     for request in [first, second] {
-        let event = &app.session.events[request];
+        let events = &app.demo().unwrap().session.events;
+        let event = &events[request];
         let id = event.id;
-        let contexts: Vec<_> = app
-            .session
-            .events
+        let contexts: Vec<_> = events
             .iter()
             .filter(|event| event.parent == Some(id) && event.kind == data::Kind::Context)
             .collect();
@@ -145,7 +148,7 @@ fn system_prompt_adds_a_question_brick_and_keeps_the_editor_open() {
     assert_eq!(app.kind(), pane::Kind::System);
     let event = app.answer_event().unwrap();
     assert_eq!(event.title, "What changed?");
-    assert_eq!(event.status_at(app.clock_ms), Status::Running);
+    assert_eq!(event.status_at(app.demo_clock()), Status::Running);
     assert_eq!(
         event.question.as_ref().unwrap().source,
         QuestionSource::User

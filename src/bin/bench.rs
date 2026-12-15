@@ -59,13 +59,7 @@ fn main() {
         app.restart_session(mode);
         // Let the live session run to a busy middle point; stress is fully materialised.
         if mode == Mode::Live {
-            app.clock_ms = 45_000;
-            app.arrived = app
-                .session
-                .events
-                .iter()
-                .take_while(|e| e.start_ms <= 45_000)
-                .count();
+            app.seek_demo(45_000);
         }
         bench(&mut app, mode);
     }
@@ -79,7 +73,7 @@ fn bench(app: &mut App, mode: Mode) {
         let mut times = Vec::new();
         for _ in 0..120 {
             // move the clock so spinners/layout cache do real work
-            app.clock_ms = app.clock_ms.wrapping_add(16);
+            app.advance_demo_clock(16);
             let t = Instant::now();
             terminal.draw(|f| draw(f, app)).unwrap();
             times.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -94,7 +88,7 @@ fn bench(app: &mut App, mode: Mode) {
             mode,
             w,
             h,
-            app.arrived,
+            app.demo_arrived(),
             app.wall_rows(),
             avg,
             p50,
@@ -125,13 +119,7 @@ fn dump_frames(opts: DumpOpts) {
         app.restart_session(Mode::Stress);
     } else {
         // Live mode: fast-forward to a busy moment instead of waiting in real time.
-        app.clock_ms = opts.clock;
-        app.arrived = app
-            .session
-            .events
-            .iter()
-            .take_while(|e| e.start_ms <= opts.clock)
-            .count();
+        app.seek_demo(opts.clock);
     }
     app.glyphs = opts.glyphs;
     app.set_wall_size(opts.size);

@@ -318,12 +318,15 @@ fn detail_input_and_scrollbars_use_the_receiving_panes_geometry() {
 #[test]
 fn clock_redraws_only_when_a_running_detail_is_visible() {
     let mut app = app_with_events(1);
-    app.session_started = true;
     app.animate = false;
-    app.clock_ms = 0;
-    app.session.total_ms = 2000;
-    app.session.events[0].start_ms = 0;
-    app.session.events[0].dur_ms = 1000;
+    {
+        let demo = app.demo_mut().unwrap();
+        demo.started = true;
+        demo.clock_ms = 0;
+        demo.session.total_ms = 2000;
+        demo.session.events[0].start_ms = 0;
+        demo.session.events[0].dur_ms = 1000;
+    }
     app.kinds.clear();
     assert!(!app.advance_session(100));
     assert_eq!(app.next_wakeup(), None);
@@ -349,11 +352,16 @@ fn clock_redraws_only_when_a_running_detail_is_visible() {
 fn pinned_running_event_updates_without_animation_or_selection() {
     let mut app = app_with_events(2);
     let (left, right) = two_panes(&mut app, Kind::Detail);
-    app.session_started = true;
     app.animate = false;
-    app.clock_ms = app.events()[1].start_ms;
-    app.session.events[0].dur_ms = app.clock_ms - app.events()[0].start_ms + 225;
-    app.session.events[0].outcome = data::Outcome::Completed;
+    let started_at = app.events()[1].start_ms;
+    {
+        let demo = app.demo_mut().unwrap();
+        demo.started = true;
+        demo.clock_ms = started_at;
+        let duration = demo.clock_ms - demo.session.events[0].start_ms + 225;
+        demo.session.events[0].dur_ms = duration;
+        demo.session.events[0].outcome = data::Outcome::Completed;
+    }
     key(&mut app, KeyCode::Char('p'));
     app.view_mut().sel = Some(1);
     app.layout.set_focus(right);
@@ -425,11 +433,17 @@ fn removed_event_and_session_restart_clear_pins() {
     app.view_mut().sel = Some(1);
     key(&mut app, KeyCode::Char('p'));
     assert_eq!(app.details[&pane].pinned, Some(DetailId::Demo(1)));
-    app.session.events.swap(0, 1);
+    {
+        let demo = app.demo_mut().unwrap();
+        demo.session.events.swap(0, 1);
+    }
     app.view_mut().sel = Some(1);
     assert_eq!(app.detail_event(pane).unwrap().id, 1);
-    app.session.events.remove(0);
-    app.arrived = 1;
+    {
+        let demo = app.demo_mut().unwrap();
+        demo.session.events.remove(0);
+        demo.arrived = 1;
+    }
     app.view_mut().sel = Some(0);
     app.prepare_detail(pane);
     assert_eq!(app.details[&pane].pinned, None);
@@ -447,7 +461,7 @@ fn answer_viewports_have_independent_wrap_limits_and_page_heights() {
     let (left, right) = two_panes(&mut app, Kind::Answer);
     let below = app.layout.split(right, Dir::Vertical, 0.48).unwrap();
     app.set_kind_in(below, Kind::System);
-    app.session.events[0].question = Some(Question {
+    app.demo_mut().unwrap().session.events[0].question = Some(Question {
         source: QuestionSource::User,
         answer: data::prototype_answer(),
     });

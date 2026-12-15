@@ -36,7 +36,7 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
         // The recording opens at its end, so Toggle restarts it from zero.
         let t = Instant::now();
         app.control_at(PlaybackAction::Toggle, t);
-        assert!(app.playback.as_ref().unwrap().playing());
+        assert!(app.playback().unwrap().playing());
         play_to(&mut app, t + Duration::from_secs(5));
         frame(&mut app, &mut terminal);
         let early = app.wall_ids.len();
@@ -433,11 +433,11 @@ fn playing_and_seeking_deliver_the_same_projection_to_every_view() {
     play_to(&mut played, t + Duration::from_secs(40));
     sought.seek(Duration::from_secs(40));
     assert_eq!(
-        played.playback.as_ref().unwrap().elapsed(),
+        played.playback().unwrap().elapsed(),
         Duration::from_secs(40)
     );
     assert_eq!(
-        sought.playback.as_ref().unwrap().elapsed(),
+        sought.playback().unwrap().elapsed(),
         Duration::from_secs(40)
     );
     assert_eq!(played.wall_ids, sought.wall_ids);
