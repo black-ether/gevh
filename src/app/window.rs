@@ -11,9 +11,11 @@
 //! - The window references sessions only by the stable [`SessionId`] its views and
 //!   Detail targets carry. It owns no snapshot, reader, playback engine or
 //!   projection; those belong to `Workspace`'s `SessionRecord`.
-//! - Terminal processes stay in `App.shells` until L4.1d. A terminal tab names
-//!   its [`ShellId`] directly; `pending_shells` only remembers the executable
-//!   each reserved terminal identity must start once restoration is accepted.
+//! - Terminal processes live in `Workspace` (`ws.shells`, `ws.missing_shells`).
+//!   A terminal tab names its [`ShellId`] directly and explicit strip
+//!   references are the only placement; `pending_shells` only remembers the
+//!   executable each reserved terminal identity must start once restoration is
+//!   accepted.
 //! - Shared preferences (appearance, shortcuts, layout presets, glyph/animation
 //!   toggles) and transient frame/input state (hit rectangles, drags, menus,
 //!   prompts, playback gestures, frame deadlines) stay on `App`.

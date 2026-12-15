@@ -9,7 +9,6 @@
 //! `None` means "nothing can change until input arrives" — the loop then blocks with no timer,
 //! so an idle wall costs no redraws.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -24,7 +23,6 @@ use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
 pub use tab_strip::TabId;
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
-use terminals::MissingShell;
 pub(crate) use workspace::SessionId;
 use workspace::{
     DemoSession, LiveBinding, RecordedSession, SessionRecord, SessionSource, StaticSession,
@@ -233,22 +231,15 @@ impl SettingsPage {
 pub(crate) use window::WindowState;
 
 pub struct App {
-    /// Sessions and the one current session. Session data outlives every view.
+    /// Sessions, the one current session and workspace terminal resources.
+    /// Session data and terminal processes outlive every view and window.
     pub(crate) ws: Workspace,
     /// The window's layout, panes, tabs, views and inspection state.
     pub(crate) win: WindowState,
 
-    // ---- workspace coordination and temporary terminal ownership ----
+    // ---- workspace coordination and discovery ----
     next_scan: Instant,
     pub(crate) discovery_error: Option<String>,
-    // Terminals stay workspace-coordinated on App until L4.1d; their placement
-    // (owner pane) is still stored on the tab and read by window operations.
-    // IDs increase monotonically, so key order is tab creation order.
-    pub shells: BTreeMap<ShellId, crate::pty::PtyTab>,
-    next_shell_id: u64,
-    /// Terminal tabs whose saved shell would not start. They stay in the strip and explain
-    /// themselves instead of being replaced by a different shell.
-    pub(crate) missing_shells: std::collections::BTreeMap<ShellId, MissingShell>,
 
     // ---- shared preferences and process configuration ----
     // These are shared across windows, not window-local presentation state.
@@ -604,7 +595,6 @@ impl App {
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             animate: true,
-            missing_shells: std::collections::BTreeMap::new(),
             drag: None,
             context_drag: None,
             detail_scroll_drag: None,
@@ -636,8 +626,6 @@ impl App {
             last_tick: Instant::now(),
             system_metrics: crate::metrics::Metrics::default(),
             osc8: true,
-            shells: BTreeMap::new(),
-            next_shell_id: 0,
             prompt: PromptInput::default(),
             spinner_phase: 0,
         };
@@ -1372,7 +1360,7 @@ impl App {
 
     pub fn pump_shells(&mut self) -> bool {
         let mut changed = false;
-        for tab in self.shells.values_mut() {
+        for tab in self.ws.shells.values_mut() {
             changed |= tab.pump();
         }
         changed
@@ -1500,7 +1488,7 @@ impl App {
         match self.kind() {
             pane::Kind::System if self.snapshot().is_none() => self.prompt.paste(text),
             pane::Kind::Shell(shell_id) => {
-                if let Some(tab) = self.shells.get_mut(&shell_id) {
+                if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
                     tab.paste(text);
                 }
             }

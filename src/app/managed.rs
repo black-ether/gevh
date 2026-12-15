@@ -54,7 +54,7 @@ impl App {
             .filter(|live| live.state == Lifecycle::Waiting)
             .map(|live| live.shell);
         let mut candidates = Vec::new();
-        for (&id, tab) in &mut self.shells {
+        for (&id, tab) in &mut self.ws.shells {
             if waiting.is_some_and(|owner| owner != id) {
                 continue;
             }
@@ -68,11 +68,16 @@ impl App {
             }
         }
         for (id, path) in &candidates {
-            self.shells.get_mut(id).unwrap().seen.insert(path.clone());
+            self.ws
+                .shells
+                .get_mut(id)
+                .unwrap()
+                .seen
+                .insert(path.clone());
         }
         match candidates.len() {
             0 if waiting
-                .is_some_and(|id| self.shells.get(&id).is_none_or(|tab| tab.exit.is_some())) =>
+                .is_some_and(|id| self.ws.shells.get(&id).is_none_or(|tab| tab.exit.is_some())) =>
             {
                 Err(io::Error::other("exited without recording"))
             }
@@ -83,7 +88,7 @@ impl App {
     }
 
     fn scan(&mut self) -> bool {
-        if self.shells.is_empty()
+        if self.ws.shells.is_empty()
             && !self
                 .live()
                 .is_some_and(|live| live.state == Lifecycle::Waiting)
@@ -181,7 +186,7 @@ impl App {
         if self.live().is_some_and(|live| live.reader.is_none()) {
             return self.scan();
         }
-        let shell_exited = self.shells.get_mut(&shell).is_none_or(PtyTab::exited);
+        let shell_exited = self.ws.shells.get_mut(&shell).is_none_or(PtyTab::exited);
         let session = self.ws.current_id();
         let polled = self
             .ws
@@ -357,7 +362,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         app.set_kind_in(pane, pane::Kind::Shell(id));
         app.win.layout.set_focus(pane);
         until(&mut app, |a| {
-            a.shells[&id].screen_snapshot().lines.iter().any(|l| {
+            a.ws.shells[&id].screen_snapshot().lines.iter().any(|l| {
                 l.iter()
                     .map(|c| c.text.as_str())
                     .collect::<String>()
@@ -386,11 +391,11 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         };
         // Scrolling the gutter then passing over the content must not lose history.
         mouse(&mut app, ScrollUp, rect.right(), rect.y);
-        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 3);
+        assert_eq!(app.ws.shells[&id].screen_snapshot().scrollback, 3);
         mouse(&mut app, Moved, rect.x + 2, rect.y);
-        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 3);
+        assert_eq!(app.ws.shells[&id].screen_snapshot().scrollback, 3);
         mouse(&mut app, ScrollDown, rect.right(), rect.y);
-        assert_eq!(app.shells[&id].screen_snapshot().scrollback, 0);
+        assert_eq!(app.ws.shells[&id].screen_snapshot().scrollback, 0);
         // Neither chrome nor a selection override should write a single byte.
         mouse(&mut app, ScrollDown, rect.x, rect.y - 1);
         for (kind, x) in [(Down(Left), 0), (Drag(Left), 4), (Up(Left), 4)] {
@@ -472,7 +477,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         assert!(app.live().unwrap().state == Lifecycle::Following);
         file.write_all(b"}\n").unwrap();
         until(&mut app, |a| a.live().unwrap().state == Lifecycle::Ended);
-        assert!(!app.shells.get_mut(&id).unwrap().exited());
+        assert!(!app.ws.shells.get_mut(&id).unwrap().exited());
         assert!(app.discover().unwrap().is_none());
         assert_eq!(app.snapshot().unwrap().records.len(), 2);
         recording(&root, "second");
@@ -483,7 +488,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         app.close_focused_pane();
         until(&mut app, |a| a.live().unwrap().reader.is_none());
         assert!(app.live().unwrap().state == Lifecycle::Disconnected);
-        assert!(app.shells.is_empty());
+        assert!(app.ws.shells.is_empty());
     }
 
     #[test]
@@ -557,7 +562,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         app.open_prompt_workspace();
         app.split_focused(Dir::Vertical);
         let id = app.focused_shell_id();
-        let root = app.shells[&id].recording_root.clone().unwrap();
+        let root = app.ws.shells[&id].recording_root.clone().unwrap();
         let key = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 32);
         let mut last = None;
         thread::sleep(Duration::from_millis(1500));
@@ -569,7 +574,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             thread::sleep(Duration::from_millis(1200));
             app.tick();
             assert!(app.live().is_none_or(|m| m.reader.is_none()));
-            app.shells.get_mut(&id).unwrap().resize(106, 34);
+            app.ws.shells.get_mut(&id).unwrap().resize(106, 34);
             key(&mut app, KeyCode::Char('a'));
             until(&mut app, |a| {
                 a.live()
@@ -584,20 +589,20 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 root
             );
             assert_eq!(app.snapshot().unwrap().records[0].event, "session_start");
-            app.shells.get_mut(&id).unwrap().resize(95, 32);
+            app.ws.shells.get_mut(&id).unwrap().resize(95, 32);
             key(&mut app, KeyCode::Esc);
             assert_eq!(app.kind(), pane::Kind::Shell(id));
             thread::sleep(Duration::from_millis(300));
             key(&mut app, KeyCode::Char('q'));
             until(&mut app, |a| a.live().unwrap().state == Lifecycle::Ended);
-            assert!(!app.shells.get_mut(&id).unwrap().exited());
+            assert!(!app.ws.shells.get_mut(&id).unwrap().exited());
             thread::sleep(Duration::from_millis(500));
         }
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.kind(), pane::Kind::Shell(id));
         app.handle_paste("exit");
         key(&mut app, KeyCode::Enter);
-        until(&mut app, |a| a.shells[&id].exit.is_some());
+        until(&mut app, |a| a.ws.shells[&id].exit.is_some());
     }
 
     #[test]
@@ -684,9 +689,13 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 let burst = "{\"kind\":\"turn_start\",\"turn_id\":1}\n".repeat(5000);
                 let start = Instant::now();
                 file.write_all(burst.as_bytes()).unwrap();
-                app.shells.get_mut(&id).unwrap().paste("echo PTY_READY\r");
+                app.ws
+                    .shells
+                    .get_mut(&id)
+                    .unwrap()
+                    .paste("echo PTY_READY\r");
                 until(&mut app, |a| {
-                    a.shells[&id].screen_snapshot().lines.iter().any(|row| {
+                    a.ws.shells[&id].screen_snapshot().lines.iter().any(|row| {
                         row.iter()
                             .map(|c| c.text.as_str())
                             .collect::<String>()
@@ -701,7 +710,8 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 eprintln!("{} burst bytes observed {:?}", burst.len(), start.elapsed());
                 file.write_all(b"{").unwrap();
             }
-            app.shells
+            app.ws
+                .shells
                 .get_mut(&id)
                 .unwrap()
                 .paste(if complete { "exit\r" } else { "exit 7\r" });
@@ -740,12 +750,12 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             }
         };
         thread::sleep(Duration::from_millis(900));
-        app.shells.get_mut(&id).unwrap().resize(95, 32);
+        app.ws.shells.get_mut(&id).unwrap().resize(95, 32);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 32);
         wait(&mut app, true);
         let m = app.live().unwrap();
         if m.status != "Monitoring" {
-            for line in app.shells[&id].screen_snapshot().lines.iter().take(5) {
+            for line in app.ws.shells[&id].screen_snapshot().lines.iter().take(5) {
                 eprintln!(
                     "{}",
                     line.iter()

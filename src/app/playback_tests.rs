@@ -467,7 +467,7 @@ fn playback_with_a_real_shell_and_resized_workspace() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if app.pump_shells() {
-            let snapshot = app.shells[&shell].screen_snapshot();
+            let snapshot = app.ws.shells[&shell].screen_snapshot();
             if snapshot.lines.iter().any(|line| {
                 line.iter()
                     .map(|c| c.text.as_str())
@@ -485,7 +485,7 @@ fn playback_with_a_real_shell_and_resized_workspace() {
         std::thread::yield_now();
     }
     app.close_focused_tab();
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
     assert!(app.next_wakeup().is_some());
 }
 

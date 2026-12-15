@@ -37,13 +37,13 @@ fn built_in_layout_replacement_releases_pane_shells_and_keeps_shared_shells() {
     assert!(app.tab_is_open(owner, Kind::Shell(owned)));
 
     app.choose_layout(0);
-    assert_eq!(app.shells.keys().copied().collect::<Vec<_>>(), [shared]);
+    assert_eq!(app.ws.shells.keys().copied().collect::<Vec<_>>(), [shared]);
     assert!(app.tab_is_open(0, Kind::Shell(shared)));
-    assert!(app.shells[&shared].owner.is_none());
-    assert!(!app.shells.get_mut(&shared).unwrap().exited());
+    assert!(app.ws.is_shared(shared));
+    assert!(!app.ws.shells.get_mut(&shared).unwrap().exited());
     app.set_kind(Kind::Shell(shared));
     app.close_focused_tab();
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
 }
 
 #[test]
@@ -65,11 +65,12 @@ fn saved_layout_replacement_releases_shells_even_when_it_reuses_pane_ids() {
     assert_eq!(app.layout_presets.len(), 1);
     // The pane-owned shell is released with the old layout, the shared one survives and the
     // preset's second terminal comes back as one fresh shell owned by that pane.
-    let shells = app.shells.keys().copied().collect::<Vec<_>>();
+    let shells = app.ws.shells.keys().copied().collect::<Vec<_>>();
     assert_eq!(shells.len(), 2);
     assert_eq!(shells[0], shared);
-    assert!(app.shells[&shared].owner.is_none());
-    assert_eq!(app.shells[&shells[1]].owner, Some(owner));
+    assert!(app.ws.is_shared(shared));
+    assert!(!app.ws.is_shared(shells[1]));
+    assert!(app.tab_is_open(owner, Kind::Shell(shells[1])));
     assert!(app.tab_is_open(owner, Kind::Shell(shared)));
     assert!(!app.tab_is_open(owner, Kind::Shell(owned)));
     app.try_open_shell(&crate::shell::executable()).unwrap();
@@ -97,9 +98,10 @@ fn rejected_layout_replacement_preserves_pane_shells() {
     assert_eq!(app.layout_preferences(), saved);
     assert_eq!(app.win.layout.focus(), owner);
     assert_eq!(app.kind(), Kind::Shell(owned));
-    assert_eq!(app.shells.len(), 1);
-    assert_eq!(app.shells[&owned].owner, Some(owner));
-    assert!(!app.shells.get_mut(&owned).unwrap().exited());
+    assert_eq!(app.ws.shells.len(), 1);
+    assert!(app.tab_is_open(owner, Kind::Shell(owned)));
+    assert!(!app.ws.is_shared(owned));
+    assert!(!app.ws.shells.get_mut(&owned).unwrap().exited());
     assert_eq!(app.hits.add_session_tabs, [(owner, area)]);
     assert_eq!(app.tab_menu, Some((owner, area)));
     assert_eq!(app.shell_scroll_drag, Some((owner, owned, 0)));
@@ -160,7 +162,7 @@ fn other_shell() -> std::path::PathBuf {
 fn shells_of(app: &App, pane: PaneId) -> Vec<std::path::PathBuf> {
     app.pane_terminals(pane)
         .iter()
-        .map(|id| app.shells[id].shell_path().to_path_buf())
+        .map(|id| app.ws.shells[id].shell_path().to_path_buf())
         .collect()
 }
 
@@ -260,7 +262,7 @@ fn a_generic_terminal_token_still_restores_the_default_shell() {
     app.open_restored_terminals();
 
     assert_eq!(shells_of(&app, 0), [crate::shell::executable()]);
-    assert!(app.missing_shells.is_empty());
+    assert!(app.ws.missing_shells.is_empty());
 }
 
 #[test]
@@ -331,16 +333,16 @@ fn an_unavailable_saved_shell_is_reported_not_replaced() {
     // The missing shell is a tab of its own, not a replacement and not a silent default.
     let terminals = app.pane_terminals(0);
     assert_eq!(terminals.len(), 2, "both slots are still there");
-    assert_eq!(app.shells[&terminals[0]].shell_path(), present.as_path());
+    assert_eq!(app.ws.shells[&terminals[0]].shell_path(), present.as_path());
     assert!(
-        !app.shells.contains_key(&terminals[1]),
+        !app.ws.shells.contains_key(&terminals[1]),
         "nothing was started for the missing shell"
     );
     let missing = app
         .missing_shell(terminals[1])
         .expect("the failure is recorded");
     assert_eq!(missing.path, absent);
-    assert_eq!(missing.owner, Some(0));
+    assert!(app.tab_is_open(0, pane::Kind::Shell(terminals[1])));
     assert!(!missing.error.is_empty());
     assert_eq!(app.kind_in(0), pane::Kind::Shell(terminals[1]));
 
@@ -355,7 +357,53 @@ fn an_unavailable_saved_shell_is_reported_not_replaced() {
     assert!(text.contains("shell unavailable"), "body:\n{text}");
     assert!(text.contains("missing.exe"));
     // The working terminal in the same pane is untouched.
-    assert!(app.shells.contains_key(&terminals[0]));
+    assert!(app.ws.shells.contains_key(&terminals[0]));
+}
+
+#[test]
+fn restored_terminal_tabs_reserve_unique_shell_ids_before_spawning() {
+    let default = crate::shell::executable();
+    let other = other_shell();
+    let line = format!(
+        "0|terminal||session,answer,system|detail,{},{}|2",
+        shell_token(&default),
+        shell_token(&other)
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line))
+        .expect("the saved layout loads");
+    let tabs: Vec<ShellId> = app
+        .win
+        .tab_strip(0)
+        .unwrap()
+        .tabs()
+        .iter()
+        .filter_map(|tab| match tab.kind() {
+            TabKind::Shell(shell) => Some(shell),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tabs.len(), 2);
+    assert_ne!(tabs[0], tabs[1]);
+    assert!(app.ws.shells.is_empty(), "restoring must not spawn yet");
+    assert_eq!(
+        app.win.pending_shells.get(&tabs[0]).cloned().flatten(),
+        Some(default.clone())
+    );
+    assert_eq!(
+        app.win.pending_shells.get(&tabs[1]).cloned().flatten(),
+        Some(other.clone())
+    );
+
+    app.open_restored_terminals();
+
+    assert!(app.win.pending_shells.is_empty());
+    assert_eq!(
+        app.ws.shells[&tabs[0]].shell_path(),
+        default.as_path(),
+        "each restored tab resolves the shell reserved for it"
+    );
+    assert_eq!(app.ws.shells[&tabs[1]].shell_path(), other.as_path());
 }
 
 #[test]
@@ -369,7 +417,7 @@ fn presets_keep_each_terminals_shell() {
     app.layout_presets.push(("Shells".to_owned(), body.clone()));
 
     app.choose_layout(0);
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
     app.choose_layout(4);
 
     assert_eq!(
@@ -557,7 +605,7 @@ fn presets_carry_their_panels_tabs() {
 
     app.choose_layout(0);
     assert_eq!(app.win.layout.pane_count(), 1);
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
 
     app.choose_layout(4);
     assert_eq!(app.win.layout.pane_count(), 2);
@@ -589,7 +637,7 @@ fn legacy_four_field_layouts_still_load() {
     assert!(app.tab_is_open(1, Kind::Wall));
     assert!(!app.tab_is_open(1, Kind::Answer));
     assert!(!app.tab_is_open(1, Kind::System));
-    assert!(app.shells.is_empty(), "an older file has no terminals");
+    assert!(app.ws.shells.is_empty(), "an older file has no terminals");
 
     // The next save writes the wider line without changing what it means.
     let upgraded = app.layout_preferences();
@@ -817,7 +865,7 @@ fn clicking_a_wall_node_updates_the_detail_pane_in_place() {
 
     let mut app = App::new();
     app.restart_session(Mode::Stress);
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
     let detail = app
         .win
         .layout

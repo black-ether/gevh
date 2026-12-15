@@ -1,16 +1,19 @@
-//! Session ownership.
+//! Session and terminal ownership.
 //!
 //! A [`SessionRecord`] owns one session — its source, its installed snapshot and,
 //! from the projection checkpoint, the shared projection derived from it — and
 //! exists whether or not any Session view shows it. Views, panes and tabs
 //! reference sessions by stable id; nothing here names a pane, tab or view.
 //!
-//! [`Workspace`] owns the registry: a `BTreeMap` by [`SessionId`], the same shape
-//! `App::shells` uses, so key order is creation order and identities are never
-//! reused. L4.1a operates on one current session, so installing a new source
+//! [`Workspace`] owns the session registry and every terminal resource: the
+//! `BTreeMap<ShellId, PtyTab>`, failed-start placeholders and the monotonic
+//! [`ShellId`] allocator. Window-local presentation and placement never live
+//! here; a terminal's placement is the explicit `TabKind::Shell(ShellId)` tab in
+//! a pane strip, and nothing in a workspace terminal entry names a pane, tab or
+//! view. L4.1a operates on one current session, so installing a new source
 //! replaces the record rather than retaining history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -18,6 +21,7 @@ use std::time::{Duration, Instant};
 use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
+use crate::pty::PtyTab;
 use crate::session::gev;
 use crate::session::live::{Reader, Update};
 use crate::session::playback::{Playback, PlaybackAction};
@@ -43,16 +47,95 @@ impl SessionId {
     }
 }
 
-/// The session registry and the session L4.1a currently operates on.
+/// A terminal tab whose saved shell could not be started.
+///
+/// The strip tab naming the reserved `ShellId` is the only placement record;
+/// this workspace entry keeps the executable and the failure text so the pane
+/// can explain itself instead of silently substituting another shell.
+pub(crate) struct MissingShell {
+    pub(crate) path: PathBuf,
+    pub(crate) error: String,
+}
+
+/// The session registry, the current session and workspace terminal resources.
 #[derive(Default)]
 pub(crate) struct Workspace {
     sessions: Sessions,
     active: Option<SessionId>,
+    /// Terminal processes, keyed by monotonically assigned, workspace-local
+    /// [`ShellId`]. Key order is creation order.
+    pub(crate) shells: BTreeMap<ShellId, PtyTab>,
+    /// Terminal tabs whose saved shell would not start.
+    pub(crate) missing_shells: BTreeMap<ShellId, MissingShell>,
+    /// Explicit-attachment terminals from the test-only sharing model: retained
+    /// across layout replacement and explicitly placed in default strips, but
+    /// never created by a user action and never persisted.
+    shared: BTreeSet<ShellId>,
+    next_shell_id: u64,
 }
 
 impl Workspace {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Allocate the next workspace-local terminal identity. Monotonic and never
+    /// reused for the lifetime of the workspace.
+    pub(crate) fn allocate_shell_id(&mut self) -> ShellId {
+        let id = ShellId(self.next_shell_id);
+        self.next_shell_id = self
+            .next_shell_id
+            .checked_add(1)
+            .expect("shell ID exhausted");
+        id
+    }
+
+    /// Store a running terminal process under its identity.
+    pub(crate) fn insert_shell_process(&mut self, id: ShellId, tab: PtyTab) {
+        debug_assert!(!self.shells.contains_key(&id), "a ShellId is never reused");
+        self.shells.insert(id, tab);
+    }
+
+    /// Record a failed terminal start under its reserved identity.
+    pub(crate) fn record_missing_shell(&mut self, id: ShellId, path: PathBuf, error: String) {
+        self.missing_shells.insert(id, MissingShell { path, error });
+    }
+
+    pub(crate) fn missing_shell(&self, id: ShellId) -> Option<&MissingShell> {
+        self.missing_shells.get(&id)
+    }
+
+    /// Mark a terminal as an explicit-attachment (shared) shell. Only tests
+    /// create one; placement still comes exclusively from pane tab strips.
+    #[cfg(test)]
+    pub(crate) fn mark_shared_shell(&mut self, id: ShellId) {
+        self.shared.insert(id);
+    }
+
+    pub(crate) fn is_shared(&self, id: ShellId) -> bool {
+        self.shared.contains(&id)
+    }
+
+    /// The explicit-attachment shells in creation order.
+    pub(crate) fn shared_shells(&self) -> impl Iterator<Item = ShellId> + '_ {
+        self.shared.iter().copied()
+    }
+
+    /// Drop every pane-owned terminal process, retaining explicitly attached
+    /// shells and pruning the shared set to the survivors.
+    pub(crate) fn retain_shared_shells(&mut self) {
+        let shared = &self.shared;
+        self.shells.retain(|id, _| shared.contains(id));
+        let live: BTreeSet<ShellId> = self.shells.keys().copied().collect();
+        self.shared.retain(|id| live.contains(id));
+    }
+
+    /// Remove a terminal process or failure placeholder and forget its sharing
+    /// class.
+    pub(crate) fn remove_terminal(&mut self, id: ShellId) {
+        self.shells.remove(&id);
+        self.missing_shells.remove(&id);
+        self.shared.remove(&id);
     }
 
     /// Install a record for a source and make it the current session.

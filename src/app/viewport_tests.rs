@@ -132,7 +132,7 @@ fn imported_gev_workspace_and_shell() {
     assert!(app.kind_is_shell());
     frame(&mut app, &mut terminal);
     app.close_focused_tab();
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
     assert_eq!(app.view().sel, Some(1));
     assert_eq!(app.next_wakeup(), None);
 }
@@ -774,13 +774,13 @@ fn zoom_resizes_the_terminal_pty_and_restores_its_dimensions() {
     };
     // The gutter is reserved before the pty size is chosen, so the pty is one column narrower.
     let normal_body = body(&app);
-    let normal = app.shells[&shell].dimensions();
+    let normal = app.ws.shells[&shell].dimensions();
     assert_eq!(normal, (normal_body.width - 1, normal_body.height));
 
     alt_z(&mut app);
     frame(&mut app, &mut terminal);
     let zoom_body = body(&app);
-    let zoomed = app.shells[&shell].dimensions();
+    let zoomed = app.ws.shells[&shell].dimensions();
     assert_eq!(zoomed, (zoom_body.width - 1, zoom_body.height));
     assert!(
         zoomed.0 > normal.0 && zoomed.1 >= normal.1,
@@ -790,7 +790,7 @@ fn zoom_resizes_the_terminal_pty_and_restores_its_dimensions() {
     alt_z(&mut app);
     frame(&mut app, &mut terminal);
     assert_eq!(
-        app.shells[&shell].dimensions(),
+        app.ws.shells[&shell].dimensions(),
         normal,
         "restoring the split restores the pty dimensions"
     );
@@ -816,12 +816,12 @@ fn a_hidden_shell_keeps_running_while_its_neighbour_is_zoomed() {
     );
 
     {
-        let tab = app.shells.get_mut(&shell).unwrap();
+        let tab = app.ws.shells.get_mut(&shell).unwrap();
         tab.paste("echo ZOOM_BACKGROUND");
         tab.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
     let painted = |app: &App| {
-        app.shells[&shell]
+        app.ws.shells[&shell]
             .screen_snapshot()
             .lines
             .iter()
@@ -843,7 +843,7 @@ fn a_hidden_shell_keeps_running_while_its_neighbour_is_zoomed() {
     // The pane is still hidden and the zoom survived the background work.
     assert_eq!(app.zoomed(), Some(wall));
     assert_eq!(app.win.layout.pane_count(), 2);
-    assert!(app.shells[&shell].exit.is_none());
+    assert!(app.ws.shells[&shell].exit.is_none());
 }
 
 #[test]

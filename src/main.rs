@@ -421,7 +421,7 @@ where
             .next_wakeup()
             .unwrap_or(until_refresh)
             .min(until_refresh);
-        let poll_for = if app.shells.is_empty() {
+        let poll_for = if !app.has_terminals() {
             poll_for
         } else {
             poll_for.min(poll_real)

@@ -106,14 +106,24 @@ impl App {
     /// Ctrl-W closes the focused pane or requests confirmation to quit.
     pub(super) fn close_focused_pane(&mut self) {
         let focused = self.win.layout.focus();
-        let active_shell = self
-            .win
-            .tab_strip(focused)
-            .and_then(TabStrip::active_tab)
-            .and_then(|tab| match tab.kind() {
-                TabKind::Shell(shell) => Some(shell),
-                _ => None,
-            });
+        let (active_shell, pane_shells) = {
+            let strip = self.win.tab_strip(focused);
+            let active = strip
+                .and_then(TabStrip::active_tab)
+                .and_then(|tab| match tab.kind() {
+                    TabKind::Shell(shell) => Some(shell),
+                    _ => None,
+                });
+            let shells = strip
+                .into_iter()
+                .flat_map(|strip| strip.tabs().iter())
+                .filter_map(|tab| match tab.kind() {
+                    TabKind::Shell(shell) => Some(shell),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (active, shells)
+        };
         if !self.win.layout.close(focused) {
             self.confirm_quit = true;
             return;
@@ -124,17 +134,20 @@ impl App {
             }
         }
         let mut shells_to_close: Vec<_> = self
+            .ws
             .shells
             .iter()
             .rev()
-            .filter_map(|(&shell_id, shell)| {
-                (shell.owner == Some(focused) || active_shell == Some(shell_id)).then_some(shell_id)
+            .filter_map(|(&shell_id, _)| {
+                let owned = pane_shells.contains(&shell_id) && !self.ws.is_shared(shell_id);
+                (owned || active_shell == Some(shell_id)).then_some(shell_id)
             })
             .collect();
         shells_to_close.extend(
-            self.missing_shells
+            self.ws
+                .missing_shells
                 .iter()
-                .filter(|(&id, shell)| shell.owner == Some(focused) || active_shell == Some(id))
+                .filter(|(&id, _)| pane_shells.contains(&id) || active_shell == Some(id))
                 .map(|(&id, _)| id),
         );
         for shell_id in shells_to_close {

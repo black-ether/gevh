@@ -12,14 +12,14 @@ fn open_shared_shell(app: &mut App) -> ShellId {
 
 /// How to talk to a shell: cmd.exe and POSIX shells spell these differently.
 fn flavor(app: &App, shell: ShellId) -> &'static str {
-    match app.shells[&shell].title() {
+    match app.ws.shells[&shell].title() {
         "cmd" | "powershell" | "pwsh" => "cmd",
         _ => "posix",
     }
 }
 
 fn screen(app: &App, shell: ShellId) -> String {
-    app.shells[&shell]
+    app.ws.shells[&shell]
         .screen_snapshot()
         .lines
         .iter()
@@ -84,7 +84,7 @@ fn terminal_in_focused(app: &mut App) -> ShellId {
     let pane = app.win.layout.focus();
     ctrl_r(app);
     let shell = app.focused_shell_id();
-    assert_eq!(app.shells[&shell].owner, Some(pane));
+    assert!(open_shell_tabs(app, pane).contains(&shell));
     wait_quiet(app, shell);
     shell
 }
@@ -94,7 +94,7 @@ fn split_with_terminal(app: &mut App, dir: crate::bsp::Dir) -> (crate::bsp::Pane
     app.split_focused(dir);
     let pane = app.win.layout.focus();
     let shell = app.focused_shell_id();
-    assert_eq!(app.shells[&shell].owner, Some(pane));
+    assert!(open_shell_tabs(app, pane).contains(&shell));
     wait_quiet(app, shell);
     (pane, shell)
 }
@@ -233,11 +233,11 @@ fn closing_one_terminal_keeps_the_other_running() {
     app.set_kind_in(a, pane::Kind::Shell(shell_a));
     app.close_focused_tab();
     assert!(
-        !app.shells.contains_key(&shell_a),
+        !app.ws.shells.contains_key(&shell_a),
         "the closed tab's shell is released"
     );
-    assert!(app.shells.contains_key(&shell_b));
-    assert!(!app.shells.get_mut(&shell_b).unwrap().exited());
+    assert!(app.ws.shells.contains_key(&shell_b));
+    assert!(!app.ws.shells.get_mut(&shell_b).unwrap().exited());
     assert!(app.tab_is_open(b, pane::Kind::Shell(shell_b)));
 
     run_in(&mut app, b, shell_b, "echo AFTER_CLOSE");
@@ -254,9 +254,9 @@ fn nested_splits_each_own_their_terminal() {
 
     let mut owned = vec![(a, shell_a), (b, shell_b), (c, shell_c)];
     owned.sort_by_key(|(pane, _)| *pane);
-    assert_eq!(app.shells.len(), 3);
+    assert_eq!(app.ws.shells.len(), 3);
     for (pane, shell) in &owned {
-        assert_eq!(app.shells[shell].owner, Some(*pane));
+        assert!(app.ws.shells.contains_key(shell));
         assert_eq!(
             open_shell_tabs(&app, *pane),
             vec![*shell],
@@ -279,7 +279,7 @@ fn restored_and_preset_terminals_stay_with_their_pane() {
     for pane in [a, b] {
         let tabs = open_shell_tabs(&reopened, pane);
         assert_eq!(tabs.len(), 1, "pane {pane} restores one terminal");
-        assert_eq!(reopened.shells[&tabs[0]].owner, Some(pane));
+        assert!(reopened.ws.shells.contains_key(&tabs[0]));
     }
     assert_ne!(
         open_shell_tabs(&reopened, a),
@@ -295,7 +295,7 @@ fn restored_and_preset_terminals_stay_with_their_pane() {
     for pane in [a, b] {
         let tabs = open_shell_tabs(&app, pane);
         assert_eq!(tabs.len(), 1);
-        assert_eq!(app.shells[&tabs[0]].owner, Some(pane));
+        assert!(app.ws.shells.contains_key(&tabs[0]));
     }
     assert_eq!(app.current_layout_preferences(), saved);
 }
@@ -323,7 +323,7 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     assert_eq!(app.zoomed(), Some(b));
     assert_eq!(app.kind_in(b), before, "the zoomed pane keeps its tab");
     assert_eq!(open_shell_tabs(&app, b), vec![shell_b]);
-    assert_eq!(app.shells[&shell_b].owner, Some(b));
+    assert!(app.ws.shells.contains_key(&shell_b));
 
     app.toggle_zoom();
     render(&mut terminal, &mut app);
@@ -371,12 +371,13 @@ fn every_terminal_tab_belongs_to_the_pane_that_opened_it() {
         b_tabs,
         "pane B is not handed A's terminal"
     );
-    for shell in a_tabs {
-        assert_eq!(app.shells[&shell].owner, Some(a));
+    for &shell in &a_tabs {
+        assert!(app.ws.shells.contains_key(&shell));
         assert!(!b_tabs.contains(&shell));
     }
-    for shell in b_tabs {
-        assert_eq!(app.shells[&shell].owner, Some(b));
+    for &shell in &b_tabs {
+        assert!(app.ws.shells.contains_key(&shell));
+        assert!(!a_tabs.contains(&shell));
     }
 }
 
@@ -409,7 +410,7 @@ fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
     app.handle_key(enter, 20);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let tab = app.shells.get_mut(&id).unwrap();
+        let tab = app.ws.shells.get_mut(&id).unwrap();
         let screen = tab.screen_snapshot();
         if screen.lines.iter().any(|line| {
             let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
@@ -471,7 +472,7 @@ fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
     assert!(app.take_selection_copy().is_none());
     app.handle_key(ctrl_c, 20);
     assert!(!app.confirm_quit);
-    assert_eq!(app.shells[&id].screen_snapshot().scrollback, 0);
+    assert_eq!(app.ws.shells[&id].screen_snapshot().scrollback, 0);
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20);
 
     app.shortcuts.restore_preferences("Ctrl+c = F6\n");
@@ -481,7 +482,7 @@ fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
     app.handle_key(ctrl_c, 20);
     assert!(!app.confirm_quit);
     // PtyTab::write returns the shell to the live viewport before sending input.
-    assert_eq!(app.shells[&id].screen_snapshot().scrollback, 0);
+    assert_eq!(app.ws.shells[&id].screen_snapshot().scrollback, 0);
 }
 
 #[test]
@@ -530,7 +531,7 @@ fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
         app.close_focused_tab();
         assert_eq!(open_shell_tabs(&app, original), expected);
         assert_eq!(app.kind_in(other), Kind::Shell(survivor));
-        assert!(!app.shells.contains_key(&removed));
+        assert!(!app.ws.shells.contains_key(&removed));
     }
 
     let new_shell = open_shared_shell(&mut app);
@@ -552,10 +553,14 @@ fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
     app.handle_paste("echo H12_ROUTED");
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
     let has_output = |id| {
-        app.shells[&id].screen_snapshot().lines.iter().any(|line| {
-            let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
-            text.trim() == "H12_ROUTED"
-        })
+        app.ws.shells[&id]
+            .screen_snapshot()
+            .lines
+            .iter()
+            .any(|line| {
+                let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
+                text.trim() == "H12_ROUTED"
+            })
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while !has_output(survivor) {
@@ -606,7 +611,7 @@ fn shared_selection_and_closed_markers_survive_unrelated_removal() {
     assert!(app.tab_is_open(other, shared));
     app.set_kind(shared);
     app.close_focused_tab();
-    assert!(!app.shells.contains_key(&shared_id));
+    assert!(!app.ws.shells.contains_key(&shared_id));
     assert!(!app
         .win
         .tabs
@@ -640,7 +645,7 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
 
         assert_eq!(app.win.layout.focus(), 0);
         assert!(!app.win.tabs.contains_key(&pane));
-        assert!(!app.shells.contains_key(&owned));
+        assert!(!app.ws.shells.contains_key(&owned));
         assert!(app.shell_scroll_drag.is_none());
         assert!(app.tab_menu.is_none());
         assert!(app.hits.tabs.is_empty());
@@ -651,7 +656,7 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
             assert_eq!(app.kind(), Kind::Shell(survivor));
             vec![survivor]
         };
-        assert_eq!(app.shells.keys().copied().collect::<Vec<_>>(), expected);
+        assert_eq!(app.ws.shells.keys().copied().collect::<Vec<_>>(), expected);
         assert_eq!(open_shell_tabs(&app, 0), expected);
         app.handle_mouse(
             MouseEvent {

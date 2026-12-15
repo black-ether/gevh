@@ -197,7 +197,75 @@ fn stale_mouse_tab_hit_cannot_activate_replacement_tab() {
 }
 
 #[test]
-fn terminal_tabs_reference_shells_and_match_owner_placement() {
+fn every_terminal_tab_resolves_its_own_shell_without_mirroring() {
+    let mut app = App::new();
+    let home = app.win.layout.focus();
+    app.split_focused(crate::bsp::Dir::Horizontal);
+    let other = app.win.layout.focus();
+    let other_shell = app.focused_shell_id();
+    app.win.layout.set_focus(home);
+    let missing_one = app.insert_missing_shell(
+        home,
+        std::path::PathBuf::from("missing-one"),
+        "unavailable".into(),
+    );
+    let missing_two = app.insert_missing_shell(
+        home,
+        std::path::PathBuf::from("missing-two"),
+        "unavailable".into(),
+    );
+    assert_ne!(missing_one, missing_two);
+
+    fn shells_in(app: &App, pane: crate::bsp::PaneId) -> Vec<ShellId> {
+        app.win
+            .tab_strip(pane)
+            .into_iter()
+            .flat_map(|strip| strip.tabs().iter())
+            .filter_map(|tab| match tab.kind() {
+                TabKind::Shell(shell) => Some(shell),
+                _ => None,
+            })
+            .collect()
+    }
+    assert_eq!(shells_in(&app, home), vec![missing_one, missing_two]);
+    assert_eq!(shells_in(&app, other), vec![other_shell]);
+    assert_eq!(
+        app.ws.missing_shell(missing_one).unwrap().path,
+        std::path::PathBuf::from("missing-one")
+    );
+    assert_eq!(
+        app.ws.missing_shell(missing_two).unwrap().path,
+        std::path::PathBuf::from("missing-two")
+    );
+    assert!(app.ws.shells.contains_key(&other_shell));
+
+    for (pane, shell) in [
+        (home, missing_one),
+        (home, missing_two),
+        (other, other_shell),
+    ] {
+        assert_eq!(
+            app.win
+                .tabs
+                .values()
+                .flat_map(|strip| strip.tabs().iter())
+                .filter(|tab| tab.kind() == TabKind::Shell(shell))
+                .count(),
+            1,
+            "shell {shell:?} has one explicit placement"
+        );
+        assert!(app.tab_is_open(pane, pane::Kind::Shell(shell)));
+    }
+
+    // Selecting another pane's private terminal cannot mirror its tab.
+    app.set_kind_in(home, pane::Kind::Shell(other_shell));
+    assert!(!app.tab_is_open(home, pane::Kind::Shell(other_shell)));
+    assert_eq!(shells_in(&app, home), vec![missing_one, missing_two]);
+    assert_eq!(shells_in(&app, other), vec![other_shell]);
+}
+
+#[test]
+fn terminal_tabs_reference_shells_and_occupy_one_strip() {
     let mut app = App::new();
     app.split_focused(crate::bsp::Dir::Horizontal);
     let other = app.win.layout.focus();
@@ -209,7 +277,7 @@ fn terminal_tabs_reference_shells_and_match_owner_placement() {
     assert_eq!(
         app.tab_id_for_kind(home, pane::Kind::Shell(other_shell)),
         None,
-        "an owned terminal is placed only in its owner's strip"
+        "a pane-owned terminal is placed only in the pane that opened it"
     );
     app.win.layout.set_focus(home);
     app.try_open_shell(&crate::shell::executable()).unwrap();
@@ -218,8 +286,22 @@ fn terminal_tabs_reference_shells_and_match_owner_placement() {
         .tab_id_for_kind(home, pane::Kind::Shell(home_shell))
         .unwrap();
     assert_ne!(home_tab, other_tab);
-    assert_eq!(app.shells[&home_shell].owner, Some(home));
-    assert_eq!(app.shells[&other_shell].owner, Some(other));
+    for (pane, shell) in [(home, home_shell), (other, other_shell)] {
+        assert!(!app.ws.is_shared(shell));
+        assert_eq!(
+            app.win
+                .tabs
+                .values()
+                .flat_map(|strip| strip.tabs().iter())
+                .filter(|tab| tab.kind() == TabKind::Shell(shell))
+                .count(),
+            1,
+            "shell {shell:?} is placed in exactly one pane strip"
+        );
+        assert!(app
+            .tab_id_for_kind(pane, pane::Kind::Shell(shell))
+            .is_some());
+    }
     let strip = app.win.tab_strip(home).unwrap();
     assert!(strip
         .tab(home_tab)
@@ -231,10 +313,10 @@ fn terminal_tabs_reference_shells_and_match_owner_placement() {
 
     app.close_focused_tab();
     assert!(!app.win.tab_strip(home).unwrap().contains(home_tab));
-    assert!(!app.shells.contains_key(&home_shell));
+    assert!(!app.ws.shells.contains_key(&home_shell));
     assert!(app.win.tab_strip(other).unwrap().contains(other_tab));
-    assert!(app.shells.contains_key(&other_shell));
-    assert!(!app.shells.get_mut(&other_shell).unwrap().exited());
+    assert!(app.ws.shells.contains_key(&other_shell));
+    assert!(!app.ws.shells.get_mut(&other_shell).unwrap().exited());
 }
 
 #[test]

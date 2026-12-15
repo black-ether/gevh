@@ -1,62 +1,32 @@
+use super::workspace::MissingShell;
 use super::*;
 
-/// A terminal tab whose saved shell could not be started.
-///
-/// The strip tab naming the reserved `ShellId` is the authoritative placement;
-/// `owner` mirrors that placement for persistence and cleanup until L4.1d, in
-/// the same way as [`crate::pty::PtyTab::owner`].
-pub(crate) struct MissingShell {
-    pub(crate) owner: Option<crate::bsp::PaneId>,
-    pub(crate) path: std::path::PathBuf,
-    pub(crate) error: String,
-}
-
 impl App {
-    fn allocate_shell_id(&mut self) -> ShellId {
-        let id = ShellId(self.next_shell_id);
-        self.next_shell_id = self
-            .next_shell_id
-            .checked_add(1)
-            .expect("shell ID exhausted");
-        id
-    }
-
     /// Reserve a terminal identity for a restored layout before any process is
     /// started. The tab that names it is already in the explicit strip.
     pub(super) fn reserve_shell_id(&mut self) -> ShellId {
-        self.allocate_shell_id()
+        self.ws.allocate_shell_id()
     }
 
-    fn record_missing_shell(
-        &mut self,
-        id: ShellId,
+    /// Whether a terminal is placed in a different pane's strip.
+    pub(super) fn shell_placed_elsewhere(
+        &self,
         pane: crate::bsp::PaneId,
-        path: std::path::PathBuf,
-        error: String,
-    ) {
-        self.missing_shells.insert(
-            id,
-            MissingShell {
-                owner: Some(pane),
-                path,
-                error,
-            },
-        );
+        shell_id: ShellId,
+    ) -> bool {
+        self.win.tabs.iter().any(|(&other, strip)| {
+            other != pane
+                && strip
+                    .tabs()
+                    .iter()
+                    .any(|tab| tab.kind() == TabKind::Shell(shell_id))
+        })
     }
 
     fn add_shell_tab(&mut self, pane: crate::bsp::PaneId, shell_id: ShellId) {
-        let owner = self
-            .shells
-            .get(&shell_id)
-            .and_then(|shell| shell.owner)
-            .or_else(|| {
-                self.missing_shells
-                    .get(&shell_id)
-                    .and_then(|shell| shell.owner)
-            });
         debug_assert!(
-            owner.is_none_or(|owner| owner == pane),
-            "an owned terminal tab may only be placed in its owner's strip"
+            self.ws.is_shared(shell_id) || !self.shell_placed_elsewhere(pane, shell_id),
+            "a terminal tab belongs to one pane's strip unless explicitly shared"
         );
         self.ensure_strip(pane);
         if self.win.tab_strip(pane).is_some_and(|strip| {
@@ -82,8 +52,8 @@ impl App {
         path: std::path::PathBuf,
         error: String,
     ) -> ShellId {
-        let id = self.allocate_shell_id();
-        self.record_missing_shell(id, pane, path, error);
+        let id = self.ws.allocate_shell_id();
+        self.ws.record_missing_shell(id, path, error);
         self.add_shell_tab(pane, id);
         id
     }
@@ -100,8 +70,7 @@ impl App {
         }) {
             return;
         }
-        self.shells.remove(&shell_id);
-        self.missing_shells.remove(&shell_id);
+        self.ws.remove_terminal(shell_id);
         self.win.pending_shells.remove(&shell_id);
         let mut removed = Vec::new();
         for strip in self.win.tabs.values_mut() {
@@ -140,26 +109,26 @@ impl App {
 
     /// Adds a shell to the workspace and binds it to the pane that asked for it.
     ///
-    /// Ownership is an argument rather than something each caller remembers to set: a shell with
-    /// no owner is visible in every pane, which is exactly the implicit sharing this signature
-    /// rules out.
+    /// The pane is a placement argument rather than a mirrored owner field: the
+    /// shell gets one explicit `TabKind::Shell` tab in that pane's strip and
+    /// nowhere else, so sharing cannot happen implicitly.
     pub(super) fn insert_shell(
         &mut self,
-        mut tab: crate::pty::PtyTab,
-        owner: crate::bsp::PaneId,
+        tab: crate::pty::PtyTab,
+        pane: crate::bsp::PaneId,
     ) -> ShellId {
-        tab.owner = Some(owner);
         let id = self.allocate_shell(tab);
-        self.add_shell_tab(owner, id);
+        self.add_shell_tab(pane, id);
         id
     }
 
-    /// Adds a shell with no pane owner. That is the explicit-attachment model — deliberately not
+    /// Adds an explicitly shared shell and places its tab in every current
+    /// pane strip. That is the explicit-attachment model — deliberately not
     /// reachable from any user action today — so only tests build one.
     #[cfg(test)]
-    pub(super) fn insert_detached_shell(&mut self, mut tab: crate::pty::PtyTab) -> ShellId {
-        tab.owner = None;
+    pub(super) fn insert_detached_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
         let id = self.allocate_shell(tab);
+        self.ws.mark_shared_shell(id);
         let panes: Vec<crate::bsp::PaneId> = self
             .win
             .layout
@@ -174,8 +143,8 @@ impl App {
     }
 
     fn allocate_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
-        let id = self.allocate_shell_id();
-        self.shells.insert(id, tab);
+        let id = self.ws.allocate_shell_id();
+        self.ws.insert_shell_process(id, tab);
         id
     }
 
@@ -184,7 +153,7 @@ impl App {
         let pane::Kind::Shell(shell_id) = self.kind() else {
             panic!("expected a shell in the focused pane");
         };
-        assert!(self.shells.contains_key(&shell_id));
+        assert!(self.ws.shells.contains_key(&shell_id));
         shell_id
     }
 
@@ -203,10 +172,11 @@ impl App {
         Ok(())
     }
 
-    /// The terminals this pane owns, in strip order.
+    /// The pane's own terminals, in strip order.
     ///
-    /// Detached shells are excluded on purpose: they are visible everywhere but belong nowhere, so
-    /// they are neither restored, reused nor counted among the pane's tabs.
+    /// Explicitly shared shells are excluded on purpose: they are visible
+    /// wherever their tabs were placed but belong nowhere, so they are neither
+    /// restored, reused nor counted among the pane's tabs.
     #[cfg(test)]
     pub(super) fn pane_terminals(&self, id: crate::bsp::PaneId) -> Vec<ShellId> {
         self.win
@@ -214,7 +184,11 @@ impl App {
             .into_iter()
             .flat_map(|strip| strip.tabs().iter())
             .filter_map(|tab| match tab.kind() {
-                TabKind::Shell(shell) if self.terminal_owner(shell) == Some(Some(id)) => {
+                TabKind::Shell(shell)
+                    if !self.ws.is_shared(shell)
+                        && (self.ws.shells.contains_key(&shell)
+                            || self.ws.missing_shells.contains_key(&shell)) =>
+                {
                     Some(shell)
                 }
                 _ => None,
@@ -222,22 +196,18 @@ impl App {
             .collect()
     }
 
-    /// The pane a terminal tab belongs to, or `None` when the tab does not exist. The inner
-    /// `Option` is the detached case, where the tab belongs to no pane.
-    #[cfg(test)]
-    pub(super) fn terminal_owner(&self, id: ShellId) -> Option<Option<crate::bsp::PaneId>> {
-        self.shells
-            .get(&id)
-            .map(|tab| tab.owner)
-            .or_else(|| self.missing_shells.get(&id).map(|shell| shell.owner))
-    }
-
     /// The shell a terminal tab runs, live or failed.
     pub(super) fn terminal_shell(&self, id: ShellId) -> Option<std::path::PathBuf> {
-        self.shells
+        self.ws
+            .shells
             .get(&id)
             .map(|tab| tab.shell_path().to_path_buf())
-            .or_else(|| self.missing_shells.get(&id).map(|shell| shell.path.clone()))
+            .or_else(|| {
+                self.ws
+                    .missing_shells
+                    .get(&id)
+                    .map(|shell| shell.path.clone())
+            })
             .or_else(|| {
                 self.win
                     .pending_shells
@@ -248,9 +218,10 @@ impl App {
 
     /// The label a terminal tab shows in the strip.
     pub(crate) fn terminal_title(&self, id: ShellId) -> Option<String> {
-        match self.shells.get(&id) {
+        match self.ws.shells.get(&id) {
             Some(tab) => Some(tab.title().to_owned()),
             None => self
+                .ws
                 .missing_shells
                 .get(&id)
                 .map(|shell| format!("{} unavailable", crate::shell::label(&shell.path)))
@@ -265,7 +236,13 @@ impl App {
 
     /// Why a terminal tab has no running shell, if it failed to start.
     pub(crate) fn missing_shell(&self, id: ShellId) -> Option<&MissingShell> {
-        self.missing_shells.get(&id)
+        self.ws.missing_shell(id)
+    }
+
+    /// Whether any PTY-backed terminal is open in the workspace (interactive
+    /// loop polling cadence).
+    pub fn has_terminals(&self) -> bool {
+        !self.ws.shells.is_empty()
     }
 
     /// Drop pending terminal tabs whose reserved shells were never started
@@ -310,22 +287,20 @@ impl App {
             for tab in strip.tabs() {
                 if let TabKind::Shell(shell) = tab.kind() {
                     if let Some(path) = pending.get(&shell) {
-                        tasks.push((pane, shell, path.clone()));
+                        tasks.push((shell, path.clone()));
                     }
                 }
             }
         }
-        for (pane, shell_id, path) in tasks {
+        for (shell_id, path) in tasks {
             let path = path.unwrap_or_else(crate::shell::executable);
             match self.spawn_shell(&path) {
-                Ok(mut tab) => {
-                    tab.owner = Some(pane);
-                    self.shells.insert(shell_id, tab);
-                }
+                Ok(tab) => self.ws.insert_shell_process(shell_id, tab),
                 // Report the failure in the tab itself: opening some other shell would make
                 // the saved layout a lie.
                 Err(error) => {
-                    self.record_missing_shell(shell_id, pane, path, error.to_string());
+                    self.ws
+                        .record_missing_shell(shell_id, path, error.to_string());
                 }
             }
         }
@@ -333,7 +308,7 @@ impl App {
 
     pub(super) fn send_terminal_key(&mut self, key: KeyEvent) {
         if let pane::Kind::Shell(shell_id) = self.kind() {
-            if let Some(tab) = self.shells.get_mut(&shell_id) {
+            if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
                 tab.key(key);
             }
         }

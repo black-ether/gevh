@@ -204,7 +204,7 @@ impl App {
 
     /// Build the legacy default strip for a pane that did not get one
     /// explicitly: primary Session tab, Detail, Answer, System, plus explicit
-    /// tabs for shared (ownerless) shells, with Detail active.
+    /// tabs for explicitly shared shells, with Detail active.
     pub(super) fn add_default_strip(&mut self, pane: crate::bsp::PaneId) -> TabId {
         let session = self.ws.current_id();
         let view = self.allocate_session_view(session);
@@ -218,11 +218,7 @@ impl App {
         let system_id = self.win.allocate_tab_id();
         strip.push(Tab::new(system_id, TabKind::System));
         strip.activate(detail_id);
-        let shared: Vec<ShellId> = self
-            .shells
-            .iter()
-            .filter_map(|(&shell, tab)| tab.owner.is_none().then_some(shell))
-            .collect();
+        let shared: Vec<ShellId> = self.ws.shared_shells().collect();
         for shell in shared {
             let id = self.win.allocate_tab_id();
             insert_tab_canonical(&mut strip, Tab::new(id, TabKind::Shell(shell)));
@@ -366,9 +362,10 @@ impl App {
                 (Tab::new(id, TabKind::System), id)
             }
             pane::Kind::Shell(shell)
-                if self.shells.contains_key(&shell)
-                    || self.missing_shells.contains_key(&shell)
-                    || self.win.pending_shells.contains_key(&shell) =>
+                if (self.ws.shells.contains_key(&shell)
+                    || self.ws.missing_shells.contains_key(&shell)
+                    || self.win.pending_shells.contains_key(&shell))
+                    && (self.ws.is_shared(shell) || !self.shell_placed_elsewhere(pane, shell)) =>
             {
                 let id = self.win.allocate_tab_id();
                 (Tab::new(id, TabKind::Shell(shell)), id)

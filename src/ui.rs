@@ -1736,7 +1736,7 @@ fn draw_pane(
                         .bodies
                         .iter()
                         .any(|&(pane, k, _)| pane != id && k == kind));
-            if let Some(tab) = app.shells.get_mut(&shell_id) {
+            if let Some(tab) = app.ws.shells.get_mut(&shell_id) {
                 if let Some((track, thumb, max_scroll)) =
                     draw_pty_tab(f, tab, body, term_bg, focused, resize, palette)
                 {
@@ -1773,7 +1773,7 @@ fn draw_pane(
     }
     if !kind_is_wall
         && !content.is_empty()
-        && !matches!(kind, Kind::Shell(shell) if !app.shells.contains_key(&shell))
+        && !matches!(kind, Kind::Shell(shell) if !app.ws.shells.contains_key(&shell))
     {
         let gutter = hits
             .detail_scrollbars

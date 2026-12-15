@@ -271,8 +271,8 @@ impl App {
     /// Every persisted tab of a pane in strip order, with the position of the
     /// pane's active tab in that written list.
     ///
-    /// Only owned terminal tabs are serialized: an ownerless shared shell is a
-    /// runtime attachment and never persisted. A pane in a degenerate state
+    /// Only pane-owned terminal tabs are serialized: an explicitly shared shell
+    /// is a runtime attachment and never persisted. A pane in a degenerate state
     /// without a written tab still names a fallback so the line stays readable.
     fn serialized_strip(&self, id: crate::bsp::PaneId) -> (Vec<TabSlot>, usize) {
         let mut slots = Vec::new();
@@ -295,14 +295,9 @@ impl App {
                     TabKind::Answer => Some(TabSlot::Named(pane::Kind::Answer)),
                     TabKind::System => Some(TabSlot::Named(pane::Kind::System)),
                     TabKind::Shell(shell) => {
-                        let owned = self
-                            .shells
-                            .get(&shell)
-                            .is_some_and(|term| term.owner == Some(id))
-                            || self
-                                .missing_shells
-                                .get(&shell)
-                                .is_some_and(|term| term.owner == Some(id));
+                        let owned = !self.ws.is_shared(shell)
+                            && (self.ws.shells.contains_key(&shell)
+                                || self.ws.missing_shells.contains_key(&shell));
                         let pending = self.win.pending_shells.contains_key(&shell);
                         if owned || pending {
                             Some(TabSlot::Terminal(self.terminal_shell(shell)))
@@ -434,13 +429,10 @@ impl App {
             strip.activate(active);
             self.win.tabs.insert(id, strip);
         }
-        // An ownerless shell is a runtime attachment displayed in every pane; add
-        // an explicit tab for it wherever the new strips do not already name it.
-        let shared: Vec<ShellId> = self
-            .shells
-            .iter()
-            .filter_map(|(&shell, tab)| tab.owner.is_none().then_some(shell))
-            .collect();
+        // An explicitly attached shell is a runtime attachment displayed in every
+        // pane; add an explicit tab for it wherever the new strips do not already
+        // name it.
+        let shared: Vec<ShellId> = self.ws.shared_shells().collect();
         if !shared.is_empty() {
             let mut panes: Vec<crate::bsp::PaneId> = self.win.tabs.keys().copied().collect();
             panes.sort_unstable();
@@ -472,19 +464,19 @@ impl App {
 
     fn replace_layout(&mut self, layout: crate::bsp::Layout) {
         // A replacement creates new panes, even when their numeric IDs match the old ones.
-        // Shared shells remain available; the new strips reference them explicitly.
+        // Explicitly shared shells remain available; the new strips reference them explicitly.
         self.win.layout = layout;
         self.win.tabs.clear();
         self.win.details.clear();
         self.win.answers.clear();
-        self.shells.retain(|_, shell| shell.owner.is_none());
+        self.ws.retain_shared_shells();
         // Session views belong to the replaced layout's tabs, so none of them outlives it.
         for id in self.win.views.ids().collect::<Vec<_>>() {
             self.win.views.remove(id);
         }
         self.win.session_focus = None;
         // A failed tab belongs to the layout that asked for it.
-        self.missing_shells.clear();
+        self.ws.missing_shells.clear();
         self.invalidate_pane_geometry();
     }
 

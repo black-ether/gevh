@@ -121,6 +121,32 @@ fn closing_every_session_view_keeps_the_session_record() {
 }
 
 #[test]
+fn workspace_owns_terminals_without_window_identities() {
+    let mut workspace = Workspace::new();
+    let first = workspace.allocate_shell_id();
+    workspace.record_missing_shell(
+        first,
+        std::path::PathBuf::from("missing-one"),
+        "unavailable".into(),
+    );
+    let second = workspace.allocate_shell_id();
+    assert_eq!(first, ShellId(0));
+    assert_eq!(second, ShellId(1));
+    assert_eq!(
+        workspace.missing_shell(first).unwrap().path,
+        std::path::PathBuf::from("missing-one")
+    );
+    assert!(workspace.missing_shell(second).is_none());
+    workspace.remove_terminal(first);
+    assert!(workspace.missing_shell(first).is_none());
+    assert_eq!(
+        workspace.allocate_shell_id(),
+        ShellId(2),
+        "ShellId allocation is monotonic and never reused"
+    );
+}
+
+#[test]
 fn session_identity_is_independent_of_view_and_shell_identity() {
     let mut app = App::new();
     let session = app.current_session_id();

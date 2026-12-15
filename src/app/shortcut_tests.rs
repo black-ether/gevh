@@ -38,7 +38,7 @@ fn splitting_opens_one_real_shell_tab_in_the_new_pane() {
 
     app.set_kind(pane::Kind::Detail);
     app.close_focused_pane();
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
 }
 
 #[test]

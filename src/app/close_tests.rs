@@ -59,7 +59,7 @@ fn custom_shell_keeps_invalid_input_and_opens_a_corrected_path() {
     let prompt = app.custom_shell.as_ref().unwrap();
     assert_eq!(prompt.input.text, ['.']);
     assert!(prompt.error.is_some());
-    assert!(app.shells.is_empty());
+    assert!(app.ws.shells.is_empty());
 
     #[cfg(windows)]
     let shell = std::path::PathBuf::from(std::env::var_os("ComSpec").unwrap());
@@ -71,7 +71,10 @@ fn custom_shell_keeps_invalid_input_and_opens_a_corrected_path() {
     assert!(app.custom_shell.is_none());
     let shell_id = app.focused_shell_id();
     assert_eq!(app.win.layout.focus(), owner);
-    assert_eq!(app.shells[&shell_id].title(), crate::shell::label(&shell));
+    assert_eq!(
+        app.ws.shells[&shell_id].title(),
+        crate::shell::label(&shell)
+    );
 }
 
 #[cfg(windows)]
@@ -120,7 +123,7 @@ fn shell_dropdown_opens_command_prompt_in_the_menu_pane() {
     );
     let shell_id = app.focused_shell_id();
     assert_eq!(app.win.layout.focus(), owner);
-    assert!(app.shells[&shell_id].title().eq_ignore_ascii_case("cmd"));
+    assert!(app.ws.shells[&shell_id].title().eq_ignore_ascii_case("cmd"));
     assert!(app.tab_menu.is_none());
     assert!(app.shell_menu.is_none());
 }

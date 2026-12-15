@@ -786,7 +786,7 @@ fn demo_emoji_zoom_keeps_shell_grid_and_fits_each_glyph() {
     app.split_focused(crate::Dir::Horizontal);
     render(&mut app, 120, 24);
     let dimensions = |app: &App| {
-        let screen = app.shells.values().next().unwrap().screen_snapshot();
+        let screen = app.ws.shells.values().next().unwrap().screen_snapshot();
         (screen.lines.len(), screen.lines[0].len())
     };
     let initial = dimensions(&app);

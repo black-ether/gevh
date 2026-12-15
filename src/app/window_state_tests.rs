@@ -62,6 +62,36 @@ fn window_allocates_unique_monotonic_tab_ids_and_never_reuses_them() {
 }
 
 #[test]
+fn window_state_replacement_leaves_terminals_and_next_shell_ids_in_the_workspace() {
+    let mut app = App::new();
+    app.split_focused(crate::bsp::Dir::Horizontal);
+    let shell = app.focused_shell_id();
+    assert_eq!(app.ws.shells.len(), 1);
+
+    app.win = WindowState::new();
+    app.sync_session_views();
+
+    assert!(
+        app.ws.shells.contains_key(&shell),
+        "the terminal process belongs to the workspace, not the window"
+    );
+    assert!(!app.ws.shells.get_mut(&shell).unwrap().exited());
+    assert!(
+        app.win.tabs.values().all(|strip| strip
+            .tabs()
+            .iter()
+            .all(|tab| tab.kind() != TabKind::Shell(shell))),
+        "a fresh window receives no implicit terminal placement"
+    );
+    let fresh = app.insert_missing_shell(
+        0,
+        std::path::PathBuf::from("missing-after-window-reset"),
+        "unavailable".into(),
+    );
+    assert!(fresh > shell, "ShellIds keep increasing across windows");
+}
+
+#[test]
 fn window_state_reset_leaves_a_live_reader_owned_by_the_record() {
     use std::time::Duration;
 

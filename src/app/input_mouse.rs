@@ -166,7 +166,8 @@ impl App {
     fn send_mouse(&mut self, shell: ShellId, rect: Rect, m: MouseEvent) -> bool {
         let x = m.column.saturating_sub(rect.x).min(rect.width - 1);
         let y = m.row.saturating_sub(rect.y).min(rect.height - 1);
-        self.shells
+        self.ws
+            .shells
             .get_mut(&shell)
             .is_some_and(|tab| tab.mouse(m.kind, m.modifiers, x, y))
     }
@@ -512,7 +513,7 @@ impl App {
                         m.row - bar.thumb.y
                     } else {
                         let offset = bar.thumb.height / 2;
-                        if let Some(tab) = self.shells.get_mut(&shell_id) {
+                        if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
                             tab.scroll_to(bar.max_scroll - bar.scroll_at(m.row, offset));
                         }
                         offset
@@ -684,7 +685,7 @@ impl App {
                     // Content wheels are resolved inside PtyTab. Only the
                     // scrollbar gutter can reach this branch.
                     pane::Kind::Shell(shell) => {
-                        if let Some(tab) = self.shells.get_mut(&shell) {
+                        if let Some(tab) = self.ws.shells.get_mut(&shell) {
                             tab.history_wheel(m.kind);
                         }
                     }
@@ -711,7 +712,7 @@ impl App {
                         .iter()
                         .find(|(shell, bar)| *shell == shell_id && bar.pane == pane)
                     {
-                        if let Some(tab) = self.shells.get_mut(&shell_id) {
+                        if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
                             let scroll =
                                 bar.scroll_at(m.row, grab_offset.min(bar.thumb.height - 1));
                             tab.scroll_to(bar.max_scroll - scroll);

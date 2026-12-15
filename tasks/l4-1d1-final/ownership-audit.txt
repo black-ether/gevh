@@ -1,0 +1,83 @@
+L4.1d.1 workspace terminal ownership audit (2026-12-15)
+
+Removed owner fields (no matches under src/tests):
+  PtyTab.owner, MissingShell.owner, .owner field access
+  (none)
+
+Workspace terminal resources (src/app/workspace.rs):
+55:pub(crate) struct MissingShell {
+67:    pub(crate) shells: BTreeMap<ShellId, PtyTab>,
+69:    pub(crate) missing_shells: BTreeMap<ShellId, MissingShell>,
+74:    next_shell_id: u64,
+84:    pub(crate) fn allocate_shell_id(&mut self) -> ShellId {
+85:        let id = ShellId(self.next_shell_id);
+86:        self.next_shell_id = self
+87:            .next_shell_id
+94:    pub(crate) fn insert_shell_process(&mut self, id: ShellId, tab: PtyTab) {
+100:    pub(crate) fn record_missing_shell(&mut self, id: ShellId, path: PathBuf, error: String) {
+104:    pub(crate) fn missing_shell(&self, id: ShellId) -> Option<&MissingShell> {
+111:    pub(crate) fn mark_shared_shell(&mut self, id: ShellId) {
+115:    pub(crate) fn is_shared(&self, id: ShellId) -> bool {
+120:    pub(crate) fn shared_shells(&self) -> impl Iterator<Item = ShellId> + '_ {
+126:    pub(crate) fn retain_shared_shells(&mut self) {
+135:    pub(crate) fn remove_terminal(&mut self, id: ShellId) {
+
+Window-local identities in workspace.rs (PaneId/TabId/SessionViewId mentions):
+  (none)
+
+Explicit strip placement authority and mirror refusal:
+src/app/panes.rs:114:                    TabKind::Shell(shell) => Some(shell),
+src/app/panes.rs:121:                    TabKind::Shell(shell) => Some(shell),
+src/app/panes.rs:142:                let owned = pane_shells.contains(&shell_id) && !self.ws.is_shared(shell_id);
+src/app/terminals.rs:12:    pub(super) fn shell_placed_elsewhere(
+src/app/terminals.rs:22:                    .any(|tab| tab.kind() == TabKind::Shell(shell_id))
+src/app/terminals.rs:26:    fn add_shell_tab(&mut self, pane: crate::bsp::PaneId, shell_id: ShellId) {
+src/app/terminals.rs:28:            self.ws.is_shared(shell_id) || !self.shell_placed_elsewhere(pane, shell_id),
+src/app/terminals.rs:36:                .any(|tab| tab.kind() == TabKind::Shell(shell_id))
+src/app/terminals.rs:41:        let tab = Tab::new(id, TabKind::Shell(shell_id));
+src/app/terminals.rs:62:        let shell_kind = TabKind::Shell(shell_id);
+src/app/terminals.rs:113:    /// shell gets one explicit `TabKind::Shell` tab in that pane's strip and
+src/app/terminals.rs:187:                TabKind::Shell(shell)
+src/app/terminals.rs:188:                    if !self.ws.is_shared(shell)
+src/app/terminals.rs:258:                |tab| !matches!(tab.kind(), TabKind::Shell(shell) if pending.contains(&shell)),
+src/app/terminals.rs:288:                if let TabKind::Shell(shell) = tab.kind() {
+src/app/persist.rs:297:                    TabKind::Shell(shell) => {
+src/app/persist.rs:298:                        let owned = !self.ws.is_shared(shell)
+src/app/persist.rs:420:                        Tab::new(tab_id, TabKind::Shell(shell))
+src/app/persist.rs:445:                            .any(|tab| tab.kind() == TabKind::Shell(shell))
+src/app/persist.rs:453:                            Tab::new(tab_id, TabKind::Shell(shell)),
+src/app/tabs.rs:9:        TabKind::Shell(_) => 4,
+src/app/tabs.rs:35:        TabKind::Shell(shell) => {
+src/app/tabs.rs:37:                matches!(existing.kind(), TabKind::Shell(existing_shell) if existing_shell > shell)
+src/app/tabs.rs:44:                    .rposition(|existing| matches!(existing.kind(), TabKind::Shell(_)))
+src/app/tabs.rs:145:                .any(|tab| tab.kind() == TabKind::Shell(shell));
+src/app/tabs.rs:224:            insert_tab_canonical(&mut strip, Tab::new(id, TabKind::Shell(shell)));
+src/app/tabs.rs:332:                let _ = self.open_tab_for_kind(id, kind);
+src/app/tabs.rs:338:    fn open_tab_for_kind(&mut self, pane: crate::bsp::PaneId, kind: pane::Kind) -> Option<TabId> {
+src/app/tabs.rs:368:                    && (self.ws.is_shared(shell) || !self.shell_placed_elsewhere(pane, shell)) =>
+src/app/tabs.rs:371:                (Tab::new(id, TabKind::Shell(shell)), id)
+src/app/tabs.rs:451:        let tab = existing.or_else(|| self.open_tab_for_kind(id, kind));
+src/app/tabs.rs:506:        if let TabKind::Shell(shell_id) = removed.kind() {
+
+Window-local restore plan:
+src/app/window.rs:16://!   references are the only placement; `pending_shells` only remembers the
+src/app/window.rs:55:    pub(super) pending_shells: HashMap<ShellId, Option<std::path::PathBuf>>,
+src/app/window.rs:75:            pending_shells: HashMap::new(),
+src/app/persist.rs:301:                        let pending = self.win.pending_shells.contains_key(&shell);
+src/app/persist.rs:418:                        self.win.pending_shells.insert(shell, path);
+src/app/terminals.rs:74:        self.win.pending_shells.remove(&shell_id);
+src/app/terminals.rs:213:                    .pending_shells
+src/app/terminals.rs:229:                    self.win.pending_shells.get(&id).map(|path| {
+src/app/terminals.rs:251:        if self.win.pending_shells.is_empty() {
+src/app/terminals.rs:254:        let pending: Vec<ShellId> = self.win.pending_shells.keys().copied().collect();
+src/app/terminals.rs:273:        if self.win.pending_shells.is_empty() {
+src/app/terminals.rs:276:        let pending = std::mem::take(&mut self.win.pending_shells);
+src/app/panes.rs:175:        self.win.pending_shells.clear();
+src/app/tabs.rs:367:                    || self.win.pending_shells.contains_key(&shell))
+
+Focused tests added:
+  app::workspace_tests::workspace_owns_terminals_without_window_identities
+  app::window_state_tests::window_state_replacement_leaves_terminals_and_next_shell_ids_in_the_workspace
+  app::tab_strip_tests::every_terminal_tab_resolves_its_own_shell_without_mirroring
+  app::tab_strip_tests::terminal_tabs_reference_shells_and_occupy_one_strip (renamed from ...match_owner_placement)
+  app::layout_tests::restored_terminal_tabs_reserve_unique_shell_ids_before_spawning
