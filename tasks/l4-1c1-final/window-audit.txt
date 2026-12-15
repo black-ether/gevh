@@ -1,0 +1,17 @@
+WindowState session-resource audit (expect empty):
+13://!   projection; those belong to `Workspace`'s `SessionRecord`.
+--- WindowState fields ---
+31:    pub(crate) layout: crate::bsp::Layout,
+33:    pub(crate) kinds: HashMap<crate::bsp::PaneId, pane::Kind>,
+36:    pub(crate) session_tabs: HashMap<crate::bsp::PaneId, Vec<usize>>,
+38:    pub(crate) closed_tabs: HashSet<(crate::bsp::PaneId, pane::Kind)>,
+40:    pub(crate) zoom: Option<crate::bsp::PaneId>,
+42:    pub(crate) views: Views,
+45:    pub(crate) view_ids: HashMap<(crate::bsp::PaneId, Option<usize>), SessionViewId>,
+47:    pub(crate) session_focus: Option<SessionViewId>,
+49:    pub(crate) details: HashMap<crate::bsp::PaneId, DetailView>,
+51:    pub(crate) answers: HashMap<crate::bsp::PaneId, TextViewport>,
+53:    pub(super) pending_shells: HashMap<crate::bsp::PaneId, PendingTabs>,
+55:    pub(crate) window_rows: u16,
+57:    pub(crate) ascii_playback: bool,
+59:    pub(crate) reveal_rate: u32,
