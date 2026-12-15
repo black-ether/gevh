@@ -41,10 +41,10 @@ Needs Rust ≥ 1.88 (`ratatui 0.30.2` sets `rust-version = 1.88.0`). Pins are co
 | `Ctrl-G` | show the Session in the focused pane |
 | `F12` | open Settings |
 | `Ctrl-R` | open a new PTY tab using the shell that launched gevh |
-| `Alt+W` | close the active tab in the focused pane |
-| Right-click a tab | open its type dropdown, then click a type or press 1–5 |
+| `Alt+W` | close the active tab in the focused pane (a Terminal tab terminates its process) |
+| Right-click a tab | open its type dropdown, then click a type or press 1–5; `d` detaches the pane's active terminal, `t` lists detached terminals |
 | Shift-click `+` | restore hidden tabs in that pane |
-| `Ctrl-W` | close the focused pane or open the quit prompt if it is the last pane |
+| `Ctrl-W` | close the focused pane (its terminals detach) or open the quit prompt if it is the last pane |
 | `Ctrl-←` / `Ctrl-→` | previous / next terminal tab |
 | `Ctrl+Alt+Arrow` | move focus to the neighboring pane |
 | `←` / `→` and `k` / `j` | select brick (up/down move by Session row, left/right by arrival order) |
@@ -227,6 +227,19 @@ right of **Shell** to choose a detected shell. You can also press Right to open 
 then use Up/Down and Enter. Choosing a shell opens a fresh tab and switches the pane to it.
 Choose **Custom…** to type or paste the path to an executable, such as your Python interpreter.
 Press Enter to open it or Esc to cancel.
+
+Detaching a terminal removes its tab without stopping its process. Right-click a tab and press
+`d` (or click **d Detach**) to detach the pane's active terminal. The same menu's **t Detached (N)**
+submenu lists detached terminals by identity, title and status; press Enter or click a row to
+attach one in the focused pane, and press `x`, Delete or Backspace (or click the row's `×`) to
+terminate or dismiss it. Closing a Terminal tab terminates its process, while closing a panel or
+applying a layout or preset detaches displaced terminals. Attaching reuses the original `ShellId`,
+process, emulator state and scrollback. Detached terminals keep processing output at their last
+effective dimensions and continue managed-session monitoring; the top bar shows `· N detached`
+while they exist, the quit prompt counts detached running terminals, and exited output stays
+until dismissed. Exiting gevh terminates every workspace-owned process. Saved terminal slots
+still reopen fresh shells; detached processes are never persisted.
+
 See [terminal input and Windows acceptance](docs/TERMINAL.md). The wheel sends one report per event to a mouse-enabled child. With alternate screen and explicit alternate scroll it sends one cursor key. Otherwise the wheel scrolls host history by three lines. Drag the right scrollbar to review history. Paste is bracketed when the child requests it. Each tab
 keeps up to 2,000 lines of scrollback and returns to the live view when you type.
 
@@ -510,7 +523,7 @@ one-cell/two-cell split above predicts:
 This prototype keeps synthetic session events in memory; appearance, shortcuts, and layout preferences
 are saved to disk. A saved layout carries the split tree and ratios, the focused pane and, for every
 pane, its whole tab strip: order, duplicates, the active tab and the default tabs you closed. Terminal
-tabs come back as fresh shells in the same positions. The PTY driver and CPU
+tabs come back as fresh shells in the same positions; detached processes are never persisted. The PTY driver and CPU
 measurement scripts live in `tools/`.
 
 ## Selecting pane text

@@ -1,0 +1,3 @@
+1616384 target/release/bench.exe
+2686464 target/release/gevh.exe
+501760 target/release/inspect.exe

@@ -62,6 +62,8 @@ impl App {
         if let (Some((id, _)), Some((_, kind))) =
             (self.tab_menu.take(), self.tab_types().get(index))
         {
+            self.shell_menu = None;
+            self.detached_menu = None;
             self.win.layout.set_focus(id);
             if let Some(kind) = kind {
                 self.set_kind_in(id, *kind);
@@ -361,11 +363,11 @@ impl App {
                 let id = self.win.allocate_tab_id();
                 (Tab::new(id, TabKind::System), id)
             }
+            // Private (and detached) terminals are only placed by their own
+            // creation or the explicit recovery attach path; the test-only
+            // shared attachment may add a tab in another pane.
             pane::Kind::Shell(shell)
-                if (self.ws.shells.contains_key(&shell)
-                    || self.ws.missing_shells.contains_key(&shell)
-                    || self.win.pending_shells.contains_key(&shell))
-                    && (self.ws.is_shared(shell) || !self.shell_placed_elsewhere(pane, shell)) =>
+                if self.ws.is_shared(shell) && self.ws.shells.contains_key(&shell) =>
             {
                 let id = self.win.allocate_tab_id();
                 (Tab::new(id, TabKind::Shell(shell)), id)
@@ -465,7 +467,7 @@ impl App {
     }
 
     /// Remove one tab from its strip and drop everything that lived with it.
-    fn remove_tab(&mut self, pane: crate::bsp::PaneId, tab: TabId) -> Option<Tab> {
+    pub(super) fn remove_tab(&mut self, pane: crate::bsp::PaneId, tab: TabId) -> Option<Tab> {
         let removed = self.win.tab_strip_mut(pane)?.remove(tab)?;
         if let TabKind::Session(view) = removed.kind() {
             self.win.views.remove(view);
@@ -510,6 +512,8 @@ impl App {
             {
                 self.shell_scroll_drag = None;
             }
+            // Closing a Terminal tab terminates its process; an explicitly
+            // shared shell stays while another pane still selects it.
             self.remove_unused_shell(shell_id);
         }
         // Every other view keeps its state; the closed tab's view is gone.

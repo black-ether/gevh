@@ -1,0 +1,16 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 9 tests
+test app::detached_tests::application_exit_terminates_detached_processes ... ok
+test app::detached_tests::tab_menu_lists_detached_terminals_and_attaches_and_dismisses ... ok
+test app::detached_tests::invalid_layouts_leave_attached_and_detached_resources_unchanged ... ok
+test app::detached_tests::panel_closure_detaches_every_terminal_in_the_panel ... ok
+test app::detached_tests::process_and_output_survive_detachment_and_reattachment_recovers_the_terminal ... ok
+test app::detached_tests::tab_menu_mouse_paths_attach_and_dismiss_detached_terminals ... ok
+test app::detached_tests::explicit_termination_removes_only_the_target_terminal ... ok
+test app::detached_tests::layout_replacement_detaches_old_processes_and_spawns_fresh_slots ... ok
+test app::detached_tests::exited_output_is_retained_until_dismissed_and_reported_in_status_and_quit ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 320 filtered out; finished in 6.02s
+

@@ -239,6 +239,7 @@ impl App {
                 self.layout_menu = None;
                 self.tab_menu = None;
                 self.shell_menu = None;
+                self.detached_menu = None;
                 self.playback_control(action);
                 return;
             }
@@ -257,6 +258,7 @@ impl App {
                 self.layout_menu = None;
                 self.tab_menu = None;
                 self.shell_menu = None;
+                self.detached_menu = None;
                 return;
             }
         }
@@ -290,6 +292,7 @@ impl App {
             };
             self.tab_menu = None;
             self.shell_menu = None;
+            self.detached_menu = None;
             return;
         }
         if self.layout_menu.is_some() {
@@ -322,6 +325,41 @@ impl App {
         }
         if self.tab_menu.is_some() {
             let point = (m.column, m.row).into();
+            if let Some((popup, first)) = self
+                .hits
+                .detached_menu
+                .filter(|(area, _)| area.contains(point))
+            {
+                let count = self.detached_terminals().len();
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        if let Some(menu) = &mut self.detached_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(menu) = &mut self.detached_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if m.row > popup.y
+                            && m.row < popup.bottom() - 1
+                            && m.column > popup.x
+                            && m.column < popup.right() - 1 =>
+                    {
+                        let index = first + usize::from(m.row - popup.y - 1);
+                        let terminate = m.column == popup.right().saturating_sub(2);
+                        self.choose_detached(index, terminate);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if self.detached_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
+                return;
+            }
+            self.detached_menu = None;
             if let Some((popup, first)) = self
                 .hits
                 .shell_menu
@@ -370,13 +408,20 @@ impl App {
             {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) {
                     let row = usize::from(m.row - area.y);
-                    if row > 0 && row <= self.tab_types().len() {
+                    let types = self.tab_types().len();
+                    if row > 0 && row <= types {
                         self.choose_tab_type(row - 1);
+                    } else if row == types + 1 {
+                        self.detach_from_tab_menu();
+                    } else if row == types + 2 {
+                        self.open_detached_menu();
                     }
                 }
                 return;
             }
             self.tab_menu = None;
+            self.shell_menu = None;
+            self.detached_menu = None;
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 return;
             }
@@ -432,6 +477,8 @@ impl App {
             {
                 self.win.layout.set_focus(id);
                 self.tab_menu = Some((id, anchor));
+                self.shell_menu = None;
+                self.detached_menu = None;
             }
             return;
         }

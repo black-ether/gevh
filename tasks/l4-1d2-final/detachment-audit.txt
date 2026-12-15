@@ -1,0 +1,56 @@
+L4.1d.2 terminal detachment audit (2026-12-15)
+
+No separate detached-terminal resource collection:
+  - Workspace still owns only shells: BTreeMap<ShellId, PtyTab>,
+    missing_shells: BTreeMap<ShellId, MissingShell>, next_shell_id and the
+    test-only shared: BTreeSet<ShellId>.
+  - App / WindowState have no detached resource field. `App.detached_menu` and
+    `HitRects.detached_menu` are transient tab-menu UI state only.
+  - App::detached_terminals() derives detached status by scanning
+    Workspace.shells and Workspace.missing_shells and filtering out every
+    ShellId for which App::shell_placed() finds an explicit TabKind::Shell tab
+    in WindowState.tabs. Pending restoration slots are not in either resource
+    map and never appear.
+
+Operations (src/app/terminals.rs):
+  - detach_terminal / detach_active_terminal: remove the explicit Shell tab and
+    forget its tab state; Process/PtyTab stays in Workspace.
+  - attach_terminal: refuses any shell with a strip placement, checks the
+    resource exists (live or MissingShell), adds a fresh explicit Shell tab in
+    the focused pane and activates it without spawning.
+  - terminate_terminal: removes all explicit Shell tabs for the id, drops the
+    Workspace resource (PtyTab Drop kills the child), clears pending/shell
+    transient state.
+  - remove_unused_shell: checks strip selection first; used by Terminal-tab
+    close and the test-only shared-shell release.
+
+Lifecycle callers:
+  - close_focused_tab (tabs.rs): closing a Terminal tab terminates its process.
+  - close_focused_pane (panes.rs): pane-owned terminals leave their tabs and
+    stay in Workspace detached; only the test-only shared set keeps its
+    unselected-release rule.
+  - replace_layout (persist.rs): clears strips without dropping Workspace
+    terminal resources or missing_shells; saved slots reserve fresh ShellIds
+    and open_restored_terminals spawns fresh processes.
+  - restore_layout validation still completes before replace_layout; invalid
+    layouts leave attached/detached resources and pending slots unchanged.
+
+Recovery UI (src/ui.rs, input_key.rs, input_mouse.rs):
+  - Tab menu adds `d Detach` and `t Detached (N)`.
+  - Detached submenu lists `#<ShellId> <title> · <status>` using
+    detached_terminal_entries(); Enter/click attaches, x/Delete/Backspace or
+    the row × terminates/dismisses.
+  - Header appends `· N detached`; quit confirmation reports detached running
+    terminals; exited output stays in the Workspace PTY until dismissed.
+
+Rename / sharing distinction:
+  - insert_detached_shell is gone; test-only sharing is insert_shared_shell
+    (mark_shared_shell/shared_shells remain a ShellId set on Workspace).
+  - layout_tests helper detached_terminal is shared_terminal.
+  - no matches remain under src/tests for insert_detached_shell or
+    detached_set / detached_terminals:.
+
+Verification evidence in tasks/l4-1d2-final/:
+  test.log (319 lib passed / 10 ignored, main 4, duration_terminal 1),
+  clippy.log, fmt.log, build.log, sizes.txt, dump-final.sha256,
+  test-inventory.txt, detachment-audit.txt.

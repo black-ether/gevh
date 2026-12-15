@@ -320,6 +320,57 @@ mod tests {
     }
 
     #[test]
+    fn monitoring_continues_while_detached_and_after_reattachment() {
+        use std::io::Write;
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let (id, root) = ordinary(&mut app);
+        let pane = app.win.layout.focus();
+        assert_eq!(app.kind(), pane::Kind::Shell(id));
+        let path = recording(&root, "live");
+        app.register(id, "gev", path.clone());
+        until(&mut app, |a| {
+            a.snapshot().is_some_and(|s| s.records.len() == 1)
+        });
+        assert!(app
+            .live()
+            .is_some_and(|m| m.state == Lifecycle::Following && m.shell == id));
+
+        assert!(app.detach_active_terminal(pane));
+        assert_eq!(app.detached_terminals(), [id]);
+        assert!(!app.tab_is_open(pane, pane::Kind::Shell(id)));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(
+            b"{\"kind\":\"turn_start\",\"question\":\"detached\",\"target\":{\"breadcrumb\":\"\",\"kind\":\"document\",\"ranges\":[]},\"ts\":\"2026-12-15T00:00:00.000Z\",\"turn_id\":1}\n",
+        )
+        .unwrap();
+        until(&mut app, |a| {
+            a.snapshot().is_some_and(|s| s.turns.len() == 1)
+        });
+        assert!(app
+            .live()
+            .is_some_and(|m| m.state == Lifecycle::Following && m.shell == id));
+        assert!(app.ws.shells.contains_key(&id));
+
+        assert!(app.attach_terminal(id));
+        assert!(app.tab_is_open(pane, pane::Kind::Shell(id)));
+        assert!(app.detached_terminals().is_empty());
+        assert_eq!(app.live().unwrap().shell, id);
+        file.write_all(b"{\"kind\":\"session_end\"}\n").unwrap();
+        until(&mut app, |a| {
+            a.live().is_some_and(|m| m.state == Lifecycle::Ended)
+        });
+        assert!(app.snapshot().is_some_and(|s| s.records.len() == 2));
+        assert!(app.ws.shells.contains_key(&id));
+        assert!(!app.ws.shells.get_mut(&id).unwrap().exited());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires Python 3 on PATH and a VT-capable native PTY"]
     fn terminal_input_bytes() {
         use crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind::*};
@@ -485,10 +536,13 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             a.live().unwrap().native_id.as_deref() == Some("second")
         });
         assert_eq!(app.snapshot().unwrap().records.len(), 1);
-        app.close_focused_pane();
+        let session = app.current_session_id();
+        app.terminate_terminal(id);
         until(&mut app, |a| a.live().unwrap().reader.is_none());
         assert!(app.live().unwrap().state == Lifecycle::Disconnected);
         assert!(app.ws.shells.is_empty());
+        assert_eq!(app.current_session_id(), session);
+        assert!(app.snapshot().is_some(), "recorded history is preserved");
     }
 
     #[test]

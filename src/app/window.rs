@@ -51,7 +51,8 @@ pub(crate) struct WindowState {
     pub(crate) answers: HashMap<TabId, TextViewport>,
     /// Terminal identities reserved by a restored layout that have not been
     /// spawned yet, with the executable each must run (`None` = configured
-    /// default). Placement lives in the strips, not here.
+    /// default). These are restoration slots, not detached terminal resources;
+    /// placement lives in the strips, not here.
     pub(super) pending_shells: HashMap<ShellId, Option<std::path::PathBuf>>,
     /// The wall is a rolling window: this many block rows are shown at most.
     pub(crate) window_rows: u16,

@@ -1,0 +1,34 @@
+CPU — · RAM — · Disk — · Net —                                                                                        🗔
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Session  +  D   Feedback   Request                                                                            − 3×1 +│
+│ c  ✗  n  e  w  e  r  r  w  w  ✗  w  w  ⠸  s  ⠸  ⠸  w  ⠸  ⠸  ⠸  ⠸  ⠸                                                  │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Session  +  D   Feedback   Request                                                                                   │
+│ Edit   Clean   Restore                                                                                              │
+│#2 fetch docs.rs/ratatui  done read+write  tokens 8.9M  7.4s / 7.4s                                                   │
+│file (none)                                                                                                           │
+│Model context · 202 lines · j/k scroll · Home/End                                                                    █│
+│# fetch docs.rs/ratatui [net / read+write]                                                                           ││
+│# tokens: 8912524 (threshold 10000000)                                                                               ││
+│                                                                                                                     ││
+│──── request ────                                                                                                    ││
+│  000  user: refactor render — line 0 of a long prompt about ratatui                                                 ││
+│  001  user: why is the session slow — line 1 of a long prompt about crossterm                                       ││
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ F12  Settings  Ctrl+c  Quit  Esc  Return to Session  Alt+w  Close tab  p  Pin  Ctrl+r  New shell  Ctrl+g  Session
+ text  Provider: Ollama ▾   Model: -- ▾   Profile: p1 ▾

@@ -120,7 +120,11 @@ impl App {
 
         if let Some(mut prompt) = self.custom_shell.take() {
             match key.code {
-                KeyCode::Esc => self.tab_menu = None,
+                KeyCode::Esc => {
+                    self.tab_menu = None;
+                    self.shell_menu = None;
+                    self.detached_menu = None;
+                }
                 KeyCode::Enter => {
                     let text = prompt.input.text.iter().collect::<String>();
                     if let Err(error) = self.submit_custom_shell(&text) {
@@ -218,6 +222,29 @@ impl App {
             return;
         }
         if self.tab_menu.is_some() {
+            if self.detached_menu.is_some() {
+                let count = self.detached_terminals().len();
+                let selected = self.detached_menu.as_ref().map_or(0, |menu| menu.selected);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Left => self.detached_menu = None,
+                    KeyCode::Up => {
+                        if let Some(menu) = &mut self.detached_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if let Some(menu) = &mut self.detached_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Enter => self.choose_detached(selected, false),
+                    KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
+                        self.choose_detached(selected, true);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if let Some(menu) = &mut self.shell_menu {
                 match key.code {
                     KeyCode::Esc | KeyCode::Left => self.shell_menu = None,
@@ -234,8 +261,14 @@ impl App {
                 return;
             }
             match key.code {
-                KeyCode::Esc => self.tab_menu = None,
+                KeyCode::Esc => {
+                    self.tab_menu = None;
+                    self.shell_menu = None;
+                    self.detached_menu = None;
+                }
                 KeyCode::Right => self.open_shell_menu(),
+                KeyCode::Char('d') if key.modifiers.is_empty() => self.detach_from_tab_menu(),
+                KeyCode::Char('t') if key.modifiers.is_empty() => self.open_detached_menu(),
                 KeyCode::Char(number @ '1'..='5') if key.modifiers.is_empty() => {
                     self.choose_tab_type((number as u8 - b'1') as usize);
                 }

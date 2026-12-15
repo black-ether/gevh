@@ -337,11 +337,11 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     );
 }
 
-/// Adds a shell no pane owns: the explicit-attachment model. Nothing a key press or a panel
+/// Adds a shell explicitly shared across panes. Nothing a key press or a panel
 /// split does produces one any more, so these regressions attach one themselves.
 fn attach_shared_shell(app: &mut App, shell: &std::path::Path) -> ShellId {
     let tab = app.spawn_shell(shell).unwrap();
-    let id = app.insert_detached_shell(tab);
+    let id = app.insert_shared_shell(tab);
     app.set_kind(pane::Kind::Shell(id));
     id
 }
@@ -620,7 +620,7 @@ fn shared_selection_and_closed_markers_survive_unrelated_removal() {
 }
 
 #[test]
-fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_shell() {
+fn closing_a_pane_detaches_its_owned_shell_and_only_unselected_active_shared_shell() {
     for selected_elsewhere in [false, true] {
         let mut app = App::new();
         let survivor = open_shared_shell(&mut app);
@@ -645,19 +645,29 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
 
         assert_eq!(app.win.layout.focus(), 0);
         assert!(!app.win.tabs.contains_key(&pane));
-        assert!(!app.ws.shells.contains_key(&owned));
+        assert!(
+            app.ws.shells.contains_key(&owned),
+            "closing a panel detaches its hidden owned terminal"
+        );
+        assert!(!app.ws.shells.get_mut(&owned).unwrap().exited());
+        assert_eq!(app.detached_terminals(), [owned]);
         assert!(app.shell_scroll_drag.is_none());
         assert!(app.tab_menu.is_none());
         assert!(app.hits.tabs.is_empty());
         let expected = if selected_elsewhere {
             assert_eq!(app.kind(), Kind::Shell(shared));
-            vec![survivor, shared]
+            vec![survivor, owned, shared]
         } else {
             assert_eq!(app.kind(), Kind::Shell(survivor));
-            vec![survivor]
+            vec![survivor, owned]
         };
         assert_eq!(app.ws.shells.keys().copied().collect::<Vec<_>>(), expected);
-        assert_eq!(open_shell_tabs(&app, 0), expected);
+        let expected_tabs = if selected_elsewhere {
+            vec![survivor, shared]
+        } else {
+            vec![survivor]
+        };
+        assert_eq!(open_shell_tabs(&app, 0), expected_tabs);
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),

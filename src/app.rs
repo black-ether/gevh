@@ -71,6 +71,11 @@ pub struct ShellMenu {
     pub selected: usize,
 }
 
+/// Selection state of the detached-terminal submenu of the tab menu.
+pub struct DetachedMenu {
+    pub selected: usize,
+}
+
 #[derive(Default)]
 pub struct CustomShell {
     pub input: PromptInput,
@@ -80,6 +85,12 @@ pub struct CustomShell {
 /// Identifies a shell for the lifetime of this workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShellId(u64);
+
+impl std::fmt::Display for ShellId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// Rects captured during the last draw. Clicks are resolved against these, same pattern as
 /// ai.outer_rect: the draw pass is the only source of truth for where things are.
@@ -114,6 +125,8 @@ pub struct HitRects {
     pub tab_menu: Option<Rect>,
     pub shell_menu_trigger: Option<Rect>,
     pub shell_menu: Option<(Rect, usize)>,
+    /// (popup, first visible row) for the detached-terminal submenu.
+    pub detached_menu: Option<(Rect, usize)>,
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
@@ -282,6 +295,8 @@ pub struct App {
     pub settings_open: bool,
     pub tab_menu: Option<(crate::bsp::PaneId, Rect)>,
     pub shell_menu: Option<ShellMenu>,
+    /// Open detached-terminal picker beneath the tab menu.
+    pub detached_menu: Option<DetachedMenu>,
     pub custom_shell: Option<CustomShell>,
     pub settings_page: SettingsPage,
     pub(crate) prompt: PromptInput,
@@ -613,6 +628,7 @@ impl App {
             settings_open: false,
             tab_menu: None,
             shell_menu: None,
+            detached_menu: None,
             custom_shell: None,
             settings_page: SettingsPage::default(),
             theme: crate::appearance::Theme::default(),
@@ -1373,6 +1389,7 @@ impl App {
     // ---- input ----
 
     fn open_shell_menu(&mut self) {
+        self.detached_menu = None;
         self.shell_menu = Some(ShellMenu {
             choices: crate::shell::detected(),
             selected: 0,
@@ -1393,6 +1410,7 @@ impl App {
         };
         if let Some((id, _)) = self.tab_menu.take() {
             self.shell_menu = None;
+            self.detached_menu = None;
             self.win.layout.set_focus(id);
             self.open_shell_with(&path);
         }
@@ -1416,6 +1434,8 @@ impl App {
         }
         self.try_open_shell(&path)?;
         self.tab_menu = None;
+        self.shell_menu = None;
+        self.detached_menu = None;
         Ok(())
     }
 
@@ -1604,6 +1624,8 @@ mod workspace;
 // `test_support` holds the fixtures several of them share; it is compiled only for tests.
 #[cfg(test)]
 mod close_tests;
+#[cfg(test)]
+mod detached_tests;
 #[cfg(test)]
 mod detail_tests;
 #[cfg(test)]

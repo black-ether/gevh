@@ -10,8 +10,11 @@
 //! [`ShellId`] allocator. Window-local presentation and placement never live
 //! here; a terminal's placement is the explicit `TabKind::Shell(ShellId)` tab in
 //! a pane strip, and nothing in a workspace terminal entry names a pane, tab or
-//! view. L4.1a operates on one current session, so installing a new source
-//! replaces the record rather than retaining history.
+//! view. A resource with no strip placement is detached, so no second detached
+//! collection exists. The test-only explicit sharing set is lifecycle state for
+//! that sharing model, not a detached-terminal registry. L4.1a operates on one
+//! current session, so installing a new source replaces the record rather than
+//! retaining history.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -69,7 +72,8 @@ pub(crate) struct Workspace {
     pub(crate) missing_shells: BTreeMap<ShellId, MissingShell>,
     /// Explicit-attachment terminals from the test-only sharing model: retained
     /// across layout replacement and explicitly placed in default strips, but
-    /// never created by a user action and never persisted.
+    /// never created by a user action and never persisted. This set is distinct
+    /// from detachment, which is derived from missing strip placement.
     shared: BTreeSet<ShellId>,
     next_shell_id: u64,
 }
@@ -119,15 +123,6 @@ impl Workspace {
     /// The explicit-attachment shells in creation order.
     pub(crate) fn shared_shells(&self) -> impl Iterator<Item = ShellId> + '_ {
         self.shared.iter().copied()
-    }
-
-    /// Drop every pane-owned terminal process, retaining explicitly attached
-    /// shells and pruning the shared set to the survivors.
-    pub(crate) fn retain_shared_shells(&mut self) {
-        let shared = &self.shared;
-        self.shells.retain(|id, _| shared.contains(id));
-        let live: BTreeSet<ShellId> = self.shells.keys().copied().collect();
-        self.shared.retain(|id| live.contains(id));
     }
 
     /// Remove a terminal process or failure placeholder and forget its sharing

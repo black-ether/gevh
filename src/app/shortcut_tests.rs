@@ -26,19 +26,23 @@ fn shell_owns_interrupt_and_escape_until_ctrl_g() {
 }
 
 #[test]
-fn splitting_opens_one_real_shell_tab_in_the_new_pane() {
+fn splitting_opens_one_real_shell_tab_and_closing_the_pane_detaches_it() {
     let mut app = App::new();
     let original = app.win.layout.focus();
     app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), 5);
     let split = app.win.layout.focus();
     assert_ne!(split, original);
-    let shell = pane::Kind::Shell(app.focused_shell_id());
+    let shell_id = app.focused_shell_id();
+    let shell = pane::Kind::Shell(shell_id);
     assert_eq!(app.open_tabs(split).collect::<Vec<_>>(), [shell]);
     assert!(!app.tab_is_open(original, shell));
 
     app.set_kind(pane::Kind::Detail);
     app.close_focused_pane();
-    assert!(app.ws.shells.is_empty());
+    assert!(app.ws.shells.contains_key(&shell_id));
+    assert!(!app.ws.shells.get_mut(&shell_id).unwrap().exited());
+    assert_eq!(app.detached_terminals(), [shell_id]);
+    assert!(!app.tab_is_open(original, shell));
 }
 
 #[test]

@@ -125,19 +125,33 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         hits.file_links.clear();
     }
     if let Some((id, anchor)) = app.tab_menu {
-        let height = app.tab_types().len() as u16 + 2;
+        let types = app.tab_types();
+        let height = types.len() as u16 + 4;
         let width = 18;
         let shell_width = 22;
-        let x = anchor.x.min(area.right() - width - shell_width);
-        let y = anchor.bottom().min(area.bottom() - height);
+        let x = anchor
+            .x
+            .min(area.right().saturating_sub(width + shell_width));
+        let y = anchor.bottom().min(area.bottom().saturating_sub(height));
         if hits.pane_rects.iter().any(|(pane, _)| *pane == id) {
             let popup = Rect::new(x, y, width, height);
-            let rows = app
-                .tab_types()
+            let mut rows = types
                 .iter()
                 .enumerate()
                 .map(|(i, (label, _))| Line::from(format!(" {} {label}", i + 1)))
                 .collect::<Vec<_>>();
+            let detach = Line::from(" d Detach");
+            rows.push(
+                if matches!(app.kind_in(id), crate::app::pane::Kind::Shell(_)) {
+                    detach
+                } else {
+                    detach.style(Style::new().fg(palette.muted))
+                },
+            );
+            rows.push(Line::from(format!(
+                " t Detached ({})",
+                app.detached_count()
+            )));
             frame.render_widget(Clear, popup);
             frame.render_widget(
                 Paragraph::new(rows)
@@ -146,7 +160,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 popup,
             );
             hits.tab_menu = Some(popup);
-            let trigger = Rect::new(popup.right() - 4, y + app.tab_types().len() as u16, 3, 1);
+            let trigger = Rect::new(popup.right() - 4, y + types.len() as u16, 3, 1);
             frame.buffer_mut().set_stringn(
                 trigger.x,
                 trigger.y,
@@ -194,6 +208,67 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     shell_popup,
                 );
                 hits.shell_menu = Some((shell_popup, first));
+            }
+            if app.detached_menu.is_some() {
+                let selected = app.detached_menu.as_ref().map_or(0, |menu| menu.selected);
+                let entries = app.detached_terminal_entries();
+                if !entries.is_empty() {
+                    let selected = selected.min(entries.len() - 1);
+                    let detached_width = 42u16.min(area.right().saturating_sub(popup.right()));
+                    if detached_width >= 10 {
+                        let count = entries
+                            .len()
+                            .min(usize::from(area.height.saturating_sub(2)));
+                        let first = (selected + 1).saturating_sub(count);
+                        let height = count as u16 + 2;
+                        let detached_popup = Rect::new(
+                            popup.right(),
+                            (y + types.len() as u16 + 1).min(area.bottom().saturating_sub(height)),
+                            detached_width,
+                            height,
+                        );
+                        let text_width = usize::from(detached_width.saturating_sub(3));
+                        let rows = entries
+                            .iter()
+                            .skip(first)
+                            .take(count)
+                            .enumerate()
+                            .map(|(offset, (shell, title, status))| {
+                                let line = Line::from(trunc(
+                                    &format!(" #{shell} {title} · {status}"),
+                                    text_width,
+                                ));
+                                if first + offset == selected {
+                                    line.style(
+                                        Style::new().fg(palette.background).bg(palette.accent),
+                                    )
+                                } else {
+                                    line
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        frame.render_widget(Clear, detached_popup);
+                        frame.render_widget(
+                            Paragraph::new(rows)
+                                .block(
+                                    Block::bordered()
+                                        .title(" Detached (Enter attach · x dismiss) "),
+                                )
+                                .style(Style::new().fg(Color::White).bg(palette.surface)),
+                            detached_popup,
+                        );
+                        for offset in 0..count {
+                            frame.buffer_mut().set_stringn(
+                                detached_popup.right() - 2,
+                                detached_popup.y + 1 + offset as u16,
+                                "×",
+                                1,
+                                Style::new().fg(Color::LightRed).bg(palette.surface),
+                            );
+                        }
+                        hits.detached_menu = Some((detached_popup, first));
+                    }
+                }
             }
             hits.file_links.clear();
         }
@@ -346,9 +421,21 @@ fn draw_custom_shell(
     }
 }
 
-fn draw_quit_confirmation(frame: &mut Frame, app: &App) {
+fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
     let screen = frame.area();
-    let width = screen.width.min(40);
+    let detached = app.detached_running_count();
+    let (message, max_width) = if detached > 0 {
+        (
+            format!(
+                "Quit? {detached} detached terminal{} running · Enter/Y yes · N/Esc cancel",
+                if detached == 1 { "" } else { "s" }
+            ),
+            70,
+        )
+    } else {
+        ("Quit? Enter/Y yes · N/Esc cancel".to_owned(), 40)
+    };
+    let width = screen.width.min(max_width);
     let height = screen.height.min(3);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
@@ -357,10 +444,9 @@ fn draw_quit_confirmation(frame: &mut Frame, app: &App) {
         height,
     );
     let palette = app.theme.palette();
-    let prompt = Paragraph::new("Quit? Enter/Y yes · N/Esc cancel")
-        .style(Style::new().fg(Color::White).bg(palette.surface));
+    let prompt = Paragraph::new(message).style(Style::new().fg(Color::White).bg(palette.surface));
     frame.render_widget(Clear, area);
-    if width == 40 && height == 3 {
+    if width >= 40 && height == 3 {
         frame.render_widget(prompt.block(Block::bordered()), area);
     } else {
         frame.render_widget(prompt.wrap(Wrap { trim: true }), area);
@@ -670,7 +756,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .into_iter()
         .find(|text| text.width() <= width)
         .unwrap_or(&compact);
-    f.render_widget(Paragraph::new(trunc(text, width)), area);
+    let detached = app.detached_count();
+    let text = if detached > 0 {
+        format!("{text} · {detached} detached")
+    } else {
+        text.to_owned()
+    };
+    f.render_widget(Paragraph::new(trunc(&text, width)), area);
 }
 
 /// Draws the wall of one Session view and records its scrollable content rectangle.

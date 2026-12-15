@@ -21,7 +21,7 @@ While free, the existing PTY tick checks pane roots together at most every 250 m
 
 Discovery pauses during attachment and final drain. Another pane cannot interrupt the current session. Once free, a single waiting recording can replace the snapshot, even if it already ended. The wall retains its display settings and Live views. Selection, pins and scroll start fresh across recordings so reused IDs cannot join unrelated activity. Within a recording, ordinary snapshot updates preserve selection and pins. Recorded playback and seeking stay separate.
 
-Only explicit gev `session_end` evidence with a clean final drain establishes completion. Neither inactivity nor temporary EOF closes a session. Losing the shell or closing its terminal ends observation and drains the reader. Without a clean end marker the status is disconnected. If the editor dies silently while its shell survives, the reader may stay attached indefinitely. Close the affected terminal to release it. Closing gevh drops and joins the reader. Discovery owns no thread or persistent directory handle.
+Only explicit gev `session_end` evidence with a clean final drain establishes completion. Neither inactivity nor temporary EOF closes a session. Losing the shell, closing its terminal tab or dismissing a detached terminal ends observation and drains the reader; detaching the terminal alone leaves monitoring running and reattachment keeps the same shell association. Without a clean end marker the status is disconnected. If the editor dies silently while its shell survives, the reader may stay attached indefinitely. Close or dismiss the affected terminal to release it. Closing gevh drops and joins the reader. Discovery owns no thread or persistent directory handle.
 
 ### Windows verification
 

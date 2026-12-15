@@ -4,6 +4,17 @@ Click a pane’s content or tab to focus it. Ctrl+Alt+arrow changes focus by geo
 
 Plain Escape and Ctrl+C reach the focused terminal before, during and after recording. Modal controls take keys while open. Ctrl+C copies a valid text selection first. Use **Ctrl+G**, then **Ctrl+C** and **Enter** to quit from Shell. **Alt+Z** maximizes the focused pane and presses again to restore the split; it stays a workspace shortcut while a terminal has focus, like the other Alt chords. F12 opens Settings. See the [shortcut table](../README.md) for defaults and collisions.
 
+## Detached terminals and recovery
+
+A terminal’s presentation is its explicit `TabKind::Shell(ShellId)` tab; detached status is derived from the absence of any such placement, not from a second collection.
+
+- Closing a Terminal tab terminates its process. Closing a panel detaches every pane-owned terminal in its strip. Applying a layout or preset detaches displaced terminals instead of terminating them.
+- Open the tab menu with a right-click on a tab. `d` (the **d Detach** row) detaches the pane’s active terminal. `t` or the **t Detached (N)** row opens the detached-terminal list, which shows `#id title · status` (`running`, `exited` or `unavailable`). Enter or a row click attaches the selected terminal to the focused pane. `x`, Delete, Backspace or the row’s `×` terminates or dismisses it.
+- Attaching preserves the original `ShellId`, process, emulator state and available scrollback. Detached terminals keep processing PTY output at their last effective dimensions; `gevh` keeps polling while any terminal exists.
+- The top bar appends `· N detached` while detached resources exist. Quit confirmation states how many detached terminals are still running. Exited output is retained until its entry is dismissed. Exiting `gevh` terminates all workspace-owned processes.
+- Managed-session monitoring continues through detachment and reattachment. Closing a panel no longer ends observation; terminating the terminal (closing its tab or dismissing the detached entry) removes the shell and triggers the existing drain. Terminating or detaching does not erase the session record or its installed snapshot.
+- Saved terminal slots keep the existing `layout.conf` format and spawn fresh processes; detached terminals are not persisted across restarts. Reserved restoration slots (`pending_shells`) exist only until their validated layout spawns and are not detached resources. The test-only explicitly shared shell set is separate from detachment and is never created by a user action.
+
 ## What a child receives
 
 - The PTY reader updates vt100. Input reads the parser under lock independently of rendering. DECCKM selects SS3 cursor keys. Modified navigation uses xterm modifier parameters. Application keypad digits, operators and Enter require a keypad flag from the outer terminal. Bracketed paste wraps a delivered paste event in CSI 200~ and CSI 201~ while mode 2004 is active.

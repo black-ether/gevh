@@ -133,24 +133,22 @@ impl App {
                 self.forget_tab_state(tab);
             }
         }
-        let mut shells_to_close: Vec<_> = self
+        // Closing a panel detaches its pane-owned terminals: their tabs leave
+        // with the strip and their workspace resources keep running. The
+        // test-only shared shells keep their existing lifecycle and are
+        // released only when no surviving pane selects them.
+        let shared_to_check: Vec<_> = self
             .ws
             .shells
-            .iter()
+            .keys()
             .rev()
-            .filter_map(|(&shell_id, _)| {
-                let owned = pane_shells.contains(&shell_id) && !self.ws.is_shared(shell_id);
-                (owned || active_shell == Some(shell_id)).then_some(shell_id)
+            .copied()
+            .filter(|&shell_id| {
+                self.ws.is_shared(shell_id)
+                    && (pane_shells.contains(&shell_id) || active_shell == Some(shell_id))
             })
             .collect();
-        shells_to_close.extend(
-            self.ws
-                .missing_shells
-                .iter()
-                .filter(|(&id, _)| pane_shells.contains(&id) || active_shell == Some(id))
-                .map(|(&id, _)| id),
-        );
-        for shell_id in shells_to_close {
+        for shell_id in shared_to_check {
             self.remove_unused_shell(shell_id);
         }
         self.sync_session_views();
@@ -167,6 +165,7 @@ impl App {
         self.shell_scroll_drag = None;
         self.tab_menu = None;
         self.shell_menu = None;
+        self.detached_menu = None;
         self.custom_shell = None;
         // Zoom is presentation over one tree, so a structural change drops it, and so does a tab
         // plan that belonged to the replaced layout.

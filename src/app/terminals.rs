@@ -8,6 +8,15 @@ impl App {
         self.ws.allocate_shell_id()
     }
 
+    /// Whether a terminal is placed in any pane's strip.
+    pub(super) fn shell_placed(&self, shell_id: ShellId) -> bool {
+        let shell_kind = TabKind::Shell(shell_id);
+        self.win
+            .tabs
+            .values()
+            .any(|strip| strip.tabs().iter().any(|tab| tab.kind() == shell_kind))
+    }
+
     /// Whether a terminal is placed in a different pane's strip.
     pub(super) fn shell_placed_elsewhere(
         &self,
@@ -58,6 +67,45 @@ impl App {
         id
     }
 
+    /// Terminate a terminal and remove it from the workspace and every strip.
+    ///
+    /// Dropping the process ends its child; session records keep their
+    /// installed history and live bindings observe the missing shell as exit.
+    pub(super) fn terminate_terminal(&mut self, shell_id: ShellId) {
+        let shell_kind = TabKind::Shell(shell_id);
+        let mut removed = Vec::new();
+        for strip in self.win.tabs.values_mut() {
+            removed.extend(strip.retain(|tab| tab.kind() != shell_kind));
+        }
+        for tab in removed {
+            self.forget_tab_state(tab);
+        }
+        self.ws.remove_terminal(shell_id);
+        self.win.pending_shells.remove(&shell_id);
+        if self
+            .shell_scroll_drag
+            .is_some_and(|(_, shell, _)| shell == shell_id)
+        {
+            self.shell_scroll_drag = None;
+        }
+        if self
+            .child_drag
+            .is_some_and(|(_, shell, _)| shell == shell_id)
+        {
+            self.child_drag = None;
+        }
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.area.kind == pane::Kind::Shell(shell_id))
+        {
+            self.clear_text_selection();
+        }
+        self.hits = HitRects::default();
+    }
+
+    /// Terminate a shell only when no pane tab selects it any more. Used when
+    /// closing one terminal tab or an explicitly shared pane attachment.
     pub(super) fn remove_unused_shell(&mut self, shell_id: ShellId) {
         let shell_kind = TabKind::Shell(shell_id);
         // Another pane still selecting this shell keeps it alive, matching the
@@ -70,21 +118,182 @@ impl App {
         }) {
             return;
         }
-        self.ws.remove_terminal(shell_id);
-        self.win.pending_shells.remove(&shell_id);
-        let mut removed = Vec::new();
-        for strip in self.win.tabs.values_mut() {
-            removed.extend(strip.retain(|tab| tab.kind() != shell_kind));
-        }
-        for tab in removed {
-            self.forget_tab_state(tab);
-        }
+        self.terminate_terminal(shell_id);
+    }
+
+    /// Detach a terminal: remove its tab without destroying the process.
+    ///
+    /// Detached status is derived from the absence of any `TabKind::Shell`
+    /// placement; the process and emulator stay in the workspace untouched.
+    pub(super) fn detach_terminal(&mut self, pane: crate::bsp::PaneId, shell_id: ShellId) -> bool {
+        let shell_kind = TabKind::Shell(shell_id);
+        let Some(tab_id) = self.win.tab_strip(pane).and_then(|strip| {
+            strip
+                .tabs()
+                .iter()
+                .find(|tab| tab.kind() == shell_kind)
+                .map(|tab| tab.id())
+        }) else {
+            return false;
+        };
+        let Some(removed) = self.remove_tab(pane, tab_id) else {
+            return false;
+        };
+        debug_assert_eq!(removed.kind(), shell_kind);
         if self
             .shell_scroll_drag
-            .is_some_and(|(_, shell, _)| shell == shell_id)
+            .is_some_and(|(owner, shell, _)| owner == pane && shell == shell_id)
         {
             self.shell_scroll_drag = None;
         }
+        if self
+            .child_drag
+            .is_some_and(|(owner, shell, _)| owner == pane && shell == shell_id)
+        {
+            self.child_drag = None;
+        }
+        if self.selection.as_ref().is_some_and(|selection| {
+            selection.area.pane == pane && selection.area.kind == pane::Kind::Shell(shell_id)
+        }) {
+            self.clear_text_selection();
+        }
+        if self
+            .win
+            .tab_strip(pane)
+            .is_some_and(|strip| strip.tabs().is_empty())
+        {
+            let tab_id = self.win.allocate_tab_id();
+            if let Some(strip) = self.win.tab_strip_mut(pane) {
+                super::tabs::insert_tab_canonical(strip, Tab::new(tab_id, TabKind::Detail));
+            }
+        }
+        self.sync_session_views();
+        self.hits = HitRects::default();
+        true
+    }
+
+    /// Detach the terminal the pane currently displays, if any.
+    pub(super) fn detach_active_terminal(&mut self, pane: crate::bsp::PaneId) -> bool {
+        let pane::Kind::Shell(shell_id) = self.kind_in(pane) else {
+            return false;
+        };
+        self.detach_terminal(pane, shell_id)
+    }
+
+    /// Attach an existing detached terminal in the focused pane.
+    ///
+    /// Reuses the original [`ShellId`], process and emulator; only a fresh
+    /// explicit strip tab is added.
+    pub(super) fn attach_terminal(&mut self, shell_id: ShellId) -> bool {
+        if self.shell_placed(shell_id) {
+            return false;
+        }
+        if !self.ws.shells.contains_key(&shell_id)
+            && !self.ws.missing_shells.contains_key(&shell_id)
+        {
+            return false;
+        }
+        let pane = self.win.layout.focus();
+        self.ensure_strip(pane);
+        let tab_id = self.win.allocate_tab_id();
+        let tab = Tab::new(tab_id, TabKind::Shell(shell_id));
+        let Some(strip) = self.win.tab_strip_mut(pane) else {
+            return false;
+        };
+        super::tabs::insert_tab_canonical(strip, tab);
+        self.activate_tab(pane, tab_id);
+        self.hits = HitRects::default();
+        true
+    }
+
+    /// Terminal resources with no explicit tab placement, in creation order.
+    /// Pending restoration reservations are not resources and never appear.
+    pub(crate) fn detached_terminals(&self) -> Vec<ShellId> {
+        let mut ids: Vec<ShellId> = self
+            .ws
+            .shells
+            .keys()
+            .chain(self.ws.missing_shells.keys())
+            .filter(|id| !self.shell_placed(**id))
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(crate) fn detached_count(&self) -> usize {
+        self.detached_terminals().len()
+    }
+
+    /// Identity, title and status for the recovery menu.
+    pub(crate) fn detached_terminal_entries(&mut self) -> Vec<(ShellId, String, &'static str)> {
+        let ids = self.detached_terminals();
+        let mut entries = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(missing) = self.ws.missing_shells.get(&id) {
+                entries.push((
+                    id,
+                    crate::shell::label(&missing.path).into_owned(),
+                    "unavailable",
+                ));
+            } else if let Some(tab) = self.ws.shells.get_mut(&id) {
+                let exited = tab.exited();
+                entries.push((
+                    id,
+                    tab.title().to_owned(),
+                    if exited { "exited" } else { "running" },
+                ));
+            }
+        }
+        entries
+    }
+
+    /// Detached processes that are still running, for quit confirmation.
+    pub(crate) fn detached_running_count(&mut self) -> usize {
+        let ids = self.detached_terminals();
+        ids.into_iter()
+            .filter(|&id| self.ws.shells.get_mut(&id).is_some_and(|tab| !tab.exited()))
+            .count()
+    }
+
+    pub(super) fn open_detached_menu(&mut self) {
+        if self.tab_menu.is_some() && !self.detached_terminals().is_empty() {
+            self.shell_menu = None;
+            self.detached_menu = Some(DetachedMenu { selected: 0 });
+        }
+    }
+
+    /// Attach or terminate/dismiss the selected detached terminal entry.
+    pub(super) fn choose_detached(&mut self, index: usize, terminate: bool) {
+        let shell_id = self.detached_terminals().get(index).copied();
+        let pane = self.tab_menu.map(|(pane, _)| pane);
+        self.tab_menu = None;
+        self.shell_menu = None;
+        self.detached_menu = None;
+        let Some(shell_id) = shell_id else {
+            return;
+        };
+        if let Some(pane) = pane {
+            self.win.layout.set_focus(pane);
+        }
+        if terminate {
+            self.terminate_terminal(shell_id);
+        } else {
+            self.attach_terminal(shell_id);
+        }
+        self.hits = HitRects::default();
+    }
+
+    /// Explicit detach from the tab menu: detach the pane's active terminal.
+    pub(super) fn detach_from_tab_menu(&mut self) {
+        let Some((pane, _)) = self.tab_menu.take() else {
+            return;
+        };
+        self.shell_menu = None;
+        self.detached_menu = None;
+        self.win.layout.set_focus(pane);
+        self.detach_active_terminal(pane);
+        self.hits = HitRects::default();
     }
 
     pub(super) fn spawn_shell(
@@ -123,10 +332,11 @@ impl App {
     }
 
     /// Adds an explicitly shared shell and places its tab in every current
-    /// pane strip. That is the explicit-attachment model — deliberately not
-    /// reachable from any user action today — so only tests build one.
+    /// pane strip. That is the test-only sharing model — deliberately not
+    /// reachable from any user action today — so only tests build one. This is
+    /// distinct from a detached terminal, which has no tab placement.
     #[cfg(test)]
-    pub(super) fn insert_detached_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
+    pub(super) fn insert_shared_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
         let id = self.allocate_shell(tab);
         self.ws.mark_shared_shell(id);
         let panes: Vec<crate::bsp::PaneId> = self
@@ -239,8 +449,8 @@ impl App {
         self.ws.missing_shell(id)
     }
 
-    /// Whether any PTY-backed terminal is open in the workspace (interactive
-    /// loop polling cadence).
+    /// Whether any PTY-backed terminal exists in the workspace (interactive
+    /// loop polling cadence), attached or detached.
     pub fn has_terminals(&self) -> bool {
         !self.ws.shells.is_empty()
     }

@@ -464,19 +464,19 @@ impl App {
 
     fn replace_layout(&mut self, layout: crate::bsp::Layout) {
         // A replacement creates new panes, even when their numeric IDs match the old ones.
-        // Explicitly shared shells remain available; the new strips reference them explicitly.
+        // Explicitly shared shells remain available and their tabs are re-added below;
+        // displaced pane-owned terminals stay in Workspace as detached resources.
         self.win.layout = layout;
         self.win.tabs.clear();
         self.win.details.clear();
         self.win.answers.clear();
-        self.ws.retain_shared_shells();
         // Session views belong to the replaced layout's tabs, so none of them outlives it.
         for id in self.win.views.ids().collect::<Vec<_>>() {
             self.win.views.remove(id);
         }
         self.win.session_focus = None;
-        // A failed tab belongs to the layout that asked for it.
-        self.ws.missing_shells.clear();
+        // Terminal resources and failed-start entries are not dropped here:
+        // without a strip placement they are detached and recoverable.
         self.invalidate_pane_geometry();
     }
 
