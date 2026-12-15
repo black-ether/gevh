@@ -44,9 +44,9 @@
 - [x] Provide a short physical acceptance checklist.
   - Where: `docs/SESSION-IMPORT.md#physical-acceptance-for-automatic-session-tabs` (6 steps).
   - Evidence: documented; agent did not perform manual interactive run.
-- [ ] Update MAP.md only if architectural relationships change; archive task record, commit and push, stop at awaiting evaluation.
+- [x] Update MAP.md only if architectural relationships change; archive task record, commit and push, stop at awaiting evaluation.
   - Where: `MAP.md`, `README.md`, `docs/SESSION-IMPORT.md`, task record archived under `tasks/archive/`.
-  - Evidence: pending closure commit and push evidence update.
+  - Evidence: feature commit `7b767abb8de464115d439d5e85fd56ded748f5ae` ("feat: create automatic session tabs for live sessions") pushed to `origin/l4-2a-concurrent-monitoring` (`b557767..7b767ab`); `git ls-remote origin refs/heads/l4-2a-concurrent-monitoring` confirmed `7b767abb8de464115d439d5e85fd56ded748f5ae`; stop at awaiting evaluation.
 
 ## Original prompt (verbatim)
 
