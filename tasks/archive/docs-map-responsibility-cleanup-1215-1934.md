@@ -2,14 +2,14 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T19:34:54+08:00
-- Completed: 2026-12-15T19:43:38+08:00
+- Completed: 2026-12-15T20:04:16+08:00
 
 ## Report
 
-- Outcome: done locally, awaiting evaluation; push to `origin` is blocked by current network connectivity (`git ls-remote origin HEAD` timed out).
+- Outcome: done; committed and pushed, awaiting evaluation.
 - What changed: `MAP.md` reduced from 152 lines / 57,694 bytes to 115 lines / 10,879 bytes; concise module comments added in `src/app/detail.rs`, `src/app/playback.rs`, `src/app/terminals.rs`, `src/app/persist.rs`, `src/app/managed.rs`, `src/selection.rs` and an inline rationale comment in `src/app/input_mouse.rs`; `AGENTS.md` MAP.md maintenance rule tightened.
 - How: replaced the implementation/history-heavy map with an architecture diagram, ownership invariants, a one-line-per-module responsibility table, docs navigation and check commands. Reviewed removed material: most contracts were already documented in source comments; added only the missing module-level contracts listed above. Verified comment-stripped Rust token streams are identical across all 68 `.rs` files (277,636 tokens, 0 changed), then ran formatting, compilation and Clippy checks. Behavioral evidence is unchanged and reused from the recorded task archives.
-- Left over: push to `origin` failed/blocked by network connectivity; task record's push item remains unticked. No executable logic, API, test assertion, dependency or behavior changed; the full test suite was not repeated for this documentation-only change as instructed. Information removed from `MAP.md` includes field/method inventories, function-level descriptions, test inventories and counts, binary-size measurements, milestone narratives and temporary compatibility details; local contracts remain in source comments, product behavior in `docs/`, and history/evidence in `tasks/archive/`.
+- Left over: none; push verified (`83f657b..b312842 l4-1a-session-ownership -> l4-1a-session-ownership`). No executable logic, API, test assertion, dependency or behavior changed; the full test suite was not repeated for this documentation-only change as instructed. Information removed from `MAP.md` includes field/method inventories, function-level descriptions, test inventories and counts, binary-size measurements, milestone narratives and temporary compatibility details; local contracts remain in source comments, product behavior in `docs/`, and history/evidence in `tasks/archive/`.
 - Binary size: not applicable (documentation and comments only).
 
 ## Requirements
@@ -29,9 +29,9 @@
 - [x] Report MAP.md line and byte counts before/after, information removed/relocated/retained, source comments added/revised, documentation maintenance rules changed.
   - Where: Report above and final reply; `AGENTS.md` line 34.
   - Evidence: counts above; removed/retained summary in Report; `AGENTS.md` diff is the documentation maintenance rule change.
-- [ ] Commit and push separately; stop at awaiting evaluation.
-  - Where: local commit on `l4-1a-session-ownership`; push attempted separately.
-  - Evidence: local commit created; push verification pending/failed due network (see Left over).
+- [x] Commit and push separately; stop at awaiting evaluation.
+  - Where: commit `b312842` on `l4-1a-session-ownership`; push retried after network recovery.
+  - Evidence: `git push origin l4-1a-session-ownership` exit 0 (`83f657b..b312842`).
 
 ## Original prompt (verbatim)
 
