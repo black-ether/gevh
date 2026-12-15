@@ -11,6 +11,8 @@
 - Finish by reporting failures, anything skipped or unverified, and
   decisions made without guidance.
  - A bug fix gets a regression test that fails without the fix.
+- Never leave a finished task file in `tasks/current/`; move it to
+  `tasks/archive/` before the commit that closes the work.
  - In every task file, record  `Agent:` (your name), 
  `Started:` when work begins and
   `Completed:` just before the final commit, or when the report is done
@@ -75,9 +77,10 @@ it was verified:
   - Evidence: `cargo test auth`, 12 passed
 ```
 
-Leave unverified items unticked and say why. keep it in the current
-folder if it's partly been done or not done. and move the task file into
-`tasks/archive/` before comit when it's done.
+Leave unverified items unticked and say why; keep it in `tasks/current/`
+only if it is partly done or not done. A finished task file must be
+moved to `tasks/archive/` before the closing commit — never leave it in
+`tasks/current/`.
 
 ## 5. Report
 
