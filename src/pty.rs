@@ -109,6 +109,14 @@ pub(crate) fn pane_environment(cmd: &mut CommandBuilder) -> io::Result<Option<Pa
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
     pub(crate) seen: std::collections::HashSet<PathBuf>,
+    /// L4.1c.2 compatibility placement record; removed with terminal ownership in L4.1d.
+    ///
+    /// Explicit [`TabKind::Shell`](crate::app::TabKind::Shell) tabs in pane
+    /// strips are the authoritative placement: an owned terminal appears in
+    /// exactly its owner's strip and no other, while `None` marks a test-only
+    /// detached shell placed in every strip. `add_shell_tab` and restoration
+    /// keep this field in agreement with the strips; persistence and cleanup
+    /// still read it to tell owned from detached terminals.
     pub(crate) owner: Option<crate::bsp::PaneId>,
     /// Title shown in the tab bar, e.g. `sh`.
     pub title: String,

@@ -21,8 +21,9 @@ use crate::session::playback::{Playback, PlaybackAction};
 use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
-use persist::PendingTabs;
 use playback::TimelineDrag;
+pub use tab_strip::TabId;
+pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 use terminals::MissingShell;
 pub(crate) use workspace::SessionId;
 use workspace::{
@@ -110,8 +111,8 @@ pub struct HitRects {
     pub metadata_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub detail_pin_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
-    /// (view, owning pane, rect) for each tab drawn last frame.
-    pub tabs: Vec<(pane::Kind, crate::bsp::PaneId, Rect)>,
+    /// (stable tab id, owning pane, rect) for each tab drawn last frame.
+    pub tabs: Vec<(TabId, crate::bsp::PaneId, Rect)>,
     pub tab_menu: Option<Rect>,
     pub shell_menu_trigger: Option<Rect>,
     pub shell_menu: Option<(Rect, usize)>,
@@ -409,23 +410,33 @@ impl App {
             .is_some_and(|id| self.win.views.get(id).in_context)
     }
 
-    /// The view that displays this pane's Session tab.
-    ///
-    /// One view is allocated per open Session tab, so two panes and two tabs never
-    /// share inspection state. `None` names the pane's Session tab and `Some(n)` its
-    /// extra Session tab `n`. A key with no view — a tab that is not open, or a pane
-    /// that does not exist — resolves to nothing rather than to another tab's view.
+    /// The Session view for one Session-tab compatibility slot: `None` is the
+    /// pane's default `session` tab (slot 0), `Some(n)` its additional
+    /// `session-n` tab. The strip is the only source of this mapping.
     pub(crate) fn view_id(
         &self,
         pane: crate::bsp::PaneId,
         tab: Option<usize>,
     ) -> Option<SessionViewId> {
-        self.win.view_ids.get(&(pane, tab)).copied()
+        let slot = tab.unwrap_or(0);
+        self.win.tab_strip(pane)?.tabs().iter().find_map(|tab| {
+            match (tab.kind(), tab.session_slot()) {
+                (TabKind::Session(view), s) if s == slot => Some(view),
+                _ => None,
+            }
+        })
     }
 
     /// The view of the Session tab this pane is showing right now.
+    ///
+    /// A Session tab resolves to its own view; every other active tab resolves
+    /// to the pane's default Session tab (slot 0), matching the pre-strip
+    /// accessor that all input and tests used.
     pub(crate) fn session_view(&self, pane: crate::bsp::PaneId) -> Option<SessionViewId> {
-        self.view_id(pane, self.session_tab_of(pane))
+        match self.kind_in(pane) {
+            pane::Kind::SessionTab(tab) => self.view_id(pane, Some(tab)),
+            _ => self.view_id(pane, None),
+        }
     }
 
     /// Record that input reached a Session view. Unpinned Detail follows this view.
@@ -435,12 +446,12 @@ impl App {
 
     /// Keep one view per open Session tab and drop the rest.
     ///
-    /// Called by every operation that opens or closes a Session tab, a pane or a whole
-    /// layout, so the mapping is derived from the workspace state rather than patched
-    /// by each caller. Views of tabs that stay open are untouched, which is what keeps
-    /// a tab's mode and inspection position across switches.
-    fn sync_session_views(&mut self) {
-        let session = self.ws.current_id();
+    /// Session tabs allocate their view when the tab is created, so this only
+    /// fills in strips for panes split without one and garbage-collects views
+    /// (or Detail/Answer state) no strip references any more. Views of tabs
+    /// that stay open are untouched, which is what keeps a tab's mode and
+    /// inspection position across switches.
+    pub(crate) fn sync_session_views(&mut self) {
         let panes: Vec<crate::bsp::PaneId> = self
             .win
             .layout
@@ -448,23 +459,26 @@ impl App {
             .into_iter()
             .map(|pane| pane.id)
             .collect();
-        let mut wanted: Vec<(crate::bsp::PaneId, Option<usize>)> = Vec::new();
         for pane in panes {
-            if self.tab_is_open(pane, pane::Kind::Wall) {
-                wanted.push((pane, None));
+            if !self.win.tabs.contains_key(&pane) {
+                self.add_default_strip(pane);
             }
-            for &tab in self.extra_session_tabs(pane) {
-                if self.tab_is_open(pane, pane::Kind::SessionTab(tab)) {
-                    wanted.push((pane, Some(tab)));
+        }
+        let mut views = Vec::new();
+        let mut tabs = Vec::new();
+        for strip in self.win.tabs.values() {
+            for tab in strip.tabs() {
+                tabs.push(tab.id());
+                if let TabKind::Session(view) = tab.kind() {
+                    views.push(view);
                 }
             }
         }
         let stale: Vec<SessionViewId> = self
             .win
-            .view_ids
-            .iter()
-            .filter(|(key, _)| !wanted.contains(key))
-            .map(|(_, &id)| id)
+            .views
+            .ids()
+            .filter(|id| !views.contains(id))
             .collect();
         for id in stale {
             self.win.views.remove(id);
@@ -472,35 +486,8 @@ impl App {
                 self.win.session_focus = None;
             }
         }
-        self.win.view_ids.retain(|key, _| wanted.contains(key));
-        let projection = self.ws.get(session).and_then(|record| {
-            record.snapshot().map(|_| {
-                (
-                    record.projection().wall_ids.len(),
-                    record.projection().context.count,
-                )
-            })
-        });
-        for key in wanted {
-            if !self.win.view_ids.contains_key(&key) {
-                let id = self.win.views.allocate(session);
-                self.win.view_ids.insert(key, id);
-                // A view opened after a snapshot was installed starts on the current
-                // projection, exactly as the first view of that snapshot does.
-                if let Some((exec_slots, context_slots)) = projection {
-                    let view = self.win.views.get_mut(id);
-                    let slots = if view.in_context {
-                        context_slots
-                    } else {
-                        exec_slots
-                    };
-                    view.slots = slots;
-                    view.sel = (slots > 0).then_some(0);
-                    // Recordings stay parked at the top until the user follows them.
-                    view.follow = false;
-                }
-            }
-        }
+        self.win.details.retain(|tab, _| tabs.contains(tab));
+        self.win.answers.retain(|tab, _| tabs.contains(tab));
     }
 
     /// Slots in the view's current mode, read from the record the view is bound to.
@@ -558,10 +545,16 @@ impl App {
     fn refresh_view_geometry(&mut self, view_id: SessionViewId) {
         let body = self
             .win
-            .view_ids
+            .tabs
             .iter()
-            .find(|(_, &id)| id == view_id)
-            .and_then(|(&(pane, _), _)| {
+            .find_map(|(&pane, strip)| {
+                strip
+                    .tabs()
+                    .iter()
+                    .any(|tab| tab.kind() == TabKind::Session(view_id))
+                    .then_some(pane)
+            })
+            .and_then(|pane| {
                 self.hits
                     .wall_bodies
                     .iter()
@@ -648,6 +641,7 @@ impl App {
             prompt: PromptInput::default(),
             spinner_phase: 0,
         };
+        app.install_initial_strip();
         app.sync_session_views();
         if app.installed_snapshot().is_some() {
             // A recording starts parked at the top until the user follows it.
@@ -770,17 +764,26 @@ impl App {
         if let Some(demo) = self.ws.get_mut(session).and_then(|r| r.demo_mut()) {
             demo.restart(mode);
         }
-        let stale_details: Vec<crate::bsp::PaneId> = self
+        let stale_details: Vec<TabId> = self
             .win
             .details
-            .keys()
-            .copied()
-            .filter(|&pane| self.detail_session(pane) == Some(session))
+            .iter()
+            .filter(|(_, detail)| {
+                let session_for = if detail.live {
+                    self.detail_source_session()
+                } else if let Some(target) = &detail.pinned {
+                    Some(target.session)
+                } else {
+                    self.detail_source_session()
+                };
+                session_for == Some(session)
+            })
+            .map(|(tab, _)| *tab)
             .collect();
-        for pane in stale_details {
-            self.win.details.remove(&pane);
+        for tab in stale_details {
+            self.win.details.remove(&tab);
         }
-        let stale_answers: Vec<crate::bsp::PaneId> = self
+        let stale_answers: Vec<TabId> = self
             .win
             .answers
             .iter()
@@ -790,10 +793,10 @@ impl App {
                     .as_ref()
                     .is_none_or(|target| target.session == session)
             })
-            .map(|(&pane, _)| pane)
+            .map(|(tab, _)| *tab)
             .collect();
-        for pane in stale_answers {
-            self.win.answers.remove(&pane);
+        for tab in stale_answers {
+            self.win.answers.remove(&tab);
         }
         self.detail_scroll_drag = None;
         // A new clock invalidates every bound view's inspection position. A live
@@ -1351,11 +1354,11 @@ impl App {
 
     fn next_detail_completion(&self) -> Option<u64> {
         let clock = self.demo_clock();
-        self.win
-            .kinds
-            .iter()
-            .filter(|(_, kind)| **kind == pane::Kind::Detail)
-            .filter_map(|(&pane, _)| self.detail_event(pane))
+        let panes: Vec<_> = self.win.tabs.keys().copied().collect();
+        panes
+            .into_iter()
+            .filter(|&pane| self.active_pane_kind(pane) == pane::Kind::Detail)
+            .filter_map(|pane| self.detail_event(pane))
             .filter(|event| event.status_at(clock) == Status::Running)
             .map(Event::end_ms)
             .min()
@@ -1602,6 +1605,7 @@ mod input_mouse;
 mod panes;
 mod persist;
 mod playback;
+mod tab_strip;
 mod tabs;
 mod terminals;
 mod window;
@@ -1630,6 +1634,8 @@ mod session_target_tests;
 mod shell_identity_tests;
 #[cfg(test)]
 mod shortcut_tests;
+#[cfg(test)]
+mod tab_strip_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

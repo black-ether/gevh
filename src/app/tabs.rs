@@ -1,5 +1,54 @@
 use super::*;
 
+fn tab_rank(kind: TabKind) -> u8 {
+    match kind {
+        TabKind::Session(_) => 0,
+        TabKind::Detail => 1,
+        TabKind::Answer => 2,
+        TabKind::System => 3,
+        TabKind::Shell(_) => 4,
+    }
+}
+
+/// Insert a newly opened tab at its canonical position in a pane strip.
+///
+/// Session tabs stay together (default slot 0 first, extras in order); the
+/// fixed default tabs follow in Detail/Answer/System order; terminal tabs keep
+/// creation order by `ShellId`. This is the order the derived strip used to
+/// present, now stored explicitly.
+pub(super) fn insert_tab_canonical(strip: &mut TabStrip, tab: Tab) {
+    let position = match tab.kind() {
+        TabKind::Session(_) if tab.session_slot() == 0 => 0,
+        TabKind::Session(_) => strip
+            .tabs()
+            .iter()
+            .rposition(|existing| matches!(existing.kind(), TabKind::Session(_)))
+            .map_or(0, |index| index + 1),
+        TabKind::Detail | TabKind::Answer | TabKind::System => {
+            let rank = tab_rank(tab.kind());
+            strip
+                .tabs()
+                .iter()
+                .position(|existing| tab_rank(existing.kind()) > rank)
+                .unwrap_or(strip.len())
+        }
+        TabKind::Shell(shell) => {
+            if let Some(index) = strip.tabs().iter().position(|existing| {
+                matches!(existing.kind(), TabKind::Shell(existing_shell) if existing_shell > shell)
+            }) {
+                index
+            } else {
+                strip
+                    .tabs()
+                    .iter()
+                    .rposition(|existing| matches!(existing.kind(), TabKind::Shell(_)))
+                    .map_or(strip.len(), |index| index + 1)
+            }
+        }
+    };
+    strip.insert(position, tab);
+}
+
 impl App {
     pub(crate) fn tab_types(&self) -> &'static [(&'static str, Option<pane::Kind>)] {
         if self.snapshot().is_some() {
@@ -32,6 +81,9 @@ impl App {
 
     fn cycle_tab(&mut self, reverse: bool) {
         let tabs = self.open_tabs(self.win.layout.focus()).collect::<Vec<_>>();
+        if tabs.is_empty() {
+            return;
+        }
         let current = tabs
             .iter()
             .position(|&tab| tab == self.kind())
@@ -40,124 +92,369 @@ impl App {
         self.set_kind(tabs[(current + offset) % tabs.len()]);
     }
 
+    /// The displayed tabs of a pane, in strip order, in the compatibility
+    /// vocabulary. Unsupported Answer/System tabs remembered by an imported
+    /// layout are not displayed and are filtered out here.
     pub(super) fn open_tabs(
         &self,
         id: crate::bsp::PaneId,
     ) -> impl Iterator<Item = pane::Kind> + '_ {
-        use pane::Kind;
-        std::iter::once(Kind::Wall)
-            .chain(
-                self.extra_session_tabs(id)
-                    .iter()
-                    .copied()
-                    .map(Kind::SessionTab),
-            )
-            .chain([Kind::Detail, Kind::Answer, Kind::System])
-            .chain(self.terminal_ids().into_iter().map(Kind::Shell))
-            .filter(move |&tab| self.tab_is_open(id, tab))
+        self.win
+            .tab_strip(id)
+            .into_iter()
+            .flat_map(|strip| strip.tabs().iter())
+            .filter_map(move |tab| {
+                let kind = tab.legacy_kind();
+                self.supports_tab(kind).then_some(kind)
+            })
     }
 
     pub fn can_close_focused_tab(&self) -> bool {
+        let kind = self.kind();
         self.open_tabs(self.win.layout.focus())
-            .any(|tab| tab != self.kind())
+            .any(|tab| tab != kind)
     }
 
     fn supports_tab(&self, kind: pane::Kind) -> bool {
         self.snapshot().is_none() || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
     }
 
-    pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
-        if let pane::Kind::Shell(shell_id) = kind {
-            return self.terminal_owner(shell_id).is_some_and(|owner| {
-                owner.is_none_or(|owner| owner == id) && !self.win.closed_tabs.contains(&(id, kind))
-            });
-        }
-        self.supports_tab(kind)
-            && (!self.win.closed_tabs.contains(&(id, kind))
-                || (!self.supports_tab(self.configured_kind(id)) && self.kind_in(id) == kind))
+    #[cfg(test)]
+    pub(crate) fn tab_id_for_kind(
+        &self,
+        pane: crate::bsp::PaneId,
+        kind: pane::Kind,
+    ) -> Option<TabId> {
+        self.win
+            .tab_strip(pane)?
+            .tabs()
+            .iter()
+            .find(|tab| tab.legacy_kind() == kind)
+            .map(|tab| tab.id())
     }
 
-    /// The focused pane's kind, defaulting to detail for a pane that has not been told otherwise.
+    /// Whether the strip holds a tab matching a compatibility kind.
+    pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
+        let Some(strip) = self.win.tab_strip(id) else {
+            return false;
+        };
+        if let pane::Kind::Shell(shell) = kind {
+            return strip
+                .tabs()
+                .iter()
+                .any(|tab| tab.kind() == TabKind::Shell(shell));
+        }
+        if !self.supports_tab(kind) {
+            return false;
+        }
+        if strip.tabs().iter().any(|tab| tab.legacy_kind() == kind) {
+            return true;
+        }
+        // An imported pane whose configured tab is unsupported displays its
+        // Detail fallback even when that fallback was the closed default.
+        !self.supports_tab(self.active_pane_kind(id)) && self.kind_in(id) == kind
+    }
+
+    /// The focused pane's displayed kind, defaulting to Detail for a pane with
+    /// no strip yet.
     pub fn kind(&self) -> pane::Kind {
         self.kind_in(self.win.layout.focus())
     }
 
-    pub fn extra_session_tabs(&self, id: crate::bsp::PaneId) -> &[usize] {
+    /// The configured (active strip) kind in the compatibility vocabulary.
+    pub(crate) fn active_pane_kind(&self, id: crate::bsp::PaneId) -> pane::Kind {
         self.win
-            .session_tabs
-            .get(&id)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+            .tab_strip(id)
+            .and_then(TabStrip::active_tab)
+            .map_or(pane::Kind::Detail, Tab::legacy_kind)
     }
 
-    /// The extra Session tab a pane is showing, if any. `view_id` takes it so
-    /// L4.0b can give each (pane, tab) its own view; this stage ignores it.
-    pub(super) fn session_tab_of(&self, id: crate::bsp::PaneId) -> Option<usize> {
-        match self.kind_in(id) {
-            pane::Kind::SessionTab(tab) => Some(tab),
-            _ => None,
+    pub fn extra_session_tabs(&self, id: crate::bsp::PaneId) -> Vec<usize> {
+        self.win
+            .tab_strip(id)
+            .into_iter()
+            .flat_map(|strip| strip.tabs().iter())
+            .filter_map(|tab| match tab.kind() {
+                TabKind::Session(_) if tab.session_slot() > 0 => Some(tab.session_slot()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn ensure_layout_strips(&mut self) {
+        let panes: Vec<crate::bsp::PaneId> = self
+            .win
+            .layout
+            .panes(ratatui::layout::Rect::default())
+            .into_iter()
+            .map(|pane| pane.id)
+            .collect();
+        for pane in panes {
+            if !self.win.tabs.contains_key(&pane) {
+                self.add_default_strip(pane);
+            }
         }
     }
 
-    pub(super) fn add_session_tab(&mut self, id: crate::bsp::PaneId) {
-        let tabs = self.win.session_tabs.entry(id).or_default();
-        let tab = tabs.last().copied().unwrap_or_default() + 1;
-        tabs.push(tab);
-        self.win.layout.set_focus(id);
-        self.set_kind_in(id, pane::Kind::SessionTab(tab));
+    pub(super) fn ensure_strip(&mut self, pane: crate::bsp::PaneId) {
+        if !self.win.tabs.contains_key(&pane) {
+            self.add_default_strip(pane);
+        }
     }
 
-    /// The kind shown in a specific pane.
+    /// Build the legacy default strip for a pane that did not get one
+    /// explicitly: primary Session tab, Detail, Answer, System, plus explicit
+    /// tabs for shared (ownerless) shells, with Detail active.
+    pub(super) fn add_default_strip(&mut self, pane: crate::bsp::PaneId) -> TabId {
+        let session = self.ws.current_id();
+        let view = self.allocate_session_view(session);
+        let mut strip = TabStrip::new();
+        let session_id = self.win.allocate_tab_id();
+        strip.push(Tab::session(session_id, view, 0));
+        let detail_id = self.win.allocate_tab_id();
+        strip.push(Tab::new(detail_id, TabKind::Detail));
+        let answer_id = self.win.allocate_tab_id();
+        strip.push(Tab::new(answer_id, TabKind::Answer));
+        let system_id = self.win.allocate_tab_id();
+        strip.push(Tab::new(system_id, TabKind::System));
+        strip.activate(detail_id);
+        let shared: Vec<ShellId> = self
+            .shells
+            .iter()
+            .filter_map(|(&shell, tab)| tab.owner.is_none().then_some(shell))
+            .collect();
+        for shell in shared {
+            let id = self.win.allocate_tab_id();
+            insert_tab_canonical(&mut strip, Tab::new(id, TabKind::Shell(shell)));
+        }
+        self.win.tabs.insert(pane, strip);
+        session_id
+    }
+
+    /// The initial pane shows the Session tab, as the old configured Wall did.
+    pub(super) fn install_initial_strip(&mut self) {
+        let pane = self.win.layout.focus();
+        let session_tab = self.add_default_strip(pane);
+        if let Some(strip) = self.win.tab_strip_mut(pane) {
+            strip.activate(session_tab);
+        }
+    }
+
+    /// Allocate a SessionView bound to `session` and seed it from the current
+    /// projection when the session already has an installed snapshot.
+    pub(super) fn allocate_session_view(&mut self, session: SessionId) -> SessionViewId {
+        let id = self.win.views.allocate(session);
+        if let Some(record) = self.ws.get(session) {
+            if record.snapshot().is_some() {
+                let slots = record.projection().wall_ids.len();
+                let view = self.win.views.get_mut(id);
+                view.slots = slots;
+                view.sel = (slots > 0).then_some(0);
+                // Recordings stay parked at the top until the user follows them.
+                view.follow = false;
+            }
+        }
+        id
+    }
+
+    /// The tab currently displayed by a pane. When the configured active tab
+    /// is an unsupported Answer/System tab in an import, the Detail fallback
+    /// is the displayed tab; it mirrors `kind_in`.
+    fn effective_tab(&self, pane: crate::bsp::PaneId) -> Option<Tab> {
+        let strip = self.win.tab_strip(pane)?;
+        let active = strip.active_tab()?;
+        if self.supports_tab(active.legacy_kind()) {
+            return Some(active);
+        }
+        if let Some(detail) = strip
+            .tabs()
+            .iter()
+            .find(|tab| tab.kind() == TabKind::Detail)
+        {
+            return Some(*detail);
+        }
+        if let Some(wall) = strip
+            .tabs()
+            .iter()
+            .find(|tab| matches!(tab.kind(), TabKind::Session(_)) && tab.session_slot() == 0)
+        {
+            return Some(*wall);
+        }
+        strip
+            .tabs()
+            .iter()
+            .find(|tab| self.supports_tab(tab.legacy_kind()))
+            .copied()
+            .or(Some(active))
+    }
+
+    pub(crate) fn effective_tab_id(&self, pane: crate::bsp::PaneId) -> Option<TabId> {
+        self.effective_tab(pane).map(Tab::id)
+    }
+
+    /// The displayed kind of a pane, falling back from an unsupported active
+    /// tab to Detail (or Wall when Detail is not in the strip).
     pub fn kind_in(&self, id: crate::bsp::PaneId) -> pane::Kind {
-        let active = self.configured_kind(id);
+        let active = self.active_pane_kind(id);
         if self.supports_tab(active) {
             active
-        } else if !self.win.closed_tabs.contains(&(id, pane::Kind::Detail)) {
+        } else if self
+            .win
+            .tab_strip(id)
+            .is_some_and(|strip| strip.tabs().iter().any(|tab| tab.kind() == TabKind::Detail))
+        {
             pane::Kind::Detail
         } else {
             pane::Kind::Wall
         }
     }
 
-    pub(super) fn configured_kind(&self, id: crate::bsp::PaneId) -> pane::Kind {
-        self.win
-            .kinds
-            .get(&id)
-            .copied()
-            .unwrap_or(pane::Kind::Detail)
+    pub(super) fn add_session_tab(&mut self, id: crate::bsp::PaneId) {
+        self.ensure_strip(id);
+        let next = self.extra_session_tabs(id).into_iter().max().unwrap_or(0) + 1;
+        let session = self.ws.current_id();
+        let view = self.allocate_session_view(session);
+        let tab_id = self.win.allocate_tab_id();
+        let tab = Tab::session(tab_id, view, next);
+        if let Some(strip) = self.win.tab_strip_mut(id) {
+            insert_tab_canonical(strip, tab);
+        }
+        self.win.layout.set_focus(id);
+        self.activate_tab(id, tab_id);
     }
 
-    pub fn set_kind_in(&mut self, id: crate::bsp::PaneId, kind: pane::Kind) {
+    /// Reopen every default tab of a pane that is not currently in its strip.
+    fn reopen_default_tabs(&mut self, id: crate::bsp::PaneId) {
+        self.ensure_strip(id);
+        for kind in [
+            pane::Kind::Wall,
+            pane::Kind::Detail,
+            pane::Kind::Answer,
+            pane::Kind::System,
+        ] {
+            if !self.tab_is_open(id, kind) {
+                let _ = self.open_tab_for_kind(id, kind);
+            }
+        }
+        self.sync_session_views();
+    }
+
+    fn open_tab_for_kind(&mut self, pane: crate::bsp::PaneId, kind: pane::Kind) -> Option<TabId> {
+        let (tab, id) = match kind {
+            pane::Kind::Wall => {
+                let session = self.ws.current_id();
+                let view = self.allocate_session_view(session);
+                let id = self.win.allocate_tab_id();
+                (Tab::session(id, view, 0), id)
+            }
+            pane::Kind::SessionTab(slot) if slot > 0 => {
+                let session = self.ws.current_id();
+                let view = self.allocate_session_view(session);
+                let id = self.win.allocate_tab_id();
+                (Tab::session(id, view, slot), id)
+            }
+            pane::Kind::Detail => {
+                let id = self.win.allocate_tab_id();
+                (Tab::new(id, TabKind::Detail), id)
+            }
+            pane::Kind::Answer => {
+                let id = self.win.allocate_tab_id();
+                (Tab::new(id, TabKind::Answer), id)
+            }
+            pane::Kind::System => {
+                let id = self.win.allocate_tab_id();
+                (Tab::new(id, TabKind::System), id)
+            }
+            pane::Kind::Shell(shell)
+                if self.shells.contains_key(&shell)
+                    || self.missing_shells.contains_key(&shell)
+                    || self.win.pending_shells.contains_key(&shell) =>
+            {
+                let id = self.win.allocate_tab_id();
+                (Tab::new(id, TabKind::Shell(shell)), id)
+            }
+            _ => return None,
+        };
+        let strip = self.win.tab_strip_mut(pane)?;
+        let inserted = if strip.tabs().iter().any(|tab| tab.id() == id) {
+            false
+        } else {
+            let already = strip.tabs().iter().any(|tab| tab.legacy_kind() == kind);
+            if already {
+                false
+            } else {
+                insert_tab_canonical(strip, tab);
+                true
+            }
+        };
+        if inserted {
+            Some(id)
+        } else {
+            // The identity was allocated but not placed; keep it reserved and
+            // return the existing tab for this kind instead.
+            strip
+                .tabs()
+                .iter()
+                .find(|tab| tab.legacy_kind() == kind)
+                .map(|tab| tab.id())
+        }
+    }
+
+    /// Activate one tab by its stable identity. A stale identity does nothing.
+    pub(super) fn activate_tab(&mut self, pane: crate::bsp::PaneId, tab: TabId) -> bool {
+        let Some(entry) = self.win.tab_strip(pane).and_then(|strip| strip.tab(tab)) else {
+            return false;
+        };
+        let kind = entry.legacy_kind();
         if !self.supports_tab(kind) {
-            return;
+            return false;
         }
         if self
             .selection
             .as_ref()
-            .is_some_and(|selection| selection.area.pane == id && selection.area.kind != kind)
+            .is_some_and(|selection| selection.area.pane == pane && selection.area.kind != kind)
         {
             self.clear_text_selection();
         }
         if self
             .shell_scroll_drag
-            .is_some_and(|(owner, shell, _)| owner == id && kind != pane::Kind::Shell(shell))
+            .is_some_and(|(owner, shell, _)| owner == pane && kind != pane::Kind::Shell(shell))
         {
             self.shell_scroll_drag = None;
         }
         if self
             .child_drag
-            .is_some_and(|(pane, shell, _)| pane == id && kind != pane::Kind::Shell(shell))
+            .is_some_and(|(owner, shell, _)| owner == pane && kind != pane::Kind::Shell(shell))
         {
             self.child_drag = None;
         }
-        self.win.closed_tabs.remove(&(id, kind));
-        self.win.kinds.insert(id, kind);
-        if kind != pane::Kind::Detail && self.detail_scroll_drag.is_some_and(|(pane, _)| pane == id)
+        if let Some(strip) = self.win.tab_strip_mut(pane) {
+            strip.activate(tab);
+        }
+        if kind != pane::Kind::Detail
+            && self
+                .detail_scroll_drag
+                .is_some_and(|(owner, _)| owner == pane)
         {
             self.detail_scroll_drag = None;
         }
-        // Showing a Session tab is what opens it, so it gets a view of its own here.
-        self.sync_session_views();
+        true
+    }
+
+    pub fn set_kind_in(&mut self, id: crate::bsp::PaneId, kind: pane::Kind) {
+        self.ensure_strip(id);
+        if !self.supports_tab(kind) {
+            return;
+        }
+        let existing = self
+            .win
+            .tab_strip(id)
+            .and_then(|strip| strip.tabs().iter().find(|tab| tab.legacy_kind() == kind))
+            .map(|tab| tab.id());
+        let tab = existing.or_else(|| self.open_tab_for_kind(id, kind));
+        if let Some(tab) = tab {
+            self.activate_tab(id, tab);
+        }
     }
 
     /// Sets the kind of the focused pane.
@@ -170,41 +467,61 @@ impl App {
         matches!(self.kind(), pane::Kind::Shell(_))
     }
 
+    /// Remove one tab from its strip and drop everything that lived with it.
+    fn remove_tab(&mut self, pane: crate::bsp::PaneId, tab: TabId) -> Option<Tab> {
+        let removed = self.win.tab_strip_mut(pane)?.remove(tab)?;
+        if let TabKind::Session(view) = removed.kind() {
+            self.win.views.remove(view);
+            if self.win.session_focus == Some(view) {
+                self.win.session_focus = None;
+            }
+        }
+        self.win.details.remove(&removed.id());
+        self.win.answers.remove(&removed.id());
+        Some(removed)
+    }
+
+    /// Drop Detail/Answer state for a tab removed by a bulk strip operation.
+    pub(super) fn forget_tab_state(&mut self, tab: Tab) {
+        if let TabKind::Session(view) = tab.kind() {
+            self.win.views.remove(view);
+            if self.win.session_focus == Some(view) {
+                self.win.session_focus = None;
+            }
+        }
+        self.win.details.remove(&tab.id());
+        self.win.answers.remove(&tab.id());
+    }
+
     pub(super) fn close_focused_tab(&mut self) {
-        use pane::Kind;
-        let kind = self.kind();
-        let id = self.win.layout.focus();
-        let Some(fallback) = self.open_tabs(id).find(|&tab| tab != kind) else {
+        let pane = self.win.layout.focus();
+        let Some(active) = self.effective_tab(pane) else {
             return;
         };
-        self.set_kind(fallback);
-        if let Kind::SessionTab(tab) = kind {
-            if let Some(tabs) = self.win.session_tabs.get_mut(&id) {
-                tabs.retain(|&open| open != tab);
-            }
-        } else {
-            self.win.closed_tabs.insert((id, kind));
-        }
-        if let Kind::Shell(shell_id) = kind {
+        let kind = self.kind();
+        let Some(fallback) = self.open_tabs(pane).find(|&tab| tab != kind) else {
+            return;
+        };
+        self.set_kind_in(pane, fallback);
+        let Some(removed) = self.remove_tab(pane, active.id()) else {
+            return;
+        };
+        if let TabKind::Shell(shell_id) = removed.kind() {
             if self
                 .shell_scroll_drag
-                .is_some_and(|(pane, shell, _)| pane == id && shell == shell_id)
+                .is_some_and(|(owner, shell, _)| owner == pane && shell == shell_id)
             {
                 self.shell_scroll_drag = None;
             }
             self.remove_unused_shell(shell_id);
         }
-        match kind {
-            Kind::Detail => {
-                self.win.details.remove(&id);
-            }
-            Kind::Answer => {
-                self.win.answers.remove(&id);
-            }
-            _ => {}
-        }
-        // The closed tab's view goes with it; every other view keeps its state.
+        // Every other view keeps its state; the closed tab's view is gone.
         self.sync_session_views();
         self.hits = HitRects::default();
+    }
+
+    /// Reopen every closed default tab in a pane (Shift+click on `+`).
+    pub(super) fn reopen_closed_tabs(&mut self, pane: crate::bsp::PaneId) {
+        self.reopen_default_tabs(pane);
     }
 }

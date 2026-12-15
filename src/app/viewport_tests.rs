@@ -72,13 +72,17 @@ fn imported_gev_workspace_and_shell() {
     let area = app.hits.blocks[1].1;
     click(&mut app, area);
     frame(&mut app, &mut terminal);
-    let detail = *app
+    let detail = app
         .win
-        .kinds
+        .tabs
         .iter()
-        .find(|(_, kind)| **kind == Kind::Detail)
-        .unwrap()
-        .0;
+        .find_map(|(&pane, strip)| {
+            strip
+                .active_tab()
+                .is_some_and(|tab| tab.legacy_kind() == Kind::Detail)
+                .then_some(pane)
+        })
+        .unwrap();
     let text = body_text(&app, &terminal, detail);
     assert!(
         text.contains("Retrieval")
@@ -561,11 +565,14 @@ fn zoom_maximizes_the_focused_pane_and_restores_the_nested_split() {
         app.hits.tabs.iter().all(|(_, owner, _)| *owner == right),
         "the maximized view owns every tab rectangle"
     );
+    let detail_id = app
+        .tab_id_for_kind(right, Kind::Detail)
+        .expect("the right pane has a Detail tab");
     let tab = app
         .hits
         .tabs
         .iter()
-        .find(|(kind, owner, _)| *owner == right && *kind == Kind::Detail)
+        .find(|(id, owner, _)| *owner == right && *id == detail_id)
         .expect("the zoomed pane keeps its tab strip");
     assert!(tab.2.y > tree.y && tab.2.y < tree.bottom());
     assert!(
@@ -604,11 +611,14 @@ fn a_zoomed_pane_keeps_its_tabs_and_switches_them() {
 
     let tree = app.hits.tree.unwrap().0;
     assert_eq!(app.hits.pane_rects, [(left, tree)]);
+    let wall_id = app
+        .tab_id_for_kind(left, Kind::Wall)
+        .expect("the left pane has a Session tab");
     let session_tab = app
         .hits
         .tabs
         .iter()
-        .find(|(kind, owner, _)| *owner == left && *kind == Kind::Wall)
+        .find(|(id, owner, _)| *owner == left && *id == wall_id)
         .map(|(_, _, rect)| *rect)
         .expect("the Session tab is on the zoomed tab strip");
     click(&mut app, session_tab);
@@ -705,9 +715,7 @@ fn zoom_rebuilds_mouse_hit_regions_before_during_and_after() {
         "the cell belonged to the pane that zoom hides"
     );
     let scroll_before = app
-        .win
-        .details
-        .get(&right)
+        .detail_view(right)
         .map_or(0, |view| view.viewport.scroll);
     mouse(
         &mut app,
@@ -723,9 +731,7 @@ fn zoom_rebuilds_mouse_hit_regions_before_during_and_after() {
     );
     assert_eq!(app.win.layout.focus(), right);
     let scroll_after = app
-        .win
-        .details
-        .get(&right)
+        .detail_view(right)
         .map_or(0, |view| view.viewport.scroll);
     assert!(
         scroll_after > scroll_before,

@@ -586,7 +586,7 @@ impl App {
                     .find(|(_, rect)| rect.contains(position))
                 {
                     if m.modifiers.contains(KeyModifiers::SHIFT) {
-                        self.win.closed_tabs.retain(|(owner, _)| *owner != id);
+                        self.reopen_closed_tabs(id);
                     } else {
                         self.add_session_tab(id);
                     }
@@ -633,15 +633,19 @@ impl App {
                     return;
                 }
 
-                if let Some(&(kind, owner, _)) = self
+                if let Some(&(tab, owner, _)) = self
                     .hits
                     .tabs
                     .iter()
                     .find(|(_, _, rect)| rect.contains(position))
                 {
-                    if !matches!(kind, pane::Kind::Shell(_)) || self.tab_is_open(owner, kind) {
+                    if self
+                        .win
+                        .tab_strip(owner)
+                        .is_some_and(|strip| strip.contains(tab))
+                    {
                         self.win.layout.set_focus(owner);
-                        self.set_kind_in(owner, kind);
+                        self.activate_tab(owner, tab);
                     }
                     return;
                 }

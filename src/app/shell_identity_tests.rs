@@ -508,9 +508,12 @@ fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
         .hits
         .tabs
         .iter()
-        .filter_map(|&(kind, pane, rect)| match kind {
-            Kind::Shell(id) if pane == original => Some((id, rect)),
-            _ => None,
+        .filter_map(|&(tab, pane, rect)| {
+            let kind = app.win.tab_strip(pane)?.tab(tab)?.kind();
+            match kind {
+                TabKind::Shell(id) if pane == original => Some((id, rect)),
+                _ => None,
+            }
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -589,7 +592,12 @@ fn shared_selection_and_closed_markers_survive_unrelated_removal() {
 
     app.set_kind(Kind::Shell(earlier));
     app.close_focused_tab();
-    assert!(app.win.closed_tabs.contains(&(original, shared)));
+    assert!(
+        app.win
+            .tab_strip(original)
+            .is_some_and(|strip| !strip.tabs().iter().any(|tab| tab.legacy_kind() == shared)),
+        "the closed shared tab is gone from this pane's strip"
+    );
     assert!(!app.tab_is_open(original, shared));
     assert_eq!(app.kind_in(other), shared);
 
@@ -599,7 +607,11 @@ fn shared_selection_and_closed_markers_survive_unrelated_removal() {
     app.set_kind(shared);
     app.close_focused_tab();
     assert!(!app.shells.contains_key(&shared_id));
-    assert!(!app.win.closed_tabs.iter().any(|&(_, kind)| kind == shared));
+    assert!(!app
+        .win
+        .tabs
+        .values()
+        .any(|strip| strip.tabs().iter().any(|tab| tab.legacy_kind() == shared)));
 }
 
 #[test]
@@ -616,17 +628,18 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
             app.set_kind_in(0, Kind::Shell(shared));
         }
         let area = Rect::new(50, 2, 8, 1);
+        let shared_tab = app
+            .tab_id_for_kind(pane, Kind::Shell(shared))
+            .expect("the shared shell is placed in this pane's strip");
         app.hits.add_session_tabs.push((pane, area));
-        app.hits.tabs.push((Kind::Shell(shared), pane, area));
+        app.hits.tabs.push((shared_tab, pane, area));
         app.shell_scroll_drag = Some((pane, shared, 0));
         app.tab_menu = Some((pane, area));
 
         app.close_focused_pane();
 
         assert_eq!(app.win.layout.focus(), 0);
-        assert!(!app.win.kinds.contains_key(&pane));
-        assert!(!app.win.session_tabs.contains_key(&pane));
-        assert!(!app.win.closed_tabs.iter().any(|&(id, _)| id == pane));
+        assert!(!app.win.tabs.contains_key(&pane));
         assert!(!app.shells.contains_key(&owned));
         assert!(app.shell_scroll_drag.is_none());
         assert!(app.tab_menu.is_none());
@@ -649,6 +662,6 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
             },
             10,
         );
-        assert!(!app.win.session_tabs.contains_key(&pane));
+        assert!(!app.win.tabs.contains_key(&pane));
     }
 }

@@ -14,7 +14,9 @@ impl App {
         ratio: f32,
     ) -> Option<crate::bsp::PaneId> {
         let target = self.win.layout.focus();
-        self.win.layout.split(target, dir, ratio)
+        let pane = self.win.layout.split(target, dir, ratio)?;
+        self.ensure_strip(pane);
+        Some(pane)
     }
 
     pub fn open_prompt_workspace(&mut self) {
@@ -88,19 +90,15 @@ impl App {
         // Splitting targets the workspace, not the maximized view.
         self.win.zoom = None;
         if let Some(id) = self.win.layout.split(self.win.layout.focus(), dir, 0.62) {
-            use pane::Kind;
-            self.win.closed_tabs.extend(
-                [Kind::Wall, Kind::Detail, Kind::Answer, Kind::System]
-                    .into_iter()
-                    .chain(self.shells.keys().copied().map(Kind::Shell))
-                    .map(|kind| (id, kind)),
-            );
+            // A split pane starts with only its new terminal tab (or Detail when the
+            // shell could not start); no other tab is copied into it.
+            self.win.tabs.insert(id, TabStrip::new());
             match self.spawn_shell(&crate::shell::executable()) {
                 Ok(shell) => {
                     let shell_id = self.insert_shell(shell, id);
-                    self.set_kind_in(id, Kind::Shell(shell_id));
+                    self.set_kind_in(id, pane::Kind::Shell(shell_id));
                 }
-                Err(_) => self.set_kind_in(id, Kind::Detail),
+                Err(_) => self.set_kind_in(id, pane::Kind::Detail),
             }
         }
     }
@@ -108,30 +106,35 @@ impl App {
     /// Ctrl-W closes the focused pane or requests confirmation to quit.
     pub(super) fn close_focused_pane(&mut self) {
         let focused = self.win.layout.focus();
+        let active_shell = self
+            .win
+            .tab_strip(focused)
+            .and_then(TabStrip::active_tab)
+            .and_then(|tab| match tab.kind() {
+                TabKind::Shell(shell) => Some(shell),
+                _ => None,
+            });
         if !self.win.layout.close(focused) {
             self.confirm_quit = true;
             return;
         }
-        self.win.session_tabs.remove(&focused);
-        self.win.details.remove(&focused);
-        self.win.answers.remove(&focused);
-        self.win.closed_tabs.retain(|(id, _)| *id != focused);
-        let active = self.win.kinds.remove(&focused);
+        if let Some(strip) = self.win.tabs.remove(&focused) {
+            for tab in strip.tabs().to_vec() {
+                self.forget_tab_state(tab);
+            }
+        }
         let mut shells_to_close: Vec<_> = self
             .shells
             .iter()
             .rev()
             .filter_map(|(&shell_id, shell)| {
-                (shell.owner == Some(focused) || active == Some(pane::Kind::Shell(shell_id)))
-                    .then_some(shell_id)
+                (shell.owner == Some(focused) || active_shell == Some(shell_id)).then_some(shell_id)
             })
             .collect();
         shells_to_close.extend(
             self.missing_shells
                 .iter()
-                .filter(|(&id, shell)| {
-                    shell.owner == Some(focused) || active == Some(pane::Kind::Shell(id))
-                })
+                .filter(|(&id, shell)| shell.owner == Some(focused) || active_shell == Some(id))
                 .map(|(&id, _)| id),
         );
         for shell_id in shells_to_close {
@@ -155,6 +158,7 @@ impl App {
         // Zoom is presentation over one tree, so a structural change drops it, and so does a tab
         // plan that belonged to the replaced layout.
         self.win.zoom = None;
+        self.drop_pending_shell_tabs();
         self.win.pending_shells.clear();
     }
 }

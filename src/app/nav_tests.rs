@@ -81,13 +81,17 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     .unwrap();
     let mut app = App::from_session(session);
     app.open_prompt_workspace();
-    let detail = *app
+    let detail = app
         .win
-        .kinds
+        .tabs
         .iter()
-        .find(|(_, k)| **k == Kind::Detail)
-        .unwrap()
-        .0;
+        .find_map(|(&pane, strip)| {
+            strip
+                .active_tab()
+                .is_some_and(|tab| tab.legacy_kind() == Kind::Detail)
+                .then_some(pane)
+        })
+        .unwrap();
     let mut terminal = Terminal::new(TestBackend::new(112, 24)).unwrap();
     frame(&mut app, &mut terminal);
     let slots = app.hits.blocks.clone();
@@ -503,11 +507,14 @@ fn text_selection_yields_to_controls_and_shift_drag() {
         divider.y,
     );
 
+    let system_tab = app
+        .tab_id_for_kind(origin, Kind::System)
+        .expect("the origin pane has a Request tab");
     let tab = app
         .hits
         .tabs
         .iter()
-        .find(|&&(kind, pane, _)| kind == Kind::System && pane == origin)
+        .find(|&&(id, pane, _)| id == system_tab && pane == origin)
         .unwrap()
         .2;
     mouse(
@@ -637,7 +644,7 @@ fn wheel_dispatch_at_every_split_cell() {
                     mouse(&mut app, MouseEventKind::ScrollDown, x, y);
                 }
                 for p in &panes {
-                    let v = &mut app.win.details.get_mut(&p.id).unwrap().viewport;
+                    let v = &mut app.detail_view_mut(p.id).viewport;
                     assert_eq!(
                         v.scroll,
                         if Some(p.id) == owner { 6 } else { 0 },

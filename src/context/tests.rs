@@ -391,7 +391,7 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
     render(&mut app, 90, 18);
     let (pane, button) = app.hits.detail_pin_buttons[0];
     click(&mut app, button);
-    let pinned = app.win.details[&pane].pinned.clone().unwrap();
+    let pinned = app.detail_view(pane).unwrap().pinned.clone().unwrap();
     assert_eq!(app.detail_input(pane).unwrap().item.line, 3);
     for count in [5, 6] {
         app.install_snapshot(snapshot(count));
@@ -399,7 +399,10 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
         let screen = render(&mut app, 90, 18);
         assert_eq!(app.view().sel, Some(3));
         assert_eq!(app.detail_input(pane).unwrap().item.line, 3);
-        assert_eq!(app.win.details[&pane].pinned.as_ref(), Some(&pinned));
+        assert_eq!(
+            app.detail_view(pane).unwrap().pinned.as_ref(),
+            Some(&pinned)
+        );
         assert!(screen.to_string().contains("Round 02 · input 2"));
     }
     app.install_snapshot(snapshot(2));
@@ -407,7 +410,10 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
     assert!(render(&mut app, 90, 18)
         .to_string()
         .contains("Pinned input unavailable"));
-    assert_eq!(app.win.details[&pane].pinned.as_ref(), Some(&pinned));
+    assert_eq!(
+        app.detail_view(pane).unwrap().pinned.as_ref(),
+        Some(&pinned)
+    );
 }
 
 #[test]
@@ -585,7 +591,7 @@ fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
     render(&mut app, 128, 26);
     let (detail, pin) = app.hits.detail_pin_buttons[0];
     click(&mut app, pin);
-    let pinned = app.win.details[&detail].pinned.clone().unwrap();
+    let pinned = app.detail_view(detail).unwrap().pinned.clone().unwrap();
     let area = app
         .hits
         .text_areas
@@ -627,7 +633,10 @@ fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
     assert!(frame.to_string().contains("Round 01"));
     key(&mut app, KeyCode::Char('j'));
     assert_eq!((app.view().left, app.view().scroll), (1, 1));
-    assert_eq!(app.win.details[&detail].pinned.as_ref(), Some(&pinned));
+    assert_eq!(
+        app.detail_view(detail).unwrap().pinned.as_ref(),
+        Some(&pinned)
+    );
 }
 
 #[test]
@@ -711,7 +720,7 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
         let (pane, button) = app.hits.detail_pin_buttons[0];
         click(&mut app, button);
         let frame = render(&mut app, 128, 26);
-        let pinned = app.win.details[&pane].pinned.clone().unwrap();
+        let pinned = app.detail_view(pane).unwrap().pinned.clone().unwrap();
         let detail = panes.iter().find(|(id, _)| *id == pane).unwrap().1;
         for size in Size::ALL {
             app.view_mut().size = size;
@@ -732,7 +741,10 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
                 click(&mut app, Rect::new(r.right() - 1, r.bottom() - 1, 1, 1));
                 assert_eq!(app.view().sel, Some(i));
             }
-            assert_eq!(app.win.details[&pane].pinned.as_ref(), Some(&pinned));
+            assert_eq!(
+                app.detail_view(pane).unwrap().pinned.as_ref(),
+                Some(&pinned)
+            );
             app.win.layout.set_focus(0);
             key(&mut app, KeyCode::End);
             render(&mut app, 128, 26);
@@ -743,7 +755,7 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
             render(&mut app, 128, 26);
         }
         click(&mut app, button);
-        assert!(app.win.details[&pane].pinned.is_none());
+        assert!(app.detail_view(pane).unwrap().pinned.is_none());
     }
 }
 

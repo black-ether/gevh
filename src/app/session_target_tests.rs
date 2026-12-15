@@ -235,10 +235,10 @@ fn detail_follows_the_source_view_and_its_session() {
     // A pin stays fixed to the qualified session even when focus moves.
     app.win.session_focus = Some(second_view);
     let pinned = app.detail_id(detail).unwrap();
-    app.win.details.entry(detail).or_default().pinned = Some(pinned.clone());
+    app.detail_view_mut(detail).pinned = Some(pinned.clone());
     app.win.session_focus = Some(first_view);
     assert_eq!(app.detail_id(detail), Some(pinned));
-    app.win.details.entry(detail).or_default().pinned = None;
+    app.detail_view_mut(detail).pinned = None;
     assert_eq!(
         app.detail_id(detail).map(|target| target.session),
         Some(first_session)
@@ -255,17 +255,23 @@ impl App {
 fn pins_remain_correct_across_playback_seek_and_restart() {
     let mut app = App::load_recording("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     app.open_prompt_workspace();
-    let detail = *app
+    let detail = app
         .win
-        .kinds
+        .tabs
         .iter()
-        .find(|(_, kind)| **kind == pane::Kind::Detail)
-        .unwrap()
-        .0;
+        .find_map(|(&pane, strip)| {
+            strip
+                .active_tab()
+                .is_some_and(|tab| tab.legacy_kind() == pane::Kind::Detail)
+                .then_some(pane)
+        })
+        .unwrap();
     let session = app.current_session_id();
     app.view_mut().sel = Some(7);
     app.toggle_detail_pin(detail);
-    let pinned = app.win.details[&detail]
+    let pinned = app
+        .detail_view(detail)
+        .unwrap()
         .pinned
         .clone()
         .expect("the selected activity is pinned");
@@ -273,9 +279,17 @@ fn pins_remain_correct_across_playback_seek_and_restart() {
 
     let t = Instant::now();
     app.control_at(PlaybackAction::Toggle, t);
-    assert_eq!(app.win.details[&detail].pinned, Some(pinned.clone()));
     assert_eq!(
-        app.win.details[&detail].pinned.as_ref().unwrap().session,
+        app.detail_view(detail).unwrap().pinned,
+        Some(pinned.clone())
+    );
+    assert_eq!(
+        app.detail_view(detail)
+            .unwrap()
+            .pinned
+            .as_ref()
+            .unwrap()
+            .session,
         session
     );
     assert_eq!(
@@ -287,7 +301,10 @@ fn pins_remain_correct_across_playback_seek_and_restart() {
     app.seek(Duration::MAX);
     assert_eq!(app.detail_id(detail), Some(pinned.clone()));
     app.seek(Duration::ZERO);
-    assert_eq!(app.win.details[&detail].pinned, Some(pinned.clone()));
+    assert_eq!(
+        app.detail_view(detail).unwrap().pinned,
+        Some(pinned.clone())
+    );
     assert_eq!(app.detail_id(detail), None);
     app.seek(Duration::MAX);
     assert_eq!(app.detail_id(detail), Some(pinned));
@@ -324,7 +341,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     let other_before = inspection(&app, other_view);
     let detail = detail_pane(&mut app);
     {
-        let view = app.win.details.entry(detail).or_default();
+        let view = app.detail_view_mut(detail);
         view.pinned = Some(stale_target.clone());
         view.viewport.event = Some(stale_target.clone());
     }
@@ -353,7 +370,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     assert!(view.other_wall.is_none());
     assert!(view.wall_anchor.is_none());
     assert!(!view.reveal_mapped);
-    let detail_view = &app.win.details[&detail];
+    let detail_view = &app.detail_view(detail).unwrap();
     assert!(detail_view.pinned.is_none());
     assert!(detail_view.viewport.event.is_none());
     assert_eq!(app.slot_in_wall(&stale_saved, false), None);

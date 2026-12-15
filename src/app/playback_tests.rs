@@ -188,20 +188,20 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
     frame(&mut app, 160);
     let pin = app.hits.detail_pin_buttons[0].1;
     click(&mut app, pin);
-    assert!(!app.win.details[&pane].live);
+    assert!(!app.detail_view(pane).unwrap().live);
     app.advance_playback(t + Duration::from_secs(4));
     assert_eq!(app.detail_id(pane), Some(id.clone()));
     app.control_at(Toggle, t + Duration::from_secs(5));
     frame(&mut app, 160);
-    assert_eq!(app.win.details[&pane].pinned, Some(id.clone()));
+    assert_eq!(app.detail_view(pane).unwrap().pinned, Some(id.clone()));
     assert!(app.detail_event_index(pane).is_none());
     app.advance_playback(t + Duration::from_millis(5600));
     assert_eq!(app.detail_id(pane), Some(id));
     frame(&mut app, 160);
     click(&mut app, live);
-    assert!(app.win.details[&pane].pinned.is_none() && app.win.details[&pane].live);
+    assert!(app.detail_view(pane).unwrap().pinned.is_none() && app.detail_view(pane).unwrap().live);
     click(&mut app, live);
-    assert!(!app.win.details[&pane].live);
+    assert!(!app.detail_view(pane).unwrap().live);
     assert!(app.detail_input(pane).is_some());
 }
 
@@ -238,7 +238,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
             app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
             selected
         );
-        assert!(app.win.details[&pane].live);
+        assert!(app.detail_view(pane).unwrap().live);
     }
     app.toggle_wall();
     frame(&mut app, 100);
@@ -255,7 +255,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
         app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
         selected
     );
-    assert!(app.win.details[&pane].live);
+    assert!(app.detail_view(pane).unwrap().live);
 
     let mut reader =
         crate::session::Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
@@ -696,7 +696,7 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         assert!(!app.context().references.is_empty());
         app.seek(Duration::ZERO);
         assert!(frame(&mut app, 120).contains("Waiting for pinned item"));
-        assert_eq!(app.win.details[&pane].pinned, pinned);
+        assert_eq!(app.detail_view(pane).unwrap().pinned, pinned);
         assert!(app.context().references.is_empty());
         assert!(app.view().sel.is_none_or(|i| i < app.view().slots));
         app.seek(Duration::from_millis(7367));

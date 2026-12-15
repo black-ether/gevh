@@ -242,7 +242,7 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
     let subject = app.slot_id(wall, slot);
     assert_eq!(app.detail_id(right), Some(subject.clone()));
     assert_eq!(
-        app.win.details[&right].viewport.event,
+        app.detail_view(right).unwrap().viewport.event,
         Some(subject.clone())
     );
 
@@ -257,7 +257,7 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
         assert_eq!(app.win.views.get(wall).sel, Some(slot));
         assert_eq!(app.detail_id(right), Some(subject.clone()));
         assert_eq!(
-            app.win.details[&right].viewport.event,
+            app.detail_view(right).unwrap().viewport.event,
             Some(subject.clone())
         );
     }

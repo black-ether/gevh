@@ -34,6 +34,34 @@ fn window_state_owns_presentation_not_session_resources() {
 }
 
 #[test]
+fn window_allocates_unique_monotonic_tab_ids_and_never_reuses_them() {
+    let mut first = WindowState::new();
+    let a = first.allocate_tab_id();
+    let b = first.allocate_tab_id();
+    assert_ne!(a, b);
+    assert_eq!(b.value(), a.value() + 1);
+    assert_eq!(
+        TabId(b.value() + 1).value(),
+        b.value() + 1,
+        "ids are plain monotonic counters"
+    );
+
+    let mut second = WindowState::new();
+    assert_eq!(
+        second.allocate_tab_id().value(),
+        a.value(),
+        "the allocator is window-local"
+    );
+
+    let mut app = App::new();
+    let wall = app.tab_id_for_kind(0, pane::Kind::Wall).unwrap();
+    app.add_session_tab(0);
+    let extra = app.tab_id_for_kind(0, pane::Kind::SessionTab(1)).unwrap();
+    assert!(extra.value() > wall.value());
+    assert_ne!(extra, wall);
+}
+
+#[test]
 fn window_state_reset_leaves_a_live_reader_owned_by_the_record() {
     use std::time::Duration;
 

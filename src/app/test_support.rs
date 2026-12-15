@@ -89,10 +89,13 @@ pub(super) fn mode_button(app: &App, pane: PaneId) -> Rect {
 }
 
 pub(super) fn tab_rect(app: &App, pane: PaneId, kind: Kind) -> Rect {
+    let tab = app
+        .tab_id_for_kind(pane, kind)
+        .unwrap_or_else(|| panic!("pane {pane} has no {kind:?} tab in its strip"));
     app.hits
         .tabs
         .iter()
-        .find(|(tab, owner, _)| *tab == kind && *owner == pane)
+        .find(|(id, owner, _)| *id == tab && *owner == pane)
         .map(|(_, _, rect)| *rect)
         .unwrap_or_else(|| panic!("pane {pane} drew no {kind:?} tab"))
 }

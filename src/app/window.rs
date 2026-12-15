@@ -1,9 +1,9 @@
 //! Window-local layout and presentation state.
 //!
 //! [`WindowState`] is everything one window decides about how it shows the
-//! workspace's resources: the BSP tree and focus, pane kinds and tab collections,
-//! zoom, one [`Views`] registry with its pane/tab mappings and interaction focus,
-//! per-pane Detail and Answer inspection state, pending layout restoration input,
+//! workspace's resources: the BSP tree and focus, explicit tab strips with their
+//! [`TabId`] allocator, zoom, one [`Views`] registry and interaction focus,
+//! tab-keyed Detail and Answer inspection state, pending terminal restoration,
 //! the wall window height and the window's rendering knobs.
 //!
 //! Ownership boundary:
@@ -11,8 +11,9 @@
 //! - The window references sessions only by the stable [`SessionId`] its views and
 //!   Detail targets carry. It owns no snapshot, reader, playback engine or
 //!   projection; those belong to `Workspace`'s `SessionRecord`.
-//! - Terminal processes stay in `App.shells` until L4.1d; `pending_shells` here is
-//!   only the restore plan keyed by pane.
+//! - Terminal processes stay in `App.shells` until L4.1d. A terminal tab names
+//!   its [`ShellId`] directly; `pending_shells` only remembers the executable
+//!   each reserved terminal identity must start once restoration is accepted.
 //! - Shared preferences (appearance, shortcuts, layout presets, glyph/animation
 //!   toggles) and transient frame/input state (hit rectangles, drags, menus,
 //!   prompts, playback gestures, frame deadlines) stay on `App`.
@@ -20,7 +21,7 @@
 //! In L4.1 there is exactly one `WindowState`. Nothing here synchronises windows
 //! or names another window owner.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::*;
 
@@ -29,28 +30,27 @@ pub(crate) struct WindowState {
     /// BSP tree of panel panes, including focus. Pane ids are window-scoped and
     /// reused by replacement layouts.
     pub(crate) layout: crate::bsp::Layout,
-    /// What each pane is showing, by pane id.
-    pub(crate) kinds: HashMap<crate::bsp::PaneId, pane::Kind>,
-    /// Additional Session tabs per pane, as per-pane ordinals (L4.1c.2 replaces
-    /// these with an explicit tab strip).
-    pub(crate) session_tabs: HashMap<crate::bsp::PaneId, Vec<usize>>,
-    /// Default tabs hidden by the user, per pane.
-    pub(crate) closed_tabs: HashSet<(crate::bsp::PaneId, pane::Kind)>,
+    /// Explicit ordered tab strips by pane, each with its active tab identity.
+    pub(crate) tabs: HashMap<crate::bsp::PaneId, TabStrip>,
+    /// Monotonic window-local allocator: ids are never reused during this
+    /// window's lifetime, including across layout replacement. A fresh
+    /// `WindowState` starts a new window and a new allocator.
+    next_tab_id: u64,
     /// Transient presentation override: this pane fills the window while focused.
     pub(crate) zoom: Option<crate::bsp::PaneId>,
     /// Per-view presentation and inspection state, by stable identity.
     pub(crate) views: Views,
-    /// Which view displays each Session tab. `None` is the pane's Session tab,
-    /// `Some(n)` is its extra Session tab `n`.
-    pub(crate) view_ids: HashMap<(crate::bsp::PaneId, Option<usize>), SessionViewId>,
     /// The Session view input last reached; unpinned Detail follows it.
     pub(crate) session_focus: Option<SessionViewId>,
-    /// Per-pane Detail inspection state.
-    pub(crate) details: HashMap<crate::bsp::PaneId, DetailView>,
-    /// Per-pane Answer inspection state.
-    pub(crate) answers: HashMap<crate::bsp::PaneId, TextViewport>,
-    /// Terminal tabs a restored layout still has to spawn, per pane.
-    pub(super) pending_shells: HashMap<crate::bsp::PaneId, PendingTabs>,
+    /// Per-tab Detail inspection state. A Detail tab owns its state until it
+    /// closes; reopening the tab allocates a fresh tab and a fresh state.
+    pub(crate) details: HashMap<TabId, DetailView>,
+    /// Per-tab Answer inspection state.
+    pub(crate) answers: HashMap<TabId, TextViewport>,
+    /// Terminal identities reserved by a restored layout that have not been
+    /// spawned yet, with the executable each must run (`None` = configured
+    /// default). Placement lives in the strips, not here.
+    pub(super) pending_shells: HashMap<ShellId, Option<std::path::PathBuf>>,
     /// The wall is a rolling window: this many block rows are shown at most.
     pub(crate) window_rows: u16,
     /// Detail playback renders ASCII-only transport glyphs.
@@ -63,14 +63,10 @@ impl WindowState {
     pub(crate) fn new() -> Self {
         Self {
             layout: crate::bsp::Layout::new(0),
-            // The wall is pane 0: same tree, same dividers, same drag-to-resize as
-            // everything else.
-            kinds: HashMap::from([(0, pane::Kind::Wall)]),
-            session_tabs: HashMap::new(),
-            closed_tabs: HashSet::new(),
+            tabs: HashMap::new(),
+            next_tab_id: 0,
             zoom: None,
             views: Views::new(),
-            view_ids: HashMap::new(),
             session_focus: None,
             details: HashMap::new(),
             answers: HashMap::new(),
@@ -84,5 +80,20 @@ impl WindowState {
                 .filter(|n| *n > 0)
                 .unwrap_or(60),
         }
+    }
+
+    /// Allocate the next window-local tab identity.
+    pub(crate) fn allocate_tab_id(&mut self) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.checked_add(1).expect("tab ID exhausted");
+        id
+    }
+
+    pub(crate) fn tab_strip(&self, pane: crate::bsp::PaneId) -> Option<&TabStrip> {
+        self.tabs.get(&pane)
+    }
+
+    pub(crate) fn tab_strip_mut(&mut self, pane: crate::bsp::PaneId) -> Option<&mut TabStrip> {
+        self.tabs.get_mut(&pane)
     }
 }

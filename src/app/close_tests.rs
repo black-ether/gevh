@@ -160,6 +160,7 @@ fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
     let mut app = App::new();
     let close = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT);
     let id = app.win.layout.focus();
+    let wall = app.tab_id_for_kind(id, pane::Kind::Wall).unwrap();
 
     app.handle_key(close, 5);
     assert_eq!(app.kind(), pane::Kind::Detail);
@@ -171,11 +172,7 @@ fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
-    assert!(!app
-        .hits
-        .tabs
-        .iter()
-        .any(|&(kind, _, _)| kind == pane::Kind::Wall));
+    assert!(!app.hits.tabs.iter().any(|&(tab, _, _)| tab == wall));
 
     app.handle_key(close, 5);
     app.handle_key(close, 5);
@@ -188,7 +185,9 @@ fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
 #[test]
 fn closing_a_tab_returns_to_session_without_closing_its_pane() {
     let mut app = App::new();
+    let pane = app.win.layout.focus();
     app.set_kind(pane::Kind::Detail);
+    let detail = app.tab_id_for_kind(pane, pane::Kind::Detail).unwrap();
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
     assert_eq!(app.kind(), pane::Kind::Wall);
     assert_eq!(app.win.layout.pane_count(), 1);
@@ -198,11 +197,7 @@ fn closing_a_tab_returns_to_session_without_closing_its_pane() {
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
-    assert!(!app
-        .hits
-        .tabs
-        .iter()
-        .any(|(tab, _, _)| *tab == pane::Kind::Detail));
+    assert!(!app.hits.tabs.iter().any(|&(tab, _, _)| tab == detail));
     app.next_tab();
     assert_eq!(app.kind(), pane::Kind::Answer);
 
@@ -222,11 +217,9 @@ fn closing_a_tab_returns_to_session_without_closing_its_pane() {
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
-    assert!(app
-        .hits
-        .tabs
-        .iter()
-        .any(|(tab, _, _)| *tab == pane::Kind::Detail));
+    let reopened = app.tab_id_for_kind(pane, pane::Kind::Detail).unwrap();
+    assert_ne!(reopened, detail, "reopening allocates a fresh tab identity");
+    assert!(app.hits.tabs.iter().any(|&(tab, _, _)| tab == reopened));
 }
 
 #[test]
@@ -278,7 +271,7 @@ fn the_wall_pane_can_be_closed_when_it_is_not_the_last() {
     assert_eq!(app.win.layout.pane_count(), 1);
     assert!(!app.quit, "one pane is left, so the app stays up");
     assert!(
-        !app.win.kinds.contains_key(&0),
-        "the wall's kind went with its pane"
+        !app.win.tabs.contains_key(&0),
+        "the wall's strip went with its pane"
     );
 }

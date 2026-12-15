@@ -18,6 +18,7 @@ use crate::layout::Size;
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.playback_frame = None;
     app.settle_zoom();
+    app.ensure_layout_strips();
     let area = frame.area();
     let palette = app.theme.palette();
     frame
@@ -1465,8 +1466,9 @@ fn draw_zoom_badge(f: &mut Frame, area: Rect, palette: &Palette) {
     );
 }
 
-/// Draws one panel pane: its tab strip, then its content. The pane's own kind decides what the tab
-/// strip highlights, so two panes can show different things at once.
+/// Draws one panel pane: its tab strip, then its content. The pane's explicit
+/// strip decides what the tab strip highlights, so two panes can show different
+/// things at once.
 fn draw_pane(
     f: &mut Frame,
     app: &mut App,
@@ -1475,13 +1477,14 @@ fn draw_pane(
     focused: bool,
     hits: &mut HitRects,
 ) {
+    use crate::app::pane::Kind;
+    use crate::app::TabKind;
+
     let palette = app.theme.palette();
     let term_bg = palette.background;
     hits.pane_rects.push((id, area));
-    let kind_is_wall = matches!(
-        app.kind_in(id),
-        crate::app::pane::Kind::Wall | crate::app::pane::Kind::SessionTab(_)
-    );
+    let kind = app.kind_in(id);
+    let kind_is_wall = matches!(kind, Kind::Wall | Kind::SessionTab(_));
     if area.height < 2 || area.width < 8 {
         return;
     }
@@ -1506,15 +1509,7 @@ fn draw_pane(
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    use crate::app::pane::Kind;
-    let kind = app.kind_in(id);
-    // The Session view this pane is showing. Both Session tab kinds resolve through
-    // the same rule, and each open tab owns its own view.
-    let session_tab = match kind {
-        Kind::SessionTab(tab) => Some(tab),
-        _ => None,
-    };
-    let view = app.view_id(id, session_tab);
+    let view = app.session_view(id);
     if inner.is_empty() {
         return;
     }
@@ -1536,57 +1531,96 @@ fn draw_pane(
             .unwrap_or_default(),
         _ => 0,
     };
-    let pinned = [
-        (Some(Kind::Wall), session_label.to_owned()),
-        (None, "+".to_owned()),
-    ];
-    let extra = session_tabs
-        .iter()
-        .skip(first_extra)
-        .map(|&i| (Some(Kind::SessionTab(i)), format!(" S{} ", i + 1)));
-    let tabs = [
-        (Some(Kind::Detail), " D ".to_owned()),
-        (Some(Kind::Answer), " Feedback ".to_owned()),
-        (Some(Kind::System), " Request ".to_owned()),
-    ];
-    let shells = app.terminal_tab_labels();
-    for (view, label) in pinned.into_iter().chain(extra).chain(tabs).chain(shells) {
-        if label.is_empty() || view.is_some_and(|kind| !app.tab_is_open(id, kind)) {
-            continue;
+    enum Entry {
+        Tab(crate::app::Tab),
+        Plus,
+    }
+    let mut entries = Vec::new();
+    let mut saw_primary = false;
+    if let Some(strip) = app.win.tab_strip(id) {
+        for &tab in strip.tabs() {
+            entries.push(Entry::Tab(tab));
+            if matches!(tab.kind(), TabKind::Session(_)) && tab.session_slot() == 0 {
+                entries.push(Entry::Plus);
+                saw_primary = true;
+            }
         }
-        let active = view == Some(kind);
-        let w = UnicodeWidthStr::width(label.as_str()) as u16;
-        if x + w > inner.right() {
-            break;
+    }
+    if !saw_primary {
+        entries.insert(0, Entry::Plus);
+    }
+    let active_tab = app.effective_tab_id(id);
+    let imported = app.snapshot().is_some();
+    let mut extra_position = 0usize;
+    for entry in entries {
+        match entry {
+            Entry::Plus => {
+                let label = "+";
+                let w = UnicodeWidthStr::width(label) as u16;
+                if x + w > inner.right() {
+                    break;
+                }
+                let accent = if light_pane {
+                    tint(palette.accent, Color::Rgb(0, 0, 0), 0.62)
+                } else {
+                    palette.accent
+                };
+                let style = Style::new().fg(accent).add_modifier(Modifier::BOLD);
+                f.buffer_mut()
+                    .set_stringn(x, inner.y, label, w as usize, style);
+                let rect = Rect::new(x, inner.y, w, 1);
+                hits.add_session_tabs.push((id, rect));
+                x += w + 1;
+            }
+            Entry::Tab(tab) => {
+                let tab_kind = tab.legacy_kind();
+                let label = match tab.kind() {
+                    TabKind::Session(_) if tab.session_slot() == 0 => session_label.to_owned(),
+                    TabKind::Session(_) => {
+                        let position = extra_position;
+                        extra_position += 1;
+                        if position < first_extra {
+                            continue;
+                        }
+                        format!(" S{} ", tab.session_slot() + 1)
+                    }
+                    TabKind::Detail => " D ".to_owned(),
+                    TabKind::Answer => " Feedback ".to_owned(),
+                    TabKind::System => " Request ".to_owned(),
+                    TabKind::Shell(shell) => match app.terminal_title(shell) {
+                        Some(title) => format!(" {title} "),
+                        None => continue,
+                    },
+                };
+                let supported = !imported || !matches!(tab_kind, Kind::Answer | Kind::System);
+                if label.is_empty() || !supported {
+                    continue;
+                }
+                let active = Some(tab.id()) == active_tab;
+                let w = UnicodeWidthStr::width(label.as_str()) as u16;
+                if x + w > inner.right() {
+                    break;
+                }
+                let style = if active {
+                    Style::new()
+                        .fg(Color::Rgb(20, 22, 30))
+                        .bg(palette.border)
+                        .add_modifier(Modifier::BOLD)
+                } else if light_pane {
+                    Style::new().fg(border_fg)
+                } else if focused {
+                    Style::new().fg(Color::Rgb(150, 158, 178))
+                } else {
+                    Style::new().fg(Color::Rgb(88, 92, 108))
+                };
+                f.buffer_mut()
+                    .set_stringn(x, inner.y, &label, w as usize, style);
+                let rect = Rect::new(x, inner.y, w, 1);
+                hits.tabs.push((tab.id(), id, rect));
+                let primary = matches!(tab.kind(), TabKind::Session(_)) && tab.session_slot() == 0;
+                x += w + u16::from(!primary || inner.width >= 12);
+            }
         }
-        let style = if active {
-            Style::new()
-                .fg(Color::Rgb(20, 22, 30))
-                .bg(palette.border)
-                .add_modifier(Modifier::BOLD)
-        } else if view.is_none() {
-            let accent = if light_pane {
-                tint(palette.accent, Color::Rgb(0, 0, 0), 0.62)
-            } else {
-                palette.accent
-            };
-            Style::new().fg(accent).add_modifier(Modifier::BOLD)
-        } else if light_pane {
-            Style::new().fg(border_fg)
-        } else if focused {
-            Style::new().fg(Color::Rgb(150, 158, 178))
-        } else {
-            Style::new().fg(Color::Rgb(88, 92, 108))
-        };
-        f.buffer_mut()
-            .set_stringn(x, inner.y, &label, w as usize, style);
-        let rect = Rect::new(x, inner.y, w, 1);
-        if let Some(view) = view {
-            hits.tabs.push((view, id, rect));
-        } else {
-            hits.add_session_tabs.push((id, rect));
-        }
-        x += w + u16::from(view != Some(Kind::Wall) || inner.width >= 12);
     }
     if kind_is_wall {
         let Some(view) = view else {
@@ -1791,12 +1825,7 @@ fn draw_answer(f: &mut Frame, app: &mut App, pane: crate::bsp::PaneId, body: Rec
     let max_scroll = paragraph
         .line_count(body.width)
         .saturating_sub(body.height as usize);
-    let scroll = app
-        .win
-        .answers
-        .entry(pane)
-        .or_default()
-        .fit(body.height, max_scroll);
+    let scroll = app.answer_viewport(pane).fit(body.height, max_scroll);
     f.render_widget(paragraph.scroll((scroll, 0)), body);
 }
 
@@ -1879,7 +1908,7 @@ fn draw_detail_tab(
                 record.live().is_some(),
             )
         });
-    let detail_live = app.win.details.get(&pane).is_some_and(|view| view.live);
+    let detail_live = app.detail_view(pane).is_some_and(|view| view.live);
     let palette = app.theme.palette();
     let placeholder_style = key_style(&palette).fg(Color::Rgb(151, 158, 176));
     let pin_label = "";
@@ -1927,7 +1956,7 @@ fn draw_detail_tab(
     );
     f.render_widget(Paragraph::new(Span::styled(pin_label, pin_style)), button);
     if body.height == 1 {
-        app.win.details.entry(pane).or_default().viewport.fit(0, 0);
+        app.detail_view_mut(pane).viewport.fit(0, 0);
         return;
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
@@ -2092,7 +2121,9 @@ fn draw_detail_tab(
     }
 
     // Row 2: the file link, drawn by hand so it can carry an OSC 8 hyperlink after the frame.
-    let expanded = app.win.details[&pane].viewport.metadata;
+    let expanded = app
+        .detail_view(pane)
+        .is_some_and(|view| view.viewport.metadata);
     if body.height >= 3 {
         let y2 = y + 1;
         let mut right = body.right();
@@ -2193,7 +2224,7 @@ fn draw_detail_tab(
         body.height.saturating_sub(fixed),
     );
     if out.height == 0 {
-        app.win.details.entry(pane).or_default().viewport.fit(0, 0);
+        app.detail_view_mut(pane).viewport.fit(0, 0);
         return;
     }
     if let Some((s, view)) = imported {
@@ -2281,10 +2312,7 @@ fn draw_detail_tab(
         }
         draw_detail_text(
             f,
-            (
-                &mut app.win.details.entry(pane).or_default().viewport,
-                palette,
-            ),
+            (&mut app.detail_view_mut(pane).viewport, palette),
             pane,
             out,
             bg,
@@ -2315,10 +2343,7 @@ fn draw_detail_tab(
     };
     draw_detail_text(
         f,
-        (
-            &mut app.win.details.entry(pane).or_default().viewport,
-            palette,
-        ),
+        (&mut app.detail_view_mut(pane).viewport, palette),
         pane,
         out,
         bg,
@@ -2390,9 +2415,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
         )),
         Kind::Detail => {
             let pinned = app
-                .win
-                .details
-                .get(&app.win.layout.focus())
+                .detail_view(app.win.layout.focus())
                 .is_some_and(|view| view.pinned.is_some());
             hints.push((hint(Char('p'), none), if pinned { "Unpin" } else { "Pin" }));
         }
@@ -3181,7 +3204,7 @@ mod tests {
             }
             assert!(!model.contains("400 ms"));
             assert!(!model.contains("Duration · Unavailable") && !model.contains("accounting"));
-            app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
+            app.detail_view_mut(0).viewport.metadata = true;
             let meta = draw(&mut app, 1);
             assert!(meta.contains("Duration · Unavailable"));
             assert!(meta.contains("Observed · 01:00:01.525 – 01:00:32.029 UTC"));
@@ -3195,7 +3218,7 @@ mod tests {
             assert!(answer.contains("Duration · 400 ms"));
             assert!(!answer.contains("From timestamps"));
             assert!(!answer.contains("Response interval"));
-            app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
+            app.detail_view_mut(0).viewport.metadata = true;
             let bounds = draw(&mut app, 2);
             assert!(
                 bounds.contains("Started 2026-01-01 01:00:01.100 UTC")
@@ -3204,7 +3227,7 @@ mod tests {
             let only_usage = draw(&mut app, 3);
             assert!(only_usage.contains("Duration · Unavailable"));
             assert!(!only_usage.contains("no sampled history"));
-            app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
+            app.detail_view_mut(0).viewport.metadata = true;
             assert!(draw(&mut app, 3).contains("Unavailable · no sampled history"));
             assert!(!only_usage.contains('≈'));
         }
@@ -3327,7 +3350,7 @@ mod tests {
         let link = &app.hits.file_links[0];
         assert!(link.url.ends_with("/src/ui.rs"));
         assert_eq!(link.imported_pane, Some(0));
-        app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
+        app.detail_view_mut(0).viewport.metadata = true;
         assert!(render(&mut app).contains("Activity ID"));
         app.view_mut().sel = Some(1);
         let next = render(&mut app);

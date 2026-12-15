@@ -90,27 +90,17 @@ fn unescape_shell(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Terminal tabs a restored layout still has to spawn, and which of them was active.
-#[derive(Clone, Debug, Default)]
-pub(super) struct PendingTabs {
-    /// One entry per terminal slot, in strip order: the shell that tab must run.
-    pub(super) shells: Vec<Option<std::path::PathBuf>>,
-    pub(super) active: Option<usize>,
-}
-
-/// One validated pane line from a saved layout.
-struct PaneTabs {
-    active: pane::Kind,
-    session: Vec<usize>,
-    closed: Vec<pane::Kind>,
-    pending: PendingTabs,
+/// One validated pane line from a saved layout, still free of runtime IDs.
+struct ParsedPane {
+    slots: Vec<TabSlot>,
+    active: usize,
 }
 
 /// Reads one pane line, preferring the full tab strip and falling back to the original fields.
 ///
 /// The fallback is deliberate: a corrupt or hand-edited strip costs the pane its tab order, not the
 /// whole workspace.
-fn parse_pane_tabs(fields: &[&str]) -> Option<PaneTabs> {
+fn parse_pane_tabs(fields: &[&str]) -> Option<ParsedPane> {
     let extra = fields[2]
         .split(',')
         .filter(|field| !field.is_empty())
@@ -146,12 +136,25 @@ fn parse_pane_tabs(fields: &[&str]) -> Option<PaneTabs> {
     {
         return None;
     }
-    Some(PaneTabs {
-        active,
-        session: extra,
-        closed: hidden,
-        pending: PendingTabs::default(),
-    })
+    // The four original fields describe the open tabs; reconstruct their canonical
+    // order so the explicit strip says exactly what open_tabs used to derive.
+    let mut slots = Vec::new();
+    let kind = pane::Kind::Wall;
+    if !hidden.contains(&kind) {
+        slots.push(TabSlot::Named(kind));
+    }
+    for tab in &extra {
+        slots.push(TabSlot::Named(pane::Kind::SessionTab(*tab)));
+    }
+    for kind in [pane::Kind::Detail, pane::Kind::Answer, pane::Kind::System] {
+        if !hidden.contains(&kind) {
+            slots.push(TabSlot::Named(kind));
+        }
+    }
+    let active = slots
+        .iter()
+        .position(|slot| matches!(slot, TabSlot::Named(kind) if *kind == active))?;
+    Some(ParsedPane { slots, active })
 }
 
 /// Reads the tab strip field and its active position, rejecting any disagreement with fields 2-4.
@@ -161,7 +164,7 @@ fn parse_tab_strip(
     active_name: &str,
     extra: &[usize],
     hidden: &[pane::Kind],
-) -> Option<PaneTabs> {
+) -> Option<ParsedPane> {
     let index: usize = index.parse().ok()?;
     let mut slots = Vec::new();
     for token in strip.split(',') {
@@ -205,32 +208,9 @@ fn parse_tab_strip(
     if closed != declared {
         return None;
     }
-    // The terminal slots in strip order: index 0 of this list is the pane's first terminal tab.
-    let terminals = slots
-        .iter()
-        .filter_map(|slot| match slot {
-            TabSlot::Terminal(shell) => Some(shell.clone()),
-            TabSlot::Named(_) => None,
-        })
-        .collect::<Vec<_>>();
-    let active = slots
-        .iter()
-        .take(index + 1)
-        .filter(|slot| matches!(slot, TabSlot::Terminal(_)))
-        .count();
-    Some(PaneTabs {
-        active: match &slots[index] {
-            TabSlot::Named(kind) => *kind,
-            // The shell that owns this tab does not exist yet, so the pane keeps a placeholder
-            // until `open_restored_terminals` binds the real one.
-            TabSlot::Terminal(_) => pane::Kind::Detail,
-        },
-        session,
-        closed,
-        pending: PendingTabs {
-            shells: terminals,
-            active: matches!(slots[index], TabSlot::Terminal(_)).then(|| active - 1),
-        },
+    Some(ParsedPane {
+        slots,
+        active: index,
     })
 }
 
@@ -256,8 +236,7 @@ impl App {
         output.push('\n');
         for pane in self.win.layout.panes(ratatui::layout::Rect::default()) {
             let id = pane.id;
-            let slots = self.pane_tab_slots(id);
-            let index = self.active_tab_index(id, &slots);
+            let (slots, index) = self.serialized_strip(id);
             let extra = slots
                 .iter()
                 .filter_map(|slot| match slot {
@@ -273,7 +252,7 @@ impl App {
                 pane::Kind::System,
             ]
             .into_iter()
-            .filter(|&kind| self.win.closed_tabs.contains(&(id, kind)))
+            .filter(|kind| !slots.contains(&TabSlot::Named(*kind)))
             .filter_map(pane::Kind::config_name)
             .filter(|name| name != &slots[index].active_name())
             .collect::<Vec<_>>()
@@ -289,68 +268,70 @@ impl App {
         output
     }
 
-    /// Every tab a pane should remember, in strip order.
+    /// Every persisted tab of a pane in strip order, with the position of the
+    /// pane's active tab in that written list.
     ///
-    /// This is the open set, not the drawn set: a read-only import cannot display Answer or System,
-    /// but the pane still remembers them so the same file restores its demo tabs again.
-    fn pane_tab_slots(&self, id: crate::bsp::PaneId) -> Vec<TabSlot> {
-        use pane::Kind;
-
-        // Only owned terminals belong to this pane's saved strip: a detached shell is a runtime
-        // attachment, and inventing a private copy of it on the next launch would be wrong.
-        let open = |kind: Kind| match kind {
-            Kind::Shell(shell) => self.shells.get(&shell).is_some_and(|tab| {
-                tab.owner == Some(id) && !self.win.closed_tabs.contains(&(id, kind))
-            }),
-            kind => !self.win.closed_tabs.contains(&(id, kind)),
-        };
-        let mut slots: Vec<TabSlot> = [Kind::Wall]
-            .into_iter()
-            .chain(
-                self.extra_session_tabs(id)
-                    .iter()
-                    .copied()
-                    .map(Kind::SessionTab),
-            )
-            .chain([Kind::Detail, Kind::Answer, Kind::System])
-            .chain(self.terminal_ids().into_iter().map(Kind::Shell))
-            .filter(|&kind| open(kind))
-            .map(|kind| match kind {
-                Kind::Shell(shell) => TabSlot::Terminal(self.terminal_shell(shell)),
-                kind => TabSlot::of(kind),
-            })
-            .collect();
+    /// Only owned terminal tabs are serialized: an ownerless shared shell is a
+    /// runtime attachment and never persisted. A pane in a degenerate state
+    /// without a written tab still names a fallback so the line stays readable.
+    fn serialized_strip(&self, id: crate::bsp::PaneId) -> (Vec<TabSlot>, usize) {
+        let mut slots = Vec::new();
+        let active = self
+            .win
+            .tab_strip(id)
+            .and_then(TabStrip::active_tab)
+            .map(Tab::id);
+        let mut active_index = None;
+        if let Some(strip) = self.win.tab_strip(id) {
+            for tab in strip.tabs() {
+                let slot = match tab.kind() {
+                    TabKind::Session(_) if tab.session_slot() == 0 => {
+                        Some(TabSlot::Named(pane::Kind::Wall))
+                    }
+                    TabKind::Session(_) => {
+                        Some(TabSlot::Named(pane::Kind::SessionTab(tab.session_slot())))
+                    }
+                    TabKind::Detail => Some(TabSlot::Named(pane::Kind::Detail)),
+                    TabKind::Answer => Some(TabSlot::Named(pane::Kind::Answer)),
+                    TabKind::System => Some(TabSlot::Named(pane::Kind::System)),
+                    TabKind::Shell(shell) => {
+                        let owned = self
+                            .shells
+                            .get(&shell)
+                            .is_some_and(|term| term.owner == Some(id))
+                            || self
+                                .missing_shells
+                                .get(&shell)
+                                .is_some_and(|term| term.owner == Some(id));
+                        let pending = self.win.pending_shells.contains_key(&shell);
+                        if owned || pending {
+                            Some(TabSlot::Terminal(self.terminal_shell(shell)))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(slot) = slot {
+                    if Some(tab.id()) == active {
+                        active_index = Some(slots.len());
+                    }
+                    slots.push(slot);
+                }
+            }
+        }
         if slots.is_empty() {
             // A pane always shows something, so the line has to name a tab even in a degenerate
             // state where every default is closed.
-            let fallback = self.configured_kind(id);
+            let fallback = self.active_pane_kind(id);
             let fallback = match fallback.config_name() {
                 Some(_) => fallback,
-                None => Kind::Detail,
+                None => pane::Kind::Detail,
             };
             slots.push(TabSlot::of(fallback));
+            active_index = Some(0);
         }
-        slots
-    }
-
-    /// Where the pane's configured tab sits in its strip.
-    ///
-    /// Terminals share one token, so the shell identity decides which of them was active; without
-    /// that, a pane whose second terminal is active would come back on its first.
-    fn active_tab_index(&self, id: crate::bsp::PaneId, slots: &[TabSlot]) -> usize {
-        let terminals = self.pane_terminals(id);
-        let first_terminal = slots
-            .iter()
-            .position(|slot| matches!(slot, TabSlot::Terminal(_)))
-            .unwrap_or(slots.len());
-        let index = match self.configured_kind(id) {
-            pane::Kind::Shell(shell) => terminals
-                .iter()
-                .position(|&terminal| terminal == shell)
-                .map(|position| first_terminal + position),
-            kind => slots.iter().position(|slot| *slot == TabSlot::Named(kind)),
-        };
-        index.unwrap_or(0).min(slots.len() - 1)
+        let index = active_index.unwrap_or(0).min(slots.len() - 1);
+        (slots, index)
     }
 
     /// Restores a saved layout. `None` means the whole file was rejected and nothing changed.
@@ -378,10 +359,8 @@ impl App {
             .or_else(|| saved.split_once("\r\n\r\n"))?;
         let layout = crate::bsp::Layout::from_preferences(tree)?;
         let panes = layout.panes(ratatui::layout::Rect::default());
-        let mut kinds = std::collections::HashMap::new();
-        let mut session_tabs = std::collections::HashMap::new();
-        let mut closed_tabs = std::collections::HashSet::new();
-        let mut pending_shells = std::collections::HashMap::new();
+        let mut parsed: std::collections::HashMap<crate::bsp::PaneId, ParsedPane> =
+            std::collections::HashMap::new();
         for line in tabs.lines() {
             let fields: Vec<&str> = line.split('|').collect();
             // Four fields is the original format; six adds the tab strip and its active position.
@@ -392,39 +371,110 @@ impl App {
             if !panes.iter().any(|pane| pane.id == id) {
                 return None;
             }
-            let parsed = parse_pane_tabs(&fields)?;
-            if kinds.insert(id, parsed.active).is_some() {
+            let parsed_pane = parse_pane_tabs(&fields)?;
+            if parsed.insert(id, parsed_pane).is_some() {
                 return None;
             }
-            for kind in parsed.closed {
-                closed_tabs.insert((id, kind));
-            }
-            if !parsed.pending.shells.is_empty() {
-                pending_shells.insert(id, parsed.pending);
-            }
-            session_tabs.insert(id, parsed.session);
         }
-        if kinds.len() != panes.len() {
+        if parsed.len() != panes.len() {
             return None;
         }
         self.replace_layout(layout);
-        self.win.kinds = kinds;
-        self.win.session_tabs = session_tabs;
-        self.win.closed_tabs = closed_tabs;
-        self.win.pending_shells = pending_shells;
         self.layout_presets = presets;
-        // Restored Session tabs get fresh views; a mode is not part of a layout file.
+        // Build every strip only after the whole file validated. Session tabs allocate
+        // fresh views bound to the session they inspect; terminal slots reserve fresh
+        // ShellIds and a pending executable without starting any process.
+        let session = self.ws.current_id();
+        let mut pane_ids: Vec<crate::bsp::PaneId> = panes.iter().map(|pane| pane.id).collect();
+        pane_ids.sort_unstable();
+        for id in pane_ids {
+            let parsed_pane = parsed.remove(&id)?;
+            let mut strip = TabStrip::new();
+            let mut tab_ids = Vec::with_capacity(parsed_pane.slots.len());
+            for slot in parsed_pane.slots {
+                let tab = match slot {
+                    TabSlot::Named(kind) => match kind {
+                        pane::Kind::Wall => {
+                            let view = self.allocate_session_view(session);
+                            let tab_id = self.win.allocate_tab_id();
+                            Tab::session(tab_id, view, 0)
+                        }
+                        pane::Kind::SessionTab(tab) => {
+                            let view = self.allocate_session_view(session);
+                            let tab_id = self.win.allocate_tab_id();
+                            Tab::session(tab_id, view, tab)
+                        }
+                        pane::Kind::Detail => {
+                            let tab_id = self.win.allocate_tab_id();
+                            Tab::new(tab_id, TabKind::Detail)
+                        }
+                        pane::Kind::Answer => {
+                            let tab_id = self.win.allocate_tab_id();
+                            Tab::new(tab_id, TabKind::Answer)
+                        }
+                        pane::Kind::System => {
+                            let tab_id = self.win.allocate_tab_id();
+                            Tab::new(tab_id, TabKind::System)
+                        }
+                        pane::Kind::Shell(_) => continue,
+                    },
+                    TabSlot::Terminal(path) => {
+                        let shell = self.reserve_shell_id();
+                        self.win.pending_shells.insert(shell, path);
+                        let tab_id = self.win.allocate_tab_id();
+                        Tab::new(tab_id, TabKind::Shell(shell))
+                    }
+                };
+                tab_ids.push(tab.id());
+                strip.push(tab);
+            }
+            let Some(active) = tab_ids.get(parsed_pane.active).copied() else {
+                continue;
+            };
+            strip.activate(active);
+            self.win.tabs.insert(id, strip);
+        }
+        // An ownerless shell is a runtime attachment displayed in every pane; add
+        // an explicit tab for it wherever the new strips do not already name it.
+        let shared: Vec<ShellId> = self
+            .shells
+            .iter()
+            .filter_map(|(&shell, tab)| tab.owner.is_none().then_some(shell))
+            .collect();
+        if !shared.is_empty() {
+            let mut panes: Vec<crate::bsp::PaneId> = self.win.tabs.keys().copied().collect();
+            panes.sort_unstable();
+            for pane in panes {
+                for &shell in &shared {
+                    if self.win.tab_strip(pane).is_some_and(|strip| {
+                        strip
+                            .tabs()
+                            .iter()
+                            .any(|tab| tab.kind() == TabKind::Shell(shell))
+                    }) {
+                        continue;
+                    }
+                    let tab_id = self.win.allocate_tab_id();
+                    if let Some(strip) = self.win.tab_strip_mut(pane) {
+                        super::tabs::insert_tab_canonical(
+                            strip,
+                            Tab::new(tab_id, TabKind::Shell(shell)),
+                        );
+                    }
+                }
+            }
+        }
+        // Restored Session tabs already carry fresh views; a mode is not part of a
+        // layout file.
         self.sync_session_views();
         Some(())
     }
 
     fn replace_layout(&mut self, layout: crate::bsp::Layout) {
         // A replacement creates new panes, even when their numeric IDs match the old ones.
-        // Shared shells remain available through the new tab lists.
+        // Shared shells remain available; the new strips reference them explicitly.
         self.win.layout = layout;
-        self.win.kinds.clear();
-        self.win.session_tabs.clear();
-        self.win.closed_tabs.clear();
+        self.win.tabs.clear();
         self.win.details.clear();
         self.win.answers.clear();
         self.shells.retain(|_, shell| shell.owner.is_none());
@@ -432,7 +482,6 @@ impl App {
         for id in self.win.views.ids().collect::<Vec<_>>() {
             self.win.views.remove(id);
         }
-        self.win.view_ids.clear();
         self.win.session_focus = None;
         // A failed tab belongs to the layout that asked for it.
         self.missing_shells.clear();
@@ -466,7 +515,7 @@ impl App {
             }
         } else {
             self.replace_layout(crate::bsp::Layout::new(0));
-            self.win.kinds.insert(0, pane::Kind::Wall);
+            self.install_initial_strip();
             match index {
                 1 | 2 => {
                     let dir = if index == 1 {

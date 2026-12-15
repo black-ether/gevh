@@ -284,9 +284,15 @@ impl App {
             if !matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_)) {
                 if let Some(id) = self
                     .win
-                    .kinds
+                    .tabs
                     .iter()
-                    .filter_map(|(&id, kind)| {
+                    .filter_map(|(&id, strip)| {
+                        strip
+                            .active_tab()
+                            .map(Tab::legacy_kind)
+                            .map(|kind| (id, kind))
+                    })
+                    .filter_map(|(id, kind)| {
                         matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_)).then_some(id)
                     })
                     .min()

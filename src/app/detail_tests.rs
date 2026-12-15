@@ -76,7 +76,10 @@ fn pinned_and_live_details_ignore_input_in_another_session_view() {
     click(&mut app, Rect::new(detail_body.x + 1, detail_body.y, 1, 1));
     key(&mut app, KeyCode::Char('p'));
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.details[&right].pinned, Some(first_id.clone()));
+    assert_eq!(
+        app.detail_view(right).unwrap().pinned,
+        Some(first_id.clone())
+    );
     let (second_slot, second) = tile(&app, left, 3);
     click(&mut app, second);
     frame(&mut app, &mut terminal);
@@ -218,8 +221,8 @@ fn a_pinned_detail_keeps_its_identity_across_sources_and_seeks() {
         .1;
     click(&mut app, pin_button);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.details[&right].pinned, Some(pinned.clone()));
-    assert!(!app.win.details[&right].live);
+    assert_eq!(app.detail_view(right).unwrap().pinned, Some(pinned.clone()));
+    assert!(!app.detail_view(right).unwrap().live);
 
     // Moving the Session input to the other tab does not move the pin.
     let extra_tab = tab_rect(&app, left, Kind::SessionTab(1));
@@ -233,7 +236,7 @@ fn a_pinned_detail_keeps_its_identity_across_sources_and_seeks() {
     // A seek that has not revealed the pinned activity waits for it.
     app.seek(Duration::from_secs(40));
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.details[&right].pinned, Some(pinned.clone()));
+    assert_eq!(app.detail_view(right).unwrap().pinned, Some(pinned.clone()));
     assert_eq!(app.detail_id(right), None);
     assert!(body_text(&app, &terminal, right).contains("Waiting for pinned item"));
     assert_eq!(
@@ -273,7 +276,7 @@ fn detail_input_and_scrollbars_use_the_receiving_panes_geometry() {
 
     key(&mut app, KeyCode::PageDown);
     assert_eq!(
-        app.win.details[&left].viewport.scroll,
+        app.detail_view(left).unwrap().viewport.scroll,
         left_bar.track.height
     );
     mouse(
@@ -282,12 +285,12 @@ fn detail_input_and_scrollbars_use_the_receiving_panes_geometry() {
         right_bar.track.x - 1,
         right_bar.track.y,
     );
-    assert_eq!(app.win.details[&right].viewport.scroll, 3);
+    assert_eq!(app.detail_view(right).unwrap().viewport.scroll, 3);
     key(&mut app, KeyCode::Char('j'));
     assert_eq!(app.win.layout.focus(), left);
-    assert_eq!(app.win.details[&right].viewport.scroll, 3);
+    assert_eq!(app.detail_view(right).unwrap().viewport.scroll, 3);
     key(&mut app, KeyCode::Char('k'));
-    assert_eq!(app.win.details[&right].viewport.scroll, 3);
+    assert_eq!(app.detail_view(right).unwrap().viewport.scroll, 3);
     assert_eq!(app.view().sel, Some(0));
 
     frame(&mut app, &mut terminal);
@@ -300,7 +303,7 @@ fn detail_input_and_scrollbars_use_the_receiving_panes_geometry() {
         right_bar.track.bottom(),
     );
     assert_eq!(
-        app.win.details[&right].viewport.scroll,
+        app.detail_view(right).unwrap().viewport.scroll,
         right_bar.max_scroll
     );
     mouse(
@@ -310,7 +313,7 @@ fn detail_input_and_scrollbars_use_the_receiving_panes_geometry() {
         right_bar.track.bottom(),
     );
     assert_eq!(
-        app.win.details[&left].viewport.scroll,
+        app.detail_view(left).unwrap().viewport.scroll,
         left_bar.track.height
     );
 
@@ -328,7 +331,7 @@ fn detail_input_and_scrollbars_use_the_receiving_panes_geometry() {
     assert_ne!(bar(&app, left).track.height, left_bar.track.height);
     assert_eq!(bar(&app, right).thumb, right_thumb);
     assert_eq!(
-        app.win.details[&right].viewport.scroll,
+        app.detail_view(right).unwrap().viewport.scroll,
         right_bar.max_scroll
     );
 }
@@ -345,7 +348,7 @@ fn clock_redraws_only_when_a_running_detail_is_visible() {
         demo.session.events[0].start_ms = 0;
         demo.session.events[0].dur_ms = 1000;
     }
-    app.win.kinds.clear();
+    app.set_kind(Kind::Wall);
     assert!(!app.advance_session(100));
     assert_eq!(app.next_wakeup(), None);
 
@@ -392,7 +395,12 @@ fn pinned_running_event_updates_without_animation_or_selection() {
     assert!(body_text(&app, &terminal, left).contains("running"));
 
     // The completion still needs a redraw when ordinary clock redraws are quiet.
-    app.set_kind_in(right, Kind::Shell(ShellId(0)));
+    let missing = app.insert_missing_shell(
+        right,
+        std::path::PathBuf::from("missing-shell"),
+        "unavailable".into(),
+    );
+    app.set_kind_in(right, Kind::Shell(missing));
     assert_eq!(app.next_wakeup(), Some(Duration::from_millis(125)));
     assert!(app.advance_session(125));
     app.set_kind_in(right, Kind::Detail);
@@ -411,39 +419,39 @@ fn detail_state_survives_switching_and_is_discarded_by_close_or_replace() {
     frame(&mut app, &mut terminal);
     key(&mut app, KeyCode::Char('p'));
     key(&mut app, KeyCode::End);
-    let scroll = app.win.details[&left].viewport.scroll;
+    let scroll = app.detail_view(left).unwrap().viewport.scroll;
     assert!(scroll > 0);
     app.set_kind(Kind::Wall);
     app.view_mut().sel = Some(1);
     frame(&mut app, &mut terminal);
     app.set_kind(Kind::Detail);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.details[&left].viewport.scroll, scroll);
+    assert_eq!(app.detail_view(left).unwrap().viewport.scroll, scroll);
     assert_eq!(app.detail_event(left).unwrap().id, 0);
 
     app.close_focused_tab();
-    assert!(!app.win.details.contains_key(&left));
+    assert!(app.detail_view(left).is_none());
     app.set_kind(Kind::Detail);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.details[&left].viewport.scroll, 0);
+    assert_eq!(app.detail_view(left).unwrap().viewport.scroll, 0);
     assert_eq!(app.detail_event(left).unwrap().id, 1);
 
     app.win.layout.set_focus(right);
     key(&mut app, KeyCode::Char('p'));
     app.close_focused_pane();
-    assert!(!app.win.details.contains_key(&right));
+    assert!(app.detail_view(right).is_none());
     key(&mut app, KeyCode::Char('p'));
     let saved = app.layout_preferences();
     assert!(app.restore_layout("invalid").is_none());
     assert_eq!(
-        app.win.details[&left].pinned,
+        app.detail_view(left).unwrap().pinned,
         Some(app.current_target(DetailId::Demo(1)))
     );
     app.restore_layout(&saved).unwrap();
     assert!(app.win.details.is_empty());
     assert!(app.hits.detail_pin_buttons.is_empty());
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.details[&left].pinned, None);
+    assert_eq!(app.detail_view(left).unwrap().pinned, None);
 }
 
 #[test]
@@ -454,7 +462,7 @@ fn removed_event_and_session_restart_clear_pins() {
     app.view_mut().sel = Some(1);
     key(&mut app, KeyCode::Char('p'));
     assert_eq!(
-        app.win.details[&pane].pinned,
+        app.detail_view(pane).unwrap().pinned,
         Some(app.current_target(DetailId::Demo(1)))
     );
     {
@@ -470,7 +478,7 @@ fn removed_event_and_session_restart_clear_pins() {
     }
     app.view_mut().sel = Some(0);
     app.prepare_detail(pane);
-    assert_eq!(app.win.details[&pane].pinned, None);
+    assert_eq!(app.detail_view(pane).unwrap().pinned, None);
     assert_eq!(app.detail_event(pane).unwrap().id, 0);
 
     key(&mut app, KeyCode::Char('p'));
@@ -493,16 +501,16 @@ fn answer_viewports_have_independent_wrap_limits_and_page_heights() {
     frame(&mut app, &mut terminal);
     app.win.layout.set_focus(right);
     key(&mut app, KeyCode::PageDown);
-    let right_viewport = &app.win.answers[&right];
+    let right_viewport = &app.answer_view(right).unwrap();
     let scroll = right_viewport.page.min(right_viewport.max_scroll);
     assert!(scroll > 2);
     assert_eq!(right_viewport.scroll, scroll);
-    assert_eq!(app.win.answers[&left].scroll, 0);
+    assert_eq!(app.answer_view(left).unwrap().scroll, 0);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.answers[&right].scroll, scroll);
+    assert_eq!(app.answer_view(right).unwrap().scroll, scroll);
     app.set_kind(Kind::Wall);
     frame(&mut app, &mut terminal);
     app.set_kind(Kind::Answer);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.answers[&right].scroll, scroll);
+    assert_eq!(app.answer_view(right).unwrap().scroll, scroll);
 }

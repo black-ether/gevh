@@ -3,7 +3,13 @@ use super::*;
 #[test]
 fn shell_owns_interrupt_and_escape_until_ctrl_g() {
     let mut app = App::new();
-    let shell = pane::Kind::Shell(ShellId(0));
+    let pane = app.win.layout.focus();
+    let shell_id = app.insert_missing_shell(
+        pane,
+        std::path::PathBuf::from("missing-shell"),
+        "unavailable".into(),
+    );
+    let shell = pane::Kind::Shell(shell_id);
     app.set_kind(shell);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     app.handle_key(ctrl_c, 5);

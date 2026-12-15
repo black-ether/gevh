@@ -81,6 +81,58 @@ pub(crate) struct DetailView {
 }
 
 impl App {
+    /// The open Detail tab of a pane, if any. Inspection state is keyed by this
+    /// stable tab identity, so closing the tab discards it and reopening creates
+    /// a fresh tab and a fresh state.
+    pub(crate) fn detail_tab_id(&self, pane: crate::bsp::PaneId) -> Option<TabId> {
+        self.win
+            .tab_strip(pane)?
+            .tabs()
+            .iter()
+            .find(|tab| tab.kind() == TabKind::Detail)
+            .map(|tab| tab.id())
+    }
+
+    fn ensure_detail_tab(&mut self, pane: crate::bsp::PaneId) -> TabId {
+        self.ensure_content_tab(pane, TabKind::Detail)
+    }
+
+    fn ensure_answer_tab(&mut self, pane: crate::bsp::PaneId) -> TabId {
+        self.ensure_content_tab(pane, TabKind::Answer)
+    }
+
+    fn ensure_content_tab(&mut self, pane: crate::bsp::PaneId, kind: TabKind) -> TabId {
+        self.ensure_strip(pane);
+        if let Some(id) = self.win.tab_strip(pane).and_then(|strip| {
+            strip
+                .tabs()
+                .iter()
+                .find(|tab| tab.kind() == kind)
+                .map(|tab| tab.id())
+        }) {
+            return id;
+        }
+        let id = self.win.allocate_tab_id();
+        let tab = Tab::new(id, kind);
+        if let Some(strip) = self.win.tab_strip_mut(pane) {
+            super::tabs::insert_tab_canonical(strip, tab);
+        }
+        id
+    }
+
+    /// The Detail inspection state of a pane's open Detail tab.
+    pub(crate) fn detail_view(&self, pane: crate::bsp::PaneId) -> Option<&DetailView> {
+        let tab = self.detail_tab_id(pane)?;
+        self.win.details.get(&tab)
+    }
+
+    /// The Detail inspection state of a pane's Detail tab, creating the tab and
+    /// state when the caller is about to prepare it.
+    pub(crate) fn detail_view_mut(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
+        let tab = self.ensure_detail_tab(pane);
+        self.win.details.entry(tab).or_default()
+    }
+
     // Detail indices refer to demo events or Execution activities, even when
     // following an input. An input's owner is its model, never a similar tile.
     //
@@ -90,9 +142,7 @@ impl App {
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
         let view = self.win.views.get(self.default_view_id()?);
         if self
-            .win
-            .details
-            .get(&pane)
+            .detail_view(pane)
             .is_none_or(|v| !v.live && v.pinned.is_none())
             && !view.in_context
         {
@@ -127,7 +177,7 @@ impl App {
     /// The session whose activity an unpinned or live Detail follows: the last
     /// interacted Session view's session, falling back to the workspace's current
     /// session only when no Session view exists at all.
-    fn detail_source_session(&self) -> Option<SessionId> {
+    pub(super) fn detail_source_session(&self) -> Option<SessionId> {
         self.default_view_id()
             .map(|id| self.win.views.get(id).session)
             .or_else(|| self.ws.active_id())
@@ -137,7 +187,7 @@ impl App {
     /// target is currently available. A pin names its session even when the
     /// session or activity is missing, so resolution cannot fall back.
     pub(crate) fn detail_session(&self, pane: crate::bsp::PaneId) -> Option<SessionId> {
-        if let Some(detail) = self.win.details.get(&pane) {
+        if let Some(detail) = self.detail_view(pane) {
             if detail.live {
                 return self.detail_source_session();
             }
@@ -149,7 +199,8 @@ impl App {
     }
 
     pub(super) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailTarget> {
-        if self.win.details.get(&pane).is_some_and(|v| v.live) {
+        let detail = self.detail_view(pane);
+        if detail.is_some_and(|v| v.live) {
             let session = self.detail_source_session()?;
             let record = self.ws.get(session)?;
             return record
@@ -158,7 +209,7 @@ impl App {
                 .clone()
                 .map(|id| DetailTarget::new(session, id));
         }
-        if let Some(target) = self.win.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
+        if let Some(target) = detail.and_then(|v| v.pinned.as_ref()) {
             return self.resolve_target(target);
         }
         let view = self.win.views.get(self.default_view_id()?);
@@ -198,20 +249,21 @@ impl App {
             // A pin whose event disappeared becomes a Follow view, unless its own
             // session is a recording that may still reveal the pinned activity.
             let waiting_on_playback = self
-                .win
-                .details
-                .get(&pane)
+                .detail_view(pane)
                 .and_then(|view| view.pinned.as_ref())
                 .and_then(|target| self.ws.get(target.session))
                 .is_some_and(|record| record.playback().is_some());
             if !waiting_on_playback {
-                if let Some(view) = self.win.details.get_mut(&pane) {
-                    view.pinned = None;
+                if let Some(tab) = self.detail_tab_id(pane) {
+                    if let Some(view) = self.win.details.get_mut(&tab) {
+                        view.pinned = None;
+                    }
                 }
                 event = self.detail_id(pane);
             }
         }
-        let view = self.win.details.entry(pane).or_default();
+        let tab = self.ensure_detail_tab(pane);
+        let view = self.win.details.entry(tab).or_default();
         view.viewport.show(event);
         view
     }
@@ -273,7 +325,8 @@ impl App {
     }
 
     pub(super) fn toggle_live(&mut self, pane: crate::bsp::PaneId) {
-        let view = self.win.details.entry(pane).or_default();
+        let tab = self.ensure_detail_tab(pane);
+        let view = self.win.details.entry(tab).or_default();
         view.live = !view.live;
         view.pinned = None;
         self.prepare_detail(pane);
@@ -295,12 +348,27 @@ impl App {
         self.detail_scroll_drag = None;
     }
 
+    /// The Answer viewport of a pane's Answer tab, for tests and callers that
+    /// inspect state without creating it.
+    #[cfg(test)]
+    pub(crate) fn answer_view(&self, pane: crate::bsp::PaneId) -> Option<&TextViewport> {
+        let tab = self
+            .win
+            .tab_strip(pane)?
+            .tabs()
+            .iter()
+            .find(|tab| tab.kind() == TabKind::Answer)
+            .map(|tab| tab.id())?;
+        self.win.answers.get(&tab)
+    }
+
     pub(crate) fn answer_viewport(&mut self, pane: crate::bsp::PaneId) -> &mut TextViewport {
         let event = self.answer_session().and_then(|session| {
             let id = self.answer_event()?.id;
             Some(DetailTarget::new(session, DetailId::Demo(id)))
         });
-        let viewport = self.win.answers.entry(pane).or_default();
+        let tab = self.ensure_answer_tab(pane);
+        let viewport = self.win.answers.entry(tab).or_default();
         viewport.show(event);
         viewport
     }

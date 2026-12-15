@@ -1,6 +1,10 @@
 use super::*;
 
 /// A terminal tab whose saved shell could not be started.
+///
+/// The strip tab naming the reserved `ShellId` is the authoritative placement;
+/// `owner` mirrors that placement for persistence and cleanup until L4.1d, in
+/// the same way as [`crate::pty::PtyTab::owner`].
 pub(crate) struct MissingShell {
     pub(crate) owner: Option<crate::bsp::PaneId>,
     pub(crate) path: std::path::PathBuf,
@@ -8,18 +12,28 @@ pub(crate) struct MissingShell {
 }
 
 impl App {
-    /// Keeps a terminal tab whose shell would not start, so the pane can explain itself.
-    pub(super) fn insert_missing_shell(
-        &mut self,
-        pane: crate::bsp::PaneId,
-        path: std::path::PathBuf,
-        error: String,
-    ) -> ShellId {
+    fn allocate_shell_id(&mut self) -> ShellId {
         let id = ShellId(self.next_shell_id);
         self.next_shell_id = self
             .next_shell_id
             .checked_add(1)
             .expect("shell ID exhausted");
+        id
+    }
+
+    /// Reserve a terminal identity for a restored layout before any process is
+    /// started. The tab that names it is already in the explicit strip.
+    pub(super) fn reserve_shell_id(&mut self) -> ShellId {
+        self.allocate_shell_id()
+    }
+
+    fn record_missing_shell(
+        &mut self,
+        id: ShellId,
+        pane: crate::bsp::PaneId,
+        path: std::path::PathBuf,
+        error: String,
+    ) {
         self.missing_shells.insert(
             id,
             MissingShell {
@@ -28,17 +42,74 @@ impl App {
                 error,
             },
         );
+    }
+
+    fn add_shell_tab(&mut self, pane: crate::bsp::PaneId, shell_id: ShellId) {
+        let owner = self
+            .shells
+            .get(&shell_id)
+            .and_then(|shell| shell.owner)
+            .or_else(|| {
+                self.missing_shells
+                    .get(&shell_id)
+                    .and_then(|shell| shell.owner)
+            });
+        debug_assert!(
+            owner.is_none_or(|owner| owner == pane),
+            "an owned terminal tab may only be placed in its owner's strip"
+        );
+        self.ensure_strip(pane);
+        if self.win.tab_strip(pane).is_some_and(|strip| {
+            strip
+                .tabs()
+                .iter()
+                .any(|tab| tab.kind() == TabKind::Shell(shell_id))
+        }) {
+            return;
+        }
+        let id = self.win.allocate_tab_id();
+        let tab = Tab::new(id, TabKind::Shell(shell_id));
+        if let Some(strip) = self.win.tab_strip_mut(pane) {
+            super::tabs::insert_tab_canonical(strip, tab);
+        }
+    }
+
+    /// Keeps a terminal tab whose shell would not start, so the pane can explain itself.
+    #[cfg(test)]
+    pub(super) fn insert_missing_shell(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        path: std::path::PathBuf,
+        error: String,
+    ) -> ShellId {
+        let id = self.allocate_shell_id();
+        self.record_missing_shell(id, pane, path, error);
+        self.add_shell_tab(pane, id);
         id
     }
 
     pub(super) fn remove_unused_shell(&mut self, shell_id: ShellId) {
-        let shell_kind = pane::Kind::Shell(shell_id);
-        if self.win.kinds.values().any(|&kind| kind == shell_kind) {
+        let shell_kind = TabKind::Shell(shell_id);
+        // Another pane still selecting this shell keeps it alive, matching the
+        // explicit-attachment rule that closing one tab releases it only when
+        // no pane selects it.
+        if self.win.tabs.values().any(|strip| {
+            strip
+                .active_tab()
+                .is_some_and(|tab| tab.kind() == shell_kind)
+        }) {
             return;
         }
         self.shells.remove(&shell_id);
         self.missing_shells.remove(&shell_id);
-        self.win.closed_tabs.retain(|&(_, kind)| kind != shell_kind);
+        self.win.pending_shells.remove(&shell_id);
+        let mut removed = Vec::new();
+        for strip in self.win.tabs.values_mut() {
+            removed.extend(strip.retain(|tab| tab.kind() != shell_kind));
+        }
+        for tab in removed {
+            self.forget_tab_state(tab);
+        }
         if self
             .shell_scroll_drag
             .is_some_and(|(_, shell, _)| shell == shell_id)
@@ -78,7 +149,9 @@ impl App {
         owner: crate::bsp::PaneId,
     ) -> ShellId {
         tab.owner = Some(owner);
-        self.allocate_shell(tab)
+        let id = self.allocate_shell(tab);
+        self.add_shell_tab(owner, id);
+        id
     }
 
     /// Adds a shell with no pane owner. That is the explicit-attachment model — deliberately not
@@ -86,15 +159,22 @@ impl App {
     #[cfg(test)]
     pub(super) fn insert_detached_shell(&mut self, mut tab: crate::pty::PtyTab) -> ShellId {
         tab.owner = None;
-        self.allocate_shell(tab)
+        let id = self.allocate_shell(tab);
+        let panes: Vec<crate::bsp::PaneId> = self
+            .win
+            .layout
+            .panes(ratatui::layout::Rect::default())
+            .into_iter()
+            .map(|pane| pane.id)
+            .collect();
+        for pane in panes {
+            self.add_shell_tab(pane, id);
+        }
+        id
     }
 
     fn allocate_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
-        let id = ShellId(self.next_shell_id);
-        self.next_shell_id = self
-            .next_shell_id
-            .checked_add(1)
-            .expect("shell ID exhausted");
+        let id = self.allocate_shell_id();
         self.shells.insert(id, tab);
         id
     }
@@ -127,34 +207,24 @@ impl App {
     ///
     /// Detached shells are excluded on purpose: they are visible everywhere but belong nowhere, so
     /// they are neither restored, reused nor counted among the pane's tabs.
+    #[cfg(test)]
     pub(super) fn pane_terminals(&self, id: crate::bsp::PaneId) -> Vec<ShellId> {
-        self.terminal_ids()
+        self.win
+            .tab_strip(id)
             .into_iter()
-            .filter(|&shell| {
-                self.terminal_owner(shell) == Some(Some(id))
-                    && !self
-                        .win
-                        .closed_tabs
-                        .contains(&(id, pane::Kind::Shell(shell)))
+            .flat_map(|strip| strip.tabs().iter())
+            .filter_map(|tab| match tab.kind() {
+                TabKind::Shell(shell) if self.terminal_owner(shell) == Some(Some(id)) => {
+                    Some(shell)
+                }
+                _ => None,
             })
             .collect()
     }
 
-    /// Every terminal tab id, live or failed, in creation order.
-    pub(super) fn terminal_ids(&self) -> Vec<ShellId> {
-        let mut ids: Vec<ShellId> = self
-            .shells
-            .keys()
-            .chain(self.missing_shells.keys())
-            .copied()
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
     /// The pane a terminal tab belongs to, or `None` when the tab does not exist. The inner
     /// `Option` is the detached case, where the tab belongs to no pane.
+    #[cfg(test)]
     pub(super) fn terminal_owner(&self, id: ShellId) -> Option<Option<crate::bsp::PaneId>> {
         self.shells
             .get(&id)
@@ -168,6 +238,12 @@ impl App {
             .get(&id)
             .map(|tab| tab.shell_path().to_path_buf())
             .or_else(|| self.missing_shells.get(&id).map(|shell| shell.path.clone()))
+            .or_else(|| {
+                self.win
+                    .pending_shells
+                    .get(&id)
+                    .map(|path| path.clone().unwrap_or_else(crate::shell::executable))
+            })
     }
 
     /// The label a terminal tab shows in the strip.
@@ -177,7 +253,13 @@ impl App {
             None => self
                 .missing_shells
                 .get(&id)
-                .map(|shell| format!("{} unavailable", crate::shell::label(&shell.path))),
+                .map(|shell| format!("{} unavailable", crate::shell::label(&shell.path)))
+                .or_else(|| {
+                    self.win.pending_shells.get(&id).map(|path| {
+                        crate::shell::label(&path.clone().unwrap_or_else(crate::shell::executable))
+                            .into_owned()
+                    })
+                }),
         }
     }
 
@@ -186,54 +268,65 @@ impl App {
         self.missing_shells.get(&id)
     }
 
-    /// Tab-strip labels for every terminal tab, in creation order.
-    pub(crate) fn terminal_tab_labels(&self) -> Vec<(Option<pane::Kind>, String)> {
-        self.terminal_ids()
-            .into_iter()
-            .filter_map(|id| {
-                self.terminal_title(id)
-                    .map(|title| (Some(pane::Kind::Shell(id)), format!(" {title} ")))
-            })
-            .collect()
+    /// Drop pending terminal tabs whose reserved shells were never started
+    /// (structural changes cancel a restore plan).
+    pub(super) fn drop_pending_shell_tabs(&mut self) {
+        if self.win.pending_shells.is_empty() {
+            return;
+        }
+        let pending: Vec<ShellId> = self.win.pending_shells.keys().copied().collect();
+        let mut removed = Vec::new();
+        for strip in self.win.tabs.values_mut() {
+            removed.extend(strip.retain(
+                |tab| !matches!(tab.kind(), TabKind::Shell(shell) if pending.contains(&shell)),
+            ));
+        }
+        for tab in removed {
+            self.forget_tab_state(tab);
+        }
     }
 
     /// Spawns the terminal tabs a restored layout asked for, in strip order.
     ///
     /// Restoring a layout must not start processes on its own: the same parser also validates
-    /// preset bodies in a throwaway `App`. This runs once a layout has been accepted. Shells that
-    /// already serve the pane — shared tabs with no owner — are reused rather than duplicated, so
-    /// the strip ends up exactly as wide as the saved one.
+    /// preset bodies in a throwaway `App`. This runs once a layout has been accepted. Each saved
+    /// terminal already has a reserved `ShellId` and an explicit tab in its pane strip, so the
+    /// spawn binds the process to that identity without moving or reordering any tab.
     pub fn open_restored_terminals(&mut self) {
-        let mut pending: Vec<_> = std::mem::take(&mut self.win.pending_shells)
-            .into_iter()
-            .collect();
-        pending.sort_by_key(|(pane, _)| *pane);
-        for (pane, plan) in pending {
+        if self.win.pending_shells.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.win.pending_shells);
+        let mut panes: Vec<crate::bsp::PaneId> = self.win.tabs.keys().copied().collect();
+        panes.sort_unstable();
+        let mut tasks = Vec::new();
+        for pane in panes {
             if !self.win.layout.contains(pane) {
                 continue;
             }
-            let mut terminals = self.pane_terminals(pane);
-            for (index, shell) in plan.shells.iter().enumerate() {
-                if index < terminals.len() {
-                    // A tab this pane already has keeps its slot.
-                    continue;
-                }
-                let path = shell.clone().unwrap_or_else(crate::shell::executable);
-                match self.spawn_shell(&path) {
-                    Ok(tab) => {
-                        let id = self.insert_shell(tab, pane);
-                        terminals.push(id);
-                    }
-                    // Report the failure in the tab itself: opening some other shell would make
-                    // the saved layout a lie.
-                    Err(error) => {
-                        let id = self.insert_missing_shell(pane, path, error.to_string());
-                        terminals.push(id);
+            let Some(strip) = self.win.tab_strip(pane) else {
+                continue;
+            };
+            for tab in strip.tabs() {
+                if let TabKind::Shell(shell) = tab.kind() {
+                    if let Some(path) = pending.get(&shell) {
+                        tasks.push((pane, shell, path.clone()));
                     }
                 }
             }
-            if let Some(id) = plan.active.and_then(|index| terminals.get(index).copied()) {
-                self.set_kind_in(pane, pane::Kind::Shell(id));
+        }
+        for (pane, shell_id, path) in tasks {
+            let path = path.unwrap_or_else(crate::shell::executable);
+            match self.spawn_shell(&path) {
+                Ok(mut tab) => {
+                    tab.owner = Some(pane);
+                    self.shells.insert(shell_id, tab);
+                }
+                // Report the failure in the tab itself: opening some other shell would make
+                // the saved layout a lie.
+                Err(error) => {
+                    self.record_missing_shell(shell_id, pane, path, error.to_string());
+                }
             }
         }
     }

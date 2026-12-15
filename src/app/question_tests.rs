@@ -195,7 +195,10 @@ fn detail_scrollbar_drags_to_both_ends_and_hides_when_content_fits() {
         0,
         bar.track.bottom(),
     );
-    assert_eq!(app.win.details[&bar.pane].viewport.scroll, bar.max_scroll);
+    assert_eq!(
+        app.detail_view(bar.pane).unwrap().viewport.scroll,
+        bar.max_scroll
+    );
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     assert_eq!(
         app.hits.detail_scrollbars[0].thumb.bottom(),
@@ -211,7 +214,7 @@ fn detail_scrollbar_drags_to_both_ends_and_hides_when_content_fits() {
         },
         5,
     );
-    assert_eq!(app.win.details[&bar.pane].viewport.scroll, 0);
+    assert_eq!(app.detail_view(bar.pane).unwrap().viewport.scroll, 0);
     app.handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),

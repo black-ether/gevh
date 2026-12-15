@@ -171,10 +171,11 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     assert_eq!(app.win.views.get(wall).slots, app.wall_ids().len());
 
     let tab = |app: &App, kind: Kind| {
+        let id = app.tab_id_for_kind(0, kind).unwrap();
         app.hits
             .tabs
             .iter()
-            .find(|(tab, pane, _)| *tab == kind && *pane == 0)
+            .find(|(tab, pane, _)| *tab == id && *pane == 0)
             .unwrap()
             .2
     };
@@ -353,10 +354,14 @@ fn typing_a_prompt_reveals_the_question_in_the_visible_session_view() {
     frame(&mut app, &mut terminal);
     let system = app
         .win
-        .kinds
+        .tabs
         .iter()
-        .find(|(_, kind)| matches!(kind, Kind::System))
-        .map(|(pane, _)| *pane)
+        .find_map(|(&pane, strip)| {
+            strip
+                .active_tab()
+                .is_some_and(|tab| tab.legacy_kind() == Kind::System)
+                .then_some(pane)
+        })
         .expect("the demo prompt workspace has a System pane");
     let wall_view = app.view_id(0, None).unwrap();
     let system_view = app
@@ -587,7 +592,7 @@ fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
     assert_eq!(app.default_view_id(), None);
     assert!(!app.detail_in_context());
     assert_eq!(app.detail_id(detail), None);
-    assert_eq!(app.win.details[&detail].viewport.event, None);
+    assert_eq!(app.detail_view(detail).unwrap().viewport.event, None);
     assert!(app.snapshot().is_some());
     assert!(app
         .hits
@@ -651,11 +656,14 @@ fn follow_views_share_session_selection_until_one_is_pinned() {
     );
 
     // Focus the right pane through its actual tab hit target, then use the pin shortcut.
+    let detail_tab_id = app
+        .tab_id_for_kind(right, Kind::Detail)
+        .expect("the right pane has a Detail tab");
     let detail_tab = app
         .hits
         .tabs
         .iter()
-        .find(|(kind, pane, _)| *kind == Kind::Detail && *pane == right)
+        .find(|(id, pane, _)| *id == detail_tab_id && *pane == right)
         .unwrap()
         .2;
     click(&mut app, detail_tab);
