@@ -21,7 +21,8 @@ use playback::TimelineDrag;
 use terminals::MissingShell;
 pub(crate) use workspace::SessionId;
 use workspace::{
-    DemoSession, LiveBinding, RecordedSession, SessionSource, StaticSession, Workspace,
+    DemoSession, LiveBinding, RecordedSession, SessionRecord, SessionSource, StaticSession,
+    Workspace,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,6 +446,7 @@ impl App {
     /// by each caller. Views of tabs that stay open are untouched, which is what keeps
     /// a tab's mode and inspection position across switches.
     fn sync_session_views(&mut self) {
+        let session = self.ws.current_id();
         let panes: Vec<crate::bsp::PaneId> = self
             .layout
             .panes(ratatui::layout::Rect::default())
@@ -475,14 +477,17 @@ impl App {
             }
         }
         self.view_ids.retain(|key, _| wanted.contains(key));
-        let projection = if self.snapshot().is_some() {
-            Some((self.wall_ids().len(), self.context().count))
-        } else {
-            None
-        };
+        let projection = self.ws.get(session).and_then(|record| {
+            record.snapshot().map(|_| {
+                (
+                    record.projection().wall_ids.len(),
+                    record.projection().context.count,
+                )
+            })
+        });
         for key in wanted {
             if !self.view_ids.contains_key(&key) {
-                let id = self.views.allocate();
+                let id = self.views.allocate(session);
                 self.view_ids.insert(key, id);
                 // A view opened after a snapshot was installed starts on the current
                 // projection, exactly as the first view of that snapshot does.
@@ -687,8 +692,11 @@ impl App {
     #[cfg(test)]
     pub(crate) fn install_snapshot(&mut self, session: crate::session::Session) {
         if self.ws.current().demo().is_some() {
-            self.ws
+            let old = self.ws.current_id();
+            let new = self
+                .ws
                 .install(SessionSource::Static(StaticSession { snapshot: session }));
+            self.rebind_views(old, new);
         } else {
             self.ws.current_mut().install_snapshot(session);
         }
@@ -787,13 +795,38 @@ impl App {
         self.demo().map_or(&[], DemoSession::events)
     }
 
+    /// The authoritative record a Session view inspects, resolved through the
+    /// view's own session binding.
+    pub(crate) fn view_record(&self, view_id: SessionViewId) -> Option<&SessionRecord> {
+        let session = self.views.get(view_id).session;
+        self.ws.get(session)
+    }
+
+    /// The session identity a Session view is bound to.
+    pub(crate) fn view_session(&self, view_id: SessionViewId) -> SessionId {
+        self.views.get(view_id).session
+    }
+
+    /// Rebind views that inspected `old` to the replacement session `new`.
+    fn rebind_views(&mut self, old: SessionId, new: SessionId) {
+        for id in self.views.ids().collect::<Vec<_>>() {
+            let view = self.views.get_mut(id);
+            if view.session == old {
+                view.session = new;
+            }
+        }
+    }
+
     /// Identity of slot `i` in the projection `view_id` is showing, qualified with
     /// the session whose projection it came from. The view's mode picks the slot
     /// domain; the ids themselves come from the record's projection.
     pub(crate) fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailTarget {
         let view = self.views.get(view_id);
-        let session = self.ws.current_id();
-        DetailTarget::new(session, self.ws.current().slot_id(view.in_context, i))
+        let record = self
+            .ws
+            .get(view.session)
+            .expect("a Session view is bound to a live session");
+        DetailTarget::new(view.session, record.slot_id(view.in_context, i))
     }
 
     /// Resolve a qualified target to its slot in the named mode's domain. The

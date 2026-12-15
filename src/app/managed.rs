@@ -136,6 +136,7 @@ impl App {
         self.discovery_error = None;
         // Projection IDs can repeat across recordings. Reset only
         // recording-local state, keeping layout, modes and Live views.
+        let old = self.ws.current_id();
         self.clear_text_selection();
         self.context_drag = None;
         {
@@ -151,7 +152,8 @@ impl App {
         }
         // L4.1a keeps one current session: the live record replaces whatever the
         // workspace held. A fresh record identity belongs to the new session.
-        self.ws.install(SessionSource::Live(binding));
+        let new = self.ws.install(SessionSource::Live(binding));
+        self.rebind_views(old, new);
         self.sync_wall();
     }
 

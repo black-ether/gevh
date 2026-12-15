@@ -120,7 +120,7 @@ fn session_identity_is_independent_of_view_and_shell_identity() {
     assert_eq!(session.value(), 0);
 
     // Allocating and dropping Session views does not touch the session identity.
-    let view = app.views.allocate();
+    let view = app.views.allocate(session);
     assert_eq!(app.current_session_id(), session);
     app.views.remove(view);
     assert_eq!(app.current_session_id(), session);

@@ -1,0 +1,27 @@
+    Checking gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+warning: methods `view_record` and `view_session` are never used
+   --> src\app.rs:800:19
+    |
+321 | impl App {
+    | -------- methods in this implementation
+...
+800 |     pub(crate) fn view_record(&self, view_id: SessionViewId) -> Option<&SessionRecord> {
+    |                   ^^^^^^^^^^^
+...
+806 |     pub(crate) fn view_session(&self, view_id: SessionViewId) -> SessionId {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `get_mut` is never used
+  --> src\app\workspace.rs:89:19
+   |
+53 | impl Workspace {
+   | -------------- method in this implementation
+...
+89 |     pub(crate) fn get_mut(&mut self, id: SessionId) -> Option<&mut SessionRecord> {
+   |                   ^^^^^^^
+
+warning: `gevh` (lib) generated 2 warnings
+warning: `gevh` (lib test) generated 2 warnings (2 duplicates)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.32s

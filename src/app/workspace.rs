@@ -37,6 +37,10 @@ impl SessionId {
     pub(crate) fn value(self) -> u64 {
         self.0
     }
+
+    pub(crate) fn from_test(value: u64) -> Self {
+        Self(value)
+    }
 }
 
 /// The session registry and the session L4.1a currently operates on.

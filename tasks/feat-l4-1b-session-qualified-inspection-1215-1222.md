@@ -247,3 +247,18 @@ Gate: `cargo check --all-targets` clean (one unused `get_mut` warning to be used
 checkpoint 3), `cargo fmt` applied, `cargo test --lib detail` 21 passed / 0 failed /
 1 ignored.
 
+### Checkpoint 2 — SessionView session binding
+
+`SessionView` now carries `session: SessionId`; `Views::allocate(session)` requires it, so
+every allocated view names its record. `App::sync_session_views` binds new views to the
+workspace's current session, `App::slot_id` resolves its projection through the view's
+session, and `App::view_record`/`view_session` expose the binding. Replacing the current
+record (`managed::register` and the test-only demo-to-static `install_snapshot` path)
+rebinds views bound to the old identity to the replacement, so no view keeps a stale
+reference after replacement. `SessionId` gains a test-only constructor for the view
+registry unit test; production allocation remains monotonic in `Sessions`.
+
+Gate: `cargo check --all-targets` clean (two helper warnings resolved by checkpoint 3),
+`cargo fmt` applied, `workspace_tests` 9 passed / 0 failed and `view_tests` 10 passed /
+0 failed.
+

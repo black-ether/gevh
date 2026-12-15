@@ -1,0 +1,41 @@
+warning: methods `view_record` and `view_session` are never used
+   --> src\app.rs:800:19
+    |
+321 | impl App {
+    | -------- methods in this implementation
+...
+800 |     pub(crate) fn view_record(&self, view_id: SessionViewId) -> Option<&SessionRecord> {
+    |                   ^^^^^^^^^^^
+...
+806 |     pub(crate) fn view_session(&self, view_id: SessionViewId) -> SessionId {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `get_mut` is never used
+  --> src\app\workspace.rs:89:19
+   |
+53 | impl Workspace {
+   | -------------- method in this implementation
+...
+89 |     pub(crate) fn get_mut(&mut self, id: SessionId) -> Option<&mut SessionRecord> {
+   |                   ^^^^^^^
+
+warning: `gevh` (lib test) generated 2 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 10 tests
+test app::view_tests::a_session_update_reindexes_every_view_without_moving_its_position ... ok
+test app::view_tests::each_session_tab_and_pane_owns_a_distinct_session_view ... ok
+test app::view_tests::two_panes_render_different_modes_in_one_frame ... ok
+test app::view_tests::two_session_tabs_in_one_pane_keep_their_own_modes ... ok
+test app::view_tests::typing_a_prompt_reveals_the_question_in_the_visible_session_view ... ok
+test app::view_tests::closing_and_reopening_a_session_tab_leaves_surviving_views_alone ... ok
+test app::view_tests::follow_views_share_session_selection_until_one_is_pinned ... ok
+test app::view_tests::closing_the_source_falls_back_and_closing_every_session_view_is_safe ... ok
+test app::view_tests::restarting_the_demo_stream_drops_positions_that_name_the_old_session ... ok
+test app::view_tests::restart_completion_and_replacement_have_distinct_reset_rules ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 281 filtered out; finished in 0.34s
+

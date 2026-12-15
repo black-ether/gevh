@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::app::DetailTarget;
+use crate::app::{DetailTarget, SessionId};
 use crate::layout::{Flow, Size};
 
 /// Distance one horizontal pan step moves the Context wall, in occurrences.
@@ -47,6 +47,8 @@ pub(crate) struct SavedWall {
 /// Inspection state and geometry local to one Session view.
 pub(crate) struct SessionView {
     id: SessionViewId,
+    /// The session whose authoritative record and projection this view inspects.
+    pub(crate) session: SessionId,
     /// Execution (false) or Context (true) wall.
     pub(crate) in_context: bool,
     /// Brick size of the mode being shown; `other_size` belongs to the other mode.
@@ -77,9 +79,10 @@ pub(crate) struct SessionView {
 }
 
 impl SessionView {
-    fn new(id: SessionViewId) -> Self {
+    fn new(id: SessionViewId, session: SessionId) -> Self {
         Self {
             id,
+            session,
             in_context: false,
             size: Size::default(),
             other_size: Size::default(),
@@ -269,12 +272,12 @@ impl Views {
         Self::default()
     }
 
-    /// Give a new Session tab its own view. Numbers increase, so registry order is
-    /// allocation order.
-    pub(crate) fn allocate(&mut self) -> SessionViewId {
+    /// Give a new Session tab its own view bound to the session it inspects.
+    /// Numbers increase, so registry order is allocation order.
+    pub(crate) fn allocate(&mut self, session: SessionId) -> SessionViewId {
         let id = SessionViewId(self.next);
         self.next = self.next.checked_add(1).expect("session view ID exhausted");
-        self.views.insert(id, SessionView::new(id));
+        self.views.insert(id, SessionView::new(id, session));
         id
     }
 
@@ -312,17 +315,19 @@ mod tests {
     #[test]
     fn allocation_gives_each_view_a_distinct_live_identity() {
         let mut views = Views::new();
-        let first = views.allocate();
-        let second = views.allocate();
+        let session = SessionId::from_test(0);
+        let first = views.allocate(session);
+        let second = views.allocate(session);
         assert_ne!(first, second);
         assert_eq!(views.len(), 2);
         assert_eq!(views.get(first).id(), first);
+        assert_eq!(views.get(first).session, session);
         assert!(!views.get(first).in_context);
         assert_eq!(views.get(first).slots, 0);
         views.remove(first);
         assert!(!views.contains(first));
         assert!(views.contains(second));
         // Identity is never reused, even after its view is dropped.
-        assert_ne!(views.allocate(), first);
+        assert_ne!(views.allocate(session), first);
     }
 }
