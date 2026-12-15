@@ -1,0 +1,11 @@
+  1661 src/app.rs
+   674 src/app/workspace.rs
+   300 src/app/workspace_tests.rs
+   402 src/app/session_target_tests.rs
+   340 src/app/detail.rs
+   155 src/app/playback.rs
+   764 src/app/managed.rs
+   558 src/app/input_key.rs
+   333 src/session_view.rs
+  3687 src/ui.rs
+  8874 total

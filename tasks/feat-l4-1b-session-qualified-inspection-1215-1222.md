@@ -2,17 +2,59 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T12:21:44+08:00
-- Completed:
+- Completed: 2026-12-15T12:45:53+08:00
 
 Baseline: `24a9cb1` (L4.1a documentation tip, branch `l4-1a-session-ownership`).
 
 ## Report
 
-- Outcome:
-- What changed:
-- How:
-- Left over:
-- Binary size:
+- Outcome: done, awaiting evaluation.
+- What changed: `SessionView` now carries its `SessionId`; stored inspection references are session-qualified `DetailTarget { session, id }`; rendering, navigation, geometry, Detail resolution and projection sync resolve through the receiving view's session record. Projection sync and replacement reset touch only bound/affected views, and stale-session/activity resolution never falls back to the current session.
+- How: four coherent checkpoint commits on `l4-1a-session-ownership` after `24a9cb1`: (1) qualified target types and stored references, (2) `SessionView` session binding, (3) view-resolved rendering/navigation/Detail/projection caller migration, (4) nine focused isolation tests plus regression coverage for replacement, playback and live monitoring; final gates and documentation follow.
+- Left over: none required for L4.1b. Pins to an old session after new registration remain L4.1e work as specified; no session revision counter was needed (session-scoped `sync_session` identifies affected views). `prepare_detail` keeps the existing L4.0 rule that a pin whose target disappeared with no playback becomes Follow, including a pin naming a missing session; direct resolution returns no target and never falls back.
+- Binary size: `gevh.exe` 2,658,304 → 2,664,960 (+6,656, +0.25%); `bench.exe` 1,588,736 → 1,590,784 (+2,048, +0.13%); `inspect.exe` 495,104 → 495,104 (unchanged).
+
+## Deliverable details
+
+### New identity and reference structures
+
+- `SessionView.session: SessionId` (`src/session_view.rs`): required by `Views::allocate(session)`; views copy no session data or projection.
+- `DetailTarget { session: SessionId, id: DetailId }` (`src/app/detail.rs`): used by `DetailView.pinned`, `TextViewport.event`, `SessionView.wall_anchor`, `SavedWall.selected`/`SavedWall.anchor`, and `App::slot_id`/`detail_id`.
+- Bare `DetailId` remains only in `SessionRecord::Projection` (`live_id`, context/slot construction) and session-local lookup helpers such as `SessionRecord::slot_in_wall`/`slot_id`.
+
+### Migrated callers
+
+- Binding and ownership: `Views::allocate`, `App::sync_session_views`, `App::view_record`, `App::view_session`, `App::rebind_views`, `managed::register`, test-only `App::install_snapshot`, `Workspace::get`/`get_mut`, `SessionRecord::events`/`demo_clock`/`current_running`.
+- View resolution: `App::slots`, `refresh_layout`, `refresh_view_geometry`, `toggle_wall_in`, `remember_wall_anchor`/`restore_wall_anchor`, `move_sel`/`move_sel_linear`, `submit_prompt`, `sync_session` (reindexes only views whose `session` matches), `restart_session`.
+- Detail/Answer: `detail_event_index`, `target_event_index`, `detail_event`, `detail_id`, `detail_session`, `resolve_target`, `detail_input`, `prepare_detail`, `open_imported_file`, `answer_viewport`, `answer_event`, `answer_clock`.
+- Rendering and navigation: `ui::draw_wall_area`, `ui::draw_input_references`, `ui::draw_pane`, `ui::draw_detail_tab`, `ui::draw_answer`, bottom-bar status/position; `input_key` detail/open/animate guards and view record lookup.
+- Playback/live: `playback::control_at`, `seek`, `advance_playback` call `sync_session`; `managed::poll_managed` syncs only the live record's bound views; `register` scopes resets/pin clearing to the replaced session.
+
+### Remaining current-session accessor uses and justification
+
+- Workspace-level policy only: `App::snapshot`/`installed_snapshot` (main/bench source choice, tab-open policy, prompt/runtime guards, spawn flavour, layout/window tests), `App::playback`/`live`/`demo`/`demo_clock`/`demo_arrived`/`current_running` (single active transport/clock/demo prompt and wakeup scheduling), `App::tab capabilities` (`tabs.rs`), `panes::open_prompt_workspace`, bottom-bar read-only dropdown policy, and `App::route`/`next_wakeup` timers.
+- `wall_ids`, `wall_groups`, `context`, `live_id` are `#[cfg(test)]` current-session projection views retained for existing assertions; production rendering, navigation, Detail and projection reads use `view_record(view)` / `ws.get(view.session)`.
+- No view-specific rendering, navigation, geometry, Follow/live update or Detail resolution substitutes a current-session accessor for the view binding.
+
+### Ownership and resolution invariants
+
+- Every live `SessionView` names an existing `SessionRecord` through `SessionView.session`; allocation requires the id, replacement rebinds affected views, and `view_record` resolves the bound record.
+- `SessionRecord` remains sole owner of its projection; `sync_session(session)` rebuilds once and reindexes only views bound to `session`, preserving each view's independent mode, sizes, selection/scroll/Follow/anchors except L4.0 reset rules.
+- Resolution order is target `SessionId` first, then activity/input identity in that record's projection; a missing session returns `None` and never resolves against `active`. Matching IDs in two records resolve in their own record only.
+- Replacement (`register`, demo-to-static test helper): affected views rebind to the new `SessionId`, apply existing `reset_for_replacement`, preserve mode/brick sizes/Follow; pins/viewports qualified to the replaced session clear; unrelated sessions' state untouched. Playback restart/seek retain pins and wait for evidence as before.
+
+### Verification evidence
+
+- Baseline: `tasks/l4-1b-baseline/` (release sizes, 291-test inventory baseline, eight dumps and SHA-256 manifest at `24a9cb1`).
+- Focused tests: `src/app/session_target_tests.rs` 9 passed (`cargo test --lib session_target_tests`, log `tasks/l4-1b-baseline/test-cp4c.log`), plus existing `workspace_tests` 9 passed and full lib suite preserved.
+- Final gate: `cargo test --all-targets` exit 0 — lib 290 passed / 0 failed / 10 ignored, main 4 passed, duration_terminal 1 passed, bench/inspect 0 tests; strict `cargo clippy --all-targets -- -D warnings` exit 0; `cargo fmt -- --check` exit 0; `cargo build --release` exit 0; all eight `bench --dump` outputs byte-identical (SHA manifest diff matches; `tasks/l4-1b-final/`).
+- Inventory: 291 → 300 lib test names (nine added, none renamed/removed). Binary sizes above; source changed from 58 to 59 `.rs` files and 30,437 → 31,315 lines (`session_target_tests.rs` 402 lines added; production migrations documented in MAP).
+
+### Deviations or unresolved concerns
+
+- No material checkpoint deviation: implementation followed 1→4 order; resolution helpers in checkpoint 1 temporarily qualified with the current session and were switched to the view binding in checkpoint 2/3 as dependency order required. A session-local revision counter was not needed because sync is invoked for the affected session and filters views by `SessionView.session`.
+- No new public API added; `SessionId` gained a `#[cfg(test)]` constructor for the registry unit test and `Workspace` gained a `#[cfg(test)]` synthetic insert helper for isolation tests. Production remains single-current-session with no retained history or concurrent readers.
+- Existing L4.1a pre-existing conditions and opt-in verification prerequisites remain unchanged.
 
 ## Original prompt (verbatim)
 
@@ -220,17 +262,39 @@ Do not merge into main or begin L4.1c.
 
 ## Checklist
 
-- [ ] Baseline captured: release binary sizes, lib test inventory, eight `bench --dump` outputs/hashes at `24a9cb1`.
-- [ ] `DetailTarget { session, id }` introduced and all stored inspection references migrated.
-- [ ] `SessionView` binds `SessionId`; every allocation path binds valid session; replacement rebinds.
-- [ ] View-specific rendering, navigation, selection, geometry, live updates and projection access resolve through the view's session.
-- [ ] Detail resolution resolves session first, never falls back; missing session/activity behavior preserved.
-- [ ] Projection updates affect only views bound to the updated session.
-- [ ] Recording replacement rebinds affected views, applies reset rules and prevents stale resolution.
-- [ ] Focused tests added for all verification bullets.
-- [ ] MAP.md, PLAN.md and task record updated.
-- [ ] Final gate: test --all-targets, clippy -D warnings, fmt --check, release build, eight dumps identical.
-- [ ] Committed and pushed; awaiting evaluation.
+- [x] Baseline captured: release binary sizes, lib test inventory, eight `bench --dump` outputs/hashes at `24a9cb1`.
+  - Where: `tasks/l4-1b-baseline/` (`sizes.txt`, `test-inventory.txt`, eight `dump-*.txt`, `dump-baseline.sha256`)
+  - Evidence: release sizes `2658304/1588736/495104`; `291 tests, 0 benchmarks`; eight SHA-256 hashes recorded
+- [x] `DetailTarget { session, id }` introduced and all stored inspection references migrated.
+  - Where: `src/app/detail.rs` (`DetailTarget`, `DetailView`, `TextViewport`), `src/session_view.rs` (`SavedWall`, `wall_anchor`), `src/app.rs` (`slot_id`, `slot_in_wall`)
+  - Evidence: `cargo check --all-targets`; checkpoint-1 focused `detail` 21 passed / 1 ignored; final full suite 290 passed / 10 ignored
+- [x] `SessionView` binds `SessionId`; every allocation path binds valid session; replacement rebinds.
+  - Where: `src/session_view.rs` (`session`, `Views::allocate`), `src/app.rs` (`sync_session_views`, `view_record`, `view_session`, `rebind_views`), `src/app/managed.rs` (`register`)
+  - Evidence: `session_target_tests::every_session_view_binds_to_a_valid_session`, `recording_replacement_rebinds_views_and_clears_stale_inspection_state` (9 focused passed)
+- [x] View-specific rendering, navigation, selection, geometry, live updates and projection access resolve through the view's session.
+  - Where: `src/app.rs` (`slots`, `refresh_layout`, `refresh_view_geometry`, `toggle_wall_in`, anchors, `sync_session`), `src/ui.rs` (`draw_wall_area`, `draw_detail_tab`, bottom bar), `src/app/playback.rs`, `src/app/managed.rs`, `src/app/input_key.rs`
+  - Evidence: full lib suite 290 passed / 0 failed; `cargo check --all-targets`; eight dumps byte-identical
+- [x] Detail resolution resolves session first, never falls back; missing session/activity behavior preserved.
+  - Where: `src/app/detail.rs` (`detail_id`, `target_event_index`, `detail_session`, `resolve_target`, `prepare_detail`)
+  - Evidence: `matching_activity_ids_in_two_records_never_resolve_across_sessions`, `a_stale_session_id_never_resolves_against_a_newly_allocated_session`, `detail_follows_the_source_view_and_its_session`; existing detail/context/nav/viewport tests pass
+- [x] Projection updates affect only views bound to the updated session.
+  - Where: `src/app.rs` (`sync_session` filters `view.session`), `src/app/managed.rs` (`poll_managed`)
+  - Evidence: `projection_updates_only_reindex_views_bound_to_the_updated_session`; `recording_replacement...` asserts unrelated view inspection unchanged; full suite passes
+- [x] Recording replacement rebinds affected views, applies reset rules and prevents stale resolution.
+  - Where: `src/app/managed.rs` (`register`), `src/app.rs` (`rebind_views`, test `install_snapshot`), `src/app/session_view.rs` (`reset_for_replacement`)
+  - Evidence: `recording_replacement_rebinds_views_and_clears_stale_inspection_state` verifies rebinding, mode/brick/Follow preservation, cleared pins/viewports/positions, stale targets unresolved, unrelated session untouched
+- [x] Focused tests added for all verification bullets.
+  - Where: `src/app/session_target_tests.rs` (9 tests)
+  - Evidence: `cargo test --lib session_target_tests` 9 passed / 0 failed; existing `workspace_tests` 9 passed
+- [x] MAP.md, PLAN.md and task record updated.
+  - Where: `MAP.md`, `PLAN.md`, this task record
+  - Evidence: updated session ownership/detail/rendering/playback/test sections, L4.1b plan entry and this report
+- [x] Final gate: test --all-targets, clippy -D warnings, fmt --check, release build, eight dumps identical.
+  - Where: `tasks/l4-1b-baseline/final-test.log`, `final-clippy.log`, `final-fmt.log`, `final-build.log`, `final-sizes.txt`; `tasks/l4-1b-final/dump-final.sha256`
+  - Evidence: exit 0 for all; lib 290 passed / 10 ignored, main 4 passed, duration_terminal 1 passed; clippy and fmt clean; eight SHA hashes match baseline; sizes +6656/+2048/0
+- [x] Committed and pushed; awaiting evaluation.
+  - Where: branch `l4-1a-session-ownership`, commits `8a0707e`, `13f26ea`, `78b876c`, `5d3b36b` and documentation/verification commit
+  - Evidence: pushed to `origin/l4-1a-session-ownership`; no merge into main and no L4.1c work
 
 ## Log
 
@@ -297,4 +361,20 @@ Session view keeping a live session monitored. No production retention or concur
 ingestion was enabled.
 
 Gate: `cargo fmt` applied, `cargo test --lib session_target_tests` 9 passed / 0 failed.
+
+### Checkpoint 5 — integrated verification and documentation
+
+Updated `MAP.md` (session ownership, SessionView binding, DetailTarget resolution, rendering,
+playback, managed polling, test list, binary footprint), `PLAN.md` (L4.1b entry) and this
+record (report, deliverables, checklist). Final gate evidence:
+
+- `cargo test --all-targets`: exit 0; lib `290 passed / 0 failed / 10 ignored`, main `4
+  passed`, `tests/duration_terminal.rs` `1 passed`, bench/inspect 0 tests.
+- `cargo clippy --all-targets -- -D warnings`: exit 0.
+- `cargo fmt -- --check`: exit 0.
+- `cargo build --release`: exit 0; sizes `gevh.exe 2,664,960`, `bench.exe 1,590,784`,
+  `inspect.exe 495,104` (baseline 2,658,304 / 1,588,736 / 495,104).
+- Eight `bench --dump` SHA-256 hashes identical to `24a9cb1` (`tasks/l4-1b-final/dump-final.sha256`
+  compared against `tasks/l4-1b-baseline/dump-baseline.sha256`; paths differ only).
+- Lib test inventory `291 → 300` names (nine new tests, none renamed/removed).
 
