@@ -59,9 +59,9 @@
 - [x] Focused regression tests: ordinary editor exit, automatic tab removal, historical retention, manual view preservation, concurrent session isolation.
   - Where: `src/app/automatic_tab_lifecycle_tests.rs` (6 tests) and `src/app/automatic_tabs_tests.rs` (12 tests including ordinary exit and updated completion test); updated obsolete expectations in `managed.rs` and `retention_tests.rs` to use manual views for retained-history inspection after automatic tabs close.
   - Evidence: targeted `cargo test --lib automatic_tab` 18 passed; full `cargo test --all-targets` exit 0 (lib 370 passed / 0 failed / 11 ignored, main 4, duration_terminal 1).
-- [ ] Run targeted verification; update docs/MAP as needed; commit and push according to AGENTS.md.
+- [x] Run targeted verification; update docs/MAP as needed; commit and push according to AGENTS.md.
   - Where: `tasks/archive/l4-3a-followup-final/` (`fmt.log`, `clippy.log`, `test.log`, `build.log`, `test-inventory.txt`, `sizes.txt`, `dump-final.sha256`, dump files); `README.md`, `docs/SESSION-IMPORT.md`, `MAP.md`.
-  - Evidence: fmt/clippy/test/release build exits 0; all eight bench dump hashes identical to `tasks/archive/l4-3a-final/`; pending closure commit and push evidence update.
+  - Evidence: fmt/clippy/test/release build exits 0; all eight bench dump hashes identical to `tasks/archive/l4-3a-final/`; feature commit `41cef5f020a935a1d1ae37633a63181be4a44b01` ("fix: close automatic session tabs on terminal lifecycle") pushed to `origin/l4-2a-concurrent-monitoring` (`94107ca..41cef5f`); `git ls-remote origin refs/heads/l4-2a-concurrent-monitoring` confirmed `41cef5f020a935a1d1ae37633a63181be4a44b01`; stop at awaiting evaluation.
 
 ## Report
 
