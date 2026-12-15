@@ -2,7 +2,7 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T15:43:06+08:00
-- Completed: 2026-12-15T16:33:00+08:00
+- Completed: 2026-12-15T16:35:38+08:00
 
 Baseline: `4faa877946...` on `l4-1a-session-ownership` (L4.1d.1 documentation tip; source unchanged from `a640852` and the verified `tasks/l4-1d1-final/` baseline). Reused `tasks/l4-1d1-final/` artifacts: lib inventory 319 names, release sizes `gevh.exe` 2,678,784, `bench.exe` 1,603,584, `inspect.exe` 501,760, eight `bench --dump` hashes, lib `309 passed / 0 failed / 10 ignored`.
 
@@ -75,7 +75,7 @@ Baseline: `4faa877946...` on `l4-1a-session-ownership` (L4.1d.1 documentation ti
   - Evidence: tests exit 0 (lib 319/0/10, main 4, duration_terminal 1); Clippy exit 0; fmt check exit 0; release build exit 0; eight dump SHA-256 hashes identical to `tasks/l4-1d1-final/dump-final.sha256` (diff empty); inventory 319 → 329 (10 added, 4 renamed, none deleted); sizes recorded above.
 - [x] Update MAP.md, PLAN.md and task record with physical acceptance checklist; commit and push; stop at awaiting evaluation.
   - Where: `MAP.md` (L4.1d.2 checkpoint, module/contract notes, footprint), `PLAN.md` (L4.1d.2 line), this record, physical checklist below.
-  - Evidence: implementation/docs commit on `l4-1a-session-ownership` plus push status commit; working tree clean; no merge to `main`; L4.1e not started.
+  - Evidence: implementation/docs commit `50618de` on `l4-1a-session-ownership` pushed to `origin` (`4faa877..50618de`) plus this status update commit; working tree clean; no merge to `main`; L4.1e not started.
 
 ## Deliverable details
 
