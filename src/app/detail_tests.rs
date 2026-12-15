@@ -89,7 +89,7 @@ fn pinned_and_live_details_ignore_input_in_another_session_view() {
     // handler its button calls.
     app.toggle_live(right);
     frame(&mut app, &mut terminal);
-    let live = app.live_id.clone();
+    let live = app.live_id().clone();
     assert_eq!(app.detail_id(right), live);
     let third_rect = tile(&app, left, 0).1;
     click(&mut app, third_rect);
@@ -125,7 +125,7 @@ fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
     let mode = mode_button(&app, right);
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
-    let dot = app.context.rows[0].dot;
+    let dot = app.context().rows[0].dot;
     let rect = block_for(&app, right, dot);
     click(&mut app, rect);
     frame(&mut app, &mut terminal);
@@ -137,7 +137,7 @@ fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
     assert!(app.detail_input(detail).is_none());
     assert_eq!(
         app.detail_event_index(detail),
-        app.wall_ids.iter().position(|id| Some(id)
+        app.wall_ids().iter().position(|id| Some(id)
             == match &round {
                 DetailId::Imported(id) => Some(id),
                 _ => None,
@@ -151,7 +151,7 @@ fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
 
     // Context input: the same wall, a different kind of subject.
     let start = app
-        .context
+        .context()
         .rows
         .iter()
         .find(|row| row.start != row.dot)
@@ -197,7 +197,7 @@ fn a_pinned_detail_keeps_its_identity_across_sources_and_seeks() {
     frame(&mut app, &mut terminal);
 
     // Pin an activity near the end of the recording.
-    let last = app.wall_ids.len() - 3;
+    let last = app.wall_ids().len() - 3;
     app.views.get_mut(wall).sel = Some(last);
     frame(&mut app, &mut terminal);
     let pinned = app

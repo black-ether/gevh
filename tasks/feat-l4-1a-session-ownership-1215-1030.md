@@ -212,3 +212,18 @@ ownership tests), clippy `-D warnings` and `cargo fmt -- --check` clean, eight `
 configurations byte-identical to the baseline. Sizes after: `gevh.exe` 2,638,336
 (+28,672), `bench.exe` 1,584,640 (+19,456), `inspect.exe` 501,760 (+512).
 
+### Checkpoint 2 — projection ownership
+
+`SessionRecord.projection` now owns `wall_ids`, `wall_groups`, the Context index and the
+Live target; `SessionRecord::reproject` is the moved `sync_wall` construction, and it
+returns whether Context dot lengths changed. `slot_id` and `slot_in_wall` moved onto the
+record; `App` keeps delegating wrappers for call sites and tests. `sync_wall` now only
+anchors views, asks the record to rebuild once, and reindexes every view from that one
+projection. `App` deleted `wall_ids`, `wall_groups`, `context`, `live_id` and gained
+`wall_ids()`, `wall_groups()`, `context()`, `live_id()` accessors.
+
+Gate: 277 tests passed / 0 failed / 10 ignored (two new ownership tests: one projection
+shared by every view, and the record surviving every view closing), clippy and fmt clean,
+eight dumps byte-identical. Sizes: `gevh.exe` 2,650,624, `bench.exe` 1,592,832,
+`inspect.exe` 501,760.
+

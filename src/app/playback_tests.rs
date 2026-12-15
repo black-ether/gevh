@@ -156,7 +156,7 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
     let t = Instant::now();
     app.control_at(Toggle, t);
     assert_eq!(app.view().slots, 1);
-    assert!(app.context.rows.is_empty());
+    assert!(app.context().rows.is_empty());
     app.advance_playback(t + Duration::from_millis(500));
     let tool = app
         .snapshot()
@@ -219,7 +219,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     while app.playback().unwrap().playing() {
         steps += 1;
         app.advance_playback(t + Duration::from_millis(steps * 250));
-        if app.context.rows.len() > 18 {
+        if app.context().rows.len() > 18 {
             break;
         }
     }
@@ -243,7 +243,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     frame(&mut app, 100);
     // A shell has no destination. Live and the saved pan survive the switch.
     app.view_mut().sel = app
-        .wall_ids
+        .wall_ids()
         .iter()
         .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
     assert!(app.view().sel.is_some());
@@ -269,7 +269,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
         .execution()
         .find(|a| a.kind == Kind::Assistant)
         .unwrap();
-    assert_eq!(app.live_id, Some(DetailId::Imported(active.id.clone())));
+    assert_eq!(app.live_id(), Some(DetailId::Imported(active.id.clone())));
 }
 
 #[test]
@@ -316,12 +316,12 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     app.control_at(Reset, at(9300));
     app.advance_playback(at(9978));
     let tool = app.detail_id(pane).unwrap();
-    assert!(app.context.references.is_empty());
+    assert!(app.context().references.is_empty());
     assert_eq!(app.snapshot().unwrap().raw_records.keys().last(), Some(&17));
     let before = frame(&mut app, 120);
     assert!(!before.contains("sample input 17"));
     app.advance_playback(at(9997));
-    assert_eq!(app.context.references[0].1, 21065);
+    assert_eq!(app.context().references[0].1, 21065);
     assert_eq!(app.detail_id(pane), Some(tool));
     assert!(app.playback_frame.is_some());
     let after = frame(&mut app, 120);
@@ -371,7 +371,7 @@ fn session_progress_keeps_round_and_source_positions_distinct() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
     app.toggle_wall();
-    app.view_mut().sel = Some(app.context.rows[2].start + 10);
+    app.view_mut().sel = Some(app.context().rows[2].start + 10);
     let context = frame(&mut app, 160);
     println!("{context}");
     assert!(context.contains("Round 03") && context.contains("first seen 00:00:11"));
@@ -494,11 +494,11 @@ fn private_reference_walls_and_live_detail() {
     let path = std::env::var_os("GEVH_REFERENCE").unwrap();
     let mut app = App::load_recording("codex", std::path::Path::new(&path)).unwrap();
     app.open_prompt_workspace();
-    let ids = app.wall_ids.clone();
+    let ids = app.wall_ids().to_vec();
     app.view_mut().sel = Some(88);
     let session = frame(&mut app, 120);
     assert!(session.contains("Session · 89/171 (52%)") && session.contains("/ 00:15:26"));
-    app.view_mut().sel = app.wall_ids.iter().position(|id| {
+    app.view_mut().sel = app.wall_ids().iter().position(|id| {
         app.snapshot().unwrap().semantic_activity(id).unwrap().label == "request_user_input_async"
     });
     let tool = frame(&mut app, 120);
@@ -522,8 +522,8 @@ fn private_reference_walls_and_live_detail() {
         frames += 1;
         assert!(frames <= 382);
     }
-    assert_eq!(ids, app.wall_ids);
-    assert_eq!(app.context.rows.len(), 45);
+    assert_eq!(ids, app.wall_ids());
+    assert_eq!(app.context().rows.len(), 45);
     assert!(frames > 10);
     println!("{frames} private playback frames");
 }
@@ -547,7 +547,7 @@ fn duration_colors_follow_incremental_snapshots() {
             let v = app
                 .snapshot()
                 .unwrap()
-                .semantic_activity(&app.wall_ids[index])
+                .semantic_activity(&app.wall_ids()[index])
                 .unwrap();
             let d = crate::execution::heat_duration(&v);
             let expected = app.session_colors.thresholds.color(d);
@@ -685,14 +685,14 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
             message.contains("example 16") && message.contains("Observed · 8/8 (100%) · 00:00:07"),
             "{message}"
         );
-        assert!(app.context.references.is_empty());
+        assert!(app.context().references.is_empty());
         app.seek(Duration::from_secs(18));
         assert!(frame(&mut app, 120).contains("00:00:07 / 00:11:09"));
-        assert!(!app.context.references.is_empty());
+        assert!(!app.context().references.is_empty());
         app.seek(Duration::ZERO);
         assert!(frame(&mut app, 120).contains("Waiting for pinned item"));
         assert_eq!(app.details[&pane].pinned, pinned);
-        assert!(app.context.references.is_empty());
+        assert!(app.context().references.is_empty());
         assert!(app.view().sel.is_none_or(|i| i < app.view().slots));
         app.seek(Duration::from_millis(7367));
         assert_eq!(app.detail_id(pane), pinned);
@@ -709,10 +709,10 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         app.seek(Duration::from_millis(9233));
         let full = frame(&mut app, 120);
         assert!(full.contains("sample input 17"), "{full}");
-        assert_eq!(app.context.references[0].1, 21065);
+        assert_eq!(app.context().references[0].1, 21065);
         app.seek(Duration::MAX);
-        assert_eq!(app.wall_ids.len(), 169);
-        assert_eq!(app.context.rows.len(), 42);
+        assert_eq!(app.wall_ids().len(), 169);
+        assert_eq!(app.context().rows.len(), 42);
     }
 }
 
@@ -725,7 +725,7 @@ fn seek_clamps_both_walls_and_keeps_input_pin_by_source() {
     app.view_mut().scroll = 12;
     frame(&mut app, 80);
     app.toggle_wall();
-    app.view_mut().sel = Some(app.context.rows[2].start + 10);
+    app.view_mut().sel = Some(app.context().rows[2].start + 10);
     frame(&mut app, 160);
     let (pane, pin) = app.hits.detail_pin_buttons[0];
     click(&mut app, pin);
@@ -862,9 +862,9 @@ fn seek_and_play_render_the_same_wall_colors_boundaries_and_references() {
         played.advance_playback(t + at);
         played.control_at(Toggle, t + at);
         sought.seek(at);
-        assert_eq!(sought.wall_groups, played.wall_groups);
-        assert_eq!(sought.context.references, played.context.references);
-        assert_eq!(sought.live_id, played.live_id);
+        assert_eq!(sought.wall_groups(), played.wall_groups());
+        assert_eq!(sought.context().references, played.context().references);
+        assert_eq!(sought.live_id(), played.live_id());
         let render = |app: &mut App| {
             app.view_mut().sel = None;
             let mut terminal = Terminal::new(TestBackend::new(112, 24)).unwrap();

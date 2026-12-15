@@ -230,16 +230,8 @@ pub struct App {
     pub(crate) discovery_error: Option<String>,
     timeline_drag: Option<TimelineDrag>,
     pub(crate) ascii_playback: bool,
-    live_id: Option<DetailId>,
     pub(crate) reveal_rate: u32,
     pub(crate) playback_frame: Option<Instant>,
-    // ---- shared projection of the installed snapshot ----
-    // Mode-independent, so every Session view indexes the same slots. Rebuilt by
-    // `sync_wall`; the per-view slot count lives in `SessionView::slots`.
-    // Selection and hit testing use slots in this projection, never evidence offsets.
-    pub(crate) wall_ids: Vec<String>,
-    pub(crate) wall_groups: Vec<usize>,
-    pub(crate) context: crate::context::Context,
     // ---- Session views ----
     /// Per-view presentation and inspection state, by stable identity. One view is
     /// allocated for every open Session tab, so two panels or two tabs in one panel
@@ -361,6 +353,28 @@ impl App {
         self.ws.current().snapshot()
     }
 
+    // ---- the shared projection, owned by the current session's record ----
+
+    /// Activity ids in display order; the Execution wall's slots.
+    pub(crate) fn wall_ids(&self) -> &[String] {
+        &self.ws.current().projection().wall_ids
+    }
+
+    /// The round group of each Execution slot.
+    pub(crate) fn wall_groups(&self) -> &[usize] {
+        &self.ws.current().projection().wall_groups
+    }
+
+    /// The Context wall's index, rows and references.
+    pub(crate) fn context(&self) -> &crate::context::Context {
+        &self.ws.current().projection().context
+    }
+
+    /// The newest activity of the current session, for Live Detail.
+    pub(crate) fn live_id(&self) -> Option<DetailId> {
+        self.ws.current().projection().live_id.clone()
+    }
+
     // ---- Session views ----
 
     /// The Session view input and unpinned Detail act on by default.
@@ -462,7 +476,7 @@ impl App {
         }
         self.view_ids.retain(|key, _| wanted.contains(key));
         let projection = if self.snapshot().is_some() {
-            Some((self.wall_ids.len(), self.context.count))
+            Some((self.wall_ids().len(), self.context().count))
         } else {
             None
         };
@@ -556,6 +570,7 @@ impl App {
             return;
         };
         self.refresh_layout(view_id, body.width);
+        let context_empty = self.context().rows.is_empty();
         let view = self.views.get_mut(view_id);
         let window_h = view.wall_window_h(self.window_rows, body.height);
         view.clamp_scroll(window_h);
@@ -563,7 +578,7 @@ impl App {
             let left = view.left_column();
             view.left = left;
         }
-        if self.context.rows.is_empty() {
+        if context_empty {
             view.left = 0;
             view.context_panned = false;
         }
@@ -588,16 +603,12 @@ impl App {
             timeline_drag: None,
             ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
-            live_id: None,
             reveal_rate: std::env::var("GEVH_REVEAL_CPS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(60),
             playback_frame: None,
-            wall_ids: Vec::new(),
-            wall_groups: Vec::new(),
-            context: Default::default(),
             views: Views::new(),
             view_ids: std::collections::HashMap::new(),
             session_focus: None,
@@ -765,35 +776,16 @@ impl App {
     }
 
     /// Identity of slot `i` in the projection `view_id` is showing. The view's mode
-    /// picks the slot domain; the ids themselves come from the shared projection.
+    /// picks the slot domain; the ids themselves come from the record's projection.
     fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailId {
         let view = self.views.get(view_id);
-        if view.in_context {
-            let (_, row) = self.context.locate(i);
-            if i == row.dot {
-                DetailId::Imported(row.id.clone())
-            } else {
-                DetailId::Input {
-                    round: row.id.clone(),
-                    source: row.source(i),
-                }
-            }
-        } else if self.snapshot().is_some() {
-            DetailId::Imported(self.wall_ids[i].clone())
-        } else {
-            DetailId::Demo(self.demo().expect("demo session").events()[i].id)
-        }
+        self.ws.current().slot_id(view.in_context, i)
     }
 
     /// Whether `id` still has a slot in the named mode's domain. Takes the mode
     /// explicitly so callers can ask about the mode a view is *not* showing.
     fn slot_in_wall(&self, id: &DetailId, context: bool) -> Option<usize> {
-        match id {
-            DetailId::Input { round, source } => self.context.slot(round, Some(*source)),
-            DetailId::Imported(id) if context => self.context.slot(id, None),
-            DetailId::Imported(id) => self.wall_ids.iter().position(|x| x == id),
-            DetailId::Demo(_) => None,
-        }
+        self.ws.current().slot_in_wall(id, context)
     }
 
     /// Toggles the Session wall the user is working in. Pane-routed input calls
@@ -819,8 +811,8 @@ impl App {
             let view = self.views.get(view_id);
             view.sel.and_then(|slot| {
                 if view.in_context {
-                    let id = self.context.execution_id(s, slot)?;
-                    self.wall_ids.iter().position(|v| v == id)
+                    let id = self.context().execution_id(s, slot)?;
+                    self.wall_ids().iter().position(|v| v == id)
                 } else {
                     let previous = view
                         .other_wall
@@ -828,13 +820,13 @@ impl App {
                         .and_then(|state| state.selected.as_ref());
                     let preferred = match previous {
                         Some(DetailId::Input { round, source }) => {
-                            self.context.slot(round, Some(*source))
+                            self.context().slot(round, Some(*source))
                         }
-                        Some(DetailId::Imported(id)) => self.context.slot(id, None),
+                        Some(DetailId::Imported(id)) => self.context().slot(id, None),
                         _ => None,
                     };
-                    self.context
-                        .matching_slot(s, self.wall_ids.get(slot)?, preferred)
+                    self.context()
+                        .matching_slot(s, self.wall_ids().get(slot)?, preferred)
                 }
             })
         };
@@ -866,9 +858,9 @@ impl App {
         self.context_drag = None;
         let state = previous.unwrap_or_default();
         let slots = if was_context {
-            self.wall_ids.len()
+            self.wall_ids().len()
         } else {
-            self.context.count
+            self.context().count
         };
         let view = self.views.get_mut(view_id);
         view.in_context = !view.in_context;
@@ -900,9 +892,9 @@ impl App {
         for &view_id in &ids {
             self.remember_wall_anchor(view_id);
         }
-        let Some(s) = self.snapshot() else {
+        if self.snapshot().is_none() {
             return;
-        };
+        }
         let before: Vec<(SessionViewId, bool, Option<DetailId>, bool)> = ids
             .iter()
             .map(|&view_id| {
@@ -917,51 +909,11 @@ impl App {
                 )
             })
             .collect();
-        let order = crate::execution::wall_order(s);
-        let context = crate::context::Context::new(s);
-        let lengths_changed = self
-            .context
-            .rows
-            .iter()
-            .map(|r| r.dot)
-            .ne(context.rows.iter().map(|r| r.dot));
-        // Count preceding boundaries in display order, including those above the viewport.
-        // The dot closes its interval. This says nothing about the round's actual inputs.
-        let mut group = 0;
-        let (wall_ids, wall_groups) = order
-            .into_iter()
-            .map(|activity| {
-                let slot = (activity.id.clone(), group);
-                group += usize::from(activity.round.is_some());
-                slot
-            })
-            .unzip();
-        let live_id = s
-            .execution()
-            .max_by_key(|a| {
-                // A message or tool and its model can share an observation.
-                // Prefer the owner of the actual content on ties.
-                (
-                    crate::session::semantic::status(a)
-                        == crate::session::semantic::Status::Running,
-                    // Accounting can update the dot just milliseconds after a
-                    // call or answer. Keep its content visible in Live.
-                    a.records
-                        .iter()
-                        .rev()
-                        .find(|r| r.event != "token_usage_record")
-                        .or_else(|| a.records.first())
-                        .map(|r| r.line),
-                    a.round.is_none(),
-                )
-            })
-            .map(|a| DetailId::Imported(a.id.clone()));
-        self.wall_ids = wall_ids;
-        self.wall_groups = wall_groups;
-        self.context = context;
-        self.live_id = live_id;
-        let exec_slots = self.wall_ids.len();
-        let context_slots = self.context.count;
+        // The record rebuilds its projection once; every view of this session
+        // reindexes from that same projection.
+        let lengths_changed = self.ws.current_mut().reproject();
+        let exec_slots = self.wall_ids().len();
+        let context_slots = self.context().count;
         for (view_id, was_empty, selected, in_context) in before {
             let slots = if in_context {
                 context_slots
@@ -1159,8 +1111,8 @@ impl App {
                 width,
                 view.size,
                 glyphs,
-                Some(self.context.margin(width, view.size.dims().0)),
-                self.context.rows.iter().map(|r| r.dot + 1 - r.start),
+                Some(self.context().margin(width, view.size.dims().0)),
+                self.context().rows.iter().map(|r| r.dot + 1 - r.start),
             );
         } else {
             flow.recompute(slots, width, view.size, glyphs);

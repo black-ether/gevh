@@ -13,6 +13,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use super::DetailId;
+use crate::context::Context;
 use crate::data;
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Session as Snapshot;
@@ -117,16 +119,136 @@ impl Sessions {
     }
 }
 
+/// The derived, mode-independent view of one session's installed snapshot.
+#[derive(Default)]
+pub(crate) struct Projection {
+    /// Activity ids in display order; the Execution wall's slots.
+    pub(crate) wall_ids: Vec<String>,
+    /// The round group each slot belongs to, for tile colour intervals.
+    pub(crate) wall_groups: Vec<usize>,
+    /// The Context wall's rows, inputs and references.
+    pub(crate) context: Context,
+    /// The newest activity of this session, for Live Detail.
+    pub(crate) live_id: Option<DetailId>,
+}
+
 /// One session. The record is the authoritative owner of everything the session
 /// itself provides; presentation state stays on `App`.
 pub(crate) struct SessionRecord {
     id: SessionId,
     source: SessionSource,
+    /// The mode-independent projection of the installed snapshot: the same
+    /// activity ids, round groups, Context index and Live target for every view.
+    projection: Projection,
 }
 
 impl SessionRecord {
     fn new(id: SessionId, source: SessionSource) -> Self {
-        Self { id, source }
+        Self {
+            id,
+            source,
+            projection: Projection::default(),
+        }
+    }
+
+    /// The shared projection of this session's installed snapshot.
+    pub(crate) fn projection(&self) -> &Projection {
+        &self.projection
+    }
+
+    /// Rebuild the shared projection from the installed snapshot.
+    ///
+    /// Returns whether the Context rows' dot lengths changed, which is the only
+    /// part of a rebuild that invalidates a view's geometry cache.
+    pub(crate) fn reproject(&mut self) -> bool {
+        let Some(snapshot) = self.snapshot() else {
+            self.projection = Projection::default();
+            return false;
+        };
+        let order = crate::execution::wall_order(snapshot);
+        let context = Context::new(snapshot);
+        let lengths_changed = self
+            .projection
+            .context
+            .rows
+            .iter()
+            .map(|row| row.dot)
+            .ne(context.rows.iter().map(|row| row.dot));
+        // Count preceding boundaries in display order, including those above the viewport.
+        // The dot closes its interval. This says nothing about the round's actual inputs.
+        let mut group = 0;
+        let (wall_ids, wall_groups) = order
+            .into_iter()
+            .map(|activity| {
+                let slot = (activity.id.clone(), group);
+                group += usize::from(activity.round.is_some());
+                slot
+            })
+            .unzip();
+        let live_id = snapshot
+            .execution()
+            .max_by_key(|activity| {
+                // A message or tool and its model can share an observation.
+                // Prefer the owner of the actual content on ties.
+                (
+                    crate::session::semantic::status(activity)
+                        == crate::session::semantic::Status::Running,
+                    // Accounting can update the dot just milliseconds after a
+                    // call or answer. Keep its content visible in Live.
+                    activity
+                        .records
+                        .iter()
+                        .rev()
+                        .find(|record| record.event != "token_usage_record")
+                        .or_else(|| activity.records.first())
+                        .map(|record| record.line),
+                    activity.round.is_none(),
+                )
+            })
+            .map(|activity| DetailId::Imported(activity.id.clone()));
+        self.projection = Projection {
+            wall_ids,
+            wall_groups,
+            context,
+            live_id,
+        };
+        lengths_changed
+    }
+
+    /// Identity of slot `i` in this session's projection, for a view showing the
+    /// Execution (`in_context == false`) or Context wall.
+    pub(crate) fn slot_id(&self, in_context: bool, i: usize) -> DetailId {
+        if in_context {
+            let (_, row) = self.projection.context.locate(i);
+            if i == row.dot {
+                DetailId::Imported(row.id.clone())
+            } else {
+                DetailId::Input {
+                    round: row.id.clone(),
+                    source: row.source(i),
+                }
+            }
+        } else if self.snapshot().is_some() {
+            DetailId::Imported(self.projection.wall_ids[i].clone())
+        } else {
+            DetailId::Demo(
+                self.demo()
+                    .expect("the demo session is current")
+                    .session
+                    .events[i]
+                    .id,
+            )
+        }
+    }
+
+    /// Whether `id` still has a slot in the named mode's projection.
+    pub(crate) fn slot_in_wall(&self, id: &DetailId, context: bool) -> Option<usize> {
+        match id {
+            DetailId::Input { round, source } => self.projection.context.slot(round, Some(*source)),
+            DetailId::Imported(id) if context => self.projection.context.slot(id, None),
+            DetailId::Imported(id) => self.projection.wall_ids.iter().position(|slot| slot == id),
+            DetailId::Demo(_) => None,
+        }
     }
 
     /// The installed snapshot every caller means by "the session", if it has one.

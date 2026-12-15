@@ -37,7 +37,7 @@ fn imported_codex_navigation_and_pin() {
         .find(|(i, _)| {
             app.installed_snapshot()
                 .unwrap()
-                .resolve(&app.wall_ids[*i])
+                .resolve(&app.wall_ids()[*i])
                 .unwrap()
                 .kind
                 == crate::session::Kind::Tool
@@ -48,7 +48,7 @@ fn imported_codex_navigation_and_pin() {
     key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
     let session = app.installed_snapshot().unwrap();
-    let id = app.wall_ids[i].clone();
+    let id = app.wall_ids()[i].clone();
     let native = session.execution().position(|a| a.id == id).unwrap();
     assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
     assert!(
@@ -109,7 +109,7 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     assert_eq!(app.hits.blocks, slots);
     assert_eq!(
         app.detail_id(detail),
-        Some(DetailId::Imported(app.wall_ids[2].clone()))
+        Some(DetailId::Imported(app.wall_ids()[2].clone()))
     );
     assert!(body_text(&app, &terminal, detail).contains("#3 Model inference"));
     app.toggle_detail_pin(detail);

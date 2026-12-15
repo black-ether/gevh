@@ -726,12 +726,12 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             let path = dir.join("events.jsonl");
             let mut file = fs::File::create(&path).unwrap();
             file.write_all(&log.as_bytes()[..split]).unwrap();
-            until(&mut app, |a| a.wall_ids.len() == 1);
+            until(&mut app, |a| a.wall_ids().len() == 1);
             let first = app.detail_id(detail).unwrap();
             app.toggle_detail_pin(detail);
             app.toggle_wall();
-            assert_eq!(app.context.rows.len(), 1);
-            assert_eq!(app.context.count, 3);
+            assert_eq!(app.context().rows.len(), 1);
+            assert_eq!(app.context().count, 3);
             let selected = app.view().sel;
             let started = Instant::now();
             file.write_all(

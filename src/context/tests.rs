@@ -166,7 +166,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
         screen.buffer()[(first.x, first.y)].bg,
         app.session_colors.execution_selection()
     );
-    let result = app.context.rows[2].start + 10;
+    let result = app.context().rows[2].start + 10;
     let target = app.hits.blocks[result].1;
     click(&mut app, target);
     let text = frame(&mut app).to_string();
@@ -182,7 +182,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
     let (pane, pin) = app.hits.detail_pin_buttons[0];
     click(&mut app, pin);
     frame(&mut app);
-    let repeated = app.hits.blocks[app.context.rows[3].start + 10].1;
+    let repeated = app.hits.blocks[app.context().rows[3].start + 10].1;
     click(&mut app, repeated);
     frame(&mut app);
     assert_eq!(app.detail_input(pane).unwrap().number, 3);
@@ -190,7 +190,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
     let activity = app
         .snapshot()
         .unwrap()
-        .resolve(&app.wall_ids[app.view().sel.unwrap()])
+        .resolve(&app.wall_ids()[app.view().sel.unwrap()])
         .unwrap();
     assert_eq!(activity.kind, Kind::Tool);
     assert!(activity
@@ -207,7 +207,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
     assert!(frame(&mut app).to_string().contains("Content ID"));
     click(&mut app, metadata);
     app.layout.set_focus(0);
-    app.view_mut().sel = Some(app.context.rows[1].dot);
+    app.view_mut().sel = Some(app.context().rows[1].dot);
     let text = frame(&mut app).to_string();
     assert!(
         text.contains("22776 input")
@@ -215,10 +215,10 @@ fn selection_scroll_follow_and_pin_are_independent() {
             && text.contains("outbound envelope unavailable")
     );
     key(&mut app, KeyCode::Right);
-    assert_eq!(app.view().sel, Some(app.context.rows[2].start));
+    assert_eq!(app.view().sel, Some(app.context().rows[2].start));
     key(&mut app, KeyCode::Char('j'));
-    assert_eq!(app.view().sel, Some(app.context.rows[3].start));
-    app.view_mut().sel = Some(app.context.rows[3].start + 1); // Source-backed developer message.
+    assert_eq!(app.view().sel, Some(app.context().rows[3].start));
+    app.view_mut().sel = Some(app.context().rows[3].start + 1); // Source-backed developer message.
     key(&mut app, KeyCode::PageDown);
     frame(&mut app);
     let context = (app.view().sel, app.view().scroll);
@@ -264,7 +264,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
 fn selection_maps_observations_and_retains_the_preferred_result() {
     let mut app = App::from_session(load("context-window.jsonl"));
     let slot = |app: &App, line| {
-        app.wall_ids
+        app.wall_ids()
             .iter()
             .position(|id| {
                 app.snapshot()
@@ -280,8 +280,8 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
     let tool = slot(&app, 3);
     app.view_mut().sel = Some(slot(&app, 5)); // Same text as line two.
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(app.context.rows[1].start + 4));
-    let result = app.context.rows[2].start + 3;
+    assert_eq!(app.view().sel, Some(app.context().rows[1].start + 4));
+    let result = app.context().rows[2].start + 3;
     app.view_mut().sel = Some(result);
     app.toggle_wall();
     assert_eq!(app.view().sel, Some(tool));
@@ -290,13 +290,13 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
     app.toggle_wall();
     app.view_mut().sel = Some(slot(&app, 2));
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(app.context.rows[2].start + 1));
-    app.view_mut().sel = Some(app.context.rows[3].start + 1); // Replacement copy.
+    assert_eq!(app.view().sel, Some(app.context().rows[2].start + 1));
+    app.view_mut().sel = Some(app.context().rows[3].start + 1); // Replacement copy.
     app.toggle_wall();
     assert_eq!(app.view().sel, Some(slot(&app, 2)));
     app.view_mut().sel = Some(tool);
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(app.context.rows[1].start + 2));
+    assert_eq!(app.view().sel, Some(app.context().rows[1].start + 2));
     app.toggle_wall();
     assert_eq!(app.view().sel, Some(tool));
 }
@@ -305,9 +305,9 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
 fn selection_reveals_same_round_in_both_viewports() {
     for fixture in ["codex.jsonl", "gev/need/events.jsonl"] {
         let mut app = App::from_session(load(fixture));
-        let last = app.context.rows.last().unwrap();
+        let last = app.context().rows.last().unwrap();
         let dot = last.dot;
-        let execution = app.wall_ids.iter().position(|id| *id == last.id).unwrap();
+        let execution = app.wall_ids().iter().position(|id| *id == last.id).unwrap();
         app.view_mut().sel = Some(execution);
         for expected in [dot, execution] {
             app.toggle_wall();
@@ -663,7 +663,7 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
             .hits
             .blocks
             .iter()
-            .any(|(i, _)| *i <= app.context.rows[0].dot));
+            .any(|(i, _)| *i <= app.context().rows[0].dot));
         pan(&mut app, MouseEventKind::ScrollUp, KeyModifiers::SHIFT);
         assert_eq!(app.view().left_column(), 9);
         render(&mut app, 50, 18);
@@ -672,7 +672,7 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
         assert_eq!(app.view().left_column(), 0);
         // Unmapped commands leave the saved Context pan and selection alone.
         app.view_mut().sel = app
-            .wall_ids
+            .wall_ids()
             .iter()
             .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
         assert!(app.view().sel.is_some());
@@ -690,7 +690,7 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
             app.session_colors.execution_selection()
         );
         key(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.view().sel, Some(app.context.rows[1].start + 1));
+        assert_eq!(app.view().sel, Some(app.context().rows[1].start + 1));
     }
 }
 
@@ -829,7 +829,7 @@ fn references_use_recorded_inputs_and_latest_at_equal_lengths_after_compaction()
         r.usage = Some(usage);
     }
     let mut app = App::from_session(session);
-    assert_eq!(app.context.references, [(3, 0), (2, 27812)]);
+    assert_eq!(app.context().references, [(3, 0), (2, 27812)]);
     app.toggle_wall();
     let frame = render(&mut app, 80, 20);
     let text = axis(&app, &frame);
@@ -860,13 +860,13 @@ fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
     }
     let mut app = App::from_session(session);
     app.toggle_wall();
-    let refs = app.context.references.clone();
+    let refs = app.context().references.clone();
     assert_eq!(refs.len(), 4);
     assert_eq!(refs[0], (41, 49000));
     let mut endpoints = refs
         .iter()
         .map(|&(i, _)| {
-            let row = &app.context.rows[i];
+            let row = &app.context().rows[i];
             row.dot - row.start
         })
         .collect::<Vec<_>>();
@@ -880,7 +880,7 @@ fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
         app.restore_appearance(&format!("theme={theme}"));
         app.view_mut().size = size;
         for &(n, usage) in &refs {
-            let row = &app.context.rows[n];
+            let row = &app.context().rows[n];
             let dot = row.dot;
             let length = dot - row.start;
             app.view_mut().left = length.saturating_sub(6);
@@ -909,7 +909,7 @@ fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.toggle_wall();
     key(&mut app, KeyCode::End);
-    let latest = app.context.rows.last().unwrap();
+    let latest = app.context().rows.last().unwrap();
     let dot = latest.dot;
     let endpoint = dot - latest.start;
     for size in Size::ALL {

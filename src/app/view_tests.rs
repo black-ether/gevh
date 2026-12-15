@@ -89,9 +89,9 @@ fn two_panes_render_different_modes_in_one_frame() {
         app.views.get(right_view).in_context,
         "the right pane shows Context"
     );
-    assert_ne!(app.wall_ids.len(), app.context.count);
-    assert_eq!(app.views.get(left_view).slots, app.wall_ids.len());
-    assert_eq!(app.views.get(right_view).slots, app.context.count);
+    assert_ne!(app.wall_ids().len(), app.context().count);
+    assert_eq!(app.views.get(left_view).slots, app.wall_ids().len());
+    assert_eq!(app.views.get(right_view).slots, app.context().count);
 
     let body = |pane: PaneId| {
         app.hits
@@ -120,20 +120,20 @@ fn two_panes_render_different_modes_in_one_frame() {
         .hits
         .blocks
         .iter()
-        .any(|(slot, _)| *slot >= app.wall_ids.len()));
+        .any(|(slot, _)| *slot >= app.wall_ids().len()));
     assert!(app
         .hits
         .blocks
         .iter()
-        .all(|(slot, _)| *slot < app.context.count));
+        .all(|(slot, _)| *slot < app.context().count));
 
     // Leaving Context on the right leaves the left pane where it was.
     click(&mut app, button);
     frame(&mut app, &mut terminal);
     assert!(!app.views.get(right_view).in_context);
-    assert_eq!(app.views.get(right_view).slots, app.wall_ids.len());
+    assert_eq!(app.views.get(right_view).slots, app.wall_ids().len());
     assert!(!app.views.get(left_view).in_context);
-    assert_eq!(app.views.get(left_view).slots, app.wall_ids.len());
+    assert_eq!(app.views.get(left_view).slots, app.wall_ids().len());
 }
 
 // Two Session tabs in one pane, each with its own mode, restored on switch.
@@ -163,12 +163,12 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     click(&mut app, button);
     frame(&mut app, &mut terminal);
     assert!(app.views.get(extra).in_context);
-    assert_eq!(app.views.get(extra).slots, app.context.count);
+    assert_eq!(app.views.get(extra).slots, app.context().count);
     assert!(
         !app.views.get(wall).in_context,
         "the pane's Session tab kept Execution"
     );
-    assert_eq!(app.views.get(wall).slots, app.wall_ids.len());
+    assert_eq!(app.views.get(wall).slots, app.wall_ids().len());
 
     let tab = |app: &App, kind: Kind| {
         app.hits
@@ -194,9 +194,9 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
         app.views.get(extra).in_context,
         "S1 came back showing Context"
     );
-    assert_eq!(app.views.get(extra).slots, app.context.count);
-    assert_eq!(app.views.get(extra).flow.count, app.context.count);
-    assert_eq!(app.views.get(wall).flow.count, app.wall_ids.len());
+    assert_eq!(app.views.get(extra).slots, app.context().count);
+    assert_eq!(app.views.get(extra).flow.count, app.context().count);
+    assert_eq!(app.views.get(wall).flow.count, app.wall_ids().len());
 }
 
 // New evidence reindexes every view once, without resetting an independent
@@ -241,7 +241,7 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
         .views
         .get(left_view)
         .sel
-        .map(|slot| app.wall_ids[slot].clone())
+        .map(|slot| app.wall_ids()[slot].clone())
         .expect("the Execution view has a selection");
     let context_slot = app
         .views
@@ -258,15 +258,15 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
     app.install_snapshot(updated);
     app.sync_wall();
 
-    assert_eq!(app.wall_ids.len(), expected.0);
-    assert_eq!(app.context.count, expected.1);
-    assert_eq!(app.views.get(left_view).slots, app.wall_ids.len());
-    assert_eq!(app.views.get(right_view).slots, app.context.count);
+    assert_eq!(app.wall_ids().len(), expected.0);
+    assert_eq!(app.context().count, expected.1);
+    assert_eq!(app.views.get(left_view).slots, app.wall_ids().len());
+    assert_eq!(app.views.get(right_view).slots, app.context().count);
     assert_eq!(
         app.views
             .get(left_view)
             .sel
-            .map(|slot| app.wall_ids[slot].clone()),
+            .map(|slot| app.wall_ids()[slot].clone()),
         Some(execution_id),
         "the Execution view kept the activity it was inspecting"
     );
@@ -427,7 +427,7 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     assert!(app.views.get(context).follow);
     assert_eq!(
         app.views.get(execution).slots,
-        app.wall_ids.len(),
+        app.wall_ids().len(),
         "completion left a view short of the recording"
     );
 
@@ -454,12 +454,12 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     assert_eq!(app.views.get(context).size, context_size);
     assert!(!app.views.get(execution).in_context);
     assert!(app.views.get(context).in_context);
-    assert!(app.wall_ids.len() < 8);
+    assert!(app.wall_ids().len() < 8);
 
     // Seeking within the same recording keeps Follow and size; only positions move.
     app.seek(Duration::from_secs(40));
     frame(&mut app, &mut terminal);
-    assert!(app.wall_ids.len() > 8);
+    assert!(app.wall_ids().len() > 8);
     assert_eq!(app.views.get(execution).size, execution_size);
     for view in [execution, context] {
         let seen = app.views.get(view);

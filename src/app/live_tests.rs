@@ -30,7 +30,7 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
         let hidden = app.view_id(left, Some(1)).unwrap();
         let following = app.view_id(right, None).unwrap();
         assert_ne!(parked, hidden);
-        let full = app.wall_ids.len();
+        let full = app.wall_ids().len();
         assert!(full > 0);
 
         // The recording opens at its end, so Toggle restarts it from zero.
@@ -39,7 +39,7 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
         assert!(app.playback().unwrap().playing());
         play_to(&mut app, t + Duration::from_secs(5));
         frame(&mut app, &mut terminal);
-        let early = app.wall_ids.len();
+        let early = app.wall_ids().len();
         assert!(early > 0 && early < full);
 
         // Park the left wall at the top; let the right one follow the newest rows.
@@ -66,7 +66,7 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
         for at in [10u64, 20, 40, 80] {
             play_to(&mut app, t + Duration::from_secs(at));
             frame(&mut app, &mut terminal);
-            let slots = app.wall_ids.len();
+            let slots = app.wall_ids().len();
             assert!(slots > early, "{width}: no new data arrived at {at}s");
             for view in [parked, following, hidden] {
                 assert_eq!(
@@ -166,21 +166,21 @@ fn execution_and_context_views_track_their_own_projections_during_playback() {
         frame(&mut app, &mut terminal);
         assert_eq!(
             app.views.get(execution).slots,
-            app.wall_ids.len(),
+            app.wall_ids().len(),
             "{at}s: the Execution view missed new activities"
         );
         assert_eq!(
             app.views.get(context).slots,
-            app.context.count,
+            app.context().count,
             "{at}s: the Context view missed new occurrences"
         );
         assert_eq!(
             app.views.get(hidden).slots,
-            app.context.count,
+            app.context().count,
             "{at}s: the hidden Context view missed new occurrences"
         );
-        assert_eq!(app.views.get(execution).flow.count, app.wall_ids.len());
-        assert_eq!(app.views.get(context).flow.count, app.context.count);
+        assert_eq!(app.views.get(execution).flow.count, app.wall_ids().len());
+        assert_eq!(app.views.get(context).flow.count, app.context().count);
         assert_eq!(
             app.views.get(hidden).flow.width,
             drawn_width,
@@ -196,8 +196,8 @@ fn execution_and_context_views_track_their_own_projections_during_playback() {
             "{at}s: the hidden Context view lost its inspection state"
         );
         let blocks = drawn_slots(&app, right);
-        assert!(blocks.iter().all(|slot| *slot < app.context.count));
-        widened |= blocks.iter().any(|slot| *slot >= app.wall_ids.len());
+        assert!(blocks.iter().all(|slot| *slot < app.context().count));
+        widened |= blocks.iter().any(|slot| *slot >= app.wall_ids().len());
     }
     assert!(
         widened,
@@ -257,19 +257,19 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
     app.toggle_live(right);
     frame(&mut app, &mut terminal);
     let first_live = app
-        .live_id
+        .live_id()
         .clone()
         .expect("the recording has a live activity");
     assert_eq!(app.detail_id(right), Some(first_live.clone()));
     for at in [60u64, 120, 200] {
         play_to(&mut app, t + Duration::from_secs(at));
         frame(&mut app, &mut terminal);
-        let live = app.live_id.clone().expect("a live activity exists");
+        let live = app.live_id().clone().expect("a live activity exists");
         let DetailId::Imported(id) = &live else {
             panic!("a recording's Live subject is an activity");
         };
         assert!(
-            app.wall_ids.contains(id),
+            app.wall_ids().contains(id),
             "{at}s: Live named an activity the recording had not revealed"
         );
         assert_eq!(app.detail_id(right), Some(live));
@@ -279,7 +279,7 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
         assert_eq!(app.views.get(wall).sel, Some(other_slot));
         assert_eq!(
             app.detail_id(right),
-            Some(app.live_id.clone().unwrap()),
+            Some(app.live_id().clone().unwrap()),
             "{at}s: the wall selection steered Live"
         );
         assert_eq!(app.default_view_id(), Some(wall));
@@ -391,7 +391,7 @@ fn seeking_keeps_live_selections_and_clamps_dead_ones_in_every_view() {
     // Empty recording: no selection anywhere until activities arrive again.
     app.seek(Duration::ZERO);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.wall_ids.len(), 0);
+    assert_eq!(app.wall_ids().len(), 0);
     for view in [execution, context] {
         assert_eq!(app.views.get(view).sel, None);
         assert_eq!(app.views.get(view).slots, 0);
@@ -440,10 +440,10 @@ fn playing_and_seeking_deliver_the_same_projection_to_every_view() {
         sought.playback().unwrap().elapsed(),
         Duration::from_secs(40)
     );
-    assert_eq!(played.wall_ids, sought.wall_ids);
-    assert_eq!(played.context.count, sought.context.count);
-    assert_eq!(played.context.references, sought.context.references);
-    assert_eq!(played.live_id, sought.live_id);
+    assert_eq!(played.wall_ids(), sought.wall_ids());
+    assert_eq!(played.context().count, sought.context().count);
+    assert_eq!(played.context().references, sought.context().references);
+    assert_eq!(played.live_id(), sought.live_id());
     for (a, b) in [
         (
             played.view_id(0, None).unwrap(),

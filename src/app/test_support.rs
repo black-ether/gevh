@@ -142,9 +142,9 @@ pub(super) fn recording(name: &str) -> App {
 /// then. Bounded batches mean one call may not carry the whole prefix.
 pub(super) fn play_to(app: &mut App, target: Instant) {
     for _ in 0..64 {
-        let before = app.wall_ids.len();
+        let before = app.wall_ids().len();
         app.advance_playback(target);
-        if app.wall_ids.len() == before {
+        if app.wall_ids().len() == before {
             break;
         }
     }

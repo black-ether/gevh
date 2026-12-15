@@ -770,9 +770,9 @@ fn draw_wall_area(
             hits.blocks.push((ev_idx, vis));
             if let Some(session) = app.snapshot() {
                 let tile = if view.in_context {
-                    let row = &app.context.rows[n];
+                    let row = &app.context().rows[n];
                     let round = row.round(session);
-                    if let Some(input) = app.context.input(session, ev_idx) {
+                    if let Some(input) = app.context().input(session, ev_idx) {
                         WallTile {
                             heat: None,
                             group: input.origin,
@@ -798,7 +798,7 @@ fn draw_wall_area(
                 } else {
                     // The geometry and the projection have the same length by
                     // construction; a checked lookup keeps a stale pair harmless.
-                    let Some(id) = app.wall_ids.get(ev_idx) else {
+                    let Some(id) = app.wall_ids().get(ev_idx) else {
                         debug_assert!(false, "wall geometry outlived its projection");
                         continue;
                     };
@@ -806,7 +806,7 @@ fn draw_wall_area(
                         debug_assert!(false, "projected activity is missing");
                         continue;
                     };
-                    let Some(&group) = app.wall_groups.get(ev_idx) else {
+                    let Some(&group) = app.wall_groups().get(ev_idx) else {
                         debug_assert!(false, "wall geometry outlived its projection");
                         continue;
                     };
@@ -915,7 +915,7 @@ fn draw_input_references(
     let width = usize::from(wall.width);
     let y = wall.bottom();
     let style = Style::new().fg(ink);
-    if app.context.references.is_empty() {
+    if app.context().references.is_empty() {
         let label = if width >= 28 {
             "Input tok refs · unavailable"
         } else {
@@ -933,8 +933,8 @@ fn draw_input_references(
                 .all(|&(start, end)| x > end || x + len < start)
     };
     let left = view.left_column();
-    for (priority, &(n, tokens)) in app.context.references.iter().enumerate() {
-        let dot = &view.flow.blocks[app.context.rows[n].dot];
+    for (priority, &(n, tokens)) in app.context().references.iter().enumerate() {
+        let dot = &view.flow.blocks[app.context().rows[n].dot];
         let Some(x) = view.flow.screen_x(dot, left) else {
             // The first sample is the newest recorded input. Reserve its
             // right-edge label before fitting any secondary arrows.
@@ -1949,7 +1949,7 @@ fn draw_detail_tab(
     let imported = app.snapshot().map(|s| {
         let view = match input {
             Some(i) => s.semantic_input(i.model, i.item),
-            None => s.semantic_activity(&app.wall_ids[index]).unwrap(),
+            None => s.semantic_activity(&app.wall_ids()[index]).unwrap(),
         };
         (s, view)
     });
@@ -2177,7 +2177,7 @@ fn draw_detail_tab(
             pending = unfinished;
             if in_context {
                 if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
-                    let n = app.wall_groups[index] + 1;
+                    let n = app.wall_groups()[index] + 1;
                     let summary =
                         std::iter::once(format!("Round {n:02} · {} inputs", round.inputs.len()))
                             .chain(
@@ -2214,7 +2214,7 @@ fn draw_detail_tab(
             vec![format!(
                 "Observed · {}/{} · {}s elapsed",
                 index + 1,
-                app.wall_ids.len(),
+                app.wall_ids().len(),
                 live.seconds
             )]
         } else {
@@ -2222,7 +2222,7 @@ fn draw_detail_tab(
                 app.playback(),
                 s.resolve(view.id).unwrap(),
                 index + 1,
-                app.wall_ids.len(),
+                app.wall_ids().len(),
                 out.width.saturating_sub(1),
             )
         };
@@ -2503,7 +2503,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         Some(format!(
             "gev · {} · {} observed · {}s elapsed",
             live.status,
-            app.wall_ids.len(),
+            app.wall_ids().len(),
             live.seconds
         ))
     } else {

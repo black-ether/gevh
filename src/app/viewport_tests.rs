@@ -33,7 +33,7 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
     assert_eq!(app.detail_id(0), Some(DetailId::Imported(ids[2].clone())));
     assert_eq!(app.detail_id(1), Some(DetailId::Imported(ids[1].clone())));
     assert_eq!(app.prepare_detail(1).viewport.scroll, 7);
-    assert_eq!(&app.wall_ids[3..], &ids[3..]);
+    assert_eq!(&app.wall_ids()[3..], &ids[3..]);
     app.refresh_layout(app.view().id(), 6);
     assert_eq!(app.view().scroll, 1);
     app.refresh_layout(app.view().id(), 3);
@@ -146,9 +146,9 @@ fn drawn_tiles_index_the_projection_of_the_mode_they_draw() {
                 assert_eq!(app.view().flow.count, app.view().slots);
                 for (slot, rect) in &app.hits.blocks {
                     if app.view().in_context {
-                        assert!(*slot < app.context.count, "{width}x{height} ctx {slot}");
+                        assert!(*slot < app.context().count, "{width}x{height} ctx {slot}");
                     } else {
-                        assert!(*slot < app.wall_ids.len(), "{width}x{height} exec {slot}");
+                        assert!(*slot < app.wall_ids().len(), "{width}x{height} exec {slot}");
                     }
                     assert!(rect.width > 0 && rect.height > 0);
                 }

@@ -82,10 +82,10 @@ impl App {
         }
         match self.detail_id(pane)? {
             DetailId::Demo(id) => self.events().iter().position(|e| e.id == id),
-            DetailId::Imported(id) => self.wall_ids.iter().position(|x| *x == id),
+            DetailId::Imported(id) => self.wall_ids().iter().position(|x| *x == id),
             DetailId::Input { round, source } => {
-                self.context.slot(&round, Some(source))?;
-                self.wall_ids.iter().position(|x| *x == round)
+                self.context().slot(&round, Some(source))?;
+                self.wall_ids().iter().position(|x| *x == round)
             }
         }
     }
@@ -97,12 +97,12 @@ impl App {
 
     pub(super) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailId> {
         if self.details.get(&pane).is_some_and(|v| v.live) {
-            return self.live_id.clone();
+            return self.live_id();
         }
         if let Some(id) = self.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
             return match id {
                 DetailId::Demo(i) if !self.events().iter().any(|e| e.id == *i) => None,
-                DetailId::Imported(i) if !self.wall_ids.contains(i) => None,
+                DetailId::Imported(i) if !self.wall_ids().contains(i) => None,
                 _ => Some(id.clone()),
             };
         }
@@ -119,8 +119,8 @@ impl App {
         let DetailId::Input { round, source } = self.detail_id(pane)? else {
             return None;
         };
-        self.context
-            .input(self.snapshot()?, self.context.slot(&round, Some(source))?)
+        self.context()
+            .input(self.snapshot()?, self.context().slot(&round, Some(source))?)
     }
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
@@ -162,7 +162,7 @@ impl App {
             if let Some(input) = self.detail_input(pane) {
                 crate::execution::target(&s.semantic_input(input.model, input.item).content)
             } else {
-                crate::execution::file(s, s.resolve(&self.wall_ids[index])?)
+                crate::execution::file(s, s.resolve(&self.wall_ids()[index])?)
             }
         }) else {
             return;
