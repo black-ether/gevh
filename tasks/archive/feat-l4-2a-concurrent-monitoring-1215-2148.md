@@ -2,6 +2,7 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T21:48:09+08:00
+- Completed: 2026-12-15T22:52:53+08:00
 
 ## Report
 
@@ -76,9 +77,9 @@
 - [x] Update PLAN.md and the task record; update MAP.md only if architectural relationships change.
   - Where: `PLAN.md` (L4.2a entry), `MAP.md` (Workspace invariant, discovery/module relationships, picker/monitoring descriptions), `docs/SESSION-IMPORT.md`, `README.md`, task record archived.
   - Evidence: diffs in feature commit; MAP updated because default/monitoring/playback/discovery relationships changed.
-- [ ] Commit and push; stop at awaiting evaluation.
+- [x] Commit and push; stop at awaiting evaluation.
   - Where: branch `l4-2a-concurrent-monitoring`.
-  - Evidence: closing commit and `git push` recorded in final report/git log.
+  - Evidence: feature commit `1bb20a4` pushed; `git push -u origin l4-2a-concurrent-monitoring` created the remote branch and `git ls-remote` confirmed `1bb20a4... refs/heads/l4-2a-concurrent-monitoring`; closing/archive commit follows on the same branch.
 
 ## Remaining single-session assumptions for L4.2b
 
