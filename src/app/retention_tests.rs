@@ -12,6 +12,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+fn newest_session(app: &App) -> SessionId {
+    app.ws.session_entries().last().unwrap().id
+}
+
 fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
     let start = Instant::now();
     while !ready(app) {
@@ -92,8 +96,13 @@ fn sequential_recordings_remain_independently_inspectable() {
     });
 
     app.register(ShellId(0), "gev", second_path);
-    let second = app.current_session_id();
+    let second = newest_session(&app);
     assert_ne!(first, second);
+    assert_eq!(
+        app.ws.default_session_id(),
+        Some(first),
+        "a later registration keeps the established real default"
+    );
     until(&mut app, |app| {
         app.ws
             .get(second)
@@ -197,9 +206,10 @@ fn disconnected_sessions_retain_snapshots_and_projections_across_registration() 
         "{\"kind\":\"session_start\",\"session_id\":\"second\"}\n{\"kind\":\"session_end\"}\n",
     );
     app.register(ShellId(0), "gev", second_path);
-    let second = app.current_session_id();
+    let second = newest_session(&app);
     assert_ne!(first, second);
     assert_eq!(app.session_count(), 2);
+    assert_eq!(app.ws.default_session_id(), Some(first));
     let retained = app
         .ws
         .get(first)
@@ -244,11 +254,12 @@ fn new_registration_does_not_rebind_existing_real_session_views() {
         "{\"kind\":\"session_start\",\"session_id\":\"second\"}\n",
     );
     app.register(ShellId(0), "gev", second_path);
-    let second = app.current_session_id();
+    let second = newest_session(&app);
     assert_ne!(first, second);
     assert_eq!(app.view_session(view), first);
     assert_eq!(inspection(&app, view), before);
     assert_eq!(app.session_count(), 2);
+    assert_eq!(app.ws.default_session_id(), Some(first));
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -277,8 +288,9 @@ fn pins_survive_subsequent_registrations() {
         "{\"kind\":\"session_start\",\"session_id\":\"next\"}\n{\"kind\":\"session_end\"}\n",
     );
     app.register(ShellId(0), "gev", path);
-    let second = app.current_session_id();
+    let second = newest_session(&app);
     assert_ne!(second, retained);
+    assert_eq!(app.ws.default_session_id(), Some(retained));
     until(&mut app, |app| {
         app.ws
             .get(second)
@@ -321,8 +333,9 @@ fn selecting_historical_sessions_does_not_stop_live_monitoring() {
         "{\"kind\":\"session_start\",\"session_id\":\"second\"}\n",
     );
     app.register(shell, "gev", second_path.clone());
-    let second = app.current_session_id();
+    let second = newest_session(&app);
     assert_ne!(first, second);
+    assert_eq!(app.ws.default_session_id(), Some(first));
     until(&mut app, |app| {
         app.ws.get(second).is_some_and(|record| {
             record
@@ -332,7 +345,7 @@ fn selecting_historical_sessions_does_not_stop_live_monitoring() {
     });
     let view = app.view().id();
     assert_eq!(app.view_session(view), first, "the view inspects history");
-    assert_eq!(app.ws.default_session_id(), Some(second));
+    assert_eq!(app.ws.default_session_id(), Some(first));
 
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -363,9 +376,9 @@ fn selecting_historical_sessions_does_not_stop_live_monitoring() {
         app.ws.get(second).unwrap().snapshot().unwrap().turns.len(),
         1
     );
-    assert!(app.live().is_some_and(
-        |live| live.state == super::workspace::Lifecycle::Following && live.reader.is_some()
-    ));
+    assert!(app.ws.get(second).unwrap().live().is_some_and(|live| {
+        live.state == super::workspace::Lifecycle::Following && live.reader.is_some()
+    }));
     assert_eq!(app.next_wakeup(), Some(Duration::from_millis(50)));
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
@@ -400,10 +413,11 @@ fn duplicate_registration_does_not_create_duplicate_readers_or_records() {
         "{\"kind\":\"session_start\",\"session_id\":\"other\"}\n",
     );
     app.register(ShellId(0), "gev", other.clone());
-    let other_id = app.current_session_id();
+    let other_id = newest_session(&app);
     assert_ne!(other_id, first);
     assert_eq!(app.session_count(), 2);
     assert_eq!(app.live_reader_count(), 2);
+    assert_eq!(app.ws.default_session_id(), Some(first));
 
     // Another spelling of the second path is still a duplicate.
     app.register(ShellId(0), "gev", root.join("other/../other/events.jsonl"));
@@ -426,7 +440,7 @@ fn duplicate_registration_does_not_create_duplicate_readers_or_records() {
     app.register(ShellId(0), "gev", path);
     assert_eq!(app.session_count(), 2);
     assert_eq!(app.live_reader_count(), 0);
-    assert_eq!(app.ws.default_session_id(), Some(other_id));
+    assert_eq!(app.ws.default_session_id(), Some(first));
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -448,8 +462,9 @@ fn concurrent_registrations_create_independent_live_readers() {
     app.register(ShellId(0), "gev", first);
     let first_id = app.current_session_id();
     app.register(ShellId(1), "gev", second);
-    let second_id = app.current_session_id();
+    let second_id = newest_session(&app);
     assert_ne!(first_id, second_id);
+    assert_eq!(app.ws.default_session_id(), Some(first_id));
     assert_eq!(app.session_count(), 2, "the demo placeholder was retired");
     assert_eq!(app.live_reader_count(), 2);
     for id in [first_id, second_id] {
@@ -562,7 +577,7 @@ fn session_picker_lists_identity_harness_status_and_binds_and_removes() {
             .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_none()))
     });
     app.register(ShellId(0), "gev", second_path);
-    let second = app.current_session_id();
+    let second = newest_session(&app);
     until(&mut app, |app| {
         app.ws.get(second).is_some_and(|record| {
             record

@@ -16,7 +16,10 @@
 //! retained: completed and disconnected records keep their snapshots and
 //! projections until explicitly removed. `default_session` names the default
 //! inspection target (distinct from per-view inspection), while active
-//! monitoring covers every live record with a reader. Demo and waiting
+//! monitoring covers every live record with a reader. Default selection is
+//! explicit: installation and managed launch set the default, automatic
+//! registration replaces only a demo default, and removing the default prefers
+//! the newest active live session over retained history. Demo and waiting
 //! placeholders retire only for the launch they belong to.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,6 +129,15 @@ enum WaitingRetirement {
     All,
 }
 
+/// How inserting a source chooses the default inspection target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultPolicy {
+    /// Explicit installation or managed launch: the new record becomes default.
+    Install,
+    /// Automatic registration: replaces only a missing or demo default.
+    Registration,
+}
+
 /// The session registry, the default inspection target and workspace terminal
 /// resources.
 pub(crate) struct Workspace {
@@ -233,7 +245,8 @@ impl Workspace {
     /// are retained; installing any source retires the demo placeholder and,
     /// when replacing explicitly, waiting placeholders.
     pub(crate) fn install(&mut self, source: SessionSource) -> SessionId {
-        self.insert_session(source, None, WaitingRetirement::All).0
+        self.insert_session(source, None, WaitingRetirement::All, DefaultPolicy::Install)
+            .0
     }
 
     /// Install a source and report the placeholder records it retired so the
@@ -243,7 +256,7 @@ impl Workspace {
         &mut self,
         source: SessionSource,
     ) -> (SessionId, Vec<SessionId>) {
-        self.insert_session(source, None, WaitingRetirement::All)
+        self.insert_session(source, None, WaitingRetirement::All, DefaultPolicy::Install)
     }
 
     fn insert_session(
@@ -251,6 +264,7 @@ impl Workspace {
         source: SessionSource,
         recording_key: Option<PathBuf>,
         retire_waiting: WaitingRetirement,
+        default_policy: DefaultPolicy,
     ) -> (SessionId, Vec<SessionId>) {
         let real = !matches!(source, SessionSource::Demo(_));
         let has_playback = matches!(source, SessionSource::Recorded(_));
@@ -274,9 +288,12 @@ impl Workspace {
         let id = self.sessions.allocate();
         self.sessions
             .insert(SessionRecord::new(id, source).with_recording_key(recording_key));
-        self.default_session = Some(id);
+        match default_policy {
+            DefaultPolicy::Install => self.default_session = Some(id),
+            DefaultPolicy::Registration => self.prefer_real_default(id),
+        }
         if has_playback {
-            self.playback_session = Some(id);
+            self.select_playback_session(id);
         }
         for placeholder in &placeholders {
             self.sessions.remove(*placeholder);
@@ -287,12 +304,89 @@ impl Workspace {
         (id, placeholders)
     }
 
+    /// Replace the default only when it is missing or still a demo placeholder.
+    fn prefer_real_default(&mut self, id: SessionId) {
+        let valid_real = self.default_session.is_some_and(|current| {
+            self.sessions
+                .records
+                .get(&current)
+                .is_some_and(|record| !record.is_demo())
+        });
+        if !valid_real {
+            self.default_session = Some(id);
+        }
+    }
+
+    /// Make `id` the one active recorded playback transport, pausing any
+    /// previous transport in place without resetting its position.
+    fn select_playback_session(&mut self, id: SessionId) {
+        if self.playback_session == Some(id) {
+            return;
+        }
+        if !self
+            .sessions
+            .records
+            .get(&id)
+            .is_some_and(|record| record.playback().is_some())
+        {
+            return;
+        }
+        if let Some(previous) = self.playback_session {
+            if let Some(recorded) = self
+                .sessions
+                .records
+                .get_mut(&previous)
+                .and_then(SessionRecord::recorded_mut)
+            {
+                recorded.pause();
+            }
+        }
+        self.playback_session = Some(id);
+    }
+
+    /// Explicitly switch the active recorded playback transport to `id`.
+    /// Returns whether the target changed; the previous transport is paused
+    /// without resetting its position.
+    pub(crate) fn switch_playback(&mut self, id: SessionId) -> bool {
+        if self.playback_session == Some(id) {
+            return false;
+        }
+        if !self
+            .sessions
+            .records
+            .get(&id)
+            .is_some_and(|record| record.playback().is_some())
+        {
+            return false;
+        }
+        self.select_playback_session(id);
+        true
+    }
+
+    /// Begin an explicit managed launch as its own waiting record. Existing
+    /// sessions are never transformed; demo placeholders retire and the new
+    /// explicit launch becomes the default inspection target.
+    pub(crate) fn start_waiting(
+        &mut self,
+        shell: ShellId,
+        harness: &'static str,
+    ) -> (SessionId, Vec<SessionId>) {
+        let mut binding = LiveBinding::waiting(shell, harness);
+        binding.installed = Some(Default::default());
+        self.insert_session(
+            SessionSource::Live(binding),
+            None,
+            WaitingRetirement::MatchingShell(shell),
+            DefaultPolicy::Install,
+        )
+    }
+
     /// Register a live recording, concurrently with any other live reader.
     ///
     /// Duplicate canonical paths resolve to the existing record without a new
     /// reader. A failed attachment inserts nothing, leaving the candidate
-    /// recoverable; only a waiting launch owned by `shell` retires its own
-    /// placeholder, never an unrelated waiting record.
+    /// recoverable. A waiting launch owned by `shell` keeps its record identity
+    /// when its own recording registers; no unrelated session is transformed.
     pub(crate) fn register_live(
         &mut self,
         shell: ShellId,
@@ -312,13 +406,19 @@ impl Workspace {
                 };
             }
         }
-        let mut binding = LiveBinding::waiting(shell, harness);
-        if let Some(previous) = self
+        let waiting = self
             .sessions
             .records
-            .values()
-            .filter_map(SessionRecord::live)
-            .find(|live| live.state == Lifecycle::Waiting && live.shell == shell)
+            .iter()
+            .find(|(_, record)| {
+                record.is_waiting_placeholder()
+                    && record.live().is_some_and(|live| live.shell == shell)
+            })
+            .map(|(id, _)| *id);
+        let mut binding = LiveBinding::waiting(shell, harness);
+        if let Some(previous) = waiting
+            .and_then(|id| self.sessions.records.get(&id))
+            .and_then(SessionRecord::live)
         {
             binding.adopt_start(previous);
         }
@@ -330,11 +430,41 @@ impl Workspace {
             };
         }
         let suppressed_key = key.clone();
-        let (id, placeholders) = self.insert_session(
-            SessionSource::Live(binding),
-            Some(key),
-            WaitingRetirement::MatchingShell(shell),
-        );
+        let (id, placeholders) = if let Some(id) = waiting {
+            // Preserve the waiting launch's identity: its record and every
+            // view or pin naming it stay bound through registration.
+            let demos: Vec<SessionId> = self
+                .sessions
+                .records
+                .values()
+                .filter(|record| record.is_demo())
+                .map(|record| record.id)
+                .collect();
+            let record = self
+                .sessions
+                .records
+                .get_mut(&id)
+                .expect("the waiting record exists");
+            record.adopt_live(binding, key);
+            self.sessions
+                .by_recording
+                .insert(suppressed_key.clone(), id);
+            self.prefer_real_default(id);
+            for placeholder in &demos {
+                self.sessions.remove(*placeholder);
+                if self.playback_session == Some(*placeholder) {
+                    self.playback_session = None;
+                }
+            }
+            (id, demos)
+        } else {
+            self.insert_session(
+                SessionSource::Live(binding),
+                Some(key),
+                WaitingRetirement::MatchingShell(shell),
+                DefaultPolicy::Registration,
+            )
+        };
         self.removed_recordings.remove(&suppressed_key);
         RegisterOutcome::Registered { id, placeholders }
     }
@@ -343,7 +473,7 @@ impl Workspace {
     /// touched; views and Detail targets naming this identity stay unresolved
     /// rather than resolving against another record. The canonical recording
     /// path is suppressed from automatic rediscovery.
-    pub(crate) fn remove_session(&mut self, id: SessionId) -> bool {
+    pub(crate) fn remove_session(&mut self, id: SessionId, mode: super::Mode) -> bool {
         if !self.sessions.contains(id) {
             return false;
         }
@@ -365,17 +495,37 @@ impl Workspace {
                 .map(|record| record.id);
         }
         if was_default {
-            self.default_session = self.sessions.records.keys().next_back().copied();
+            self.default_session = self.replacement_default();
             if self.default_session.is_none() {
                 let next = self.sessions.allocate();
                 self.sessions.insert(SessionRecord::new(
                     next,
-                    SessionSource::Demo(DemoSession::new(super::Mode::Live)),
+                    SessionSource::Demo(DemoSession::new(mode)),
                 ));
                 self.default_session = Some(next);
             }
         }
         true
+    }
+
+    /// Deterministic replacement for a removed default: newest active live
+    /// session, else newest remaining record (retained history).
+    fn replacement_default(&self) -> Option<SessionId> {
+        let active = |record: &SessionRecord| {
+            record.live().is_some_and(|live| {
+                matches!(
+                    live.state,
+                    Lifecycle::Waiting | Lifecycle::Following | Lifecycle::Draining
+                )
+            })
+        };
+        self.sessions
+            .records
+            .values()
+            .rev()
+            .find(|record| active(record))
+            .or_else(|| self.sessions.records.values().next_back())
+            .map(|record| record.id)
     }
 
     /// The number of live readers currently held by the registry.
@@ -576,6 +726,12 @@ impl Workspace {
             return true;
         }
         self.record_discovery_error(shell, formatted)
+    }
+
+    /// Record a recoverable registration failure against its root without
+    /// disconnecting a waiting managed launch.
+    pub(crate) fn record_registration_error(&mut self, shell: ShellId, message: String) -> bool {
+        self.record_discovery_error(shell, format!("Recording error · {message}"))
     }
 
     pub(crate) fn clear_discovery_error(&mut self, shell: ShellId) -> bool {
@@ -952,13 +1108,10 @@ impl SessionRecord {
         }
     }
 
-    /// Turn this record into a live one, keeping the snapshot it already owns.
-    ///
-    /// A managed launch begins without a recording, so the workspace's current
-    /// (empty) import must stay visible while the reader waits.
-    pub(crate) fn begin_live(&mut self, mut binding: LiveBinding) {
-        binding.installed = self.installed_snapshot().cloned();
+    /// Replace this record's source with a live binding, preserving identity.
+    fn adopt_live(&mut self, binding: LiveBinding, key: PathBuf) {
         self.source = SessionSource::Live(binding);
+        self.recording_key = Some(key);
     }
 
     pub(crate) fn live(&self) -> Option<&LiveBinding> {
@@ -1039,6 +1192,11 @@ impl RecordedSession {
 
     pub(crate) fn control(&mut self, action: PlaybackAction, now: Instant) {
         self.playback.control(action, now, &mut self.installed);
+    }
+
+    /// Pause in place, preserving the elapsed position.
+    pub(crate) fn pause(&mut self) {
+        self.playback.pause();
     }
 
     pub(crate) fn seek(&mut self, target: Duration) {

@@ -178,6 +178,11 @@ impl Playback {
         }
     }
 
+    /// Pause playback in place, preserving the current elapsed position.
+    pub fn pause(&mut self) {
+        self.last = None;
+    }
+
     fn rewind(&mut self, finalized: &mut Option<Session>) {
         let mut reader = Ingestor::at_path(&self.adapter, self.path.clone()).unwrap();
         reader.sidecars = Some(self.sidecars.clone());

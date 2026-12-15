@@ -25,8 +25,7 @@ pub use tab_strip::TabId;
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
 use workspace::{
-    DemoSession, LiveBinding, RecordedSession, SessionRecord, SessionSource, StaticSession,
-    Workspace,
+    DemoSession, RecordedSession, SessionRecord, SessionSource, StaticSession, Workspace,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -827,7 +826,8 @@ impl App {
     }
 
     /// The live binding of the default inspection session, when it is live.
-    pub(crate) fn live(&self) -> Option<&LiveBinding> {
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> Option<&workspace::LiveBinding> {
         self.ws.default_session().live()
     }
 
@@ -1726,6 +1726,8 @@ mod detached_tests;
 mod detail_tests;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]

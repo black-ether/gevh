@@ -2483,8 +2483,12 @@ fn draw_detail_tab(
                 .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
         );
         if pending {
-            let deadline = playback_for_detail.and_then(|player| player.frame_deadline());
-            app.playback_frame = deadline;
+            if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
+                app.playback_frame = Some(
+                    app.playback_frame
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+            }
         }
         draw_detail_text(
             f,

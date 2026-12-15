@@ -403,8 +403,8 @@ fn historical_inspection_and_playback_survive_concurrent_ingestion() {
     assert_ne!(live, recorded);
     assert_eq!(
         app.ws.default_session_id(),
-        Some(live),
-        "registration updates the default inspection target"
+        Some(recorded),
+        "discovery does not change an established real-session default"
     );
     assert_eq!(
         app.ws.playback_id(),
@@ -583,13 +583,16 @@ fn explicitly_removed_recording_is_not_revived_by_discovery() {
 
 #[test]
 fn ordinary_discovery_keeps_unrelated_waiting_launch_record() {
-    let mut app = App::from_session(Default::default());
-    let waiting = app.ws.default_id();
+    let mut app = App::new();
     let (waiting_shell, waiting_root) = spawn_rooted_shell(&mut app);
-    app.ws
-        .get_mut(waiting)
-        .unwrap()
-        .begin_live(LiveBinding::waiting(waiting_shell, "gev"));
+    let (waiting, placeholders) = app.ws.start_waiting(waiting_shell, "gev");
+    app.adopt_placeholders(&placeholders, waiting);
+    app.sync_session(waiting);
+    assert_eq!(
+        app.view().session,
+        waiting,
+        "the initial view adopts the waiting launch"
+    );
     let (_, root) = spawn_rooted_shell(&mut app);
     write_recording(&root, "ordinary", "ordinary", "");
     until(&mut app, |app| session_by_name(app, "ordinary").is_some());
@@ -607,7 +610,11 @@ fn ordinary_discovery_keeps_unrelated_waiting_launch_record() {
         waiting,
         "the existing binding is not stolen"
     );
-    assert_eq!(app.ws.default_session_id(), Some(ordinary));
+    assert_eq!(
+        app.ws.default_session_id(),
+        Some(waiting),
+        "an existing real default is not changed by discovery"
+    );
     drop(app);
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(waiting_root);

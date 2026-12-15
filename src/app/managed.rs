@@ -1,13 +1,15 @@
 //! Managed session launch, attachment registration and live polling.
 //!
-//! `launch_gev` starts a managed shell with a waiting live binding (the
-//! single-managed-launch restriction stays until L4.2b), discovery delegates to
+//! `launch_gev` starts a managed shell and creates its own waiting live record;
+//! concurrent launches keep independent waiting records, terminal associations
+//! and lifecycles, and registration attaches to the waiting launch owned by the
+//! recording's shell without changing its identity. Discovery delegates to
 //! `Workspace`'s per-root scan and register-all policy, and `register` hands
 //! each candidate to `Workspace::register_live` before binding retired
 //! placeholder views. Polling runs every live reader and discovery runs
 //! independently of the default inspection session and its snapshots.
 
-use super::workspace::{LiveBinding, RegisterOutcome};
+use super::workspace::RegisterOutcome;
 use super::{pane, App, ShellId};
 use crate::{bsp::Dir, pty::PtyTab};
 use portable_pty::CommandBuilder;
@@ -19,10 +21,6 @@ use std::{
 
 impl App {
     pub fn launch_gev(&mut self, path: &Path) -> io::Result<()> {
-        if self.live().is_some() || self.playback().is_some() || self.installed_snapshot().is_none()
-        {
-            return Err(io::Error::other("expected a free session workspace"));
-        }
         if !path.is_file() {
             return Err(io::Error::other("expected an existing file for gev open"));
         }
@@ -47,11 +45,11 @@ impl App {
         let shell = self.insert_shell(tab, pane);
         self.set_kind_in(pane, pane::Kind::Shell(shell));
         self.win.layout.set_focus(pane);
-        // The waiting session is the one the record already owns; the launch
-        // only replaces its source with a waiting live binding.
-        self.ws
-            .default_session_mut()
-            .begin_live(LiveBinding::waiting(shell, "gev"));
+        // Each launch owns a fresh waiting record; an existing session is never
+        // transformed into a waiting placeholder.
+        let (id, placeholders) = self.ws.start_waiting(shell, "gev");
+        self.adopt_placeholders(&placeholders, id);
+        self.sync_session(id);
         Ok(())
     }
 
@@ -95,9 +93,10 @@ impl App {
                     changed |= self.ws.clear_discovery_error(shell);
                 }
                 RegisterOutcome::Failed { message } => {
-                    // The candidate stays unseen and retries after the cooldown.
+                    // The candidate stays unseen and retries after the cooldown;
+                    // a waiting launch stays waiting until its socket resolves.
                     self.ws.registration_failed(shell, &path, now);
-                    changed |= self.ws.record_root_error(shell, message);
+                    changed |= self.ws.record_registration_error(shell, message);
                 }
             }
         }
@@ -140,7 +139,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test_support::inspection;
     use crate::app::workspace::Lifecycle;
+    use crate::app::SessionId;
     use crate::session::gev;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::{thread, time::Duration};
@@ -185,6 +186,300 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    fn append(path: &Path, text: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    fn managed_launch(app: &mut App) -> (SessionId, ShellId, PathBuf) {
+        let root = crate::pty::launch_root().unwrap();
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = CommandBuilder::new("cmd.exe");
+            c.args(["/d", "/q"]);
+            c
+        };
+        #[cfg(unix)]
+        let cmd = CommandBuilder::new("/bin/sh");
+        app.attach_gev(cmd, root.clone()).unwrap();
+        let id = app.ws.default_id();
+        let shell = app.ws.get(id).unwrap().live().unwrap().shell;
+        (id, shell, root)
+    }
+
+    fn turn_line() -> String {
+        "{\"kind\":\"turn_start\",\"question\":\"q\",\"target\":{\"breadcrumb\":\"\",\"kind\":\"document\",\"ranges\":[]},\"ts\":\"2026-12-15T00:00:00.000Z\",\"turn_id\":1}\n".into()
+    }
+
+    #[test]
+    fn two_concurrent_managed_launches_register_out_of_order_and_preserve_identity() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let (w1, s1, r1) = managed_launch(&mut app);
+        let (w2, s2, r2) = managed_launch(&mut app);
+        assert_ne!(w1, w2);
+        assert_ne!(s1, s2);
+        assert_eq!(
+            app.session_count(),
+            2,
+            "each launch has its own waiting record"
+        );
+        assert_eq!(app.ws.default_session_id(), Some(w2));
+        for (id, shell) in [(w1, s1), (w2, s2)] {
+            let live = app.ws.get(id).unwrap().live().unwrap();
+            assert_eq!(live.state, Lifecycle::Waiting);
+            assert_eq!(live.shell, shell);
+            assert!(live.path.is_none());
+        }
+        let view = app.win.views.allocate(w1);
+        app.sync_session(w1);
+        let before = inspection(&app, view);
+
+        // The second launch's recording registers first.
+        let p2 = recording(&r2, "second");
+        until(&mut app, |a| {
+            a.ws.get(w2).is_some_and(|r| {
+                r.live().is_some_and(|l| l.reader.is_some())
+                    && r.snapshot()
+                        .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some("second"))
+            })
+        });
+        let record2 = app.ws.get(w2).unwrap();
+        assert_eq!(record2.live().unwrap().shell, s2);
+        assert_eq!(record2.live().unwrap().path.as_deref(), Some(p2.as_path()));
+        assert_eq!(
+            record2.snapshot().unwrap().session_id.as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            app.ws.get(w1).unwrap().live().unwrap().state,
+            Lifecycle::Waiting,
+            "registering one launch does not touch the other waiting launch"
+        );
+        assert_eq!(app.ws.default_session_id(), Some(w2));
+        assert_eq!(app.view_session(view), w1);
+        assert_eq!(inspection(&app, view), before);
+
+        // The first launch's recording registers afterwards, keeping its identity.
+        let p1 = recording(&r1, "first");
+        until(&mut app, |a| {
+            a.ws.get(w1).is_some_and(|r| {
+                r.live().is_some_and(|l| l.reader.is_some())
+                    && r.snapshot()
+                        .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some("first"))
+            })
+        });
+        let record1 = app.ws.get(w1).unwrap();
+        assert_eq!(record1.live().unwrap().shell, s1);
+        assert_eq!(record1.live().unwrap().path.as_deref(), Some(p1.as_path()));
+        assert_eq!(
+            record1.snapshot().unwrap().session_id.as_deref(),
+            Some("first")
+        );
+        assert_eq!(app.view_session(view), w1);
+        assert_eq!(
+            app.ws.default_session_id(),
+            Some(w2),
+            "managed registration keeps the established default"
+        );
+        assert_eq!(app.live_reader_count(), 2);
+
+        // Completing and removing one session leaves the other monitoring.
+        append(&p2, "{\"kind\":\"session_end\"}\n");
+        until(&mut app, |a| {
+            a.ws.get(w2).is_some_and(|r| {
+                r.live()
+                    .is_some_and(|l| l.state == Lifecycle::Ended && l.reader.is_none())
+            })
+        });
+        assert!(app.remove_session_record(w2));
+        assert!(app
+            .ws
+            .get(w1)
+            .unwrap()
+            .live()
+            .is_some_and(|l| l.state == Lifecycle::Following && l.reader.is_some()));
+        append(&p1, &turn_line());
+        until(&mut app, |a| {
+            a.ws.get(w1)
+                .and_then(|r| r.snapshot())
+                .is_some_and(|snapshot| snapshot.turns.len() == 1)
+        });
+        app.terminate_terminal(s1);
+        until(&mut app, |a| {
+            a.ws.get(w1).is_some_and(|r| {
+                r.live()
+                    .is_some_and(|l| l.state == Lifecycle::Disconnected && l.reader.is_none())
+            })
+        });
+        drop(app);
+        let _ = std::fs::remove_dir_all(r1);
+        let _ = std::fs::remove_dir_all(r2);
+    }
+
+    #[test]
+    fn independent_launch_failure_and_termination() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let (w1, s1, r1) = managed_launch(&mut app);
+        let (w2, s2, r2) = managed_launch(&mut app);
+
+        // Terminating the second shell before recording resolves only its launch.
+        app.terminate_terminal(s2);
+        until(&mut app, |a| {
+            a.ws.get(w2)
+                .is_some_and(|r| r.live().is_some_and(|l| l.state == Lifecycle::Disconnected))
+        });
+        let status2 = app.ws.get(w2).unwrap().live().unwrap().status.clone();
+        assert!(status2.starts_with("Recording error"), "{status2}");
+        assert_eq!(
+            app.ws.get(w1).unwrap().live().unwrap().state,
+            Lifecycle::Waiting
+        );
+        assert_eq!(app.ws.get(w1).unwrap().live().unwrap().shell, s1);
+
+        // A recoverable registration failure leaves the waiting launch waiting
+        // and registers after the cooldown.
+        let p1 = recording(&r1, "one");
+        app.ws.fail_next_registrations(&p1, 1);
+        until(&mut app, |a| {
+            a.ws.discovery_error_for(s1)
+                .is_some_and(|error| error.contains("injected registration failure"))
+        });
+        assert_eq!(
+            app.ws.get(w1).unwrap().live().unwrap().state,
+            Lifecycle::Waiting
+        );
+        assert_eq!(
+            app.ws.get(w1).unwrap().live().unwrap().status,
+            "Waiting for recording"
+        );
+        until(&mut app, |a| {
+            a.ws.get(w1).is_some_and(|r| {
+                r.live()
+                    .is_some_and(|l| l.state == Lifecycle::Following && l.reader.is_some())
+                    && r.snapshot()
+                        .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some("one"))
+            })
+        });
+        assert_eq!(
+            app.ws
+                .get(w1)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            app.ws.get(w2).unwrap().live().unwrap().state,
+            Lifecycle::Disconnected
+        );
+
+        app.terminate_terminal(s1);
+        until(&mut app, |a| {
+            a.ws.get(w1).is_some_and(|r| {
+                r.live()
+                    .is_some_and(|l| l.state == Lifecycle::Disconnected && l.reader.is_none())
+            })
+        });
+        assert!(app.ws.get(w2).is_some());
+        drop(app);
+        let _ = std::fs::remove_dir_all(r1);
+        let _ = std::fs::remove_dir_all(r2);
+    }
+
+    #[test]
+    fn ordinary_discovery_coexists_with_managed_launch() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let (waiting, waiting_shell, waiting_root) = managed_launch(&mut app);
+        let (ordinary_shell, ordinary_root) = ordinary(&mut app);
+        recording(&ordinary_root, "ordinary");
+        until(&mut app, |a| {
+            a.ws.session_entries().iter().any(|entry| {
+                a.ws.get(entry.id)
+                    .and_then(|record| record.snapshot())
+                    .and_then(|snapshot| snapshot.session_id.as_deref())
+                    == Some("ordinary")
+            })
+        });
+        let ordinary_id = app
+            .ws
+            .session_entries()
+            .iter()
+            .find_map(|entry| {
+                (app.ws
+                    .get(entry.id)
+                    .and_then(|record| record.snapshot())
+                    .and_then(|snapshot| snapshot.session_id.as_deref())
+                    == Some("ordinary"))
+                .then_some(entry.id)
+            })
+            .unwrap();
+        assert_eq!(
+            app.ws.get(waiting).unwrap().live().unwrap().state,
+            Lifecycle::Waiting
+        );
+        assert_eq!(
+            app.ws.get(waiting).unwrap().live().unwrap().shell,
+            waiting_shell
+        );
+        assert_eq!(
+            app.ws.default_session_id(),
+            Some(waiting),
+            "ordinary discovery keeps the waiting launch default"
+        );
+        assert!(app
+            .ws
+            .get(ordinary_id)
+            .unwrap()
+            .live()
+            .is_some_and(|live| live.state == Lifecycle::Following && live.reader.is_some()));
+        assert!(app.ws.get(ordinary_id).unwrap().live().unwrap().shell == ordinary_shell);
+
+        recording(&waiting_root, "managed");
+        until(&mut app, |a| {
+            a.ws.get(waiting).is_some_and(|r| {
+                r.live()
+                    .is_some_and(|l| l.reader.is_some() && l.path.is_some())
+                    && r.snapshot()
+                        .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some("managed"))
+            })
+        });
+        assert_eq!(
+            app.ws
+                .get(waiting)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("managed")
+        );
+        assert_eq!(
+            app.ws.get(waiting).unwrap().live().unwrap().shell,
+            waiting_shell
+        );
+        assert!(app
+            .ws
+            .get(ordinary_id)
+            .unwrap()
+            .live()
+            .is_some_and(|live| live.state == Lifecycle::Following && live.reader.is_some()));
+        assert_eq!(app.session_count(), 2);
+        assert_eq!(app.live_reader_count(), 2);
+        drop(app);
+        let _ = std::fs::remove_dir_all(waiting_root);
+        let _ = std::fs::remove_dir_all(ordinary_root);
     }
 
     // Attaching a different live recording replaces the model under every view. Anything
@@ -256,7 +551,11 @@ mod tests {
         );
         assert!(view.wall_anchor.is_some());
         assert!(view.reveal_mapped);
-        assert_ne!(app.current_session_id(), first_session);
+        assert_eq!(
+            app.ws.default_session_id(),
+            Some(first_session),
+            "a second registration does not change the established real default"
+        );
         assert!(app.ws.get(first_session).is_some());
     }
 
@@ -462,6 +761,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         });
         app.register(id, "gev", path.clone());
         assert_eq!(app.snapshot().unwrap().records.len(), 1);
+        let first = app.current_session_id();
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(b"{\"kind\":\"session_end\"").unwrap();
         thread::sleep(Duration::from_millis(400));
@@ -474,13 +774,45 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         assert_eq!(app.snapshot().unwrap().records.len(), 2);
         recording(&root, "second");
         until(&mut app, |a| {
-            a.live().unwrap().native_id.as_deref() == Some("second")
+            a.ws.session_entries().iter().any(|entry| {
+                a.ws.get(entry.id)
+                    .and_then(|record| record.snapshot())
+                    .and_then(|snapshot| snapshot.session_id.as_deref())
+                    == Some("second")
+            })
         });
-        assert_eq!(app.snapshot().unwrap().records.len(), 1);
+        let second = app
+            .ws
+            .session_entries()
+            .iter()
+            .find_map(|entry| {
+                (app.ws
+                    .get(entry.id)
+                    .and_then(|record| record.snapshot())
+                    .and_then(|snapshot| snapshot.session_id.as_deref())
+                    == Some("second"))
+                .then_some(entry.id)
+            })
+            .unwrap();
+        until(&mut app, |a| {
+            a.ws.get(second)
+                .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_some()))
+        });
+        assert_eq!(
+            app.ws.default_session_id(),
+            Some(first),
+            "a second recording does not change the established default"
+        );
         let session = app.current_session_id();
         app.terminate_terminal(id);
-        until(&mut app, |a| a.live().unwrap().reader.is_none());
-        assert!(app.live().unwrap().state == Lifecycle::Disconnected);
+        until(&mut app, |a| {
+            a.ws.get(second).is_some_and(|record| {
+                record.live().is_some_and(|live| {
+                    live.state == Lifecycle::Disconnected && live.reader.is_none()
+                })
+            })
+        });
+        assert!(app.live().unwrap().state == Lifecycle::Ended);
         assert!(app.ws.shells.is_empty());
         assert_eq!(app.current_session_id(), session);
         assert!(app.snapshot().is_some(), "recorded history is preserved");
@@ -621,6 +953,10 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             #[cfg(unix)]
             let cmd = CommandBuilder::new("/bin/sh");
             app.attach_gev(cmd, root).unwrap();
+            let waiting = app.ws.default_id();
+            for view in app.win.views.ids().collect::<Vec<_>>() {
+                app.bind_session_view(view, waiting);
+            }
             let id = app.live().unwrap().shell;
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 32);
             assert_eq!(app.kind(), pane::Kind::Shell(id));

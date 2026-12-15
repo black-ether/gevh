@@ -245,14 +245,18 @@ Registered sessions are retained after completion or disconnection, with their s
 projections. Right-click a tab and press `s` (or click **s Sessions (N)**) to list them by
 identity, harness and lifecycle status; press Enter or click a row to bind that pane's Session
 tab to the selected session, and press `x`, Delete or Backspace (or click the row's `×`) to
-remove a retained session. A new recording gets a new `SessionId` and becomes the default inspection
-target; each live recording has its own reader and is monitored concurrently. Ordinary discovery
-registers every valid distinct recording from every eligible terminal root, and existing
-real-session views and pins stay bound to their original sessions, while the initial demo
-placeholder view binds to the first real session. A new Session tab follows the focused Session
-view's binding when available, otherwise the default session. Inspecting a retained session or
-removing one does not stop other live monitoring or terminate an associated terminal, and a view or
-pinned Detail whose session was removed shows an unavailable state.
+remove a retained session. The first real recording replaces the demo as the default inspection
+target; later discoveries do not change an existing valid real-session default, and each live
+recording has its own reader and is monitored concurrently. Ordinary discovery registers every
+valid distinct recording from every eligible terminal root, and existing real-session views and
+pins stay bound to their original sessions, while the initial demo placeholder view binds to the
+first real session. A new Session tab follows the focused Session view's binding when available,
+otherwise the default session. Selecting a recorded session in the picker makes it the active
+playback target and pauses the previous transport at its position; live discovery and inspection
+never redirect playback. Each explicit managed launch owns its own waiting record and lifecycle;
+the recording of a waiting launch keeps that record's identity when it attaches. Inspecting a
+retained session or removing one does not stop other live monitoring or terminate an associated
+terminal, and a view or pinned Detail whose session was removed shows an unavailable state.
 
 See [terminal input and Windows acceptance](docs/TERMINAL.md). The wheel sends one report per event to a mouse-enabled child. With alternate screen and explicit alternate scroll it sends one cursor key. Otherwise the wheel scrolls host history by three lines. Drag the right scrollbar to review history. Paste is bracketed when the child requests it. Each tab
 keeps up to 2,000 lines of scrollback and returns to the live view when you type.

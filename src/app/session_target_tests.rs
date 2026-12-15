@@ -142,7 +142,7 @@ fn a_removed_session_id_never_resolves_against_a_newly_allocated_session() {
     app.ws.get_mut(new_session).unwrap().reproject();
     assert_ne!(new_session, old_session);
     assert!(
-        app.ws.remove_session(old_session),
+        app.ws.remove_session(old_session, Mode::Live),
         "the old session is explicitly removed"
     );
     assert!(app.ws.get(old_session).is_none());

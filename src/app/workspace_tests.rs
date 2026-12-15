@@ -295,15 +295,20 @@ fn registering_a_second_recording_retains_the_first_session() {
     );
     app.register(ShellId(0), "gev", first);
     let first_id = app.current_session_id();
-    let wait = |app: &mut App| {
+    let wait = |app: &mut App, id: SessionId| {
         let deadline = Instant::now() + Duration::from_secs(8);
-        while app.live().is_some_and(|live| live.reader.is_some()) {
+        while app
+            .ws
+            .get(id)
+            .and_then(|record| record.live())
+            .is_some_and(|live| live.reader.is_some())
+        {
             assert!(Instant::now() < deadline, "the reader never finished");
             std::thread::sleep(Duration::from_millis(16));
             app.tick();
         }
     };
-    wait(&mut app);
+    wait(&mut app, first_id);
     assert_eq!(app.session_count(), 1);
 
     let second = root.join("second-live/events.jsonl");
@@ -314,11 +319,16 @@ fn registering_a_second_recording_retains_the_first_session() {
     )
     .unwrap();
     app.register(ShellId(0), "gev", second);
+    let second = app.ws.session_entries().last().unwrap().id;
     assert_eq!(app.session_count(), 2, "sequential sessions are retained");
     assert_ne!(
+        second, first_id,
+        "a new recording is a new session identity"
+    );
+    assert_eq!(
         app.current_session_id(),
         first_id,
-        "a new recording is a new session identity"
+        "a second registration keeps the established default"
     );
     let retained = app
         .ws
@@ -331,8 +341,8 @@ fn registering_a_second_recording_retains_the_first_session() {
         Some("first"),
         "the retained record keeps its own snapshot"
     );
-    wait(&mut app);
-    let current = app.ws.get(app.current_session_id()).unwrap();
+    wait(&mut app, second);
+    let current = app.ws.get(second).unwrap();
     assert_eq!(
         current
             .snapshot()

@@ -40,12 +40,29 @@ impl App {
         }
         if remove {
             self.remove_session_record(session);
-        } else if let Some(pane) = pane {
-            self.bind_pane_session(pane, session, tab);
-        } else if let Some(view) = self.default_view_id() {
-            self.bind_session_view(view, session);
+        } else {
+            if let Some(pane) = pane {
+                self.bind_pane_session(pane, session, tab);
+            } else if let Some(view) = self.default_view_id() {
+                self.bind_session_view(view, session);
+            }
+            // Selecting a recorded session through the picker makes it the
+            // active playback target; other selections leave playback alone.
+            self.select_playback_target(session);
         }
         self.hits = HitRects::default();
+    }
+
+    /// Make a recorded session the active playback transport. Selecting a
+    /// non-recorded session does nothing; switching pauses the previous
+    /// transport without resetting its position.
+    pub(crate) fn select_playback_target(&mut self, session: SessionId) -> bool {
+        if !self.ws.switch_playback(session) {
+            return false;
+        }
+        self.timeline_drag = None;
+        self.playback_frame = None;
+        true
     }
 
     /// Change one view's session binding. Only that view's inspection state is
@@ -97,8 +114,13 @@ impl App {
     /// Explicitly remove one session record. Associated terminals stay alive;
     /// views and Detail targets naming the removed identity become unresolved.
     pub(crate) fn remove_session_record(&mut self, session: SessionId) -> bool {
-        let removed = self.ws.remove_session(session);
+        let was_playback = self.ws.playback_id() == Some(session);
+        let removed = self.ws.remove_session(session, self.mode);
         if removed {
+            if was_playback {
+                self.timeline_drag = None;
+                self.playback_frame = None;
+            }
             self.hits = HitRects::default();
         }
         removed
