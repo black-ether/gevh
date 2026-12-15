@@ -1,3 +1,12 @@
+//! Layout and appearance preference serialization and restoration.
+//!
+//! Loading validates the whole layout file before mutating window state and
+//! never starts terminal processes: saved terminal slots reserve fresh
+//! `ShellId`s and executables in `pending_shells` for `open_restored_terminals`
+//! to spawn after acceptance. Pane lines carry the whole ordered tab strip in
+//! the existing `layout.conf` vocabulary; displaced terminal resources stay in
+//! `Workspace` as detached entries rather than being dropped.
+
 use super::*;
 
 /// One tab slot as it is written to `layout.conf`.

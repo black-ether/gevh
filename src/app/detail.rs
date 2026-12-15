@@ -1,3 +1,15 @@
+//! Detail and Answer inspection, keyed by stable tab identity.
+//!
+//! Stored targets are session-qualified and resolve only in their own session;
+//! a missing session or target stays unavailable instead of falling back. An
+//! unpinned Detail follows the Session view the user last reached (its mode
+//! and selection), Live follows the source session's live target, and a pin
+//! holds its exact target. Live and Pin are mutually exclusive per pane.
+//! Detail/Answer viewport state belongs to its tab and is discarded when that
+//! tab closes; layout replacement and demo restart clear pins, recording
+//! restart retains them while waiting for evidence, and replacing a
+//! placeholder clears only pins qualified to the retired placeholder.
+
 use super::*;
 
 #[derive(Clone, Debug, PartialEq)]

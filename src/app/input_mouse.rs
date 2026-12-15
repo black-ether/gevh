@@ -730,6 +730,8 @@ impl App {
                     .iter()
                     .find(|(_, _, rect)| rect.contains(position))
                 {
+                    // A frame can outlive the tab it recorded; recheck identity
+                    // so a stale hit target cannot activate a replacement tab.
                     if self
                         .win
                         .tab_strip(owner)

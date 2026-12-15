@@ -1,3 +1,14 @@
+//! Terminal coordination over workspace resources and explicit strip placement.
+//!
+//! Processes, failed-start placeholders and the `ShellId` allocator live in
+//! `Workspace`; a pane-owned shell is reachable only through its explicit
+//! `TabKind::Shell(ShellId)` strip tab, and every terminal this module creates
+//! takes its placing pane as an argument and receives exactly one tab there.
+//! Detaching removes only the tab, attaching reuses the original identity and
+//! process, and terminating drops both and every strip reference. Restored
+//! layouts reserve identities and executables in `pending_shells` until
+//! `open_restored_terminals` starts them.
+
 use super::workspace::MissingShell;
 use super::*;
 

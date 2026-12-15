@@ -31,7 +31,7 @@ Understand it before changing anything.
   your final report in `tasks/current/YYYY-MM-DD-<slug>.md`. Don't commit unless
   asked.
 
-MAP.md describes the repository's architecture, component responsibilities and relationships. Consult only the relevant section when you need orientation. If the map and code disagree, trust the code. Update the map only when architectural boundaries, component responsibilities or relationships change. Implementation details and local invariants belong in source comments.
+MAP.md is a concise architecture and repository navigation map: direction, ownership, responsibilities, relationships, invariants and navigation paths. Consult only the relevant section; trust the code over the map. Update it only when boundaries, responsibilities or relationships change. Keep out inventories, test counts, binary sizes, milestone reports and history; details belong in source comments, product docs or task records.
 
 PLAN.md is the maintainer's roadmap, not an agent instruction document. Do not read or update it unless explicitly requested. 
 

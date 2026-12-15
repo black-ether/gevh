@@ -1,3 +1,7 @@
+//! Visible text-selection ranges over rendered cells. Ranges are validated
+//! against the current frame's glyphs, wide glyphs select as a unit, and text
+//! is extracted without pane chrome or scrollbar gutters.
+
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 use unicode_width::UnicodeWidthStr;
 

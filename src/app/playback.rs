@@ -1,3 +1,12 @@
+//! Playback transport and seek/reset coordination.
+//!
+//! Restart, seek inside the same recording, and attaching a replacement reset
+//! inspection state differently: restart drops the session's bound views'
+//! selection, scroll, pan, anchor and geometry while keeping brick size and
+//! pins; a seek preserves Follow and surviving identities and clamps an
+//! unavailable selection into the revealed prefix; a replacement resets only
+//! that session's views through `SessionView::reset_for_replacement`.
+
 use super::*;
 
 pub(super) struct TimelineDrag {
