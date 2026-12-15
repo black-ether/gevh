@@ -70,7 +70,7 @@ Baseline: `2ad517946b3e1ccbf0b708a601e449d411c60775` (L4.1c.2 documentation tip,
   - Evidence: test exit 0 — lib `309 passed; 0 failed; 10 ignored`, main `4 passed`, `duration_terminal` `1 passed`, bench/inspect `0`; clippy exit 0; fmt exit 0; release build exit 0; eight dump manifests byte-identical to `tasks/l4-1c2-final/dump-final.sha256` (diff empty); inventory 315 → 319; sizes recorded above (+18,944 / +7,168 / 0 bytes).
 - [x] Update MAP.md, PLAN.md and task record; commit and push; stop at awaiting evaluation.
   - Where: `MAP.md` (verified checkpoint, App/terminals/workspace/window/shell-ownership contracts and L4.1d.1 footprint), `PLAN.md` (L4.1d.1 line), this record.
-  - Evidence: branch `l4-1a-session-ownership` committed and pushed; working tree clean after final status update; no merge to `main`; L4.1d.2 not started.
+  - Evidence: implementation/docs commit `a640852` on `l4-1a-session-ownership` pushed to `origin` (`2ad5179..a640852`) plus this status update commit; working tree clean; no merge to `main`; L4.1d.2 not started.
 
 ## Deliverable details
 
