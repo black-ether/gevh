@@ -30,7 +30,10 @@ Baseline: `eaca4aeaf5b22a26c25f4e8367269c60350df569` (L4.1c.1 documentation tip,
   with a debug assertion preventing disagreement), and `pending_shells` is now
   a `ShellId`-keyed executable restore plan whose placement tab is already in
   the strip. No L4.1d work (terminal parking/recovery/workspace ownership) was
-  started. No intermittent PTY failure occurred in the final run.
+  started. No intermittent PTY failure occurred in the final run. Unverified:
+  `git push origin l4-1a-session-ownership` failed because this host could not
+  connect to github.com:443; both commits are local and pushed later when the
+  network allows.
 - Binary size: `gevh.exe` 2,664,960 → 2,659,840 (−5,120, −0.19%);
   `bench.exe` 1,590,272 → 1,596,416 (+6,144, +0.39%); `inspect.exe` 495,104 →
   501,760 (+6,656, +1.34%). Before/after commands: `cargo build --release` at
@@ -74,9 +77,9 @@ Baseline: `eaca4aeaf5b22a26c25f4e8367269c60350df569` (L4.1c.1 documentation tip,
 - [x] Public `PaneKind` interface preserved where practical; API changes/consumers documented.
   - Where: `src/lib.rs` (`pub use ... TabId`); `src/app.rs` (`HitRects.tabs`); MAP.md Window ownership paragraph.
   - Evidence: `PaneKind` and tab-facing `App` methods keep signatures; the only changed public hit-record element type is `TabId` (opaque, crate-root re-export); internal consumers `src/ui.rs`, `src/app/input_mouse.rs`, tests and `src/app/test_support.rs` migrated; bench uses unchanged methods.
-- [x] MAP.md, PLAN.md and task record updated; checkpoints committed and branch pushed; stop at awaiting evaluation.
-  - Where: `MAP.md`, `PLAN.md`, this record; git commits listed in the log.
-  - Evidence: branch `l4-1a-session-ownership` pushed; no merge to `main`; L4.1d not begun.
+- [ ] MAP.md, PLAN.md and task record updated; branch committed and push attempted.
+  - Where: `MAP.md`, `PLAN.md`, this record; git commits `94a0498` and `5a51281` on `l4-1a-session-ownership`.
+  - Evidence: branch `l4-1a-session-ownership` has the two implementation/record commits plus this status-correction commit locally; `git push origin l4-1a-session-ownership` failed with `Failed to connect to github.com:443 after 21081 ms` (host network cannot reach GitHub), so the push is pending and must be rerun when connectivity returns. No merge to `main`; L4.1d not begun.
 
 ## Deliverable details
 
@@ -282,7 +285,7 @@ interdependent, with checkpoint gates after each logical stage; no temporary
 installed/swapped tab state or duplicate authoritative collection was added.
 Stopped before L4.1d and without merging `main`.
 
-Functional commit: `94a0498` (`refactor: represent pane tabs as explicit ordered TabStrip objects`); this documentation/verification update follows separately on the same branch.
+Functional commit: `94a0498` (`refactor: represent pane tabs as explicit ordered TabStrip objects`); documentation/verification commit `5a51281` follows on the same branch. Push to `origin/l4-1a-session-ownership` is pending because github.com:443 was unreachable from this host at completion (`git push` failed after 21s).
 
 ## Original prompt (verbatim)
 
