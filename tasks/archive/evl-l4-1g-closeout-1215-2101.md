@@ -2,7 +2,7 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T21:01:14+08:00
-- Completed: TBD
+- Completed: 2026-12-15T21:15:40+08:00
 
 ## Report
 
@@ -44,7 +44,9 @@
 - [x] Archive both independent evaluation reports and document the disposition of their findings.
   - Where: `tasks/archive/l4-1g-evaluation/Ether-REPORT.md` (SHA-256 `16a0c374c589ed572e8f95b4b61fd694654b1de1a265ab3c82973735d84b96c7`), `tasks/archive/l4-1g-evaluation/Hana-L4.1g-EVALUATION.md` (SHA-256 `f7e6e4ed023f8af370013b94f8d492ecead8708db50b41d2e88df3236799dd3e`), disposition below.
   - Evidence: archived copies hash-identical to the supplied reports.
-- [ ] Commit and push; report the final revision and stop. Do not begin L4.2 or introduce further architectural restructuring.
+- [x] Commit and push; report the final revision and stop. Do not begin L4.2 or introduce further architectural restructuring.
+  - Where: implementation commit `a7c834e` on `l4-1a-session-ownership`; this push-status record update follows it.
+  - Evidence: `git push origin l4-1a-session-ownership` exit 0 (`a861922..a7c834e`); working tree clean after the push-status commit.
 
 ## Disposition of independent evaluation findings
 
