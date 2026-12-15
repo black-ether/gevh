@@ -1,0 +1,376 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 340 tests
+test answer::tests::html_renders_static_content_and_skips_script_and_style ... ok
+test answer::tests::markdown_renders_headings_lists_and_code ... ok
+test app::close_tests::closing_the_last_pane_requires_quit_confirmation ... ok
+test app::close_tests::clicking_plus_adds_a_tab_and_keeps_plus_at_the_same_position ... ok
+test app::close_tests::closing_session_hides_its_tab_and_keeps_the_pane_open ... ok
+test app::close_tests::closing_a_tab_returns_to_session_without_closing_its_pane ... ok
+test app::close_tests::the_wall_pane_can_be_closed_when_it_is_not_the_last ... ok
+test app::close_tests::tab_dropdown_changes_only_the_pane_that_owns_it ... ok
+test app::close_tests::close_tab_targets_the_focused_pane_when_the_pointer_is_elsewhere ... ok
+test app::close_tests::custom_shell_keeps_invalid_input_and_opens_a_corrected_path ... ok
+test app::close_tests::shell_dropdown_opens_command_prompt_in_the_menu_pane ... ok
+test app::detail_tests::answer_viewports_have_independent_wrap_limits_and_page_heights ... ok
+test app::detail_tests::an_unpinned_detail_reads_the_session_view_input_last_reached ... ok
+test app::detail_tests::clock_redraws_only_when_a_running_detail_is_visible ... ok
+test app::detail_tests::a_pinned_detail_keeps_its_identity_across_sources_and_seeks ... ok
+test app::detail_tests::detail_input_and_scrollbars_use_the_receiving_panes_geometry ... ok
+test app::detail_tests::detail_state_survives_switching_and_is_discarded_by_close_or_replace ... ok
+test app::detail_tests::pinned_and_live_details_ignore_input_in_another_session_view ... ok
+test app::detail_tests::pinned_running_event_updates_without_animation_or_selection ... ok
+test app::detached_tests::application_exit_terminates_detached_processes ... ok
+test app::detail_tests::removed_event_and_session_restart_clear_pins ... ok
+test app::layout_tests::a_generic_terminal_token_still_restores_the_default_shell ... ok
+test app::detail_tests::switching_the_source_between_views_switches_the_details_mode_and_subject ... ok
+test app::layout_tests::an_explicit_saved_shell_ignores_the_default_shell ... ok
+test app::layout_tests::an_unavailable_saved_shell_is_reported_not_replaced ... ok
+test app::layout_tests::built_in_layout_replacement_detaches_pane_shells_and_keeps_shared_shells ... ok
+test app::layout_tests::direct_restore_clears_input_targets_even_when_pane_ids_are_reused ... ok
+test app::layout_tests::enter_accepts_quit_confirmation ... ok
+test app::layout_tests::closed_default_tabs_stay_closed_across_a_relaunch ... ok
+test app::layout_tests::imported_layout_keeps_demo_tabs_and_presets_across_resize ... ok
+test app::layout_tests::each_panel_restores_its_own_shell_type ... ok
+test app::layout_tests::layout_preferences_restore_splits_focus_and_panel_tabs ... ok
+test app::layout_tests::legacy_four_field_layouts_still_load ... ok
+test app::layout_tests::named_presets_round_trip_and_restore_geometry ... ok
+test app::layout_tests::clicking_a_wall_node_updates_the_detail_pane_in_place ... ok
+test app::detached_tests::tab_menu_lists_detached_terminals_and_attaches_and_dismisses ... ok
+test app::layout_tests::panel_tabs_survive_a_relaunch ... ok
+test app::layout_tests::rejected_layout_replacement_preserves_pane_shells ... ok
+test app::detached_tests::invalid_layouts_leave_attached_and_detached_resources_unchanged ... ok
+test app::layout_tests::restored_terminal_tabs_reserve_unique_shell_ids_before_spawning ... ok
+test app::layout_tests::presets_carry_their_panels_tabs ... ok
+test app::detached_tests::panel_closure_detaches_every_terminal_in_the_panel ... ok
+test app::layout_tests::saved_layout_replacement_detaches_old_shells_and_spawns_fresh_slots ... ok
+test app::layout_tests::presets_keep_each_terminals_shell ... ok
+test app::layout_tests::saving_while_zoomed_keeps_the_split_layout ... ok
+test app::layout_tests::zooming_does_not_change_a_terminals_shell ... ok
+test app::layout_tests::unreadable_tab_entries_fall_back_to_the_older_fields ... ok
+test app::layout_tests::session_tab_duplicates_and_active_index_survive ... ok
+test app::live_tests::playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recording ... ok
+test app::layout_tests::terminal_tabs_remember_which_shell_they_run ... ok
+test app::live_tests::execution_and_context_views_track_their_own_projections_during_playback ... ok
+test app::layout_tests::repeated_relaunches_neither_duplicate_nor_lose_tabs ... ok
+test app::managed::tests::discovery_boundary ... ok
+test app::managed::tests::discovery_cost ... ignored, release directory polling cost
+test app::managed::tests::a_second_registration_keeps_existing_real_session_views_and_positions ... ok
+test app::managed::tests::installed_gev ... ignored, requires installed gev with environment-enabled editor
+test app::managed::tests::installed_gev_ordinary ... ignored, requires installed gev with environment-enabled editor
+test app::live_tests::a_playing_recording_reaches_every_view_and_only_following_walls_advance ... ok
+test app::live_tests::playing_and_seeking_deliver_the_same_projection_to_every_view ... ok
+test app::managed::tests::terminal_input_bytes ... ignored, requires Python 3 on PATH and a VT-capable native PTY
+test app::live_tests::seeking_keeps_live_selections_and_clamps_dead_ones_in_every_view ... ok
+test app::nav_tests::brick_size_and_follow_stay_per_view ... ok
+test app::managed::tests::monitoring_continues_while_detached_and_after_reattachment ... ok
+test app::nav_tests::execution_and_context_panes_navigate_and_pan_independently ... ok
+test app::nav_tests::imported_codex_navigation_and_pin ... ok
+test app::nav_tests::imported_inference_slots_follow_and_pin_by_round ... ok
+test app::managed::tests::competing_panes ... ok
+test app::nav_tests::session_navigation_uses_the_receiving_pane_width ... ok
+test app::layout_tests::the_wall_pane_survives_a_restart ... ok
+test app::detached_tests::explicit_termination_removes_only_the_target_terminal ... ok
+test app::nav_tests::text_selection_yields_to_controls_and_shift_drag ... ok
+test app::nav_tests::text_selection_stays_in_its_pane_in_both_split_directions ... ok
+test app::nav_tests::text_selection_invalidates_before_copy_after_view_changes ... ok
+test app::nav_tests::two_session_tabs_in_one_panel_navigate_independently ... ok
+test app::nav_tests::two_session_panels_navigate_selection_scroll_and_follow_independently ... ok
+test app::managed::tests::sequential_and_disconnected ... ok
+test app::playback_tests::measure_seek_latency ... ignored, release timing run with GEVH_REFERENCE pointing at the private rollout
+test app::playback_tests::live_follows_late_results_across_modes_and_pin_waits_for_evidence ... ok
+test app::managed::tests::growing_pty ... ok
+test app::playback_tests::millisecond_track_clicks_are_time_based ... ok
+test app::playback_tests::private_reference_walls_and_live_detail ... ignored, requires GEVH_REFERENCE pointing at the private rollout
+test app::nav_tests::wheel_ignores_chrome_and_never_retargets_keyboard ... ok
+test app::playback_tests::empty_execution_after_seek_has_no_selectable_slot ... ok
+test app::playback_tests::duration_colors_follow_incremental_snapshots ... ok
+test app::playback_tests::playback_animation_clock_pause_speed_and_accounting ... ok
+test app::playback_tests::playback_with_a_real_shell_and_resized_workspace ... ok
+test app::playback_tests::rendered_playback_states ... ok
+test app::detached_tests::process_and_output_survive_detachment_and_reattachment_recovers_the_terminal ... ok
+test app::playback_tests::seek_clamps_both_walls_and_keeps_input_pin_by_source ... ok
+test app::playback_tests::live_prefers_explicit_activity_and_does_not_move_a_panned_wall ... ok
+test app::detached_tests::tab_menu_mouse_paths_attach_and_dismiss_detached_terminals ... ok
+test app::playback_tests::timeline_visibility_clock_and_display_preferences ... ok
+test app::playback_tests::track_click_drag_and_release_freeze_the_clock_until_commit ... ok
+test app::question_tests::ctrl_backspace_deletes_the_previous_request_word_and_encodes_shell_erase ... ok
+test app::playback_tests::session_progress_keeps_round_and_source_positions_distinct ... ok
+test app::question_tests::demo_question_stops_context_and_reveals_its_answer ... ok
+test app::playback_tests::session_progress_follows_the_target_not_the_playhead ... ok
+test app::question_tests::detail_shows_context_and_keeps_the_model_answer_in_a ... ok
+test app::question_tests::detail_scrollbar_drags_to_both_ends_and_hides_when_content_fits ... ok
+test app::question_tests::overlapping_requests_keep_separate_answer_bricks ... ok
+test app::playback_tests::seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_content ... ok
+test app::playback_tests::seek_and_play_render_the_same_wall_colors_boundaries_and_references ... ok
+test app::question_tests::system_prompt_adds_a_question_brick_and_keeps_the_editor_open ... ok
+test app::retention_tests::at_most_one_live_reader_exists_and_busy_registration_is_refused ... ok
+test app::retention_tests::binding_one_view_resets_only_that_view ... ok
+test app::playback_tests::timeline_controls_across_splits_resize_and_replaced_tabs ... ok
+test app::question_tests::simulation_waits_for_a_nonempty_request_and_resets_to_idle ... ok
+test app::retention_tests::disconnected_sessions_retain_snapshots_and_projections_across_registration ... ok
+test app::retention_tests::pins_survive_subsequent_registrations ... ok
+test app::retention_tests::duplicate_registration_does_not_create_duplicate_readers_or_records ... ok
+test app::retention_tests::new_registration_does_not_rebind_existing_real_session_views ... ok
+test app::nav_tests::wheel_dispatch_at_every_split_cell ... ok
+test app::retention_tests::removing_a_session_invalidates_references_without_cross_session_fallback ... ok
+test app::session_target_tests::a_removed_session_id_never_resolves_against_a_newly_allocated_session ... ok
+test app::retention_tests::selecting_historical_sessions_does_not_stop_live_monitoring ... ok
+test app::detached_tests::exited_output_is_retained_until_dismissed_and_reported_in_status_and_quit ... ok
+test app::retention_tests::sequential_recordings_remain_independently_inspectable ... ok
+test app::session_target_tests::closing_every_session_view_leaves_the_session_monitored ... ok
+test app::session_target_tests::detail_follows_the_source_view_and_its_session ... ok
+test app::retention_tests::session_picker_lists_identity_harness_status_and_binds_and_removes ... ok
+test app::session_target_tests::every_session_view_binds_to_a_valid_session ... ok
+test app::retention_tests::removing_a_live_session_record_keeps_its_terminal ... ok
+test app::session_target_tests::matching_activity_ids_in_two_records_never_resolve_across_sessions ... ok
+test app::session_target_tests::projection_updates_only_reindex_views_bound_to_the_updated_session ... ok
+test app::session_target_tests::two_views_of_one_session_share_its_authoritative_projection ... ok
+test app::detached_tests::layout_replacement_detaches_old_processes_and_spawns_fresh_slots ... ok
+test app::session_target_tests::recording_replacement_rebinds_views_and_clears_stale_inspection_state ... ok
+test app::session_target_tests::pins_remain_correct_across_playback_seek_and_restart ... ok
+test app::shell_identity_tests::shared_selection_and_closed_markers_survive_unrelated_removal ... ok
+test app::shell_identity_tests::every_terminal_tab_belongs_to_the_pane_that_opened_it ... ok
+test app::shell_identity_tests::removing_first_middle_and_last_keeps_survivor_order_and_input_routing ... ok
+test app::shortcut_tests::directional_focus_follows_split_geometry_and_stops_at_edges ... ok
+test app::shell_identity_tests::closing_a_pane_detaches_its_owned_shell_and_only_unselected_active_shared_shell ... ok
+test app::shell_identity_tests::text_selection_copies_with_ctrl_c_then_restores_interrupt ... ok
+test app::tab_strip::tests::active_follows_removal_and_never_names_a_removed_tab ... ok
+test app::shortcut_tests::escape_returns_to_session_from_every_auxiliary_panel ... ok
+test app::tab_strip::tests::duplicate_tab_identity_is_rejected ... ok
+test app::tab_strip::tests::tab_ids_stay_stable_when_neighbors_close_and_order_changes ... ok
+test app::shortcut_tests::appearance_preferences_survive_a_new_app ... ok
+test app::shortcut_tests::shell_owns_interrupt_and_escape_until_ctrl_g ... ok
+test app::shortcut_tests::splitting_opens_one_real_shell_tab_and_closing_the_pane_detaches_it ... ok
+test app::shortcut_tests::settings_rebinds_a_shortcut_and_rejects_duplicates ... ok
+test app::tab_strip_tests::closing_a_session_tab_destroys_its_view_not_its_session ... ok
+test app::tab_strip_tests::every_terminal_tab_resolves_its_own_shell_without_mirroring ... ok
+test app::tab_strip_tests::closed_tab_id_cannot_resolve_to_a_new_tab ... ok
+test app::tab_strip_tests::detail_state_is_keyed_by_tab_identity_and_reopening_starts_fresh ... ok
+test app::tab_strip_tests::explicit_tab_order_and_active_tab_survive_a_layout_round_trip ... ok
+test app::view_tests::a_session_update_reindexes_every_view_without_moving_its_position ... ok
+test app::tab_strip_tests::tab_ids_stay_stable_when_neighboring_tabs_close ... ok
+test app::tab_strip_tests::tab_activation_preserves_independent_session_views ... ok
+test app::tab_strip_tests::stale_mouse_tab_hit_cannot_activate_replacement_tab ... ok
+test app::tab_strip_tests::tab_cycling_and_ctrl_g_use_explicit_strip_identity ... ok
+test app::view_tests::each_session_tab_and_pane_owns_a_distinct_session_view ... ok
+test app::tab_strip_tests::terminal_tabs_reference_shells_and_occupy_one_strip ... ok
+test app::view_tests::closing_and_reopening_a_session_tab_leaves_surviving_views_alone ... ok
+test app::view_tests::closing_the_source_falls_back_and_closing_every_session_view_is_safe ... ok
+test app::view_tests::two_panes_render_different_modes_in_one_frame ... ok
+test app::view_tests::follow_views_share_session_selection_until_one_is_pinned ... ok
+test app::view_tests::restarting_the_demo_stream_drops_positions_that_name_the_old_session ... ok
+test app::view_tests::two_session_tabs_in_one_pane_keep_their_own_modes ... ok
+test app::view_tests::typing_a_prompt_reveals_the_question_in_the_visible_session_view ... ok
+test app::viewport_tests::a_zoomed_pane_keeps_its_tabs_and_switches_them ... ok
+test app::viewport_tests::a_resize_never_pulls_a_parked_selection_into_view ... ok
+test app::viewport_tests::a_parked_wall_keeps_its_selection_out_of_view_when_the_other_wall_draws_it ... ok
+test app::viewport_tests::imported_reprojection_tracks_selection_scroll_follow_and_pin ... ok
+test app::viewport_tests::pane_zoom_owns_its_shortcut_without_disturbing_the_others ... ok
+test app::viewport_tests::closing_the_zoomed_pane_restores_a_valid_workspace ... ok
+test app::view_tests::restart_completion_and_replacement_have_distinct_reset_rules ... ok
+test app::viewport_tests::imported_gev_workspace_and_shell ... ok
+test app::viewport_tests::drawn_tiles_index_the_projection_of_the_mode_they_draw ... ok
+test app::viewport_tests::rendering_and_ingestion_leave_other_views_and_the_detail_source_alone ... ok
+test app::viewport_tests::resizing_and_zoom_keep_each_views_geometry_and_position ... ok
+test app::viewport_tests::switching_display_mode_restores_each_views_saved_position ... ok
+test app::viewport_tests::zoom_ends_when_focus_leaves_the_maximized_pane ... ok
+test app::viewport_tests::zoom_follows_window_resizing ... ok
+test app::viewport_tests::zoom_leaves_a_single_pane_workspace_valid ... ok
+test app::viewport_tests::zoom_maximizes_the_focused_pane_and_restores_the_nested_split ... ok
+test app::viewport_tests::repeated_zoom_toggles_restore_the_layout_and_never_persist_the_override ... ok
+test app::viewport_tests::zoom_resizes_the_terminal_pty_and_restores_its_dimensions ... ok
+test app::window_state_tests::window_state_owns_presentation_not_session_resources ... ok
+test app::viewport_tests::zoom_rebuilds_mouse_hit_regions_before_during_and_after ... ok
+test app::window_state_tests::window_allocates_unique_monotonic_tab_ids_and_never_reuses_them ... ok
+test app::workspace_tests::closing_every_session_view_keeps_the_session_record ... ok
+test app::window_state_tests::window_state_replacement_leaves_terminals_and_next_shell_ids_in_the_workspace ... ok
+test app::workspace_tests::every_view_of_the_session_reads_one_projection ... ok
+test app::workspace_tests::closing_every_view_keeps_a_live_session_monitored ... ok
+test app::workspace_tests::every_construction_path_creates_one_valid_record ... ok
+test app::workspace_tests::session_identity_is_independent_of_view_and_shell_identity ... ok
+test app::window_state_tests::window_state_reset_leaves_a_live_reader_owned_by_the_record ... ok
+test app::workspace_tests::workspace_owns_terminals_without_window_identities ... ok
+test bsp::nudge_tests::nudge_grows_the_first_pane_when_it_has_focus ... ok
+test bsp::nudge_tests::nudge_shrinks_when_the_second_pane_has_focus ... ok
+test bsp::tests::a_second_drag_starts_from_the_current_ratio ... ok
+test bsp::tests::children_tile_their_parent_exactly ... ok
+test bsp::tests::closing_promotes_the_sibling_without_reparenting ... ok
+test bsp::tests::pane_hit_testing_matches_the_computed_rects ... ok
+test bsp::tests::ratio_is_clamped_and_honoured ... ok
+test bsp::tests::splitting_makes_the_new_pane_the_second_child ... ok
+test context::tests::crowded_labels_keep_the_latest_and_never_overprint ... ok
+test app::workspace_tests::registering_a_second_recording_retains_the_first_session ... ok
+test app::workspace_tests::the_record_is_the_only_owner_of_session_resources ... ok
+test app::workspace_tests::the_installed_live_snapshot_survives_reader_teardown ... ok
+test app::workspace_tests::session_ids_are_monotonic_and_never_reused ... ok
+test context::tests::input_detail_keeps_call_arguments_and_results_separate ... ok
+test context::tests::empty_context_keeps_demo_untouched ... ok
+test context::tests::later_sampling_shifts_slots_without_retargeting_input_or_pin ... ok
+test context::tests::long_context_has_no_sixteen_bit_slot_or_width_limit ... ok
+test context::tests::manual_pan_survives_reflow_until_navigation_and_stays_in_context ... ok
+test context::tests::every_unwrapped_slot_is_selectable_at_all_sizes ... ok
+test context::tests::narrow_footer_gives_the_latest_count_precedence_over_the_legend ... ok
+test context::tests::latest_reference_switches_at_the_last_whole_column_after_pan_or_resize ... ok
+test context::tests::origin_uses_observation_and_compaction_instead_of_text_identity ... ok
+test context::tests::offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates ... ok
+test context::tests::middle_drag_follows_both_axes_in_whole_tiles_and_releases_at_every_size ... ok
+test context::tests::recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent ... ok
+test context::tests::references_use_recorded_inputs_and_latest_at_equal_lengths_after_compaction ... ok
+test context::tests::round_numbers_expand_past_ninety_nine ... ok
+test context::tests::selection_maps_observations_and_retains_the_preferred_result ... ok
+test context::tests::pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out ... ok
+test context::tests::selection_reveals_same_round_in_both_viewports ... ok
+test context::tests::hits_pins_and_detail_geometry_survive_both_modes_at_every_size ... ok
+test context::tests::sampled_markers_share_the_dot_column_and_ignore_vertical_scroll ... ok
+test execution::reveal::clipping_preserves_styles_and_whole_clusters_even_across_spans ... ok
+test execution::tests::content_and_readable_times_precede_raw_metadata ... ok
+test execution::tests::conversation_is_recorded_once_and_round_detail_stays_bounded ... ok
+test execution::tests::fixture_outcomes_and_evidence ... ok
+test context::tests::selection_scroll_follow_and_pin_are_independent ... ok
+test execution::tests::imported_targets_must_be_local_regular_files ... ok
+test execution::tests::missing_evidence_and_recorded_zero ... ok
+test execution::tests::generic_details_and_recorded_requests_use_their_own_content ... ok
+test execution::tests::model_uses_its_own_metrics_and_linked_message_is_rendered_once ... ok
+test execution::tests::observation_clock_shows_dates_across_midnight_and_keeps_epoch_zero ... ok
+test context::tests::toolbar_cycle_and_preferences_are_mode_local ... ok
+test execution::tests::nested_results_preserve_execution_boundaries_and_literal_data ... ok
+test execution::tests::open_tool_and_inert_content ... ok
+test execution::tests::recorded_tool_duration_leaves_wrapper_and_chunk_independent ... ok
+test execution::tests::structured_tool_and_file_change_content_precedes_source_records ... ok
+test execution::tests::tool_interval_reference_coverage ... ignored, requires GEVH_REFERENCE pointing at the private rollout
+test app::viewport_tests::a_hidden_shell_keeps_running_while_its_neighbour_is_zoomed ... ok
+test layout::tests::a_one_cell_glyph_centres_exactly_in_the_compact_block ... ok
+test layout::tests::blocks_flow_left_to_right_and_wrap ... ok
+test layout::tests::both_glyph_modes_lay_out_identically ... ok
+test execution::tests::typed_shell_and_file_fields_preserve_links_and_literal_stdout ... ok
+test layout::tests::compact_is_half_the_height_of_the_board ... ok
+test layout::tests::every_block_is_the_same_size ... ok
+test layout::tests::narrowing_the_width_reflows_into_more_rows ... ok
+test layout::tests::neighbour_prefers_the_block_below ... ok
+test execution::tests::tool_interval_uses_only_one_complete_scoped_pair ... ok
+test layout::tests::visible_slice_only_returns_on_screen_blocks ... ok
+test metrics::throughput::tests::traffic_uses_elapsed_time_and_skips_new_and_reset_interfaces ... ok
+test pty::input::tests::tracking_and_coordinate_limits ... ok
+test pty::tests::reports_the_current_cursor_position_for_a_split_query ... ok
+test pty::input::tests::successive_batches_change_wheel_keys_and_paste ... ok
+test context::tests::wall_matches_each_headless_input_including_gaps_and_replacements ... ok
+test pty::environment_tests::isolated_and_preserves_destinations ... ok
+test execution::tests::tool_interval_fixture_coverage ... ok
+test session::live::tests::idle_probe ... ignored, manual idle resource measurement
+test session::playback::tests::duration_waits_for_message_completion_at_every_speed ... ok
+test session::live::tests::changed_file ... ok
+test session::live::tests::growing ... ok
+test session::playback::tests::interval_sources_ties_and_bounded_backlog ... ok
+test session::playback::tests::playback_reveals_only_observed_content_and_flushes_at_eof ... ok
+test session::playback::tests::private_reference ... ignored, requires GEVH_REFERENCE pointing at the private rollout
+test session::playback::tests::every_speed_pause_resume_reset_and_late_result ... ok
+test selection::tests::extraction_includes_wide_and_combining_glyphs_once_in_either_direction ... ok
+test session::playback::tests::response_timing_waits_for_native_endpoints_at_every_speed ... ok
+test session::playback::tests::seeks_include_ties_fallbacks_and_the_unterminated_tail ... ok
+test session::semantic::response::tests::compaction_keeps_delayed_accounting_with_old_sample_and_requires_fresh_input ... ok
+test session::semantic::response::tests::delay_uses_last_output_and_the_unrounded_provisional_threshold ... ok
+test session::live::tests::cancel_and_read_failure ... ok
+test session::semantic::response::tests::no_unknown_newer_input_or_unmatched_result_or_reused_trigger ... ok
+test session::semantic::response::tests::independent_clocks_and_ambiguous_usage ... ok
+test session::semantic::response::tests::parallel_results_follow_scoped_calls_and_cutoff_without_falling_back ... ok
+test session::semantic::response::tests::private_reference_response_intervals ... ignored, requires GEVH_REFERENCE pointing at the private rollout
+test session::semantic::tests::arbitrary_tool_inputs_have_one_contract ... ok
+test session::semantic::response::tests::usage_first_and_revisions_recompute_from_current_membership ... ok
+test session::semantic::tests::command_shaped_json_requires_correlated_exec_provenance ... ok
+test session::semantic::tests::explicit_file_bounds_and_recorded_zero ... ok
+test session::semantic::tests::explicit_request_pair_excludes_other_requests_and_turn_time ... ok
+test session::semantic::tests::incremental_results_and_revised_usage_reproject_by_id ... ok
+test session::semantic::tests::late_call_and_partial_result_keep_their_original_id ... ok
+test session::semantic::tests::late_exec_call_qualifies_its_result_without_overwriting_the_outcome ... ok
+test session::semantic::tests::message_completion_only_times_the_matching_message_in_either_order ... ok
+test session::semantic::tests::messages_and_reasoning_preserve_parts_and_gaps ... ok
+test session::semantic::tests::recorded_boundaries_are_independent_of_outcome_and_final_coverage ... ok
+test session::semantic::tests::recorded_messages_and_generic_activities_across_fixtures ... ok
+test session::semantic::tests::shell_and_file_variants_keep_native_boundaries ... ok
+test session::tests::accounting_between_items_with_one_sampling_boundary ... ok
+test session::tests::ambiguous_usage_before_output_is_not_a_parent ... ok
+test context::tests::demo_emoji_zoom_keeps_shell_grid_and_fits_each_glyph ... ok
+test session::semantic::tests::fixture_activities_keep_identity_evidence_and_independent_outcomes ... ok
+test session::tests::bounded_history ... ok
+test session::tests::claude_logical_message_delta ... ok
+test session::tests::captured_retransmission_and_need ... ok
+test session::tests::earlier_usage_is_ineligible_when_a_fresh_usage_precedes_the_output ... ok
+test session::tests::delayed_old_result_and_accounting_do_not_cross_compaction ... ok
+test session::tests::late_outputs_respect_cutoffs_exact_ids_and_uncertain_user_sequences ... ok
+test session::tests::early_usage_late_result_and_revision ... ok
+test session::tests::malformed_open_and_unresolved ... ok
+test session::tests::old_window_cannot_take_new_output ... ok
+test session::tests::open_stream_waits_for_delimiter_or_finish ... ok
+test session::tests::late_usage_does_not_steal_the_next_provisional_round ... ok
+test session::tests::recorded_parents_and_ambiguous_calls ... ok
+test session::tests::replacement_child_usage_revision_and_open_tail ... ok
+test session::tests::rollout_calls_commands_and_rounds ... ok
+test session::tests::prefix_ids_and_inferred_nesting ... ok
+test session::tests::stale_command_cannot_infer_a_new_window_parent ... ok
+test session::tests::stable_source_scoped_execution ... ok
+test session_view::tests::allocation_gives_each_view_a_distinct_live_identity ... ok
+test session::tests::usage_first_cannot_claim_a_newly_sampled_user_group ... ok
+test session::tests::byte_replay_matches_offline ... ok
+test session::playback::tests::fixtures_match_prefixes_and_normal_import ... ok
+test ui::tests::bottom_dropdowns_select_with_mouse_and_keyboard_and_dismiss ... ok
+test ui::tests::actions_do_not_add_a_status_row_above_bottom_controls ... ok
+test ui::tests::custom_session_background_and_selection_are_visible_in_emoji_mode ... ok
+test ui::tests::duration_selected_dot_keeps_independent_detail_color_and_outcome ... ok
+test ui::tests::display_settings_toggle_each_bar_and_reclaim_its_row ... ok
+test ui::tests::imported_detail_links_and_evidence_follow_the_selected_activity ... ok
+test ui::tests::bottom_bar_has_only_glyph_mode_and_three_dropdowns_at_supported_widths ... ok
+test session::semantic::response::tests::fixture_and_incremental_model_views_agree ... ok
+test ui::tests::imported_exec_and_shell_keep_independent_metrics_across_resize ... ok
+test ui::tests::imported_interval_contrast_across_themes ... ok
+test ui::tests::imported_dot_selection_leaves_the_slot_background_clear ... ok
+test app::shell_identity_tests::restored_and_preset_terminals_stay_with_their_pane ... ok
+test ui::tests::imported_model_header_separates_response_outcome_and_coverage ... ok
+test ui::tests::duration_preferences ... ok
+test ui::tests::imported_response_timing_keeps_observations_separate_from_item_bounds ... ok
+test ui::tests::duration_selection_and_context ... ok
+test ui::tests::imported_intervals_include_the_dot_and_keep_open_tails ... ok
+test ui::tests::imported_wall_colors_survive_reflow_and_scrolling ... ok
+test ui::tests::imported_workspace_retains_controls_and_status ... ok
+test ui::tests::narrow_screen_shows_metrics_above_the_wall_and_glyph_mode_below ... ok
+test ui::tests::layout_dropdown_mouse_and_keyboard_survive_resizing ... ok
+test ui::tests::theme_and_session_settings_update_the_rendered_wall ... ok
+test app::shell_identity_tests::zooming_a_pane_does_not_change_its_terminal ... ok
+test session::playback::tests::seeking_matches_incremental_ingestion_in_both_directions ... ok
+test app::shell_identity_tests::closing_one_terminal_keeps_the_other_running ... ok
+test app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone ... ok
+test app::shell_identity_tests::terminals_in_two_panes_keep_working_directory_and_environment_separate ... ok
+test app::shell_identity_tests::nested_splits_each_own_their_terminal ... ok
+
+test result: ok. 330 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 19.77s
+
+     Running unittests src\bin\bench.rs (target\debug\build\gevh/c1b84b5d7bde38c4\out\bench-c1b84b5d7bde38c4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\build\gevh/97d43476fc138f74\out\gevh-97d43476fc138f74.exe)
+
+running 4 tests
+test wheel_bursts_preserve_coordinates_order_and_frame_boundaries ... ok
+test session_arguments_and_sources ... ok
+test first_launch_creates_the_shortcut_file_and_later_launches_preserve_it ... ok
+test legacy_layout_only_seeds_a_missing_shared_workspace ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running unittests src\bin\inspect\main.rs (target\debug\build\gevh/fb90c0529b3272dc\out\inspect-fb90c0529b3272dc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\duration_terminal.rs (target\debug\build\gevh/b5744f2da744626f\out\duration_terminal-b5744f2da744626f.exe)
+
+running 1 test
+test duration_selection_diffs_do_not_leak_attributes_in_conpty ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+

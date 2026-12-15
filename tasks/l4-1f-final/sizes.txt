@@ -1,0 +1,3 @@
+1664000 target/release/bench.exe
+2745344 target/release/gevh.exe
+510976 target/release/inspect.exe

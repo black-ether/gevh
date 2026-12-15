@@ -1,0 +1,5 @@
+error: unexpected argument 'app::detached_tests::tab_menu_mouse_paths_attach_and_dismiss_detached_terminals' found
+
+Usage: cargo.exe test [OPTIONS] [TESTNAME] [-- [ARGS]...]
+
+For more information, try '--help'.
