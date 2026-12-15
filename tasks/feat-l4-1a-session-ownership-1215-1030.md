@@ -245,3 +245,27 @@ snapshot/playback/projection, a second recording keeps one current session), cli
 fmt clean, eight dumps byte-identical. Sizes: `gevh.exe` 2,658,304, `bench.exe` 1,588,736,
 `inspect.exe` 495,104.
 
+### Checkpoint 4 — callers, audit and ownership tests
+
+Caller audit after the three ownership moves: `App` has no field of type `Session`,
+`Playback`, `Reader` or `Binding`; the only session-data accessors delegate to the
+current record. `wall_ids`, `wall_groups`, `context`, `live_id`, `imported`, `playback`,
+`managed`, `session`, `clock_ms`, `arrived`, `session_started` and `latest_question` do
+not exist on `App` any more. The retained shims are `snapshot()`, `installed_snapshot()`,
+`demo()`, `playback()`, `live()`, the four projection accessors and the two slot lookups;
+each forwards, none stores a copy. `SessionView` gained no session field (that is L4.1b).
+
+Operator visibility change (reported, not silent): the public `App` fields `session`,
+`clock_ms` and `arrived` are gone. The in-repo bench was their only consumer and now uses
+`seek_demo`, `advance_demo_clock`, `demo_clock` and `demo_arrived`; the CLI and every
+other public method are unchanged. `insert_missing_shell` widened to `pub(super)` so the
+identity test can allocate a shell id without spawning a child.
+
+Nine ownership tests now live in `src/app/workspace_tests.rs`: construction paths, id
+allocation and independence (views and shells), shared projection, record surviving view
+closure (static and live), snapshot surviving reader teardown, monitoring with no views,
+single owner of snapshot/playback/projection, and single-current-session replacement.
+
+Gate: 281 tests passed / 0 failed / 10 ignored, clippy and fmt clean, eight dumps
+byte-identical (checked again after the visibility change; no rendering path touched).
+

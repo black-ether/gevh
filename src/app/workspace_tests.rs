@@ -125,8 +125,15 @@ fn session_identity_is_independent_of_view_and_shell_identity() {
     app.views.remove(view);
     assert_eq!(app.current_session_id(), session);
 
-    // The shell namespace is its own; a session id is never derived from it.
-    assert_eq!(ShellId(0), ShellId(0));
+    // The shell namespace is its own; a session id is never derived from it and
+    // allocating one leaves the session identity alone.
+    let shell = app.insert_missing_shell(
+        0,
+        std::path::PathBuf::from("/missing-shell"),
+        "no such executable".into(),
+    );
+    assert_eq!(shell, ShellId(0));
+    assert_eq!(app.current_session_id(), session);
 
     // Installing a new source allocates the next session id, not a view or
     // shell number.

@@ -11,13 +11,14 @@
 //! in one panel each render and inspect their own view. Rendering and input name the
 //! view they act on; nothing is installed or swapped for the duration of a frame.
 //!
-//! Boundaries (see `app.rs` for the other side):
+//! Boundaries (see `app/workspace.rs` for the other side):
 //!
-//! - Shared session data and the shared projection live on `App` (`session`,
-//!   `imported`, `wall_ids`, `wall_groups`, `context`, `live_id`). They are derived
-//!   from the snapshot and do not depend on how any view is configured.
-//! - Shared recording and playback state lives on `App` (`playback`, the clock,
-//!   `arrived` for the live demo wall, reveal policy).
+//! - Shared session data, its installed snapshot and its shared projection live on
+//!   the session's `SessionRecord` in the workspace, once per session. They are
+//!   derived from the snapshot and do not depend on how any view is configured.
+//! - The recording/playback engine, the live reader and the demo clock live on that
+//!   same record. `App` keeps only window-local playback state: the timeline drag
+//!   gesture and the frame deadline.
 //! - Everything in this module is per view: inspection state, the derived slot count
 //!   for the current mode, and the geometry cache built for that view's mode and size.
 
@@ -69,9 +70,9 @@ pub(crate) struct SessionView {
     /// Geometry cache for this view's size, mode and projection length.
     pub(crate) flow: Flow,
     /// Slots in the current mode: activities on the Execution wall, round inputs on
-    /// the Context wall. Derived from the shared projection when a snapshot is
-    /// installed. The live demo wall uses `App::arrived` instead, because its length
-    /// is a clock reading rather than a projection.
+    /// the Context wall. Derived from the record's shared projection when a snapshot
+    /// is installed. The live demo wall uses the demo record's arrival count
+    /// instead, because its length is a clock reading rather than a projection.
     pub(crate) slots: usize,
 }
 
