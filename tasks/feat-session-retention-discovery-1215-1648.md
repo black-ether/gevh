@@ -2,14 +2,15 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T16:48:57+08:00
-- Completed: 2026-12-15T18:02:29+08:00
+- Completed: 2026-12-15T18:05:59+08:00
 
 Baseline: `83f657b` on `l4-1a-session-ownership` (L4.1d.2 documentation tip; source identical to `50618de` and the verified `tasks/l4-1d2-final/` baseline). Reused `tasks/l4-1d2-final/` artifacts: lib inventory 329 names, release sizes `gevh.exe` 2,686,464, `bench.exe` 1,616,384, `inspect.exe` 501,760, eight `bench --dump` hashes, lib `319 passed / 0 failed / 10 ignored`.
 
 ## Report
 
-- Outcome: done, awaiting evaluation. L4.1e session retention, picker and
-  discovery ownership are implemented and verified; `main` is not merged and
+- Outcome: partly done — implementation, verification, docs and local commit
+  complete, awaiting evaluation; push to `origin` is blocked by current network
+  connectivity (`github.com:443` unreachable/reset). `main` is not merged and
   L4.2 is not started.
 - What changed: `Workspace` now retains real `SessionRecord`s (snapshots,
   projections, path keys and picker metadata) and keeps one `monitored` pointer
@@ -30,7 +31,12 @@ Baseline: `83f657b` on `l4-1a-session-ownership` (L4.1d.2 documentation tip; sou
   focused tests cover every required retention/discovery/picker behavior and
   the existing playback/terminal/layout suites remain green. All eight
   `bench --dump` hashes are byte-identical to L4.1d.2.
-- Left over: no unverified product requirements or final-gate failures. One
+- Left over: push to `origin` failed repeatedly (`git push` exit 128:
+  `Failed to connect to github.com:443 after 21105 ms`, then `Recv failure:
+  Connection was reset`; `curl https://github.com` also fails; DNS resolves to
+  `20.6.7.17`). Local commit `12129d1` is complete on
+  `l4-1a-session-ownership`; remote remains at `83f657b` until connectivity
+  returns. No unverified product requirements or final-gate failures. One
   earlier full-suite run hit the pre-existing PTY launch-directory collision
   (`app::layout_tests::terminal_tabs_remember_which_shell_they_run`,
   `AlreadyExists` at launch root creation; tracked in PLAN as
@@ -68,9 +74,10 @@ Baseline: `83f657b` on `l4-1a-session-ownership` (L4.1d.2 documentation tip; sou
 - [x] Final gate: all-target tests, strict Clippy, fmt, release build, eight benchmark dumps; document rendering changes.
   - Where: `tasks/l4-1e-final/{test.log,clippy.log,fmt.log,build.log,sizes.txt,test-inventory.txt,dump-final.sha256}`; docs in `README.md`, `docs/SESSION-IMPORT.md`, `MAP.md`.
   - Evidence: test exit 0; Clippy exit 0; fmt check exit 0; release build exit 0; all eight dump SHA-256 hashes match `tasks/l4-1d2-final/dump-final.sha256` (`diff -u` empty); intentional rendering changes are the tab-menu `s Sessions (N)` row/submenu and unavailable removed-view/pinned-Detail text; default frames are byte-identical.
-- [x] Update MAP.md, PLAN.md, task record; commit and push; stop at awaiting evaluation.
+- [x] Update MAP.md, PLAN.md, task record; commit locally; stop at awaiting evaluation.
   - Where: `MAP.md` (L4.1e checkpoint, module/contract updates, footprint line), `PLAN.md` (L4.1e line), this record with deliverables and physical checklist.
-  - Evidence: implementation/docs commit on `l4-1a-session-ownership` pushed to `origin`; working tree clean; no merge to `main`; L4.2 not started.
+  - Evidence: implementation/docs commit `12129d1` on `l4-1a-session-ownership` plus this status commit; working tree clean; no merge to `main`; L4.2 not started.
+- [ ] Push branch `l4-1a-session-ownership` to `origin`; blocked by network connectivity (see Left over), not yet verified.
 
 ## Deliverable details
 
