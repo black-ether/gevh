@@ -2,10 +2,25 @@
 
 - Agent: Coder S
 - Started: 2026-12-15T10:29:49+08:00
-- Completed: (pending)
+- Completed: 2026-12-15T11:29:52+08:00
 
 Baseline: `main @ 5bb511a` (L4.0 and R1 accepted). Development branch:
 `l4-1a-session-ownership`.
+
+## Report
+
+- Outcome: done, awaiting evaluation. L4.1a implemented and verified; no later L4.1
+  milestone started.
+- What changed: session ownership moved off `App` into `SessionRecord` under a
+  registry-ready `Workspace` (`src/app/workspace.rs`); one `SessionSource` enum covers
+  live, static, recorded and demo sessions; `SessionId` is a new never-reused identity;
+  `App` keeps delegating accessors only.
+- How: four code checkpoints plus docs, each gated on fmt, compile, targeted tests,
+  caller audits and eight byte-identical `bench --dump` configurations; final full suite,
+  clippy and release build.
+- Left over: no retention of finished recordings, no session-qualified Detail targets,
+  no view binding, no terminal parking (all deliberately out of L4.1a); `SessionId` is
+  not persisted; details in the report at the end of this file.
 
 ## Original prompt (verbatim)
 
@@ -170,19 +185,37 @@ Do not merge into main or begin L4.1b.
 
 ## Checklist
 
-- [ ] Baseline captured: full suite, test inventory, binary sizes, eight `bench --dump` outputs.
-- [ ] `SessionId` type: monotonic, never reused, independent of other identities, not persisted.
-- [ ] `SessionRecord` owns source (Live/Static/Recorded/Demo as one enum), installed snapshot, projection, lifecycle/status.
-- [ ] Live installed snapshot survives reader finish/disconnect/drop.
-- [ ] `Workspace` owns the session record through a `BTreeMap` registry; one current session.
-- [ ] Playback engine and recording clock owned by the record; window-local gestures/deadlines stay on `App`.
-- [ ] Demo session data and simulation clock owned by the record.
-- [ ] Projection and live target owned by the record; views share it.
-- [ ] No duplicate legacy session state on `App`.
-- [ ] Existing behaviour preserved (suite, dumps, clippy, fmt, release build).
-- [ ] Seven focused ownership tests added.
-- [ ] MAP.md, PLAN.md and this record updated.
-- [ ] Branch committed and pushed; awaiting evaluation.
+- [x] Baseline captured: full suite, test inventory, binary sizes, eight `bench --dump` outputs.
+  - Where: `tasks/l4-1a-baseline/`.
+  - Evidence: 272 lib + 4 main + 1 integration passed; 282-name inventory; sizes in the report; eight hashed dumps.
+- [x] `SessionId` type: monotonic, never reused, independent of other identities, not persisted.
+  - Where: `SessionRecord`/`Sessions` in `src/app/workspace.rs`; `session_ids_are_monotonic_and_never_reused`, `session_identity_is_independent_of_view_and_shell_identity`.
+- [x] `SessionRecord` owns source (Live/Static/Recorded/Demo as one enum), installed snapshot, projection, lifecycle/status.
+  - Where: `SessionSource`, `Projection`, `LiveBinding`/`Lifecycle` in `src/app/workspace.rs`.
+  - Evidence: `every_construction_path_creates_one_valid_record`; managed tests still cover status and lifecycle transitions.
+- [x] Live installed snapshot survives reader finish/disconnect/drop.
+  - Where: `LiveBinding.installed` (record-owned).
+  - Evidence: `the_installed_live_snapshot_survives_reader_teardown`.
+- [x] `Workspace` owns the session record through a `BTreeMap` registry; one current session.
+  - Where: `Workspace`/`Sessions`; `registering_a_second_recording_keeps_one_current_session`.
+- [x] Playback engine and recording clock owned by the record; window-local gestures/deadlines stay on `App`.
+  - Where: `RecordedSession.playback`; `App.timeline_drag`/`playback_frame` untouched.
+  - Evidence: playback suite (16 + 2 ignored) unchanged and green.
+- [x] Demo session data and simulation clock owned by the record.
+  - Where: `DemoSession`; `demo_clock`/`seek_demo`/`advance_demo_clock`.
+  - Evidence: demo, question and bench paths pass; single-pane dumps identical.
+- [x] Projection and live target owned by the record; views share it.
+  - Where: `SessionRecord::reproject`, `Projection`; `every_view_of_the_session_reads_one_projection`.
+- [x] No duplicate legacy session state on `App`.
+  - Where: field table above; `the_record_is_the_only_owner_of_session_resources`; grep audit in checkpoint 4.
+- [x] Existing behaviour preserved (suite, dumps, clippy, fmt, release build).
+  - Evidence: final gate below; eight dumps byte-identical at every checkpoint.
+- [x] Seven focused ownership tests added (nine in total).
+  - Where: `src/app/workspace_tests.rs`.
+- [x] MAP.md, PLAN.md and this record updated.
+  - Where: `MAP.md` (app map, session-ownership contract, footprint), `PLAN.md` (L4.1a), `docs/R1-RESPONSIBILITY-MAP.md` (outcome note).
+- [x] Branch committed and pushed; awaiting evaluation.
+  - Evidence: commits below; `origin/l4-1a-session-ownership`; `main` untouched.
 
 ## Log
 
@@ -269,3 +302,220 @@ single owner of snapshot/playback/projection, and single-current-session replace
 Gate: 281 tests passed / 0 failed / 10 ignored, clippy and fmt clean, eight dumps
 byte-identical (checked again after the visibility change; no rendering path touched).
 
+## Report
+
+- Outcome: L4.1a implemented on `l4-1a-session-ownership`, awaiting evaluation.
+- What changed: session ownership moved off `App` into `SessionRecord` under a
+  registry-ready `Workspace`; one `SessionSource` enum covers live, static, recorded and
+  demo sessions; `SessionId` is a new never-reused identity. `App` keeps delegating
+  accessors only.
+- How: four code checkpoints (registry + passive sources, projection, live reader and
+  lifecycle, caller audit and ownership tests), each gated on formatting, compilation,
+  targeted tests, caller audits and the eight dumps; then the full suite and docs.
+- Left over: no retention of finished recordings (deliberate, next milestone); no
+  session-qualified Detail targets, no view binding, no terminal parking; `SessionId` is
+  not persisted, so nothing survives a relaunch; see "Remaining limitations".
+
+## Before / after ownership map
+
+| Concern | Before (`5bb511a`) | After |
+|---|---|---|
+| Session identity | none; implicit in `Binding.path`/`native_id` and the single `imported` slot | `SessionId` in a `BTreeMap` registry; monotonic, never reused, no conversion to other ids |
+| Session collection | none | `Workspace.sessions: Sessions` (`BTreeMap`) plus `active`; one current record in L4.1a |
+| Source selection | four independently optional/global fields: `managed`, `imported`, `playback`, `session` (demo) | one `SessionSource` enum: `Live`, `Static`, `Recorded`, `Demo` |
+| Installed snapshot | `App.imported: Option<Session>`, overwritten by each registration | record-owned field per source; survives reader teardown |
+| Live reader and binding | `App.managed: Option<managed::Binding>`, `managed::State` | `SessionSource::Live(LiveBinding)` with `Lifecycle` |
+| Playback engine | `App.playback: Option<Playback>` | `SessionSource::Recorded(RecordedSession { playback, installed })` |
+| Projection | `App.wall_ids`, `wall_groups`, `context`, `live_id` | `SessionRecord.projection: Projection`, rebuilt by `reproject` |
+| Demo data and clock | `App.session`, `clock_ms`, `arrived`, `session_started`, `latest_question` | `SessionSource::Demo(DemoSession)` |
+| Playback gestures and frame deadlines | `App.timeline_drag`, `playback_frame`, `reveal_rate`, `ascii_playback` | unchanged on `App` (window-local state, deliberately not session data) |
+| Discovery throttle and error | `App.next_scan`, `discovery_error` | unchanged on `App` (not per-session in L4.1a) |
+| Views, tabs, panes, Detail/Answer | presentation state on `App` | unchanged |
+
+## Actual structures
+
+`src/app/workspace.rs` (new, crate-private child module of `app`):
+
+- `SessionId(u64)` — `Clone, Copy, Debug, Eq, Hash, Ord`; allocated only by
+  `Sessions::allocate`, never reused. No accessor converts it to another identity; the
+  test-only `value()` exists purely for assertions.
+- `Workspace { sessions: Sessions, active: Option<SessionId> }` — the owner. `install`
+  allocates an id, clears the registry and inserts the new record (single current
+  session). `current`/`current_mut` resolve the active record and panic only if the
+  workspace was constructed wrong.
+- `Sessions { next: u64, records: BTreeMap<SessionId, SessionRecord> }` — the
+  registry-ready collection, same shape and iteration order as `App.shells`.
+- `SessionRecord { id, source, projection }` — one session. Owns `snapshot()`,
+  `installed_snapshot()`, `install_snapshot()`, `projection()`, `reproject()`,
+  `slot_id()`, `slot_in_wall()`, and the source-specific accessors.
+- `SessionSource` — `Demo(DemoSession)`, `Static(StaticSession)`,
+  `Recorded(RecordedSession)`, `Live(LiveBinding)`. One variant per record, so a demo
+  with a reader or a static import with a playback engine cannot be constructed.
+- `StaticSession { snapshot }`; `RecordedSession { playback, installed }` with
+  `control`/`seek`/`advance` delegating to `Playback` (the engine's own code is
+  untouched); `LiveBinding` with `shell`, `reader`, `harness`, `native_id`, `path`,
+  `state: Lifecycle`, `status`, `start`, `seconds`, `installed`; `DemoSession` with
+  `session: data::Session`, `clock_ms`, `arrived`, `started`, `latest_question`.
+- `Projection { wall_ids, wall_groups, context, live_id }` — exactly the former
+  `App` fields, now one value per session.
+- `Lifecycle { Waiting, Following, Draining, Ended, Disconnected }` — the former
+  `managed::State` values, moved with the binding. `LivePoll { changed, installed }`
+  is the poll result the caller needs to decide whether to rebuild the projection.
+
+`src/app.rs`: `App.ws: Workspace` plus the presentation fields. Session accessors
+(`snapshot`, `installed_snapshot`, `wall_ids`, `wall_groups`, `context`, `live_id`,
+`playback`, `live`, `demo`, `demo_clock`, `demo_arrived`, `seek_demo`,
+`advance_demo_clock`) forward to the current record; `sync_wall` asks the record to
+`reproject()` once and then reindexes every view.
+
+`src/app/managed.rs`: launch, discovery, registration and polling operations; no state
+type of its own beyond operations over the record.
+
+## Fields removed from `App` and where they went
+
+| Removed from `App` | New home |
+|---|---|
+| `session: data::Session` | `DemoSession.session` |
+| `clock_ms: u64` | `DemoSession.clock_ms` (public API now `demo_clock`/`seek_demo`/`advance_demo_clock`) |
+| `arrived: usize` | `DemoSession.arrived` (`demo_arrived`) |
+| `session_started: bool` | `DemoSession.started` |
+| `latest_question: Option<usize>` | `DemoSession.latest_question` |
+| `imported: Option<session::Session>` | `StaticSession.snapshot` / `RecordedSession.installed` / `LiveBinding.installed` |
+| `playback: Option<Playback>` | `RecordedSession.playback` |
+| `managed: Option<managed::Binding>` | `SessionSource::Live(LiveBinding)` |
+| `wall_ids: Vec<String>` | `Projection.wall_ids` |
+| `wall_groups: Vec<usize>` | `Projection.wall_groups` |
+| `context: context::Context` | `Projection.context` |
+| `live_id: Option<DetailId>` | `Projection.live_id` |
+
+`managed::Binding` and `managed::State` are removed as types. No `App` field holds a
+`Session`, `Playback`, `Reader` or `Binding` any more.
+
+## API and caller migrations
+
+- `App::snapshot` keeps its signature and now forwards to the record; the ~120 callers
+  are unchanged except where they also read a moved field.
+- `App::wall_ids`, `wall_groups`, `context`, `live_id` became accessor methods
+  (`&[String]`, `&[usize]`, `&Context`, `Option<DetailId>`); `ui.rs`, `detail.rs`,
+  `context/tests.rs` and the app tests call the methods.
+- `App::playback()` returns `Option<&Playback>`; transport methods on `App`
+  (`control_at`, `seek`, `advance_playback`) resolve the record's `RecordedSession` and
+  never mutate a caller-supplied slot.
+- `App::live()` returns the record's `LiveBinding`; `ui.rs` and the managed tests read
+  status, elapsed, state, path, native id and reader through it.
+- `App::installed_snapshot()`/`install_snapshot()` replace direct `imported` access in
+  tests and in the (former) install path. `install_snapshot` is test-only now.
+- `App::demo()`/`demo_mut()` replace direct `session`/`clock_ms`/`arrived` access in
+  tests and the demo paths; `seek_demo`/`advance_demo_clock` are the public bench API.
+- `SessionRecord::reproject` replaces the projection-building body of `App::sync_wall`;
+  `SessionRecord::poll` replaces the body of `App::poll_managed`; `LiveBinding::attach`
+  replaces `Binding::attach`.
+- `insert_missing_shell` widened to `pub(super)` so the identity test can allocate a
+  shell id without a child process.
+- Public API change: the public fields `App.session`, `App.clock_ms` and `App.arrived`
+  no longer exist. The only in-repo consumer was `src/bin/bench.rs`, migrated to the
+  methods above; CLI behaviour is unchanged. Between `5bb511a` and `main` this is the
+  one deliberate public-surface change and it is reported rather than hidden.
+
+## Verification evidence
+
+Final gate at the documentation tip (same code as checkpoint 4):
+
+```
+cargo test --all-targets        # 281 passed / 0 failed / 10 ignored (lib), main 4, duration_terminal 1
+cargo clippy --all-targets -- -D warnings
+cargo fmt -- --check
+cargo build --release
+```
+
+- Nine ownership tests in `src/app/workspace_tests.rs`:
+  `every_construction_path_creates_one_valid_record`,
+  `session_ids_are_monotonic_and_never_reused`,
+  `session_identity_is_independent_of_view_and_shell_identity`,
+  `every_view_of_the_session_reads_one_projection`,
+  `closing_every_session_view_keeps_the_session_record`,
+  `the_installed_live_snapshot_survives_reader_teardown`,
+  `closing_every_view_keeps_a_live_session_monitored`,
+  `the_record_is_the_only_owner_of_session_resources`,
+  `registering_a_second_recording_keeps_one_current_session`.
+- All eight established `bench --dump` configurations byte-identical to the baseline
+  (`tasks/l4-1a-baseline/` keeps the baseline text and hashes).
+- Existing behavioural expectations preserved: no test was deleted, renamed or had its
+  assertions relaxed; the 272 pre-existing lib tests still pass, plus the four main and
+  one integration tests.
+- Known intermittent PTY tests: none failed in the final runs; earlier checkpoints were
+  green on every full-suite run too. No targeted rerun was needed, and the recorded
+  launch-collision maintenance item was not investigated.
+
+## Binary size and source footprint
+
+`cargo build --release`, same command and host both sides:
+
+| Binary | Baseline `5bb511a` | L4.1a | Change |
+|---|---:|---:|---:|
+| `gevh.exe` | 2,609,664 | 2,658,304 | +48,640 (+1.86%) |
+| `bench.exe` | 1,565,184 | 1,588,736 | +23,552 (+1.50%) |
+| `inspect.exe` | 501,248 | 495,104 | −6,144 (−1.23%) |
+
+Source: 56 → 58 `.rs` files, 29,595 → 30,437 lines. `src/app.rs` 1,488 → 1,500,
+`src/app/workspace.rs` 623 (new), `src/app/workspace_tests.rs` 300 (new),
+`src/app/managed.rs` 845 → 741.
+
+## Remaining global single-session assumptions
+
+Deliberate for L4.1a and visible in one place each:
+
+1. `Workspace::install` clears the registry: one current session, no retained history.
+   `App::session_count() == 1` is asserted in the tests.
+2. `App` session accessors are parameterless — they mean "the current session". The
+   record-level accessors already take/return the record, so L4.1b can thread a
+   `SessionId` without changing the data layout.
+3. Discovery is still one throttle (`next_scan`), one error (`discovery_error`) and one
+   single-winner decision in `discover()`. Roots and `seen` sets stay on `PtyTab`.
+4. `SessionView` does not reference a session yet; every view inspects the current
+   record. Detail pins and anchors remain unqualified `DetailId`s.
+5. `SessionId` is not persisted and nothing session-scoped is written to `layout.conf`.
+
+## Deviations, limitations and open questions
+
+- **Checkpoint order.** The assignment's step 1 (identity/registry) and step 2 (source,
+  snapshot, demo, playback) were merged: the registry types cannot exist unused under
+  `cargo clippy --all-targets -D warnings`, so the records the three passive
+  construction paths need arrived with the types. Steps 3a (projection) and 3b (live
+  reader/lifecycle) were then separate commits, giving four code checkpoints.
+- **`install_snapshot` on the demo.** Installing an imported snapshot into a demo
+  workspace replaces the demo record with a static import. This preserves the old
+  `imported = Some(..)` semantics that an existing UI test depends on; it is the only
+  place where a record's source changes kind after construction, and it is test-facing.
+- **`begin_live` clones the installed snapshot** when a managed launch turns the current
+  record into a live one, so the waiting state keeps showing the workspace's import.
+  That snapshot is empty in the `--gev` path today; the clone keeps the old behaviour
+  exact if it were not.
+- **No retention, no `by_path` dedupe.** Registering a second recording replaces the
+  record and allocates a new `SessionId`; the discovery guard still prevents
+  re-registering the same path while a reader is active.
+- **`R1` map** gained a pointer paragraph; its table is otherwise unchanged because the
+  file layout did not move again.
+- Unresolved ownership questions for the next milestone: whether a finished live record
+  should retain its reader's path/native id after replacement (no record survives today,
+  so this is unobservable); how a future workspace server should expose the `active`
+  pointer; and whether `SessionId` should eventually be mirrored into `layout.conf` tab
+  entries (deferred with tab/session binding).
+### Checkpoint 5 — integrated verification and documentation
+
+Final gate at the documentation tip (code identical to checkpoint 4):
+`cargo test --all-targets` 281 lib passed / 0 failed / 10 ignored, `main` 4,
+`duration_terminal` 1; `cargo clippy --all-targets -- -D warnings` and
+`cargo fmt -- --check` clean; `cargo build --release` clean; all eight established
+`bench --dump` configurations byte-identical to `5bb511a`. Sizes: `gevh.exe` 2,658,304,
+`bench.exe` 1,588,736, `inspect.exe` 495,104.
+
+Commit sequence on `l4-1a-session-ownership`:
+
+1. `7875cf3` baseline, `SessionId`, registry and passive source ownership
+2. `8046b32` projection ownership
+3. `1d6985c` live reader and binding lifecycle ownership
+4. `3721540` caller audit and ownership tests
+5. this commit: final verification, MAP/PLAN/R1 docs and this record
+
+No merge into `main`; no L4.1b work started.

@@ -49,6 +49,13 @@ Tests (all child modules of `app`, so every test keeps private-`App` access):
 These were named "keep centralized" for this round and stay in `src/app.rs`; L4.1 will
 reconsider them.
 
+**L4.1a outcome:** the session rows below (projection construction, source selection and
+snapshot ownership, registration/replacement, and the session half of initialization and
+frame scheduling that reads it) now live on `SessionRecord`/`LiveBinding` in
+`src/app/workspace.rs`; `App` keeps delegating accessors. View-to-session binding, the
+view registry and window presentation stay in `src/app.rs` for L4.1b. See
+[the L4.1a task record](../tasks/feat-l4-1a-session-ownership-1215-1030.md).
+
 | Responsibility | Where it lives now |
 |---|---|
 | Shared session projection construction | `sync_wall`, `slot_id`, `slot_in_wall`, `refresh_view_geometry`, `slots` |
