@@ -21,29 +21,28 @@
 
 Understand it before changing anything.
 
-`MAP.md` is the repo map. Use it only when you don't know where something
-lives, and read just the relevant part. If code and map disagree, trust
-the code. When you add, move, or remove a component or connection, update
-the map in the same commit.
-
-- **Small** (clear, contained, easy to undo): do it, test it, stop here.
+- **Small** (clear, contained, easy to undo): do it, test it, commit, stop here. 
+  no need to write task file.
 - **Substantial change** (several requirements, design choices, or real
   risk): follow steps 2–4.
   - **Substantial investigation** (debug, audit, review, experiment):
   follow the user's request and work however suits it; steps 2–4 don't
   apply. Just save the original prompt, verbatim (redact secrets), and
-  your final report in `tasks/YYYY-MM-DD-<slug>.md`. Don't commit unless
+  your final report in `tasks/current/YYYY-MM-DD-<slug>.md`. Don't commit unless
   asked.
+
+MAP.md describes the repository's architecture, component responsibilities and relationships. Consult only the relevant section when you need orientation. If the map and code disagree, trust the code. Update the map only when architectural boundaries, component responsibilities or relationships change. Implementation details and local invariants belong in source comments.
+
+PLAN.md is the maintainer's roadmap, not an agent instruction document. Do not read or update it unless explicitly requested. 
 
 ## 2. Record
 
-Create `tasks/<type>-<name>-<MMDD-HHmm>.md`, or continue the file that
+Create `tasks/current/<type>-<name>-<MMDD-HHmm>.md`, or continue the file that
 already covers this request. `<type>` is usually `feat`, `fix` (changes code to solve a bug),
 `debug` (finds the cause only), `refactor`, `perf`, `test`, `docs`,
 `audit`, `evl` or `exp`. could contain multiple type depending on follow-up requests. 
 Use another short word only if none of these fits
-. `<name>` is 2–4 words saying what the task
-does, not an ID like `t1`. with:
+. `<name>` is 2–4 words saying what the task does. with:
 
 - The user's original prompt, verbatim (redact secrets), plus any
   follow-up that changes scope, requirements, or what "done" means. Add
@@ -76,7 +75,9 @@ it was verified:
   - Evidence: `cargo test auth`, 12 passed
 ```
 
-Leave unverified items unticked and say why.
+Leave unverified items unticked and say why. keep it in the current
+folder if it's partly been done or not done. and move the task file into
+`tasks/archive/` before comit when it's done.
 
 ## 5. Report
 
