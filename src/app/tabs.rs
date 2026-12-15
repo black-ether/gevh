@@ -315,6 +315,94 @@ impl App {
         }
     }
 
+    /// Give a newly registered session one Session tab unless an open Session
+    /// view already represents it. Called once from successful registration,
+    /// never from rendering, polling or duplicate registration. Appends the
+    /// tab without changing focus or any existing active tab.
+    pub(super) fn ensure_session_tab_for(&mut self, session: SessionId) {
+        if self.ws.get(session).is_none() || self.session_has_open_view(session) {
+            return;
+        }
+        let pane = self.automatic_tab_pane();
+        let slot = self.win.tab_strip(pane).map_or(0, |strip| {
+            let slots: Vec<usize> = strip
+                .tabs()
+                .iter()
+                .filter_map(|tab| match tab.kind() {
+                    TabKind::Session(_) => Some(tab.session_slot()),
+                    _ => None,
+                })
+                .collect();
+            if slots.is_empty() {
+                0
+            } else {
+                slots.iter().max().copied().unwrap_or(0) + 1
+            }
+        });
+        let view = self.allocate_session_view(session);
+        let tab_id = self.win.allocate_tab_id();
+        let tab = Tab::session(tab_id, view, slot);
+        let strip = self.win.tabs.entry(pane).or_default();
+        insert_tab_canonical(strip, tab);
+    }
+
+    /// Whether any open strip holds a Session tab whose view is bound to
+    /// `session`.
+    fn session_has_open_view(&self, session: SessionId) -> bool {
+        self.win
+            .tabs
+            .values()
+            .flat_map(|strip| strip.tabs().iter())
+            .any(|tab| match tab.kind() {
+                TabKind::Session(view) => {
+                    self.win.views.contains(view) && self.win.views.get(view).session == session
+                }
+                _ => false,
+            })
+    }
+
+    fn pane_has_session_tab(&self, pane: crate::bsp::PaneId) -> bool {
+        self.win.tab_strip(pane).is_some_and(|strip| {
+            strip
+                .tabs()
+                .iter()
+                .any(|tab| matches!(tab.kind(), TabKind::Session(_)))
+        })
+    }
+
+    /// Pane that receives an automatic Session tab: the focused Session pane,
+    /// then the last-interacted Session pane while its view is valid, then any
+    /// existing Session-containing pane in layout order, else the focused pane.
+    fn automatic_tab_pane(&self) -> crate::bsp::PaneId {
+        let focus = self.win.layout.focus();
+        if self.pane_has_session_tab(focus) {
+            return focus;
+        }
+        if let Some(view) = self
+            .win
+            .session_focus
+            .filter(|view| self.win.views.contains(*view))
+        {
+            if let Some(pane) = self.win.tabs.iter().find_map(|(&pane, strip)| {
+                (self.win.layout.contains(pane)
+                    && strip
+                        .tabs()
+                        .iter()
+                        .any(|tab| tab.kind() == TabKind::Session(view)))
+                .then_some(pane)
+            }) {
+                return pane;
+            }
+        }
+        self.win
+            .layout
+            .panes(Rect::default())
+            .into_iter()
+            .map(|pane| pane.id)
+            .find(|&pane| self.pane_has_session_tab(pane))
+            .unwrap_or(focus)
+    }
+
     pub(super) fn add_session_tab(&mut self, id: crate::bsp::PaneId) {
         self.ensure_strip(id);
         let next = self.extra_session_tabs(id).into_iter().max().unwrap_or(0) + 1;

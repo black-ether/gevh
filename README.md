@@ -251,7 +251,14 @@ recording has its own reader and is monitored concurrently. Ordinary discovery r
 valid distinct recording from every eligible terminal root, and existing real-session views and
 pins stay bound to their original sessions, while the initial demo placeholder view binds to the
 first real session. A new Session tab follows the focused Session view's binding when available,
-otherwise the default session. Selecting a recorded session in the picker makes it the active
+otherwise the default session. Each newly registered live session also gets one Session tab
+automatically: an existing demo or waiting-placeholder view is reused, otherwise one Session tab is
+appended to the focused Session pane, else the last-interacted Session pane, else any
+Session-containing pane, else the focused pane, without changing focus or active tabs. Duplicate
+registration and continued recording updates never add or recreate an automatic tab, and closing it
+closes only its view while monitoring continues. Session tabs are labelled with a short harness
+prefix and workspace session id (for example `gev1`, `gev2`); every view of one session shows the
+same label. Selecting a recorded session in the picker makes it the active
 playback target and pauses the previous transport at its position; live discovery and inspection
 never redirect playback. Each explicit managed launch owns its own waiting record and lifecycle;
 the recording of a waiting launch keeps that record's identity when it attaches. Inspecting a

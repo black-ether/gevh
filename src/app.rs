@@ -1719,6 +1719,8 @@ mod workspace;
 // every test keeps its `app::<module>` path and access to private `App` internals.
 // `test_support` holds the fixtures several of them share; it is compiled only for tests.
 #[cfg(test)]
+mod automatic_tabs_tests;
+#[cfg(test)]
 mod close_tests;
 #[cfg(test)]
 mod detached_tests;

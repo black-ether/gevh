@@ -135,8 +135,22 @@ fn interleaved_updates_reach_their_own_sessions_and_views() {
 
     let view_a = app.view().id();
     assert_eq!(app.view_session(view_a), alpha);
+    // Registration of the second session created its own automatic tab.
+    let auto_view = app
+        .win
+        .views
+        .ids()
+        .find(|&id| id != view_a)
+        .expect("the second session has an automatic view");
+    assert_eq!(app.view_session(auto_view), beta);
+    let views_before: Vec<_> = app.win.views.ids().collect();
     app.add_session_tab(0);
-    let view_b = app.win.views.ids().find(|&id| id != view_a).unwrap();
+    let view_b = app
+        .win
+        .views
+        .ids()
+        .find(|id| !views_before.contains(id))
+        .expect("a manual Session tab allocates a new view");
     assert_eq!(
         app.view_session(view_b),
         alpha,

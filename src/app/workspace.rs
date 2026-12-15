@@ -914,6 +914,15 @@ impl SessionRecord {
         }
     }
 
+    /// Compact tab label: a harness prefix of at most five characters followed
+    /// by the workspace `SessionId`, e.g. `gev1`, `codex3`, `claud4`. Derived
+    /// from existing record metadata and identity, so every view bound to this
+    /// session shows the same label and no separate allocator exists.
+    pub(crate) fn tab_label(&self) -> String {
+        let prefix: String = self.harness().chars().take(5).collect();
+        format!("{prefix}{}", self.id)
+    }
+
     /// Coarse lifecycle label for the picker.
     pub(crate) fn lifecycle_status(&self) -> &'static str {
         match &self.source {

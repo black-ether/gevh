@@ -1684,21 +1684,53 @@ fn draw_pane(
         return;
     }
     let mut x = inner.x;
-    let session_label = match inner.width {
-        0..=1 => "",
-        2..=7 => "S",
-        8..=11 => "Session",
-        _ => " Session ",
+    let session_tab_label = |view: crate::session_view::SessionViewId| -> String {
+        let session = app.win.views.get(view).session;
+        let compact = app
+            .ws
+            .get(session)
+            .map_or_else(|| format!("?{session}"), |record| record.tab_label());
+        match inner.width {
+            0..=1 => String::new(),
+            2..=7 => compact.chars().take(1).collect(),
+            8..=11 => compact,
+            _ => format!(" {compact} "),
+        }
     };
     let session_tabs = app.extra_session_tabs(id);
     let first_extra = match kind {
-        Kind::SessionTab(i) => session_tabs
-            .iter()
-            .position(|&tab| tab == i)
-            .filter(|&position| {
-                (position + 1).saturating_mul(5) > usize::from(inner.width.saturating_sub(13))
-            })
-            .unwrap_or_default(),
+        Kind::SessionTab(i) => {
+            let tabs = session_tabs;
+            let position = tabs.iter().position(|&tab| tab == i).unwrap_or(0);
+            let width = |slot: usize| -> usize {
+                app.win
+                    .tab_strip(id)
+                    .into_iter()
+                    .flat_map(|strip| strip.tabs().iter())
+                    .find_map(|tab| match tab.kind() {
+                        TabKind::Session(view) if tab.session_slot() == slot => {
+                            Some(UnicodeWidthStr::width(session_tab_label(view).as_str()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            };
+            // Keep the active extra tab visible by skipping leading extras that
+            // do not fit beside it; the slot-0 Session tab and fixed controls
+            // keep their old allowance.
+            let available = usize::from(inner.width.saturating_sub(13));
+            let mut total = 0usize;
+            let mut first = position;
+            for p in (0..=position).rev() {
+                let w = width(tabs[p]);
+                if total + w > available && p != position {
+                    break;
+                }
+                total += w;
+                first = p;
+            }
+            first
+        }
         _ => 0,
     };
     enum Entry {
@@ -1745,14 +1777,15 @@ fn draw_pane(
             Entry::Tab(tab) => {
                 let tab_kind = tab.legacy_kind();
                 let label = match tab.kind() {
-                    TabKind::Session(_) if tab.session_slot() == 0 => session_label.to_owned(),
-                    TabKind::Session(_) => {
-                        let position = extra_position;
-                        extra_position += 1;
-                        if position < first_extra {
-                            continue;
+                    TabKind::Session(view) => {
+                        if tab.session_slot() > 0 {
+                            let position = extra_position;
+                            extra_position += 1;
+                            if position < first_extra {
+                                continue;
+                            }
                         }
-                        format!(" S{} ", tab.session_slot() + 1)
+                        session_tab_label(view)
                     }
                     TabKind::Detail => " D ".to_owned(),
                     TabKind::Answer => " Feedback ".to_owned(),

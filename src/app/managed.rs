@@ -5,9 +5,10 @@
 //! and lifecycles, and registration attaches to the waiting launch owned by the
 //! recording's shell without changing its identity. Discovery delegates to
 //! `Workspace`'s per-root scan and register-all policy, and `register` hands
-//! each candidate to `Workspace::register_live` before binding retired
-//! placeholder views. Polling runs every live reader and discovery runs
-//! independently of the default inspection session and its snapshots.
+//! each candidate to `Workspace::register_live`, binds retired placeholder
+//! views and ensures one automatic Session tab. Polling runs every live reader
+//! and discovery runs independently of the default inspection session and its
+//! snapshots.
 
 use super::workspace::RegisterOutcome;
 use super::{pane, App, ShellId};
@@ -117,6 +118,9 @@ impl App {
                 // stay put, and their Detail pins survive.
                 self.adopt_placeholders(&placeholders, id);
                 self.sync_session(id);
+                // Successful registration gives the session one tab unless a
+                // rebound or existing view already represents it.
+                self.ensure_session_tab_for(id);
                 RegisterOutcome::Registered { id, placeholders }
             }
             other => other,

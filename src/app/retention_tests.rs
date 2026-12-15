@@ -127,10 +127,31 @@ fn sequential_recordings_remain_independently_inspectable() {
         "the fixtures have distinct histories"
     );
 
-    // A second Session tab reuses the focused Session view's binding; the
-    // retained second session is inspected by binding a view explicitly.
+    // Registration of the second session created its automatic Session tab,
+    // while the demo placeholder view kept the first session's binding.
+    let auto_view = app
+        .win
+        .views
+        .ids()
+        .find(|&id| id != demo_view)
+        .expect("the second session has an automatic view");
+    assert_eq!(app.view_session(auto_view), second);
+    assert_eq!(
+        app.win.views.get(auto_view).slots,
+        second_ids.len(),
+        "the automatic view uses the second projection length"
+    );
+
+    // A manually opened Session tab still reuses the focused Session view's
+    // binding; the retained second session is also inspected explicitly.
+    let views_before: Vec<_> = app.win.views.ids().collect();
     app.add_session_tab(0);
-    let second_view = app.win.views.ids().find(|&id| id != demo_view).unwrap();
+    let second_view = app
+        .win
+        .views
+        .ids()
+        .find(|id| !views_before.contains(id))
+        .expect("a manual Session tab allocates a new view");
     assert_eq!(app.view_session(second_view), first);
     assert_eq!(
         app.win.views.get(demo_view).slots,
