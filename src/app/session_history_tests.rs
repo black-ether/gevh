@@ -1,0 +1,429 @@
+//! L4.3a follow-up: active/history session lists, empty final automatic tab
+//! presentation and manual historical inspection.
+
+use super::workspace::{Lifecycle, LiveBinding, RecordedSession, StaticSession};
+use super::*;
+use crate::bsp::{Dir, PaneId};
+use crate::pty::PtyTab;
+use crate::session::playback::Playback;
+use crate::session::Session as Snapshot;
+use portable_pty::CommandBuilder;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !ready(app) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "condition timed out"
+        );
+        std::thread::sleep(Duration::from_millis(16));
+        app.tick();
+    }
+}
+
+fn root_dir() -> PathBuf {
+    crate::pty::launch_root().unwrap()
+}
+
+fn recording(root: &Path, name: &str, extra: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.jsonl");
+    std::fs::write(
+        &path,
+        format!("{{\"kind\":\"session_start\",\"session_id\":\"{name}\"}}\n{extra}"),
+    )
+    .unwrap();
+    path
+}
+
+fn append(path: &Path, text: &str) {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+fn turn_line(turn: u64) -> String {
+    format!(
+        "{{\"kind\":\"turn_start\",\"question\":\"q{turn}\",\"target\":{{\"breadcrumb\":\"\",\"kind\":\"document\",\"ranges\":[]}},\"ts\":\"2026-12-15T00:00:0{turn}.000Z\",\"turn_id\":{turn}}}\n"
+    )
+}
+
+fn rooted_shell(app: &mut App) -> (ShellId, PathBuf) {
+    let pane = app.win.layout.focus();
+    let mut cmd = CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
+    cmd.env_remove("GEV_AI_LOG_DIR");
+    cmd.env("GEV_CONFIG_DIR", crate::pty::launch_root().unwrap());
+    let root = crate::pty::pane_environment(&mut cmd).unwrap().unwrap();
+    let mut tab = PtyTab::spawn_command(80, 24, Path::new("shell"), cmd).unwrap();
+    tab.recording_root = Some(root.clone());
+    let id = app.insert_shell(tab, pane);
+    app.set_kind_in(pane, pane::Kind::Shell(id));
+    (id, root)
+}
+
+fn session_tabs(app: &App, pane: PaneId) -> Vec<(TabId, SessionViewId, usize)> {
+    app.win
+        .tab_strip(pane)
+        .into_iter()
+        .flat_map(|strip| strip.tabs().iter())
+        .filter_map(|tab| match tab.kind() {
+            TabKind::Session(view) => Some((tab.id(), view, tab.session_slot())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn newest_id(app: &App) -> SessionId {
+    app.ws.session_entries().last().unwrap().id
+}
+
+fn ended(app: &App, session: SessionId) -> bool {
+    app.ws.get(session).is_some_and(|record| {
+        record
+            .live()
+            .is_some_and(|live| live.state == Lifecycle::Ended && live.reader.is_none())
+    })
+}
+
+fn frame_text(app: &mut App, width: u16) -> String {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..24)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn menu_frame(app: &mut App, width: u16) -> String {
+    let pane = app.win.layout.focus();
+    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+    terminal.backend().to_string()
+}
+
+fn live_source(shell: u64, state: Lifecycle) -> SessionSource {
+    let mut binding = LiveBinding::waiting(ShellId(shell), "gev");
+    binding.state = state;
+    binding.installed = Some(Snapshot::default());
+    SessionSource::Live(binding)
+}
+
+fn ids(entries: &[super::workspace::SessionEntry]) -> Vec<SessionId> {
+    entries.iter().map(|entry| entry.id).collect()
+}
+
+fn sole_session_pane(app: &mut App) -> PaneId {
+    let pane = app.win.layout.focus();
+    for kind in [pane::Kind::Answer, pane::Kind::System, pane::Kind::Detail] {
+        app.set_kind_in(pane, kind);
+        app.close_focused_tab();
+    }
+    assert_eq!(session_tabs(app, pane).len(), 1);
+    pane
+}
+
+#[test]
+fn active_and_history_lists_separate_sessions_and_imported_recordings() {
+    let mut app = App::new();
+    let demo = app.ws.default_id();
+    let waiting = app.ws.insert_synthetic(live_source(1, Lifecycle::Waiting));
+    let following = app
+        .ws
+        .insert_synthetic(live_source(2, Lifecycle::Following));
+    let draining = app.ws.insert_synthetic(live_source(3, Lifecycle::Draining));
+    let ended = app.ws.insert_synthetic(live_source(4, Lifecycle::Ended));
+    let disconnected = app
+        .ws
+        .insert_synthetic(live_source(5, Lifecycle::Disconnected));
+    let static_id = app
+        .ws
+        .insert_synthetic(SessionSource::Static(StaticSession {
+            snapshot: crate::session::import(
+                "gev",
+                Path::new("tests/fixtures/gev/need/events.jsonl"),
+            )
+            .unwrap(),
+        }));
+    let (playback, snapshot) =
+        Playback::load("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let recorded = app
+        .ws
+        .insert_synthetic(SessionSource::Recorded(RecordedSession {
+            playback,
+            installed: Some(snapshot),
+        }));
+
+    assert_eq!(
+        ids(&app.active_session_entries()),
+        [waiting, following, draining],
+        "active sessions are waiting/following/draining live records"
+    );
+    assert_eq!(
+        ids(&app.history_session_entries()),
+        [ended, disconnected, static_id, recorded],
+        "history includes completed, disconnected and imported/recorded sessions"
+    );
+    assert!(app
+        .ws
+        .session_entries()
+        .iter()
+        .any(|entry| entry.id == demo && entry.harness == "demo"));
+    assert!(app.active_session_entries().iter().all(|e| e.id != demo));
+    assert!(app.history_session_entries().iter().all(|e| e.id != demo));
+
+    let tab_menu = menu_frame(&mut app, 110);
+    assert!(tab_menu.contains("s Sessions (3)"), "{tab_menu}");
+    assert!(tab_menu.contains("h History (4)"), "{tab_menu}");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), 10);
+    assert!(app.session_menu.is_some_and(|menu| !menu.history));
+    assert_eq!(
+        ids(&app.session_menu_entries()),
+        [waiting, following, draining]
+    );
+    let active_frame = {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        terminal.backend().to_string()
+    };
+    assert!(
+        active_frame.contains(&format!("#{following} gev")),
+        "{active_frame}"
+    );
+    assert!(active_frame.contains("following"), "{active_frame}");
+    assert!(active_frame.contains("draining"), "{active_frame}");
+    assert!(
+        !active_frame.contains(&format!("#{ended} gev")),
+        "{active_frame}"
+    );
+    assert!(
+        !active_frame.contains(&format!("#{static_id} gev")),
+        "{active_frame}"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 10);
+    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 10);
+    assert!(app.session_menu.is_some_and(|menu| menu.history));
+    assert_eq!(
+        ids(&app.session_menu_entries()),
+        [ended, disconnected, static_id, recorded]
+    );
+    let history_frame = {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        terminal.backend().to_string()
+    };
+    assert!(
+        history_frame.contains(&format!("#{ended} gev")),
+        "{history_frame}"
+    );
+    assert!(history_frame.contains("ended"), "{history_frame}");
+    assert!(
+        history_frame.contains(&format!("#{static_id} gev")),
+        "{history_frame}"
+    );
+    assert!(history_frame.contains("loaded"), "{history_frame}");
+    assert!(
+        history_frame.contains(&format!("#{recorded} codex")),
+        "{history_frame}"
+    );
+    assert!(
+        !history_frame.contains(&format!("#{following} gev")),
+        "{history_frame}"
+    );
+}
+
+#[test]
+fn final_automatic_tab_becomes_empty_and_next_discovered_session_adopts_it() {
+    let mut app = App::new();
+    let pane = sole_session_pane(&mut app);
+    let shell_pane = app.win.layout.split(pane, Dir::Horizontal, 0.5).unwrap();
+    app.win.tabs.insert(shell_pane, TabStrip::new());
+    app.win.layout.set_focus(shell_pane);
+    let (shell, root) = rooted_shell(&mut app);
+    app.win.layout.set_focus(pane);
+
+    let first_path = recording(&root, "first", "");
+    app.register(shell, "gev", first_path.clone());
+    let first = newest_id(&app);
+    until(&mut app, |app| {
+        app.ws
+            .get(first)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some("first"))
+    });
+    let (tab, view, _) = session_tabs(&app, pane)[0];
+    assert_eq!(app.view_session_binding(view), Some(first));
+    assert!(app.win.views.get(view).automatic);
+
+    append(&first_path, "{\"kind\":\"session_end\"}\n");
+    until(&mut app, |app| {
+        ended(app, first) && app.win.views.get(view).session.is_none()
+    });
+    assert_eq!(
+        session_tabs(&app, pane),
+        vec![(tab, view, 0)],
+        "the final automatic tab stays as the empty presentation"
+    );
+    assert_eq!(app.win.views.get(view).session, None);
+    assert!(app.win.views.get(view).automatic);
+    assert_eq!(app.session_count(), 1, "no synthetic record is created");
+    assert!(app.ws.get(first).is_some());
+    assert_eq!(app.ws.get(first).unwrap().lifecycle_status(), "ended");
+    assert!(app.active_session_entries().is_empty());
+    assert_eq!(ids(&app.history_session_entries()), [first]);
+    let empty = frame_text(&mut app, 100);
+    assert!(empty.contains("No active sessions"), "{empty}");
+    assert!(!empty.contains("Session unavailable"), "{empty}");
+    assert!(
+        !empty.contains(&app.ws.get(first).unwrap().tab_label()),
+        "{empty}"
+    );
+    assert_eq!(app.win.layout.focus(), pane);
+
+    // The next discovered live session adopts the empty presentation.
+    let second_path = recording(&root, "second", "");
+    until(&mut app, |app| {
+        app.active_session_entries().iter().any(|entry| {
+            app.ws
+                .get(entry.id)
+                .and_then(|record| record.snapshot())
+                .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some("second"))
+        })
+    });
+    let second = app
+        .active_session_entries()
+        .iter()
+        .find(|entry| entry.id != first)
+        .unwrap()
+        .id;
+    assert_eq!(
+        session_tabs(&app, pane),
+        vec![(tab, view, 0)],
+        "the empty tab is adopted without a redundant tab"
+    );
+    assert_eq!(app.view_session_binding(view), Some(second));
+    assert!(app.win.views.get(view).automatic);
+    assert_eq!(
+        app.win.layout.focus(),
+        pane,
+        "discovery does not steal focus"
+    );
+    assert_eq!(ids(&app.active_session_entries()), [second]);
+    assert_eq!(ids(&app.history_session_entries()), [first]);
+    assert_eq!(app.session_count(), 2);
+    let active = frame_text(&mut app, 100);
+    assert!(!active.contains("No active sessions"), "{active}");
+    assert!(
+        active.contains(&app.ws.get(second).unwrap().tab_label()),
+        "{active}"
+    );
+
+    append(&second_path, &turn_line(1));
+    until(&mut app, |app| {
+        app.ws
+            .get(second)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 1)
+    });
+    assert_eq!(session_tabs(&app, pane), vec![(tab, view, 0)]);
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn manual_historical_inspection_survives_empty_presentation_and_new_sessions() {
+    let root = root_dir();
+    let first_path = recording(
+        &root,
+        "first",
+        &format!("{}{{\"kind\":\"session_end\"}}\n", turn_line(1)),
+    );
+    let mut app = App::new();
+    let pane = sole_session_pane(&mut app);
+    app.register(ShellId(0), "gev", first_path);
+    let first = newest_id(&app);
+    let (_, view, _) = session_tabs(&app, pane)[0];
+    until(&mut app, |app| {
+        ended(app, first) && app.win.views.get(view).session.is_none()
+    });
+    assert!(frame_text(&mut app, 100).contains("No active sessions"));
+
+    // Bind the empty presentation to the completed historical record through
+    // the History menu; it becomes a manual historical view.
+    assert_eq!(ids(&app.history_session_entries()), [first]);
+    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+    app.open_history_menu();
+    app.session_menu = Some(SessionMenu {
+        selected: 0,
+        history: true,
+    });
+    app.choose_session(0, false);
+    assert_eq!(app.view_session(view), first);
+    assert!(!app.win.views.get(view).automatic);
+    assert_eq!(app.win.views.get(view).session, Some(first));
+    assert_eq!(
+        app.ws.get(first).unwrap().snapshot().unwrap().turns.len(),
+        1
+    );
+    {
+        let historical = app.win.views.get_mut(view);
+        historical.in_context = true;
+        historical.size = Size::Large;
+        historical.scroll = 3;
+    }
+    let historical_frame = frame_text(&mut app, 100);
+    assert!(!historical_frame.contains("No active sessions"));
+    assert!(historical_frame.contains(&app.ws.get(first).unwrap().tab_label()));
+
+    // A later session creates its own automatic tab and leaves the manual
+    // historical view and its presentation untouched.
+    let second_path = recording(&root, "second", "");
+    app.register(ShellId(1), "gev", second_path);
+    let second = app
+        .active_session_entries()
+        .iter()
+        .find(|entry| entry.id != first)
+        .unwrap()
+        .id;
+    assert_eq!(session_tabs(&app, pane).len(), 2);
+    assert_eq!(app.view_session(view), first);
+    assert!(!app.win.views.get(view).automatic);
+    assert!(app.win.views.get(view).in_context);
+    assert_eq!(app.win.views.get(view).size, Size::Large);
+    assert_eq!(app.win.views.get(view).scroll, 3);
+    let automatic = session_tabs(&app, pane)
+        .into_iter()
+        .find(|&(_, candidate, _)| candidate != view)
+        .unwrap()
+        .1;
+    assert_eq!(app.view_session_binding(automatic), Some(second));
+    assert!(app.win.views.get(automatic).automatic);
+
+    // Explicit removal keeps manual views bound to the removed identity; the
+    // active manual view remains the pane's Session view.
+    assert!(app.remove_session_record(first));
+    assert_eq!(app.win.views.get(view).session, Some(first));
+    assert!(app.ws.get(first).is_none());
+    assert_eq!(app.pane_session_view(pane), Some(view));
+    assert_eq!(app.view_session_binding(automatic), Some(second));
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}

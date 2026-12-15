@@ -117,6 +117,7 @@ impl App {
                 // the first real session. Views bound to retained real sessions
                 // stay put, and their Detail pins survive.
                 self.adopt_placeholders(&placeholders, id);
+                self.adopt_empty_session_views(id);
                 self.sync_session(id);
                 // Successful registration gives the session one tab unless a
                 // rebound or existing view already represents it.
@@ -522,7 +523,10 @@ mod tests {
         // The automatic demo-adopted tab closed at completion; a manual view
         // keeps inspecting the retained history.
         app.add_session_tab(0);
-        assert_eq!(app.win.views.get(app.view().id()).session, first_session);
+        assert_eq!(
+            app.win.views.get(app.view().id()).session,
+            Some(first_session)
+        );
 
         // Inspection positions qualified to the retained first session.
         let retained = crate::app::DetailTarget::new(
@@ -549,7 +553,10 @@ mod tests {
         app.register(shell, "gev", second);
 
         assert_eq!(app.session_count(), 2, "both recordings are retained");
-        assert_eq!(app.win.views.get(app.view().id()).session, first_session);
+        assert_eq!(
+            app.win.views.get(app.view().id()).session,
+            Some(first_session)
+        );
         let view = app.view();
         assert!(view.in_context, "a new session changed the display mode");
         assert_eq!(

@@ -542,11 +542,46 @@ impl Workspace {
         self.live_reader_count() > 0
     }
 
-    /// Registered sessions in creation order, for the session picker.
+    /// Registered sessions in creation order, for the session picker and
+    /// identity lookups in tests.
+    #[cfg(test)]
     pub(crate) fn session_entries(&self) -> Vec<SessionEntry> {
         self.sessions
             .records
             .values()
+            .map(|record| SessionEntry {
+                id: record.id,
+                harness: record.harness(),
+                status: record.lifecycle_status(),
+                default: self.default_session == Some(record.id),
+            })
+            .collect()
+    }
+
+    /// Active sessions for the tab menu's `Sessions` list: live records that
+    /// are waiting, following or draining, in creation order.
+    pub(crate) fn active_session_entries(&self) -> Vec<SessionEntry> {
+        self.sessions
+            .records
+            .values()
+            .filter(|record| record.is_active_session())
+            .map(|record| SessionEntry {
+                id: record.id,
+                harness: record.harness(),
+                status: record.lifecycle_status(),
+                default: self.default_session == Some(record.id),
+            })
+            .collect()
+    }
+
+    /// Retained inactive sessions for the tab menu's `History` list: completed
+    /// or disconnected live sessions and imported/recorded sessions, in
+    /// creation order.
+    pub(crate) fn history_session_entries(&self) -> Vec<SessionEntry> {
+        self.sessions
+            .records
+            .values()
+            .filter(|record| record.is_history_session())
             .map(|record| SessionEntry {
                 id: record.id,
                 harness: record.harness(),
@@ -948,6 +983,31 @@ impl SessionRecord {
                 Lifecycle::Ended => "ended",
                 Lifecycle::Disconnected => "disconnected",
             },
+        }
+    }
+
+    /// Whether this record belongs to the picker's active list: a live session
+    /// that is waiting, following or draining. Demo and historical records are
+    /// not active.
+    pub(crate) fn is_active_session(&self) -> bool {
+        self.live().is_some_and(|live| {
+            matches!(
+                live.state,
+                Lifecycle::Waiting | Lifecycle::Following | Lifecycle::Draining
+            )
+        })
+    }
+
+    /// Whether this record belongs to the picker's retained history: completed
+    /// or disconnected live sessions and imported/recorded sessions. The
+    /// synthetic demo placeholder is in neither list.
+    pub(crate) fn is_history_session(&self) -> bool {
+        match &self.source {
+            SessionSource::Demo(_) => false,
+            SessionSource::Static(_) | SessionSource::Recorded(_) => true,
+            SessionSource::Live(live) => {
+                matches!(live.state, Lifecycle::Ended | Lifecycle::Disconnected)
+            }
         }
     }
 

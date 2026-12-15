@@ -247,7 +247,7 @@ impl App {
                 return;
             }
             if self.session_menu.is_some() {
-                let count = self.session_entries().len();
+                let count = self.session_menu_entries().len();
                 let selected = self.session_menu.as_ref().map_or(0, |menu| menu.selected);
                 match key.code {
                     KeyCode::Esc | KeyCode::Left => self.session_menu = None,
@@ -265,6 +265,8 @@ impl App {
                     KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
                         self.choose_session(selected, true);
                     }
+                    KeyCode::Char('s') if key.modifiers.is_empty() => self.open_session_menu(),
+                    KeyCode::Char('h') if key.modifiers.is_empty() => self.open_history_menu(),
                     _ => {}
                 }
                 return;
@@ -295,6 +297,7 @@ impl App {
                 KeyCode::Char('d') if key.modifiers.is_empty() => self.detach_from_tab_menu(),
                 KeyCode::Char('t') if key.modifiers.is_empty() => self.open_detached_menu(),
                 KeyCode::Char('s') if key.modifiers.is_empty() => self.open_session_menu(),
+                KeyCode::Char('h') if key.modifiers.is_empty() => self.open_history_menu(),
                 KeyCode::Char(number @ '1'..='5') if key.modifiers.is_empty() => {
                     self.choose_tab_type((number as u8 - b'1') as usize);
                 }

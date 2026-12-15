@@ -1,17 +1,32 @@
-//! Minimal session picker in the existing tab menu.
+//! Session picker in the existing tab menu.
 //!
-//! Registered sessions are enumerated by identity, harness and lifecycle
-//! status. Choosing one binds a Session tab (its view) to that session without
-//! changing the default inspection target or active monitoring; `x` explicitly
-//! removes a retained record without touching terminals or resolving references
-//! to another session.
+//! Active live sessions and retained historical sessions are separate lists
+//! (`s Sessions`, `h History`). Choosing one binds a Session tab (its view) to
+//! that session without changing the default inspection target or active
+//! monitoring; `x` explicitly removes a retained record without touching
+//! terminals or resolving references to another session.
 
 use super::workspace::SessionEntry;
 use super::*;
 
 impl App {
-    pub(crate) fn session_entries(&self) -> Vec<SessionEntry> {
-        self.ws.session_entries()
+    /// Active sessions for the tab menu's `Sessions` list.
+    pub(crate) fn active_session_entries(&self) -> Vec<SessionEntry> {
+        self.ws.active_session_entries()
+    }
+
+    /// Retained inactive sessions for the tab menu's `History` list.
+    pub(crate) fn history_session_entries(&self) -> Vec<SessionEntry> {
+        self.ws.history_session_entries()
+    }
+
+    /// Entries of the session menu currently open (active or historical).
+    pub(crate) fn session_menu_entries(&self) -> Vec<SessionEntry> {
+        if self.session_menu.as_ref().is_some_and(|menu| menu.history) {
+            self.history_session_entries()
+        } else {
+            self.active_session_entries()
+        }
     }
 
     pub(super) fn open_session_menu(&mut self) {
@@ -22,10 +37,28 @@ impl App {
         }
     }
 
+    pub(super) fn open_history_menu(&mut self) {
+        if self.tab_menu.is_some() {
+            self.shell_menu = None;
+            self.detached_menu = None;
+            self.session_menu = Some(SessionMenu {
+                selected: 0,
+                history: true,
+            });
+        }
+    }
+
     /// Bind the selected session to the tab menu's Session view, or remove the
-    /// selected record when `remove` is true.
+    /// selected record when `remove` is true. The index addresses whichever
+    /// list (active sessions or retained history) is open.
     pub(super) fn choose_session(&mut self, index: usize, remove: bool) {
-        let session = self.session_entries().get(index).map(|entry| entry.id);
+        let history = self.session_menu.as_ref().is_some_and(|menu| menu.history);
+        let entries = if history {
+            self.history_session_entries()
+        } else {
+            self.active_session_entries()
+        };
+        let session = entries.get(index).map(|entry| entry.id);
         let pane = self.tab_menu.map(|(pane, _)| pane);
         let tab = self.tab_menu_tab.take();
         self.tab_menu = None;
@@ -73,12 +106,12 @@ impl App {
         if self.ws.get(session).is_none() {
             return false;
         }
-        if self.win.views.get(view_id).session == session {
+        if self.win.views.get(view_id).session == Some(session) {
             return true;
         }
         let follow = self.win.views.get(view_id).follow;
         let view = self.win.views.get_mut(view_id);
-        view.session = session;
+        view.session = Some(session);
         view.automatic = false;
         view.reset_for_replacement(follow);
         self.sync_session(session);

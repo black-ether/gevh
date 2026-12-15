@@ -97,15 +97,25 @@ fn add_recorded(app: &mut App, adapter: &str, path: &Path) -> SessionId {
 }
 
 fn pick(app: &mut App, pane: crate::bsp::PaneId, session: SessionId) {
-    let index = app
-        .ws
-        .session_entries()
+    let active = app
+        .active_session_entries()
         .iter()
-        .position(|entry| entry.id == session)
-        .expect("the session is listed");
+        .position(|entry| entry.id == session);
+    let (history, index) = match active {
+        Some(index) => (false, index),
+        None => (
+            true,
+            app.history_session_entries()
+                .iter()
+                .position(|entry| entry.id == session)
+                .expect("the session is listed"),
+        ),
+    };
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    app.open_session_menu();
-    app.session_menu = Some(SessionMenu { selected: index });
+    app.session_menu = Some(SessionMenu {
+        selected: index,
+        history,
+    });
     app.choose_session(index, false);
     assert!(app.tab_menu.is_none() && app.session_menu.is_none());
 }
@@ -185,7 +195,7 @@ fn default_replacement_prefers_active_live_over_retained_history() {
     // Views referring to the removed default stay unavailable.
     let old_view = app.win.views.allocate(original);
     assert!(app.remove_session_record(original));
-    assert_eq!(app.win.views.get(old_view).session, original);
+    assert_eq!(app.win.views.get(old_view).session, Some(original));
     assert!(app.view_record(old_view).is_none());
     assert_eq!(
         app.ws.default_session_id(),

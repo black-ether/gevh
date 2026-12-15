@@ -364,7 +364,7 @@ impl App {
                 .session_menu
                 .filter(|(area, _)| area.contains(point))
             {
-                let count = self.session_entries().len();
+                let count = self.session_menu_entries().len();
                 match m.kind {
                     MouseEventKind::ScrollUp => {
                         if let Some(menu) = &mut self.session_menu {
@@ -455,6 +455,8 @@ impl App {
                         self.open_detached_menu();
                     } else if row == types + 3 {
                         self.open_session_menu();
+                    } else if row == types + 4 {
+                        self.open_history_menu();
                     }
                 }
                 return;

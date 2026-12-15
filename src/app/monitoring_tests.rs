@@ -604,7 +604,7 @@ fn ordinary_discovery_keeps_unrelated_waiting_launch_record() {
     app.sync_session(waiting);
     assert_eq!(
         app.view().session,
-        waiting,
+        Some(waiting),
         "the initial view adopts the waiting launch"
     );
     let (_, root) = spawn_rooted_shell(&mut app);
@@ -621,7 +621,7 @@ fn ordinary_discovery_keeps_unrelated_waiting_launch_record() {
     assert_eq!(still_waiting.live().unwrap().shell, waiting_shell);
     assert_eq!(
         app.view().session,
-        waiting,
+        Some(waiting),
         "the existing binding is not stolen"
     );
     assert_eq!(

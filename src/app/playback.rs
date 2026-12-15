@@ -43,7 +43,7 @@ impl App {
             self.clear_text_selection();
             // Restarting the recording drops only the views bound to that session.
             for id in self.win.views.ids().collect::<Vec<_>>() {
-                if self.win.views.get(id).session == session {
+                if self.win.views.get(id).session == Some(session) {
                     self.win.views.get_mut(id).reset_for_replacement(false);
                 }
             }
@@ -78,7 +78,7 @@ impl App {
             .win
             .views
             .ids()
-            .filter(|&id| self.win.views.get(id).session == session)
+            .filter(|&id| self.win.views.get(id).session == Some(session))
             .map(|id| (id, self.win.views.get(id).sel))
             .collect();
         self.ws
@@ -142,7 +142,7 @@ impl App {
         self.hits.file_links.clear();
         self.hits.text_areas.clear();
         for id in self.win.views.ids().collect::<Vec<_>>() {
-            if self.win.views.get(id).session == session {
+            if self.win.views.get(id).session == Some(session) {
                 self.refresh_view_geometry(id);
             }
         }

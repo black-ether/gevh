@@ -399,6 +399,10 @@ impl App {
             return false;
         }
         let session = self.win.views.get(view).session;
+        let session = match session {
+            Some(session) => session,
+            None => return false,
+        };
         self.ws
             .get(session)
             .and_then(SessionRecord::live)
@@ -419,12 +423,30 @@ impl App {
             .is_some_and(|active| active.id() == tab_id);
         if active {
             let kind = tab.legacy_kind();
-            let Some(fallback) = self.open_tabs(pane).find(|&candidate| candidate != kind) else {
-                return false;
-            };
-            self.set_kind_in(pane, fallback);
+            let fallback = self.open_tabs(pane).find(|&candidate| candidate != kind);
+            if let Some(fallback) = fallback {
+                self.set_kind_in(pane, fallback);
+            } else {
+                // No fallback tab exists: keep the final automatic Session tab
+                // as an empty Session presentation instead of a stale record.
+                let TabKind::Session(view) = tab.kind() else {
+                    return false;
+                };
+                self.clear_session_view_binding(view);
+                return true;
+            }
         }
         self.remove_tab(pane, tab_id).is_some()
+    }
+
+    /// Replace a view's session binding with the empty Session presentation.
+    /// Presentation preferences stay; inspected position and geometry reset.
+    fn clear_session_view_binding(&mut self, view_id: SessionViewId) {
+        let view = self.win.views.get_mut(view_id);
+        let follow = view.follow;
+        view.session = None;
+        view.reset_for_replacement(follow);
+        self.context_drag = None;
     }
 
     /// Whether any open strip holds a Session tab whose view is bound to
@@ -436,7 +458,8 @@ impl App {
             .flat_map(|strip| strip.tabs().iter())
             .any(|tab| match tab.kind() {
                 TabKind::Session(view) => {
-                    self.win.views.contains(view) && self.win.views.get(view).session == session
+                    self.win.views.contains(view)
+                        && self.win.views.get(view).session == Some(session)
                 }
                 _ => false,
             })

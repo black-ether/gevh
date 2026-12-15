@@ -247,8 +247,8 @@ fn session_tab_labels_use_harness_prefix_and_session_id_for_every_view() {
     app.add_session_tab(pane);
     let tabs = session_tabs(&app, pane);
     assert_eq!(tabs.len(), 2);
-    assert_eq!(app.win.views.get(tabs[0].1).session, first_id);
-    assert_eq!(app.win.views.get(tabs[1].1).session, first_id);
+    assert_eq!(app.win.views.get(tabs[0].1).session, Some(first_id));
+    assert_eq!(app.win.views.get(tabs[1].1).session, Some(first_id));
     let rendered = frame_text(&mut app, 100);
     assert_eq!(
         rendered.matches(&label).count(),
@@ -559,7 +559,7 @@ fn closed_automatic_tab_is_not_recreated_by_updates_or_duplicate_registration() 
         .into_iter()
         .find_map(|(_, view, slot)| (slot > 0).then_some(view))
         .expect("the second registration created an automatic tab");
-    assert_eq!(app.win.views.get(auto_view).session, second_id);
+    assert_eq!(app.win.views.get(auto_view).session, Some(second_id));
 
     app.set_kind_in(pane, pane::Kind::SessionTab(1));
     app.close_focused_tab();
@@ -612,8 +612,8 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
     let first_view = tabs[0].1;
     let manual_view = tabs[1].1;
     assert_ne!(first_view, manual_view);
-    assert_eq!(app.win.views.get(first_view).session, first_id);
-    assert_eq!(app.win.views.get(manual_view).session, first_id);
+    assert_eq!(app.win.views.get(first_view).session, Some(first_id));
+    assert_eq!(app.win.views.get(manual_view).session, Some(first_id));
     app.win.views.get_mut(first_view).in_context = true;
     app.win.views.get_mut(manual_view).size = Size::Large;
 
@@ -628,8 +628,7 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
     let second_id = newest_id(&app);
     assert_eq!(session_tabs(&app, pane).len(), 3);
     let index = app
-        .ws
-        .session_entries()
+        .active_session_entries()
         .iter()
         .position(|entry| entry.id == second_id)
         .unwrap();
@@ -637,7 +636,10 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
     assert_eq!(app.kind_in(pane), pane::Kind::SessionTab(1));
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     app.open_session_menu();
-    app.session_menu = Some(SessionMenu { selected: index });
+    app.session_menu = Some(SessionMenu {
+        selected: index,
+        history: false,
+    });
     app.choose_session(index, false);
     assert_eq!(app.view_session(manual_view), second_id);
     assert_eq!(app.view_session(first_view), first_id);
@@ -652,7 +654,7 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
         .into_iter()
         .find_map(|(_, view, slot)| (slot == 2).then_some(view))
         .unwrap();
-    assert_eq!(app.win.views.get(auto_view).session, second_id);
+    assert_eq!(app.win.views.get(auto_view).session, Some(second_id));
     let second_label = app.ws.get(second_id).unwrap().tab_label();
     let rendered = frame_text(&mut app, 100);
     assert_eq!(rendered.matches(&second_label).count(), 2, "{rendered}");

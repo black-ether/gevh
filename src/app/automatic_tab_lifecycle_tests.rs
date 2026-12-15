@@ -529,14 +529,16 @@ fn completed_history_picker_pin_and_session_ids_survive() {
 
     // The session picker binds a manual view to the retained history.
     let index = app
-        .ws
-        .session_entries()
+        .history_session_entries()
         .iter()
         .position(|entry| entry.id == first)
         .unwrap();
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    app.open_session_menu();
-    app.session_menu = Some(SessionMenu { selected: index });
+    app.open_history_menu();
+    app.session_menu = Some(SessionMenu {
+        selected: index,
+        history: true,
+    });
     app.choose_session(index, false);
     let picked = app
         .pane_session_view(pane)

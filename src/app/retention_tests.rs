@@ -627,28 +627,40 @@ fn session_picker_lists_identity_harness_status_and_binds_and_removes() {
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
     let menu = terminal.backend().to_string();
-    assert!(menu.contains("s Sessions (2)"), "{menu}");
+    assert!(menu.contains("s Sessions (1)"), "{menu}");
+    assert!(menu.contains("h History (1)"), "{menu}");
+
+    // Active sessions only in `s Sessions`.
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), 10);
     assert!(app.session_menu.is_some());
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
     let list = terminal.backend().to_string();
-    assert!(list.contains(&format!("#{first} gev")), "{list}");
     assert!(list.contains(&format!("#{second} gev")), "{list}");
-    assert!(list.contains("ended"), "{list}");
     assert!(list.contains("following"), "{list}");
-    assert!(list.contains("default"), "{list}");
-
-    // Select the second session and bind this Session tab to it.
-    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10);
+    assert!(!list.contains(&format!("#{first} gev")), "{list}");
+    assert!(!list.contains("ended"), "{list}");
+    // Select the active second session and bind this Session tab to it.
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
     assert_eq!(app.view_session(view), second);
     assert!(app.tab_menu.is_none() && app.session_menu.is_none());
 
-    // Reopen the picker and explicitly remove the first retained session.
+    // Retained history lists completed, disconnected and imported sessions.
     open_menus(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), 10);
+    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 10);
+    assert!(app.session_menu.is_some_and(|menu| menu.history));
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let history = terminal.backend().to_string();
+    assert!(history.contains(&format!("#{first} gev")), "{history}");
+    assert!(history.contains("ended"), "{history}");
+    assert!(history.contains("default"), "{history}");
+    assert!(!history.contains(&format!("#{second} gev")), "{history}");
+    assert!(!history.contains("following"), "{history}");
+
+    // Explicitly remove the first retained session from the history menu.
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 10);
     assert!(app.ws.get(first).is_none());
     assert!(app.ws.get(second).is_some());
@@ -690,7 +702,7 @@ fn binding_one_view_resets_only_that_view() {
     }
     assert!(app.bind_session_view(target, second));
     let view = app.win.views.get(target);
-    assert_eq!(view.session, second);
+    assert_eq!(view.session, Some(second));
     assert!(view.in_context, "binding keeps the view's display mode");
     assert_eq!(
         view.size,

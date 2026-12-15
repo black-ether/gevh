@@ -126,7 +126,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some((id, anchor)) = app.tab_menu {
         let types = app.tab_types_in(id);
-        let height = types.len() as u16 + 5;
+        let height = types.len() as u16 + 6;
         let width = 18;
         let shell_width = 22;
         let x = anchor
@@ -154,7 +154,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             )));
             rows.push(Line::from(format!(
                 " s Sessions ({})",
-                app.session_entries().len()
+                app.active_session_entries().len()
+            )));
+            rows.push(Line::from(format!(
+                " h History ({})",
+                app.history_session_entries().len()
             )));
             frame.render_widget(Clear, popup);
             frame.render_widget(
@@ -275,8 +279,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 }
             }
             if app.session_menu.is_some() {
+                let history = app.session_menu.as_ref().is_some_and(|menu| menu.history);
                 let selected = app.session_menu.as_ref().map_or(0, |menu| menu.selected);
-                let entries = app.session_entries();
+                let entries = app.session_menu_entries();
                 if !entries.is_empty() {
                     let selected = selected.min(entries.len() - 1);
                     let session_width = 42u16.min(area.right().saturating_sub(popup.right()));
@@ -317,11 +322,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             })
                             .collect::<Vec<_>>();
                         frame.render_widget(Clear, session_popup);
+                        let title = if history {
+                            " History (Enter bind · x remove) "
+                        } else {
+                            " Sessions (Enter bind · x remove) "
+                        };
                         frame.render_widget(
                             Paragraph::new(rows)
-                                .block(
-                                    Block::bordered().title(" Sessions (Enter bind · x remove) "),
-                                )
+                                .block(Block::bordered().title(title))
                                 .style(Style::new().fg(Color::White).bg(palette.surface)),
                             session_popup,
                         );
@@ -866,8 +874,8 @@ fn draw_wall_area(
         area.height -= 1;
     }
     prepare_wall(app, view_id, area);
-    let session = app.view_session(view_id);
-    let record = app.ws.get(session);
+    let session = app.view_session_binding(view_id);
+    let record = session.and_then(|session| app.ws.get(session));
     let view = app.win.views.get(view_id);
     let window_h = view.wall_window_h(app.win.window_rows, area.height);
     hits.wall_scroll = view.scroll_rows(window_h);
@@ -882,10 +890,15 @@ fn draw_wall_area(
     let animate = app.animate;
     let buf = frame.buffer_mut();
     if record.is_none() {
+        let message = if session.is_none() {
+            "No active sessions"
+        } else {
+            "Session unavailable"
+        };
         buf.set_stringn(
             area.x,
             area.y,
-            "Session unavailable",
+            message,
             area.width as usize,
             Style::new().fg(palette.muted),
         );
@@ -1685,11 +1698,13 @@ fn draw_pane(
     }
     let mut x = inner.x;
     let session_tab_label = |view: crate::session_view::SessionViewId| -> String {
-        let session = app.win.views.get(view).session;
-        let compact = app
-            .ws
-            .get(session)
-            .map_or_else(|| format!("?{session}"), |record| record.tab_label());
+        let compact = match app.win.views.get(view).session {
+            None => "—".to_owned(),
+            Some(session) => app
+                .ws
+                .get(session)
+                .map_or_else(|| format!("?{session}"), |record| record.tab_label()),
+        };
         match inner.width {
             0..=1 => String::new(),
             2..=7 => compact.chars().take(1).collect(),
@@ -1830,73 +1845,75 @@ fn draw_pane(
             debug_assert!(false, "a Session tab was drawn without a Session view");
             return;
         };
-        // Use the existing border when tabs occupy the toolbar.
-        let free = inner.right().saturating_sub(x);
-        let imported = app
-            .view_record(view)
-            .is_some_and(|record| record.snapshot().is_some());
-        let needed = if imported { 11 } else { 5 };
-        let y = if free >= needed { inner.y } else { area.y };
-        let room = if y == inner.y { free } else { inner.width };
-        let ink = if light_pane {
-            palette.background
-        } else {
-            palette.accent
-        };
-        let size = app.win.views.get(view).size;
-        let (w, h, _) = size.dims();
-        let label = if room >= needed + 2 {
-            format!("− {w}×{h} +")
-        } else {
-            format!("−{w}×{h}+")
-        };
-        let width = label.width() as u16;
-        let start = inner.right() - width;
-        f.buffer_mut()
-            .set_stringn(start, y, label, width.into(), Style::new().fg(ink).bold());
-        for (x, size) in [(start, size.smaller()), (inner.right() - 1, size.larger())] {
-            if let Some(size) = size {
-                hits.size_buttons.push((id, Rect::new(x, y, 1, 1), size));
+        if app.win.views.get(view).session.is_some() {
+            // Use the existing border when tabs occupy the toolbar.
+            let free = inner.right().saturating_sub(x);
+            let imported = app
+                .view_record(view)
+                .is_some_and(|record| record.snapshot().is_some());
+            let needed = if imported { 11 } else { 5 };
+            let y = if free >= needed { inner.y } else { area.y };
+            let room = if y == inner.y { free } else { inner.width };
+            let ink = if light_pane {
+                palette.background
             } else {
-                f.buffer_mut()[(x, y)].set_fg(palette.muted);
-            }
-        }
-        if imported {
-            let (right_edge, y, room) = if room >= needed {
-                (start - 1, y, room - width - 1)
+                palette.accent
+            };
+            let size = app.win.views.get(view).size;
+            let (w, h, _) = size.dims();
+            let label = if room >= needed + 2 {
+                format!("− {w}×{h} +")
             } else {
-                (inner.right(), area.bottom() - 1, inner.width)
+                format!("−{w}×{h}+")
             };
-            let (left, right) = match room {
-                19.. => ("Execution", "Context"),
-                10.. => ("Exec", "Ctx"),
-                _ => ("E", "C"),
-            };
-            let width = (left.len() + right.len() + 3) as u16;
-            let button = Rect::new(right_edge - width, y, width, 1);
-            let active = Style::new()
-                .fg(if light_pane {
-                    palette.background
+            let width = label.width() as u16;
+            let start = inner.right() - width;
+            f.buffer_mut()
+                .set_stringn(start, y, label, width.into(), Style::new().fg(ink).bold());
+            for (x, size) in [(start, size.smaller()), (inner.right() - 1, size.larger())] {
+                if let Some(size) = size {
+                    hits.size_buttons.push((id, Rect::new(x, y, 1, 1), size));
                 } else {
-                    palette.accent
-                })
-                .bold()
-                .underlined();
-            let inactive = Style::new().fg(if light_pane {
-                border_fg
-            } else {
-                palette.border
-            });
-            let in_context = app.win.views.get(view).in_context;
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(left, if in_context { inactive } else { active }),
-                    Span::styled(" / ", inactive),
-                    Span::styled(right, if in_context { active } else { inactive }),
-                ])),
-                button,
-            );
-            hits.mode_buttons.push((id, button));
+                    f.buffer_mut()[(x, y)].set_fg(palette.muted);
+                }
+            }
+            if imported {
+                let (right_edge, y, room) = if room >= needed {
+                    (start - 1, y, room - width - 1)
+                } else {
+                    (inner.right(), area.bottom() - 1, inner.width)
+                };
+                let (left, right) = match room {
+                    19.. => ("Execution", "Context"),
+                    10.. => ("Exec", "Ctx"),
+                    _ => ("E", "C"),
+                };
+                let width = (left.len() + right.len() + 3) as u16;
+                let button = Rect::new(right_edge - width, y, width, 1);
+                let active = Style::new()
+                    .fg(if light_pane {
+                        palette.background
+                    } else {
+                        palette.accent
+                    })
+                    .bold()
+                    .underlined();
+                let inactive = Style::new().fg(if light_pane {
+                    border_fg
+                } else {
+                    palette.border
+                });
+                let in_context = app.win.views.get(view).in_context;
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(left, if in_context { inactive } else { active }),
+                        Span::styled(" / ", inactive),
+                        Span::styled(right, if in_context { active } else { inactive }),
+                    ])),
+                    button,
+                );
+                hits.mode_buttons.push((id, button));
+            }
         }
     }
     let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);

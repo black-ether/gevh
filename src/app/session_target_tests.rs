@@ -35,7 +35,7 @@ fn every_session_view_binds_to_a_valid_session() {
     let views: Vec<_> = app.win.views.ids().collect();
     assert_eq!(views.len(), 2);
     for &view in &views {
-        assert_eq!(app.win.views.get(view).session, session);
+        assert_eq!(app.win.views.get(view).session, Some(session));
         assert!(app.ws.get(session).is_some());
         assert_eq!(app.view_session(view), session);
     }
@@ -47,8 +47,11 @@ fn every_session_view_binds_to_a_valid_session() {
     assert!(app.ws.get(session).is_none());
     assert!(app.ws.get(replacement).is_some());
     for &view in &views {
-        assert_eq!(app.win.views.get(view).session, replacement);
-        assert!(app.ws.get(app.win.views.get(view).session).is_some());
+        assert_eq!(app.win.views.get(view).session, Some(replacement));
+        assert!(app
+            .ws
+            .get(app.win.views.get(view).session.unwrap())
+            .is_some());
     }
 
     // Closing both open Session tabs drops both views; reopening binds a fresh
@@ -58,8 +61,11 @@ fn every_session_view_binds_to_a_valid_session() {
     assert_eq!(app.win.views.len(), 0);
     app.set_kind(pane::Kind::Wall);
     let reopened = app.view_id(0, None).unwrap();
-    assert_eq!(app.win.views.get(reopened).session, replacement);
-    assert!(app.ws.get(app.win.views.get(reopened).session).is_some());
+    assert_eq!(app.win.views.get(reopened).session, Some(replacement));
+    assert!(app
+        .ws
+        .get(app.win.views.get(reopened).session.unwrap())
+        .is_some());
 }
 
 #[test]
@@ -70,7 +76,7 @@ fn two_views_of_one_session_share_its_authoritative_projection() {
     let views: Vec<_> = app.win.views.ids().collect();
     assert_eq!(views.len(), 2);
     for &view in &views {
-        assert_eq!(app.win.views.get(view).session, session);
+        assert_eq!(app.win.views.get(view).session, Some(session));
     }
     let first = app.view_record(views[0]).unwrap().projection();
     let second = app.view_record(views[1]).unwrap().projection();
@@ -194,7 +200,7 @@ fn projection_updates_only_reindex_views_bound_to_the_updated_session() {
         before,
         "an unrelated session's view must not change"
     );
-    assert_eq!(app.win.views.get(second_view).session, second_session);
+    assert_eq!(app.win.views.get(second_view).session, Some(second_session));
     assert!(app.ws.get(second_session).is_some());
 }
 
@@ -409,7 +415,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     assert!(app.ws.get(new_session).is_some());
     let view_id = app.view_id(0, None).unwrap();
     let view = app.win.views.get(view_id);
-    assert_eq!(view.session, new_session);
+    assert_eq!(view.session, Some(new_session));
     assert!(view.in_context, "replacement changed the display mode");
     assert_eq!(view.size, Size::Large, "replacement changed the brick size");
     assert!(!view.follow, "replacement changed Follow");
@@ -422,7 +428,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     assert_eq!(app.slot_in_wall(&stale_saved, false), None);
     assert_eq!(app.target_event_index(&stale_target), None);
     assert_ne!(app.detail_id(detail), Some(stale_target));
-    assert_eq!(app.win.views.get(other_view).session, other_session);
+    assert_eq!(app.win.views.get(other_view).session, Some(other_session));
     assert_eq!(
         inspection(&app, other_view),
         other_before,

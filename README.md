@@ -242,10 +242,12 @@ until dismissed. Exiting gevh terminates every workspace-owned process. Saved te
 still reopen fresh shells; detached processes are never persisted.
 
 Registered sessions are retained after completion or disconnection, with their snapshots and
-projections. Right-click a tab and press `s` (or click **s Sessions (N)**) to list them by
-identity, harness and lifecycle status; press Enter or click a row to bind that pane's Session
-tab to the selected session, and press `x`, Delete or Backspace (or click the row's `×`) to
-remove a retained session. The first real recording replaces the demo as the default inspection
+projections. Right-click a tab and press `s` (or click **s Sessions (N)**) to list active live
+sessions only (waiting, following or draining), or press `h` (or click **h History (N)**) to list
+retained inactive sessions, including completed, disconnected and imported or recorded sessions,
+by identity, harness and lifecycle status; press Enter or click a row to bind that pane's Session
+tab to the selected session, and press `x`, Delete or Backspace (or click the row's `×`) to remove
+a retained session. The first real recording replaces the demo as the default inspection
 target; later discoveries do not change an existing valid real-session default, and each live
 recording has its own reader and is monitored concurrently. Ordinary discovery registers every
 valid distinct recording from every eligible terminal root, and existing real-session views and
@@ -260,7 +262,11 @@ closes only its view while monitoring continues. Automatic Session tabs, includi
 restored default view adopted by the first discovered session, close when their session reaches a
 confirmed terminal state (ended or disconnected); manually created or deliberately rebound views
 stay open, and completed records and their pins remain inspectable through the session picker.
-Temporary ingestion gaps and inactivity never close a tab. Session tabs are labelled with a short harness
+Temporary ingestion gaps and inactivity never close a tab. When the final automatic Session tab has
+no fallback tab to close into, it becomes an empty Session presentation showing "No active
+sessions" (bound to no record and creating no synthetic session); the next discovered live session
+adopts that empty presentation without adding another tab, while manual or rebound historical
+views stay available. Session tabs are labelled with a short harness
 prefix and workspace session id (for example `gev1`, `gev2`); every view of one session shows the
 same label. Selecting a recorded session in the picker makes it the active
 playback target and pauses the previous transport at its position; live discovery and inspection

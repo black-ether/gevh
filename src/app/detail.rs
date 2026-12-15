@@ -158,7 +158,7 @@ impl App {
             .is_none_or(|v| !v.live && v.pinned.is_none())
             && !view.in_context
         {
-            self.ws.get(view.session)?;
+            self.ws.get(view.session?)?;
             return view.sel.filter(|&i| i < self.slots(view));
         }
         let target = self.detail_id(pane)?;
@@ -190,9 +190,10 @@ impl App {
     /// interacted Session view's session, falling back to the workspace's current
     /// session only when no Session view exists at all.
     pub(super) fn detail_source_session(&self) -> Option<SessionId> {
-        self.default_view_id()
-            .map(|id| self.win.views.get(id).session)
-            .or_else(|| self.ws.default_session_id())
+        match self.default_view_id() {
+            Some(id) => self.win.views.get(id).session,
+            None => self.ws.default_session_id(),
+        }
     }
 
     /// The session a Detail pane's target belongs to, independent of whether the
@@ -225,7 +226,7 @@ impl App {
             return self.resolve_target(target);
         }
         let view = self.win.views.get(self.default_view_id()?);
-        self.ws.get(view.session)?;
+        self.ws.get(view.session?)?;
         view.sel
             .filter(|&i| i < self.slots(view))
             .map(|i| self.slot_id(view.id(), i))
@@ -390,9 +391,10 @@ impl App {
     }
 
     fn answer_session(&self) -> Option<SessionId> {
-        self.default_view_id()
-            .map(|id| self.win.views.get(id).session)
-            .or_else(|| self.ws.default_session_id())
+        match self.default_view_id() {
+            Some(id) => self.win.views.get(id).session,
+            None => self.ws.default_session_id(),
+        }
     }
 
     /// The demo clock of the session the Answer pane belongs to.

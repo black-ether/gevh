@@ -16,7 +16,7 @@ impl App {
         let target = self.win.layout.focus();
         let origin = self
             .pane_session_view(target)
-            .map(|view| self.win.views.get(view).session)
+            .and_then(|view| self.win.views.get(view).session)
             .filter(|session| self.ws.get(*session).is_some());
         let pane = self.win.layout.split(target, dir, ratio)?;
         self.ensure_strip(pane);

@@ -48,8 +48,11 @@ pub(crate) struct SavedWall {
 /// Inspection state and geometry local to one Session view.
 pub(crate) struct SessionView {
     id: SessionViewId,
-    /// The session whose authoritative record and projection this view inspects.
-    pub(crate) session: SessionId,
+    /// The session whose authoritative record and projection this view inspects,
+    /// or `None` for the empty Session presentation shown when the final
+    /// automatic Session tab has no fallback tab and its session ended. The
+    /// empty presentation binds no record and never names a synthetic one.
+    pub(crate) session: Option<SessionId>,
     /// Execution (false) or Context (true) wall.
     pub(crate) in_context: bool,
     /// Brick size of the mode being shown; `other_size` belongs to the other mode.
@@ -89,7 +92,7 @@ impl SessionView {
     fn new(id: SessionViewId, session: SessionId) -> Self {
         Self {
             id,
-            session,
+            session: Some(session),
             in_context: false,
             size: Size::default(),
             other_size: Size::default(),
@@ -329,7 +332,7 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(views.len(), 2);
         assert_eq!(views.get(first).id(), first);
-        assert_eq!(views.get(first).session, session);
+        assert_eq!(views.get(first).session, Some(session));
         assert!(!views.get(first).in_context);
         assert_eq!(views.get(first).slots, 0);
         views.remove(first);

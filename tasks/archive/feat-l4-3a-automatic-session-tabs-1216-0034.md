@@ -63,6 +63,62 @@
   - Where: `tasks/archive/l4-3a-followup-final/` (`fmt.log`, `clippy.log`, `test.log`, `build.log`, `test-inventory.txt`, `sizes.txt`, `dump-final.sha256`, dump files); `README.md`, `docs/SESSION-IMPORT.md`, `MAP.md`.
   - Evidence: fmt/clippy/test/release build exits 0; all eight bench dump hashes identical to `tasks/archive/l4-3a-final/`; feature commit `41cef5f020a935a1d1ae37633a63181be4a44b01` ("fix: close automatic session tabs on terminal lifecycle") pushed to `origin/l4-2a-concurrent-monitoring` (`94107ca..41cef5f`); `git ls-remote origin refs/heads/l4-2a-concurrent-monitoring` confirmed `41cef5f020a935a1d1ae37633a63181be4a44b01`; stop at awaiting evaluation.
 
+## Follow-up 2: Active Sessions and Historical Inspection
+
+- Agent: Coder S
+- Follow-up 2 started: 2026-12-16T01:57:46+08:00
+- Follow-up 2 completed: 2026-12-16T02:22:46+08:00
+
+### Follow-up 2 report
+
+- Outcome: done — implemented, verified locally, committed and pushed to `origin/l4-2a-concurrent-monitoring`; awaiting evaluation.
+- What changed: the existing tab menu now separates active live sessions (`s Sessions (N)`, waiting/following/draining only) from retained inactive sessions (`h History (N)`, completed, disconnected and imported/recorded records; the synthetic demo placeholder is in neither list). Both menus bind on Enter and remove on `x`. When the final automatic Session tab has no fallback tab, it stays as an empty Session presentation (`SessionView.session = None`) showing "No active sessions" with no stale record or synthetic `SessionRecord`; the next discovered live session adopts automatic empty views before creating any new tab. Manual or deliberately rebound historical views, retained records, Detail pins and monotonic SessionIds remain untouched.
+- How: `src/session_view.rs` makes the view binding `Option<SessionId>`; `src/app/workspace.rs` adds `is_active_session`, `is_history_session`, `active_session_entries`, `history_session_entries`; `src/app/sessions.rs` opens active/history menus and resolves indices per list; `src/ui.rs` adds the `h History (N)` row, dynamic submenu title/data, empty presentation message and empty-header suppression; `src/app/tabs.rs` clears the final automatic view binding instead of keeping a stale one; `src/app/managed.rs` adopts automatic empty views on registration; `src/app.rs`/`detail.rs`/`panes.rs`/`playback.rs` handle optional bindings and nullable Detail/Answer sources; `src/app/input_key.rs`/`input_mouse.rs` route `s`/`h` and mouse rows. New `src/app/session_history_tests.rs` (3 focused tests); updated existing tests for optional bindings and the active/history picker split (`retention_tests.rs`, `automatic_tabs_tests.rs`, `automatic_tab_lifecycle_tests.rs`, `lifecycle_tests.rs`, `monitoring_tests.rs`, `session_target_tests.rs`, `managed.rs`, `session_view.rs`). Docs updated in `README.md` and `docs/SESSION-IMPORT.md`; `MAP.md` was restored to its concise maintainer baseline and `AGENTS.md` updated to make `MAP.md` maintainer-controlled.
+- Left over: physical acceptance was not performed by the agent; updated seven-step checklist is in `docs/SESSION-IMPORT.md#physical-acceptance-for-automatic-session-tabs`. The 11 existing ignored tests were not changed and were not run. The empty presentation is window-local and is not persisted as an empty state (layout persistence keeps the existing `session`/`session-n` vocabulary and binds restored views to the default session as before). The demo placeholder is listed in neither picker list. One intermediate full-suite run hit the existing timing-sensitive `shell_identity_tests` test and another hit the existing `launch_root` same-timestamp temp-dir collision; targeted reruns and the final full gate passed. `MAP.md` remains concise and maintainer-controlled; a proposed correction for the maintainer: the line "`SessionView` binds one `SessionId` and lives in `WindowState`" can mention that a view may instead hold the empty Session presentation (`None`) when the final automatic tab has no fallback.
+- Binary size: `bench.exe` 1,680,896 → 1,684,480 (+3,584); `gevh.exe` 2,820,608 → 2,823,680 (+3,072); `inspect.exe` 503,808 → 503,808 (0). Baseline `tasks/archive/l4-3a-followup-final/sizes.txt`, measured with `cargo build --release` on Windows.
+
+### Follow-up 2 requirements
+
+- [x] Separate active sessions from retained historical sessions in the existing tab menu.
+  - Where: `src/ui.rs` tab menu rows and session submenu; `src/app/input_key.rs` `s`/`h`; `src/app/input_mouse.rs` mouse rows.
+  - Evidence: `session_history_tests::active_and_history_lists_separate_sessions_and_imported_recordings` renders both rows and the two menus.
+- [x] `s Sessions (N)` lists and counts active sessions only.
+  - Where: `SessionRecord::is_active_session` (Waiting/Following/Draining), `Workspace::active_session_entries`, `App::active_session_entries`.
+  - Evidence: test asserts count (3), active-only rows, no ended/imported entries in the Sessions menu.
+- [x] `h History (N)` lists retained inactive sessions, including completed, disconnected and imported recordings.
+  - Where: `SessionRecord::is_history_session`, `Workspace::history_session_entries`, `App::history_session_entries`.
+  - Evidence: test asserts count (4), menu lists ended/disconnected/static/recorded entries and excludes active ones; `retention_tests::session_picker_lists_identity_harness_status_and_binds_and_removes` updated and passes.
+- [x] Preserve historical inspection, explicit removal and manual view binding.
+  - Where: `App::choose_session` per-list index; `bind_session_view` manual rebind; `remove_session_record` unchanged; History menu `x`.
+  - Evidence: `manual_historical_inspection_survives_empty_presentation_and_new_sessions`, updated retention picker test, full suite.
+- [x] When the final automatic Session tab cannot close because no fallback exists, replace its binding with an empty Session presentation.
+  - Where: `src/app/tabs.rs` `remove_automatic_session_tab`/`clear_session_view_binding`; `src/session_view.rs` optional session binding.
+  - Evidence: `final_automatic_tab_becomes_empty_and_next_discovered_session_adopts_it` asserts tab stays, `session` is `None`, automatic provenance stays.
+- [x] Display "No active sessions" in that empty presentation rather than stale history or synthetic demo data.
+  - Where: `src/ui.rs` `draw_wall_area` distinguishes `None` from removed-session `Some` ("Session unavailable"); header controls hidden for empty view.
+  - Evidence: same test asserts rendered "No active sessions", no "Session unavailable", no old session label.
+- [x] Allow the next discovered live session to adopt the empty presentation without creating a redundant tab.
+  - Where: `App::adopt_empty_session_views` called from `App::register` before `ensure_session_tab_for`.
+  - Evidence: same test registers the next live recording through discovery under a real shell root and asserts one tab, same `TabId`/view now bound to the second session, no focus change, active/history counts updated.
+- [x] Preserve manually created or deliberately rebound historical views.
+  - Where: `bind_session_view` sets `automatic = false`; pruning only touches automatic views; empty adoption only automatic empty views.
+  - Evidence: `manual_historical_inspection_survives_empty_presentation_and_new_sessions` asserts manual historical view and its mode/size/scroll survive a new session and explicit removal.
+- [x] Preserve session records, Detail pins and monotonic SessionIds.
+  - Where: workspace registry, Detail/Answer state handling and allocator unchanged; nullable bindings don't remove records.
+  - Evidence: `session_history_tests` and existing lifecycle/retention suites pass (records, pins, ids); full `cargo test --all-targets` exit 0.
+- [x] Do not create synthetic SessionRecords solely to represent an empty presentation.
+  - Where: empty presentation is `SessionView.session = None`; no workspace insertion.
+  - Evidence: test asserts `session_count()` stays 1 (no extra record) while empty presentation is shown.
+- [x] Focused regressions for active/history counts, final automatic tab cleanup, empty-view adoption and manual historical inspection.
+  - Where: `src/app/session_history_tests.rs` (3 tests) plus updated existing tests; `src/app.rs` module registration.
+  - Evidence: targeted `cargo test --lib session_history_tests` 3 passed; full `cargo test --all-targets` exit 0 (lib 373 passed / 0 failed / 11 ignored, main 4, duration_terminal 1).
+- [x] Preserve concurrent monitoring and existing layout compatibility.
+  - Where: no changes to polling/reader ownership or `layout.conf` vocabulary; restored default views keep automatic provenance.
+  - Evidence: full suite passes; all eight bench dumps identical to `tasks/archive/l4-3a-followup-final/`; persistence test passes.
+- [ ] Run targeted verification, commit and push according to AGENTS.md.
+  - Where: `tasks/archive/l4-3a-history-final/` (`fmt.log`, `clippy.log`, `test.log`, `build.log`, `test-inventory.txt`, `sizes.txt`, `dump-final.sha256`, dump files); `README.md`, `docs/SESSION-IMPORT.md`, `AGENTS.md`.
+  - Evidence: fmt/clippy/test/release build exits 0; all eight dump hashes identical to follow-up 1 baseline; pending closure commit and push evidence update.
+
 ## Report
 
 - Outcome: done — implemented, verified locally, committed and pushed to `origin/l4-2a-concurrent-monitoring`; awaiting evaluation.
@@ -228,3 +284,44 @@ Add focused regression tests covering ordinary editor exit, automatic tab remova
 Run targeted verification. Commit and push according to AGENTS.md.
 
 Do not read or modify PLAN.md. Do not begin L4.3b or redesign session metadata.
+
+## Follow-up 2 prompt (verbatim)
+
+# L4.3a — Active Sessions and Historical Inspection
+
+Continue from the completed automatic tab lifecycle follow-up at `7bf5765`.
+
+Follow AGENTS.md.
+
+Physical testing reveals two remaining usability problems: completed sessions clutter the session picker, and the final automatic Session tab remains bound to an ended session because no fallback tab exists.
+
+## Requirements
+
+- Separate active sessions from retained historical sessions in the existing tab menu.
+- `s Sessions (N)` lists and counts active sessions only.
+- `h History (N)` lists retained inactive sessions, including completed, disconnected and imported recordings.
+- Preserve historical inspection, explicit removal and manual view binding.
+- When the final automatic Session tab cannot close because no fallback exists, replace its binding with an empty Session presentation.
+- Display "No active sessions" in that empty presentation rather than stale history or synthetic demo data.
+- Allow the next discovered live session to adopt the empty presentation without creating a redundant tab.
+- Preserve manually created or deliberately rebound historical views.
+- Preserve session records, Detail pins and monotonic SessionIds.
+- Do not create synthetic SessionRecords solely to represent an empty presentation.
+
+Add focused regressions for active/history counts, final automatic tab cleanup, empty-view adoption and manual historical inspection.
+
+Preserve concurrent monitoring and existing layout compatibility.
+
+Run targeted verification, commit and push.
+
+Do not read or modify PLAN.md. Do not begin L4.3b.
+
+## Documentation correction prompt (verbatim)
+
+Stop expanding MAP.md. Restore the concise architectural descriptions and remove the accumulated implementation-level details.
+
+Preserve genuinely useful technical contracts in concise comments beside the responsible code, where not already documented.
+
+Update AGENTS.md to make MAP.md maintainer-controlled: agents may read it but must not modify it unless explicitly requested. Report material architectural inaccuracies instead.
+
+Continue the current implementation assignment. Do not turn this documentation correction into a separate investigation or refactoring task.
