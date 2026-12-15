@@ -16,7 +16,7 @@ fn each_session_tab_and_pane_owns_a_distinct_session_view() {
     let wall = app
         .view_id(0, None)
         .expect("pane 0 opens on its Session tab");
-    assert_eq!(app.views.len(), 1);
+    assert_eq!(app.win.views.len(), 1);
 
     app.add_session_tab(0);
     let first_extra = app.view_id(0, Some(1)).unwrap();
@@ -37,22 +37,22 @@ fn each_session_tab_and_pane_owns_a_distinct_session_view() {
     assert_eq!(app.view_id(0, Some(2)), Some(second_extra));
 
     // Closing a Session tab takes its view with it and leaves the others untouched.
-    app.layout.set_focus(left);
+    app.win.layout.set_focus(left);
     app.set_kind_in(left, Kind::SessionTab(2));
     app.toggle_wall_in(second_extra);
-    assert!(app.views.get(second_extra).in_context);
+    assert!(app.win.views.get(second_extra).in_context);
     app.close_focused_tab();
     assert_eq!(app.view_id(left, Some(2)), None);
-    assert!(!app.views.contains(second_extra));
+    assert!(!app.win.views.contains(second_extra));
     assert_eq!(app.view_id(left, Some(1)), Some(first_extra));
-    assert!(!app.views.get(first_extra).in_context);
+    assert!(!app.win.views.get(first_extra).in_context);
 
     // Closing a pane takes every view it owned, and no other pane's.
-    app.layout.set_focus(right);
+    app.win.layout.set_focus(right);
     app.close_focused_pane();
-    assert!(!app.views.contains(right_view));
-    assert!(app.views.contains(left_view));
-    assert!(app.views.contains(first_extra));
+    assert!(!app.win.views.contains(right_view));
+    assert!(app.win.views.contains(left_view));
+    assert!(app.win.views.contains(first_extra));
 }
 
 // Two panels showing Execution and Context in the same frame, each at its own
@@ -82,16 +82,16 @@ fn two_panes_render_different_modes_in_one_frame() {
     let right_view = app.view_id(right, None).unwrap();
     assert_ne!(left_view, right_view);
     assert!(
-        !app.views.get(left_view).in_context,
+        !app.win.views.get(left_view).in_context,
         "the left pane kept Execution"
     );
     assert!(
-        app.views.get(right_view).in_context,
+        app.win.views.get(right_view).in_context,
         "the right pane shows Context"
     );
     assert_ne!(app.wall_ids().len(), app.context().count);
-    assert_eq!(app.views.get(left_view).slots, app.wall_ids().len());
-    assert_eq!(app.views.get(right_view).slots, app.context().count);
+    assert_eq!(app.win.views.get(left_view).slots, app.wall_ids().len());
+    assert_eq!(app.win.views.get(right_view).slots, app.context().count);
 
     let body = |pane: PaneId| {
         app.hits
@@ -102,15 +102,15 @@ fn two_panes_render_different_modes_in_one_frame() {
             .1
     };
     assert_ne!(body(left).width, body(right).width);
-    assert_eq!(app.views.get(left_view).flow.width, body(left).width);
-    assert_eq!(app.views.get(right_view).flow.width, body(right).width);
+    assert_eq!(app.win.views.get(left_view).flow.width, body(left).width);
+    assert_eq!(app.win.views.get(right_view).flow.width, body(right).width);
     assert_eq!(
-        app.views.get(left_view).flow.count,
-        app.views.get(left_view).slots
+        app.win.views.get(left_view).flow.count,
+        app.win.views.get(left_view).slots
     );
     assert_eq!(
-        app.views.get(right_view).flow.count,
-        app.views.get(right_view).slots
+        app.win.views.get(right_view).flow.count,
+        app.win.views.get(right_view).slots
     );
 
     // Context numbers its rows and indexes slots past the Execution projection.
@@ -130,10 +130,10 @@ fn two_panes_render_different_modes_in_one_frame() {
     // Leaving Context on the right leaves the left pane where it was.
     click(&mut app, button);
     frame(&mut app, &mut terminal);
-    assert!(!app.views.get(right_view).in_context);
-    assert_eq!(app.views.get(right_view).slots, app.wall_ids().len());
-    assert!(!app.views.get(left_view).in_context);
-    assert_eq!(app.views.get(left_view).slots, app.wall_ids().len());
+    assert!(!app.win.views.get(right_view).in_context);
+    assert_eq!(app.win.views.get(right_view).slots, app.wall_ids().len());
+    assert!(!app.win.views.get(left_view).in_context);
+    assert_eq!(app.win.views.get(left_view).slots, app.wall_ids().len());
 }
 
 // Two Session tabs in one pane, each with its own mode, restored on switch.
@@ -162,13 +162,13 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
         .1;
     click(&mut app, button);
     frame(&mut app, &mut terminal);
-    assert!(app.views.get(extra).in_context);
-    assert_eq!(app.views.get(extra).slots, app.context().count);
+    assert!(app.win.views.get(extra).in_context);
+    assert_eq!(app.win.views.get(extra).slots, app.context().count);
     assert!(
-        !app.views.get(wall).in_context,
+        !app.win.views.get(wall).in_context,
         "the pane's Session tab kept Execution"
     );
-    assert_eq!(app.views.get(wall).slots, app.wall_ids().len());
+    assert_eq!(app.win.views.get(wall).slots, app.wall_ids().len());
 
     let tab = |app: &App, kind: Kind| {
         app.hits
@@ -183,20 +183,20 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     click(&mut app, wall_tab);
     frame(&mut app, &mut terminal);
     assert_eq!(app.kind_in(0), Kind::Wall);
-    assert!(!app.views.get(wall).in_context);
-    assert!(app.views.get(extra).in_context);
+    assert!(!app.win.views.get(wall).in_context);
+    assert!(app.win.views.get(extra).in_context);
 
     let extra_tab = tab(&app, Kind::SessionTab(1));
     click(&mut app, extra_tab);
     frame(&mut app, &mut terminal);
     assert_eq!(app.kind_in(0), Kind::SessionTab(1));
     assert!(
-        app.views.get(extra).in_context,
+        app.win.views.get(extra).in_context,
         "S1 came back showing Context"
     );
-    assert_eq!(app.views.get(extra).slots, app.context().count);
-    assert_eq!(app.views.get(extra).flow.count, app.context().count);
-    assert_eq!(app.views.get(wall).flow.count, app.wall_ids().len());
+    assert_eq!(app.win.views.get(extra).slots, app.context().count);
+    assert_eq!(app.win.views.get(extra).flow.count, app.context().count);
+    assert_eq!(app.win.views.get(wall).flow.count, app.wall_ids().len());
 }
 
 // New evidence reindexes every view once, without resetting an independent
@@ -236,14 +236,16 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
 
     let left_view = app.view_id(left, None).unwrap();
     let right_view = app.view_id(right, None).unwrap();
-    assert!(app.views.get(right_view).in_context);
+    assert!(app.win.views.get(right_view).in_context);
     let execution_id = app
+        .win
         .views
         .get(left_view)
         .sel
         .map(|slot| app.wall_ids()[slot].clone())
         .expect("the Execution view has a selection");
     let context_slot = app
+        .win
         .views
         .get(right_view)
         .sel
@@ -260,10 +262,11 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
 
     assert_eq!(app.wall_ids().len(), expected.0);
     assert_eq!(app.context().count, expected.1);
-    assert_eq!(app.views.get(left_view).slots, app.wall_ids().len());
-    assert_eq!(app.views.get(right_view).slots, app.context().count);
+    assert_eq!(app.win.views.get(left_view).slots, app.wall_ids().len());
+    assert_eq!(app.win.views.get(right_view).slots, app.context().count);
     assert_eq!(
-        app.views
+        app.win
+            .views
             .get(left_view)
             .sel
             .map(|slot| app.wall_ids()[slot].clone()),
@@ -271,7 +274,8 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
         "the Execution view kept the activity it was inspecting"
     );
     assert_eq!(
-        app.views
+        app.win
+            .views
             .get(right_view)
             .sel
             .map(|slot| app.slot_id(right_view, slot)),
@@ -290,15 +294,15 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
             .1
     };
     assert_ne!(body(left).width, body(right).width);
-    assert_eq!(app.views.get(left_view).flow.width, body(left).width);
-    assert_eq!(app.views.get(right_view).flow.width, body(right).width);
+    assert_eq!(app.win.views.get(left_view).flow.width, body(left).width);
+    assert_eq!(app.win.views.get(right_view).flow.width, body(right).width);
     assert_eq!(
-        app.views.get(left_view).flow.count,
-        app.views.get(left_view).slots
+        app.win.views.get(left_view).flow.count,
+        app.win.views.get(left_view).slots
     );
     assert_eq!(
-        app.views.get(right_view).flow.count,
-        app.views.get(right_view).slots
+        app.win.views.get(right_view).flow.count,
+        app.win.views.get(right_view).slots
     );
 }
 
@@ -319,14 +323,14 @@ fn closing_and_reopening_a_session_tab_leaves_surviving_views_alone() {
     let context_rect = tile(&app, 0, 3).1;
     click(&mut app, context_rect);
     frame(&mut app, &mut terminal);
-    assert!(app.views.get(extra).in_context);
+    assert!(app.win.views.get(extra).in_context);
     let wall_before = inspection(&app, wall_view);
     assert!(!wall_before.mode);
 
     // Alt+W closes S1 and takes its view with it.
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
     frame(&mut app, &mut terminal);
-    assert!(!app.views.contains(extra));
+    assert!(!app.win.views.contains(extra));
     assert_eq!(inspection(&app, wall_view), wall_before);
 
     // Reopening gives a fresh view; identities are never reused and the
@@ -335,7 +339,7 @@ fn closing_and_reopening_a_session_tab_leaves_surviving_views_alone() {
     frame(&mut app, &mut terminal);
     let reopened = app.view_id(0, Some(1)).unwrap();
     assert_ne!(reopened, extra);
-    assert!(!app.views.get(reopened).in_context);
+    assert!(!app.win.views.get(reopened).in_context);
     assert_eq!(inspection(&app, wall_view), wall_before);
 }
 
@@ -348,6 +352,7 @@ fn typing_a_prompt_reveals_the_question_in_the_visible_session_view() {
     app.open_prompt_workspace();
     frame(&mut app, &mut terminal);
     let system = app
+        .win
         .kinds
         .iter()
         .find(|(_, kind)| matches!(kind, Kind::System))
@@ -358,16 +363,16 @@ fn typing_a_prompt_reveals_the_question_in_the_visible_session_view() {
         .session_view(system)
         .expect("the System pane keeps its own Session tab");
 
-    app.layout.set_focus(system);
+    app.win.layout.set_focus(system);
     app.handle_paste("Explain this change");
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
     frame(&mut app, &mut terminal);
     assert!(app.demo().unwrap().started);
     let question = app.events().len() - 1;
-    assert_eq!(app.views.get(wall_view).sel, Some(question));
-    assert!(app.views.get(wall_view).follow);
+    assert_eq!(app.win.views.get(wall_view).sel, Some(question));
+    assert!(app.win.views.get(wall_view).follow);
     assert_eq!(
-        app.views.get(system_view).sel,
+        app.win.views.get(system_view).sel,
         None,
         "the hidden Session tab absorbed the reveal"
     );
@@ -385,11 +390,11 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     let context = app.view_id(right, None).unwrap();
     let mode = mode_button(&app, right);
     click(&mut app, mode);
-    app.layout.set_focus(left);
+    app.win.layout.set_focus(left);
     key(&mut app, KeyCode::Char('t'));
     frame(&mut app, &mut terminal);
-    let execution_size = app.views.get(execution).size;
-    let context_size = app.views.get(context).size;
+    let execution_size = app.win.views.get(execution).size;
+    let context_size = app.win.views.get(context).size;
     assert_ne!(execution_size, context_size);
 
     // Start playback, then give both views an inspection position to lose.
@@ -409,24 +414,24 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     let rect = block_for(&app, left, first);
     click(&mut app, rect);
     key(&mut app, KeyCode::Home);
-    app.layout.set_focus(right);
+    app.win.layout.set_focus(right);
     key(&mut app, KeyCode::End);
     frame(&mut app, &mut terminal);
-    assert!(app.views.get(context).follow);
-    assert_eq!(app.views.get(execution).sel, Some(first));
-    assert_eq!(app.views.get(execution).scroll, 0);
+    assert!(app.win.views.get(context).follow);
+    assert_eq!(app.win.views.get(execution).sel, Some(first));
+    assert_eq!(app.win.views.get(execution).scroll, 0);
 
     // Completion keeps every view's position and stops the clock.
     play_to(&mut app, t + Duration::from_secs(3600));
     frame(&mut app, &mut terminal);
     assert!(!app.playback().unwrap().playing());
     assert!(app.snapshot().is_some());
-    assert_eq!(app.views.get(execution).sel, Some(first));
-    assert_eq!(app.views.get(execution).scroll, 0);
-    assert!(!app.views.get(execution).follow);
-    assert!(app.views.get(context).follow);
+    assert_eq!(app.win.views.get(execution).sel, Some(first));
+    assert_eq!(app.win.views.get(execution).scroll, 0);
+    assert!(!app.win.views.get(execution).follow);
+    assert!(app.win.views.get(context).follow);
     assert_eq!(
-        app.views.get(execution).slots,
+        app.win.views.get(execution).slots,
         app.wall_ids().len(),
         "completion left a view short of the recording"
     );
@@ -436,7 +441,7 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     app.control_at(PlaybackAction::Toggle, t + Duration::from_secs(3601));
     assert!(app.playback().unwrap().playing());
     for view in [execution, context] {
-        let seen = app.views.get(view);
+        let seen = app.win.views.get(view);
         assert!(seen.sel.is_none_or(|slot| slot < seen.slots));
         assert_eq!(seen.scroll, 0, "restart kept a scroll position");
         assert!(!seen.follow, "restart kept Follow");
@@ -450,36 +455,36 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
         assert_eq!(seen.flow.width, 0, "restart kept geometry");
     }
     frame(&mut app, &mut terminal);
-    assert_eq!(app.views.get(execution).size, execution_size);
-    assert_eq!(app.views.get(context).size, context_size);
-    assert!(!app.views.get(execution).in_context);
-    assert!(app.views.get(context).in_context);
+    assert_eq!(app.win.views.get(execution).size, execution_size);
+    assert_eq!(app.win.views.get(context).size, context_size);
+    assert!(!app.win.views.get(execution).in_context);
+    assert!(app.win.views.get(context).in_context);
     assert!(app.wall_ids().len() < 8);
 
     // Seeking within the same recording keeps Follow and size; only positions move.
     app.seek(Duration::from_secs(40));
     frame(&mut app, &mut terminal);
     assert!(app.wall_ids().len() > 8);
-    assert_eq!(app.views.get(execution).size, execution_size);
+    assert_eq!(app.win.views.get(execution).size, execution_size);
     for view in [execution, context] {
-        let seen = app.views.get(view);
+        let seen = app.win.views.get(view);
         assert!(seen.sel.is_none_or(|slot| slot < seen.slots));
         assert_eq!(seen.flow.count, seen.slots);
     }
 
     // A replaced session starts from fresh views, not from the old inspection state.
     let fresh = App::from_session(imported_session());
-    assert_eq!(fresh.views.len(), 1);
+    assert_eq!(fresh.win.views.len(), 1);
     let only = fresh.view_id(0, None).unwrap();
     assert_eq!(fresh.default_view_id(), Some(only));
-    assert_eq!(fresh.views.get(only).sel, Some(0));
-    assert!(!fresh.views.get(only).follow);
-    assert!(fresh.views.get(only).other_wall.is_none());
-    assert_eq!(fresh.session_focus, None);
+    assert_eq!(fresh.win.views.get(only).sel, Some(0));
+    assert!(!fresh.win.views.get(only).follow);
+    assert!(fresh.win.views.get(only).other_wall.is_none());
+    assert_eq!(fresh.win.session_focus, None);
     let demo = App::new();
     let only = demo.view_id(0, None).unwrap();
-    assert_eq!(demo.views.get(only).sel, None);
-    assert!(demo.views.get(only).follow);
+    assert_eq!(demo.win.views.get(only).sel, None);
+    assert!(demo.win.views.get(only).follow);
 }
 
 // Restarting the stream itself (`r`, or the `s` mode switch) is the same reset as a
@@ -531,7 +536,7 @@ fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
     let mut app = recording("codex.jsonl");
     let mut terminal = Terminal::new(TestBackend::new(140, 34)).unwrap();
     app.add_session_tab(0);
-    let detail = app.layout.split(0, Dir::Horizontal, 0.5).unwrap();
+    let detail = app.win.layout.split(0, Dir::Horizontal, 0.5).unwrap();
     app.set_kind_in(detail, Kind::Detail);
     frame(&mut app, &mut terminal);
     let wall_view = app.view_id(0, None).unwrap();
@@ -547,9 +552,10 @@ fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
     // Closing S1 takes its view; the fallback is deterministic, not empty.
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
     frame(&mut app, &mut terminal);
-    assert!(!app.views.contains(extra));
+    assert!(!app.win.views.contains(extra));
     assert_eq!(app.default_view_id(), Some(wall_view));
     let fallback = app
+        .win
         .views
         .get(wall_view)
         .sel
@@ -567,21 +573,21 @@ fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
     frame(&mut app, &mut terminal);
     assert_eq!(app.kind_in(0), Kind::Detail);
-    app.layout.set_focus(detail);
+    app.win.layout.set_focus(detail);
     app.set_kind_in(detail, Kind::Wall);
     frame(&mut app, &mut terminal);
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
     frame(&mut app, &mut terminal);
     assert_eq!(app.kind_in(detail), Kind::Detail);
     assert_eq!(
-        app.views.ids().count(),
+        app.win.views.ids().count(),
         0,
         "a Session view outlived its tab"
     );
     assert_eq!(app.default_view_id(), None);
     assert!(!app.detail_in_context());
     assert_eq!(app.detail_id(detail), None);
-    assert_eq!(app.details[&detail].viewport.event, None);
+    assert_eq!(app.win.details[&detail].viewport.event, None);
     assert!(app.snapshot().is_some());
     assert!(app
         .hits
@@ -594,7 +600,7 @@ fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
     frame(&mut app, &mut terminal);
     let reopened = app.view_id(0, None).unwrap();
     assert_eq!(app.default_view_id(), Some(reopened));
-    assert_eq!(app.views.get(reopened).sel, Some(0));
+    assert_eq!(app.win.views.get(reopened).sel, Some(0));
     assert_eq!(app.detail_id(detail), Some(app.slot_id(reopened, 0)));
     let (slot, rect) = tile(&app, 0, 3);
     click(&mut app, rect);
@@ -608,7 +614,7 @@ fn closing_the_source_falls_back_and_closing_every_session_view_is_safe() {
 fn follow_views_share_session_selection_until_one_is_pinned() {
     let mut app = app_with_events(2);
     let (left, right) = two_panes(&mut app, Kind::Detail);
-    let wall = app.layout.split(left, Dir::Vertical, 0.68).unwrap();
+    let wall = app.win.layout.split(left, Dir::Vertical, 0.68).unwrap();
     app.set_kind_in(wall, Kind::Wall);
     let mut terminal = Terminal::new(TestBackend::new(160, 28)).unwrap();
     frame(&mut app, &mut terminal);
@@ -627,7 +633,7 @@ fn follow_views_share_session_selection_until_one_is_pinned() {
     assert_eq!(toolbar[(button.x, button.y)].symbol(), "");
     assert_eq!(toolbar[(button.x + 1, button.y)].symbol(), "│");
     click(&mut app, button);
-    assert_eq!(app.layout.focus(), right);
+    assert_eq!(app.win.layout.focus(), right);
     let second_brick = app
         .hits
         .blocks

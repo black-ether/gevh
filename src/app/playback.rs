@@ -31,9 +31,9 @@ impl App {
         if player.restarting(action) {
             self.clear_text_selection();
             // Restarting the recording drops only the views bound to that session.
-            for id in self.views.ids().collect::<Vec<_>>() {
-                if self.views.get(id).session == session {
-                    self.views.get_mut(id).reset_for_replacement(false);
+            for id in self.win.views.ids().collect::<Vec<_>>() {
+                if self.win.views.get(id).session == session {
+                    self.win.views.get_mut(id).reset_for_replacement(false);
                 }
             }
             self.context_drag = None;
@@ -62,10 +62,11 @@ impl App {
         // Capture each bound view's selection before the projection is replaced: the
         // slot index is only meaningful against the projection it was read from.
         let before: Vec<(SessionViewId, Option<usize>)> = self
+            .win
             .views
             .ids()
-            .filter(|&id| self.views.get(id).session == session)
-            .map(|id| (id, self.views.get(id).sel))
+            .filter(|&id| self.win.views.get(id).session == session)
+            .map(|id| (id, self.win.views.get(id).sel))
             .collect();
         self.ws
             .get_mut(session)
@@ -78,13 +79,13 @@ impl App {
         // Preserve surviving identities. Only the manual selection can
         // fall back to a nearby slot. Pins wait for their exact identity.
         for (view_id, selected) in before {
-            let slots = self.slots(self.views.get(view_id));
-            let mut selection = self.views.get(view_id).sel;
+            let slots = self.slots(self.win.views.get(view_id));
+            let mut selection = self.win.views.get(view_id).sel;
             if selection.is_none() && slots > 0 {
                 selection = selected.map(|i| i.min(slots - 1));
             }
             let (anchor_alive, saved_anchor_alive, saved_selected_alive) = {
-                let view = self.views.get(view_id);
+                let view = self.win.views.get(view_id);
                 (
                     view.wall_anchor.as_ref().is_none_or(|(target, _)| {
                         target.session == session
@@ -106,7 +107,7 @@ impl App {
                         }),
                 )
             };
-            let view = self.views.get_mut(view_id);
+            let view = self.win.views.get_mut(view_id);
             view.sel = selection;
             if !anchor_alive {
                 view.wall_anchor = None;
@@ -127,8 +128,8 @@ impl App {
         self.hits.blocks.clear();
         self.hits.file_links.clear();
         self.hits.text_areas.clear();
-        for id in self.views.ids().collect::<Vec<_>>() {
-            if self.views.get(id).session == session {
+        for id in self.win.views.ids().collect::<Vec<_>>() {
+            if self.win.views.get(id).session == session {
                 self.refresh_view_geometry(id);
             }
         }

@@ -269,9 +269,9 @@ impl App {
                 _ => unreachable!("only pane navigation uses Ctrl+Alt"),
             };
             if let Some(id) =
-                crate::bsp::neighbor(&self.hits.pane_rects, self.layout.focus(), direction)
+                crate::bsp::neighbor(&self.hits.pane_rects, self.win.layout.focus(), direction)
             {
-                self.layout.set_focus(id);
+                self.win.layout.set_focus(id);
             }
             return;
         }
@@ -283,6 +283,7 @@ impl App {
             self.shell_scroll_drag = None;
             if !matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_)) {
                 if let Some(id) = self
+                    .win
                     .kinds
                     .iter()
                     .filter_map(|(&id, kind)| {
@@ -290,7 +291,7 @@ impl App {
                     })
                     .min()
                 {
-                    self.layout.set_focus(id);
+                    self.win.layout.set_focus(id);
                 } else {
                     self.set_kind(pane::Kind::Wall);
                 }
@@ -382,7 +383,7 @@ impl App {
         let Some(key) = self.shortcuts.resolve(key, Scope::Local) else {
             return;
         };
-        let pane = self.layout.focus();
+        let pane = self.win.layout.focus();
         // Every local Session action is applied to the view of the pane receiving the key.
         // A pane that shows no Session tab has no view to act on; the arms below keep the
         // kinds that do not need one (Detail's pin and scroll, Answer's scroll).
@@ -396,7 +397,7 @@ impl App {
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
         {
             if let Some(view) = view.filter(|&view| {
-                self.views.get(view).in_context
+                self.win.views.get(view).in_context
                     && matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_))
             }) {
                 self.session_input_geometry(view, pane, viewport_h);
@@ -442,14 +443,14 @@ impl App {
             KeyCode::Home | KeyCode::End | KeyCode::PageDown | KeyCode::PageUp
         ) {
             if let Some(view) = view {
-                self.views.get_mut(view).reveal_mapped = false;
+                self.win.views.get_mut(view).reveal_mapped = false;
             }
         }
 
         match key.code {
             KeyCode::Enter => {
                 // Show the detail of whatever is selected in *this* pane.
-                if view.is_some_and(|view| self.views.get(view).sel.is_some()) {
+                if view.is_some_and(|view| self.win.views.get(view).sel.is_some()) {
                     self.set_kind(pane::Kind::Detail);
                 }
             }
@@ -457,7 +458,7 @@ impl App {
                 let event = if self.kind() == pane::Kind::Detail {
                     self.detail_event(pane)
                 } else {
-                    let selected = view.and_then(|view| self.views.get(view).sel);
+                    let selected = view.and_then(|view| self.win.views.get(view).sel);
                     selected.and_then(|i| {
                         view.and_then(|view| self.view_record(view))
                             .and_then(|record| record.events().get(i))
@@ -485,8 +486,8 @@ impl App {
             }
             KeyCode::Char('t') => {
                 if let Some(view) = view {
-                    let next = self.views.get(view).size.next();
-                    self.views.get_mut(view).size = next;
+                    let next = self.win.views.get(view).size.next();
+                    self.win.views.get_mut(view).size = next;
                 }
             }
             KeyCode::Char('s') => {
@@ -502,22 +503,22 @@ impl App {
             }
             KeyCode::Home => {
                 if let Some(view) = view {
-                    let view = self.views.get_mut(view);
+                    let view = self.win.views.get_mut(view);
                     view.follow = false;
                     view.scroll = 0;
                 }
             }
             KeyCode::End => {
                 if let Some(id) = view {
-                    let max = self.views.get(id).max_scroll(viewport_h);
-                    let view = self.views.get_mut(id);
+                    let max = self.win.views.get(id).max_scroll(viewport_h);
+                    let view = self.win.views.get_mut(id);
                     view.follow = true;
                     view.scroll = max;
                 }
             }
             KeyCode::PageDown => {
                 if let Some(view) = view {
-                    let view = self.views.get_mut(view);
+                    let view = self.win.views.get_mut(view);
                     view.follow = false;
                     view.scroll = view.scroll.saturating_add(viewport_h.into());
                     view.clamp_scroll(viewport_h);
@@ -525,7 +526,7 @@ impl App {
             }
             KeyCode::PageUp => {
                 if let Some(view) = view {
-                    let view = self.views.get_mut(view);
+                    let view = self.win.views.get_mut(view);
                     view.follow = false;
                     view.scroll = view.scroll.saturating_sub(viewport_h.into());
                 }

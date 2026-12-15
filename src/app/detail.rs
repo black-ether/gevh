@@ -88,8 +88,9 @@ impl App {
     // show the wall the user was just working in instead of an ambiguous global
     // selection. Pinned and Live are unchanged.
     pub(crate) fn detail_event_index(&self, pane: crate::bsp::PaneId) -> Option<usize> {
-        let view = self.views.get(self.default_view_id()?);
+        let view = self.win.views.get(self.default_view_id()?);
         if self
+            .win
             .details
             .get(&pane)
             .is_none_or(|v| !v.live && v.pinned.is_none())
@@ -128,7 +129,7 @@ impl App {
     /// session only when no Session view exists at all.
     fn detail_source_session(&self) -> Option<SessionId> {
         self.default_view_id()
-            .map(|id| self.views.get(id).session)
+            .map(|id| self.win.views.get(id).session)
             .or_else(|| self.ws.active_id())
     }
 
@@ -136,7 +137,7 @@ impl App {
     /// target is currently available. A pin names its session even when the
     /// session or activity is missing, so resolution cannot fall back.
     pub(crate) fn detail_session(&self, pane: crate::bsp::PaneId) -> Option<SessionId> {
-        if let Some(detail) = self.details.get(&pane) {
+        if let Some(detail) = self.win.details.get(&pane) {
             if detail.live {
                 return self.detail_source_session();
             }
@@ -148,7 +149,7 @@ impl App {
     }
 
     pub(super) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailTarget> {
-        if self.details.get(&pane).is_some_and(|v| v.live) {
+        if self.win.details.get(&pane).is_some_and(|v| v.live) {
             let session = self.detail_source_session()?;
             let record = self.ws.get(session)?;
             return record
@@ -157,10 +158,10 @@ impl App {
                 .clone()
                 .map(|id| DetailTarget::new(session, id));
         }
-        if let Some(target) = self.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
+        if let Some(target) = self.win.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
             return self.resolve_target(target);
         }
-        let view = self.views.get(self.default_view_id()?);
+        let view = self.win.views.get(self.default_view_id()?);
         self.ws.get(view.session)?;
         view.sel
             .filter(|&i| i < self.slots(view))
@@ -197,19 +198,20 @@ impl App {
             // A pin whose event disappeared becomes a Follow view, unless its own
             // session is a recording that may still reveal the pinned activity.
             let waiting_on_playback = self
+                .win
                 .details
                 .get(&pane)
                 .and_then(|view| view.pinned.as_ref())
                 .and_then(|target| self.ws.get(target.session))
                 .is_some_and(|record| record.playback().is_some());
             if !waiting_on_playback {
-                if let Some(view) = self.details.get_mut(&pane) {
+                if let Some(view) = self.win.details.get_mut(&pane) {
                     view.pinned = None;
                 }
                 event = self.detail_id(pane);
             }
         }
-        let view = self.details.entry(pane).or_default();
+        let view = self.win.details.entry(pane).or_default();
         view.viewport.show(event);
         view
     }
@@ -271,7 +273,7 @@ impl App {
     }
 
     pub(super) fn toggle_live(&mut self, pane: crate::bsp::PaneId) {
-        let view = self.details.entry(pane).or_default();
+        let view = self.win.details.entry(pane).or_default();
         view.live = !view.live;
         view.pinned = None;
         self.prepare_detail(pane);
@@ -298,14 +300,14 @@ impl App {
             let id = self.answer_event()?.id;
             Some(DetailTarget::new(session, DetailId::Demo(id)))
         });
-        let viewport = self.answers.entry(pane).or_default();
+        let viewport = self.win.answers.entry(pane).or_default();
         viewport.show(event);
         viewport
     }
 
     fn answer_session(&self) -> Option<SessionId> {
         self.default_view_id()
-            .map(|id| self.views.get(id).session)
+            .map(|id| self.win.views.get(id).session)
             .or_else(|| self.ws.active_id())
     }
 
@@ -320,7 +322,7 @@ impl App {
         let record = self.ws.get(self.answer_session()?)?;
         let events = record.events();
         self.default_view_id()
-            .and_then(|id| self.views.get(id).sel)
+            .and_then(|id| self.win.views.get(id).sel)
             .and_then(|index| events.get(index))
             .and_then(|event| {
                 if event.kind == data::Kind::Answer {

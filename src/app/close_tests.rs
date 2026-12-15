@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn closing_the_last_pane_requires_quit_confirmation() {
     let mut app = App::new();
-    assert_eq!(app.layout.pane_count(), 1);
+    assert_eq!(app.win.layout.pane_count(), 1);
     app.close_focused_pane();
     assert!(app.confirm_quit);
     assert!(!app.quit);
@@ -13,7 +13,7 @@ fn closing_the_last_pane_requires_quit_confirmation() {
 fn tab_dropdown_changes_only_the_pane_that_owns_it() {
     let mut app = App::new();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let other = app.layout.focus();
+    let other = app.win.layout.focus();
     let other_kind = app.kind();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
     terminal
@@ -45,7 +45,7 @@ fn tab_dropdown_changes_only_the_pane_that_owns_it() {
 #[test]
 fn custom_shell_keeps_invalid_input_and_opens_a_corrected_path() {
     let mut app = App::new();
-    let owner = app.layout.focus();
+    let owner = app.win.layout.focus();
     app.tab_menu = Some((owner, Rect::new(2, 2, 8, 1)));
     app.open_shell_menu();
     let custom_index = app.shell_menu.as_ref().unwrap().choices.len();
@@ -70,7 +70,7 @@ fn custom_shell_keeps_invalid_input_and_opens_a_corrected_path() {
     app.handle_key(enter, 10);
     assert!(app.custom_shell.is_none());
     let shell_id = app.focused_shell_id();
-    assert_eq!(app.layout.focus(), owner);
+    assert_eq!(app.win.layout.focus(), owner);
     assert_eq!(app.shells[&shell_id].title(), crate::shell::label(&shell));
 }
 
@@ -78,7 +78,7 @@ fn custom_shell_keeps_invalid_input_and_opens_a_corrected_path() {
 #[test]
 fn shell_dropdown_opens_command_prompt_in_the_menu_pane() {
     let mut app = App::new();
-    let owner = app.layout.focus();
+    let owner = app.win.layout.focus();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -119,7 +119,7 @@ fn shell_dropdown_opens_command_prompt_in_the_menu_pane() {
         10,
     );
     let shell_id = app.focused_shell_id();
-    assert_eq!(app.layout.focus(), owner);
+    assert_eq!(app.win.layout.focus(), owner);
     assert!(app.shells[&shell_id].title().eq_ignore_ascii_case("cmd"));
     assert!(app.tab_menu.is_none());
     assert!(app.shell_menu.is_none());
@@ -152,19 +152,19 @@ fn clicking_plus_adds_a_tab_and_keeps_plus_at_the_same_position() {
     assert_eq!(app.kind_in(id), pane::Kind::SessionTab(1));
     app.close_focused_tab();
     assert_eq!(app.extra_session_tabs(id), &[2]);
-    assert_eq!(app.layout.pane_count(), 1);
+    assert_eq!(app.win.layout.pane_count(), 1);
 }
 
 #[test]
 fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
     let mut app = App::new();
     let close = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT);
-    let id = app.layout.focus();
+    let id = app.win.layout.focus();
 
     app.handle_key(close, 5);
     assert_eq!(app.kind(), pane::Kind::Detail);
     assert!(!app.tab_is_open(id, pane::Kind::Wall));
-    assert_eq!(app.layout.pane_count(), 1);
+    assert_eq!(app.win.layout.pane_count(), 1);
     assert!(!app.quit);
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -191,7 +191,7 @@ fn closing_a_tab_returns_to_session_without_closing_its_pane() {
     app.set_kind(pane::Kind::Detail);
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
     assert_eq!(app.kind(), pane::Kind::Wall);
-    assert_eq!(app.layout.pane_count(), 1);
+    assert_eq!(app.win.layout.pane_count(), 1);
     assert!(!app.quit);
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -236,7 +236,7 @@ fn close_tab_targets_the_focused_pane_when_the_pointer_is_elsewhere() {
 
     let mut app = App::new();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let focused = app.layout.focus();
+    let focused = app.win.layout.focus();
     let shell = pane::Kind::Shell(app.focused_shell_id());
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
@@ -260,10 +260,10 @@ fn close_tab_targets_the_focused_pane_when_the_pointer_is_elsewhere() {
 
     app.add_session_tab(focused);
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
-    assert_eq!(app.layout.focus(), focused);
+    assert_eq!(app.win.layout.focus(), focused);
     assert_eq!(app.kind_in(focused), shell);
     assert!(app.extra_session_tabs(focused).is_empty());
-    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.win.layout.pane_count(), 2);
 }
 
 /// The wall is closable like any other pane once there is more than one.
@@ -271,14 +271,14 @@ fn close_tab_targets_the_focused_pane_when_the_pointer_is_elsewhere() {
 fn the_wall_pane_can_be_closed_when_it_is_not_the_last() {
     let mut app = App::new();
     app.split_focused(crate::bsp::Dir::Vertical);
-    assert_eq!(app.layout.pane_count(), 2);
-    app.layout.set_focus(0);
+    assert_eq!(app.win.layout.pane_count(), 2);
+    app.win.layout.set_focus(0);
     assert_eq!(app.kind_in(0), pane::Kind::Wall);
     app.close_focused_pane();
-    assert_eq!(app.layout.pane_count(), 1);
+    assert_eq!(app.win.layout.pane_count(), 1);
     assert!(!app.quit, "one pane is left, so the app stays up");
     assert!(
-        !app.kinds.contains_key(&0),
+        !app.win.kinds.contains_key(&0),
         "the wall's kind went with its pane"
     );
 }

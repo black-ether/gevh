@@ -82,6 +82,7 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     let mut app = App::from_session(session);
     app.open_prompt_workspace();
     let detail = *app
+        .win
         .kinds
         .iter()
         .find(|(_, k)| **k == Kind::Detail)
@@ -154,35 +155,35 @@ fn two_session_panels_navigate_selection_scroll_and_follow_independently() {
         app.view_id(right, None).unwrap(),
     );
     assert_ne!(left_view, right_view);
-    assert_eq!(app.views.get(left_view).sel, Some(0));
-    assert_eq!(app.views.get(right_view).sel, Some(0));
+    assert_eq!(app.win.views.get(left_view).sel, Some(0));
+    assert_eq!(app.win.views.get(right_view).sel, Some(0));
 
     // A click selects in the pane under the pointer, and only there.
     let (slot, target) = tile(&app, right, 4);
     assert_ne!(slot, 0);
     click(&mut app, target);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.views.get(right_view).sel, Some(slot));
-    assert_eq!(app.views.get(left_view).sel, Some(0));
+    assert_eq!(app.win.views.get(right_view).sel, Some(slot));
+    assert_eq!(app.win.views.get(left_view).sel, Some(0));
 
     // Arrow keys move the focused view one slot, leaving the other alone.
     key(&mut app, KeyCode::Right);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.views.get(right_view).sel, Some(slot + 1));
-    assert_eq!(app.views.get(left_view).sel, Some(0));
+    assert_eq!(app.win.views.get(right_view).sel, Some(slot + 1));
+    assert_eq!(app.win.views.get(left_view).sel, Some(0));
 
     // The wheel scrolls and drops Follow in the view it lands on.
-    let scroll_before = app.views.get(right_view).scroll;
+    let scroll_before = app.win.views.get(right_view).scroll;
     wheel(&mut app, MouseEventKind::ScrollDown, right);
     wheel(&mut app, MouseEventKind::ScrollDown, right);
     frame(&mut app, &mut terminal);
     assert!(
-        app.views.get(right_view).scroll > scroll_before,
+        app.win.views.get(right_view).scroll > scroll_before,
         "the wheel did not scroll the pane it landed in"
     );
-    assert!(!app.views.get(right_view).follow);
-    assert_eq!(app.views.get(left_view).scroll, 0);
-    assert_eq!(app.views.get(left_view).sel, Some(0));
+    assert!(!app.win.views.get(right_view).follow);
+    assert_eq!(app.win.views.get(left_view).scroll, 0);
+    assert_eq!(app.win.views.get(left_view).sel, Some(0));
 
     // Follow is per view: End engages it in one wall only.
     let lower = tile(&app, left, 2).1;
@@ -190,14 +191,14 @@ fn two_session_panels_navigate_selection_scroll_and_follow_independently() {
     frame(&mut app, &mut terminal);
     key(&mut app, KeyCode::End);
     frame(&mut app, &mut terminal);
-    assert!(app.views.get(left_view).follow);
-    assert!(!app.views.get(right_view).follow);
-    let right_scroll = app.views.get(right_view).scroll;
+    assert!(app.win.views.get(left_view).follow);
+    assert!(!app.win.views.get(right_view).follow);
+    let right_scroll = app.win.views.get(right_view).scroll;
     key(&mut app, KeyCode::Home);
     frame(&mut app, &mut terminal);
-    assert!(!app.views.get(left_view).follow);
-    assert_eq!(app.views.get(left_view).scroll, 0);
-    assert_eq!(app.views.get(right_view).scroll, right_scroll);
+    assert!(!app.win.views.get(left_view).follow);
+    assert_eq!(app.win.views.get(left_view).scroll, 0);
+    assert_eq!(app.win.views.get(right_view).scroll, right_scroll);
 }
 
 // Two Session tabs inside one pane: keys act on the tab on display, and each tab
@@ -217,8 +218,8 @@ fn two_session_tabs_in_one_panel_navigate_independently() {
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Right);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.views.get(extra).sel, Some(1));
-    assert_eq!(app.views.get(wall_view).sel, Some(0));
+    assert_eq!(app.win.views.get(extra).sel, Some(1));
+    assert_eq!(app.win.views.get(wall_view).sel, Some(0));
 
     // Switching to the Wall tab moves the keys to the Wall view.
     let wall_tab = tab_rect(&app, 0, Kind::Wall);
@@ -227,9 +228,9 @@ fn two_session_tabs_in_one_panel_navigate_independently() {
     assert_eq!(app.kind_in(0), Kind::Wall);
     key(&mut app, KeyCode::Right);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.views.get(wall_view).sel, Some(1));
+    assert_eq!(app.win.views.get(wall_view).sel, Some(1));
     assert_eq!(
-        app.views.get(extra).sel,
+        app.win.views.get(extra).sel,
         Some(1),
         "the hidden Session tab did not move"
     );
@@ -239,11 +240,11 @@ fn two_session_tabs_in_one_panel_navigate_independently() {
     click(&mut app, extra_tab);
     frame(&mut app, &mut terminal);
     assert_eq!(app.kind_in(0), Kind::SessionTab(1));
-    assert_eq!(app.views.get(extra).sel, Some(1));
+    assert_eq!(app.win.views.get(extra).sel, Some(1));
     key(&mut app, KeyCode::Right);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.views.get(extra).sel, Some(2));
-    assert_eq!(app.views.get(wall_view).sel, Some(1));
+    assert_eq!(app.win.views.get(extra).sel, Some(2));
+    assert_eq!(app.win.views.get(wall_view).sel, Some(1));
 }
 
 // Execution and Context in one frame, each navigating on its own: selection,
@@ -269,20 +270,20 @@ fn execution_and_context_panes_navigate_and_pan_independently() {
     let mode = mode_button(&app, right);
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
-    assert!(app.views.get(right_view).in_context);
-    assert!(!app.views.get(left_view).in_context);
+    assert!(app.win.views.get(right_view).in_context);
+    assert!(!app.win.views.get(left_view).in_context);
 
     // Context navigation happens in the Context pane only.
-    let left_before = app.views.get(left_view).sel;
+    let left_before = app.win.views.get(left_view).sel;
     key(&mut app, KeyCode::Right);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.views.get(left_view).sel, left_before);
+    assert_eq!(app.win.views.get(left_view).sel, left_before);
     assert_eq!(app.default_view_id(), Some(right_view));
 
     // A larger brick makes the Context row overflow its pane, so it can pan.
     key(&mut app, KeyCode::Char('t'));
     frame(&mut app, &mut terminal);
-    let view = app.views.get(right_view);
+    let view = app.win.views.get(right_view);
     assert!(
         view.max_left() > 0,
         "longest {} per_row {}",
@@ -304,16 +305,16 @@ fn execution_and_context_panes_navigate_and_pan_independently() {
     );
 
     // Shift+wheel pans the Context view under the pointer, and only it.
-    let context_slot = app.views.get(right_view).sel;
+    let context_slot = app.win.views.get(right_view).sel;
     shift_wheel(&mut app, MouseEventKind::ScrollRight, right);
     frame(&mut app, &mut terminal);
-    assert!(app.views.get(right_view).left > 0);
-    assert!(app.views.get(right_view).context_panned);
-    assert_eq!(app.views.get(right_view).sel, context_slot);
-    assert_eq!(app.views.get(left_view).left, 0);
-    assert_eq!(app.views.get(left_view).sel, left_before);
-    assert_eq!(app.views.get(right_view).left_column(), {
-        let left = app.views.get(right_view).left;
+    assert!(app.win.views.get(right_view).left > 0);
+    assert!(app.win.views.get(right_view).context_panned);
+    assert_eq!(app.win.views.get(right_view).sel, context_slot);
+    assert_eq!(app.win.views.get(left_view).left, 0);
+    assert_eq!(app.win.views.get(left_view).sel, left_before);
+    assert_eq!(app.win.views.get(right_view).left_column(), {
+        let left = app.win.views.get(right_view).left;
         assert!(left >= 3, "pan moved {left} occurrences");
         left
     });
@@ -336,7 +337,7 @@ fn execution_and_context_panes_navigate_and_pan_independently() {
         Some(right_view),
         "a Context drag did not become the Detail source"
     );
-    assert_eq!(app.views.get(left_view).left, 0);
+    assert_eq!(app.win.views.get(left_view).left, 0);
 }
 
 // Brick size and Follow belong to one view; the other keeps its own.
@@ -350,16 +351,16 @@ fn brick_size_and_follow_stay_per_view() {
         app.view_id(left, None).unwrap(),
         app.view_id(right, None).unwrap(),
     );
-    let default_size = app.views.get(right_view).size;
+    let default_size = app.win.views.get(right_view).size;
 
-    app.layout.set_focus(left);
+    app.win.layout.set_focus(left);
     key(&mut app, KeyCode::Char('t'));
     frame(&mut app, &mut terminal);
-    let sized = app.views.get(left_view).size;
+    let sized = app.win.views.get(left_view).size;
     assert_ne!(sized, default_size);
-    assert_eq!(app.views.get(right_view).size, default_size);
-    assert_eq!(app.views.get(left_view).flow.size, sized);
-    assert_eq!(app.views.get(right_view).flow.size, default_size);
+    assert_eq!(app.win.views.get(right_view).size, default_size);
+    assert_eq!(app.win.views.get(left_view).flow.size, sized);
+    assert_eq!(app.win.views.get(right_view).flow.size, default_size);
 
     // The rendered walls show each view's own brick height.
     let heights = |pane: PaneId| {
@@ -380,20 +381,20 @@ fn brick_size_and_follow_stay_per_view() {
 
     // Follow ends up per view: one wall follows, the other stays parked.
     key(&mut app, KeyCode::End);
-    app.layout.set_focus(right);
+    app.win.layout.set_focus(right);
     key(&mut app, KeyCode::Home);
     frame(&mut app, &mut terminal);
-    assert!(app.views.get(left_view).follow);
-    assert!(!app.views.get(right_view).follow);
-    assert_eq!(app.views.get(right_view).scroll, 0);
+    assert!(app.win.views.get(left_view).follow);
+    assert!(!app.win.views.get(right_view).follow);
+    assert_eq!(app.win.views.get(right_view).scroll, 0);
 }
 
 #[test]
 fn text_selection_stays_in_its_pane_in_both_split_directions() {
     for dir in [Dir::Horizontal, Dir::Vertical] {
         let mut app = app_with_events(4);
-        let origin = app.layout.focus();
-        let other = app.layout.split(origin, dir, 0.59).unwrap();
+        let origin = app.win.layout.focus();
+        let other = app.win.layout.split(origin, dir, 0.59).unwrap();
         app.set_kind_in(origin, Kind::Answer);
         app.set_kind_in(other, Kind::System);
         app.handle_paste("NEIGHBOR");
@@ -601,8 +602,8 @@ fn wheel_dispatch_at_every_split_cell() {
     let mut app =
         App::load_recording("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
     let (left, right) = two_panes(&mut app, Kind::Detail);
-    let bottom = app.layout.split(right, Dir::Vertical, 0.55).unwrap();
-    let corner = app.layout.split(bottom, Dir::Horizontal, 0.45).unwrap();
+    let bottom = app.win.layout.split(right, Dir::Vertical, 0.55).unwrap();
+    let corner = app.win.layout.split(bottom, Dir::Horizontal, 0.45).unwrap();
     app.set_kind_in(bottom, Kind::Detail);
     app.set_kind_in(corner, Kind::Detail);
     for (w, h, focus, timeline) in [
@@ -610,14 +611,14 @@ fn wheel_dispatch_at_every_split_cell() {
         (114, 29, corner, false),
         (157, 43, right, true),
     ] {
-        app.layout.set_focus(focus);
+        app.win.layout.set_focus(focus);
         app.show_timeline = timeline;
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         frame(&mut app, &mut terminal);
         assert_eq!(app.hits.timeline_track.is_some(), timeline);
         // Derive expected cells independently of the mouse hit list. Include the
         // scrollbar, exclude the border, tab strip and Detail action row.
-        let panes = app.layout.panes(app.hits.tree.unwrap().0);
+        let panes = app.win.layout.panes(app.hits.tree.unwrap().0);
         assert_eq!(panes.len(), 4);
         for p in &panes {
             // Give every viewport room to move regardless of the recorded event length.
@@ -636,7 +637,7 @@ fn wheel_dispatch_at_every_split_cell() {
                     mouse(&mut app, MouseEventKind::ScrollDown, x, y);
                 }
                 for p in &panes {
-                    let v = &mut app.details.get_mut(&p.id).unwrap().viewport;
+                    let v = &mut app.win.details.get_mut(&p.id).unwrap().viewport;
                     assert_eq!(
                         v.scroll,
                         if Some(p.id) == owner { 6 } else { 0 },
@@ -645,10 +646,10 @@ fn wheel_dispatch_at_every_split_cell() {
                     );
                     v.scroll = 0;
                 }
-                assert_eq!(app.layout.focus(), focus);
+                assert_eq!(app.win.layout.focus(), focus);
             }
         }
-        app.layout.nudge(Dir::Horizontal, 0.1);
+        app.win.layout.nudge(Dir::Horizontal, 0.1);
     }
 }
 
@@ -656,9 +657,9 @@ fn wheel_dispatch_at_every_split_cell() {
 fn wheel_ignores_chrome_and_never_retargets_keyboard() {
     let mut app = app_with_events(120);
     let (left, right) = two_panes(&mut app, Kind::Wall);
-    let below = app.layout.split(right, Dir::Vertical, 0.5).unwrap();
+    let below = app.win.layout.split(right, Dir::Vertical, 0.5).unwrap();
     app.set_kind_in(below, Kind::System);
-    app.layout.set_focus(left);
+    app.win.layout.set_focus(left);
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     frame(&mut app, &mut terminal);
     let mut edges = vec![(0, 0), (99, 27)];
@@ -687,18 +688,18 @@ fn wheel_ignores_chrome_and_never_retargets_keyboard() {
         .rect;
     mouse(&mut app, MouseEventKind::ScrollDown, r.x, r.y);
     app.handle_paste("ignored");
-    assert_eq!(app.layout.focus(), left);
+    assert_eq!(app.win.layout.focus(), left);
     app.set_kind_in(below, Kind::Wall);
     mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
     assert!(app.view().follow);
     frame(&mut app, &mut terminal);
     mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
     assert!(!app.view().follow);
-    assert_eq!(app.layout.focus(), left);
+    assert_eq!(app.win.layout.focus(), left);
 
     // Do not trust a previous frame between changing a ratio and drawing.
     app.view_mut().follow = true;
-    app.layout.nudge(Dir::Horizontal, 0.2);
+    app.win.layout.nudge(Dir::Horizontal, 0.2);
     mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
     assert!(app.view().follow);
     let mut resized = Terminal::new(TestBackend::new(132, 42)).unwrap();
@@ -740,8 +741,10 @@ fn session_navigation_uses_the_receiving_pane_width() {
     let expected = per_row(left_body.width);
     assert_ne!(expected, per_row(right_body.width));
     assert_eq!(app.hits.wall, left_body);
-    let expected_max = (app.demo_arrived().div_ceil(expected) as u16)
-        .saturating_sub(app.view().wall_window_h(app.window_rows, left_body.height));
+    let expected_max = (app.demo_arrived().div_ceil(expected) as u16).saturating_sub(
+        app.view()
+            .wall_window_h(app.win.window_rows, left_body.height),
+    );
     assert_eq!(app.hits.wall_max_scroll, usize::from(expected_max));
     key(&mut app, KeyCode::Char('j'));
     assert_eq!(app.view().sel, Some(expected));
@@ -756,7 +759,7 @@ fn session_navigation_uses_the_receiving_pane_width() {
     // other pane's inspection position untouched.
     let right_view = app.view_id(right, None).unwrap();
     let left_view = app.view_id(left, None).unwrap();
-    assert_eq!(app.views.get(right_view).flow.width, right_body.width);
-    assert_eq!(app.views.get(right_view).sel, None);
-    assert_eq!(app.views.get(left_view).sel, Some(expected));
+    assert_eq!(app.win.views.get(right_view).flow.width, right_body.width);
+    assert_eq!(app.win.views.get(right_view).sel, None);
+    assert_eq!(app.win.views.get(left_view).sel, Some(expected));
 }

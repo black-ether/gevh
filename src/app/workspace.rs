@@ -167,7 +167,7 @@ pub(crate) struct Projection {
 }
 
 /// One session. The record is the authoritative owner of everything the session
-/// itself provides; presentation state stays on `App`.
+/// itself provides; presentation state lives in `WindowState`.
 pub(crate) struct SessionRecord {
     id: SessionId,
     source: SessionSource,

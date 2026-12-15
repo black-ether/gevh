@@ -333,32 +333,6 @@ impl Layout {
         find(&self.root, focus).unwrap_or(Dir::Vertical)
     }
 
-    /// The ratio of the deepest split enclosing the focused pane, if any.
-    pub fn ratio_of_focused(&self) -> Option<f32> {
-        let focus = self.focus;
-        fn find(n: &Node, focus: PaneId) -> Option<f32> {
-            let Node::Split {
-                ratio,
-                first,
-                second,
-                ..
-            } = n
-            else {
-                return None;
-            };
-            let inside = match first.as_ref() {
-                Node::Pane(p) => *p == focus,
-                _ => contains_pane(first, focus),
-            };
-            if inside {
-                find(first, focus).or(Some(*ratio))
-            } else {
-                find(second, focus).or(Some(*ratio))
-            }
-        }
-        find(&self.root, focus)
-    }
-
     pub fn panes(&self, area: Rect) -> Vec<Pane> {
         let mut out = Vec::new();
         collect(&self.root, area, &mut out);

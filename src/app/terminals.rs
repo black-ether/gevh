@@ -33,12 +33,12 @@ impl App {
 
     pub(super) fn remove_unused_shell(&mut self, shell_id: ShellId) {
         let shell_kind = pane::Kind::Shell(shell_id);
-        if self.kinds.values().any(|&kind| kind == shell_kind) {
+        if self.win.kinds.values().any(|&kind| kind == shell_kind) {
             return;
         }
         self.shells.remove(&shell_id);
         self.missing_shells.remove(&shell_id);
-        self.closed_tabs.retain(|&(_, kind)| kind != shell_kind);
+        self.win.closed_tabs.retain(|&(_, kind)| kind != shell_kind);
         if self
             .shell_scroll_drag
             .is_some_and(|(_, shell, _)| shell == shell_id)
@@ -118,7 +118,7 @@ impl App {
 
     pub(super) fn try_open_shell(&mut self, shell: &std::path::Path) -> std::io::Result<()> {
         let tab = self.spawn_shell(shell)?;
-        let shell_id = self.insert_shell(tab, self.layout.focus());
+        let shell_id = self.insert_shell(tab, self.win.layout.focus());
         self.set_kind(pane::Kind::Shell(shell_id));
         Ok(())
     }
@@ -132,7 +132,10 @@ impl App {
             .into_iter()
             .filter(|&shell| {
                 self.terminal_owner(shell) == Some(Some(id))
-                    && !self.closed_tabs.contains(&(id, pane::Kind::Shell(shell)))
+                    && !self
+                        .win
+                        .closed_tabs
+                        .contains(&(id, pane::Kind::Shell(shell)))
             })
             .collect()
     }
@@ -201,12 +204,12 @@ impl App {
     /// already serve the pane — shared tabs with no owner — are reused rather than duplicated, so
     /// the strip ends up exactly as wide as the saved one.
     pub fn open_restored_terminals(&mut self) {
-        let mut pending: Vec<_> = std::mem::take(&mut self.pending_shells)
+        let mut pending: Vec<_> = std::mem::take(&mut self.win.pending_shells)
             .into_iter()
             .collect();
         pending.sort_by_key(|(pane, _)| *pane);
         for (pane, plan) in pending {
-            if !self.layout.contains(pane) {
+            if !self.win.layout.contains(pane) {
                 continue;
             }
             let mut terminals = self.pane_terminals(pane);

@@ -3,7 +3,8 @@
 //! A [`SessionView`] owns everything that decides how one Session wall is shown and
 //! inspected: display mode, brick size, selection, viewport, horizontal pan, reflow
 //! bookkeeping and the geometry cache. The session itself, its shared projection and
-//! the recording clock stay in `App`, so another view never duplicates session data.
+//! the recording clock stay in the workspace's `SessionRecord`, so another view never
+//! duplicates session data.
 //!
 //! Views have stable identities (`SessionViewId`), independent of the pane or tab
 //! that displays them. `App` allocates one per open Session tab — the pane's Session
@@ -17,8 +18,8 @@
 //!   the session's `SessionRecord` in the workspace, once per session. They are
 //!   derived from the snapshot and do not depend on how any view is configured.
 //! - The recording/playback engine, the live reader and the demo clock live on that
-//!   same record. `App` keeps only window-local playback state: the timeline drag
-//!   gesture and the frame deadline.
+//!   same record. The window's layout, views and focus live in `WindowState`; `App`
+//!   keeps only transient input state: the timeline drag gesture and the frame deadline.
 //! - Everything in this module is per view: inspection state, the derived slot count
 //!   for the current mode, and the geometry cache built for that view's mode and size.
 

@@ -22,7 +22,7 @@ fn synthetic(snapshot: Snapshot) -> SessionSource {
 }
 
 fn detail_pane(app: &mut App) -> crate::bsp::PaneId {
-    let pane = app.layout.split(0, Dir::Horizontal, 0.5).unwrap();
+    let pane = app.win.layout.split(0, Dir::Horizontal, 0.5).unwrap();
     app.set_kind_in(pane, pane::Kind::Detail);
     pane
 }
@@ -32,10 +32,10 @@ fn every_session_view_binds_to_a_valid_session() {
     let mut app = App::new();
     let session = app.current_session_id();
     app.add_session_tab(0);
-    let views: Vec<_> = app.views.ids().collect();
+    let views: Vec<_> = app.win.views.ids().collect();
     assert_eq!(views.len(), 2);
     for &view in &views {
-        assert_eq!(app.views.get(view).session, session);
+        assert_eq!(app.win.views.get(view).session, session);
         assert!(app.ws.get(session).is_some());
         assert_eq!(app.view_session(view), session);
     }
@@ -47,19 +47,19 @@ fn every_session_view_binds_to_a_valid_session() {
     assert!(app.ws.get(session).is_none());
     assert!(app.ws.get(replacement).is_some());
     for &view in &views {
-        assert_eq!(app.views.get(view).session, replacement);
-        assert!(app.ws.get(app.views.get(view).session).is_some());
+        assert_eq!(app.win.views.get(view).session, replacement);
+        assert!(app.ws.get(app.win.views.get(view).session).is_some());
     }
 
     // Closing both open Session tabs drops both views; reopening binds a fresh
     // view to the live record.
     app.close_focused_tab();
     app.close_focused_tab();
-    assert_eq!(app.views.len(), 0);
+    assert_eq!(app.win.views.len(), 0);
     app.set_kind(pane::Kind::Wall);
     let reopened = app.view_id(0, None).unwrap();
-    assert_eq!(app.views.get(reopened).session, replacement);
-    assert!(app.ws.get(app.views.get(reopened).session).is_some());
+    assert_eq!(app.win.views.get(reopened).session, replacement);
+    assert!(app.ws.get(app.win.views.get(reopened).session).is_some());
 }
 
 #[test]
@@ -67,10 +67,10 @@ fn two_views_of_one_session_share_its_authoritative_projection() {
     let mut app = App::from_session(codex_session());
     let session = app.current_session_id();
     app.add_session_tab(0);
-    let views: Vec<_> = app.views.ids().collect();
+    let views: Vec<_> = app.win.views.ids().collect();
     assert_eq!(views.len(), 2);
     for &view in &views {
-        assert_eq!(app.views.get(view).session, session);
+        assert_eq!(app.win.views.get(view).session, session);
     }
     let first = app.view_record(views[0]).unwrap().projection();
     let second = app.view_record(views[1]).unwrap().projection();
@@ -78,8 +78,8 @@ fn two_views_of_one_session_share_its_authoritative_projection() {
         std::ptr::eq(first, second),
         "views should share one projection"
     );
-    assert_eq!(app.views.get(views[0]).slots, app.wall_ids().len());
-    assert_eq!(app.views.get(views[1]).slots, app.wall_ids().len());
+    assert_eq!(app.win.views.get(views[0]).slots, app.wall_ids().len());
+    assert_eq!(app.win.views.get(views[1]).slots, app.wall_ids().len());
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn matching_activity_ids_in_two_records_never_resolve_across_sessions() {
     assert_ne!(first_session, second_session);
 
     let first_view = app.view_id(0, None).unwrap();
-    let second_view = app.views.allocate(second_session);
+    let second_view = app.win.views.allocate(second_session);
     app.sync_session(second_session);
     let first_ids = app
         .ws
@@ -161,17 +161,17 @@ fn projection_updates_only_reindex_views_bound_to_the_updated_session() {
     let first_session = app.current_session_id();
     let second_session = app.ws.insert_synthetic(synthetic(second));
     let first_view = app.view_id(0, None).unwrap();
-    let second_view = app.views.allocate(second_session);
+    let second_view = app.win.views.allocate(second_session);
     app.sync_session(second_session);
     {
-        let view = app.views.get_mut(second_view);
+        let view = app.win.views.get_mut(second_view);
         view.sel = Some(1);
         view.scroll = 3;
         view.follow = false;
         view.size = Size::Large;
     }
     let before = inspection(&app, second_view);
-    let first_before = app.views.get(first_view).slots;
+    let first_before = app.win.views.get(first_view).slots;
 
     let replacement = gev_session("tests/fixtures/gev/direct/events.jsonl");
     app.ws
@@ -181,7 +181,7 @@ fn projection_updates_only_reindex_views_bound_to_the_updated_session() {
     app.sync_session(first_session);
 
     assert_ne!(
-        app.views.get(first_view).slots,
+        app.win.views.get(first_view).slots,
         first_before,
         "the updated session's view should reindex"
     );
@@ -190,7 +190,7 @@ fn projection_updates_only_reindex_views_bound_to_the_updated_session() {
         before,
         "an unrelated session's view must not change"
     );
-    assert_eq!(app.views.get(second_view).session, second_session);
+    assert_eq!(app.win.views.get(second_view).session, second_session);
     assert!(app.ws.get(second_session).is_some());
 }
 
@@ -204,13 +204,13 @@ fn detail_follows_the_source_view_and_its_session() {
     let first_session = app.current_session_id();
     let second_session = app.ws.insert_synthetic(synthetic(second));
     let first_view = app.view_id(0, None).unwrap();
-    let second_view = app.views.allocate(second_session);
+    let second_view = app.win.views.allocate(second_session);
     app.sync_session(second_session);
-    app.views.get_mut(first_view).sel = Some(0);
-    app.views.get_mut(second_view).sel = Some(1);
+    app.win.views.get_mut(first_view).sel = Some(0);
+    app.win.views.get_mut(second_view).sel = Some(1);
     let detail = detail_pane(&mut app);
 
-    app.session_focus = Some(second_view);
+    app.win.session_focus = Some(second_view);
     let target = app
         .detail_id(detail)
         .expect("the focused view has a target");
@@ -227,18 +227,18 @@ fn detail_follows_the_source_view_and_its_session() {
 
     app.view_mut_in(second_view).in_context = true;
     assert!(app.detail_in_context());
-    app.session_focus = Some(first_view);
+    app.win.session_focus = Some(first_view);
     let target = app.detail_id(detail).expect("the first view has a target");
     assert_eq!(target.session, first_session);
     assert!(!app.detail_in_context());
 
     // A pin stays fixed to the qualified session even when focus moves.
-    app.session_focus = Some(second_view);
+    app.win.session_focus = Some(second_view);
     let pinned = app.detail_id(detail).unwrap();
-    app.details.entry(detail).or_default().pinned = Some(pinned.clone());
-    app.session_focus = Some(first_view);
+    app.win.details.entry(detail).or_default().pinned = Some(pinned.clone());
+    app.win.session_focus = Some(first_view);
     assert_eq!(app.detail_id(detail), Some(pinned));
-    app.details.entry(detail).or_default().pinned = None;
+    app.win.details.entry(detail).or_default().pinned = None;
     assert_eq!(
         app.detail_id(detail).map(|target| target.session),
         Some(first_session)
@@ -247,7 +247,7 @@ fn detail_follows_the_source_view_and_its_session() {
 
 impl App {
     fn view_mut_in(&mut self, view: SessionViewId) -> &mut SessionView {
-        self.views.get_mut(view)
+        self.win.views.get_mut(view)
     }
 }
 
@@ -256,6 +256,7 @@ fn pins_remain_correct_across_playback_seek_and_restart() {
     let mut app = App::load_recording("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     app.open_prompt_workspace();
     let detail = *app
+        .win
         .kinds
         .iter()
         .find(|(_, kind)| **kind == pane::Kind::Detail)
@@ -264,7 +265,7 @@ fn pins_remain_correct_across_playback_seek_and_restart() {
     let session = app.current_session_id();
     app.view_mut().sel = Some(7);
     app.toggle_detail_pin(detail);
-    let pinned = app.details[&detail]
+    let pinned = app.win.details[&detail]
         .pinned
         .clone()
         .expect("the selected activity is pinned");
@@ -272,9 +273,9 @@ fn pins_remain_correct_across_playback_seek_and_restart() {
 
     let t = Instant::now();
     app.control_at(PlaybackAction::Toggle, t);
-    assert_eq!(app.details[&detail].pinned, Some(pinned.clone()));
+    assert_eq!(app.win.details[&detail].pinned, Some(pinned.clone()));
     assert_eq!(
-        app.details[&detail].pinned.as_ref().unwrap().session,
+        app.win.details[&detail].pinned.as_ref().unwrap().session,
         session
     );
     assert_eq!(
@@ -286,7 +287,7 @@ fn pins_remain_correct_across_playback_seek_and_restart() {
     app.seek(Duration::MAX);
     assert_eq!(app.detail_id(detail), Some(pinned.clone()));
     app.seek(Duration::ZERO);
-    assert_eq!(app.details[&detail].pinned, Some(pinned.clone()));
+    assert_eq!(app.win.details[&detail].pinned, Some(pinned.clone()));
     assert_eq!(app.detail_id(detail), None);
     app.seek(Duration::MAX);
     assert_eq!(app.detail_id(detail), Some(pinned));
@@ -315,15 +316,15 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     let other_session = app.ws.insert_synthetic(synthetic(gev_session(
         "tests/fixtures/gev/need/events.jsonl",
     )));
-    let other_view = app.views.allocate(other_session);
+    let other_view = app.win.views.allocate(other_session);
     app.sync_session(other_session);
-    app.views.get_mut(other_view).sel = Some(1);
-    app.views.get_mut(other_view).scroll = 2;
-    app.views.get_mut(other_view).follow = false;
+    app.win.views.get_mut(other_view).sel = Some(1);
+    app.win.views.get_mut(other_view).scroll = 2;
+    app.win.views.get_mut(other_view).follow = false;
     let other_before = inspection(&app, other_view);
     let detail = detail_pane(&mut app);
     {
-        let view = app.details.entry(detail).or_default();
+        let view = app.win.details.entry(detail).or_default();
         view.pinned = Some(stale_target.clone());
         view.viewport.event = Some(stale_target.clone());
     }
@@ -344,7 +345,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     assert!(app.ws.get(old_session).is_none());
     assert!(app.ws.get(new_session).is_some());
     let view_id = app.view_id(0, None).unwrap();
-    let view = app.views.get(view_id);
+    let view = app.win.views.get(view_id);
     assert_eq!(view.session, new_session);
     assert!(view.in_context, "replacement changed the display mode");
     assert_eq!(view.size, Size::Large, "replacement changed the brick size");
@@ -352,13 +353,13 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     assert!(view.other_wall.is_none());
     assert!(view.wall_anchor.is_none());
     assert!(!view.reveal_mapped);
-    let detail_view = &app.details[&detail];
+    let detail_view = &app.win.details[&detail];
     assert!(detail_view.pinned.is_none());
     assert!(detail_view.viewport.event.is_none());
     assert_eq!(app.slot_in_wall(&stale_saved, false), None);
     assert_eq!(app.target_event_index(&stale_target), None);
     assert_ne!(app.detail_id(detail), Some(stale_target));
-    assert_eq!(app.views.get(other_view).session, other_session);
+    assert_eq!(app.win.views.get(other_view).session, other_session);
     assert_eq!(
         inspection(&app, other_view),
         other_before,
@@ -390,7 +391,7 @@ fn closing_every_session_view_leaves_the_session_monitored() {
     app.register(ShellId(0), "gev", path);
     let session = app.current_session_id();
     app.close_focused_tab();
-    assert_eq!(app.views.len(), 0);
+    assert_eq!(app.win.views.len(), 0);
     assert_eq!(app.session_count(), 1);
     assert!(app.ws.get(session).is_some());
     let live = app.live().expect("the live record is still bound");

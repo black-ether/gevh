@@ -1,5 +1,10 @@
 //! App state, input handling and the redraw schedule.
 //!
+//! `App` coordinates the workspace (session resources and their lifecycle), the
+//! window (`WindowState`: layout, panes, tabs, views and inspection state) and
+//! transient input/frame coordination plus shared preferences. Everything runs in
+//! one process with one window.
+//!
 //! The redraw rule lives here: `next_wakeup()` returns how long the event loop may block.
 //! `None` means "nothing can change until input arrives" — the loop then blocks with no timer,
 //! so an idle wall costs no redraws.
@@ -224,45 +229,48 @@ impl SettingsPage {
     }
 }
 
+pub(crate) use window::WindowState;
+
 pub struct App {
     /// Sessions and the one current session. Session data outlives every view.
     pub(crate) ws: Workspace,
+    /// The window's layout, panes, tabs, views and inspection state.
+    pub(crate) win: WindowState,
+
+    // ---- workspace coordination and temporary terminal ownership ----
     next_scan: Instant,
     pub(crate) discovery_error: Option<String>,
-    timeline_drag: Option<TimelineDrag>,
-    pub(crate) ascii_playback: bool,
-    pub(crate) reveal_rate: u32,
-    pub(crate) playback_frame: Option<Instant>,
-    // ---- Session views ----
-    /// Per-view presentation and inspection state, by stable identity. One view is
-    /// allocated for every open Session tab, so two panels or two tabs in one panel
-    /// inspect independently.
-    pub(crate) views: Views,
-    /// Which view displays each Session tab. `None` is the pane's Session tab, `Some(n)`
-    /// is its extra Session tab `n`. `sync_session_views` keeps this in step with the
-    /// open tabs, so a closed tab or pane takes its view with it.
-    view_ids: std::collections::HashMap<(crate::bsp::PaneId, Option<usize>), SessionViewId>,
-    /// The Session view input last reached. Unpinned Detail reads its selection by
-    /// default, so two Details show the wall the user was just working in.
-    session_focus: Option<SessionViewId>,
-    pub mode: Mode,
-    pub glyphs: Glyphs,
-    pub animate: bool,
-    /// What each panel pane is showing, by pane id. Per-pane, so splitting can give the new pane a
-    /// shell while the first keeps the detail — or vice versa.
-    session_tabs: std::collections::HashMap<crate::bsp::PaneId, Vec<usize>>,
-    closed_tabs: std::collections::HashSet<(crate::bsp::PaneId, pane::Kind)>,
-    pub kinds: std::collections::HashMap<crate::bsp::PaneId, pane::Kind>,
-    /// BSP tree of panel panes, herdr style.
-    pub layout: crate::bsp::Layout,
-    /// Transient presentation override: this pane fills the workspace while it keeps focus.
-    /// The tree above is never rewritten by zooming, so leaving zoom restores the split.
-    zoom: Option<crate::bsp::PaneId>,
-    /// Terminal tabs a restored layout still has to spawn, per pane.
-    pending_shells: std::collections::HashMap<crate::bsp::PaneId, PendingTabs>,
+    // Terminals stay workspace-coordinated on App until L4.1d; their placement
+    // (owner pane) is still stored on the tab and read by window operations.
+    // IDs increase monotonically, so key order is tab creation order.
+    pub shells: BTreeMap<ShellId, crate::pty::PtyTab>,
+    next_shell_id: u64,
     /// Terminal tabs whose saved shell would not start. They stay in the strip and explain
     /// themselves instead of being replaced by a different shell.
     pub(crate) missing_shells: std::collections::BTreeMap<ShellId, MissingShell>,
+
+    // ---- shared preferences and process configuration ----
+    // These are shared across windows, not window-local presentation state.
+    pub mode: Mode,
+    pub glyphs: Glyphs,
+    pub animate: bool,
+    pub layout_presets: Vec<(String, String)>,
+    pub theme: crate::appearance::Theme,
+    pub session_colors: crate::appearance::SessionColors,
+    pub brick_weight: crate::appearance::BrickWeight,
+    pub show_top_bar: bool,
+    pub show_timeline: bool,
+    pub show_bottom_bar: bool,
+    pub show_shortcut_hints: bool,
+    pub shortcuts: crate::shortcuts::Shortcuts,
+    pub system_metrics: crate::metrics::Metrics,
+    /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
+    /// kitty, iTerm2, WezTerm) make the link ctrl/cmd-clickable. Off with `--no-osc8`.
+    pub osc8: bool,
+
+    // ---- transient input, gesture, menu and frame coordination ----
+    timeline_drag: Option<TimelineDrag>,
+    pub(crate) playback_frame: Option<Instant>,
     /// The pane a mouse drag is currently resizing, plus where the drag started.
     drag: Option<Drag>,
     /// Middle-button Context pan in progress: which pane started it and where.
@@ -270,11 +278,6 @@ pub struct App {
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
     child_drag: Option<(crate::bsp::PaneId, ShellId, MouseButton)>,
     shell_scroll_drag: Option<(crate::bsp::PaneId, ShellId, u16)>,
-    pub(crate) details: std::collections::HashMap<crate::bsp::PaneId, DetailView>,
-    pub(crate) answers: std::collections::HashMap<crate::bsp::PaneId, TextViewport>,
-    /// The wall is a rolling window: this many block rows are shown at most, newest at the
-    /// bottom, older ones scrolling out of the top.
-    pub window_rows: u16,
     pub hits: HitRects,
     pub(crate) selection: Option<crate::selection::Selection>,
     copy_selection: bool,
@@ -284,32 +287,15 @@ pub struct App {
     pub(crate) bottom_menu: Option<(BottomField, usize)>,
     pub layout_menu: Option<usize>,
     pub layout_name: Option<CustomShell>,
-    pub layout_presets: Vec<(String, String)>,
     pub settings_open: bool,
     pub tab_menu: Option<(crate::bsp::PaneId, Rect)>,
     pub shell_menu: Option<ShellMenu>,
     pub custom_shell: Option<CustomShell>,
     pub settings_page: SettingsPage,
-    pub theme: crate::appearance::Theme,
-    pub session_colors: crate::appearance::SessionColors,
-    pub brick_weight: crate::appearance::BrickWeight,
-    pub show_top_bar: bool,
-    pub show_timeline: bool,
-    pub show_bottom_bar: bool,
-    pub show_shortcut_hints: bool,
-    pub shortcuts: crate::shortcuts::Shortcuts,
-
-    last_tick: Instant,
-    pub system_metrics: crate::metrics::Metrics,
-    // IDs increase monotonically, so key order is tab creation order.
-    pub shells: BTreeMap<ShellId, crate::pty::PtyTab>,
-    next_shell_id: u64,
     pub(crate) prompt: PromptInput,
+    last_tick: Instant,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
     spinner_phase: u64,
-    /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
-    /// kitty, iTerm2, WezTerm) make the link ctrl/cmd-clickable. Off with `--no-osc8`.
-    pub osc8: bool,
 }
 
 impl Default for App {
@@ -391,34 +377,36 @@ impl App {
     /// through `view` and `view_mut`.
     #[cfg(test)]
     pub(crate) fn view(&self) -> &SessionView {
-        self.views
+        self.win
+            .views
             .get(self.default_view_id().expect("no Session view is open"))
     }
 
     #[cfg(test)]
     pub(crate) fn view_mut(&mut self) -> &mut SessionView {
         let id = self.default_view_id().expect("no Session view is open");
-        self.views.get_mut(id)
+        self.win.views.get_mut(id)
     }
 
     fn default_view_id(&self) -> Option<SessionViewId> {
-        self.session_focus
-            .filter(|id| self.views.contains(*id))
-            .or_else(|| self.views.ids().next())
+        self.win
+            .session_focus
+            .filter(|id| self.win.views.contains(*id))
+            .or_else(|| self.win.views.ids().next())
     }
 
     /// The Session view the focused pane is showing or, failing that, the Session tab it
     /// keeps open. `None` when that pane has neither.
     pub(crate) fn focused_session_view(&self) -> Option<SessionViewId> {
-        self.session_view(self.layout.focus())
-            .or_else(|| self.view_id(self.layout.focus(), None))
+        self.session_view(self.win.layout.focus())
+            .or_else(|| self.view_id(self.win.layout.focus(), None))
     }
 
     /// Whether the Session view an unpinned Detail reads is showing Context. Detail
     /// presentation follows the same view its selection comes from.
     pub(crate) fn detail_in_context(&self) -> bool {
         self.default_view_id()
-            .is_some_and(|id| self.views.get(id).in_context)
+            .is_some_and(|id| self.win.views.get(id).in_context)
     }
 
     /// The view that displays this pane's Session tab.
@@ -432,7 +420,7 @@ impl App {
         pane: crate::bsp::PaneId,
         tab: Option<usize>,
     ) -> Option<SessionViewId> {
-        self.view_ids.get(&(pane, tab)).copied()
+        self.win.view_ids.get(&(pane, tab)).copied()
     }
 
     /// The view of the Session tab this pane is showing right now.
@@ -442,7 +430,7 @@ impl App {
 
     /// Record that input reached a Session view. Unpinned Detail follows this view.
     fn note_session_input(&mut self, view: SessionViewId) {
-        self.session_focus = Some(view);
+        self.win.session_focus = Some(view);
     }
 
     /// Keep one view per open Session tab and drop the rest.
@@ -454,6 +442,7 @@ impl App {
     fn sync_session_views(&mut self) {
         let session = self.ws.current_id();
         let panes: Vec<crate::bsp::PaneId> = self
+            .win
             .layout
             .panes(ratatui::layout::Rect::default())
             .into_iter()
@@ -471,18 +460,19 @@ impl App {
             }
         }
         let stale: Vec<SessionViewId> = self
+            .win
             .view_ids
             .iter()
             .filter(|(key, _)| !wanted.contains(key))
             .map(|(_, &id)| id)
             .collect();
         for id in stale {
-            self.views.remove(id);
-            if self.session_focus == Some(id) {
-                self.session_focus = None;
+            self.win.views.remove(id);
+            if self.win.session_focus == Some(id) {
+                self.win.session_focus = None;
             }
         }
-        self.view_ids.retain(|key, _| wanted.contains(key));
+        self.win.view_ids.retain(|key, _| wanted.contains(key));
         let projection = self.ws.get(session).and_then(|record| {
             record.snapshot().map(|_| {
                 (
@@ -492,13 +482,13 @@ impl App {
             })
         });
         for key in wanted {
-            if !self.view_ids.contains_key(&key) {
-                let id = self.views.allocate(session);
-                self.view_ids.insert(key, id);
+            if !self.win.view_ids.contains_key(&key) {
+                let id = self.win.views.allocate(session);
+                self.win.view_ids.insert(key, id);
                 // A view opened after a snapshot was installed starts on the current
                 // projection, exactly as the first view of that snapshot does.
                 if let Some((exec_slots, context_slots)) = projection {
-                    let view = self.views.get_mut(id);
+                    let view = self.win.views.get_mut(id);
                     let slots = if view.in_context {
                         context_slots
                     } else {
@@ -529,28 +519,28 @@ impl App {
     /// Drop the cached wall geometry so the next draw re-flows at the new size.
     pub fn invalidate_wall_geometry(&mut self) {
         if let Some(id) = self.default_view_id() {
-            self.views.get_mut(id).flow.width = 0;
+            self.win.views.get_mut(id).flow.width = 0;
         }
     }
 
     /// Brick size for the wall (`bench --size`).
     pub fn set_wall_size(&mut self, size: Size) {
         if let Some(id) = self.default_view_id() {
-            self.views.get_mut(id).size = size;
+            self.win.views.get_mut(id).size = size;
         }
     }
 
     /// Select a wall slot, or clear the selection (`bench --select`).
     pub fn select_wall(&mut self, slot: Option<usize>) {
         if let Some(id) = self.default_view_id() {
-            self.views.get_mut(id).sel = slot;
+            self.win.views.get_mut(id).sel = slot;
         }
     }
 
     /// Place the wall viewport without moving Follow to the end (`bench --scroll`).
     pub fn scroll_wall_to(&mut self, row: usize) {
         if let Some(id) = self.default_view_id() {
-            let view = self.views.get_mut(id);
+            let view = self.win.views.get_mut(id);
             view.follow = false;
             view.scroll = row;
         }
@@ -559,7 +549,7 @@ impl App {
     /// Rows the current wall geometry occupies, for the bench report.
     pub fn wall_rows(&self) -> usize {
         self.default_view_id()
-            .map_or(0, |id| self.views.get(id).flow.rows)
+            .map_or(0, |id| self.win.views.get(id).flow.rows)
     }
 
     /// Rebuild one view's geometry at the width of the pane that displays it, then
@@ -567,6 +557,7 @@ impl App {
     /// geometry, so the next draw lays them out at their own width.
     fn refresh_view_geometry(&mut self, view_id: SessionViewId) {
         let body = self
+            .win
             .view_ids
             .iter()
             .find(|(_, &id)| id == view_id)
@@ -578,16 +569,16 @@ impl App {
                     .map(|(_, body)| *body)
             });
         let Some(body) = body.filter(|body| body.width > 0) else {
-            self.views.get_mut(view_id).flow.width = 0;
+            self.win.views.get_mut(view_id).flow.width = 0;
             return;
         };
         self.refresh_layout(view_id, body.width);
         let context_empty = self
             .ws
-            .get(self.views.get(view_id).session)
+            .get(self.win.views.get(view_id).session)
             .is_none_or(|record| record.projection().context.rows.is_empty());
-        let view = self.views.get_mut(view_id);
-        let window_h = view.wall_window_h(self.window_rows, body.height);
+        let view = self.win.views.get_mut(view_id);
+        let window_h = view.wall_window_h(self.win.window_rows, body.height);
         view.clamp_scroll(window_h);
         if view.in_context {
             let left = view.left_column();
@@ -612,39 +603,20 @@ impl App {
         ws.install(source);
         let mut app = Self {
             ws,
+            win: WindowState::new(),
             next_scan: Instant::now(),
             discovery_error: None,
             timeline_drag: None,
-            ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
-                || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
-            reveal_rate: std::env::var("GEVH_REVEAL_CPS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(60),
             playback_frame: None,
-            views: Views::new(),
-            view_ids: std::collections::HashMap::new(),
-            session_focus: None,
             mode: Mode::Live,
             glyphs: Glyphs::Text,
             animate: true,
-            // The wall is pane 0: same tree, same dividers, same drag-to-resize as everything else.
-            session_tabs: std::collections::HashMap::new(),
-            closed_tabs: std::collections::HashSet::new(),
-            kinds: std::collections::HashMap::from([(0, pane::Kind::Wall)]),
-            layout: crate::bsp::Layout::new(0),
-            zoom: None,
-            pending_shells: std::collections::HashMap::new(),
             missing_shells: std::collections::BTreeMap::new(),
             drag: None,
             context_drag: None,
             detail_scroll_drag: None,
             child_drag: None,
             shell_scroll_drag: None,
-            details: Default::default(),
-            answers: Default::default(),
-            window_rows: 5,
             hits: HitRects::default(),
             selection: None,
             copy_selection: false,
@@ -671,16 +643,16 @@ impl App {
             last_tick: Instant::now(),
             system_metrics: crate::metrics::Metrics::default(),
             osc8: true,
-            spinner_phase: 0,
             shells: BTreeMap::new(),
             next_shell_id: 0,
             prompt: PromptInput::default(),
+            spinner_phase: 0,
         };
         app.sync_session_views();
         if app.installed_snapshot().is_some() {
             // A recording starts parked at the top until the user follows it.
-            for id in app.views.ids().collect::<Vec<_>>() {
-                app.views.get_mut(id).follow = false;
+            for id in app.win.views.ids().collect::<Vec<_>>() {
+                app.win.views.get_mut(id).follow = false;
             }
         }
         app.sync_wall();
@@ -703,10 +675,10 @@ impl App {
     pub(crate) fn install_snapshot(&mut self, session: crate::session::Session) {
         if self.ws.current().demo().is_some() {
             let old = self.ws.current_id();
-            for id in self.views.ids().collect::<Vec<_>>() {
-                if self.views.get(id).session == old {
-                    let follow = self.views.get(id).follow;
-                    self.views.get_mut(id).reset_for_replacement(follow);
+            for id in self.win.views.ids().collect::<Vec<_>>() {
+                if self.win.views.get(id).session == old {
+                    let follow = self.win.views.get(id).follow;
+                    self.win.views.get_mut(id).reset_for_replacement(follow);
                 }
             }
             let new = self
@@ -799,15 +771,17 @@ impl App {
             demo.restart(mode);
         }
         let stale_details: Vec<crate::bsp::PaneId> = self
+            .win
             .details
             .keys()
             .copied()
             .filter(|&pane| self.detail_session(pane) == Some(session))
             .collect();
         for pane in stale_details {
-            self.details.remove(&pane);
+            self.win.details.remove(&pane);
         }
         let stale_answers: Vec<crate::bsp::PaneId> = self
+            .win
             .answers
             .iter()
             .filter(|(_, viewport)| {
@@ -819,14 +793,14 @@ impl App {
             .map(|(&pane, _)| pane)
             .collect();
         for pane in stale_answers {
-            self.answers.remove(&pane);
+            self.win.answers.remove(&pane);
         }
         self.detail_scroll_drag = None;
         // A new clock invalidates every bound view's inspection position. A live
         // stream keeps following; there is no parked recording to preserve.
-        for id in self.views.ids().collect::<Vec<_>>() {
-            if self.views.get(id).session == session {
-                self.views.get_mut(id).reset_for_replacement(true);
+        for id in self.win.views.ids().collect::<Vec<_>>() {
+            if self.win.views.get(id).session == session {
+                self.win.views.get_mut(id).reset_for_replacement(true);
             }
         }
         self.last_tick = Instant::now();
@@ -842,19 +816,19 @@ impl App {
     /// The authoritative record a Session view inspects, resolved through the
     /// view's own session binding.
     pub(crate) fn view_record(&self, view_id: SessionViewId) -> Option<&SessionRecord> {
-        let session = self.views.get(view_id).session;
+        let session = self.win.views.get(view_id).session;
         self.ws.get(session)
     }
 
     /// The session identity a Session view is bound to.
     pub(crate) fn view_session(&self, view_id: SessionViewId) -> SessionId {
-        self.views.get(view_id).session
+        self.win.views.get(view_id).session
     }
 
     /// Rebind views that inspected `old` to the replacement session `new`.
     fn rebind_views(&mut self, old: SessionId, new: SessionId) {
-        for id in self.views.ids().collect::<Vec<_>>() {
-            let view = self.views.get_mut(id);
+        for id in self.win.views.ids().collect::<Vec<_>>() {
+            let view = self.win.views.get_mut(id);
             if view.session == old {
                 view.session = new;
             }
@@ -865,7 +839,7 @@ impl App {
     /// the session whose projection it came from. The view's mode picks the slot
     /// domain; the ids themselves come from the record's projection.
     pub(crate) fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailTarget {
-        let view = self.views.get(view_id);
+        let view = self.win.views.get(view_id);
         let record = self
             .ws
             .get(view.session)
@@ -898,9 +872,9 @@ impl App {
     /// never build tiles from one mode's geometry against the other mode's projection.
     /// Toggle a wall between Execution and Context for the view's bound session.
     pub(crate) fn toggle_wall_in(&mut self, view_id: SessionViewId) {
-        let session = self.views.get(view_id).session;
+        let session = self.win.views.get(view_id).session;
         let mapped = {
-            let view = self.views.get(view_id);
+            let view = self.win.views.get(view_id);
             let record = self.ws.get(session);
             let Some((record, snapshot)) = record.and_then(|r| r.snapshot().map(|s| (r, s))) else {
                 return;
@@ -934,7 +908,7 @@ impl App {
         };
         self.remember_wall_anchor(view_id);
         let (selected, anchor, was_context) = {
-            let view = self.views.get(view_id);
+            let view = self.win.views.get(view_id);
             (
                 view.sel.map(|i| self.slot_id(view_id, i)),
                 view.wall_anchor.clone(),
@@ -943,7 +917,7 @@ impl App {
         };
         // The destination mode decides which domain the saved selection resolves in.
         let restored = {
-            let view = self.views.get(view_id);
+            let view = self.win.views.get(view_id);
             view.other_wall
                 .as_ref()
                 .and_then(|state| state.selected.as_ref())
@@ -958,11 +932,11 @@ impl App {
         let saved = SavedWall {
             selected,
             anchor,
-            scroll: self.views.get(view_id).scroll,
-            follow: self.views.get(view_id).follow,
+            scroll: self.win.views.get(view_id).scroll,
+            follow: self.win.views.get(view_id).follow,
         };
-        let had_previous = self.views.get(view_id).other_wall.is_some();
-        let previous = self.views.get_mut(view_id).other_wall.replace(saved);
+        let had_previous = self.win.views.get(view_id).other_wall.is_some();
+        let previous = self.win.views.get_mut(view_id).other_wall.replace(saved);
         self.context_drag = None;
         let state = previous.unwrap_or_default();
         let slots = self.ws.get(session).map_or(0, |record| {
@@ -972,7 +946,7 @@ impl App {
                 record.projection().context.count
             }
         });
-        let view = self.views.get_mut(view_id);
+        let view = self.win.views.get_mut(view_id);
         view.in_context = !view.in_context;
         std::mem::swap(&mut view.size, &mut view.other_size);
         view.slots = slots;
@@ -1009,9 +983,10 @@ impl App {
             return;
         }
         let ids: Vec<SessionViewId> = self
+            .win
             .views
             .ids()
-            .filter(|&id| self.views.get(id).session == session)
+            .filter(|&id| self.win.views.get(id).session == session)
             .collect();
         for &view_id in &ids {
             self.remember_wall_anchor(view_id);
@@ -1026,7 +1001,7 @@ impl App {
         let before: Vec<(SessionViewId, bool, Option<DetailTarget>, bool)> = ids
             .iter()
             .map(|&view_id| {
-                let view = self.views.get(view_id);
+                let view = self.win.views.get(view_id);
                 (
                     view_id,
                     view.slots == 0,
@@ -1068,7 +1043,7 @@ impl App {
                 .or_else(|| (was_empty && slots > 0).then_some(0));
             let reset = in_context && lengths_changed;
             {
-                let view = self.views.get_mut(view_id);
+                let view = self.win.views.get_mut(view_id);
                 view.slots = slots;
                 view.sel = sel;
                 if reset {
@@ -1088,7 +1063,7 @@ impl App {
             Set(Option<(DetailTarget, usize)>),
         }
         let next = {
-            let view = self.views.get(view_id);
+            let view = self.win.views.get(view_id);
             let session = view.session;
             let snapshot = self
                 .ws
@@ -1114,13 +1089,13 @@ impl App {
             }
         };
         if let Next::Set(anchor) = next {
-            self.views.get_mut(view_id).wall_anchor = anchor;
+            self.win.views.get_mut(view_id).wall_anchor = anchor;
         }
     }
 
     fn restore_wall_anchor(&mut self, view_id: SessionViewId) {
         let target = {
-            let view = self.views.get(view_id);
+            let view = self.win.views.get(view_id);
             let session = view.session;
             view.wall_anchor.as_ref().and_then(|(id, _)| {
                 if id.session != session {
@@ -1135,7 +1110,7 @@ impl App {
             })
         };
         if let Some((id, y)) = target {
-            let view = self.views.get_mut(view_id);
+            let view = self.win.views.get_mut(view_id);
             view.scroll = y;
             view.wall_anchor = Some((id, y));
         }
@@ -1176,12 +1151,14 @@ impl App {
         // only keeps a hidden Session tab must not absorb the reveal.
         let demo_session = self.ws.current_id();
         let shown = match self.kind() {
-            pane::Kind::Wall | pane::Kind::SessionTab(_) => self.session_view(self.layout.focus()),
+            pane::Kind::Wall | pane::Kind::SessionTab(_) => {
+                self.session_view(self.win.layout.focus())
+            }
             _ => None,
         };
         if let Some(view) = shown.or_else(|| self.default_view_id()) {
-            if self.views.get(view).session == demo_session {
-                let view = self.views.get_mut(view);
+            if self.win.views.get(view).session == demo_session {
+                let view = self.win.views.get_mut(view);
                 view.sel = Some(index);
                 view.follow = true;
             }
@@ -1251,7 +1228,7 @@ impl App {
             Glyphs::Emoji => 2u8,
         };
         {
-            let view = self.views.get(view_id);
+            let view = self.win.views.get(view_id);
             if view.flow.width == width
                 && view.flow.glyphs == glyphs
                 && view.flow.count == self.slots(view)
@@ -1262,7 +1239,7 @@ impl App {
         }
         self.remember_wall_anchor(view_id);
         let (session, in_context, size, slots) = {
-            let view = self.views.get(view_id);
+            let view = self.win.views.get(view_id);
             (view.session, view.in_context, view.size, self.slots(view))
         };
         let margin_and_lengths = if in_context {
@@ -1280,13 +1257,13 @@ impl App {
         } else {
             None
         };
-        let mut flow = std::mem::take(&mut self.views.get_mut(view_id).flow);
+        let mut flow = std::mem::take(&mut self.win.views.get_mut(view_id).flow);
         if let Some((margin, lengths)) = margin_and_lengths {
             flow.recompute_rows(slots, width, size, glyphs, margin, lengths);
         } else {
             flow.recompute(slots, width, size, glyphs);
         }
-        self.views.get_mut(view_id).flow = flow;
+        self.win.views.get_mut(view_id).flow = flow;
         self.restore_wall_anchor(view_id);
     }
 
@@ -1374,7 +1351,8 @@ impl App {
 
     fn next_detail_completion(&self) -> Option<u64> {
         let clock = self.demo_clock();
-        self.kinds
+        self.win
+            .kinds
             .iter()
             .filter(|(_, kind)| **kind == pane::Kind::Detail)
             .filter_map(|(&pane, _)| self.detail_event(pane))
@@ -1424,7 +1402,7 @@ impl App {
         };
         if let Some((id, _)) = self.tab_menu.take() {
             self.shell_menu = None;
-            self.layout.set_focus(id);
+            self.win.layout.set_focus(id);
             self.open_shell_with(&path);
         }
     }
@@ -1443,7 +1421,7 @@ impl App {
             return Err(std::io::Error::other("Choose an executable file."));
         }
         if let Some((id, _)) = self.tab_menu {
-            self.layout.set_focus(id);
+            self.win.layout.set_focus(id);
         }
         self.try_open_shell(&path)?;
         self.tab_menu = None;
@@ -1475,22 +1453,24 @@ impl App {
     /// receiving pane; this stage resolves it to the one existing view.
     fn move_sel(&mut self, view_id: SessionViewId, dir: i8, viewport_h: u16) {
         let (slots, imported) = (
-            self.slots(self.views.get(view_id)),
+            self.slots(self.win.views.get(view_id)),
             self.view_record(view_id)
                 .is_some_and(|record| record.snapshot().is_some()),
         );
-        self.views
+        self.win
+            .views
             .get_mut(view_id)
             .move_sel(dir, viewport_h, slots, imported);
     }
 
     fn move_sel_linear(&mut self, view_id: SessionViewId, dir: i8, viewport_h: u16) {
         let (slots, imported) = (
-            self.slots(self.views.get(view_id)),
+            self.slots(self.win.views.get(view_id)),
             self.view_record(view_id)
                 .is_some_and(|record| record.snapshot().is_some()),
         );
-        self.views
+        self.win
+            .views
             .get_mut(view_id)
             .move_sel_linear(dir, viewport_h, slots, imported);
     }
@@ -1624,6 +1604,7 @@ mod persist;
 mod playback;
 mod tabs;
 mod terminals;
+mod window;
 mod workspace;
 
 // Test modules live beside this file in `src/app/`; the declarations stay here so
@@ -1655,6 +1636,8 @@ mod test_support;
 mod view_tests;
 #[cfg(test)]
 mod viewport_tests;
+#[cfg(test)]
+mod window_state_tests;
 #[cfg(test)]
 mod workspace_tests;
 

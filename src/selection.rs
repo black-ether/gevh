@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn extraction_includes_wide_and_combining_glyphs_once_in_either_direction() {
         let area = TextArea {
-            pane: App::new().layout.focus(),
+            pane: App::new().win.layout.focus(),
             kind: Kind::Detail,
             rect: Rect::new(2, 1, 6, 2),
             gutter: Some(Rect::new(7, 2, 1, 1)),

@@ -22,9 +22,9 @@ fn shell_owns_interrupt_and_escape_until_ctrl_g() {
 #[test]
 fn splitting_opens_one_real_shell_tab_in_the_new_pane() {
     let mut app = App::new();
-    let original = app.layout.focus();
+    let original = app.win.layout.focus();
     app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), 5);
-    let split = app.layout.focus();
+    let split = app.win.layout.focus();
     assert_ne!(split, original);
     let shell = pane::Kind::Shell(app.focused_shell_id());
     assert_eq!(app.open_tabs(split).collect::<Vec<_>>(), [shell]);
@@ -38,12 +38,13 @@ fn splitting_opens_one_real_shell_tab_in_the_new_pane() {
 #[test]
 fn directional_focus_follows_split_geometry_and_stops_at_edges() {
     let mut app = App::new();
-    let left = app.layout.focus();
+    let left = app.win.layout.focus();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let top_right = app.layout.focus();
+    let top_right = app.win.layout.focus();
     app.split_focused(crate::bsp::Dir::Vertical);
-    let bottom_right = app.layout.focus();
+    let bottom_right = app.win.layout.focus();
     app.hits.pane_rects = app
+        .win
         .layout
         .panes(Rect::new(0, 0, 81, 25))
         .into_iter()
@@ -61,7 +62,7 @@ fn directional_focus_follows_split_geometry_and_stops_at_edges() {
             KeyEvent::new(arrow, KeyModifiers::CONTROL | KeyModifiers::ALT),
             5,
         );
-        assert_eq!(app.layout.focus(), expected);
+        assert_eq!(app.win.layout.focus(), expected);
     }
 }
 
@@ -70,15 +71,15 @@ fn escape_returns_to_session_from_every_auxiliary_panel() {
     use pane::Kind;
 
     let mut app = App::new();
-    let session = app.layout.focus();
+    let session = app.win.layout.focus();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let auxiliary = app.layout.focus();
+    let auxiliary = app.win.layout.focus();
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     for kind in [Kind::Detail, Kind::Answer, Kind::System] {
-        app.layout.set_focus(auxiliary);
+        app.win.layout.set_focus(auxiliary);
         app.set_kind(kind);
         app.handle_key(escape, 5);
-        assert_eq!(app.layout.focus(), session);
+        assert_eq!(app.win.layout.focus(), session);
         assert_eq!(app.kind_in(auxiliary), kind);
     }
 

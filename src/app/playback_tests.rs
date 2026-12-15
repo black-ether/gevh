@@ -48,7 +48,7 @@ fn button(app: &App, action: PlaybackAction) -> Rect {
 fn timeline_controls_across_splits_resize_and_replaced_tabs() {
     for ascii in [false, true] {
         let mut app = load("context-window.jsonl");
-        app.ascii_playback = ascii;
+        app.win.ascii_playback = ascii;
         app.open_prompt_workspace();
         for width in [40, 60, 80, 120] {
             let text = frame(&mut app, width);
@@ -79,8 +79,9 @@ fn timeline_controls_across_splits_resize_and_replaced_tabs() {
             click(&mut app, reset);
             assert_eq!(app.playback().unwrap().speed(), 1.);
             app.set_kind(pane::Kind::Detail);
-            app.layout
-                .split(app.layout.focus(), crate::bsp::Dir::Horizontal, 0.5)
+            app.win
+                .layout
+                .split(app.win.layout.focus(), crate::bsp::Dir::Horizontal, 0.5)
                 .unwrap();
             frame(&mut app, width);
             assert_eq!(toggle, button(&app, Toggle));
@@ -187,20 +188,20 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
     frame(&mut app, 160);
     let pin = app.hits.detail_pin_buttons[0].1;
     click(&mut app, pin);
-    assert!(!app.details[&pane].live);
+    assert!(!app.win.details[&pane].live);
     app.advance_playback(t + Duration::from_secs(4));
     assert_eq!(app.detail_id(pane), Some(id.clone()));
     app.control_at(Toggle, t + Duration::from_secs(5));
     frame(&mut app, 160);
-    assert_eq!(app.details[&pane].pinned, Some(id.clone()));
+    assert_eq!(app.win.details[&pane].pinned, Some(id.clone()));
     assert!(app.detail_event_index(pane).is_none());
     app.advance_playback(t + Duration::from_millis(5600));
     assert_eq!(app.detail_id(pane), Some(id));
     frame(&mut app, 160);
     click(&mut app, live);
-    assert!(app.details[&pane].pinned.is_none() && app.details[&pane].live);
+    assert!(app.win.details[&pane].pinned.is_none() && app.win.details[&pane].live);
     click(&mut app, live);
-    assert!(!app.details[&pane].live);
+    assert!(!app.win.details[&pane].live);
     assert!(app.detail_input(pane).is_some());
 }
 
@@ -237,7 +238,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
             app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
             selected
         );
-        assert!(app.details[&pane].live);
+        assert!(app.win.details[&pane].live);
     }
     app.toggle_wall();
     frame(&mut app, 100);
@@ -254,7 +255,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
         app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
         selected
     );
-    assert!(app.details[&pane].live);
+    assert!(app.win.details[&pane].live);
 
     let mut reader =
         crate::session::Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
@@ -277,7 +278,7 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
     app.show_timeline = false; // Isolate the reveal deadline.
-    app.reveal_rate = 10;
+    app.win.reveal_rate = 10;
     frame(&mut app, 120);
     let (pane, live) = app.hits.live_buttons[0];
     click(&mut app, live);
@@ -398,8 +399,8 @@ fn session_progress_keeps_round_and_source_positions_distinct() {
 fn rendered_playback_states() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
-    app.ascii_playback = false;
-    app.reveal_rate = 10;
+    app.win.ascii_playback = false;
+    app.win.reveal_rate = 10;
     frame(&mut app, 112);
     let live = app.hits.live_buttons[0].1;
     click(&mut app, live);
@@ -675,7 +676,7 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         let mut app = load("codex.jsonl");
         app.open_prompt_workspace();
         app.restore_appearance(&format!("color_profile={profile}"));
-        app.reveal_rate = 10;
+        app.win.reveal_rate = 10;
         app.view_mut().sel = Some(7);
         frame(&mut app, 120);
         let (pane, pin) = app.hits.detail_pin_buttons[0];
@@ -695,7 +696,7 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         assert!(!app.context().references.is_empty());
         app.seek(Duration::ZERO);
         assert!(frame(&mut app, 120).contains("Waiting for pinned item"));
-        assert_eq!(app.details[&pane].pinned, pinned);
+        assert_eq!(app.win.details[&pane].pinned, pinned);
         assert!(app.context().references.is_empty());
         assert!(app.view().sel.is_none_or(|i| i < app.view().slots));
         app.seek(Duration::from_millis(7367));

@@ -31,12 +31,13 @@ impl App {
         let mut tab = PtyTab::spawn_command(100, 30, Path::new("gev"), command)?;
         tab.recording_root = Some(root);
         let pane = self
+            .win
             .layout
-            .split(self.layout.focus(), Dir::Vertical, 0.4)
+            .split(self.win.layout.focus(), Dir::Vertical, 0.4)
             .ok_or_else(|| io::Error::other("cannot split workspace"))?;
         let shell = self.insert_shell(tab, pane);
         self.set_kind_in(pane, pane::Kind::Shell(shell));
-        self.layout.set_focus(pane);
+        self.win.layout.set_focus(pane);
         // The session being monitored is the one the record already owns; the
         // launch only replaces its source with a waiting live binding.
         self.ws
@@ -142,14 +143,14 @@ impl App {
         {
             // A new recording drops positions of views bound to the replaced
             // session, keeping modes and each view's Follow preference.
-            for id in self.views.ids().collect::<Vec<_>>() {
-                if self.views.get(id).session == old {
-                    let follow = self.views.get(id).follow;
-                    self.views.get_mut(id).reset_for_replacement(follow);
+            for id in self.win.views.ids().collect::<Vec<_>>() {
+                if self.win.views.get(id).session == old {
+                    let follow = self.win.views.get(id).follow;
+                    self.win.views.get_mut(id).reset_for_replacement(follow);
                 }
             }
         }
-        for detail in self.details.values_mut() {
+        for detail in self.win.details.values_mut() {
             if detail
                 .pinned
                 .as_ref()
@@ -216,10 +217,11 @@ mod tests {
 
     fn ordinary(app: &mut App) -> (ShellId, PathBuf) {
         let pane = app
+            .win
             .layout
-            .split(app.layout.focus(), Dir::Vertical, 0.5)
+            .split(app.win.layout.focus(), Dir::Vertical, 0.5)
             .unwrap();
-        app.layout.set_focus(pane);
+        app.win.layout.set_focus(pane);
         let mut cmd = CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
         cmd.env_remove("GEV_AI_LOG_DIR");
         cmd.env("GEV_CONFIG_DIR", crate::pty::launch_root().unwrap());
@@ -320,8 +322,8 @@ mod tests {
         use std::io::Write;
         let mut app = App::new();
         app.open_prompt_workspace();
-        let other = app.layout.focus();
-        let pane = app.layout.split(other, Dir::Horizontal, 0.5).unwrap();
+        let other = app.win.layout.focus();
+        let pane = app.win.layout.split(other, Dir::Horizontal, 0.5).unwrap();
         let root = crate::pty::launch_root().unwrap();
         let path = root.join("bytes");
         let mut cmd = CommandBuilder::new(if cfg!(windows) {
@@ -353,7 +355,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         tab.recording_root = Some(root.clone());
         let id = app.insert_shell(tab, pane);
         app.set_kind_in(pane, pane::Kind::Shell(id));
-        app.layout.set_focus(pane);
+        app.win.layout.set_focus(pane);
         until(&mut app, |a| {
             a.shells[&id].screen_snapshot().lines.iter().any(|l| {
                 l.iter()
@@ -406,15 +408,15 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         assert_eq!(app.take_selection_copy(), Some("READY"));
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 20);
         assert_eq!(app.take_selection_copy(), Some("READY"));
-        app.layout.set_focus(other);
+        app.win.layout.set_focus(other);
         mouse(&mut app, ScrollUp, rect.x + 1, rect.y);
-        assert_eq!(app.layout.focus(), other);
+        assert_eq!(app.win.layout.focus(), other);
         mouse(&mut app, Down(Left), rect.x, rect.y);
-        assert_eq!(app.layout.focus(), pane);
-        app.layout.set_focus(other);
+        assert_eq!(app.win.layout.focus(), pane);
+        app.win.layout.set_focus(other);
         mouse(&mut app, Drag(Left), 0, rect.y + 1);
         mouse(&mut app, Up(Left), 0, rect.y + 2);
-        app.layout.set_focus(pane);
+        app.win.layout.set_focus(pane);
         let key = |a: &mut App, code| a.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 20);
         key(&mut app, KeyCode::Up);
         app.handle_paste("foo\nbar");

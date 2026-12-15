@@ -1,31 +1,47 @@
 use super::*;
 
 impl App {
+    /// The focused pane's window-scoped identity, for headless layout setup.
+    pub fn focused_pane(&self) -> crate::bsp::PaneId {
+        self.win.layout.focus()
+    }
+
+    /// Split the focused pane by `ratio` and focus the new pane, without
+    /// starting a terminal. Used by the headless bench to build a split fixture.
+    pub fn split_focused_layout(
+        &mut self,
+        dir: crate::bsp::Dir,
+        ratio: f32,
+    ) -> Option<crate::bsp::PaneId> {
+        let target = self.win.layout.focus();
+        self.win.layout.split(target, dir, ratio)
+    }
+
     pub fn open_prompt_workspace(&mut self) {
         use crate::bsp::Dir;
 
-        let wall = self.layout.focus();
+        let wall = self.win.layout.focus();
         if self.snapshot().is_some() {
-            if let Some(detail) = self.layout.split(wall, Dir::Horizontal, 0.45) {
+            if let Some(detail) = self.win.layout.split(wall, Dir::Horizontal, 0.45) {
                 self.set_kind_in(detail, pane::Kind::Detail);
             }
-            self.layout.set_focus(wall);
+            self.win.layout.set_focus(wall);
             return;
         }
-        if let Some(answer) = self.layout.split(wall, Dir::Horizontal, 0.60) {
+        if let Some(answer) = self.win.layout.split(wall, Dir::Horizontal, 0.60) {
             self.set_kind_in(answer, pane::Kind::Answer);
         }
-        if let Some(system) = self.layout.split(wall, Dir::Vertical, 0.64) {
+        if let Some(system) = self.win.layout.split(wall, Dir::Vertical, 0.64) {
             self.set_kind_in(system, pane::Kind::System);
         }
-        self.layout.set_focus(wall);
+        self.win.layout.set_focus(wall);
     }
 
     /// Grows or shrinks the focused pane by 2% along the axis of the split that encloses it.
     pub(super) fn nudge_focused(&mut self, sign: i32) {
         // Work out the axis from the enclosing split, so one key pair serves both directions.
-        let dir = self.layout.focused_axis();
-        self.layout.nudge(dir, 0.02 * sign as f32);
+        let dir = self.win.layout.focused_axis();
+        self.win.layout.nudge(dir, 0.02 * sign as f32);
     }
 
     /// The pane currently maximized over the workspace, if zoom is in effect.
@@ -34,8 +50,9 @@ impl App {
     /// therefore ends the override, which keeps the maximized pane and the key recipient the same
     /// pane.
     pub(crate) fn zoomed(&self) -> Option<crate::bsp::PaneId> {
-        self.zoom
-            .filter(|id| *id == self.layout.focus() && self.layout.contains(*id))
+        self.win
+            .zoom
+            .filter(|id| *id == self.win.layout.focus() && self.win.layout.contains(*id))
     }
 
     /// The panes to draw and hit-test this frame: the whole tree, or the zoomed pane alone.
@@ -45,34 +62,34 @@ impl App {
     pub(crate) fn pane_areas(&self, area: Rect) -> Vec<crate::bsp::Pane> {
         match self.zoomed() {
             Some(id) => vec![crate::bsp::Pane { id, area }],
-            None => self.layout.panes(area),
+            None => self.win.layout.panes(area),
         }
     }
 
     /// Alt+Z. Shows the focused pane over the whole workspace, or restores the split layout.
     pub fn toggle_zoom(&mut self) {
         if self.zoomed().is_some() {
-            self.zoom = None;
-        } else if self.layout.pane_count() > 1 {
+            self.win.zoom = None;
+        } else if self.win.layout.pane_count() > 1 {
             // A single pane already fills the workspace, so there is nothing to maximize.
-            self.zoom = Some(self.layout.focus());
+            self.win.zoom = Some(self.win.layout.focus());
         }
     }
 
     /// Drops an override whose pane lost focus or disappeared.
     pub(crate) fn settle_zoom(&mut self) {
-        if self.zoom.is_some_and(|id| self.zoomed() != Some(id)) {
-            self.zoom = None;
+        if self.win.zoom.is_some_and(|id| self.zoomed() != Some(id)) {
+            self.win.zoom = None;
         }
     }
 
     /// Splits the focused pane and opens a single real shell in the new pane.
     pub fn split_focused(&mut self, dir: crate::bsp::Dir) {
         // Splitting targets the workspace, not the maximized view.
-        self.zoom = None;
-        if let Some(id) = self.layout.split(self.layout.focus(), dir, 0.62) {
+        self.win.zoom = None;
+        if let Some(id) = self.win.layout.split(self.win.layout.focus(), dir, 0.62) {
             use pane::Kind;
-            self.closed_tabs.extend(
+            self.win.closed_tabs.extend(
                 [Kind::Wall, Kind::Detail, Kind::Answer, Kind::System]
                     .into_iter()
                     .chain(self.shells.keys().copied().map(Kind::Shell))
@@ -90,16 +107,16 @@ impl App {
 
     /// Ctrl-W closes the focused pane or requests confirmation to quit.
     pub(super) fn close_focused_pane(&mut self) {
-        let focused = self.layout.focus();
-        if !self.layout.close(focused) {
+        let focused = self.win.layout.focus();
+        if !self.win.layout.close(focused) {
             self.confirm_quit = true;
             return;
         }
-        self.session_tabs.remove(&focused);
-        self.details.remove(&focused);
-        self.answers.remove(&focused);
-        self.closed_tabs.retain(|(id, _)| *id != focused);
-        let active = self.kinds.remove(&focused);
+        self.win.session_tabs.remove(&focused);
+        self.win.details.remove(&focused);
+        self.win.answers.remove(&focused);
+        self.win.closed_tabs.retain(|(id, _)| *id != focused);
+        let active = self.win.kinds.remove(&focused);
         let mut shells_to_close: Vec<_> = self
             .shells
             .iter()
@@ -137,7 +154,7 @@ impl App {
         self.custom_shell = None;
         // Zoom is presentation over one tree, so a structural change drops it, and so does a tab
         // plan that belonged to the replaced layout.
-        self.zoom = None;
-        self.pending_shells.clear();
+        self.win.zoom = None;
+        self.win.pending_shells.clear();
     }
 }

@@ -60,9 +60,10 @@ impl App {
             return fallback_height;
         }
         self.refresh_layout(view_id, body.width);
-        self.views
+        self.win
+            .views
             .get(view_id)
-            .wall_window_h(self.window_rows, body.height)
+            .wall_window_h(self.win.window_rows, body.height)
     }
 
     fn scroll_session_wheel(
@@ -73,7 +74,7 @@ impl App {
         rows: i16,
     ) {
         let height = self.session_input_geometry(view_id, pane, height);
-        let view = self.views.get_mut(view_id);
+        let view = self.win.views.get_mut(view_id);
         let start = view.scroll_rows(height);
         view.follow = false;
         view.scroll = start.saturating_add_signed(rows.into());
@@ -81,7 +82,7 @@ impl App {
     }
 
     pub(super) fn pan_horizontal(&mut self, view_id: SessionViewId, right: bool) {
-        self.views.get_mut(view_id).pan_horizontal(right);
+        self.win.views.get_mut(view_id).pan_horizontal(right);
     }
 
     fn drag_context(&mut self, column: u16, row: u16, viewport_h: u16) {
@@ -103,7 +104,7 @@ impl App {
         // A pan is input: this view becomes the unpinned Detail source.
         self.note_session_input(view_id);
         let height = self.session_input_geometry(view_id, drag.pane, viewport_h);
-        let view = self.views.get_mut(view_id);
+        let view = self.win.views.get_mut(view_id);
         let left = view.left_column();
         let top = view.scroll_rows(height);
         let pitch = usize::from(view.size.pitch());
@@ -408,7 +409,7 @@ impl App {
                 let select = matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
                     && m.modifiers.contains(KeyModifiers::SHIFT);
                 if matches!(m.kind, MouseEventKind::Down(_)) {
-                    self.layout.set_focus(pane);
+                    self.win.layout.set_focus(pane);
                 }
                 if !select
                     && !matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
@@ -428,7 +429,7 @@ impl App {
                 .iter()
                 .find(|(_, _, rect)| rect.contains((m.column, m.row).into()))
             {
-                self.layout.set_focus(id);
+                self.win.layout.set_focus(id);
                 self.tab_menu = Some((id, anchor));
             }
             return;
@@ -441,7 +442,7 @@ impl App {
             let drag = self.context_drag.as_ref()?;
             self.session_view(drag.pane)
         });
-        if pan_view.is_some_and(|view| self.views.get(view).in_context) {
+        if pan_view.is_some_and(|view| self.win.views.get(view).in_context) {
             if m.kind == MouseEventKind::Drag(MouseButton::Middle) {
                 self.drag_context(m.column, m.row, viewport_h);
                 return;
@@ -480,10 +481,10 @@ impl App {
                     .iter()
                     .find(|(_, r, _)| r.contains(point))
                 {
-                    self.layout.set_focus(pane);
+                    self.win.layout.set_focus(pane);
                     if let Some(view) = self.session_view(pane) {
                         self.note_session_input(view);
-                        self.views.get_mut(view).size = size;
+                        self.win.views.get_mut(view).size = size;
                     }
                     return;
                 }
@@ -493,7 +494,7 @@ impl App {
                     .iter()
                     .find(|(_, r)| r.contains(point))
                 {
-                    self.layout.set_focus(pane);
+                    self.win.layout.set_focus(pane);
                     if let Some(view) = self.session_view(pane) {
                         self.note_session_input(view);
                         self.toggle_wall_in(view);
@@ -522,7 +523,7 @@ impl App {
                 if let Some(&(pane, _)) = self.hits.live_buttons.iter().find(|(pane, rect)| {
                     rect.contains(point) && self.kind_in(*pane) == pane::Kind::Detail
                 }) {
-                    self.layout.set_focus(pane);
+                    self.win.layout.set_focus(pane);
                     self.toggle_live(pane);
                     return;
                 }
@@ -531,7 +532,7 @@ impl App {
                         rect.contains(point) && self.kind_in(*pane) == pane::Kind::Detail
                     })
                 {
-                    self.layout.set_focus(pane);
+                    self.win.layout.set_focus(pane);
                     self.toggle_detail_pin(pane);
                     return;
                 }
@@ -541,14 +542,14 @@ impl App {
                     .iter()
                     .find(|(_, r)| r.contains(point))
                 {
-                    self.layout.set_focus(pane);
+                    self.win.layout.set_focus(pane);
                     self.toggle_metadata(pane);
                     return;
                 }
                 if let Some(bar) = self.hits.detail_scrollbars.iter().copied().find(|bar| {
                     bar.track.contains(point) && self.kind_in(bar.pane) == pane::Kind::Detail
                 }) {
-                    self.layout.set_focus(bar.pane);
+                    self.win.layout.set_focus(bar.pane);
                     self.drag = None;
                     let grab_offset = if bar.thumb.contains(point) {
                         m.row - bar.thumb.y
@@ -585,7 +586,7 @@ impl App {
                     .find(|(_, rect)| rect.contains(position))
                 {
                     if m.modifiers.contains(KeyModifiers::SHIFT) {
-                        self.closed_tabs.retain(|(owner, _)| *owner != id);
+                        self.win.closed_tabs.retain(|(owner, _)| *owner != id);
                     } else {
                         self.add_session_tab(id);
                     }
@@ -601,7 +602,7 @@ impl App {
                 {
                     // Read the ratio from the tree, not from the drawn divider: the drawn one is
                     // from the last frame, so chaining drags would start from a stale value.
-                    let start_ratio = self.layout.ratio_of(d.split).unwrap_or(d.ratio);
+                    let start_ratio = self.win.layout.ratio_of(d.split).unwrap_or(d.ratio);
                     self.drag = Some(Drag {
                         split: d.split,
                         dir: d.dir,
@@ -612,7 +613,7 @@ impl App {
                     return;
                 }
                 if let Some((id, _, _)) = target {
-                    self.layout.set_focus(id);
+                    self.win.layout.set_focus(id);
                 }
                 if let Some(pane) = wall {
                     if let Some(view) = self.session_view(pane) {
@@ -623,7 +624,7 @@ impl App {
                             .iter()
                             .find(|(_, rect)| rect.contains(position))
                             .map(|(event, _)| *event);
-                        let view = self.views.get_mut(view);
+                        let view = self.win.views.get_mut(view);
                         if view.in_context {
                             view.context_panned = false;
                         }
@@ -639,7 +640,7 @@ impl App {
                     .find(|(_, _, rect)| rect.contains(position))
                 {
                     if !matches!(kind, pane::Kind::Shell(_)) || self.tab_is_open(owner, kind) {
-                        self.layout.set_focus(owner);
+                        self.win.layout.set_focus(owner);
                         self.set_kind_in(owner, kind);
                     }
                     return;
@@ -748,7 +749,7 @@ impl App {
                     let _ = ratio;
                     if span > 0 {
                         let delta = (now as i32 - start_coord as i32) as f32 / span as f32;
-                        self.layout.set_ratio(d.split, d.start_ratio + delta);
+                        self.win.layout.set_ratio(d.split, d.start_ratio + delta);
                     }
                 }
             }

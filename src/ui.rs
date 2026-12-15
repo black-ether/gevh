@@ -78,13 +78,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // the only pane drawn, so every hit rectangle describes the maximized view.
     let zoomed = app.zoomed();
     for p in app.pane_areas(tree_area) {
-        let focused = p.id == app.layout.focus();
+        let focused = p.id == app.win.layout.focus();
         draw_pane(frame, app, p.id, p.area, focused, &mut hits);
     }
     // Split lines still exist in the tree; they are simply not on screen while zoomed.
     hits.dividers = match zoomed {
         Some(_) => Vec::new(),
-        None => app.layout.dividers(tree_area),
+        None => app.win.layout.dividers(tree_area),
     };
     for d in &hits.dividers {
         // The line itself: a dim rule, brighter while it is being dragged.
@@ -696,18 +696,19 @@ fn draw_wall_area(
     // Reserve one line inside Context only, keeping at least one tile visible.
     let mut area = area;
     let (in_context, size) = {
-        let view = app.views.get(view_id);
+        let view = app.win.views.get(view_id);
         (view.in_context, view.size)
     };
-    let axis = in_context && app.slots(app.views.get(view_id)) > 0 && area.height > size.tile_h();
+    let axis =
+        in_context && app.slots(app.win.views.get(view_id)) > 0 && area.height > size.tile_h();
     if axis {
         area.height -= 1;
     }
     prepare_wall(app, view_id, area);
     let session = app.view_session(view_id);
     let record = app.ws.get(session);
-    let view = app.views.get(view_id);
-    let window_h = view.wall_window_h(app.window_rows, area.height);
+    let view = app.win.views.get(view_id);
+    let window_h = view.wall_window_h(app.win.window_rows, area.height);
     hits.wall_scroll = view.scroll_rows(window_h);
     hits.wall_max_scroll = view.max_scroll(window_h);
     hits.wall = area;
@@ -875,8 +876,8 @@ fn draw_wall_area(
 /// parked selection back into view.
 fn prepare_wall(app: &mut App, view_id: crate::session_view::SessionViewId, area: Rect) {
     let (reflow, was_visible) = {
-        let view = app.views.get(view_id);
-        let window_h = view.wall_window_h(app.window_rows, area.height);
+        let view = app.win.views.get(view_id);
+        let window_h = view.wall_window_h(app.win.window_rows, area.height);
         let was_visible = view.sel.is_some_and(|slot| {
             view.flow.block(slot).is_some_and(|block| {
                 let top = view.scroll_rows(window_h);
@@ -891,18 +892,18 @@ fn prepare_wall(app: &mut App, view_id: crate::session_view::SessionViewId, area
     };
     app.refresh_layout(view_id, area.width);
     let window_h = {
-        let view = app.views.get(view_id);
-        view.wall_window_h(app.window_rows, area.height)
+        let view = app.win.views.get(view_id);
+        view.wall_window_h(app.win.window_rows, area.height)
     };
-    let reveal_mapped = std::mem::take(&mut app.views.get_mut(view_id).reveal_mapped);
+    let reveal_mapped = std::mem::take(&mut app.win.views.get_mut(view_id).reveal_mapped);
     // Keep a visible selection on screen through reflow, without undoing
     // a manual pan away from it or disengaging Follow.
     let refollow = {
-        let view = app.views.get(view_id);
+        let view = app.win.views.get(view_id);
         reflow && !view.follow && !(view.in_context && view.context_panned) && was_visible
     };
     if reveal_mapped || refollow {
-        app.views.get_mut(view_id).ensure_visible(window_h);
+        app.win.views.get_mut(view_id).ensure_visible(window_h);
     }
 }
 
@@ -1605,7 +1606,7 @@ fn draw_pane(
         } else {
             palette.accent
         };
-        let size = app.views.get(view).size;
+        let size = app.win.views.get(view).size;
         let (w, h, _) = size.dims();
         let label = if room >= needed + 2 {
             format!("− {w}×{h} +")
@@ -1649,7 +1650,7 @@ fn draw_pane(
             } else {
                 palette.border
             });
-            let in_context = app.views.get(view).in_context;
+            let in_context = app.win.views.get(view).in_context;
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(left, if in_context { inactive } else { active }),
@@ -1791,6 +1792,7 @@ fn draw_answer(f: &mut Frame, app: &mut App, pane: crate::bsp::PaneId, body: Rec
         .line_count(body.width)
         .saturating_sub(body.height as usize);
     let scroll = app
+        .win
         .answers
         .entry(pane)
         .or_default()
@@ -1877,7 +1879,7 @@ fn draw_detail_tab(
                 record.live().is_some(),
             )
         });
-    let detail_live = app.details.get(&pane).is_some_and(|view| view.live);
+    let detail_live = app.win.details.get(&pane).is_some_and(|view| view.live);
     let palette = app.theme.palette();
     let placeholder_style = key_style(&palette).fg(Color::Rgb(151, 158, 176));
     let pin_label = "";
@@ -1925,7 +1927,7 @@ fn draw_detail_tab(
     );
     f.render_widget(Paragraph::new(Span::styled(pin_label, pin_style)), button);
     if body.height == 1 {
-        app.details.entry(pane).or_default().viewport.fit(0, 0);
+        app.win.details.entry(pane).or_default().viewport.fit(0, 0);
         return;
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
@@ -2090,7 +2092,7 @@ fn draw_detail_tab(
     }
 
     // Row 2: the file link, drawn by hand so it can carry an OSC 8 hyperlink after the frame.
-    let expanded = app.details[&pane].viewport.metadata;
+    let expanded = app.win.details[&pane].viewport.metadata;
     if body.height >= 3 {
         let y2 = y + 1;
         let mut right = body.right();
@@ -2191,7 +2193,7 @@ fn draw_detail_tab(
         body.height.saturating_sub(fixed),
     );
     if out.height == 0 {
-        app.details.entry(pane).or_default().viewport.fit(0, 0);
+        app.win.details.entry(pane).or_default().viewport.fit(0, 0);
         return;
     }
     if let Some((s, view)) = imported {
@@ -2208,7 +2210,7 @@ fn draw_detail_tab(
                 &view,
                 &palette,
                 playback_for_detail,
-                app.reveal_rate,
+                app.win.reveal_rate,
             );
             pending = unfinished;
             if in_context {
@@ -2279,7 +2281,10 @@ fn draw_detail_tab(
         }
         draw_detail_text(
             f,
-            (&mut app.details.entry(pane).or_default().viewport, palette),
+            (
+                &mut app.win.details.entry(pane).or_default().viewport,
+                palette,
+            ),
             pane,
             out,
             bg,
@@ -2310,7 +2315,10 @@ fn draw_detail_tab(
     };
     draw_detail_text(
         f,
-        (&mut app.details.entry(pane).or_default().viewport, palette),
+        (
+            &mut app.win.details.entry(pane).or_default().viewport,
+            palette,
+        ),
         pane,
         out,
         bg,
@@ -2363,7 +2371,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
     let none = KeyModifiers::NONE;
     let hint = |code, modifiers| app.shortcuts.hint(code, modifiers);
     let mut hints = vec![(hint(F(12), none), "Settings")];
-    let kind = app.kind_in(app.layout.focus());
+    let kind = app.kind_in(app.win.layout.focus());
     if !matches!(kind, Kind::Shell(_)) {
         hints.push((hint(Char('c'), ctrl), "Quit"));
         if !matches!(kind, Kind::Wall | Kind::SessionTab(_)) {
@@ -2382,8 +2390,9 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
         )),
         Kind::Detail => {
             let pinned = app
+                .win
                 .details
-                .get(&app.layout.focus())
+                .get(&app.win.layout.focus())
                 .is_some_and(|view| view.pinned.is_some());
             hints.push((hint(Char('p'), none), if pinned { "Unpin" } else { "Pin" }));
         }
@@ -2451,7 +2460,7 @@ fn draw_timeline(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     let speed = player.speed();
     let playing = player.playing();
     let icons = ["", "", "", ""];
-    let ascii = app.ascii_playback || icons.iter().any(|s| s.width() != 1);
+    let ascii = app.win.ascii_playback || icons.iter().any(|s| s.width() != 1);
     let icons = if ascii { ["<", ">", "||", "+"] } else { icons };
     let label = if speed == 0.25 {
         "0.25".into()
@@ -2543,7 +2552,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         f.render_widget(Paragraph::new(message.as_str()), area);
         return;
     }
-    let focus = app.layout.focus();
+    let focus = app.win.layout.focus();
     let focus_tab = match app.kind_in(focus) {
         crate::app::pane::Kind::SessionTab(tab) => Some(tab),
         _ => None,
@@ -2566,7 +2575,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         } else {
             record.snapshot().map(|_| match focused_view {
                 Some(id) => {
-                    let view = app.views.get(id);
+                    let view = app.win.views.get(id);
                     format!("{}/{}", view.sel.map_or(0, |i| i + 1), app.slots(view))
                 }
                 None => "0/0".to_owned(),
@@ -2627,7 +2636,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
             // The status text reports the Session wall the focused pane is showing.
             let in_context = app
                 .focused_session_view()
-                .is_some_and(|id| app.views.get(id).in_context);
+                .is_some_and(|id| app.win.views.get(id).in_context);
             let mode = if in_context { "Context" } else { "Execution" };
             if record.live().is_some() {
                 f.render_widget(
@@ -3172,7 +3181,7 @@ mod tests {
             }
             assert!(!model.contains("400 ms"));
             assert!(!model.contains("Duration · Unavailable") && !model.contains("accounting"));
-            app.details.get_mut(&0).unwrap().viewport.metadata = true;
+            app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
             let meta = draw(&mut app, 1);
             assert!(meta.contains("Duration · Unavailable"));
             assert!(meta.contains("Observed · 01:00:01.525 – 01:00:32.029 UTC"));
@@ -3186,7 +3195,7 @@ mod tests {
             assert!(answer.contains("Duration · 400 ms"));
             assert!(!answer.contains("From timestamps"));
             assert!(!answer.contains("Response interval"));
-            app.details.get_mut(&0).unwrap().viewport.metadata = true;
+            app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
             let bounds = draw(&mut app, 2);
             assert!(
                 bounds.contains("Started 2026-01-01 01:00:01.100 UTC")
@@ -3195,7 +3204,7 @@ mod tests {
             let only_usage = draw(&mut app, 3);
             assert!(only_usage.contains("Duration · Unavailable"));
             assert!(!only_usage.contains("no sampled history"));
-            app.details.get_mut(&0).unwrap().viewport.metadata = true;
+            app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
             assert!(draw(&mut app, 3).contains("Unavailable · no sampled history"));
             assert!(!only_usage.contains('≈'));
         }
@@ -3318,7 +3327,7 @@ mod tests {
         let link = &app.hits.file_links[0];
         assert!(link.url.ends_with("/src/ui.rs"));
         assert_eq!(link.imported_pane, Some(0));
-        app.details.get_mut(&0).unwrap().viewport.metadata = true;
+        app.win.details.get_mut(&0).unwrap().viewport.metadata = true;
         assert!(render(&mut app).contains("Activity ID"));
         app.view_mut().sel = Some(1);
         let next = render(&mut app);
@@ -3626,8 +3635,8 @@ mod tests {
             },
             20,
         );
-        assert_eq!(app.layout.pane_count(), 2);
-        assert_eq!(app.layout.focus(), 0);
+        assert_eq!(app.win.layout.pane_count(), 2);
+        assert_eq!(app.win.layout.focus(), 0);
         app.layout_menu = Some(0);
         for (width, height) in [(40, 12), (100, 30)] {
             terminal.resize(Rect::new(0, 0, width, height)).unwrap();
@@ -3639,7 +3648,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 20);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
         assert!(app.layout_menu.is_none());
-        assert_eq!(app.layout.pane_count(), 2);
+        assert_eq!(app.win.layout.pane_count(), 2);
     }
 
     #[test]

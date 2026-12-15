@@ -50,13 +50,13 @@ fn every_view_of_the_session_reads_one_projection() {
     let session = crate::session::import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     let mut app = App::from_session(session);
     app.add_session_tab(0);
-    let views: Vec<_> = app.views.ids().collect();
+    let views: Vec<_> = app.win.views.ids().collect();
     assert_eq!(views.len(), 2, "two Session tabs own two views");
     assert_eq!(app.session_count(), 1, "both views inspect the same record");
 
     let projection = (app.wall_ids().len(), app.context().count);
     for &id in &views {
-        let view = app.views.get(id);
+        let view = app.win.views.get(id);
         let slots = if view.in_context {
             projection.1
         } else {
@@ -77,7 +77,7 @@ fn every_view_of_the_session_reads_one_projection() {
         "the fixtures differ, so the recomputed projection does"
     );
     for &id in &views {
-        let view = app.views.get(id);
+        let view = app.win.views.get(id);
         let slots = if view.in_context {
             rebuilt.1
         } else {
@@ -96,10 +96,14 @@ fn closing_every_session_view_keeps_the_session_record() {
     use std::path::Path;
     let session = crate::session::import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     let mut app = App::from_session(session);
-    assert_eq!(app.views.len(), 1);
+    assert_eq!(app.win.views.len(), 1);
 
     app.close_focused_tab();
-    assert_eq!(app.views.len(), 0, "the Session tab took its view with it");
+    assert_eq!(
+        app.win.views.len(),
+        0,
+        "the Session tab took its view with it"
+    );
     assert_eq!(app.session_count(), 1, "the record outlives its views");
     assert!(
         app.snapshot().is_some_and(|s| !s.activities.is_empty()),
@@ -108,9 +112,12 @@ fn closing_every_session_view_keeps_the_session_record() {
 
     // Reopening a Session tab allocates a fresh view over the same record.
     app.set_kind(pane::Kind::Wall);
-    assert_eq!(app.views.len(), 1);
+    assert_eq!(app.win.views.len(), 1);
     assert_eq!(app.session_count(), 1);
-    assert_eq!(app.views.get(app.view().id()).slots, app.wall_ids().len());
+    assert_eq!(
+        app.win.views.get(app.view().id()).slots,
+        app.wall_ids().len()
+    );
 }
 
 #[test]
@@ -120,9 +127,9 @@ fn session_identity_is_independent_of_view_and_shell_identity() {
     assert_eq!(session.value(), 0);
 
     // Allocating and dropping Session views does not touch the session identity.
-    let view = app.views.allocate(session);
+    let view = app.win.views.allocate(session);
     assert_eq!(app.current_session_id(), session);
-    app.views.remove(view);
+    app.win.views.remove(view);
     assert_eq!(app.current_session_id(), session);
 
     // The shell namespace is its own; a session id is never derived from it and
@@ -202,7 +209,7 @@ fn closing_every_view_keeps_a_live_session_monitored() {
 
     // The Session tab takes its view; the record and its reader stay.
     app.close_focused_tab();
-    assert_eq!(app.views.len(), 0);
+    assert_eq!(app.win.views.len(), 0);
     assert_eq!(app.session_count(), 1);
     let live = app.live().expect("the session is still live");
     assert_eq!(live.state, super::workspace::Lifecycle::Following);
@@ -234,16 +241,16 @@ fn the_record_is_the_only_owner_of_session_resources() {
 
     // A second view reads the same record and projection; it owns neither.
     app.add_session_tab(0);
-    assert_eq!(app.views.len(), 2);
+    assert_eq!(app.win.views.len(), 2);
     assert_eq!(app.session_count(), 1);
     assert!(std::ptr::eq(
         app.snapshot().unwrap(),
         app.ws.current().installed_snapshot().unwrap()
     ));
-    for id in app.views.ids().collect::<Vec<_>>() {
+    for id in app.win.views.ids().collect::<Vec<_>>() {
         assert_eq!(
-            app.views.get(id).slots,
-            if app.views.get(id).in_context {
+            app.win.views.get(id).slots,
+            if app.win.views.get(id).in_context {
                 app.context().count
             } else {
                 app.wall_ids().len()

@@ -137,11 +137,10 @@ fn dump_frames(opts: DumpOpts) {
         } else {
             Dir::Horizontal
         };
-        let target = app.layout.focus();
-        app.layout.split(target, dir, 0.55);
+        app.split_focused_layout(dir, 0.55);
     }
     if app.kind() == PaneKind::Detail {
-        app.set_detail_scroll(app.layout.focus(), opts.detail_scroll);
+        app.set_detail_scroll(app.focused_pane(), opts.detail_scroll);
     }
     if let Some(s) = opts.scroll {
         app.scroll_wall_to(s.into());

@@ -13,7 +13,7 @@ impl App {
         if let (Some((id, _)), Some((_, kind))) =
             (self.tab_menu.take(), self.tab_types().get(index))
         {
-            self.layout.set_focus(id);
+            self.win.layout.set_focus(id);
             if let Some(kind) = kind {
                 self.set_kind_in(id, *kind);
             } else {
@@ -31,7 +31,7 @@ impl App {
     }
 
     fn cycle_tab(&mut self, reverse: bool) {
-        let tabs = self.open_tabs(self.layout.focus()).collect::<Vec<_>>();
+        let tabs = self.open_tabs(self.win.layout.focus()).collect::<Vec<_>>();
         let current = tabs
             .iter()
             .position(|&tab| tab == self.kind())
@@ -58,7 +58,7 @@ impl App {
     }
 
     pub fn can_close_focused_tab(&self) -> bool {
-        self.open_tabs(self.layout.focus())
+        self.open_tabs(self.win.layout.focus())
             .any(|tab| tab != self.kind())
     }
 
@@ -69,21 +69,22 @@ impl App {
     pub fn tab_is_open(&self, id: crate::bsp::PaneId, kind: pane::Kind) -> bool {
         if let pane::Kind::Shell(shell_id) = kind {
             return self.terminal_owner(shell_id).is_some_and(|owner| {
-                owner.is_none_or(|owner| owner == id) && !self.closed_tabs.contains(&(id, kind))
+                owner.is_none_or(|owner| owner == id) && !self.win.closed_tabs.contains(&(id, kind))
             });
         }
         self.supports_tab(kind)
-            && (!self.closed_tabs.contains(&(id, kind))
+            && (!self.win.closed_tabs.contains(&(id, kind))
                 || (!self.supports_tab(self.configured_kind(id)) && self.kind_in(id) == kind))
     }
 
     /// The focused pane's kind, defaulting to detail for a pane that has not been told otherwise.
     pub fn kind(&self) -> pane::Kind {
-        self.kind_in(self.layout.focus())
+        self.kind_in(self.win.layout.focus())
     }
 
     pub fn extra_session_tabs(&self, id: crate::bsp::PaneId) -> &[usize] {
-        self.session_tabs
+        self.win
+            .session_tabs
             .get(&id)
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -99,10 +100,10 @@ impl App {
     }
 
     pub(super) fn add_session_tab(&mut self, id: crate::bsp::PaneId) {
-        let tabs = self.session_tabs.entry(id).or_default();
+        let tabs = self.win.session_tabs.entry(id).or_default();
         let tab = tabs.last().copied().unwrap_or_default() + 1;
         tabs.push(tab);
-        self.layout.set_focus(id);
+        self.win.layout.set_focus(id);
         self.set_kind_in(id, pane::Kind::SessionTab(tab));
     }
 
@@ -111,7 +112,7 @@ impl App {
         let active = self.configured_kind(id);
         if self.supports_tab(active) {
             active
-        } else if !self.closed_tabs.contains(&(id, pane::Kind::Detail)) {
+        } else if !self.win.closed_tabs.contains(&(id, pane::Kind::Detail)) {
             pane::Kind::Detail
         } else {
             pane::Kind::Wall
@@ -119,7 +120,11 @@ impl App {
     }
 
     pub(super) fn configured_kind(&self, id: crate::bsp::PaneId) -> pane::Kind {
-        self.kinds.get(&id).copied().unwrap_or(pane::Kind::Detail)
+        self.win
+            .kinds
+            .get(&id)
+            .copied()
+            .unwrap_or(pane::Kind::Detail)
     }
 
     pub fn set_kind_in(&mut self, id: crate::bsp::PaneId, kind: pane::Kind) {
@@ -145,8 +150,8 @@ impl App {
         {
             self.child_drag = None;
         }
-        self.closed_tabs.remove(&(id, kind));
-        self.kinds.insert(id, kind);
+        self.win.closed_tabs.remove(&(id, kind));
+        self.win.kinds.insert(id, kind);
         if kind != pane::Kind::Detail && self.detail_scroll_drag.is_some_and(|(pane, _)| pane == id)
         {
             self.detail_scroll_drag = None;
@@ -157,7 +162,7 @@ impl App {
 
     /// Sets the kind of the focused pane.
     pub fn set_kind(&mut self, kind: pane::Kind) {
-        let id = self.layout.focus();
+        let id = self.win.layout.focus();
         self.set_kind_in(id, kind);
     }
 
@@ -168,17 +173,17 @@ impl App {
     pub(super) fn close_focused_tab(&mut self) {
         use pane::Kind;
         let kind = self.kind();
-        let id = self.layout.focus();
+        let id = self.win.layout.focus();
         let Some(fallback) = self.open_tabs(id).find(|&tab| tab != kind) else {
             return;
         };
         self.set_kind(fallback);
         if let Kind::SessionTab(tab) = kind {
-            if let Some(tabs) = self.session_tabs.get_mut(&id) {
+            if let Some(tabs) = self.win.session_tabs.get_mut(&id) {
                 tabs.retain(|&open| open != tab);
             }
         } else {
-            self.closed_tabs.insert((id, kind));
+            self.win.closed_tabs.insert((id, kind));
         }
         if let Kind::Shell(shell_id) = kind {
             if self
@@ -191,10 +196,10 @@ impl App {
         }
         match kind {
             Kind::Detail => {
-                self.details.remove(&id);
+                self.win.details.remove(&id);
             }
             Kind::Answer => {
-                self.answers.remove(&id);
+                self.win.answers.remove(&id);
             }
             _ => {}
         }

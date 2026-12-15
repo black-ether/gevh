@@ -30,7 +30,7 @@ fn built_in_layout_replacement_releases_pane_shells_and_keeps_shared_shells() {
 
     let mut app = App::new();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let owner = app.layout.focus();
+    let owner = app.win.layout.focus();
     let owned = app.focused_shell_id();
     let shared = detached_terminal(&mut app);
     app.set_kind(Kind::Detail);
@@ -52,7 +52,7 @@ fn saved_layout_replacement_releases_shells_even_when_it_reuses_pane_ids() {
 
     let mut app = App::new();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let owner = app.layout.focus();
+    let owner = app.win.layout.focus();
     let owned = app.focused_shell_id();
     let shared = detached_terminal(&mut app);
     app.set_kind(Kind::Shell(owned));
@@ -60,7 +60,7 @@ fn saved_layout_replacement_releases_shells_even_when_it_reuses_pane_ids() {
     app.layout_presets.push(("Split".to_owned(), saved.clone()));
 
     app.choose_layout(4);
-    assert_eq!(app.layout.focus(), owner);
+    assert_eq!(app.win.layout.focus(), owner);
     assert_eq!(app.current_layout_preferences(), saved);
     assert_eq!(app.layout_presets.len(), 1);
     // The pane-owned shell is released with the old layout, the shared one survives and the
@@ -82,7 +82,7 @@ fn rejected_layout_replacement_preserves_pane_shells() {
 
     let mut app = App::new();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let owner = app.layout.focus();
+    let owner = app.win.layout.focus();
     let owned = app.focused_shell_id();
     let saved = app.layout_preferences();
     let area = Rect::new(0, 0, 80, 20);
@@ -95,7 +95,7 @@ fn rejected_layout_replacement_preserves_pane_shells() {
         .restore_layout(&format!("{saved}\n[preset Bad]\ninvalid\n"))
         .is_none());
     assert_eq!(app.layout_preferences(), saved);
-    assert_eq!(app.layout.focus(), owner);
+    assert_eq!(app.win.layout.focus(), owner);
     assert_eq!(app.kind(), Kind::Shell(owned));
     assert_eq!(app.shells.len(), 1);
     assert_eq!(app.shells[&owned].owner, Some(owner));
@@ -109,7 +109,7 @@ fn rejected_layout_replacement_preserves_pane_shells() {
 fn direct_restore_clears_input_targets_even_when_pane_ids_are_reused() {
     let mut app = App::new();
     app.choose_layout(1);
-    let pane = app.layout.focus();
+    let pane = app.win.layout.focus();
     let area = Rect::new(2, 2, 8, 1);
     let saved = app.layout_preferences();
     app.hits.add_session_tabs.push((pane, area));
@@ -118,7 +118,7 @@ fn direct_restore_clears_input_targets_even_when_pane_ids_are_reused() {
 
     app.restore_layout(&saved).unwrap();
 
-    assert_eq!(app.layout.focus(), pane);
+    assert_eq!(app.win.layout.focus(), pane);
     assert!(app.tab_menu.is_none());
     assert!(app.detail_scroll_drag.is_none());
     app.handle_mouse(
@@ -167,16 +167,16 @@ fn shells_of(app: &App, pane: PaneId) -> Vec<std::path::PathBuf> {
 #[test]
 fn terminal_tabs_remember_which_shell_they_run() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.split_focused(Dir::Horizontal);
-    let b = app.layout.focus();
+    let b = app.win.layout.focus();
 
     let default = crate::shell::executable();
     let other = other_shell();
-    app.layout.set_focus(a);
+    app.win.layout.set_focus(a);
     app.try_open_shell(&default).unwrap();
     app.try_open_shell(&other).unwrap();
-    app.layout.set_focus(b);
+    app.win.layout.set_focus(b);
     app.try_open_shell(&other).unwrap();
     // Pane A owns exactly the two types the test opened; pane B keeps the shell its split
     // gave it and then the one opened there.
@@ -281,17 +281,17 @@ fn each_panel_restores_its_own_shell_type() {
     );
 
     let mut app = App::new();
-    let first = app.layout.focus();
+    let first = app.win.layout.focus();
     let mut panes = vec![first];
     for path in expected.iter().skip(1) {
-        app.layout.set_focus(*panes.last().unwrap());
+        app.win.layout.set_focus(*panes.last().unwrap());
         app.split_focused(crate::bsp::Dir::Horizontal);
-        let pane = app.layout.focus();
+        let pane = app.win.layout.focus();
         app.try_open_shell(path).unwrap();
         panes.push(pane);
     }
     // Pane one holds the default shell and the second type.
-    app.layout.set_focus(first);
+    app.win.layout.set_focus(first);
     app.try_open_shell(&expected[0]).unwrap();
     app.try_open_shell(&expected[1]).unwrap();
 
@@ -361,7 +361,7 @@ fn an_unavailable_saved_shell_is_reported_not_replaced() {
 #[test]
 fn presets_keep_each_terminals_shell() {
     let mut app = App::new();
-    let pane = app.layout.focus();
+    let pane = app.win.layout.focus();
     app.try_open_shell(&crate::shell::executable()).unwrap();
     app.try_open_shell(&other_shell()).unwrap();
     let before = shells_of(&app, pane);
@@ -388,7 +388,7 @@ fn presets_keep_each_terminals_shell() {
 #[test]
 fn zooming_does_not_change_a_terminals_shell() {
     let mut app = App::new();
-    let pane = app.layout.focus();
+    let pane = app.win.layout.focus();
     app.try_open_shell(&crate::shell::executable()).unwrap();
     app.try_open_shell(&other_shell()).unwrap();
     app.split_focused(crate::bsp::Dir::Horizontal);
@@ -398,7 +398,7 @@ fn zooming_does_not_change_a_terminals_shell() {
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
 
-    app.layout.set_focus(pane);
+    app.win.layout.set_focus(pane);
     app.toggle_zoom();
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -442,9 +442,9 @@ fn open_terminal(app: &mut App, pane: PaneId) -> Kind {
 #[test]
 fn session_tab_duplicates_and_active_index_survive() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.split_focused(Dir::Horizontal);
-    let b = app.layout.focus();
+    let b = app.win.layout.focus();
     app.add_session_tab(b);
     app.add_session_tab(b);
     open_terminal(&mut app, b);
@@ -472,7 +472,7 @@ fn session_tab_duplicates_and_active_index_survive() {
 #[test]
 fn closed_default_tabs_stay_closed_across_a_relaunch() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.set_kind_in(a, Kind::Answer);
     app.close_focused_tab();
     app.set_kind_in(a, Kind::System);
@@ -506,10 +506,10 @@ fn closed_default_tabs_stay_closed_across_a_relaunch() {
 #[test]
 fn saving_while_zoomed_keeps_the_split_layout() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.split_focused(Dir::Horizontal);
     app.split_focused(Dir::Vertical);
-    app.layout.set_focus(a);
+    app.win.layout.set_focus(a);
     let saved = app.layout_preferences();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     terminal
@@ -530,16 +530,23 @@ fn saving_while_zoomed_keeps_the_split_layout() {
     let mut reopened = App::new();
     reopened.restore_layout(&app.layout_preferences()).unwrap();
     reopened.open_restored_terminals();
-    assert_eq!(reopened.layout.pane_count(), 3, "the split, not the zoom");
-    assert_eq!(reopened.layout.preferences(), app.layout.preferences());
+    assert_eq!(
+        reopened.win.layout.pane_count(),
+        3,
+        "the split, not the zoom"
+    );
+    assert_eq!(
+        reopened.win.layout.preferences(),
+        app.win.layout.preferences()
+    );
 }
 
 #[test]
 fn presets_carry_their_panels_tabs() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.split_focused(Dir::Horizontal);
-    let b = app.layout.focus();
+    let b = app.win.layout.focus();
     app.set_kind_in(b, Kind::Detail);
     app.add_session_tab(b);
     open_terminal(&mut app, b);
@@ -549,11 +556,11 @@ fn presets_carry_their_panels_tabs() {
     app.layout_presets.push(("Tabs".to_owned(), body.clone()));
 
     app.choose_layout(0);
-    assert_eq!(app.layout.pane_count(), 1);
+    assert_eq!(app.win.layout.pane_count(), 1);
     assert!(app.shells.is_empty());
 
     app.choose_layout(4);
-    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.win.layout.pane_count(), 2);
     assert_eq!(app.current_layout_preferences(), body);
     assert_eq!(
         tab_tokens(&app, b),
@@ -576,7 +583,7 @@ fn legacy_four_field_layouts_still_load() {
     app.restore_layout(legacy)
         .expect("an older file still loads");
 
-    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.win.layout.pane_count(), 2);
     assert_eq!(app.kind_in(0), Kind::Wall);
     assert_eq!(app.kind_in(1), Kind::Detail);
     assert!(app.tab_is_open(1, Kind::Wall));
@@ -601,7 +608,7 @@ fn unreadable_tab_entries_fall_back_to_the_older_fields() {
     app.restore_layout(mixed)
         .expect("one unreadable strip must not cost the workspace");
 
-    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.win.layout.pane_count(), 2);
     assert_eq!(app.kind_in(0), Kind::Wall);
     assert_eq!(app.kind_in(1), Kind::Detail);
     assert!(app.tab_is_open(1, Kind::Wall));
@@ -611,15 +618,15 @@ fn unreadable_tab_entries_fall_back_to_the_older_fields() {
     assert!(app
         .restore_layout("focus 0\npane 0\n\n0|session|||\n")
         .is_none());
-    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.win.layout.pane_count(), 2);
 }
 
 #[test]
 fn repeated_relaunches_neither_duplicate_nor_lose_tabs() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.split_focused(Dir::Horizontal);
-    let b = app.layout.focus();
+    let b = app.win.layout.focus();
     app.set_kind_in(b, Kind::Detail);
     open_terminal(&mut app, b);
     app.add_session_tab(b);
@@ -641,11 +648,11 @@ fn repeated_relaunches_neither_duplicate_nor_lose_tabs() {
 #[test]
 fn panel_tabs_survive_a_relaunch() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.split_focused(Dir::Horizontal);
-    let b = app.layout.focus();
+    let b = app.win.layout.focus();
     app.split_focused(Dir::Vertical);
-    let c = app.layout.focus();
+    let c = app.win.layout.focus();
 
     // Panel A: [Session] [Detail], Detail active.
     app.set_kind_in(a, Kind::Detail);
@@ -742,7 +749,7 @@ fn named_presets_round_trip_and_restore_geometry() {
     assert_eq!(reopened.layout_presets.len(), 1);
     for index in 0..4 {
         reopened.choose_layout(index);
-        assert_eq!(reopened.layout.pane_count(), [1, 2, 2, 3][index]);
+        assert_eq!(reopened.win.layout.pane_count(), [1, 2, 2, 3][index]);
     }
 }
 
@@ -753,7 +760,7 @@ fn layout_preferences_restore_splits_focus_and_panel_tabs() {
     let mut original = App::new();
     original.open_prompt_workspace();
     original.split_focused(Dir::Horizontal);
-    let focused = original.layout.focus();
+    let focused = original.win.layout.focus();
     original.nudge_focused(1);
     original.set_kind(pane::Kind::Wall);
     original.close_focused_tab();
@@ -771,16 +778,16 @@ fn layout_preferences_restore_splits_focus_and_panel_tabs() {
     std::fs::remove_file(path).unwrap();
 
     assert_eq!(reopened.layout_preferences(), saved);
-    assert_eq!(reopened.layout.focus(), focused);
+    assert_eq!(reopened.win.layout.focus(), focused);
     assert_eq!(reopened.kind(), pane::Kind::SessionTab(1));
     assert!(!reopened.tab_is_open(focused, pane::Kind::Wall));
     assert!(reopened.restore_layout("focus 0\npane 1\n").is_none());
     assert_eq!(reopened.layout_preferences(), saved);
     reopened.split_focused(Dir::Vertical);
-    assert_ne!(reopened.layout.focus(), focused);
+    assert_ne!(reopened.win.layout.focus(), focused);
     assert_eq!(
-        reopened.layout.pane_count(),
-        original.layout.pane_count() + 1
+        reopened.win.layout.pane_count(),
+        original.win.layout.pane_count() + 1
     );
 }
 
@@ -812,11 +819,12 @@ fn clicking_a_wall_node_updates_the_detail_pane_in_place() {
     app.restart_session(Mode::Stress);
     assert!(app.shells.is_empty());
     let detail = app
+        .win
         .layout
         .split(0, crate::bsp::Dir::Horizontal, 0.62)
         .unwrap();
     app.set_kind_in(detail, pane::Kind::Detail);
-    assert_eq!(app.layout.pane_count(), 2);
+    assert_eq!(app.win.layout.pane_count(), 2);
     let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     let (event, rect) = app.hits.blocks[0];
@@ -834,7 +842,7 @@ fn clicking_a_wall_node_updates_the_detail_pane_in_place() {
     assert_eq!(app.view().sel, Some(event));
     assert_eq!(app.kind_in(0), pane::Kind::Wall);
     assert_eq!(app.kind_in(detail), pane::Kind::Detail);
-    assert_eq!(app.layout.focus(), 0);
+    assert_eq!(app.win.layout.focus(), 0);
     let marker = format!("#{} ", app.events()[event].id);
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     assert!(terminal.backend().to_string().contains(&marker));

@@ -35,7 +35,7 @@ fn screen(app: &App, shell: ShellId) -> String {
 /// Types a command into `pane`'s terminal, exactly as a user would.
 fn run_in(app: &mut App, pane: crate::bsp::PaneId, shell: ShellId, command: &str) {
     app.set_kind_in(pane, pane::Kind::Shell(shell));
-    app.layout.set_focus(pane);
+    app.win.layout.set_focus(pane);
     app.handle_paste(command);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
 }
@@ -81,7 +81,7 @@ fn wait_for(app: &mut App, shell: ShellId, needle: &str) {
 
 /// Opens a terminal with Ctrl+R in the focused pane, as a user would.
 fn terminal_in_focused(app: &mut App) -> ShellId {
-    let pane = app.layout.focus();
+    let pane = app.win.layout.focus();
     ctrl_r(app);
     let shell = app.focused_shell_id();
     assert_eq!(app.shells[&shell].owner, Some(pane));
@@ -92,7 +92,7 @@ fn terminal_in_focused(app: &mut App) -> ShellId {
 /// Splits the focused pane, which hands the new pane a terminal of its own.
 fn split_with_terminal(app: &mut App, dir: crate::bsp::Dir) -> (crate::bsp::PaneId, ShellId) {
     app.split_focused(dir);
-    let pane = app.layout.focus();
+    let pane = app.win.layout.focus();
     let shell = app.focused_shell_id();
     assert_eq!(app.shells[&shell].owner, Some(pane));
     wait_quiet(app, shell);
@@ -102,7 +102,7 @@ fn split_with_terminal(app: &mut App, dir: crate::bsp::Dir) -> (crate::bsp::Pane
 #[test]
 fn terminals_in_two_panes_keep_working_directory_and_environment_separate() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     let shell_a = terminal_in_focused(&mut app);
     let (b, shell_b) = split_with_terminal(&mut app, crate::bsp::Dir::Horizontal);
     assert_ne!(shell_a, shell_b);
@@ -185,7 +185,7 @@ fn terminals_in_two_panes_keep_working_directory_and_environment_separate() {
 #[test]
 fn interrupting_one_terminal_leaves_the_other_alone() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     let shell_a = terminal_in_focused(&mut app);
     let (b, shell_b) = split_with_terminal(&mut app, crate::bsp::Dir::Horizontal);
 
@@ -201,7 +201,7 @@ fn interrupting_one_terminal_leaves_the_other_alone() {
     std::thread::sleep(Duration::from_millis(300));
 
     // Ctrl+C in pane A interrupts its foreground child and nothing else.
-    app.layout.set_focus(a);
+    app.win.layout.set_focus(a);
     app.set_kind_in(a, pane::Kind::Shell(shell_a));
     app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 10);
     assert!(
@@ -222,14 +222,14 @@ fn interrupting_one_terminal_leaves_the_other_alone() {
 #[test]
 fn closing_one_terminal_keeps_the_other_running() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     let shell_a = terminal_in_focused(&mut app);
     let (b, shell_b) = split_with_terminal(&mut app, crate::bsp::Dir::Horizontal);
     run_in(&mut app, b, shell_b, "echo STILL_HERE");
     wait_for(&mut app, shell_b, "STILL_HERE");
 
     // Close pane A's terminal tab from the keyboard.
-    app.layout.set_focus(a);
+    app.win.layout.set_focus(a);
     app.set_kind_in(a, pane::Kind::Shell(shell_a));
     app.close_focused_tab();
     assert!(
@@ -247,7 +247,7 @@ fn closing_one_terminal_keeps_the_other_running() {
 #[test]
 fn nested_splits_each_own_their_terminal() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     let shell_a = terminal_in_focused(&mut app);
     let (b, shell_b) = split_with_terminal(&mut app, crate::bsp::Dir::Horizontal);
     let (c, shell_c) = split_with_terminal(&mut app, crate::bsp::Dir::Vertical);
@@ -268,7 +268,7 @@ fn nested_splits_each_own_their_terminal() {
 #[test]
 fn restored_and_preset_terminals_stay_with_their_pane() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     let _ = terminal_in_focused(&mut app);
     let (b, _) = split_with_terminal(&mut app, crate::bsp::Dir::Horizontal);
     let saved = app.layout_preferences();
@@ -303,7 +303,7 @@ fn restored_and_preset_terminals_stay_with_their_pane() {
 #[test]
 fn zooming_a_pane_does_not_change_its_terminal() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     let shell_a = terminal_in_focused(&mut app);
     let (b, shell_b) = split_with_terminal(&mut app, crate::bsp::Dir::Horizontal);
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
@@ -316,7 +316,7 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     run_in(&mut app, b, shell_b, "echo ZOOM_KEEPS");
     wait_for(&mut app, shell_b, "ZOOM_KEEPS");
 
-    app.layout.set_focus(b);
+    app.win.layout.set_focus(b);
     let before = app.kind_in(b);
     app.toggle_zoom();
     render(&mut terminal, &mut app);
@@ -353,15 +353,15 @@ fn ctrl_r(app: &mut App) {
 #[test]
 fn every_terminal_tab_belongs_to_the_pane_that_opened_it() {
     let mut app = App::new();
-    let a = app.layout.focus();
+    let a = app.win.layout.focus();
     app.split_focused(crate::bsp::Dir::Horizontal);
-    let b = app.layout.focus();
+    let b = app.win.layout.focus();
     // Ctrl+R twice in the new pane: three terminals exist, one owned by each pane.
     ctrl_r(&mut app);
     let b_tabs = open_shell_tabs(&app, b);
     assert_eq!(b_tabs.len(), 2, "the split shell and the new one");
 
-    app.layout.set_focus(a);
+    app.win.layout.set_focus(a);
     ctrl_r(&mut app);
     let a_tabs = open_shell_tabs(&app, a);
 
@@ -487,17 +487,18 @@ fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
 #[test]
 fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
     let mut app = App::new();
-    let original = app.layout.focus();
+    let original = app.win.layout.focus();
     let first = open_shared_shell(&mut app);
     let survivor = open_shared_shell(&mut app);
     let middle = open_shared_shell(&mut app);
     let last = open_shared_shell(&mut app);
     let other = app
+        .win
         .layout
         .split(original, crate::bsp::Dir::Horizontal, 0.5)
         .unwrap();
     app.set_kind_in(other, Kind::Shell(survivor));
-    app.layout.set_focus(original);
+    app.win.layout.set_focus(original);
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 28)).unwrap();
     terminal
@@ -544,7 +545,7 @@ fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
     );
     assert_eq!(app.kind_in(original), Kind::Shell(new_shell));
 
-    app.layout.set_focus(other);
+    app.win.layout.set_focus(other);
     app.handle_paste("echo H12_ROUTED");
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
     let has_output = |id| {
@@ -567,16 +568,17 @@ fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
 #[test]
 fn shared_selection_and_closed_markers_survive_unrelated_removal() {
     let mut app = App::new();
-    let original = app.layout.focus();
+    let original = app.win.layout.focus();
     let earlier = open_shared_shell(&mut app);
     let shared_id = open_shared_shell(&mut app);
     let shared = Kind::Shell(shared_id);
     let other = app
+        .win
         .layout
         .split(original, crate::bsp::Dir::Horizontal, 0.5)
         .unwrap();
     app.set_kind_in(other, shared);
-    app.layout.set_focus(original);
+    app.win.layout.set_focus(original);
     app.shell_scroll_drag = Some((original, shared_id, 0));
     app.close_focused_tab();
 
@@ -587,17 +589,17 @@ fn shared_selection_and_closed_markers_survive_unrelated_removal() {
 
     app.set_kind(Kind::Shell(earlier));
     app.close_focused_tab();
-    assert!(app.closed_tabs.contains(&(original, shared)));
+    assert!(app.win.closed_tabs.contains(&(original, shared)));
     assert!(!app.tab_is_open(original, shared));
     assert_eq!(app.kind_in(other), shared);
 
-    app.layout.set_focus(other);
+    app.win.layout.set_focus(other);
     app.set_kind(Kind::Detail);
     assert!(app.tab_is_open(other, shared));
     app.set_kind(shared);
     app.close_focused_tab();
     assert!(!app.shells.contains_key(&shared_id));
-    assert!(!app.closed_tabs.iter().any(|&(_, kind)| kind == shared));
+    assert!(!app.win.closed_tabs.iter().any(|&(_, kind)| kind == shared));
 }
 
 #[test]
@@ -606,7 +608,7 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
         let mut app = App::new();
         let survivor = open_shared_shell(&mut app);
         app.split_focused(crate::bsp::Dir::Horizontal);
-        let pane = app.layout.focus();
+        let pane = app.win.layout.focus();
         let owned = app.focused_shell_id();
         app.add_session_tab(pane);
         let shared = open_shared_shell(&mut app);
@@ -621,10 +623,10 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
 
         app.close_focused_pane();
 
-        assert_eq!(app.layout.focus(), 0);
-        assert!(!app.kinds.contains_key(&pane));
-        assert!(!app.session_tabs.contains_key(&pane));
-        assert!(!app.closed_tabs.iter().any(|&(id, _)| id == pane));
+        assert_eq!(app.win.layout.focus(), 0);
+        assert!(!app.win.kinds.contains_key(&pane));
+        assert!(!app.win.session_tabs.contains_key(&pane));
+        assert!(!app.win.closed_tabs.iter().any(|&(id, _)| id == pane));
         assert!(!app.shells.contains_key(&owned));
         assert!(app.shell_scroll_drag.is_none());
         assert!(app.tab_menu.is_none());
@@ -647,6 +649,6 @@ fn closing_a_pane_releases_hidden_owned_shell_and_only_unselected_active_shared_
             },
             10,
         );
-        assert!(!app.session_tabs.contains_key(&pane));
+        assert!(!app.win.session_tabs.contains_key(&pane));
     }
 }

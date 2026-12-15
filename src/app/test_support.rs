@@ -44,11 +44,11 @@ pub(super) fn app_with_events(count: usize) -> App {
 }
 
 pub(super) fn two_panes(app: &mut App, kind: Kind) -> (PaneId, PaneId) {
-    let left = app.layout.focus();
-    let right = app.layout.split(left, Dir::Horizontal, 0.67).unwrap();
+    let left = app.win.layout.focus();
+    let right = app.win.layout.split(left, Dir::Horizontal, 0.67).unwrap();
     app.set_kind_in(left, kind);
     app.set_kind_in(right, kind);
-    app.layout.set_focus(left);
+    app.win.layout.set_focus(left);
     (left, right)
 }
 
@@ -102,7 +102,7 @@ pub(super) fn imported_session() -> crate::session::Session {
 }
 
 pub(super) fn inspection(app: &App, id: SessionViewId) -> Inspection {
-    let view = app.views.get(id);
+    let view = app.win.views.get(id);
     Inspection {
         mode: view.in_context,
         size: view.size,
@@ -122,15 +122,16 @@ pub(super) fn inspection(app: &App, id: SessionViewId) -> Inspection {
 
 /// Selection, scroll and Follow: what a view remembers about where it is.
 pub(super) fn position(app: &App, view: SessionViewId) -> (Option<usize>, usize, bool) {
-    let view = app.views.get(view);
+    let view = app.win.views.get(view);
     (view.sel, view.scroll, view.follow)
 }
 
 pub(super) fn identity(app: &App, view: SessionViewId) -> Option<DetailTarget> {
-    app.views
+    app.win
+        .views
         .get(view)
         .sel
-        .filter(|&slot| slot < app.views.get(view).slots)
+        .filter(|&slot| slot < app.win.views.get(view).slots)
         .map(|slot| app.slot_id(view, slot))
 }
 

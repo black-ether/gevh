@@ -252,9 +252,9 @@ impl App {
     pub(super) fn current_layout_preferences(&self) -> String {
         use std::fmt::Write;
 
-        let mut output = self.layout.preferences();
+        let mut output = self.win.layout.preferences();
         output.push('\n');
-        for pane in self.layout.panes(ratatui::layout::Rect::default()) {
+        for pane in self.win.layout.panes(ratatui::layout::Rect::default()) {
             let id = pane.id;
             let slots = self.pane_tab_slots(id);
             let index = self.active_tab_index(id, &slots);
@@ -273,7 +273,7 @@ impl App {
                 pane::Kind::System,
             ]
             .into_iter()
-            .filter(|&kind| self.closed_tabs.contains(&(id, kind)))
+            .filter(|&kind| self.win.closed_tabs.contains(&(id, kind)))
             .filter_map(pane::Kind::config_name)
             .filter(|name| name != &slots[index].active_name())
             .collect::<Vec<_>>()
@@ -300,9 +300,9 @@ impl App {
         // attachment, and inventing a private copy of it on the next launch would be wrong.
         let open = |kind: Kind| match kind {
             Kind::Shell(shell) => self.shells.get(&shell).is_some_and(|tab| {
-                tab.owner == Some(id) && !self.closed_tabs.contains(&(id, kind))
+                tab.owner == Some(id) && !self.win.closed_tabs.contains(&(id, kind))
             }),
-            kind => !self.closed_tabs.contains(&(id, kind)),
+            kind => !self.win.closed_tabs.contains(&(id, kind)),
         };
         let mut slots: Vec<TabSlot> = [Kind::Wall]
             .into_iter()
@@ -408,10 +408,10 @@ impl App {
             return None;
         }
         self.replace_layout(layout);
-        self.kinds = kinds;
-        self.session_tabs = session_tabs;
-        self.closed_tabs = closed_tabs;
-        self.pending_shells = pending_shells;
+        self.win.kinds = kinds;
+        self.win.session_tabs = session_tabs;
+        self.win.closed_tabs = closed_tabs;
+        self.win.pending_shells = pending_shells;
         self.layout_presets = presets;
         // Restored Session tabs get fresh views; a mode is not part of a layout file.
         self.sync_session_views();
@@ -421,19 +421,19 @@ impl App {
     fn replace_layout(&mut self, layout: crate::bsp::Layout) {
         // A replacement creates new panes, even when their numeric IDs match the old ones.
         // Shared shells remain available through the new tab lists.
-        self.layout = layout;
-        self.kinds.clear();
-        self.session_tabs.clear();
-        self.closed_tabs.clear();
-        self.details.clear();
-        self.answers.clear();
+        self.win.layout = layout;
+        self.win.kinds.clear();
+        self.win.session_tabs.clear();
+        self.win.closed_tabs.clear();
+        self.win.details.clear();
+        self.win.answers.clear();
         self.shells.retain(|_, shell| shell.owner.is_none());
         // Session views belong to the replaced layout's tabs, so none of them outlives it.
-        for id in self.views.ids().collect::<Vec<_>>() {
-            self.views.remove(id);
+        for id in self.win.views.ids().collect::<Vec<_>>() {
+            self.win.views.remove(id);
         }
-        self.view_ids.clear();
-        self.session_focus = None;
+        self.win.view_ids.clear();
+        self.win.session_focus = None;
         // A failed tab belongs to the layout that asked for it.
         self.missing_shells.clear();
         self.invalidate_pane_geometry();
@@ -466,7 +466,7 @@ impl App {
             }
         } else {
             self.replace_layout(crate::bsp::Layout::new(0));
-            self.kinds.insert(0, pane::Kind::Wall);
+            self.win.kinds.insert(0, pane::Kind::Wall);
             match index {
                 1 | 2 => {
                     let dir = if index == 1 {
@@ -474,10 +474,10 @@ impl App {
                     } else {
                         crate::bsp::Dir::Vertical
                     };
-                    if let Some(id) = self.layout.split(0, dir, 0.5) {
+                    if let Some(id) = self.win.layout.split(0, dir, 0.5) {
                         self.set_kind_in(id, pane::Kind::Detail);
                     }
-                    self.layout.set_focus(0);
+                    self.win.layout.set_focus(0);
                 }
                 3 => self.open_prompt_workspace(),
                 _ => {}
@@ -492,7 +492,7 @@ impl App {
         // was last working in; restoring them seeds every view.
         let (execution, context) = match self.default_view_id() {
             Some(id) => {
-                let view = self.views.get(id);
+                let view = self.win.views.get(id);
                 if view.in_context {
                     (view.other_size, view.size)
                 } else {
@@ -531,8 +531,8 @@ impl App {
                 "execution_size" | "context_size" => {
                     if let Some(size) = Size::ALL.into_iter().find(|s| s.label() == value) {
                         // A saved size seeds every view: appearance is workspace-wide.
-                        for id in self.views.ids().collect::<Vec<_>>() {
-                            let view = self.views.get_mut(id);
+                        for id in self.win.views.ids().collect::<Vec<_>>() {
+                            let view = self.win.views.get_mut(id);
                             if view.in_context == (key == "context_size") {
                                 view.size = size;
                             } else {

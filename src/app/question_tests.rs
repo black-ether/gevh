@@ -195,7 +195,7 @@ fn detail_scrollbar_drags_to_both_ends_and_hides_when_content_fits() {
         0,
         bar.track.bottom(),
     );
-    assert_eq!(app.details[&bar.pane].viewport.scroll, bar.max_scroll);
+    assert_eq!(app.win.details[&bar.pane].viewport.scroll, bar.max_scroll);
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     assert_eq!(
         app.hits.detail_scrollbars[0].thumb.bottom(),
@@ -211,7 +211,7 @@ fn detail_scrollbar_drags_to_both_ends_and_hides_when_content_fits() {
         },
         5,
     );
-    assert_eq!(app.details[&bar.pane].viewport.scroll, 0);
+    assert_eq!(app.win.details[&bar.pane].viewport.scroll, 0);
     app.handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
@@ -237,7 +237,7 @@ fn detail_shows_context_and_keeps_the_model_answer_in_a() {
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 5);
     app.advance_session(15_000);
     app.set_kind(pane::Kind::Detail);
-    let detail = app.layout.focus();
+    let detail = app.win.layout.focus();
     let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 34)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
 
