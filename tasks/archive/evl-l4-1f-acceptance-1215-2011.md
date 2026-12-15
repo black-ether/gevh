@@ -8,10 +8,10 @@
 ## Report
 
 - Outcome: done — integrated acceptance complete, all final gates pass; awaiting independent evaluation. Nothing merged into `main`; L4.2 not started.
-- What changed: no production or test source changes. Added this record and the `tasks/l4-1f-final/` evidence tree only.
+- What changed: no production or test source changes. Added this record and the `tasks/archive/l4-1f-final/` evidence tree only.
 - How: audited the ownership boundaries against source, mapped every integrated scenario to existing tests (all 11 scenarios already covered, no new tests needed), ran one integrated gate (`cargo test --all-targets`, strict Clippy, fmt check, release build, eight `bench --dump` comparisons against the pre-L4.1 baseline), and enumerated the single-session boundaries L4.2 must change.
 - Left over: two full-suite runs hit pre-existing PTY flakes (`app::detached_tests::wait_quiet`: "the shell never settled", two tests; `app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone`: "terminal never printed AFTER_A", the recorded L4.0e flake); every isolated rerun and the third full run passed. The launch-directory collision stays tracked in `tasks/fix-pty-launch-collision-1215-0018.md`. Ten `#[ignore]` opt-in tests were not run (prerequisites unchanged from the L4.0e review; listed below). The agent performed no interactive run; the physical checklist is for the user. No unexplained product defects found.
-- Binary size: unchanged from L4.1e final (`gevh.exe` 2,745,344, `bench.exe` 1,664,000, `inspect.exe` 510,976; source identical), measured with `cargo build --release`; see `tasks/l4-1f-final/sizes.txt`.
+- Binary size: unchanged from L4.1e final (`gevh.exe` 2,745,344, `bench.exe` 1,664,000, `inspect.exe` 510,976; source identical), measured with `cargo build --release`; see `tasks/archive/l4-1f-final/sizes.txt`.
 
 ## Requirements
 
@@ -25,7 +25,7 @@
   - Where: "Integrated behavior acceptance matrix" below.
   - Evidence: every scenario maps to passing tests in the final `cargo test --all-targets`; no gap remained, so no tests were added.
 - [x] Final verification gate: all-target tests, strict Clippy, fmt, release build, eight benchmark dumps.
-  - Where: `tasks/l4-1f-final/{test.log,clippy.log,fmt.log,build.log,sizes.txt,dump-*.txt,dump-final.sha256,test-inventory.txt,test-inventory-all.txt}`.
+  - Where: `tasks/archive/l4-1f-final/{test.log,clippy.log,fmt.log,build.log,sizes.txt,dump-*.txt,dump-final.sha256,test-inventory.txt,test-inventory-all.txt}`.
   - Evidence: test exit 0 (lib 330 passed / 0 failed / 10 ignored, main 4, duration_terminal 1); Clippy exit 0; fmt exit 0; release build exit 0; all eight dump hashes match `tasks/archive/l4-1a-baseline/dump-baseline.sha256`.
 - [x] Account for intentional behavior changes, test inventory differences and binary size changes.
   - Where: "Final verification" below.
@@ -34,7 +34,7 @@
   - Where: "L4.2 prerequisites" below.
   - Evidence: production code untouched; boundaries cite current file/function locations.
 - [x] Delivery: acceptance record, outstanding defects/limitations, physical checklist; MAP.md not expanded; commit and push; stop at awaiting evaluation.
-  - Where: this record, `tasks/l4-1f-final/`.
+  - Where: this record, `tasks/archive/l4-1f-final/`.
   - Evidence: docs-only commit on `l4-1a-session-ownership` and push to `origin`; no merge to `main`.
 
 ## Ownership audit
@@ -70,7 +70,7 @@ No coverage gaps found, so no new tests were added.
 
 ## Final verification
 
-Starting revision `bd5a5efdc115dfdf5df4edd12b4c27c8a75d94e2`; logging in `tasks/l4-1f-final/`.
+Starting revision `bd5a5efdc115dfdf5df4edd12b4c27c8a75d94e2`; logging in `tasks/archive/l4-1f-final/`.
 
 - `cargo test --all-targets` → exit 0 (`test.log`): lib 340 tests, **330 passed / 0 failed / 10 ignored**; `bench` 0; `main` 4 passed; `inspect` 0; `tests/duration_terminal.rs` 1 passed.
   - First full run failed two `app::detached_tests` tests at `wait_quiet` ("the shell never settled", empty screens): `process_and_output_survive_detachment_and_reattachment_recovers_the_terminal` and `tab_menu_mouse_paths_attach_and_dismiss_detached_terminals`; both passed in isolated reruns (`intermediate/targeted-rerun-{1,2}.log`). That first run's log was overwritten by the final run and its panic text was only in session output.
