@@ -256,6 +256,48 @@ impl App {
 }
 
 #[test]
+fn a_pinned_input_stops_resolving_when_its_projection_slot_disappears() {
+    let mut app = App::from_session(codex_session());
+    let session = app.current_session_id();
+    let detail = detail_pane(&mut app);
+    let target = {
+        let record = app.ws.get(session).unwrap();
+        let row = record
+            .projection()
+            .context
+            .rows
+            .iter()
+            .find(|row| row.start != row.dot)
+            .expect("the fixture has a round input");
+        DetailTarget::new(session, record.slot_id(true, row.start))
+    };
+    assert!(matches!(target.id, DetailId::Input { .. }), "{target:?}");
+    assert!(app.target_event_index(&target).is_some());
+    app.detail_view_mut(detail).pinned = Some(target.clone());
+    assert_eq!(app.detail_id(detail), Some(target.clone()));
+
+    // The session survives, but its new projection no longer holds that input.
+    app.ws
+        .get_mut(session)
+        .unwrap()
+        .install_snapshot(Snapshot::default());
+    app.sync_session(session);
+
+    assert_eq!(app.target_event_index(&target), None);
+    assert_eq!(
+        app.detail_id(detail),
+        None,
+        "the vanished input pin must not resolve"
+    );
+    app.prepare_detail(detail);
+    assert_eq!(
+        app.detail_view(detail).unwrap().pinned,
+        None,
+        "a non-playback pin is cleared with other vanished targets"
+    );
+}
+
+#[test]
 fn pins_remain_correct_across_playback_seek_and_restart() {
     let mut app = App::load_recording("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     app.open_prompt_workspace();

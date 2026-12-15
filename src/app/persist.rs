@@ -475,10 +475,15 @@ impl App {
         // A replacement creates new panes, even when their numeric IDs match the old ones.
         // Explicitly shared shells remain available and their tabs are re-added below;
         // displaced pane-owned terminals stay in Workspace as detached resources.
+        // Applying a preset replaces inspection views and Detail pins, but workspace
+        // sessions and terminal resources survive.
         self.win.layout = layout;
         self.win.tabs.clear();
         self.win.details.clear();
         self.win.answers.clear();
+        // Reservations belong to the replaced strips; an accepted restore repopulates
+        // this for its own fresh shells after this call.
+        self.win.pending_shells.clear();
         // Session views belong to the replaced layout's tabs, so none of them outlives it.
         for id in self.win.views.ids().collect::<Vec<_>>() {
             self.win.views.remove(id);

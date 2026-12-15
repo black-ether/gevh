@@ -191,25 +191,25 @@ impl TabStrip {
     /// in strip order. An active tab that is removed follows the same neighbor
     /// fallback as [`TabStrip::remove`].
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Tab) -> bool) -> Vec<Tab> {
+        let old = std::mem::take(&mut self.tabs);
+        let active_index = self
+            .active
+            .and_then(|id| old.iter().position(|tab| tab.id == id));
         let mut removed = Vec::new();
-        let mut kept = Vec::with_capacity(self.tabs.len());
-        for tab in std::mem::take(&mut self.tabs) {
+        let mut kept = Vec::with_capacity(old.len());
+        for (index, tab) in old.into_iter().enumerate() {
             if keep(&tab) {
-                kept.push(tab);
+                kept.push((index, tab));
             } else {
                 removed.push(tab);
             }
         }
-        self.tabs = kept;
+        self.tabs = kept.iter().map(|(_, tab)| *tab).collect();
         if self.active.is_some_and(|id| !self.contains(id)) {
-            let index = removed
-                .iter()
-                .position(|tab| self.active == Some(tab.id))
-                .unwrap_or(0);
-            self.active = self
-                .tabs
-                .get(index.min(self.tabs.len().saturating_sub(1)))
-                .map(|tab| tab.id);
+            self.active = active_index
+                .and_then(|index| kept.iter().find(|(position, _)| *position > index))
+                .or_else(|| kept.last())
+                .map(|(_, tab)| tab.id);
         }
         removed
     }
@@ -288,6 +288,33 @@ mod tests {
         );
         assert_eq!(strip.active(), Some(id(5)));
         assert!(!strip.contains(id(4)));
+    }
+
+    #[test]
+    fn retain_removes_active_with_the_same_neighbor_fallback_as_remove() {
+        let mut strip = TabStrip::new();
+        for value in 1..=5 {
+            strip.push(detail(value));
+        }
+        assert!(strip.activate(id(2)));
+
+        // Removing the active tab and its right neighbor skips both and lands
+        // on the next survivor to the right.
+        let removed = strip.retain(|tab| tab.id() != id(2) && tab.id() != id(3));
+        assert_eq!(
+            removed.iter().map(|tab| tab.id()).collect::<Vec<_>>(),
+            [id(2), id(3)]
+        );
+        assert_eq!(strip.active(), Some(id(4)));
+
+        // At the end of the strip the last remaining tab takes over.
+        assert!(strip.activate(id(5)));
+        let removed = strip.retain(|tab| tab.id() == id(1));
+        assert_eq!(
+            removed.iter().map(|tab| tab.id()).collect::<Vec<_>>(),
+            [id(4), id(5)]
+        );
+        assert_eq!(strip.active(), Some(id(1)));
     }
 
     #[test]

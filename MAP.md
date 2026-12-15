@@ -33,19 +33,19 @@ Dependency direction:
 
 - `session` is the independent ingestion/model layer (library API and `inspect`); it depends on no application or rendering module.
 - `main` owns the terminal, preference file I/O and the event loop; it drives `App` and `ui::draw`.
-- `ui` draws `App` state, resolves each pane's Session view and records hit rectangles for input; it mutates only through `App` APIs.
-- `App` coordinates `Workspace` and `WindowState`; neither owner refers back to `App` or the other.
+- `ui` draws `App` state, resolves each pane's Session view and records hit rectangles for input; it reads and writes `App` presentation fields directly while drawing.
+- `App` coordinates `Workspace` and `WindowState`; neither owner holds a reference to `App` or the other, though `Workspace` still names shared `DetailId`/`Mode` types.
 - `SessionView` binds one `SessionId` and lives in `WindowState`; workspace entries never name panes, tabs or views.
 - Discovery is split into scanning (`discovery::scan`), selection policy (`discovery::policy`) and registration (`Workspace::register_live`).
 
 ### Ownership invariants
 
-- `Workspace` owns every `SessionRecord`: its single `SessionSource` (`Demo`, `Static`, `Recorded`, `Live`), installed snapshot, shared projection, picker metadata and lifecycle. Real records and their snapshots are retained until explicitly removed; `monitored` names the followed session and is distinct from per-view inspection. `SessionId` is monotonic, never reused and never derived from another identity; views and stored Detail targets name sessions by `SessionId`, and a missing session resolves to nothing rather than falling back.
-- `Workspace` owns every terminal resource and the monotonic `ShellId` allocator. Placement lives only in explicit `TabKind::Shell(ShellId)` strip tabs; a resource without placement is detached, with no second collection. `pending_shells` is a restoration plan, not a terminal resource.
+- `Workspace` owns every `SessionRecord`: its single `SessionSource` (`Demo`, `Static`, `Recorded`, `Live`), installed snapshot, shared projection, picker metadata and lifecycle. Real records and their snapshots are retained for the lifetime of the run until explicitly removed; installing a real source retires demo/waiting placeholders, and removing the monitored record promotes the newest remaining record or creates a fresh demo. `monitored` names the followed session and is distinct from per-view inspection. `SessionId` is monotonic, never reused and never derived from another identity; views and stored Detail targets name sessions by `SessionId`, and a missing session resolves to nothing rather than falling back.
+- `Workspace` owns every terminal resource and the monotonic `ShellId` allocator. Placement lives only in explicit `TabKind::Shell(ShellId)` strip tabs; a resource without placement is detached, with no second collection. Closing a Terminal tab terminates that terminal; closing a panel or replacing a layout detaches its pane-owned terminals. `pending_shells` is a restoration plan, not a terminal resource.
 - `WindowState` owns the single window's layout, explicit ordered `TabStrip`s with window-local `TabId`s, view registry, interaction focus, tab-keyed Detail/Answer state and zoom. It owns no session data, snapshot, reader, playback engine or projection.
 - Each open Session tab owns a distinct `SessionView` with its own mode, selection, scroll, Follow, pan, saved other-mode position and geometry cache; rendering and input always name the view they act on.
 - Stored Detail targets are session-qualified; unpinned Detail follows the last-interacted Session view, Live follows its source session's live target, and a pin stays fixed to its target. Live and Pin are mutually exclusive per pane; a missing session or target stays unavailable.
-- Layout replacement validates the whole file before mutating state and never starts processes; restored terminals reserve fresh `ShellId`s and are spawned explicitly by `open_restored_terminals`. Saved tabs use the existing `layout.conf` vocabulary; explicitly shared shells are test-only and never persisted.
+- Layout replacement validates the whole file before mutating state and never starts processes; restored terminals reserve fresh `ShellId`s and are spawned explicitly by `open_restored_terminals`. Applying a layout preset replaces inspection views and pins while preserving workspace sessions and terminal resources. Saved tabs use the existing `layout.conf` vocabulary; explicitly shared shells are test-only and never persisted.
 - `main` owns preference disk I/O; `App`, BSP and shortcuts serialize their state. Files are `appearance.conf`, `shortcuts.conf` and `layout.conf` under the platform config directory's `gevh/`.
 - Rendering is hit-test driven: `ui::draw` rebuilds `App::hits` from the frame it drew; input validates recorded targets against current strips and state before acting. Selection text is revalidated against rendered glyphs, and clipboard copy follows the next draw.
 - The event loop redraws only on change; `App::next_wakeup()` returns the next deadline or `None` when nothing can change.
@@ -56,8 +56,8 @@ Dependency direction:
 |---|---|
 | `src/main.rs` | Interactive entry point: arguments, terminal setup, preferences, event loop, OSC 8 links and clipboard |
 | `src/lib.rs` | Shared module declarations and public re-exports |
-| `src/app.rs` | `App` state, input routing, frame scheduling, layout/zoom coordination and wall projection helpers |
-| `src/app/workspace.rs` | Session and terminal ownership: `Workspace`, `SessionRecord`, `SessionId`, `ShellId`, retention and discovery state |
+| `src/app.rs` | `App` state (including `ShellId`), input routing, frame scheduling, layout/zoom coordination and wall projection helpers |
+| `src/app/workspace.rs` | Session and terminal ownership: `Workspace`, `SessionRecord`, `SessionId`, retention and discovery state |
 | `src/app/window.rs` | `WindowState`: layout, strips, views, focus, inspection state, zoom, restoration slots and render knobs |
 | `src/app/tab_strip.rs` | `TabId`, `Tab`, `TabKind` and ordered active `TabStrip` invariants |
 | `src/session_view.rs` | Per-view Session presentation/inspection state and the `Views` registry |
@@ -66,7 +66,7 @@ Dependency direction:
 | `src/app/terminals.rs` | Terminal spawn/restore, explicit placement, detach/attach/terminate and detached recovery menu |
 | `src/app/detail.rs` | Detail/Answer coordination over session-qualified targets and viewports |
 | `src/app/playback.rs` | Playback transport, timeline preview, seek and restart/replacement transitions |
-| `src/app/managed.rs` | Managed session launch, registration and per-session live polling |
+| `src/app/managed.rs` | Managed session launch, registration and monitored-gated live polling |
 | `src/app/tabs.rs` | Explicit-strip tab operations and compatibility accessors derived from strips |
 | `src/app/panes.rs` | Split, close, nudge, zoom and `pane_areas` geometry |
 | `src/app/persist.rs` | Layout/appearance serialization, validation, restore/replace and presets |

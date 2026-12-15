@@ -233,7 +233,8 @@ Detaching a terminal removes its tab without stopping its process. Right-click a
 submenu lists detached terminals by identity, title and status; press Enter or click a row to
 attach one in the focused pane, and press `x`, Delete or Backspace (or click the row's `×`) to
 terminate or dismiss it. Closing a Terminal tab terminates its process, while closing a panel or
-applying a layout or preset detaches displaced terminals. Attaching reuses the original `ShellId`,
+applying a layout or preset detaches displaced terminals, replaces inspection views and Detail pins,
+and preserves workspace sessions and terminal resources. Attaching reuses the original `ShellId`,
 process, emulator state and scrollback. Detached terminals keep processing output at their last
 effective dimensions and continue managed-session monitoring; the top bar shows `· N detached`
 while they exist, the quit prompt counts detached running terminals, and exited output stays

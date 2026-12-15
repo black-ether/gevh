@@ -8,7 +8,7 @@ Plain Escape and Ctrl+C reach the focused terminal before, during and after reco
 
 A terminal’s presentation is its explicit `TabKind::Shell(ShellId)` tab; detached status is derived from the absence of any such placement, not from a second collection.
 
-- Closing a Terminal tab terminates its process. Closing a panel detaches every pane-owned terminal in its strip. Applying a layout or preset detaches displaced terminals instead of terminating them.
+- Closing a Terminal tab terminates its process. Closing a panel detaches every pane-owned terminal in its strip. Applying a layout or preset detaches displaced terminals instead of terminating them, and replaces inspection views and Detail pins while preserving workspace sessions and terminal resources.
 - Open the tab menu with a right-click on a tab. `d` (the **d Detach** row) detaches the pane’s active terminal. `t` or the **t Detached (N)** row opens the detached-terminal list, which shows `#id title · status` (`running`, `exited` or `unavailable`). Enter or a row click attaches the selected terminal to the focused pane. `x`, Delete, Backspace or the row’s `×` terminates or dismisses it.
 - Attaching preserves the original `ShellId`, process, emulator state and available scrollback. Detached terminals keep processing PTY output at their last effective dimensions; `gevh` keeps polling while any terminal exists.
 - The top bar appends `· N detached` while detached resources exist. Quit confirmation states how many detached terminals are still running. Exited output is retained until its entry is dismissed. Exiting `gevh` terminates all workspace-owned processes.

@@ -613,6 +613,25 @@ fn saving_while_zoomed_keeps_the_split_layout() {
 }
 
 #[test]
+fn built_in_layout_replacement_drops_obsolete_pending_shell_reservations() {
+    let line = format!(
+        "0|terminal||session,answer,system|detail,{}|1",
+        shell_token(&crate::shell::executable())
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line)).unwrap();
+    assert_eq!(app.win.pending_shells.len(), 1);
+
+    app.choose_layout(0);
+
+    assert!(
+        app.win.pending_shells.is_empty(),
+        "the replaced layout's reservations are obsolete"
+    );
+    assert!(app.ws.shells.is_empty(), "a built-in switch spawns nothing");
+}
+
+#[test]
 fn presets_carry_their_panels_tabs() {
     let mut app = App::new();
     let a = app.win.layout.focus();

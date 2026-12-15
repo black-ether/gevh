@@ -3,9 +3,10 @@
 //! `launch_gev` starts a managed shell with a waiting live binding, discovery
 //! delegates to `Workspace`'s scan/policy stages, and `register` hands a
 //! selected recording to `Workspace::register_live` before binding retired
-//! placeholder views. The live binding itself lives on `SessionRecord`; polling
-//! already iterates every live reader in the workspace, leaving only the
-//! single-reader restriction for L4.2.
+//! placeholder views. The live binding itself lives on `SessionRecord`; the
+//! workspace can poll every live reader, but L4.2 still has to decouple entry,
+//! discovery/wakeup and waiting-launch association from the single monitored
+//! session and the single-reader guard.
 
 use super::discovery::Selection;
 use super::workspace::{Lifecycle, LiveBinding, RegisterOutcome};

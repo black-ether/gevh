@@ -407,12 +407,11 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
     }
     app.install_snapshot(snapshot(2));
     app.sync_wall();
-    assert!(render(&mut app, 90, 18)
-        .to_string()
-        .contains("Pinned input unavailable"));
+    render(&mut app, 90, 18);
     assert_eq!(
-        app.detail_view(pane).unwrap().pinned.as_ref(),
-        Some(&pinned)
+        app.detail_view(pane).unwrap().pinned,
+        None,
+        "a non-playback input pin is cleared when its target disappears"
     );
 }
 

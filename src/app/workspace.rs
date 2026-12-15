@@ -243,8 +243,9 @@ impl Workspace {
     /// Register a live recording under the single-reader contract.
     ///
     /// Duplicate canonical paths resolve to the existing record without a new
-    /// reader; a live reader elsewhere refuses registration. Both restrictions
-    /// live here for L4.2 to lift in one place.
+    /// reader; a live reader elsewhere refuses registration. Only the reader
+    /// count is guarded here: L4.2 also changes discovery gating/polling,
+    /// monitored-session policy and waiting-launch association.
     pub(crate) fn register_live(
         &mut self,
         shell: ShellId,
@@ -304,7 +305,8 @@ impl Workspace {
     }
 
     /// The number of live readers currently held by the registry. L4.1 keeps
-    /// this at most one; L4.2 lifts the restriction concentrated here.
+    /// this at most one; L4.2 must also change discovery, polling and lifecycle
+    /// policy rather than only lifting this guard.
     pub(crate) fn live_reader_count(&self) -> usize {
         self.sessions
             .records
@@ -372,8 +374,9 @@ impl Workspace {
     }
 
     /// Poll every session with a live reader. L4.1's single-reader guard keeps
-    /// this list at most one; L4.2 lifts the guard and this loop already covers
-    /// any number of live sessions.
+    /// this list at most one; the loop itself is per-session, but
+    /// `App::poll_managed` currently reaches it only while the monitored record
+    /// has a live reader.
     pub(crate) fn poll_live_readers(&mut self) -> Vec<(SessionId, LivePoll)> {
         let ids: Vec<SessionId> = self
             .sessions

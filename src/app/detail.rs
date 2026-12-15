@@ -232,14 +232,13 @@ impl App {
     }
 
     /// Whether a stored target still names an available activity in its own
-    /// session. A missing session is unresolved, never redirected.
+    /// session. Uses the same projection lookup as every other target so a
+    /// pinned input follows the same availability rule; a recording's
+    /// unrevealed playback target stays unresolved and waits. A missing session
+    /// is unresolved, never redirected.
     fn resolve_target(&self, target: &DetailTarget) -> Option<DetailTarget> {
-        let record = self.ws.get(target.session)?;
-        match &target.id {
-            DetailId::Demo(i) if !record.events().iter().any(|e| e.id == *i) => None,
-            DetailId::Imported(i) if !record.projection().wall_ids.contains(i) => None,
-            _ => Some(target.clone()),
-        }
+        self.target_event_index(target)?;
+        Some(target.clone())
     }
 
     pub(crate) fn detail_input(
