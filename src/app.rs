@@ -1644,6 +1644,8 @@ mod playback_tests;
 #[cfg(test)]
 mod question_tests;
 #[cfg(test)]
+mod session_target_tests;
+#[cfg(test)]
 mod shell_identity_tests;
 #[cfg(test)]
 mod shortcut_tests;

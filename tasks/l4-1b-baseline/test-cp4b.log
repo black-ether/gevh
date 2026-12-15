@@ -1,0 +1,17 @@
+   Compiling gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.77s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 9 tests
+test app::session_target_tests::two_views_of_one_session_share_its_authoritative_projection ... ok
+test app::session_target_tests::projection_updates_only_reindex_views_bound_to_the_updated_session ... ok
+test app::session_target_tests::a_stale_session_id_never_resolves_against_a_newly_allocated_session ... ok
+test app::session_target_tests::matching_activity_ids_in_two_records_never_resolve_across_sessions ... ok
+test app::session_target_tests::detail_follows_the_source_view_and_its_session ... ok
+test app::session_target_tests::every_session_view_binds_to_a_valid_session ... ok
+test app::session_target_tests::closing_every_session_view_leaves_the_session_monitored ... ok
+test app::session_target_tests::recording_replacement_rebinds_views_and_clears_stale_inspection_state ... ok
+test app::session_target_tests::pins_remain_correct_across_playback_seek_and_restart ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 291 filtered out; finished in 0.17s
+

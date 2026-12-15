@@ -100,6 +100,17 @@ impl Workspace {
         self.current_id()
     }
 
+    /// Insert a second synthetic record into the registry for identity-isolation
+    /// tests. Production keeps one current session; this never changes `active`.
+    #[cfg(test)]
+    pub(crate) fn insert_synthetic(&mut self, source: SessionSource) -> SessionId {
+        let id = self.sessions.allocate();
+        let mut record = SessionRecord::new(id, source);
+        record.reproject();
+        self.sessions.insert(record);
+        id
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.sessions.len()

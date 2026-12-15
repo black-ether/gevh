@@ -282,3 +282,19 @@ them.
 Gate: `cargo check --all-targets` clean, `cargo fmt` applied, full lib suite 281 passed /
 0 failed / 10 ignored.
 
+### Checkpoint 4 — replacement, playback and live-update semantics tests
+
+Added `src/app/session_target_tests.rs` (9 tests, 300 lib tests total) using synthetic
+second records inserted through a test-only `Workspace::insert_synthetic`:
+view binding validity across allocation/replacement/reopen; shared authoritative
+projection between two views; identical activity IDs resolving at distinct slots in two
+sessions without cross-resolution; stale `SessionId` against a newly allocated session;
+projection update reindexing only bound views; Detail follow and pin fixing to the
+source view's session; pins surviving playback restart and seeks; recording replacement
+rebinding affected views, clearing stale pins/viewports/positions while preserving mode,
+brick size and Follow, and leaving an unrelated session's view untouched; closing every
+Session view keeping a live session monitored. No production retention or concurrent
+ingestion was enabled.
+
+Gate: `cargo fmt` applied, `cargo test --lib session_target_tests` 9 passed / 0 failed.
+
