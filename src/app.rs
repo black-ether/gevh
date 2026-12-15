@@ -14,13 +14,12 @@ use crate::data::{self, Event, Question, QuestionSource, Status};
 use crate::layout::{Flow, Size};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
-pub(crate) use detail::{DetailId, DetailView, TextViewport};
+pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
 use persist::PendingTabs;
 use playback::TimelineDrag;
 use terminals::MissingShell;
-#[cfg(test)]
-use workspace::SessionId;
+pub(crate) use workspace::SessionId;
 use workspace::{
     DemoSession, LiveBinding, RecordedSession, SessionSource, StaticSession, Workspace,
 };
@@ -710,7 +709,7 @@ impl App {
 
     /// The demo simulation clock. Zero when the current session is not the demo.
     pub fn demo_clock(&self) -> u64 {
-        self.demo().map_or(0, |demo| demo.clock_ms)
+        self.ws.current().demo_clock()
     }
 
     /// How many demo events have arrived. Zero when the session is not the demo.
@@ -754,6 +753,13 @@ impl App {
         self.ws.current_id_for_test()
     }
 
+    /// Qualify a `DetailId` with the workspace's current session, for tests and
+    /// workspace-level callers that already hold a bare identity.
+    #[cfg(test)]
+    pub(crate) fn current_target(&self, id: DetailId) -> DetailTarget {
+        DetailTarget::new(self.ws.current_id(), id)
+    }
+
     pub fn restart_session(&mut self, mode: Mode) {
         if self.snapshot().is_some() {
             return;
@@ -781,17 +787,21 @@ impl App {
         self.demo().map_or(&[], DemoSession::events)
     }
 
-    /// Identity of slot `i` in the projection `view_id` is showing. The view's mode
-    /// picks the slot domain; the ids themselves come from the record's projection.
-    fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailId {
+    /// Identity of slot `i` in the projection `view_id` is showing, qualified with
+    /// the session whose projection it came from. The view's mode picks the slot
+    /// domain; the ids themselves come from the record's projection.
+    pub(crate) fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailTarget {
         let view = self.views.get(view_id);
-        self.ws.current().slot_id(view.in_context, i)
+        let session = self.ws.current_id();
+        DetailTarget::new(session, self.ws.current().slot_id(view.in_context, i))
     }
 
-    /// Whether `id` still has a slot in the named mode's domain. Takes the mode
-    /// explicitly so callers can ask about the mode a view is *not* showing.
-    fn slot_in_wall(&self, id: &DetailId, context: bool) -> Option<usize> {
-        self.ws.current().slot_in_wall(id, context)
+    /// Resolve a qualified target to its slot in the named mode's domain. The
+    /// session is resolved first; a missing session resolves to nothing.
+    pub(crate) fn slot_in_wall(&self, target: &DetailTarget, context: bool) -> Option<usize> {
+        self.ws
+            .get(target.session)?
+            .slot_in_wall(&target.id, context)
     }
 
     /// Toggles the Session wall the user is working in. Pane-routed input calls
@@ -813,6 +823,7 @@ impl App {
         let Some(s) = self.snapshot() else {
             return;
         };
+        let session = self.ws.current_id();
         let mapped = {
             let view = self.views.get(view_id);
             view.sel.and_then(|slot| {
@@ -823,7 +834,9 @@ impl App {
                     let previous = view
                         .other_wall
                         .as_ref()
-                        .and_then(|state| state.selected.as_ref());
+                        .and_then(|state| state.selected.as_ref())
+                        .filter(|target| target.session == session)
+                        .map(|target| &target.id);
                     let preferred = match previous {
                         Some(DetailId::Input { round, source }) => {
                             self.context().slot(round, Some(*source))
@@ -901,7 +914,7 @@ impl App {
         if self.snapshot().is_none() {
             return;
         }
-        let before: Vec<(SessionViewId, bool, Option<DetailId>, bool)> = ids
+        let before: Vec<(SessionViewId, bool, Option<DetailTarget>, bool)> = ids
             .iter()
             .map(|&view_id| {
                 let view = self.views.get(view_id);
@@ -949,7 +962,7 @@ impl App {
     fn remember_wall_anchor(&mut self, view_id: SessionViewId) {
         enum Next {
             Keep,
-            Set(Option<(DetailId, usize)>),
+            Set(Option<(DetailTarget, usize)>),
         }
         let next = {
             let view = self.views.get(view_id);
@@ -992,7 +1005,6 @@ impl App {
             view.wall_anchor = Some((id, y));
         }
     }
-
     fn submit_question(&mut self, prompt: String, question: Question) -> Option<usize> {
         self.last_tick = Instant::now();
         let demo = self.demo_mut()?;
@@ -1223,13 +1235,7 @@ impl App {
     /// The "current" node: the newest event that is still running. This is the only block that
     /// gets a border, so the board always has exactly one live position to look at.
     pub fn current_running(&self) -> Option<usize> {
-        let clock = self.demo_clock();
-        self.events()
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, e)| e.status_at(clock) == Status::Running)
-            .map(|(i, _)| i)
+        self.ws.current().current_running()
     }
 
     pub fn pump_shells(&mut self) -> bool {

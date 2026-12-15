@@ -489,7 +489,7 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
 #[test]
 fn restarting_the_demo_stream_drops_positions_that_name_the_old_session() {
     let mut app = app_with_events(4);
-    let stale = DetailId::Demo(1);
+    let stale = app.current_target(DetailId::Demo(1));
     {
         let view = app.view_mut();
         view.in_context = true;

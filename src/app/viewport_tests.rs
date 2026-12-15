@@ -30,8 +30,14 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
     assert_eq!(app.view().sel, Some(2));
     assert_eq!(app.view().scroll, 2);
     assert_eq!(app.detail_event_index(0), Some(1));
-    assert_eq!(app.detail_id(0), Some(DetailId::Imported(ids[2].clone())));
-    assert_eq!(app.detail_id(1), Some(DetailId::Imported(ids[1].clone())));
+    assert_eq!(
+        app.detail_id(0),
+        Some(app.current_target(DetailId::Imported(ids[2].clone())))
+    );
+    assert_eq!(
+        app.detail_id(1),
+        Some(app.current_target(DetailId::Imported(ids[1].clone())))
+    );
     assert_eq!(app.prepare_detail(1).viewport.scroll, 7);
     assert_eq!(&app.wall_ids()[3..], &ids[3..]);
     app.refresh_layout(app.view().id(), 6);

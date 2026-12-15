@@ -72,8 +72,18 @@ impl Workspace {
         self.sessions.get_mut(id)
     }
 
-    fn current_id(&self) -> SessionId {
+    pub(crate) fn current_id(&self) -> SessionId {
         self.active.expect("the workspace has a current session")
+    }
+
+    /// Look up a session by identity. A stale or unknown identity resolves to
+    /// nothing instead of the current session.
+    pub(crate) fn get(&self, id: SessionId) -> Option<&SessionRecord> {
+        self.sessions.records.get(&id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: SessionId) -> Option<&mut SessionRecord> {
+        self.sessions.records.get_mut(&id)
     }
 
     #[cfg(test)]
@@ -264,6 +274,27 @@ impl SessionRecord {
             SessionSource::Recorded(recorded) => recorded.snapshot(),
             SessionSource::Live(live) => live.snapshot(),
         }
+    }
+
+    /// Demo events that have arrived. A record without a demo source has none.
+    pub(crate) fn events(&self) -> &[data::Event] {
+        self.demo().map_or(&[], DemoSession::events)
+    }
+
+    /// The demo simulation clock, or zero for any other source.
+    pub(crate) fn demo_clock(&self) -> u64 {
+        self.demo().map_or(0, |demo| demo.clock_ms)
+    }
+
+    /// The newest arrived demo event that is still running at the demo clock.
+    pub(crate) fn current_running(&self) -> Option<usize> {
+        let clock = self.demo_clock();
+        self.events()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.status_at(clock) == crate::data::Status::Running)
+            .map(|(i, _)| i)
     }
 
     /// The snapshot this record owns directly, ignoring a playback engine's open

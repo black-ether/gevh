@@ -259,13 +259,22 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
     let first_live = app
         .live_id()
         .clone()
+        .map(|id| app.current_target(id))
         .expect("the recording has a live activity");
     assert_eq!(app.detail_id(right), Some(first_live.clone()));
     for at in [60u64, 120, 200] {
         play_to(&mut app, t + Duration::from_secs(at));
         frame(&mut app, &mut terminal);
-        let live = app.live_id().clone().expect("a live activity exists");
-        let DetailId::Imported(id) = &live else {
+        let live = app
+            .live_id()
+            .clone()
+            .map(|id| app.current_target(id))
+            .expect("a live activity exists");
+        let DetailTarget {
+            id: DetailId::Imported(id),
+            ..
+        } = &live
+        else {
             panic!("a recording's Live subject is an activity");
         };
         assert!(
@@ -279,7 +288,7 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
         assert_eq!(app.views.get(wall).sel, Some(other_slot));
         assert_eq!(
             app.detail_id(right),
-            Some(app.live_id().clone().unwrap()),
+            Some(app.current_target(app.live_id().clone().unwrap())),
             "{at}s: the wall selection steered Live"
         );
         assert_eq!(app.default_view_id(), Some(wall));

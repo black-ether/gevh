@@ -10,18 +10,35 @@ pub(crate) enum DetailId {
     },
 }
 
+/// An activity or input reference together with the session it names.
+///
+/// Stored references — Detail pins, viewports, selections, anchors and saved
+/// positions — carry the session identity so resolution checks the session first
+/// and never falls back to the workspace's current session.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DetailTarget {
+    pub(crate) session: SessionId,
+    pub(crate) id: DetailId,
+}
+
+impl DetailTarget {
+    pub(crate) fn new(session: SessionId, id: DetailId) -> Self {
+        Self { session, id }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TextViewport {
     pub(crate) metadata: bool,
     content_scroll: u16,
-    pub(super) event: Option<DetailId>,
+    pub(super) event: Option<DetailTarget>,
     pub(super) scroll: u16,
     pub(super) page: u16,
     pub(super) max_scroll: u16,
 }
 
 impl TextViewport {
-    pub(crate) fn show(&mut self, event: Option<DetailId>) {
+    pub(crate) fn show(&mut self, event: Option<DetailTarget>) {
         if self.event != event {
             *self = Self {
                 event,
@@ -59,7 +76,7 @@ impl TextViewport {
 #[derive(Default)]
 pub(crate) struct DetailView {
     pub(crate) live: bool,
-    pub(crate) pinned: Option<DetailId>,
+    pub(crate) pinned: Option<DetailTarget>,
     pub(crate) viewport: TextViewport,
 }
 
@@ -80,31 +97,38 @@ impl App {
         {
             return view.sel.filter(|&i| i < self.slots(view));
         }
-        match self.detail_id(pane)? {
-            DetailId::Demo(id) => self.events().iter().position(|e| e.id == id),
-            DetailId::Imported(id) => self.wall_ids().iter().position(|x| *x == id),
+        let target = self.detail_id(pane)?;
+        self.target_event_index(&target)
+    }
+
+    /// Resolve a qualified target to its index in the named session's own
+    /// projection. The session is resolved first; a missing session never falls
+    /// back to the workspace's current session.
+    pub(crate) fn target_event_index(&self, target: &DetailTarget) -> Option<usize> {
+        let record = self.ws.get(target.session)?;
+        match &target.id {
+            DetailId::Demo(id) => record.events().iter().position(|e| e.id == *id),
+            DetailId::Imported(id) => record.projection().wall_ids.iter().position(|x| x == id),
             DetailId::Input { round, source } => {
-                self.context().slot(&round, Some(source))?;
-                self.wall_ids().iter().position(|x| *x == round)
+                record.projection().context.slot(round, Some(*source))?;
+                record.projection().wall_ids.iter().position(|x| x == round)
             }
         }
     }
 
     pub(super) fn detail_event(&self, pane: crate::bsp::PaneId) -> Option<&Event> {
-        self.detail_event_index(pane)
-            .and_then(|index| self.events().get(index))
+        let target = self.detail_id(pane)?;
+        let index = self.target_event_index(&target)?;
+        self.ws.get(target.session)?.events().get(index)
     }
 
-    pub(super) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailId> {
+    pub(super) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailTarget> {
         if self.details.get(&pane).is_some_and(|v| v.live) {
-            return self.live_id();
+            let session = self.ws.current_id();
+            return self.live_id().map(|id| DetailTarget::new(session, id));
         }
-        if let Some(id) = self.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
-            return match id {
-                DetailId::Demo(i) if !self.events().iter().any(|e| e.id == *i) => None,
-                DetailId::Imported(i) if !self.wall_ids().contains(i) => None,
-                _ => Some(id.clone()),
-            };
+        if let Some(target) = self.details.get(&pane).and_then(|v| v.pinned.as_ref()) {
+            return self.resolve_target(target);
         }
         let view = self.views.get(self.default_view_id()?);
         view.sel
@@ -112,15 +136,28 @@ impl App {
             .map(|i| self.slot_id(view.id(), i))
     }
 
+    /// Whether a stored target still names an available activity in its own
+    /// session. A missing session is unresolved, never redirected.
+    fn resolve_target(&self, target: &DetailTarget) -> Option<DetailTarget> {
+        let record = self.ws.get(target.session)?;
+        match &target.id {
+            DetailId::Demo(i) if !record.events().iter().any(|e| e.id == *i) => None,
+            DetailId::Imported(i) if !record.projection().wall_ids.contains(i) => None,
+            _ => Some(target.clone()),
+        }
+    }
+
     pub(crate) fn detail_input(
         &self,
         pane: crate::bsp::PaneId,
     ) -> Option<crate::context::Input<'_>> {
-        let DetailId::Input { round, source } = self.detail_id(pane)? else {
+        let target = self.detail_id(pane)?;
+        let DetailId::Input { round, source } = &target.id else {
             return None;
         };
-        self.context()
-            .input(self.snapshot()?, self.context().slot(&round, Some(source))?)
+        let record = self.ws.get(target.session)?;
+        let context = &record.projection().context;
+        context.input(record.snapshot()?, context.slot(round, Some(*source))?)
     }
 
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
@@ -155,15 +192,34 @@ impl App {
     }
 
     pub(super) fn open_imported_file(&mut self, pane: crate::bsp::PaneId) {
-        let Some(index) = self.detail_event_index(pane) else {
+        let Some(target) = self.detail_id(pane) else {
             return;
         };
-        let Some(path) = self.snapshot().and_then(|s| {
-            if let Some(input) = self.detail_input(pane) {
-                crate::execution::target(&s.semantic_input(input.model, input.item).content)
-            } else {
-                crate::execution::file(s, s.resolve(&self.wall_ids()[index])?)
-            }
+        let Some(record) = self.ws.get(target.session) else {
+            return;
+        };
+        let Some(snapshot) = record.snapshot() else {
+            return;
+        };
+        let Some(path) = (if let DetailId::Input { round, source } = &target.id {
+            let Some(slot) = record.projection().context.slot(round, Some(*source)) else {
+                return;
+            };
+            let Some(input) = record.projection().context.input(snapshot, slot) else {
+                return;
+            };
+            crate::execution::target(&snapshot.semantic_input(input.model, input.item).content)
+        } else {
+            let Some(index) = self.target_event_index(&target) else {
+                return;
+            };
+            let Some(id) = record.projection().wall_ids.get(index) else {
+                return;
+            };
+            let Some(activity) = snapshot.resolve(id) else {
+                return;
+            };
+            crate::execution::file(snapshot, activity)
         }) else {
             return;
         };
@@ -198,7 +254,9 @@ impl App {
     }
 
     pub(crate) fn answer_viewport(&mut self, pane: crate::bsp::PaneId) -> &mut TextViewport {
-        let event = self.answer_event().map(|event| DetailId::Demo(event.id));
+        let event = self
+            .answer_event()
+            .map(|event| DetailTarget::new(self.ws.current_id(), DetailId::Demo(event.id)));
         let viewport = self.answers.entry(pane).or_default();
         viewport.show(event);
         viewport

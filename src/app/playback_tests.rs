@@ -165,7 +165,7 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
         .find(|a| a.kind == Kind::Tool)
         .unwrap();
     assert_eq!(tool.details.len(), 1);
-    let id = DetailId::Imported(tool.id.clone());
+    let id = app.current_target(DetailId::Imported(tool.id.clone()));
     assert_eq!(app.detail_id(pane), Some(id.clone()));
     app.toggle_wall();
     assert_eq!(app.detail_id(pane), Some(id.clone()));
@@ -516,7 +516,11 @@ fn private_reference_walls_and_live_detail() {
         }
         app.view_mut().size = Size::ALL[frames % 4];
         frame(&mut app, if frames % 2 == 0 { 100 } else { 120 });
-        if let Some(DetailId::Imported(id)) = app.detail_id(pane) {
+        if let Some(DetailTarget {
+            id: DetailId::Imported(id),
+            ..
+        }) = app.detail_id(pane)
+        {
             assert!(app.snapshot().unwrap().resolve(&id).is_some());
         }
         frames += 1;

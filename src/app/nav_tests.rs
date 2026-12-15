@@ -109,7 +109,7 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     assert_eq!(app.hits.blocks, slots);
     assert_eq!(
         app.detail_id(detail),
-        Some(DetailId::Imported(app.wall_ids()[2].clone()))
+        Some(app.current_target(DetailId::Imported(app.wall_ids()[2].clone())))
     );
     assert!(body_text(&app, &terminal, detail).contains("#3 Model inference"));
     app.toggle_detail_pin(detail);

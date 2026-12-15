@@ -13,7 +13,7 @@ pub(super) struct Inspection {
     left: usize,
     panned: bool,
     slots: usize,
-    anchor: Option<(DetailId, usize)>,
+    anchor: Option<(DetailTarget, usize)>,
     saved: Option<SavedWall>,
     reveal: bool,
     flow: (u16, usize, usize),
@@ -126,7 +126,7 @@ pub(super) fn position(app: &App, view: SessionViewId) -> (Option<usize>, usize,
     (view.sel, view.scroll, view.follow)
 }
 
-pub(super) fn identity(app: &App, view: SessionViewId) -> Option<DetailId> {
+pub(super) fn identity(app: &App, view: SessionViewId) -> Option<DetailTarget> {
     app.views
         .get(view)
         .sel

@@ -90,11 +90,17 @@ fn pinned_and_live_details_ignore_input_in_another_session_view() {
     app.toggle_live(right);
     frame(&mut app, &mut terminal);
     let live = app.live_id().clone();
-    assert_eq!(app.detail_id(right), live);
+    assert_eq!(
+        app.detail_id(right),
+        live.as_ref().map(|id| app.current_target(id.clone()))
+    );
     let third_rect = tile(&app, left, 0).1;
     click(&mut app, third_rect);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.detail_id(right), live);
+    assert_eq!(
+        app.detail_id(right),
+        live.as_ref().map(|id| app.current_target(id.clone()))
+    );
 }
 
 // The unpinned Detail takes both its subject and its presentation from the Session
@@ -138,7 +144,7 @@ fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
     assert_eq!(
         app.detail_event_index(detail),
         app.wall_ids().iter().position(|id| Some(id)
-            == match &round {
+            == match &round.id {
                 DetailId::Imported(id) => Some(id),
                 _ => None,
             })
@@ -163,7 +169,7 @@ fn switching_the_source_between_views_switches_the_details_mode_and_subject() {
     let input = app
         .detail_id(detail)
         .expect("the selected input is the subject");
-    assert!(matches!(input, DetailId::Input { .. }), "{input:?}");
+    assert!(matches!(input.id, DetailId::Input { .. }), "{input:?}");
     assert_eq!(input, app.slot_id(right_view, start));
     assert!(app.detail_input(detail).is_some());
     assert!(app.detail_in_context());
@@ -417,7 +423,10 @@ fn detail_state_survives_switching_and_is_discarded_by_close_or_replace() {
     key(&mut app, KeyCode::Char('p'));
     let saved = app.layout_preferences();
     assert!(app.restore_layout("invalid").is_none());
-    assert_eq!(app.details[&left].pinned, Some(DetailId::Demo(1)));
+    assert_eq!(
+        app.details[&left].pinned,
+        Some(app.current_target(DetailId::Demo(1)))
+    );
     app.restore_layout(&saved).unwrap();
     assert!(app.details.is_empty());
     assert!(app.hits.detail_pin_buttons.is_empty());
@@ -432,7 +441,10 @@ fn removed_event_and_session_restart_clear_pins() {
     app.set_kind(Kind::Detail);
     app.view_mut().sel = Some(1);
     key(&mut app, KeyCode::Char('p'));
-    assert_eq!(app.details[&pane].pinned, Some(DetailId::Demo(1)));
+    assert_eq!(
+        app.details[&pane].pinned,
+        Some(app.current_target(DetailId::Demo(1)))
+    );
     {
         let demo = app.demo_mut().unwrap();
         demo.session.events.swap(0, 1);

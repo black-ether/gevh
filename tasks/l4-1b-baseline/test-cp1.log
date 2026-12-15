@@ -1,0 +1,42 @@
+   Compiling gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+warning: method `get_mut` is never used
+  --> src\app\workspace.rs:85:19
+   |
+49 | impl Workspace {
+   | -------------- method in this implementation
+...
+85 |     pub(crate) fn get_mut(&mut self, id: SessionId) -> Option<&mut SessionRecord> {
+   |                   ^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `gevh` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.38s
+     Running unittests src\lib.rs (target\debug\build\gevh/2b9af90b1546370c\out\gevh-2b9af90b1546370c.exe)
+
+running 22 tests
+test app::detail_tests::clock_redraws_only_when_a_running_detail_is_visible ... ok
+test app::playback_tests::private_reference_walls_and_live_detail ... ignored, requires GEVH_REFERENCE pointing at the private rollout
+test app::detail_tests::detail_state_survives_switching_and_is_discarded_by_close_or_replace ... ok
+test app::detail_tests::detail_input_and_scrollbars_use_the_receiving_panes_geometry ... ok
+test app::live_tests::playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recording ... ok
+test app::detail_tests::answer_viewports_have_independent_wrap_limits_and_page_heights ... ok
+test app::detail_tests::pinned_and_live_details_ignore_input_in_another_session_view ... ok
+test execution::tests::conversation_is_recorded_once_and_round_detail_stays_bounded ... ok
+test app::detail_tests::pinned_running_event_updates_without_animation_or_selection ... ok
+test execution::tests::generic_details_and_recorded_requests_use_their_own_content ... ok
+test context::tests::input_detail_keeps_call_arguments_and_results_separate ... ok
+test app::detail_tests::switching_the_source_between_views_switches_the_details_mode_and_subject ... ok
+test ui::tests::imported_detail_links_and_evidence_follow_the_selected_activity ... ok
+test app::detail_tests::an_unpinned_detail_reads_the_session_view_input_last_reached ... ok
+test ui::tests::duration_selected_dot_keeps_independent_detail_color_and_outcome ... ok
+test app::question_tests::detail_scrollbar_drags_to_both_ends_and_hides_when_content_fits ... ok
+test app::detail_tests::a_pinned_detail_keeps_its_identity_across_sources_and_seeks ... ok
+test app::detail_tests::removed_event_and_session_restart_clear_pins ... ok
+test app::question_tests::detail_shows_context_and_keeps_the_model_answer_in_a ... ok
+test app::viewport_tests::rendering_and_ingestion_leave_other_views_and_the_detail_source_alone ... ok
+test context::tests::hits_pins_and_detail_geometry_survive_both_modes_at_every_size ... ok
+test app::layout_tests::clicking_a_wall_node_updates_the_detail_pane_in_place ... ok
+
+test result: ok. 21 passed; 0 failed; 1 ignored; 0 measured; 269 filtered out; finished in 0.85s
+

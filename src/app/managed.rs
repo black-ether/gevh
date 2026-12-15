@@ -252,7 +252,10 @@ mod tests {
 
         // A Context inspection position and a saved Execution position, both naming the
         // recording that is about to be detached.
-        let stale = DetailId::Imported("stale-activity".into());
+        let stale = crate::app::DetailTarget::new(
+            app.current_session_id(),
+            DetailId::Imported("stale-activity".into()),
+        );
         {
             let view = app.view_mut();
             view.in_context = true;

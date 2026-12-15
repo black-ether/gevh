@@ -1,0 +1,208 @@
+    Checking gevh v0.0.0 (C:\Users\ncode\scripts\gevh)
+warning: unused import: `crate::app::DetailId`
+  --> src\session_view.rs:27:5
+   |
+27 | use crate::app::DetailId;
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `SessionId`
+  --> src\session_view.rs:28:32
+   |
+28 | use crate::app::{DetailTarget, SessionId};
+   |                                ^^^^^^^^^
+
+error[E0277]: the trait bound `std::option::Option<std::path::PathBuf>: AsRef<OsStr>` is not satisfied
+   --> src\app\detail.rs:240:64
+    |
+240 |         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    |                                                            --- ^^^^ the trait `AsRef<OsStr>` is not implemented for `std::option::Option<std::path::PathBuf>`
+    |                                                            |
+    |                                                            required by a bound introduced by this call
+    |
+note: required by a bound in `std::process::Command::arg`
+   --> C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/std\src\process.rs:749:19
+    |
+596 | impl Command {
+...
+749 |     pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Command {
+    |                   ^^^^^^^^^^^^ required by this bound in `Command::arg`
+
+error[E0308]: mismatched types
+  --> src\app\detail_tests.rs:93:38
+   |
+93 |     assert_eq!(app.detail_id(right), live);
+   |                                      ^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+   |
+   = note: expected enum `Option<DetailTarget>`
+              found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+  --> src\app\detail_tests.rs:97:38
+   |
+97 |     assert_eq!(app.detail_id(right), live);
+   |                                      ^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+   |
+   = note: expected enum `Option<DetailTarget>`
+              found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\detail_tests.rs:142:17
+    |
+141 |             == match &round {
+    |                      ------ this expression has type `&DetailTarget`
+142 |                 DetailId::Imported(id) => Some(id),
+    |                 ^^^^^^^^^^^^^^^^^^^^^^ expected `DetailTarget`, found `DetailId`
+
+error[E0308]: mismatched types
+   --> src\app\detail_tests.rs:166:29
+    |
+166 |     assert!(matches!(input, DetailId::Input { .. }), "{input:?}");
+    |                      -----  ^^^^^^^^^^^^^^^^^^^^^^ expected `DetailTarget`, found `DetailId`
+    |                      |
+    |                      this expression has type `DetailTarget`
+    |
+help: you might have meant to use field `id` whose type is `detail::DetailId`
+    |
+166 |     assert!(matches!(input.id, DetailId::Input { .. }), "{input:?}");
+    |                           +++
+
+error[E0308]: mismatched types
+   --> src\app\detail_tests.rs:420:43
+    |
+420 |     assert_eq!(app.details[&left].pinned, Some(DetailId::Demo(1)));
+    |                                           ^^^^^^^^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\detail_tests.rs:435:43
+    |
+435 |     assert_eq!(app.details[&pane].pinned, Some(DetailId::Demo(1)));
+    |                                           ^^^^^^^^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\live_tests.rs:263:38
+    |
+263 |     assert_eq!(app.detail_id(right), Some(first_live.clone()));
+    |                                      ^^^^^^^^^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\live_tests.rs:275:42
+    |
+275 |         assert_eq!(app.detail_id(right), Some(live));
+    |                                          ^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\live_tests.rs:282:13
+    |
+282 |             Some(app.live_id().clone().unwrap()),
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\nav_tests.rs:112:9
+    |
+112 |         Some(DetailId::Imported(app.wall_ids()[2].clone()))
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\playback_tests.rs:169:37
+    |
+169 |     assert_eq!(app.detail_id(pane), Some(id.clone()));
+    |                                     ^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\playback_tests.rs:171:37
+    |
+171 |     assert_eq!(app.detail_id(pane), Some(id.clone()));
+    |                                     ^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\playback_tests.rs:176:37
+    |
+176 |     assert_eq!(app.detail_id(pane), Some(id.clone()));
+    |                                     ^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\playback_tests.rs:192:37
+    |
+192 |     assert_eq!(app.detail_id(pane), Some(id.clone()));
+    |                                     ^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\playback_tests.rs:195:43
+    |
+195 |     assert_eq!(app.details[&pane].pinned, Some(id.clone()));
+    |                                           ^^^^^^^^^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\playback_tests.rs:198:37
+    |
+198 |     assert_eq!(app.detail_id(pane), Some(id));
+    |                                     ^^^^^^^^ expected `Option<DetailTarget>`, found `Option<DetailId>`
+    |
+    = note: expected enum `Option<DetailTarget>`
+               found enum `Option<detail::DetailId>`
+
+error[E0308]: mismatched types
+   --> src\app\playback_tests.rs:519:21
+    |
+519 |         if let Some(DetailId::Imported(id)) = app.detail_id(pane) {
+    |                     ^^^^^^^^^^^^^^^^^^^^^^    ------------------- this expression has type `std::option::Option<DetailTarget>`
+    |                     |
+    |                     expected `DetailTarget`, found `DetailId`
+
+error[E0308]: mismatched types
+   --> src\app\test_support.rs:116:17
+    |
+116 |         anchor: view.wall_anchor.clone(),
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^ expected `Option<(DetailId, usize)>`, found `Option<(DetailTarget, usize)>`
+    |
+    = note: expected enum `Option<(detail::DetailId, _)>`
+               found enum `Option<(DetailTarget, _)>`
+
+error[E0308]: mismatched types
+   --> src\app\test_support.rs:130:5
+    |
+129 |   pub(super) fn identity(app: &App, view: SessionViewId) -> Option<DetailId> {
+    |                                                             ---------------- expected `std::option::Option<detail::DetailId>` because of return type
+130 | /     app.views
+131 | |         .get(view)
+132 | |         .sel
+133 | |         .filter(|&slot| slot < app.views.get(view).slots)
+134 | |         .map(|slot| app.slot_id(view, slot))
+    | |____________________________________________^ expected `Option<DetailId>`, found `Option<DetailTarget>`
+    |
+    = note: expected enum `Option<detai

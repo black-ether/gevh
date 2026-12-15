@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::app::DetailId;
+use crate::app::DetailTarget;
 use crate::layout::{Flow, Size};
 
 /// Distance one horizontal pan step moves the Context wall, in occurrences.
@@ -38,8 +38,8 @@ pub(crate) struct SessionViewId(u64);
 /// The inspection position saved for the mode a wall is not showing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedWall {
-    pub(crate) selected: Option<DetailId>,
-    pub(crate) anchor: Option<(DetailId, usize)>,
+    pub(crate) selected: Option<DetailTarget>,
+    pub(crate) anchor: Option<(DetailTarget, usize)>,
     pub(crate) scroll: usize,
     pub(crate) follow: bool,
 }
@@ -64,7 +64,7 @@ pub(crate) struct SessionView {
     /// Inspection position of the other mode, restored by the next toggle.
     pub(crate) other_wall: Option<SavedWall>,
     /// Top slot and scroll kept across reflow while Follow is off.
-    pub(crate) wall_anchor: Option<(DetailId, usize)>,
+    pub(crate) wall_anchor: Option<(DetailTarget, usize)>,
     /// The mode toggle wants the mapped selection revealed after layout.
     pub(crate) reveal_mapped: bool,
     /// Geometry cache for this view's size, mode and projection length.
