@@ -19,6 +19,20 @@
   if there's no commit. Read both from the system clock, with UTC offset
   (e.g. `2026-12-13T14:05:00+08:00`); never guess.
 
+### Documentation discipline
+
+Documentation updates are not a mandatory completion step for every implementation.
+
+- README.md is a concise product introduction and quick-start guide, not an implementation reference or exhaustive feature specification.
+- User documentation describes observable behavior and how to use the product. Exclude internal types, algorithms, ownership details and exhaustive edge cases.
+- Update only the most relevant document. Do not duplicate the same explanation across multiple documents.
+- Prefer replacing outdated explanations with concise, current descriptions rather than appending additional clauses.
+- Document non-obvious technical contracts and rationale in source comments.
+- Keep implementation history, verification evidence and detailed change descriptions in task records.
+- Do not perform unrelated documentation cleanup during implementation tasks.
+
+MAP.md and PLAN.md remain subject to their existing maintainer-controlled rules.
+
 ## 1. Size the request
 
 Understand it before changing anything.

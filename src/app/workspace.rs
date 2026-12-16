@@ -998,17 +998,33 @@ impl SessionRecord {
         })
     }
 
+    /// Whether this completed runtime session has no recorded history. Only a
+    /// cleanly ended live record with an installed snapshot can be proven
+    /// empty; disconnected incomplete records, imported/recorded snapshots and
+    /// a missing snapshot are never classified as empty. Title metadata, token
+    /// accounting and the current conversation view are not evidence of user
+    /// turns or execution activity.
+    pub(crate) fn is_empty_completed_runtime_session(&self) -> bool {
+        matches!(&self.source, SessionSource::Live(live) if live.state == Lifecycle::Ended)
+            && self
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.turns.is_empty() && snapshot.activities.is_empty())
+    }
+
     /// Whether this record belongs to the picker's retained history: completed
     /// or disconnected live sessions and imported/recorded sessions. The
-    /// synthetic demo placeholder is in neither list.
+    /// synthetic demo placeholder and definitively empty completed runtime
+    /// sessions are not meaningful history; their records remain registered for
+    /// existing views, references and monotonic identities.
     pub(crate) fn is_history_session(&self) -> bool {
-        match &self.source {
+        let retained = match &self.source {
             SessionSource::Demo(_) => false,
             SessionSource::Static(_) | SessionSource::Recorded(_) => true,
             SessionSource::Live(live) => {
                 matches!(live.state, Lifecycle::Ended | Lifecycle::Disconnected)
             }
-        }
+        };
+        retained && !self.is_empty_completed_runtime_session()
     }
 
     /// The shared projection of this session's installed snapshot.

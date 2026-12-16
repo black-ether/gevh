@@ -596,7 +596,7 @@ fn session_picker_lists_identity_harness_status_and_binds_and_removes() {
     let first_path = write_recording(
         &root,
         "first",
-        "{\"kind\":\"session_start\",\"session_id\":\"first\"}\n{\"kind\":\"session_end\"}\n",
+        "{\"kind\":\"session_start\",\"session_id\":\"first\"}\n{\"kind\":\"turn_start\",\"question\":\"q1\",\"target\":{\"breadcrumb\":\"\",\"kind\":\"document\",\"ranges\":[]},\"ts\":\"2026-12-15T00:00:01.000Z\",\"turn_id\":1}\n{\"kind\":\"session_end\"}\n",
     );
     let second_path = write_recording(
         &root,
