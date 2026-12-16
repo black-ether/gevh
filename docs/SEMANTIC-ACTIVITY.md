@@ -70,37 +70,11 @@ Run `cargo test --lib session::semantic` for the fixture and incremental checks.
 
 ## Rendered Detail examples
 
-These historical frames show the semantic accuracy milestone. The [current Execution wall](inference-dots/README.md) shows Progress for the Commentary role and keeps the source phase in Metadata.
-
 These excerpts come from synthetic 84 × 22 terminal frames. The toolbar, navigation row and trailing blank rows are omitted. Press Enter in Detail to switch between the content and its source evidence.
 
-### Before the corrections
+### Model, tool and shell
 
-The same-row commentary appeared before the model. The tool header borrowed the call item's status.
-
-```text
-#1 Commentary  done write
-#2 Model inference  unknown read+write
-Tokens · 24 output
-Commentary · #1
-
-#3 exec  done read+write
-──── Result ────
-Script completed
-Wall time: 1.5 seconds
-Output:
-Execution 1 · exit 1 · 42 ms · 14 original tokens
-Chunk  c17
-
-──── Output ────
-row 1  ok
-
-#5 Shell command  failed read+write  exit 1  42 ms
-```
-
-### After the corrections
-
-These are the same synthetic activities. The model has a recorded response and an unknown outcome. The script completed while its nested command exited with code 1.
+The model has a recorded response and an unknown outcome. The script completed while its nested command exited with code 1.
 
 ```text
 #1 Model inference  Response recorded

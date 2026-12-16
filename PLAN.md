@@ -2,7 +2,7 @@
 
 ## Current
 
-- Documentation consolidation — D0, D1, D2a and D2b complete; D3 remaining.
+- Documentation consolidation — D0, D1, D2a, D2b and D3 complete.
 - L4.3a — Automatic session tabs, active/history separation and empty-session filtering implemented.
 
 ## Next

@@ -105,8 +105,6 @@ Tests live beside the module they exercise (inline or child `tests.rs` / `*_test
   - `docs/context-wall/README.md` — Context wall, input references and panning.
   - `docs/SEMANTIC-ACTIVITY.md`, `docs/ACTIVITY-DURATION.md`, `docs/MODEL-RESPONSE-TIMING.md`, `docs/DURATION-PROFILE.md` — semantic views, duration evidence, response timing and colors.
   - `docs/SESSION-IMPORT.md`, `docs/TERMINAL.md` — import/discovery behavior and terminal input/ownership.
-  - `docs/inference-dots/README.md` — Execution wall visual review.
-  - `docs/R1-RESPONSIBILITY-MAP.md` — historical R1 decomposition record.
 - `README.md` — usage, shortcuts and design background. `AGENTS.md` — workflow and documentation rules. `tasks/` — task records and archived verification evidence.
 - Local build and scratch trees such as `target/` are not repository components.
 

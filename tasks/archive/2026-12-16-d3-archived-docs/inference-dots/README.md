@@ -8,7 +8,7 @@ Each pair below uses the same fixture, selection, layout and terminal dimensions
 
 ## Dense session at 108 × 16
 
-All 169 activities from [the fixture](../../tests/fixtures/codex.jsonl) fit in five rows, including 42 rounds. Activity #8 is selected. Follow the first olive interval onto the next row and look for the open interval containing the final answer at bottom right.
+All 169 activities from [the fixture](../../../../tests/fixtures/codex.jsonl) fit in five rows, including 42 rounds. Activity #8 is selected. Follow the first olive interval onto the next row and look for the open interval containing the final answer at bottom right.
 
 **Before**
 
@@ -34,7 +34,7 @@ The first model remains #7. Its green, underlined dot occupies the same slot as 
 
 ## Retrieval at 96 × 18
 
-The [gev retrieval fixture](../../tests/fixtures/gev/need/events.jsonl) starts with a model. The retrieval and second dot share olive. The selected first round still shows its timing and recorded messages.
+The [gev retrieval fixture](../../../../tests/fixtures/gev/need/events.jsonl) starts with a model. The retrieval and second dot share olive. The selected first round still shows its timing and recorded messages.
 
 **Before**
 

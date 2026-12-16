@@ -52,39 +52,3 @@ Band counts run left to right through **0–500 ms**, **>500 ms–2 s**, **>2–
 ## Recommendation for the next phase
 
 Start with **500 ms, 2 s, 5 s, 15 s and 30 s**. The combined counts in those six bands are **8, 90, 34, 27, 4 and 4**. The 2 s and 5 s boundaries sit near the Codex samples’ medians and upper quartiles. The 500 ms boundary separates brief file and retrieval work. Above 15 s, only eight observations remain. Keep a single band above 30 s until longer recordings justify splitting at 60 s. Reserve a distinct unavailable state and keep recorded zero in the shortest band. No thresholds or colors are implemented.
-
-## Historical Detail excerpts before G2
-
-These 84-column TestBackend captures use synthetic data from `imported_exec_and_shell_keep_independent_metrics_across_resize`. The toolbar and trailing blank rows are omitted. The same test checks wrapping at 36 columns.
-
-```text
-#2 exec  Result recorded
-j/k scroll · Home/End                                             ▸ Metadata [Enter]
-Duration · 1.500 s · Inferred wrapper
-Call item · completed
-
-──── Input ────
-text(await run())
-
-──── Result ────
-Script completed · 1.500 s · Inferred
-Execution 1 · exit 1 · 42 ms · 9 original tokens · Inferred
-Chunk  x
-
-──── Output ────
-first
-second
-```
-
-```text
-#3 Shell command  failed  exit 1
-j/k scroll · Home/End                                             ▸ Metadata [Enter]
-Duration · 42 ms · Recorded
-──── Command ────
-$ check
-Shell  sh
-
-──── Output ────
-first
-second
-```
