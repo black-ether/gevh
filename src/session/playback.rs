@@ -120,6 +120,11 @@ impl Playback {
         (playback, reader.finish())
     }
 
+    /// The recording file this playback was loaded from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn open(&self) -> Option<&Session> {
         self.reader.as_ref().map(Ingestor::snapshot)
     }

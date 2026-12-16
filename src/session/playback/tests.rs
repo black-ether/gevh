@@ -404,3 +404,54 @@ fn seeking_matches_incremental_ingestion_in_both_directions() {
         }
     }
 }
+
+#[test]
+fn playback_and_seeking_follow_title_establishment_clear_and_regeneration() {
+    use crate::session::SessionTitle;
+    let rows = [
+        serde_json::json!({"kind":"session_start","session_id":"meta","ts":"2026-12-16T00:00:00.000Z","title":null}),
+        serde_json::json!({"kind":"metadata_update","session_id":"meta","ts":"2026-12-16T00:00:01.000Z","title":"Alpha"}),
+        serde_json::json!({"kind":"turn_start","session_id":"meta","ts":"2026-12-16T00:00:02.000Z","turn_id":1}),
+        serde_json::json!({"kind":"metadata_update","session_id":"meta","ts":"2026-12-16T00:00:03.000Z","title":null}),
+        serde_json::json!({"kind":"metadata_update","session_id":"meta","ts":"2026-12-16T00:00:04.000Z","title":"Beta"}),
+        serde_json::json!({"kind":"session_end","session_id":"meta","ts":"2026-12-16T00:00:05.000Z"}),
+    ];
+    let bytes: Vec<u8> = rows
+        .iter()
+        .flat_map(|row| format!("{row}\n").into_bytes())
+        .collect();
+    let reader = Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
+    let (mut p, session) = Playback::prepare("gev", reader, bytes);
+    assert_eq!(
+        session.metadata.title,
+        SessionTitle::Established("Beta".into())
+    );
+    let mut s = None;
+    p.control(Toggle, Instant::now(), &mut s);
+
+    fn check(p: &Playback, expected: SessionTitle) {
+        let open = p.open().expect("the replayed prefix is open");
+        assert_eq!(open.metadata.title, expected);
+        assert_eq!(open.session_id.as_deref(), Some("meta"));
+    }
+    p.seek(Duration::ZERO, &mut s);
+    check(&p, SessionTitle::Cleared);
+    p.seek(Duration::from_millis(1500), &mut s);
+    check(&p, SessionTitle::Established("Alpha".into()));
+    p.seek(Duration::from_millis(3000), &mut s);
+    check(&p, SessionTitle::Cleared);
+    // Seeking backwards across the reset/establishment boundary rebuilds the
+    // prefix, so the earlier established title is authoritative again.
+    p.seek(Duration::from_millis(1500), &mut s);
+    check(&p, SessionTitle::Established("Alpha".into()));
+    p.seek(Duration::from_millis(4500), &mut s);
+    check(&p, SessionTitle::Established("Beta".into()));
+    assert!(s.is_none());
+    p.seek(Duration::from_millis(5000), &mut s);
+    assert!(s.is_some());
+    assert_eq!(
+        s.as_ref().unwrap().metadata.title,
+        SessionTitle::Established("Beta".into())
+    );
+    assert!(p.open().is_none());
+}

@@ -1792,6 +1792,8 @@ mod retention_tests;
 #[cfg(test)]
 mod session_history_tests;
 #[cfg(test)]
+mod session_metadata_tests;
+#[cfg(test)]
 mod session_target_tests;
 #[cfg(test)]
 mod shell_identity_tests;

@@ -43,6 +43,14 @@ pub(super) fn pending(row: &Value, bytes: Option<&[u8]>) -> bool {
         })
 }
 
+fn title_metadata(value: &Value) -> Option<SessionTitle> {
+    match value {
+        Value::String(title) if !title.is_empty() => Some(SessionTitle::Established(title.clone())),
+        Value::String(_) | Value::Null => Some(SessionTitle::Cleared),
+        _ => None,
+    }
+}
+
 pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value) {
     let event = p["kind"].as_str().unwrap_or_default();
     if let Some(session) = id(&p["session_id"]) {
@@ -55,7 +63,20 @@ pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value)
     let mut obs = observe(n, p, p, event);
     let request = key(&p["request_id"], n);
     match event {
-        "session_start" | "session_end" => s.records.push(obs),
+        "session_start" => {
+            if let Some(title) = p.get("title").and_then(title_metadata) {
+                s.metadata.title = title;
+            }
+            s.records.push(obs);
+        }
+        "metadata_update" => {
+            // Metadata is not activity: it changes only the shared title and
+            // never contributes an observation, brick, context entry or round.
+            if let Some(title) = p.get("title").and_then(title_metadata) {
+                s.metadata.title = title;
+            }
+        }
+        "session_end" => s.records.push(obs),
         "turn_start" | "turn_end" => {
             if let Some(t) = turn {
                 s.turns.entry(t).or_default().push(obs)

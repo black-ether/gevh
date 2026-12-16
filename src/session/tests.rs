@@ -613,3 +613,204 @@ fn stale_command_cannot_infer_a_new_window_parent() {
     assert_eq!(cmd.records[0].native["window_id"], "old");
     assert_eq!(s.diagnostics[0].0, 3);
 }
+
+fn metadata_row(kind: &str, session: &str, extra: Value) -> Value {
+    let mut row = json!({
+        "kind": kind,
+        "session_id": session,
+        "ts": "2026-12-16T00:00:00.000Z",
+    });
+    if let (Some(target), Some(extra)) = (row.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    row
+}
+
+#[test]
+fn gev_title_metadata_states_and_activity_isolation() {
+    let legacy = load("gev", "gev/direct/events.jsonl");
+    assert_eq!(legacy.metadata.title, SessionTitle::Unavailable);
+    assert!(!legacy.metadata.title.is_available());
+
+    let mut reader =
+        Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
+    send(
+        &mut reader,
+        metadata_row("session_start", "native-a", json!({"title": null})),
+    );
+    assert_eq!(reader.snapshot().metadata.title, SessionTitle::Cleared);
+    assert!(reader.snapshot().metadata.title.is_available());
+
+    send(
+        &mut reader,
+        metadata_row(
+            "metadata_update",
+            "native-a",
+            json!({"title": "Initial title"}),
+        ),
+    );
+    assert_eq!(
+        reader.snapshot().metadata.title,
+        SessionTitle::Established("Initial title".into())
+    );
+    send(
+        &mut reader,
+        metadata_row("turn_start", "native-a", json!({"turn_id": 1})),
+    );
+    send(
+        &mut reader,
+        metadata_row(
+            "request_start",
+            "native-a",
+            json!({"request_id": 1, "turn_id": 1, "payload": "payloads/missing.json"}),
+        ),
+    );
+    let before = reader.snapshot();
+    assert_eq!(before.activities.len(), 1);
+    assert_eq!(before.context(1).unwrap().inputs.len(), 1);
+    assert_eq!(before.records.len(), 1, "only session_start is a record");
+    let activity_id = before.activities[0].id.clone();
+
+    send(
+        &mut reader,
+        metadata_row("metadata_update", "native-a", json!({"title": null})),
+    );
+    assert_eq!(reader.snapshot().metadata.title, SessionTitle::Cleared);
+    send(
+        &mut reader,
+        metadata_row(
+            "metadata_update",
+            "native-a",
+            json!({"title": "Regenerated title"}),
+        ),
+    );
+    let after = reader.snapshot();
+    assert_eq!(
+        after.metadata.title,
+        SessionTitle::Established("Regenerated title".into())
+    );
+    assert_eq!(after.activities.len(), 1);
+    assert_eq!(after.execution().filter(|a| a.round.is_some()).count(), 1);
+    assert_eq!(after.activities[0].id, activity_id);
+    assert_eq!(after.records.len(), 1);
+    assert_eq!(after.turns.len(), 1);
+    assert_eq!(after.context(1).unwrap().inputs.len(), 1);
+    assert!(after.diagnostics.is_empty());
+    assert_eq!(after.session_id.as_deref(), Some("native-a"));
+}
+
+#[test]
+fn gev_session_start_initial_title_and_foreign_metadata_rejection() {
+    let mut with_title =
+        Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
+    send(
+        &mut with_title,
+        metadata_row(
+            "session_start",
+            "native-a",
+            json!({"title": "Already titled"}),
+        ),
+    );
+    assert_eq!(
+        with_title.snapshot().metadata.title,
+        SessionTitle::Established("Already titled".into())
+    );
+
+    send(
+        &mut with_title,
+        metadata_row("metadata_update", "native-b", json!({"title": "Foreign"})),
+    );
+    send(
+        &mut with_title,
+        metadata_row("turn_start", "native-b", json!({"turn_id": 1})),
+    );
+    let s = with_title.snapshot();
+    assert_eq!(
+        s.metadata.title,
+        SessionTitle::Established("Already titled".into()),
+        "foreign metadata must not change this session's title"
+    );
+    assert_eq!(s.session_id.as_deref(), Some("native-a"));
+    assert!(s.activities.is_empty() && s.turns.is_empty());
+    assert_eq!(
+        s.diagnostics,
+        [(2, "foreign session".into()), (3, "foreign session".into())]
+    );
+}
+
+#[test]
+fn gev_metadata_incremental_ingestion_matches_offline_import() {
+    let rows = [
+        metadata_row("session_start", "native-meta", json!({"title": null})),
+        metadata_row(
+            "metadata_update",
+            "native-meta",
+            json!({"title": "First talk"}),
+        ),
+        metadata_row("turn_start", "native-meta", json!({"turn_id": 1})),
+        metadata_row("metadata_update", "native-meta", json!({"title": null})),
+        metadata_row(
+            "metadata_update",
+            "native-meta",
+            json!({"title": "Second talk"}),
+        ),
+        metadata_row("session_end", "native-meta", json!({})),
+    ];
+    let text: String = rows
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<Vec<_>>()
+        .join("");
+    let dir = std::env::temp_dir().join(format!(
+        "gevh-metadata-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("events.jsonl");
+    std::fs::write(&path, &text).unwrap();
+
+    let offline = import("gev", &path).unwrap();
+    let mut incremental = Ingestor::new("gev", &path).unwrap();
+    let mut seen = Vec::new();
+    for line in text.split_inclusive('\n') {
+        incremental.push(line.as_bytes());
+        seen.push(incremental.snapshot().metadata.title.clone());
+    }
+    assert_eq!(
+        seen,
+        [
+            SessionTitle::Cleared,
+            SessionTitle::Established("First talk".into()),
+            SessionTitle::Established("First talk".into()),
+            SessionTitle::Cleared,
+            SessionTitle::Established("Second talk".into()),
+            SessionTitle::Established("Second talk".into()),
+        ]
+    );
+    let incremental = incremental.finish();
+    assert_eq!(incremental.metadata, offline.metadata);
+    assert_eq!(
+        serde_json::to_value(&incremental).unwrap(),
+        serde_json::to_value(&offline).unwrap()
+    );
+    assert_eq!(
+        offline.metadata.title,
+        SessionTitle::Established("Second talk".into())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_id_abbreviation_uses_eight_unicode_scalars() {
+    assert_eq!(short_session_id("0123456789abcdef"), "01234567…");
+    assert_eq!(short_session_id("12345678"), "12345678");
+    assert_eq!(short_session_id("abc"), "abc");
+    assert_eq!(short_session_id("αβγδεζηθι"), "αβγδεζηθ…");
+    assert_eq!(short_session_id("αβγδεζηθ"), "αβγδεζηθ");
+}

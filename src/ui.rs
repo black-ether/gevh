@@ -305,10 +305,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             .enumerate()
                             .map(|(offset, entry)| {
                                 let marker = if entry.default { " · default" } else { "" };
+                                let title = display_title(&entry.title);
                                 let line = Line::from(trunc(
                                     &format!(
-                                        " #{} {} · {}{}",
-                                        entry.id, entry.harness, entry.status, marker
+                                        " #{} {} · {}{} · {}",
+                                        entry.id, entry.harness, entry.status, marker, title
                                     ),
                                     text_width,
                                 ));
@@ -2889,14 +2890,30 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
             let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
             let count = s.diagnostics.len();
             let free = area.right().saturating_sub(x);
+            let meta = match native_id_label(s) {
+                Some(id) => format!("{id} · {}", display_title(&s.metadata.title)),
+                None => display_title(&s.metadata.title).to_owned(),
+            };
             // The status text reports the Session wall the focused pane is showing.
             let in_context = app
                 .focused_session_view()
                 .is_some_and(|id| app.win.views.get(id).in_context);
             let mode = if in_context { "Context" } else { "Execution" };
-            if record.live().is_some() {
+            if let Some(live) = record.live() {
+                let labels = [
+                    fit_status(&format!("{position} · "), &meta, "", free),
+                    fit_status(&format!("gev · {} · ", live.status), &meta, "", free),
+                    fit_status(&format!("{} · ", live.status), &meta, "", free),
+                ];
+                let label = labels.iter().flatten().next().cloned().unwrap_or_else(|| {
+                    if position.width() <= usize::from(free) {
+                        position.clone()
+                    } else {
+                        live.status.clone()
+                    }
+                });
                 f.render_widget(
-                    Paragraph::new(position)
+                    Paragraph::new(label.as_str())
                         .right_aligned()
                         .style(Style::new().fg(palette.accent)),
                     Rect::new(x, area.y, free, 1),
@@ -2904,15 +2921,32 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
                 return;
             }
             let labels = [
-                format!("{adapter} · {mode} · {position} · read only · {count} diagnostics"),
-                format!("{adapter} · {position} · {count} diag"),
-                format!("{adapter} {position}"),
-                position,
+                fit_status(
+                    &format!("{adapter} · "),
+                    &meta,
+                    &format!(" · {mode} · {position} · read only · {count} diagnostics"),
+                    free,
+                ),
+                fit_status(
+                    &format!("{adapter} · "),
+                    &meta,
+                    &format!(" · {position} · {count} diag"),
+                    free,
+                ),
+                fit_status(
+                    &format!("{adapter} · "),
+                    &meta,
+                    &format!(" {position}"),
+                    free,
+                ),
+                fit_status("", &meta, &format!(" · {position}"), free),
             ];
-            if let Some(label) = labels
-                .iter()
-                .find(|label| label.width() <= usize::from(free))
-            {
+            let label = labels.iter().flatten().next().cloned().or_else(|| {
+                [format!("{adapter} {position}"), position]
+                    .into_iter()
+                    .find(|label| label.width() <= usize::from(free))
+            });
+            if let Some(label) = label {
                 f.render_widget(
                     Paragraph::new(label.as_str())
                         .right_aligned()
@@ -2962,6 +2996,37 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         );
         hits.bottom_popup = Some(popup);
     }
+}
+
+fn display_title(title: &crate::session::SessionTitle) -> &str {
+    title.text().unwrap_or("Untitled")
+}
+
+/// Fit a status label into `free` columns, truncating only its metadata
+/// segment. Returns `None` when the fixed parts leave no useful room.
+fn fit_status(prefix: &str, meta: &str, suffix: &str, free: u16) -> Option<String> {
+    let base = prefix.width() + suffix.width();
+    let free = usize::from(free);
+    if base >= free {
+        return None;
+    }
+    let budget = free - base;
+    if budget < 4 {
+        return None;
+    }
+    let shown = if meta.width() <= budget {
+        meta.to_owned()
+    } else {
+        trunc(meta, budget)
+    };
+    Some(format!("{prefix}{shown}{suffix}"))
+}
+
+fn native_id_label(snapshot: &crate::session::Session) -> Option<String> {
+    snapshot
+        .session_id
+        .as_deref()
+        .map(crate::session::short_session_id)
 }
 
 fn trunc(s: &str, max: usize) -> String {

@@ -96,11 +96,61 @@ impl Activity {
     }
 }
 
+/// Authoritative conversation title reported by a recording adapter.
+///
+/// The three states are distinct on purpose: a legacy recording that never
+/// wrote title metadata is [`SessionTitle::Unavailable`], a recording that
+/// explicitly cleared its title is [`SessionTitle::Cleared`], and a current
+/// title is [`SessionTitle::Established`]. Presentation may show the same
+/// neutral fallback for the first two, but neither is fabricated metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum SessionTitle {
+    #[default]
+    Unavailable,
+    Cleared,
+    Established(String),
+}
+
+impl SessionTitle {
+    /// The current title text, when one is established.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Established(title) => Some(title),
+            Self::Unavailable | Self::Cleared => None,
+        }
+    }
+
+    /// Whether the recording carried title metadata at all.
+    pub fn is_available(&self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+}
+
+/// Shared session metadata reduced from recording events.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SessionMetadata {
+    pub title: SessionTitle,
+}
+
+/// Deterministic native session ID abbreviation: the first eight Unicode
+/// scalar values, followed by `…` when the ID is longer. A pure view of the
+/// complete ID retained in [`Session::session_id`].
+pub fn short_session_id(id: &str) -> String {
+    let mut chars = id.chars();
+    let prefix: String = chars.by_ref().take(8).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 #[derive(Clone, Default, Serialize)]
 pub struct Session {
     pub source: String,
     pub session_id: Option<String>,
     pub thread_id: Option<String>,
+    pub metadata: SessionMetadata,
     pub records: Vec<Observation>,
     pub turns: BTreeMap<String, Vec<Observation>>,
     pub diagnostics: Vec<(usize, String)>,

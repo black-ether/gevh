@@ -32,10 +32,10 @@ use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
 use crate::pty::PtyTab;
-use crate::session::gev;
 use crate::session::live::{Reader, Update};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Session as Snapshot;
+use crate::session::{gev, SessionTitle};
 
 /// Identifies one session for the lifetime of the workspace.
 ///
@@ -106,8 +106,26 @@ pub(crate) struct SessionEntry {
     pub(crate) id: SessionId,
     pub(crate) harness: String,
     pub(crate) status: &'static str,
+    pub(crate) title: SessionTitle,
     /// Whether this is the default inspection target.
     pub(crate) default: bool,
+}
+
+/// Read-only session metadata for lightweight enumeration.
+///
+/// Built from in-memory records without cloning or serializing a conversation
+/// snapshot, and without rescanning recording files. Suitable for future agent
+/// tools and other consumers that only need identity and current metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct SessionSummary {
+    pub(crate) id: SessionId,
+    pub(crate) native_id: Option<String>,
+    pub(crate) harness: String,
+    pub(crate) title: SessionTitle,
+    pub(crate) lifecycle: &'static str,
+    pub(crate) recording: Option<PathBuf>,
+    pub(crate) demo: bool,
 }
 
 /// What registering a recording did.
@@ -549,13 +567,43 @@ impl Workspace {
         self.sessions
             .records
             .values()
-            .map(|record| SessionEntry {
+            .map(|record| self.session_entry(record))
+            .collect()
+    }
+
+    /// Lightweight read-only enumeration of active and retained sessions,
+    /// including records without open views. Demo placeholders are included
+    /// and marked `demo`; existing history filtering excludes empty completed
+    /// runtime sessions just as the History picker does. Reads only in-memory
+    /// records.
+    #[allow(dead_code)]
+    pub(crate) fn session_summaries(&self) -> Vec<SessionSummary> {
+        self.sessions
+            .records
+            .values()
+            .filter(|record| {
+                record.is_demo() || record.is_active_session() || record.is_history_session()
+            })
+            .map(|record| SessionSummary {
                 id: record.id,
+                native_id: record.native_id(),
                 harness: record.harness(),
-                status: record.lifecycle_status(),
-                default: self.default_session == Some(record.id),
+                title: record.title(),
+                lifecycle: record.lifecycle_status(),
+                recording: record.recording_path().map(Path::to_path_buf),
+                demo: record.is_demo(),
             })
             .collect()
+    }
+
+    fn session_entry(&self, record: &SessionRecord) -> SessionEntry {
+        SessionEntry {
+            id: record.id,
+            harness: record.harness(),
+            status: record.lifecycle_status(),
+            title: record.title(),
+            default: self.default_session == Some(record.id),
+        }
     }
 
     /// Active sessions for the tab menu's `Sessions` list: live records that
@@ -565,12 +613,7 @@ impl Workspace {
             .records
             .values()
             .filter(|record| record.is_active_session())
-            .map(|record| SessionEntry {
-                id: record.id,
-                harness: record.harness(),
-                status: record.lifecycle_status(),
-                default: self.default_session == Some(record.id),
-            })
+            .map(|record| self.session_entry(record))
             .collect()
     }
 
@@ -582,12 +625,7 @@ impl Workspace {
             .records
             .values()
             .filter(|record| record.is_history_session())
-            .map(|record| SessionEntry {
-                id: record.id,
-                harness: record.harness(),
-                status: record.lifecycle_status(),
-                default: self.default_session == Some(record.id),
-            })
+            .map(|record| self.session_entry(record))
             .collect()
     }
 
@@ -825,6 +863,11 @@ fn adapter_name(snapshot: &Snapshot) -> &str {
         .source
         .split_once(':')
         .map_or("session", |(name, _)| name)
+}
+
+fn snapshot_recording_path(snapshot: &Snapshot) -> Option<&Path> {
+    let (adapter, path) = snapshot.source.split_once(':')?;
+    (!adapter.is_empty() && !path.is_empty()).then(|| Path::new(path))
 }
 
 /// The registry of session records, keyed by a never-reused identity.
@@ -1124,6 +1167,34 @@ impl SessionRecord {
             DetailId::Imported(id) if context => self.projection.context.slot(id, None),
             DetailId::Imported(id) => self.projection.wall_ids.iter().position(|slot| slot == id),
             DetailId::Demo(_) => None,
+        }
+    }
+
+    /// The session's harness-native ID, retained in full.
+    pub(crate) fn native_id(&self) -> Option<String> {
+        self.snapshot()
+            .and_then(|snapshot| snapshot.session_id.clone())
+            .or_else(|| self.live().and_then(|live| live.native_id.clone()))
+    }
+
+    /// The current conversation title metadata, or `Unavailable` when no
+    /// recording metadata exists (including the demo placeholder).
+    pub(crate) fn title(&self) -> SessionTitle {
+        self.snapshot()
+            .map_or(SessionTitle::Unavailable, |snapshot| {
+                snapshot.metadata.title.clone()
+            })
+    }
+
+    /// The session's recording path when its source is backed by a recording.
+    pub(crate) fn recording_path(&self) -> Option<&Path> {
+        match &self.source {
+            SessionSource::Demo(_) => None,
+            SessionSource::Static(static_session) => {
+                snapshot_recording_path(&static_session.snapshot)
+            }
+            SessionSource::Recorded(recorded) => Some(recorded.playback.path()),
+            SessionSource::Live(live) => live.path.as_deref().or(self.recording_key.as_deref()),
         }
     }
 
