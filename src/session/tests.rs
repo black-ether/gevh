@@ -807,10 +807,402 @@ fn gev_metadata_incremental_ingestion_matches_offline_import() {
 }
 
 #[test]
-fn native_id_abbreviation_uses_eight_unicode_scalars() {
-    assert_eq!(short_session_id("0123456789abcdef"), "01234567…");
+fn native_id_abbreviation_uses_last_eight_unicode_scalars() {
+    assert_eq!(short_session_id("0123456789abcdef"), "…89abcdef");
     assert_eq!(short_session_id("12345678"), "12345678");
     assert_eq!(short_session_id("abc"), "abc");
-    assert_eq!(short_session_id("αβγδεζηθι"), "αβγδεζηθ…");
+    assert_eq!(short_session_id("αβγδεζηθι"), "…βγδεζηθι");
     assert_eq!(short_session_id("αβγδεζηθ"), "αβγδεζηθ");
+}
+
+fn repository_json(
+    name: &str,
+    branch: Option<&str>,
+    detached: bool,
+    head: Option<&str>,
+    state: &str,
+) -> Value {
+    json!({
+        "working_dir": "/work",
+        "root": format!("/work/{name}"),
+        "name": name,
+        "branch": branch,
+        "detached": detached,
+        "head": head,
+        "file_status": {
+            "state": state,
+            "staged": state == "staged" || state == "staged_modified",
+            "unstaged": state == "modified" || state == "staged_modified",
+            "index": match state {
+                "staged" | "staged_modified" => json!("M"),
+                _ => Value::Null,
+            },
+            "worktree": match state {
+                "modified" | "staged_modified" => json!("M"),
+                _ => Value::Null,
+            },
+        },
+    })
+}
+
+#[test]
+fn repository_file_states_round_trip_recording_names_and_labels() {
+    let states = [
+        (RepositoryFileState::Clean, "clean", "Clean"),
+        (RepositoryFileState::Modified, "modified", "Modified"),
+        (RepositoryFileState::Staged, "staged", "Staged"),
+        (
+            RepositoryFileState::StagedModified,
+            "staged_modified",
+            "Staged+Modified",
+        ),
+        (RepositoryFileState::Untracked, "untracked", "Untracked"),
+        (RepositoryFileState::Ignored, "ignored", "Ignored"),
+        (
+            RepositoryFileState::Unavailable,
+            "unavailable",
+            "Status unavailable",
+        ),
+    ];
+    for (state, name, label) in states {
+        assert_eq!(state.as_str(), name);
+        assert_eq!(RepositoryFileState::from_recording(name), Some(state));
+        assert_eq!(state.label(), label);
+    }
+    assert_eq!(RepositoryFileState::from_recording("unknown"), None);
+}
+
+#[test]
+fn gev_repository_metadata_updates_clearing_and_activity_isolation() {
+    let legacy = load("gev", "gev/direct/events.jsonl");
+    assert_eq!(legacy.metadata.repository, SessionRepository::Unavailable);
+    assert!(!legacy.metadata.repository.is_available());
+    assert_eq!(legacy.metadata.repository.repository(), None);
+
+    let mut reader =
+        Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
+    send(
+        &mut reader,
+        metadata_row("session_start", "native-repo", json!({"repository": null})),
+    );
+    assert_eq!(
+        reader.snapshot().metadata.repository,
+        SessionRepository::Cleared
+    );
+    assert!(!reader.snapshot().metadata.repository.is_available());
+
+    let head = "1111111111111111111111111111111111111111";
+    let first = repository_json("repo-one", Some("main"), false, Some(head), "clean");
+    send(
+        &mut reader,
+        metadata_row(
+            "repository_update",
+            "native-repo",
+            json!({"repository": first}),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    let present = snapshot
+        .metadata
+        .repository
+        .repository()
+        .expect("repository metadata");
+    assert!(snapshot.metadata.repository.is_available());
+    assert_eq!(present.working_dir.as_deref(), Some("/work"));
+    assert_eq!(present.root, "/work/repo-one");
+    assert_eq!(present.name, "repo-one");
+    assert_eq!(present.branch.as_deref(), Some("main"));
+    assert!(!present.detached);
+    assert_eq!(present.head.as_deref(), Some(head));
+    assert_eq!(present.short_head().as_deref(), Some("1111111"));
+    assert_eq!(present.branch_label(), "main");
+    assert_eq!(present.file_status.state, RepositoryFileState::Clean);
+    assert!(!present.file_status.staged && !present.file_status.unstaged);
+    assert_eq!(present.file_status.index, None);
+    assert_eq!(present.file_status.worktree, None);
+    assert_eq!(present.file_status.state.label(), "Clean");
+
+    send(
+        &mut reader,
+        metadata_row("turn_start", "native-repo", json!({"turn_id": 1})),
+    );
+    send(
+        &mut reader,
+        metadata_row(
+            "request_start",
+            "native-repo",
+            json!({"request_id": 1, "turn_id": 1, "payload": "payloads/missing.json"}),
+        ),
+    );
+    let before = reader.snapshot();
+    assert_eq!(before.activities.len(), 1);
+    assert_eq!(before.execution().filter(|a| a.round.is_some()).count(), 1);
+    assert_eq!(before.context(1).unwrap().inputs.len(), 1);
+    assert_eq!(before.records.len(), 1, "only session_start is a record");
+    let activity_id = before.activities[0].id.clone();
+
+    let modified = repository_json("repo-two", Some("feature"), false, Some(head), "modified");
+    send(
+        &mut reader,
+        metadata_row(
+            "repository_update",
+            "native-repo",
+            json!({"repository": modified}),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    let present = snapshot.metadata.repository.repository().unwrap();
+    assert_eq!(present.name, "repo-two");
+    assert_eq!(present.branch_label(), "feature");
+    assert_eq!(present.file_status.state, RepositoryFileState::Modified);
+    assert_eq!(present.file_status.index, None);
+    assert_eq!(present.file_status.worktree, Some('M'));
+    assert_eq!(snapshot.metadata.title, SessionTitle::Unavailable);
+
+    send(
+        &mut reader,
+        metadata_row(
+            "metadata_update",
+            "native-repo",
+            json!({"title": "Title stays"}),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    assert_eq!(
+        snapshot.metadata.title,
+        SessionTitle::Established("Title stays".into())
+    );
+    assert_eq!(
+        snapshot.metadata.repository.repository().unwrap().name,
+        "repo-two",
+        "title updates leave repository metadata untouched"
+    );
+
+    send(
+        &mut reader,
+        metadata_row(
+            "repository_update",
+            "native-repo",
+            json!({"repository": null}),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    assert_eq!(
+        snapshot.metadata.repository,
+        SessionRepository::Cleared,
+        "explicit null clears repository metadata"
+    );
+    assert_eq!(
+        snapshot.metadata.title,
+        SessionTitle::Established("Title stays".into())
+    );
+    assert!(!snapshot.metadata.repository.is_available());
+
+    send(
+        &mut reader,
+        metadata_row(
+            "repository_update",
+            "native-repo",
+            json!({"repository": repository_json("repo-detached", None, true, None, "unavailable")}),
+        ),
+    );
+    send(
+        &mut reader,
+        metadata_row("metadata_update", "native-repo", json!({"title": null})),
+    );
+    let after = reader.snapshot();
+    let present = after.metadata.repository.repository().unwrap();
+    assert_eq!(present.name, "repo-detached");
+    assert_eq!(present.branch_label(), "detached");
+    assert_eq!(present.short_head(), None);
+    assert_eq!(present.file_status.state, RepositoryFileState::Unavailable);
+    assert_eq!(present.file_status.state.label(), "Status unavailable");
+    assert_eq!(after.metadata.title, SessionTitle::Cleared);
+    assert_eq!(after.activities.len(), 1);
+    assert_eq!(after.execution().filter(|a| a.round.is_some()).count(), 1);
+    assert_eq!(after.activities[0].id, activity_id);
+    assert_eq!(after.records.len(), 1);
+    assert_eq!(after.turns.len(), 1);
+    assert_eq!(after.context(1).unwrap().inputs.len(), 1);
+    assert!(after.diagnostics.is_empty());
+    assert_eq!(after.session_id.as_deref(), Some("native-repo"));
+}
+
+#[test]
+fn gev_session_start_repository_and_foreign_metadata_rejection() {
+    let mut reader =
+        Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
+    send(
+        &mut reader,
+        metadata_row(
+            "session_start",
+            "native-start",
+            json!({
+                "title": "Started",
+                "repository": repository_json(
+                    "repo-start",
+                    Some("main"),
+                    false,
+                    Some("2222222222222222222222222222222222222222"),
+                    "staged_modified",
+                ),
+            }),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    assert_eq!(
+        snapshot.metadata.title,
+        SessionTitle::Established("Started".into())
+    );
+    let present = snapshot.metadata.repository.repository().unwrap();
+    assert_eq!(present.name, "repo-start");
+    assert_eq!(
+        present.file_status.state,
+        RepositoryFileState::StagedModified
+    );
+    assert!(present.file_status.staged && present.file_status.unstaged);
+    assert_eq!(present.file_status.index, Some('M'));
+    assert_eq!(present.file_status.worktree, Some('M'));
+    assert_eq!(present.file_status.state.label(), "Staged+Modified");
+
+    send(
+        &mut reader,
+        metadata_row(
+            "repository_update",
+            "foreign-session",
+            json!({"repository": repository_json("foreign", Some("dev"), false, None, "modified")}),
+        ),
+    );
+    send(
+        &mut reader,
+        metadata_row(
+            "metadata_update",
+            "foreign-session",
+            json!({"title": "Foreign"}),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    assert_eq!(
+        snapshot.metadata.repository.repository().unwrap().name,
+        "repo-start",
+        "foreign repository metadata must not change this session"
+    );
+    assert_eq!(
+        snapshot.metadata.title,
+        SessionTitle::Established("Started".into())
+    );
+    assert_eq!(snapshot.session_id.as_deref(), Some("native-start"));
+    assert_eq!(
+        snapshot.diagnostics,
+        [(2, "foreign session".into()), (3, "foreign session".into())]
+    );
+}
+
+#[test]
+fn gev_repository_incremental_ingestion_matches_offline_import() {
+    let first = repository_json(
+        "repo-a",
+        Some("main"),
+        false,
+        Some("3333333333333333333333333333333333333333"),
+        "clean",
+    );
+    let second = repository_json(
+        "repo-b",
+        Some("dev"),
+        false,
+        Some("4444444444444444444444444444444444444444"),
+        "staged",
+    );
+    let third = repository_json(
+        "repo-c",
+        None,
+        true,
+        Some("5555555555555555555555555555555555555555"),
+        "ignored",
+    );
+    let rows = [
+        metadata_row(
+            "session_start",
+            "native-repo",
+            json!({"title": null, "repository": first}),
+        ),
+        metadata_row(
+            "repository_update",
+            "native-repo",
+            json!({"repository": second}),
+        ),
+        metadata_row("turn_start", "native-repo", json!({"turn_id": 1})),
+        metadata_row(
+            "metadata_update",
+            "native-repo",
+            json!({"title": "After repo"}),
+        ),
+        metadata_row(
+            "repository_update",
+            "native-repo",
+            json!({"repository": null}),
+        ),
+        metadata_row(
+            "repository_update",
+            "native-repo",
+            json!({"repository": third}),
+        ),
+        metadata_row("session_end", "native-repo", json!({})),
+    ];
+    let text: String = rows
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<Vec<_>>()
+        .join("");
+    let dir = std::env::temp_dir().join(format!(
+        "gevh-repository-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("events.jsonl");
+    std::fs::write(&path, &text).unwrap();
+
+    let offline = import("gev", &path).unwrap();
+    let mut incremental = Ingestor::new("gev", &path).unwrap();
+    let mut seen = Vec::new();
+    for line in text.split_inclusive('\n') {
+        incremental.push(line.as_bytes());
+        seen.push(incremental.snapshot().metadata.repository.clone());
+    }
+    let expected_names = [
+        Some("repo-a"),
+        Some("repo-b"),
+        Some("repo-b"),
+        Some("repo-b"),
+        None,
+        Some("repo-c"),
+        Some("repo-c"),
+    ];
+    assert_eq!(
+        seen.iter()
+            .map(|repository| repository.repository().map(|r| r.name.as_str()))
+            .collect::<Vec<_>>(),
+        expected_names
+    );
+    assert_eq!(seen[4], SessionRepository::Cleared);
+    let incremental = incremental.finish();
+    assert_eq!(incremental.metadata, offline.metadata);
+    assert_eq!(
+        serde_json::to_value(&incremental).unwrap(),
+        serde_json::to_value(&offline).unwrap()
+    );
+    let present = offline.metadata.repository.repository().unwrap();
+    assert_eq!(present.name, "repo-c");
+    assert_eq!(present.branch_label(), "detached");
+    assert_eq!(present.file_status.state, RepositoryFileState::Ignored);
+    assert_eq!(
+        offline.metadata.title,
+        SessionTitle::Established("After repo".into())
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

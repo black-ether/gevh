@@ -557,11 +557,12 @@ impl App {
             None => (Size::default(), Size::default()),
         };
         format!(
-            "top={}\nbottom={}\ntimeline={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
+            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
-            self.theme.label(), self.brick_weight.label(), colors.background.label(),
-            colors.input.label(), colors.output.label(), colors.request.label(),
-            colors.answer.label(), colors.selection.label(), execution.label(), context.label(), colors.profile, colors.thresholds.0,
+            self.show_repository_bar, self.theme.label(), self.brick_weight.label(),
+            colors.background.label(), colors.input.label(), colors.output.label(),
+            colors.request.label(), colors.answer.label(), colors.selection.label(),
+            execution.label(), context.label(), colors.profile, colors.thresholds.0,
         )
     }
 
@@ -611,6 +612,10 @@ impl App {
                 }
                 "hints" => {
                     self.show_shortcut_hints = value.parse().unwrap_or(self.show_shortcut_hints);
+                    continue;
+                }
+                "repository" => {
+                    self.show_repository_bar = value.parse().unwrap_or(self.show_repository_bar);
                     continue;
                 }
                 "theme" => {

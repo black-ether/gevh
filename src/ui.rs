@@ -47,6 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     let timeline = app.playback().is_some() && app.show_timeline;
+    let repository = app.repo_bar_shown();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -54,6 +55,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Constraint::Min(6), // the BSP tree: wall pane + whatever was split off it
             Constraint::Length(u16::from(app.show_shortcut_hints)),
             Constraint::Length(u16::from(timeline)),
+            Constraint::Length(u16::from(repository)),
             Constraint::Length(u16::from(app.show_bottom_bar)),
         ])
         .split(area);
@@ -117,8 +119,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_timeline(frame, app, chunks[3], &mut hits);
         app.playback_frame = app.playback().and_then(|p| p.frame_deadline());
     }
+    if repository {
+        draw_repository_bar(frame, app, chunks[4]);
+    }
     if app.show_bottom_bar {
-        draw_bottom_bar(frame, app, chunks[4], &mut hits);
+        draw_bottom_bar(frame, app, chunks[5], &mut hits);
     }
     if app.settings_open {
         draw_settings(frame, app);
@@ -535,7 +540,8 @@ fn draw_settings(frame: &mut Frame, app: &App) {
     let width = screen.width.min(66);
     let height = screen.height.min(match app.settings_page {
         SettingsPage::Shortcuts => 20,
-        SettingsPage::Display | SettingsPage::Theme => 8,
+        SettingsPage::Display => 9,
+        SettingsPage::Theme => 8,
         SettingsPage::Session => 15,
     });
     let area = Rect::new(
@@ -553,6 +559,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
                 ("2 Bottom bar", app.show_bottom_bar),
                 ("3 Shortcut hint bar", app.show_shortcut_hints),
                 ("4 Playback timeline", app.show_timeline),
+                ("5 Repository bar", app.show_repository_bar),
             ]
             .into_iter()
             .map(|(label, shown)| {
@@ -2786,6 +2793,38 @@ fn draw_timeline(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     );
 }
 
+fn draw_repository_bar(f: &mut Frame, app: &App, area: Rect) {
+    let Some(repository) = app.inspected_repository() else {
+        return;
+    };
+    let palette = app.theme.palette();
+    let text = repository_bar_text(&repository, usize::from(area.width));
+    f.render_widget(
+        Paragraph::new(text).style(Style::new().fg(palette.muted)),
+        area,
+    );
+}
+
+/// Compact recorded repository row: `name · branch · short-head · status`.
+/// The values are the recorded snapshot only and never imply the repository's
+/// current on-disk state; narrow widths truncate the presentation only.
+fn repository_bar_text(repository: &crate::session::Repository, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let head = repository
+        .short_head()
+        .unwrap_or_else(|| "no commit".to_owned());
+    let full = [
+        repository.name.as_str(),
+        repository.branch_label(),
+        head.as_str(),
+        repository.file_status.state.label(),
+    ]
+    .join(" · ");
+    trunc(&full, width)
+}
+
 fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     use crate::app::BottomField;
     let palette = app.theme.palette();
@@ -2806,21 +2845,8 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         f.render_widget(Paragraph::new(message), area);
         return;
     }
-    let focus = app.win.layout.focus();
-    let focus_tab = match app.kind_in(focus) {
-        crate::app::pane::Kind::SessionTab(tab) => Some(tab),
-        _ => None,
-    };
-    let focused_view = app
-        .view_id(focus, focus_tab)
-        .or_else(|| app.focused_session_view());
-    let focused_record = match focused_view {
-        Some(view) => app.view_record(view),
-        None => app
-            .ws
-            .default_session_id()
-            .and_then(|session| app.ws.get(session)),
-    };
+    let focused_view = app.inspected_view();
+    let focused_record = app.inspected_record();
     let position = if let Some(record) = focused_record {
         if let Some(live) = record.live() {
             Some(format!(

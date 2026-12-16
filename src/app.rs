@@ -17,6 +17,7 @@ use ratatui::layout::Rect;
 use crate::data::{self, Event, Question, QuestionSource, Status};
 use crate::layout::{Flow, Size};
 use crate::session::playback::{Playback, PlaybackAction};
+use crate::session::Repository;
 use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
@@ -104,7 +105,7 @@ impl std::fmt::Display for ShellId {
 /// ai.outer_rect: the draw pass is the only source of truth for where things are.
 #[derive(Default, Clone)]
 pub struct HitRects {
-    pub(crate) tree: Option<(Rect, [bool; 4])>,
+    pub(crate) tree: Option<(Rect, [bool; 5])>,
     pub(crate) bodies: Vec<(crate::bsp::PaneId, pane::Kind, Rect)>,
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
     pub(crate) timeline_toggle: Option<Rect>,
@@ -272,6 +273,7 @@ pub struct App {
     pub show_top_bar: bool,
     pub show_timeline: bool,
     pub show_bottom_bar: bool,
+    pub show_repository_bar: bool,
     pub show_shortcut_hints: bool,
     pub shortcuts: crate::shortcuts::Shortcuts,
     pub system_metrics: crate::metrics::Metrics,
@@ -700,6 +702,7 @@ impl App {
             brick_weight: crate::appearance::BrickWeight::default(),
             show_top_bar: true,
             show_bottom_bar: true,
+            show_repository_bar: true,
             show_timeline: true,
             show_shortcut_hints: true,
             shortcuts: crate::shortcuts::Shortcuts::new(),
@@ -1655,11 +1658,52 @@ impl App {
         }
     }
 
-    pub(crate) fn chrome(&self) -> [bool; 4] {
+    /// The Session view the focused pane is inspecting: the active Session tab
+    /// when one is shown, else that pane's default Session tab, else the
+    /// focused Session view resolved through the window.
+    pub(crate) fn inspected_view(&self) -> Option<SessionViewId> {
+        let focus = self.win.layout.focus();
+        let focus_tab = match self.kind_in(focus) {
+            pane::Kind::SessionTab(tab) => Some(tab),
+            _ => None,
+        };
+        self.view_id(focus, focus_tab)
+            .or_else(|| self.focused_session_view())
+    }
+
+    /// The record the focused pane's inspected Session view displays, falling
+    /// back to the workspace's default inspection target when no Session view
+    /// resolves.
+    pub(crate) fn inspected_record(&self) -> Option<&SessionRecord> {
+        match self.inspected_view() {
+            Some(view) => self.view_record(view),
+            None => self
+                .ws
+                .default_session_id()
+                .and_then(|session| self.ws.get(session)),
+        }
+    }
+
+    /// The recorded repository metadata for the inspected Session view, when
+    /// available. Presentation only; the full metadata stays on the snapshot.
+    pub(crate) fn inspected_repository(&self) -> Option<Repository> {
+        self.inspected_record()
+            .map(SessionRecord::repository)
+            .and_then(|repository| repository.repository().cloned())
+    }
+
+    /// Whether the repository row occupies its line: the Show/Hide preference
+    /// is on and the inspected view carries available repository metadata.
+    pub(crate) fn repo_bar_shown(&self) -> bool {
+        self.show_repository_bar && self.inspected_repository().is_some()
+    }
+
+    pub(crate) fn chrome(&self) -> [bool; 5] {
         [
             self.show_top_bar,
             self.show_shortcut_hints,
             self.playback().is_some() && self.show_timeline,
+            self.repo_bar_shown(),
             self.show_bottom_bar,
         ]
     }
@@ -1787,6 +1831,8 @@ mod nav_tests;
 mod playback_tests;
 #[cfg(test)]
 mod question_tests;
+#[cfg(test)]
+mod repository_metadata_tests;
 #[cfg(test)]
 mod retention_tests;
 #[cfg(test)]

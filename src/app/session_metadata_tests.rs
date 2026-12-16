@@ -202,14 +202,14 @@ fn concurrent_sessions_keep_independent_titles_and_status_follows_the_session_vi
 
     app.win.layout.set_focus(left);
     let alpha_row = bottom_row(&mut app, 120, 24);
-    assert!(alpha_row.contains("aaaa1111…"), "{alpha_row}");
+    assert!(alpha_row.contains("…22223333"), "{alpha_row}");
     assert!(alpha_row.contains("Alpha"), "{alpha_row}");
     assert!(!alpha_row.contains("Beta"), "{alpha_row}");
     assert!(!alpha_row.contains("Gamma"), "{alpha_row}");
 
     app.win.layout.set_focus(right);
     let beta_row = bottom_row(&mut app, 120, 24);
-    assert!(beta_row.contains("bbbb3333…"), "{beta_row}");
+    assert!(beta_row.contains("…44445555"), "{beta_row}");
     assert!(beta_row.contains("Beta"), "{beta_row}");
     assert!(!beta_row.contains("Alpha"), "{beta_row}");
     assert!(!beta_row.contains("Gamma"), "{beta_row}");
@@ -238,7 +238,7 @@ fn switching_session_tabs_in_one_pane_changes_status_metadata() {
         .expect("a second Session tab owns a new view");
     assert!(app.bind_session_view(beta_view, beta));
     let beta_row = bottom_row(&mut app, 120, 24);
-    assert!(beta_row.contains("bbbb3333…"), "{beta_row}");
+    assert!(beta_row.contains("…44445555"), "{beta_row}");
     assert!(beta_row.contains("Beta"), "{beta_row}");
     assert!(!beta_row.contains("Alpha"), "{beta_row}");
 
@@ -253,7 +253,7 @@ fn switching_session_tabs_in_one_pane_changes_status_metadata() {
         .expect("the pane keeps its first Session tab");
     assert!(app.activate_tab(pane, first_tab));
     let alpha_row = bottom_row(&mut app, 120, 24);
-    assert!(alpha_row.contains("aaaa1111…"), "{alpha_row}");
+    assert!(alpha_row.contains("…22223333"), "{alpha_row}");
     assert!(alpha_row.contains("Alpha"), "{alpha_row}");
     assert!(!alpha_row.contains("Beta"), "{alpha_row}");
     assert_eq!(app.view_session(beta_view), beta);
@@ -274,7 +274,7 @@ fn live_session_status_shows_metadata_and_neutral_missing_title() {
     let view = app.view().id();
     assert!(app.bind_session_view(view, live));
     let row = bottom_row(&mut app, 160, 24);
-    assert!(row.contains("live-123…"), "{row}");
+    assert!(row.contains("…34567890"), "{row}");
     assert!(row.contains(" · Live talk"), "{row}");
 
     let cleared = app.ws.insert_synthetic(live_source(
@@ -284,7 +284,7 @@ fn live_session_status_shows_metadata_and_neutral_missing_title() {
     ));
     assert!(app.bind_session_view(view, cleared));
     let row = bottom_row(&mut app, 160, 24);
-    assert!(row.contains("cleared-…"), "{row}");
+    assert!(row.contains("…12345678"), "{row}");
     assert!(row.contains(" · Untitled"), "{row}");
     assert!(!row.contains("null"), "{row}");
 }
@@ -350,7 +350,7 @@ fn native_id_abbreviation_and_narrow_width_status_rendering() {
         let row = bottom_row(&mut app, width, 24);
         assert_eq!(row.chars().count(), usize::from(width), "{width}: {row}");
         if width >= 100 {
-            assert!(row.contains("01234567…"), "{width}: {row}");
+            assert!(row.contains("…89abcdef"), "{width}: {row}");
             assert!(row.contains("A very"), "{width}: {row}");
             assert!(!row.contains(&full_id), "{width}: {row}");
         }

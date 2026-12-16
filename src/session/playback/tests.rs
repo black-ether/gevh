@@ -455,3 +455,96 @@ fn playback_and_seeking_follow_title_establishment_clear_and_regeneration() {
     );
     assert!(p.open().is_none());
 }
+
+#[test]
+fn playback_and_seeking_follow_repository_changes() {
+    use crate::session::{RepositoryFileState, SessionRepository};
+    let repository = |name: &str,
+                      branch: Option<&str>,
+                      detached: bool,
+                      head: Option<&str>,
+                      state: &str| {
+        serde_json::json!({
+            "working_dir": "/work",
+            "root": format!("/work/{name}"),
+            "name": name,
+            "branch": branch,
+            "detached": detached,
+            "head": head,
+            "file_status": {
+                "state": state,
+                "staged": false,
+                "unstaged": state == "modified",
+                "index": null,
+                "worktree": if state == "modified" { serde_json::json!("M") } else { serde_json::Value::Null },
+            },
+        })
+    };
+    let rows = [
+        serde_json::json!({"kind":"session_start","session_id":"repo-play","ts":"2026-12-17T00:00:00.000Z","repository":repository("alpha", Some("main"), false, Some("aaaa111111111111111111111111111111111111"), "clean")}),
+        serde_json::json!({"kind":"turn_start","session_id":"repo-play","ts":"2026-12-17T00:00:01.000Z","turn_id":1}),
+        serde_json::json!({"kind":"repository_update","session_id":"repo-play","ts":"2026-12-17T00:00:02.000Z","repository":repository("beta", Some("dev"), false, Some("bbbb222222222222222222222222222222222222"), "modified")}),
+        serde_json::json!({"kind":"repository_update","session_id":"repo-play","ts":"2026-12-17T00:00:03.000Z","repository":null}),
+        serde_json::json!({"kind":"repository_update","session_id":"repo-play","ts":"2026-12-17T00:00:04.000Z","repository":repository("gamma", None, true, Some("cccc333333333333333333333333333333333333"), "staged_modified")}),
+        serde_json::json!({"kind":"session_end","session_id":"repo-play","ts":"2026-12-17T00:00:05.000Z"}),
+    ];
+    let bytes: Vec<u8> = rows
+        .iter()
+        .flat_map(|row| format!("{row}\n").into_bytes())
+        .collect();
+    let reader = Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
+    let (mut p, session) = Playback::prepare("gev", reader, bytes);
+    let present = session.metadata.repository.repository().unwrap();
+    assert_eq!(present.name, "gamma");
+    assert_eq!(
+        present.file_status.state,
+        RepositoryFileState::StagedModified
+    );
+    let mut s = None;
+
+    fn check(p: &Playback, name: &str, state: RepositoryFileState) {
+        let open = p.open().expect("the replayed prefix is open");
+        assert_eq!(open.session_id.as_deref(), Some("repo-play"));
+        let repository = open.metadata.repository.repository().unwrap();
+        assert_eq!(repository.name, name);
+        assert_eq!(repository.file_status.state, state);
+    }
+    p.seek(Duration::ZERO, &mut s);
+    check(&p, "alpha", RepositoryFileState::Clean);
+    p.seek(Duration::from_millis(1500), &mut s);
+    check(&p, "alpha", RepositoryFileState::Clean);
+    p.seek(Duration::from_millis(2500), &mut s);
+    check(&p, "beta", RepositoryFileState::Modified);
+    p.seek(Duration::from_millis(3000), &mut s);
+    assert_eq!(
+        p.open().unwrap().metadata.repository,
+        SessionRepository::Cleared
+    );
+    p.seek(Duration::from_millis(4500), &mut s);
+    check(&p, "gamma", RepositoryFileState::StagedModified);
+    assert_eq!(
+        p.open()
+            .unwrap()
+            .metadata
+            .repository
+            .repository()
+            .unwrap()
+            .branch_label(),
+        "detached"
+    );
+    // Seeking backwards rebuilds the prefix, so earlier repository metadata is
+    // authoritative again; seeking forward reaches each later boundary in turn.
+    p.seek(Duration::from_millis(1500), &mut s);
+    check(&p, "alpha", RepositoryFileState::Clean);
+    p.seek(Duration::from_millis(2500), &mut s);
+    check(&p, "beta", RepositoryFileState::Modified);
+    assert!(s.is_none());
+    p.seek(Duration::from_millis(5000), &mut s);
+    assert!(s.is_some());
+    let finalized = s.as_ref().unwrap();
+    assert_eq!(
+        finalized.metadata.repository.repository().unwrap().name,
+        "gamma"
+    );
+    assert!(p.open().is_none());
+}

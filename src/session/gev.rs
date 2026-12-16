@@ -51,6 +51,64 @@ fn title_metadata(value: &Value) -> Option<SessionTitle> {
     }
 }
 
+fn non_empty(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn porcelain_char(value: Option<&Value>) -> Option<char> {
+    let text = value?.as_str()?;
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
+}
+
+fn file_status(value: Option<&Value>) -> RepositoryFileStatus {
+    let Some(object) = value.and_then(Value::as_object) else {
+        return RepositoryFileStatus::default();
+    };
+    let state = object
+        .get("state")
+        .and_then(Value::as_str)
+        .and_then(RepositoryFileState::from_recording)
+        .unwrap_or_default();
+    let flag = |key| object.get(key).and_then(Value::as_bool).unwrap_or(false);
+    RepositoryFileStatus {
+        state,
+        staged: flag("staged"),
+        unstaged: flag("unstaged"),
+        index: porcelain_char(object.get("index")),
+        worktree: porcelain_char(object.get("worktree")),
+    }
+}
+
+/// Decode one recorded repository value. `null` is explicit unavailability or
+/// leaving a repository; an object must carry the required root and name.
+fn repository_metadata(value: &Value) -> Option<SessionRepository> {
+    match value {
+        Value::Null => Some(SessionRepository::Cleared),
+        Value::Object(object) => {
+            let root = non_empty(object.get("root"))?;
+            let name = non_empty(object.get("name"))?;
+            Some(SessionRepository::Present(Repository {
+                working_dir: non_empty(object.get("working_dir")),
+                root,
+                name,
+                branch: non_empty(object.get("branch")),
+                detached: object
+                    .get("detached")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                head: non_empty(object.get("head")),
+                file_status: file_status(object.get("file_status")),
+            }))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value) {
     let event = p["kind"].as_str().unwrap_or_default();
     if let Some(session) = id(&p["session_id"]) {
@@ -67,6 +125,9 @@ pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value)
             if let Some(title) = p.get("title").and_then(title_metadata) {
                 s.metadata.title = title;
             }
+            if let Some(repository) = p.get("repository").and_then(repository_metadata) {
+                s.metadata.repository = repository;
+            }
             s.records.push(obs);
         }
         "metadata_update" => {
@@ -74,6 +135,14 @@ pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value)
             // never contributes an observation, brick, context entry or round.
             if let Some(title) = p.get("title").and_then(title_metadata) {
                 s.metadata.title = title;
+            }
+        }
+        "repository_update" => {
+            // Repository metadata is not activity either: it only updates the
+            // shared metadata and never contributes an observation, brick,
+            // context entry or model round.
+            if let Some(repository) = p.get("repository").and_then(repository_metadata) {
+                s.metadata.repository = repository;
             }
         }
         "session_end" => s.records.push(obs),

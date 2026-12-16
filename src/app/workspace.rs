@@ -35,7 +35,7 @@ use crate::pty::PtyTab;
 use crate::session::live::{Reader, Update};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Session as Snapshot;
-use crate::session::{gev, SessionTitle};
+use crate::session::{gev, SessionRepository, SessionTitle};
 
 /// Identifies one session for the lifetime of the workspace.
 ///
@@ -123,6 +123,8 @@ pub(crate) struct SessionSummary {
     pub(crate) native_id: Option<String>,
     pub(crate) harness: String,
     pub(crate) title: SessionTitle,
+    /// Recorded repository metadata, including its availability state.
+    pub(crate) repository: SessionRepository,
     pub(crate) lifecycle: &'static str,
     pub(crate) recording: Option<PathBuf>,
     pub(crate) demo: bool,
@@ -589,6 +591,7 @@ impl Workspace {
                 native_id: record.native_id(),
                 harness: record.harness(),
                 title: record.title(),
+                repository: record.repository(),
                 lifecycle: record.lifecycle_status(),
                 recording: record.recording_path().map(Path::to_path_buf),
                 demo: record.is_demo(),
@@ -1183,6 +1186,16 @@ impl SessionRecord {
         self.snapshot()
             .map_or(SessionTitle::Unavailable, |snapshot| {
                 snapshot.metadata.title.clone()
+            })
+    }
+
+    /// The recorded repository metadata and its availability state, or
+    /// `Unavailable` when no recording metadata exists (including the demo
+    /// placeholder).
+    pub(crate) fn repository(&self) -> SessionRepository {
+        self.snapshot()
+            .map_or(SessionRepository::Unavailable, |snapshot| {
+                snapshot.metadata.repository.clone()
             })
     }
 

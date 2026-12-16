@@ -126,22 +126,146 @@ impl SessionTitle {
     }
 }
 
+/// Recorded opened-file Git status state reported by the gev adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum RepositoryFileState {
+    Clean,
+    Modified,
+    Staged,
+    StagedModified,
+    Untracked,
+    Ignored,
+    #[default]
+    Unavailable,
+}
+
+impl RepositoryFileState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Modified => "modified",
+            Self::Staged => "staged",
+            Self::StagedModified => "staged_modified",
+            Self::Untracked => "untracked",
+            Self::Ignored => "ignored",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn from_recording(value: &str) -> Option<Self> {
+        Some(match value {
+            "clean" => Self::Clean,
+            "modified" => Self::Modified,
+            "staged" => Self::Staged,
+            "staged_modified" => Self::StagedModified,
+            "untracked" => Self::Untracked,
+            "ignored" => Self::Ignored,
+            "unavailable" => Self::Unavailable,
+            _ => return None,
+        })
+    }
+
+    /// Compact display label shared with the gev repository bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::Modified => "Modified",
+            Self::Staged => "Staged",
+            Self::StagedModified => "Staged+Modified",
+            Self::Untracked => "Untracked",
+            Self::Ignored => "Ignored",
+            Self::Unavailable => "Status unavailable",
+        }
+    }
+}
+
+/// The recorded opened-file Git status. Values come only from the recording;
+/// gevh never queries Git to reconstruct or refresh them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RepositoryFileStatus {
+    pub state: RepositoryFileState,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub index: Option<char>,
+    pub worktree: Option<char>,
+}
+
+/// Repository facts recorded for a gev session, with full paths and commit id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Repository {
+    pub working_dir: Option<String>,
+    pub root: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub head: Option<String>,
+    pub file_status: RepositoryFileStatus,
+}
+
+impl Repository {
+    /// The first seven characters of the full HEAD commit id, for presentation.
+    pub fn short_head(&self) -> Option<String> {
+        self.head
+            .as_ref()
+            .map(|head| head.chars().take(7).collect())
+    }
+
+    /// The branch name, or the detached/unknown marker from the producer.
+    pub fn branch_label(&self) -> &str {
+        match self.branch.as_deref() {
+            Some(branch) => branch,
+            None if self.detached => "detached",
+            None => "unknown",
+        }
+    }
+}
+
+/// Authoritative repository metadata reported by a recording adapter.
+///
+/// The three states preserve the recording's meaning: a legacy recording that
+/// never wrote repository metadata is [`SessionRepository::Unavailable`], an
+/// explicit `null` (unavailable metadata or leaving a repository) is
+/// [`SessionRepository::Cleared`], and a recorded object is
+/// [`SessionRepository::Present`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum SessionRepository {
+    #[default]
+    Unavailable,
+    Cleared,
+    Present(Repository),
+}
+
+impl SessionRepository {
+    pub fn repository(&self) -> Option<&Repository> {
+        match self {
+            Self::Present(repository) => Some(repository),
+            Self::Unavailable | Self::Cleared => None,
+        }
+    }
+
+    /// Whether an available repository object was recorded.
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Present(_))
+    }
+}
+
 /// Shared session metadata reduced from recording events.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SessionMetadata {
     pub title: SessionTitle,
+    pub repository: SessionRepository,
 }
 
-/// Deterministic native session ID abbreviation: the first eight Unicode
-/// scalar values, followed by `…` when the ID is longer. A pure view of the
-/// complete ID retained in [`Session::session_id`].
+/// Deterministic native session ID abbreviation: the last eight Unicode
+/// scalar values prefixed with `…` when the ID is longer than eight. A pure
+/// view of the complete ID retained in [`Session::session_id`].
 pub fn short_session_id(id: &str) -> String {
-    let mut chars = id.chars();
-    let prefix: String = chars.by_ref().take(8).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
+    let count = id.chars().count();
+    if count <= 8 {
+        id.to_string()
     } else {
-        prefix
+        let tail: String = id.chars().skip(count - 8).collect();
+        format!("…{tail}")
     }
 }
 
