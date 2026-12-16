@@ -11,47 +11,43 @@
 
 ## Documentation
 
-Only update the task record by default. Do not modify other documentation unless explicitly requested by the user. If an existing document needs updating, ask first.
-
+- Update only the task record by default; ask before modifying other documentation unless explicitly requested.
+- `MAP.md` may be consulted for navigation but must not be modified without explicit permission; report material inaccuracies instead.
+- Do not read or modify `PLAN.md` unless explicitly requested.
 
 ## 1. Size the request
 
 - **Small:** Clear, contained, easy to undo. Implement, test, commit and stop. No task file required.
 - **Substantial change:** Several requirements, design decisions or real risk. Follow steps 2–5.
-- **Substantial investigation:** Debugging, audit, review or experiment. Save the original prompt and final report in `tasks/current/YYYY-MM-DD-<slug>.md`. Archive when finished. Do not commit unless asked.
+- **Substantial investigation:** Debugging, audit, review or experiment. Follow steps 2, 4 and 5.
 
 ## 2. Record
 
-Create or continue `tasks/current/<type>-<name>-<MMDD-HHmm>.md`.
-
-Use a short task type (`feat`, `fix`, `debug`, `refactor`, `perf`, `test`, `docs`, `audit`, `evl`, `exp`) and a descriptive name of 2–4 words.
+Create `tasks/current/<type>-<name>-<MMDD-HHmm>.md` with a short type (`feat`, `fix`, `debug`, `refactor`, `perf`, `test`, `docs`, `audit`, `evl`, `exp`) and a 2–4 word name.
 
 Record:
 
 - Agent name.
-- Started and Completed timestamps from the system clock, including UTC offset. Record Completed just before the closing commit or final report.
-- Original prompt and scope-changing follow-ups verbatim, redacting secrets. Never edit earlier prompts.
-- Requirements checklist.
-
-Use a concise requirements checklist. Plan or log major implementation steps only when needed for coordination, checkpointing or incremental commits. Do not repeat information already recorded elsewhere in the task file.
+- Started and Completed from the system clock, including UTC offset; record Completed just before the closing commit or final report.
+- Original prompt and scope-changing follow-ups verbatim, redacting secrets; never edit earlier prompts.
+- Requirements checklist, kept concise. Investigations need only the prompt, timestamps and report.
+- Plan or log major implementation steps only when needed for coordination, checkpointing or incremental commits.
 
 ## 3. Commit
 
-Commit without asking. After each major functional edit passes local tests, commit it with the task file using the wording of its plan step or log entry. Update the wording if the implementation differs.
+Commit without asking, except investigations, which are not committed unless requested. After each major functional edit passes local tests, commit it with the task record using the wording of its plan step, log entry or checklist item; update the wording if the implementation differs.
 
 If local verification cannot cover the risk, use CI on a work branch when pushing is authorized. Do not wait or poll. Report the commit and run link as CI pending. Do not merge until it passes.
 
 ## 4. Verify and close
 
-Tick requirements only when implemented and verified. Record shared implementation and verification evidence once, preferably in the final report. Add requirement-specific evidence only when necessary.
-
-Leave unverified requirements unticked and explain why.
-
-Archive finished task records before the closing commit or final report. Keep unfinished records in tasks/current/.
+- Tick requirements only when implemented and verified; leave unverified requirements unticked and explain why.
+- Record implementation locations and verification results once, preferably in the report; separate Where/Evidence entries for every checklist item are not required.
+- Archive finished tasks, including investigations, under `tasks/archive/` before the closing commit or final report.
 
 ## 5. Report
 
-Put a concise report at the top of the task file and reuse it as the final reply. Do not repeat the checklist.
+One concise current report per task file, at the top and reused as the final reply:
 
 - Outcome: done, partly done or not done.
 - What changed:
@@ -59,6 +55,4 @@ Put a concise report at the top of the task file and reuse it as the final reply
 - Verification:
 - Left over: failures, unverified work and decisions.
 
-Include binary size before and after only for a new dependency or large feature. Measure release builds using the same command and platform, with the baseline taken before editing.
-
-Omit inapplicable fields.
+Include binary size before and after only for a new dependency or large feature; measure release builds with the same command and platform, taking the baseline before editing. Omit inapplicable fields entirely.
