@@ -1,0 +1,618 @@
+//! Presentation-independent formatting of semantic content.
+//!
+//! This layer interprets one [`SemanticActivity`] into neutral blocks shared by
+//! the terminal Detail renderer and the Markdown serializer. It never reads
+//! rendered cells, viewport state or raw native records.
+
+use super::semantic::{
+    self, Command, Content, Data, Generic, Message, Model, Operation, Part, Role, SemanticActivity,
+    Tool,
+};
+use super::Session;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevealUnit {
+    Text,
+    Output,
+    Lines,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RevealSpec {
+    pub record: usize,
+    pub unit: RevealUnit,
+}
+
+pub(crate) enum BlockKind {
+    Section(String),
+    Metrics(String),
+    Field {
+        key: String,
+        value: String,
+        code: Option<&'static str>,
+    },
+    Text(String),
+    Message {
+        role: Role,
+        parts: Vec<String>,
+    },
+    Command {
+        language: &'static str,
+        script: String,
+    },
+    Code {
+        language: &'static str,
+        text: String,
+    },
+    Diff(String),
+}
+
+pub(crate) struct Block {
+    pub kind: BlockKind,
+    pub reveal: Option<RevealSpec>,
+}
+
+pub(crate) struct Document {
+    pub blocks: Vec<Block>,
+}
+
+impl Document {
+    fn new() -> Self {
+        Self { blocks: Vec::new() }
+    }
+
+    fn push(&mut self, kind: BlockKind, reveal: Option<RevealSpec>) {
+        self.blocks.push(Block { kind, reveal });
+    }
+}
+
+/// Format the human-readable content of one semantic activity.
+pub(crate) fn content(session: &Session, view: &SemanticActivity<'_>) -> Document {
+    let record = session
+        .resolve(view.id)
+        .and_then(|activity| activity.records.last())
+        .map_or(0, |record| record.line);
+    let mut document = Document::new();
+    match &view.content {
+        Content::Message(message) => {
+            let reveal = matches!(
+                message.role,
+                Role::Commentary | Role::FinalAnswer | Role::Assistant
+            )
+            .then_some(RevealSpec {
+                record: message.body.line,
+                unit: RevealUnit::Text,
+            });
+            document.message(message, reveal);
+        }
+        Content::Model(model) => document.model(session, view.id, model),
+        Content::Tool(tool) => document.tool(tool),
+        Content::Shell(shell) => document.shell(shell, record),
+        Content::Files(files) => document.files(files, record),
+        Content::Generic(generic) => document.generic(generic),
+    }
+    if document.blocks.is_empty() {
+        document.push(BlockKind::Text("No content recorded".into()), None);
+    }
+    document
+}
+
+impl Document {
+    fn section(&mut self, title: &str, reveal: Option<RevealSpec>) {
+        self.push(BlockKind::Section(title.to_owned()), reveal);
+    }
+
+    fn metrics(&mut self, text: String, reveal: Option<RevealSpec>) {
+        self.push(BlockKind::Metrics(text), reveal);
+    }
+
+    fn field(&mut self, key: &str, value: &str, reveal: Option<RevealSpec>) {
+        self.push(
+            BlockKind::Field {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                code: None,
+            },
+            reveal,
+        );
+    }
+
+    fn code_field(
+        &mut self,
+        key: &str,
+        value: &str,
+        language: &'static str,
+        reveal: Option<RevealSpec>,
+    ) {
+        self.push(
+            BlockKind::Field {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                code: Some(language),
+            },
+            reveal,
+        );
+    }
+
+    fn text(&mut self, text: &str, reveal: Option<RevealSpec>) {
+        self.push(BlockKind::Text(text.to_owned()), reveal);
+    }
+
+    fn output_text(&mut self, text: &str, reveal: Option<RevealSpec>) {
+        let text = if text.is_empty() { "(empty)" } else { text };
+        self.push(
+            BlockKind::Code {
+                language: "text",
+                text: text.to_owned(),
+            },
+            reveal,
+        );
+    }
+
+    fn code(&mut self, language: &'static str, text: &str, reveal: Option<RevealSpec>) {
+        self.push(
+            BlockKind::Code {
+                language,
+                text: text.to_owned(),
+            },
+            reveal,
+        );
+    }
+
+    fn command(&mut self, language: &'static str, script: &str, reveal: Option<RevealSpec>) {
+        self.push(
+            BlockKind::Command {
+                language,
+                script: script.to_owned(),
+            },
+            reveal,
+        );
+    }
+
+    fn diff(&mut self, diff: &str, reveal: Option<RevealSpec>) {
+        self.push(BlockKind::Diff(diff.to_owned()), reveal);
+    }
+
+    fn message(&mut self, message: &Message<'_>, reveal: Option<RevealSpec>) {
+        let Some(parts) = &message.body.parts else {
+            self.text("Content unavailable", reveal);
+            return;
+        };
+        if parts.iter().all(|part| part.is_empty()) {
+            self.text("(empty)", reveal);
+            return;
+        }
+        self.push(
+            BlockKind::Message {
+                role: message.role,
+                parts: parts.iter().map(|part| (*part).to_owned()).collect(),
+            },
+            reveal,
+        );
+    }
+
+    fn message_section(&mut self, message: &Message<'_>, title: &str, reveal: Option<RevealSpec>) {
+        self.section(title, None);
+        self.message(message, reveal);
+    }
+
+    fn model(&mut self, session: &Session, id: &str, model: &Model<'_>) {
+        if let Some(name) = model.name {
+            self.field("Model", name, None);
+        }
+        self.metrics(usage(model.usage.as_ref()), None);
+        if model.missing_outputs {
+            self.metrics("Coverage · response items unavailable".into(), None);
+        }
+        if !model.inputs.is_empty() {
+            let turn = &session.resolve(id).unwrap().turn;
+            for message in &model.inputs {
+                let role = match message.role {
+                    Role::System => "system",
+                    Role::Developer => "developer",
+                    Role::User => "user",
+                    _ => continue,
+                };
+                if message.body.content_id.is_some()
+                    && session
+                        .execution()
+                        .take_while(|prior| prior.id != id)
+                        .filter(|prior| &prior.turn == turn)
+                        .filter_map(|prior| prior.round.as_ref())
+                        .flat_map(|round| &round.inputs)
+                        .any(|occurrence| {
+                            occurrence.role == role
+                                && occurrence.content_id.as_deref() == message.body.content_id
+                        })
+                {
+                    continue;
+                }
+                self.message_section(message, &format!("Recorded {role} message"), None);
+            }
+        }
+        for reasoning in &model.reasoning {
+            if let Some(parts) = &reasoning.parts {
+                self.section("Visible reasoning", None);
+                let reveal = Some(RevealSpec {
+                    record: reasoning.line,
+                    unit: RevealUnit::Text,
+                });
+                if parts.iter().all(|part| part.is_empty()) {
+                    self.text("(empty)", reveal);
+                } else {
+                    for part in parts {
+                        if !part.is_empty() {
+                            self.text(part, reveal);
+                        }
+                    }
+                }
+            } else {
+                self.text("Reasoning text unavailable from the source", None);
+            }
+        }
+        let order = session.execution_order();
+        for message in &model.outputs {
+            let title = match message.role {
+                Role::Commentary => "Progress",
+                Role::FinalAnswer => "Final answer",
+                _ => "Assistant response",
+            };
+            if let Some(child) = session.execution().find(|activity| {
+                activity.details.iter().any(|occurrence| {
+                    occurrence.line == message.body.line
+                        && occurrence.content_id.as_deref() == message.body.content_id
+                })
+            }) {
+                let index = order
+                    .iter()
+                    .position(|activity| activity.id == child.id)
+                    .unwrap();
+                self.metrics(format!("{title} · #{}", index + 1), None);
+            } else {
+                let reveal = matches!(
+                    message.role,
+                    Role::Commentary | Role::FinalAnswer | Role::Assistant
+                )
+                .then_some(RevealSpec {
+                    record: message.body.line,
+                    unit: RevealUnit::Text,
+                });
+                self.message_section(message, title, reveal);
+            }
+        }
+    }
+
+    fn shell(&mut self, shell: &semantic::Shell<'_>, record: usize) {
+        if let Some(command) = &shell.command {
+            self.section("Command", None);
+            let (language, text) = if let Some(script) = shell.script {
+                (shell_language(shell.shell), script.to_owned())
+            } else {
+                match command {
+                    Command::Line(line) => (shell_language(shell.shell), (*line).to_owned()),
+                    Command::Argv(args) => (shell_language(shell.shell), argv(args)),
+                }
+            };
+            self.command(
+                language,
+                &text,
+                Some(RevealSpec {
+                    record,
+                    unit: RevealUnit::Text,
+                }),
+            );
+        }
+        if let Some(name) = shell.shell {
+            self.field("Shell", name, None);
+        }
+        if let Some(cwd) = shell.cwd {
+            self.field("Working directory", cwd, None);
+        }
+        for path in &shell.paths {
+            self.field("Path", path, None);
+        }
+        if let Some(output) = &shell.output {
+            self.section("Output", None);
+            let reveal = Some(RevealSpec {
+                record,
+                unit: RevealUnit::Output,
+            });
+            self.parts(output, reveal);
+        }
+    }
+
+    fn tool(&mut self, tool: &Tool<'_>) {
+        for call in &tool.calls {
+            if let Some(status) = call.status {
+                self.metrics(format!("Call item · {status}"), None);
+            }
+            let Some(arguments) = &call.arguments else {
+                self.section("Input", None);
+                self.text("Arguments not recorded", None);
+                continue;
+            };
+            self.section("Input", None);
+            let reveal = Some(RevealSpec {
+                record: call.line,
+                unit: RevealUnit::Text,
+            });
+            self.data(arguments, reveal);
+        }
+        for result in &tool.results {
+            self.section("Result", None);
+            if let Some(wrapper) = &result.wrapper {
+                let outcome = if wrapper.status == semantic::Status::Completed {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                self.metrics(
+                    format!(
+                        "Script {outcome} · {} · {:?}",
+                        elapsed(wrapper.duration),
+                        wrapper.evidence
+                    ),
+                    None,
+                );
+            }
+            if let Some(parts) = &result.parts {
+                let reveal = Some(RevealSpec {
+                    record: result.line,
+                    unit: RevealUnit::Output,
+                });
+                self.parts(parts, reveal);
+            } else {
+                self.text("Content unavailable", None);
+            }
+        }
+    }
+
+    fn parts(&mut self, parts: &[Part<'_>], reveal: Option<RevealSpec>) {
+        if parts.is_empty() {
+            self.text("(empty)", reveal);
+            return;
+        }
+        let mut number = 0usize;
+        for part in parts {
+            match part {
+                Part::Text(text) => self.output_text(text, reveal),
+                Part::Other(data) => self.json(data, reveal),
+                Part::Command(chunk) => {
+                    number += 1;
+                    let mut metrics = vec![format!("Execution {number}")];
+                    if let Some(code) = chunk.exit_code {
+                        metrics.push(format!("exit {code}"));
+                    }
+                    if let Some(duration) = chunk.duration() {
+                        metrics.push(elapsed(duration));
+                    }
+                    if let Some(tokens) = chunk.original_token_count {
+                        metrics.push(format!("{tokens} original tokens"));
+                    }
+                    metrics.push(format!("{:?}", chunk.evidence));
+                    self.metrics(metrics.join(" · "), reveal);
+                    if let Some(id) = &chunk.chunk_id {
+                        self.field("Chunk", id, reveal);
+                    }
+                    if let Some(id) = chunk.session_id {
+                        self.field("Session", &id.to_string(), reveal);
+                    }
+                    self.section("Output", reveal);
+                    self.output_text(&chunk.output, reveal);
+                }
+            }
+        }
+    }
+
+    fn files(&mut self, files: &semantic::Files<'_>, record: usize) {
+        if let Some(changes) = &files.changes {
+            if changes.is_empty() {
+                self.text("No file changes", None);
+            }
+            for change in changes {
+                let title = match &change.operation {
+                    Some(Operation::Add) => "Add".into(),
+                    Some(Operation::Update) => "Update".into(),
+                    Some(Operation::Delete) => "Delete".into(),
+                    Some(Operation::Move) => "Move".into(),
+                    Some(Operation::Other(name)) => one_line(name),
+                    None => "File change".into(),
+                };
+                self.section(&title, None);
+                self.field("Path", change.path, None);
+                if let Some(destination) = change.destination {
+                    self.field("Destination", destination, None);
+                }
+                let reveal = Some(RevealSpec {
+                    record,
+                    unit: RevealUnit::Lines,
+                });
+                if let Some(diff) = change.diff {
+                    self.diff(diff, reveal);
+                }
+                if let Some(content) = change.content {
+                    self.output_text(content, reveal);
+                }
+            }
+        }
+        for (title, value) in [("Output", files.stdout), ("Error output", files.stderr)] {
+            if let Some(text) = value {
+                self.section(title, None);
+                let reveal = Some(RevealSpec {
+                    record,
+                    unit: RevealUnit::Output,
+                });
+                self.output_text(text, reveal);
+            }
+        }
+    }
+
+    fn generic(&mut self, generic: &Generic<'_>) {
+        match generic {
+            Generic::Retrieval { query, result } => {
+                if let Some(query) = query {
+                    self.section("Query", None);
+                    self.text(query, None);
+                }
+                if let Some(result) = result {
+                    self.section("Result", None);
+                    let reveal = Some(RevealSpec {
+                        record: result.line,
+                        unit: RevealUnit::Output,
+                    });
+                    match &result.parts {
+                        Some(parts) if parts.iter().all(|part| part.is_empty()) => {
+                            self.text("(empty)", reveal)
+                        }
+                        Some(parts) => {
+                            for part in parts {
+                                self.text(part, reveal);
+                            }
+                        }
+                        None => self.text("Content unavailable", None),
+                    }
+                }
+            }
+            Generic::Compaction {
+                previous_window,
+                window,
+            } => {
+                if let Some(previous) = previous_window {
+                    self.field("Previous window", previous, None);
+                }
+                if let Some(window) = window {
+                    self.field("Window", window, None);
+                }
+            }
+            Generic::Child { thread } => {
+                if let Some(thread) = thread {
+                    self.field("Thread", thread, None);
+                }
+            }
+        }
+    }
+
+    fn data(&mut self, data: &Data<'_>, reveal: Option<RevealSpec>) {
+        match data {
+            Data::Text(text) => {
+                if text.is_empty() {
+                    self.text("(empty)", reveal);
+                } else {
+                    self.code("text", text, reveal);
+                }
+            }
+            Data::Object(fields) if fields.is_empty() => self.text("(empty)", reveal),
+            Data::Object(fields) => {
+                for (key, value) in fields {
+                    self.data_field(key, value, reveal);
+                }
+            }
+            other => self.json(other, reveal),
+        }
+    }
+
+    fn data_field(&mut self, key: &str, value: &Data<'_>, reveal: Option<RevealSpec>) {
+        match value {
+            Data::Text(text) => {
+                if text.contains('\n') || command_key(key) {
+                    self.code_field(key, text, field_language(key), reveal);
+                } else {
+                    self.field(key, text, reveal);
+                }
+            }
+            Data::Bool(value) => self.field(key, &value.to_string(), reveal),
+            Data::Number(value) => self.field(key, &value.to_string(), reveal),
+            Data::Null => self.field(key, "null", reveal),
+            other => {
+                let json = serde_json::to_string_pretty(other).unwrap_or_default();
+                self.code_field(key, &json, "json", reveal);
+            }
+        }
+    }
+
+    fn json(&mut self, data: &Data<'_>, reveal: Option<RevealSpec>) {
+        let json = serde_json::to_string_pretty(data).unwrap_or_default();
+        self.code("json", &json, reveal);
+    }
+}
+
+fn command_key(key: &str) -> bool {
+    matches!(key, "cmd" | "command" | "script" | "code")
+}
+
+fn field_language(key: &str) -> &'static str {
+    if command_key(key) {
+        "bash"
+    } else {
+        "text"
+    }
+}
+
+fn shell_language(shell: Option<&str>) -> &'static str {
+    let Some(name) = shell else {
+        return "bash";
+    };
+    match name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+        .trim_end_matches(".exe")
+    {
+        "pwsh" | "powershell" => "powershell",
+        "cmd" => "cmd",
+        _ => "bash",
+    }
+}
+
+fn usage(usage: Option<&semantic::Tokens>) -> String {
+    let Some(usage) = usage else {
+        return "Tokens unknown".into();
+    };
+    let parts: Vec<_> = [
+        ("input", usage.input),
+        ("output", usage.output),
+        ("cached input", usage.cached_input),
+        ("cache write", usage.cache_write),
+        ("reasoning", usage.reasoning),
+        ("total", usage.total),
+    ]
+    .into_iter()
+    .filter_map(|(label, count)| count.map(|n| format!("{n} {label}")))
+    .collect();
+    if parts.is_empty() {
+        "Tokens unknown".into()
+    } else {
+        format!("Tokens · {}", parts.join(" · "))
+    }
+}
+
+fn argv(args: &[&str]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.contains(char::is_whitespace) || arg.contains('"') {
+                format!("{arg:?}")
+            } else {
+                (*arg).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn elapsed(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms == 0 && !d.is_zero() {
+        return "<1 ms".into();
+    }
+    match ms {
+        0..=999 => format!("{ms} ms"),
+        1000..=59999 => format!("{}.{:03} s", ms / 1000, ms % 1000),
+        _ => format!("{} min {}.{:03} s", ms / 60000, ms / 1000 % 60, ms % 1000),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}

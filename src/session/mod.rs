@@ -2,6 +2,7 @@ mod access;
 mod codex;
 #[cfg(test)]
 mod content_tests;
+pub(crate) mod document;
 pub(crate) mod gev;
 pub(crate) mod live;
 mod markdown;

@@ -323,7 +323,10 @@ fn complete_execution_markdown_keeps_order_identity_and_has_no_ui_artifacts() {
     }
     // Representative body content from the end of the recording is present too.
     assert!(markdown.contains("sample output 24"));
-    assert!(markdown.contains("## Session records"));
+    assert!(markdown.contains("example 302"));
+    assert!(!markdown.contains("## Session records"));
+    assert!(!markdown.contains("##### Raw record"));
+    assert!(!markdown.contains("\"type\": \"response_item\""));
     for artifact in [
         "────",
         "j/k scroll",
@@ -479,4 +482,416 @@ fn bounded_lightweight_enumeration_and_field_lookup_on_large_fixture() {
         elapsed < Duration::from_secs(2),
         "lightweight access took {elapsed:?}; it must not serialize the session"
     );
+}
+
+#[test]
+fn human_readable_markdown_matches_expected_content_for_all_semantic_forms() {
+    let assistant_markdown = "# Title\n\n- item one\n- item two\n\n```rust\nfn main() {}\n```";
+    let literal_stdout = r#"{"exit_code":3,"output":"literal"}"#;
+    let mut reader = sender("codex", "tests/fixtures/codex.jsonl");
+    for row in [
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":1},
+            "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"plain user text\nsecond line"}]}
+        }),
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":2},
+            "payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":assistant_markdown}]}
+        }),
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":3,"sampled_through_sequence":2},
+            "payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Think about **this**\nsecond reasoning line"}]}
+        }),
+        json!({
+            "type":"event_msg",
+            "payload":{
+                "type":"item_completed",
+                "item":{
+                    "id":"cmd1",
+                    "type":"CommandExecution",
+                    "command":["pwsh.exe","-NoProfile","-Command","first\nsecond"],
+                    "cwd":"repo",
+                    "parsed_cmd":[{"path":"src/a.rs"}],
+                    "exit_code":0,
+                    "duration":{"secs":0,"nanos":12},
+                    "aggregated_output":literal_stdout,
+                    "status":"completed"
+                }
+            }
+        }),
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":4},
+            "payload":{
+                "type":"function_call",
+                "call_id":"x",
+                "name":"shell",
+                "arguments": json!({
+                    "cmd":"echo one\necho two",
+                    "path":"src/lib.rs",
+                    "limit":5,
+                    "nested":{"count":2,"ok":true}
+                }).to_string()
+            }
+        }),
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":5},
+            "payload":{
+                "type":"function_call_output",
+                "call_id":"x",
+                "output":[
+                    {"type":"text","text":"tool result\nline two"},
+                    {"text":"payload","extra":[true,null],"output":"data"}
+                ]
+            }
+        }),
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":6},
+            "payload":{
+                "type":"custom_tool_call",
+                "name":"exec",
+                "call_id":"y",
+                "input":"const x = 1\nconsole.log(x)",
+                "status":"completed"
+            }
+        }),
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":7},
+            "payload":{
+                "type":"custom_tool_call_output",
+                "call_id":"y",
+                "output":[
+                    {"type":"input_text","text":"Script completed\nWall time 1.5 seconds\nOutput:\n"},
+                    {"type":"input_text","text":json!({
+                        "chunk_id":"abc","exit_code":0,"output":"ok\noutput",
+                        "original_token_count":1,"wall_time_seconds":0.132
+                    }).to_string()}
+                ]
+            }
+        }),
+        json!({
+            "type":"event_msg",
+            "payload":{
+                "type":"item_completed",
+                "item":{
+                    "id":"file1",
+                    "type":"FileChange",
+                    "changes":{
+                        "src/example.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-old\n+new"},
+                        "src/new.rs":{"type":"add","content":"new\nfile"}
+                    },
+                    "stdout":"wrote file",
+                    "stderr":"warning text",
+                    "status":"completed"
+                }
+            }
+        }),
+        json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":8,"sampled_through_sequence":7},
+            "payload":{"type":"reasoning","summary":[],"encrypted_content":"opaque"}
+        }),
+    ] {
+        push(&mut reader, row);
+    }
+    let session = reader.finish();
+    let access = session.access();
+
+    let user = access
+        .activities()
+        .find(|activity| {
+            matches!(&activity.content(), Content::Message(message) if message.role == Role::User)
+        })
+        .unwrap();
+    assert_eq!(user.content_markdown(), "plain user text\nsecond line\n\n");
+    assert!(!user.content_markdown().contains("input_text"));
+
+    let assistant = access
+        .activities()
+        .find(|activity| {
+            matches!(&activity.content(), Content::Message(message) if message.role == Role::FinalAnswer)
+        })
+        .unwrap();
+    assert_eq!(
+        assistant.content_markdown(),
+        format!("{assistant_markdown}\n\n")
+    );
+    assert!(!assistant.content_markdown().contains("output_text"));
+
+    let reasoning = access
+        .activities()
+        .find(|activity| {
+            matches!(&activity.content(), Content::Model(model)
+                if model.reasoning.iter().any(|reasoning| reasoning.parts.is_some()))
+        })
+        .unwrap();
+    assert_eq!(
+        reasoning.content_markdown(),
+        "- Tokens unknown\n\n## Visible reasoning\n\nThink about **this**\nsecond reasoning line\n\n"
+    );
+    assert!(!reasoning.content_markdown().contains("summary_text"));
+
+    let unavailable = access
+        .activities()
+        .find(|activity| {
+            matches!(&activity.content(), Content::Model(model)
+                if model.reasoning.iter().any(|reasoning| reasoning.parts.is_none()))
+        })
+        .unwrap();
+    assert_eq!(
+        unavailable.content_markdown(),
+        "- Tokens unknown\n\nReasoning text unavailable from the source\n\n"
+    );
+    assert!(!unavailable.content_markdown().contains("opaque"));
+    assert!(!unavailable.content_markdown().contains("encrypted_content"));
+
+    let shell = access
+        .activities()
+        .find(|activity| matches!(activity.kind(), Kind::Command))
+        .unwrap();
+    assert_eq!(
+        shell.content_markdown(),
+        r##"## Command
+
+```powershell
+first
+second
+```
+
+- `Shell`: pwsh.exe
+- `Working directory`: repo
+- `Path`: src/a.rs
+
+## Output
+
+```text
+{"exit_code":3,"output":"literal"}
+```
+
+"##
+    );
+
+    let tool = access
+        .activities()
+        .find(|activity| {
+            matches!(activity.kind(), Kind::Tool)
+                && matches!(&activity.content(), Content::Tool(tool)
+                    if tool.name == Some("shell"))
+        })
+        .unwrap();
+    assert_eq!(
+        tool.content_markdown(),
+        r##"## Input
+
+- `cmd`:
+
+```bash
+echo one
+echo two
+```
+
+- `limit`: 5
+- `nested`:
+
+```json
+{
+  "count": 2,
+  "ok": true
+}
+```
+
+- `path`: src/lib.rs
+
+## Result
+
+```text
+tool result
+line two
+```
+
+```json
+{
+  "extra": [
+    true,
+    null
+  ],
+  "output": "data",
+  "text": "payload"
+}
+```
+
+"##
+    );
+    assert!(!tool.content_markdown().contains("call_id"));
+    assert!(!tool.content_markdown().contains("\"arguments\""));
+
+    let exec = access
+        .activities()
+        .find(|activity| matches!(&activity.content(), Content::Tool(tool) if tool.name == Some("exec")))
+        .unwrap();
+    assert_eq!(
+        exec.content_markdown(),
+        r##"- Call item · completed
+
+## Input
+
+```text
+const x = 1
+console.log(x)
+```
+
+## Result
+
+- Script completed · 1.500 s · Inferred
+- Execution 1 · exit 0 · 132 ms · 1 original tokens · Inferred
+- `Chunk`: abc
+
+## Output
+
+```text
+ok
+output
+```
+
+"##
+    );
+    assert!(!exec.content_markdown().contains("original_token_count"));
+    assert!(!exec.content_markdown().contains("wall_time_seconds"));
+
+    let files = access
+        .activities()
+        .find(|activity| matches!(activity.kind(), Kind::FileChange))
+        .unwrap();
+    assert_eq!(
+        files.content_markdown(),
+        r##"## Update
+
+- `Path`: src/example.rs
+
+```diff
+@@ -1 +1 @@
+-old
++new
+```
+
+## Add
+
+- `Path`: src/new.rs
+
+```text
+new
+file
+```
+
+## Output
+
+```text
+wrote file
+```
+
+## Error output
+
+```text
+warning text
+```
+
+"##
+    );
+    assert!(!files.content_markdown().contains("unified_diff"));
+    assert!(!files.content_markdown().contains("\"changes\""));
+
+    for activity in access.activities() {
+        let markdown = activity.markdown();
+        for forbidden in [
+            "Raw record",
+            "### Records",
+            "response_item",
+            "history_sequence",
+            "encrypted_content",
+            "aggregated_output",
+            "unified_diff",
+            "original_token_count",
+        ] {
+            assert!(
+                !markdown.contains(forbidden),
+                "activity {} leaked {forbidden:?}\n{markdown}",
+                activity.id()
+            );
+        }
+    }
+}
+
+#[test]
+fn context_occurrence_markdown_is_human_readable_and_keeps_occurrence_identity() {
+    let gev = load("gev", "gev/need/events.jsonl");
+    let access = gev.access();
+    let round2 = access.rounds().nth(1).unwrap();
+    let fetched = round2.inputs().nth(3).unwrap();
+    assert_eq!(
+        fetched.content_markdown(),
+        "[gev fetched: lines 2–2]\n2: fixture data\n\n"
+    );
+    let occurrence = fetched.markdown();
+    assert!(occurrence.contains("# Round 02 · Input 4 · user"));
+    assert!(occurrence.contains("- Round: 2"));
+    assert!(occurrence.contains("- Position: 4"));
+    assert!(occurrence.contains("- Evidence: Recorded"));
+    assert!(occurrence.contains("## Content"));
+    assert!(occurrence.contains("[gev fetched: lines 2–2]\n2: fixture data"));
+    assert!(!occurrence.contains("\"content\""));
+    assert!(!occurrence.contains("{\\\"content\\\""));
+
+    let window = load("codex", "context-window.jsonl");
+    let access = window.access();
+    let call = access
+        .rounds()
+        .flat_map(|round| round.inputs())
+        .find(|occurrence| occurrence.role() == "function_call")
+        .unwrap();
+    assert_eq!(call.content_markdown(), "## Input\n\n- `path`: PLAN.md\n");
+    assert!(!call.markdown().contains("{\\\"path\\\":\\\"PLAN.md\\\"}"));
+    assert!(!call.markdown().contains("\"arguments\""));
+    let context = access.markdown_context();
+    assert!(context.contains("- `path`: PLAN.md"));
+    assert!(context.contains("Completed"));
+}
+
+#[test]
+fn complete_gev_markdown_has_explicit_human_content_and_no_native_records() {
+    let session = load("gev", "gev/need/events.jsonl");
+    let markdown = session.access().markdown_execution();
+    for expected in [
+        "## Activity 1 · Model inference",
+        "### Recorded user message\n\nFile: piped input (text)\n\nView:\npiped input\n    1  first\n    2  fixture data\n    3  third\n\nQuestion: retrieve fixture\n\n",
+        "### Assistant response\n\nNEED: lines 2-2\n\n",
+        "## Activity 2 · Retrieval",
+        "### Query\n\nNEED: lines 2-2\n\n",
+        "### Result\n\n[gev fetched: lines 2–2]\n2: fixture data\n\n",
+        "## Activity 3 · Model inference",
+        "### Recorded user message\n\n[gev fetched: lines 2–2]\n2: fixture data\n\n",
+        "### Assistant response\n\nfixture answer\n\n",
+    ] {
+        assert!(
+            markdown.contains(expected),
+            "missing {expected:?}\n{markdown}"
+        );
+    }
+    for forbidden in [
+        "## Session records",
+        "Raw record",
+        "`payload`",
+        "\"messages\"",
+        "\"content\"",
+        "request_start",
+        "request_end",
+        "session_start",
+    ] {
+        assert!(!markdown.contains(forbidden), "leaked {forbidden:?}");
+    }
 }

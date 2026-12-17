@@ -138,10 +138,12 @@ fn access_and_markdown_agree_with_existing_detail_information() {
                 assert!(markdown.contains(&format!("line {}", occurrence.line)));
             }
             for record in &original.records {
-                assert!(markdown.contains(&format!("Line {}", record.line)));
-                assert!(markdown.contains(&record.event));
                 assert!(metadata_text.contains(&record.event));
             }
+            assert!(!markdown.contains("Raw record"));
+            assert!(!markdown.contains("### Records"));
+            assert!(!markdown.contains("\"response_item\""));
+            assert!(!markdown.contains("\"payload\":"));
             for link in &original.links {
                 match link {
                     crate::session::Link::Parent { parent, .. }
@@ -177,7 +179,25 @@ fn access_and_markdown_agree_with_existing_detail_information() {
                         }
                     }
                     for output in &model.outputs {
-                        if let Some(parts) = &output.body.parts {
+                        let linked = s.execution().any(|activity| {
+                            activity.id != original.id
+                                && activity.details.iter().any(|occurrence| {
+                                    occurrence.line == output.body.line
+                                        && occurrence.content_id.as_deref()
+                                            == output.body.content_id
+                                })
+                        });
+                        if linked {
+                            let title = match output.role {
+                                crate::session::semantic::Role::Commentary => "Progress",
+                                crate::session::semantic::Role::FinalAnswer => "Final answer",
+                                _ => "Assistant response",
+                            };
+                            assert!(
+                                content_markdown.contains(&format!("- {title} · #")),
+                                "{content_markdown}"
+                            );
+                        } else if let Some(parts) = &output.body.parts {
                             for part in parts {
                                 if !part.is_empty() {
                                     assert!(content_markdown.contains(part));
@@ -322,10 +342,13 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
     assert!(expected_round.contains("# Round 01"));
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
-    assert_eq!(
-        app.take_markdown_copy().as_deref(),
-        Some(expected_round.as_str())
-    );
+    let copied_round = app.take_markdown_copy().unwrap();
+    assert_eq!(copied_round, expected_round);
+    assert!(copied_round.contains("# Round 01 ·"));
+    assert!(copied_round.contains("## Inputs"));
+    assert!(copied_round.contains("### Input 2 · user"));
+    assert!(copied_round.contains("File: piped input (text)"));
+    assert!(!copied_round.contains("{\"role\""));
 
     // Pinning the Context round keeps it as the copy target while Follow would
     // move to the newly selected occurrence.
@@ -365,10 +388,11 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
     assert!(expected_occurrence.contains("Content"));
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
-    assert_eq!(
-        app.take_markdown_copy().as_deref(),
-        Some(expected_occurrence.as_str())
-    );
+    let copied_occurrence = app.take_markdown_copy().unwrap();
+    assert_eq!(copied_occurrence, expected_occurrence);
+    assert!(copied_occurrence.contains("## Content"));
+    assert!(copied_occurrence.contains("- Direction: Input"));
+    assert!(!copied_occurrence.contains("{\"content\""));
 }
 
 #[test]
@@ -479,7 +503,7 @@ fn detail_copy_is_independent_of_viewport_scroll_and_metadata_folding() {
     let mut app = App::from_session(reader.finish());
     let pane = app.win.layout.focus();
     app.set_kind_in(pane, pane::Kind::Detail);
-    app.view_mut().sel = Some(0);
+    app.view_mut().sel = Some(1);
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     frame(&mut app, &mut terminal);
     assert!(!body_text(&app, &terminal, pane).contains("unique-line-79"));
@@ -669,6 +693,11 @@ fn export_control_writes_complete_execution_markdown_under_presentation_filterin
     assert!(written.contains("## Activity 1 ·"));
     assert!(written.contains("## Activity 169 ·"));
     assert!(written.contains("sample output 24"));
+    assert!(written.contains("example 302"));
+    assert!(written.contains("```text\nsample output 24\n```"));
+    assert!(!written.contains("## Session records"));
+    assert!(!written.contains("Raw record"));
+    assert!(!written.contains("\"type\": \"response_item\""));
     assert!(app
         .ws
         .session_access(id)
@@ -830,7 +859,7 @@ fn exported_markdown_matches_existing_gev_and_codex_fixtures() {
         (
             "codex",
             "codex.jsonl",
-            vec!["sample output 24", "## Session records"],
+            vec!["sample output 24", "example 302", "## Input"],
         ),
         (
             "gev",
@@ -856,4 +885,150 @@ fn exported_markdown_matches_existing_gev_and_codex_fixtures() {
         assert!(!written.contains('\u{fffd}'));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
+    use crate::session::Ingestor;
+    let assistant_markdown = "# Title\n\n- item one\n- item two\n\n```rust\nfn main() {}\n```";
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        serde_json::json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":1},
+            "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"plain user text\nsecond line"}]}
+        }),
+        serde_json::json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":2},
+            "payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":assistant_markdown}]}
+        }),
+        serde_json::json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":3,"sampled_through_sequence":2},
+            "payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Visible reasoning line"}]}
+        }),
+        serde_json::json!({
+            "type":"event_msg",
+            "payload":{
+                "type":"item_completed",
+                "item":{
+                    "id":"cmd1","type":"CommandExecution",
+                    "command":["pwsh.exe","-NoProfile","-Command","first\nsecond"],
+                    "cwd":"repo","parsed_cmd":[{"path":"src/a.rs"}],
+                    "exit_code":0,"duration":{"secs":0,"nanos":12},
+                    "aggregated_output":"line one\nline two","status":"completed"
+                }
+            }
+        }),
+        serde_json::json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":4},
+            "payload":{
+                "type":"function_call","call_id":"x","name":"shell",
+                "arguments": serde_json::json!({
+                    "cmd":"echo one\necho two","path":"src/lib.rs"
+                }).to_string()
+            }
+        }),
+        serde_json::json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":5},
+            "payload":{
+                "type":"function_call_output","call_id":"x",
+                "output":[{"type":"text","text":"tool result\nline two"}]
+            }
+        }),
+        serde_json::json!({
+            "type":"event_msg",
+            "payload":{
+                "type":"item_completed",
+                "item":{
+                    "id":"file1","type":"FileChange",
+                    "changes":{
+                        "src/example.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-old\n+new"},
+                        "src/new.rs":{"type":"add","content":"new\nfile"}
+                    },
+                    "stdout":"wrote file","stderr":"warning text","status":"completed"
+                }
+            }
+        }),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let mut app = App::from_session(reader.finish());
+    let mut terminal = Terminal::new(TestBackend::new(180, 30)).unwrap();
+    let wall = app.win.layout.focus();
+    let detail = app
+        .win
+        .layout
+        .split(wall, crate::bsp::Dir::Horizontal, 0.6)
+        .unwrap();
+    app.set_kind_in(detail, pane::Kind::Detail);
+    let view = app.view_id(wall, None).unwrap();
+    frame(&mut app, &mut terminal);
+    let session = app.current_session_id();
+    let ids: Vec<String> = app
+        .ws
+        .session_access(session)
+        .unwrap()
+        .activity_ids()
+        .map(str::to_owned)
+        .collect();
+    let mut copied = Vec::new();
+    for activity_id in &ids {
+        let slot = (0..app.slots(app.win.views.get(view)))
+            .find(|&index| {
+                matches!(
+                    app.slot_id(view, index).id,
+                    DetailId::Imported(ref id) if id == activity_id
+                )
+            })
+            .unwrap_or_else(|| panic!("missing slot for {activity_id}"));
+        app.win.views.get_mut(view).sel = Some(slot);
+        frame(&mut app, &mut terminal);
+        let button = app
+            .hits
+            .detail_copy_buttons
+            .iter()
+            .find(|(pane, _)| *pane == detail)
+            .expect("Detail Copy control")
+            .1;
+        click(&mut app, button);
+        copied.push(
+            app.take_markdown_copy()
+                .unwrap_or_else(|| panic!("no copied Markdown for {activity_id}")),
+        );
+    }
+    let all = copied.join("\n----\n");
+    for expected in [
+        "plain user text\nsecond line",
+        assistant_markdown,
+        "## Visible reasoning\n\nVisible reasoning line\n\n",
+        "## Command\n\n```powershell\nfirst\nsecond\n```",
+        "## Output\n\n```text\nline one\nline two\n```",
+        "## Input\n\n- `cmd`:\n\n```bash\necho one\necho two\n```",
+        "- `path`: src/lib.rs",
+        "## Result\n\n```text\ntool result\nline two\n```",
+        "## Update\n\n- `Path`: src/example.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
+        "## Add\n\n- `Path`: src/new.rs\n\n```text\nnew\nfile\n```",
+        "## Error output\n\n```text\nwarning text\n```",
+    ] {
+        assert!(all.contains(expected), "missing {expected:?}\n{all}");
+    }
+    for forbidden in [
+        "Raw record",
+        "### Records",
+        "response_item",
+        "input_text",
+        "output_text",
+        "summary_text",
+        "aggregated_output",
+        "unified_diff",
+        "original_token_count",
+        "history_sequence",
+        "\"arguments\"",
+        "\"call_id\"",
+    ] {
+        assert!(!all.contains(forbidden), "leaked {forbidden:?}\n{all}");
+    }
 }

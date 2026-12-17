@@ -2,7 +2,8 @@
 use crate::appearance::{Palette, Tone};
 use crate::data::{Answer, Kind as Brick, Status};
 use crate::session::{
-    semantic::{self, Command, Content, Data, Generic, Operation, Part, Role, SemanticActivity},
+    document,
+    semantic::{self, Content, Generic, Role, SemanticActivity},
     Activity, Evidence, Link, Occurrence, Session,
 };
 use ratatui::{
@@ -147,17 +148,8 @@ impl Body<'_> {
         ));
     }
 
-    fn message(&mut self, message: &semantic::Message<'_>) {
-        let Some(parts) = &message.body.parts else {
-            self.plain("Content unavailable");
-            return;
-        };
-        if parts.iter().all(|part| part.is_empty()) {
-            self.plain("(empty)");
-            return;
-        }
-        let start = self.lines.len();
-        if matches!(message.role, Role::FinalAnswer | Role::Assistant) {
+    fn message(&mut self, role: Role, parts: &[String]) {
+        if matches!(role, Role::FinalAnswer | Role::Assistant) {
             let md = parts
                 .join("\n")
                 .lines()
@@ -169,78 +161,6 @@ impl Body<'_> {
         } else {
             for part in parts {
                 self.plain(part);
-            }
-        }
-        if matches!(
-            message.role,
-            Role::Commentary | Role::FinalAnswer | Role::Assistant
-        ) {
-            self.animate(start, message.body.line, Unit::Text);
-        }
-    }
-
-    fn model(&mut self, s: &Session, id: &str, model: &semantic::Model<'_>) {
-        if let Some(name) = model.name {
-            self.field("Model", name);
-        }
-        self.metrics(usage(model.usage.as_ref()));
-        if model.missing_outputs {
-            self.metrics("Coverage · response items unavailable".into());
-        }
-        // Retained request history is evidence, not a new message on each round.
-        if !model.inputs.is_empty() {
-            let turn = &s.resolve(id).unwrap().turn;
-            for m in &model.inputs {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::Developer => "developer",
-                    Role::User => "user",
-                    _ => continue,
-                };
-                if m.body.content_id.is_some()
-                    && s.execution()
-                        .take_while(|prior| prior.id != id)
-                        .filter(|prior| &prior.turn == turn)
-                        .filter_map(|prior| prior.round.as_ref())
-                        .flat_map(|round| &round.inputs)
-                        .any(|o| o.role == role && o.content_id.as_deref() == m.body.content_id)
-                {
-                    continue;
-                }
-                self.section(&format!("Recorded {role} message"));
-                self.message(m);
-            }
-        }
-        for reasoning in &model.reasoning {
-            if let Some(parts) = &reasoning.parts {
-                self.section("Visible reasoning");
-                let start = self.lines.len();
-                for part in parts {
-                    self.plain(part);
-                }
-                self.animate(start, reasoning.line, Unit::Text);
-            } else {
-                self.plain("Reasoning text unavailable from the source");
-            }
-        }
-        let order = wall_order(s);
-        for m in &model.outputs {
-            let title = match m.role {
-                Role::Commentary => "Progress",
-                Role::FinalAnswer => "Final answer",
-                _ => "Assistant response",
-            };
-            // An occurrence shown on its own tile already owns the text.
-            if let Some(child) = s.execution().find(|a| {
-                a.details
-                    .iter()
-                    .any(|o| o.line == m.body.line && o.content_id.as_deref() == m.body.content_id)
-            }) {
-                let index = order.iter().position(|a| a.id == child.id).unwrap();
-                self.metrics(format!("{title} · #{}", index + 1));
-            } else {
-                self.section(title);
-                self.message(m);
             }
         }
     }
@@ -257,227 +177,51 @@ impl Body<'_> {
         }
     }
 
-    fn shell(&mut self, shell: &semantic::Shell<'_>, record: usize) {
-        if let Some(cmd) = &shell.command {
-            self.section("Command");
-            let start = self.lines.len();
-            if let Some(script) = shell.script {
-                self.command(script);
-            } else {
-                match cmd {
-                    Command::Line(line) => self.command(line),
-                    Command::Argv(args) => self.command(&argv(args)),
+    fn block(&mut self, kind: &document::BlockKind) {
+        match kind {
+            document::BlockKind::Section(title) => self.section(title),
+            document::BlockKind::Metrics(text) => self.metrics(text.clone()),
+            document::BlockKind::Field { key, value, .. } => self.field(key, value),
+            document::BlockKind::Text(text) => self.plain(text),
+            document::BlockKind::Message { role, parts } => self.message(*role, parts),
+            document::BlockKind::Command { script, .. } => self.command(script),
+            document::BlockKind::Code { text, .. } => self.plain(text),
+            document::BlockKind::Diff(diff) => {
+                for line in diff.lines() {
+                    let color = match line.chars().next() {
+                        Some('+') => Color::Rgb(125, 219, 155),
+                        Some('-') => Color::Rgb(255, 145, 145),
+                        Some('@') => self.palette.accent,
+                        _ => Color::Rgb(198, 204, 218),
+                    };
+                    self.lines
+                        .push(Line::styled(clean(line), Style::new().fg(color)));
                 }
             }
-            self.animate(start, record, Unit::Text);
-        }
-        if let Some(name) = shell.shell {
-            self.field("Shell", name);
-        }
-        if let Some(cwd) = shell.cwd {
-            self.field("Working directory", cwd);
-        }
-        for path in &shell.paths {
-            self.field("Path", path);
-        }
-        if let Some(output) = &shell.output {
-            self.section("Output");
-            let start = self.lines.len();
-            self.parts(output);
-            self.animate(start, record, Unit::Output);
         }
     }
 
-    fn tool(&mut self, tool: &semantic::Tool<'_>) {
-        for call in &tool.calls {
-            if let Some(status) = call.status {
-                self.metrics(format!("Call item · {status}"));
-            }
-            let Some(args) = &call.arguments else {
+    fn document(&mut self, document: document::Document) {
+        let mut index = 0usize;
+        while index < document.blocks.len() {
+            let Some(spec) = document.blocks[index].reveal else {
+                self.block(&document.blocks[index].kind);
+                index += 1;
                 continue;
             };
-            self.section("Input");
             let start = self.lines.len();
-            match args {
-                Data::Text(script) => self.output(script),
-                Data::Object(fields) if !fields.is_empty() => {
-                    for (key, value) in fields {
-                        if let Data::Text(text) = value {
-                            self.field(key, text);
-                        } else {
-                            self.field(key, &serde_json::to_string_pretty(value).unwrap());
-                        }
-                    }
-                }
-                other => self.plain(&serde_json::to_string_pretty(other).unwrap()),
+            while index < document.blocks.len() && document.blocks[index].reveal == Some(spec) {
+                self.block(&document.blocks[index].kind);
+                index += 1;
             }
-            self.animate(start, call.line, Unit::Text);
-        }
-        for result in &tool.results {
-            self.section("Result");
-            if let Some(wrapper) = &result.wrapper {
-                let outcome = if wrapper.status == semantic::Status::Completed {
-                    "completed"
-                } else {
-                    "failed"
-                };
-                self.metrics(format!(
-                    "Script {outcome} · {} · {:?}",
-                    elapsed(wrapper.duration),
-                    wrapper.evidence
-                ));
-            }
-            if let Some(parts) = &result.parts {
-                let start = self.lines.len();
-                self.parts(parts);
-                self.animate(start, result.line, Unit::Output);
-            } else {
-                self.plain("Content unavailable");
-            }
+            let unit = match spec.unit {
+                document::RevealUnit::Text => Unit::Text,
+                document::RevealUnit::Output => Unit::Output,
+                document::RevealUnit::Lines => Unit::Lines,
+            };
+            self.animate(start, spec.record, unit);
         }
     }
-
-    fn parts(&mut self, parts: &[Part<'_>]) {
-        if parts.is_empty() {
-            self.plain("(empty)");
-        }
-        let mut number = 0;
-        for part in parts {
-            match part {
-                Part::Text(text) => self.output(text),
-                Part::Other(data) => self.plain(&serde_json::to_string_pretty(data).unwrap()),
-                Part::Command(chunk) => {
-                    number += 1;
-                    let mut metrics = vec![format!("Execution {number}")];
-                    if let Some(code) = chunk.exit_code {
-                        metrics.push(format!("exit {code}"));
-                    }
-                    if let Some(duration) = chunk.duration() {
-                        metrics.push(elapsed(duration));
-                    }
-                    if let Some(n) = chunk.original_token_count {
-                        metrics.push(format!("{n} original tokens"));
-                    }
-                    metrics.push(format!("{:?}", chunk.evidence));
-                    if number > 1 {
-                        self.lines.push(Line::default());
-                    }
-                    self.metrics(metrics.join(" · "));
-                    if let Some(id) = &chunk.chunk_id {
-                        self.field("Chunk", id);
-                    }
-                    if let Some(id) = chunk.session_id {
-                        self.field("Session", &id.to_string());
-                    }
-                    self.section("Output");
-                    self.output(&chunk.output);
-                }
-            }
-        }
-    }
-
-    fn output(&mut self, value: &str) {
-        self.plain(if value.is_empty() { "(empty)" } else { value });
-    }
-
-    fn files(&mut self, files: &semantic::Files<'_>, record: usize) {
-        if let Some(changes) = &files.changes {
-            if changes.is_empty() {
-                self.plain("No file changes");
-            }
-            for change in changes {
-                self.section(match &change.operation {
-                    Some(Operation::Add) => "Add",
-                    Some(Operation::Update) => "Update",
-                    Some(Operation::Delete) => "Delete",
-                    Some(Operation::Move) => "Move",
-                    Some(Operation::Other(name)) => name,
-                    None => "File change",
-                });
-                self.field("Path", change.path);
-                if let Some(dest) = change.destination {
-                    self.field("Destination", dest);
-                }
-                let start = self.lines.len();
-                if let Some(diff) = change.diff {
-                    for line in diff.lines() {
-                        let color = match line.chars().next() {
-                            Some('+') => Color::Rgb(125, 219, 155),
-                            Some('-') => Color::Rgb(255, 145, 145),
-                            Some('@') => self.palette.accent,
-                            _ => Color::Rgb(198, 204, 218),
-                        };
-                        self.lines
-                            .push(Line::styled(clean(line), Style::new().fg(color)));
-                    }
-                }
-                if let Some(content) = change.content {
-                    self.output(content);
-                }
-                self.animate(start, record, Unit::Lines);
-            }
-        }
-        for (title, value) in [("Output", files.stdout), ("Error output", files.stderr)] {
-            if let Some(text) = value {
-                self.section(title);
-                let start = self.lines.len();
-                self.output(text);
-                self.animate(start, record, Unit::Output);
-            }
-        }
-    }
-
-    fn generic(&mut self, generic: &Generic<'_>) {
-        match generic {
-            Generic::Retrieval { query, result } => {
-                if let Some(query) = query {
-                    self.section("Query");
-                    self.plain(query);
-                }
-                if let Some(result) = result {
-                    self.section("Result");
-                    if let Some(parts) = &result.parts {
-                        let start = self.lines.len();
-                        for part in parts {
-                            self.plain(part);
-                        }
-                        self.animate(start, result.line, Unit::Output);
-                    } else {
-                        self.plain("Content unavailable");
-                    }
-                }
-            }
-            Generic::Compaction {
-                previous_window,
-                window,
-            } => {
-                if let Some(id) = previous_window {
-                    self.field("Previous window", id);
-                }
-                if let Some(id) = window {
-                    self.field("Window", id);
-                }
-            }
-            Generic::Child { thread } => {
-                if let Some(id) = thread {
-                    self.field("Thread", id);
-                }
-            }
-        }
-    }
-}
-
-fn argv(args: &[&str]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.is_empty() || arg.contains(char::is_whitespace) || arg.contains('"') {
-                format!("{arg:?}")
-            } else {
-                arg.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 pub(crate) fn file(s: &Session, a: &Activity) -> Option<std::path::PathBuf> {
@@ -741,28 +485,6 @@ fn elapsed(d: Duration) -> String {
     }
 }
 
-fn usage(usage: Option<&semantic::Tokens>) -> String {
-    let Some(u) = usage else {
-        return "Tokens unknown".into();
-    };
-    let parts: Vec<_> = [
-        ("input", u.input),
-        ("output", u.output),
-        ("cached input", u.cached_input),
-        ("cache write", u.cache_write),
-        ("reasoning", u.reasoning),
-        ("total", u.total),
-    ]
-    .into_iter()
-    .filter_map(|(label, count)| count.map(|n| format!("{n} {label}")))
-    .collect();
-    if parts.is_empty() {
-        "Tokens unknown".into()
-    } else {
-        format!("Tokens · {}", parts.join(" · "))
-    }
-}
-
 fn occurrence_metadata(lines: &mut Vec<String>, o: &Occurrence) {
     lines.push(format!("{} · {:?} · line {}", o.role, o.evidence, o.line));
     for (label, field) in [
@@ -823,11 +545,6 @@ pub(crate) fn playback_detail(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
 ) -> (Vec<Line<'static>>, bool) {
-    let record = || {
-        s.resolve(view.id)
-            .and_then(|a| a.records.last())
-            .map_or(0, |r| r.line)
-    };
     let mut body = Body {
         lines: vec![],
         palette,
@@ -838,17 +555,7 @@ pub(crate) fn playback_detail(
             activity: s.resolve(view.id).expect("activity from current snapshot"),
         }),
     };
-    match &view.content {
-        Content::Message(message) => body.message(message),
-        Content::Model(model) => body.model(s, view.id, model),
-        Content::Tool(tool) => body.tool(tool),
-        Content::Shell(shell) => body.shell(shell, record()),
-        Content::Files(files) => body.files(files, record()),
-        Content::Generic(generic) => body.generic(generic),
-    }
-    if body.lines.is_empty() {
-        body.plain("No content recorded")
-    }
+    body.document(document::content(s, view));
     (body.lines, body.reveal.is_some_and(|r| r.pending))
 }
 
@@ -963,10 +670,6 @@ pub(crate) fn input_detail(
         }
     } else if o.content_id.is_none() {
         body.plain("Content unavailable · no body in the source projection");
-    } else if matches!(&view.content, Content::Message(m) if m.body.parts.is_none()) {
-        if let Some(value) = o.content_id.as_ref().and_then(|id| s.content.get(id)) {
-            body.plain(&serde_json::to_string_pretty(value).unwrap());
-        }
     } else {
         body.lines.extend(detail(s, view, palette));
     }

@@ -6,13 +6,10 @@
 use super::access::{
     ActivityResource, ContextDirection, ContextOccurrence, Diagnostic, RoundResource, SessionAccess,
 };
-use super::semantic::{
-    self, Command, Content, Data, Generic, Message, Model, Operation, Part, ResponseTiming, Role,
-    SemanticActivity, Tool,
-};
+use super::document::{self, BlockKind};
+use super::semantic::{self, Content, ResponseTiming, SemanticActivity};
 use super::{
-    Evidence, Link, Observation, Occurrence, Session, SessionMetadata, SessionRepository,
-    SessionTitle,
+    Evidence, Link, Occurrence, Session, SessionMetadata, SessionRepository, SessionTitle,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -43,7 +40,7 @@ impl<'a> MarkdownSerializer<'a> {
         let activity = self.access.activity(id)?;
         let view = activity.semantic();
         let mut out = String::new();
-        if !write_semantic_content(&mut out, &view, 2) {
+        if !write_semantic_content(&mut out, self.access.session(), &view, 2) {
             push_line(&mut out, "No content recorded");
         }
         Some(out)
@@ -76,14 +73,6 @@ impl<'a> MarkdownSerializer<'a> {
             write_diagnostics(&mut out, &diagnostics);
         }
 
-        if !self.access.session().records.is_empty() {
-            heading(&mut out, 2, "Session records");
-            for record in &self.access.session().records {
-                write_observation(&mut out, record);
-            }
-            out.push('\n');
-        }
-
         for (index, activity) in self.access.activities().enumerate() {
             let view = activity.semantic();
             heading(
@@ -111,7 +100,7 @@ impl<'a> MarkdownSerializer<'a> {
         push_line(&mut out, &format!("- Model rounds: {}", info.round_count));
         out.push('\n');
         for round in self.access.rounds() {
-            write_round(&mut out, round, 2);
+            write_round(&mut out, &self.access, round, 2);
         }
         out
     }
@@ -120,7 +109,7 @@ impl<'a> MarkdownSerializer<'a> {
     pub fn context_round(&self, id: &str) -> Option<String> {
         let round = self.access.round(id)?;
         let mut out = String::new();
-        write_round(&mut out, round, 1);
+        write_round(&mut out, &self.access, round, 1);
         Some(out)
     }
 
@@ -133,7 +122,7 @@ impl<'a> MarkdownSerializer<'a> {
     ) -> Option<String> {
         let occurrence = self.access.context_occurrence(round_id, direction, index)?;
         let mut out = String::new();
-        write_occurrence_document(&mut out, occurrence, 1, true);
+        write_occurrence_document(&mut out, &self.access, occurrence, 1, true);
         Some(out)
     }
 
@@ -146,12 +135,24 @@ impl<'a> MarkdownSerializer<'a> {
     ) -> Option<String> {
         let occurrence = self.access.context_occurrence(round_id, direction, index)?;
         let mut out = String::new();
-        write_occurrence_content(&mut out, occurrence, 2);
+        write_occurrence_content(&mut out, &self.access, occurrence, 2);
         Some(out)
     }
 }
 
+fn ensure_blank(out: &mut String) {
+    if out.is_empty() || out.ends_with("\n\n") {
+        return;
+    }
+    if out.ends_with('\n') {
+        out.push('\n');
+    } else {
+        out.push_str("\n\n");
+    }
+}
+
 fn heading(out: &mut String, level: usize, title: &str) {
+    ensure_blank(out);
     let level = level.clamp(1, 6);
     out.push_str(&"#".repeat(level));
     out.push(' ');
@@ -169,6 +170,7 @@ fn push_line(out: &mut String, line: &str) {
 }
 
 fn write_text_block(out: &mut String, text: &str) {
+    ensure_blank(out);
     out.push_str(text);
     if !text.ends_with('\n') {
         out.push('\n');
@@ -197,6 +199,7 @@ fn inline_code(text: &str) -> String {
 }
 
 fn write_fenced(out: &mut String, content: &str, language: &str) {
+    ensure_blank(out);
     let mut max = 0usize;
     let mut run = 0usize;
     for ch in content.chars() {
@@ -301,19 +304,6 @@ fn usage_text(usage: Option<&semantic::Tokens>) -> String {
     }
 }
 
-fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::BaseInstructions => "base instructions",
-        Role::System => "system",
-        Role::Developer => "developer",
-        Role::User => "user",
-        Role::Commentary => "commentary",
-        Role::FinalAnswer => "final answer",
-        Role::Assistant => "assistant",
-        Role::Other => "message",
-    }
-}
-
 fn session_title(title: &SessionTitle) -> String {
     match title {
         SessionTitle::Established(title) => title.clone(),
@@ -378,38 +368,6 @@ fn write_diagnostics(out: &mut String, diagnostics: &[Diagnostic<'_>]) {
         );
     }
     out.push('\n');
-}
-
-fn write_observation(out: &mut String, observation: &Observation) {
-    push_line(
-        out,
-        &format!(
-            "- Line {} · {}",
-            observation.line,
-            inline_code(&observation.event)
-        ),
-    );
-    if let Some(ordinal) = observation.ordinal {
-        push_line(out, &format!("  - Ordinal: {ordinal}"));
-    }
-    if let Some(observed_at) = &observation.observed_at {
-        push_line(
-            out,
-            &format!("  - Observed at: {}", inline_code(observed_at)),
-        );
-    }
-    if let Some(duration) = observation.duration_ms {
-        push_line(out, &format!("  - Duration: {duration} ms"));
-    }
-    for (key, value) in &observation.native {
-        if !value.is_null() {
-            let value = value.to_string();
-            push_line(
-                out,
-                &format!("  - {}: {}", inline_code(key), inline_code(&value)),
-            );
-        }
-    }
 }
 
 fn write_activity(
@@ -517,16 +475,29 @@ fn write_activity_body(
             push_line(out, &format!("- Sampled through: {sampled}"));
         }
     }
-    if let Content::Model(model) = &view.content {
-        if model.response_recorded {
-            push_line(out, "- Response recorded: true");
+    match &view.content {
+        Content::Model(model) => {
+            if model.response_recorded {
+                push_line(out, "- Response recorded: true");
+            }
+            if model.missing_outputs {
+                push_line(out, "- Coverage: response items unavailable");
+            }
+            if let Some(response) = &model.response_timing {
+                write_response_timing(out, response);
+            }
         }
-        if model.missing_outputs {
-            push_line(out, "- Coverage: response items unavailable");
+        Content::Shell(shell) => {
+            if let Some(code) = shell.exit_code {
+                push_line(out, &format!("- Exit code: {code}"));
+            }
         }
-        if let Some(response) = &model.response_timing {
-            write_response_timing(out, response);
+        Content::Tool(tool) => {
+            if let Some(duration) = tool.call_to_result {
+                push_line(out, &format!("- Call to result: ≈{}", elapsed(duration)));
+            }
         }
+        _ => {}
     }
     for gap in activity.gaps() {
         push_line(out, &format!("- Gap: {}", one_line(gap)));
@@ -538,7 +509,7 @@ fn write_activity_body(
     }
     out.push('\n');
 
-    let content = write_semantic_content(out, view, level + 1);
+    let content = write_semantic_content(out, access.session(), view, level + 1);
     if !content {
         push_line(out, "No content recorded");
         out.push('\n');
@@ -562,7 +533,6 @@ fn write_activity_body(
     }
 
     write_relationships(out, access, activity);
-    write_records(out, activity, level + 2);
 
     if include_session_diagnostics {
         let diagnostics: Vec<_> = access.diagnostics().collect();
@@ -743,459 +713,53 @@ fn write_relationships(
     }
 }
 
-fn write_records(out: &mut String, activity: ActivityResource<'_>, level: usize) {
-    if !activity.records().is_empty() {
-        heading(out, level, "Records");
-        for record in activity.records() {
-            write_observation(out, record);
-        }
-        out.push('\n');
-    }
-    for record in activity.records() {
-        if let Some(raw) = activity.raw_record(record.line) {
-            heading(
-                out,
-                level + 1,
-                &format!("Raw record · line {}", record.line),
-            );
-            let pretty = serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string());
-            write_fenced(out, &pretty, "json");
-        }
-    }
-}
-
-fn write_semantic_content(out: &mut String, view: &SemanticActivity<'_>, level: usize) -> bool {
-    match &view.content {
-        Content::Message(message) => {
-            write_message_body(out, message);
-            true
-        }
-        Content::Model(model) => write_model_content(out, model, level),
-        Content::Tool(tool) => write_tool_content(out, tool, level, true),
-        Content::Shell(shell) => write_shell_content(out, shell, level),
-        Content::Files(files) => write_files_content(out, files, level),
-        Content::Generic(generic) => write_generic_content(out, generic, level),
-    }
-}
-
-fn write_message_body(out: &mut String, message: &Message<'_>) {
-    let Some(parts) = &message.body.parts else {
-        push_line(out, "Content unavailable");
-        out.push('\n');
-        return;
-    };
-    if parts.iter().all(|part| part.is_empty()) {
-        push_line(out, "(empty)");
-        out.push('\n');
-        return;
-    }
-    let text = parts.join("\n");
-    write_text_block(out, &text);
-}
-
-fn write_message_section(out: &mut String, message: &Message<'_>, level: usize, title: &str) {
-    heading(out, level, title);
-    push_line(
-        out,
-        &format!(
-            "- Evidence: {} · line {}",
-            message.body.evidence.as_str(),
-            message.body.line
-        ),
-    );
-    if let Some(content_id) = message.body.content_id {
-        push_line(out, &format!("- Content ID: {}", inline_code(content_id)));
-    }
-    out.push('\n');
-    write_message_body(out, message);
-}
-
-fn write_model_content(out: &mut String, model: &Model<'_>, level: usize) -> bool {
-    let mut wrote = false;
-    if !model.inputs.is_empty() {
-        heading(out, level, "Inputs");
-        for (index, message) in model.inputs.iter().enumerate() {
-            write_message_section(
-                out,
-                message,
-                level + 1,
-                &format!("Input {} · {}", index + 1, role_name(message.role)),
-            );
-        }
-        wrote = true;
-    }
-    if !model.reasoning.is_empty() {
-        heading(out, level, "Reasoning");
-        for (index, reasoning) in model.reasoning.iter().enumerate() {
-            heading(
-                out,
-                level + 1,
-                &format!(
-                    "Reasoning {} · {} · line {}",
-                    index + 1,
-                    reasoning.evidence.as_str(),
-                    reasoning.line
-                ),
-            );
-            match &reasoning.parts {
-                Some(parts) if parts.iter().all(|part| part.is_empty()) => {
-                    push_line(out, "(empty)");
+fn write_semantic_content(
+    out: &mut String,
+    session: &Session,
+    view: &SemanticActivity<'_>,
+    level: usize,
+) -> bool {
+    let document = document::content(session, view);
+    for block in document.blocks {
+        match block.kind {
+            BlockKind::Section(title) => heading(out, level, &title),
+            BlockKind::Metrics(text) => push_line(out, &format!("- {}", one_line(&text))),
+            BlockKind::Field { key, value, code } => {
+                if let Some(language) = code {
+                    push_line(out, &format!("- {}:", inline_code(&key)));
                     out.push('\n');
-                }
-                Some(parts) => write_text_block(out, &parts.join("\n")),
-                None => {
-                    push_line(out, "Reasoning text unavailable from the source");
+                    write_fenced(out, &value, language);
+                } else if value.contains('\n') {
+                    push_line(out, &format!("- {}:", inline_code(&key)));
                     out.push('\n');
-                }
-            }
-        }
-        wrote = true;
-    }
-    if !model.outputs.is_empty() {
-        heading(out, level, "Outputs");
-        for (index, message) in model.outputs.iter().enumerate() {
-            let title = match message.role {
-                Role::Commentary => "Commentary",
-                Role::FinalAnswer => "Final answer",
-                Role::Assistant => "Assistant response",
-                _ => "Model output",
-            };
-            write_message_section(
-                out,
-                message,
-                level + 1,
-                &format!("Output {} · {title}", index + 1),
-            );
-        }
-        wrote = true;
-    }
-    wrote
-}
-
-fn write_data(out: &mut String, data: &Data<'_>) {
-    match data {
-        Data::Text(text) => {
-            if text.is_empty() {
-                push_line(out, "(empty)");
-                out.push('\n');
-            } else {
-                write_fenced(out, text, "text");
-            }
-        }
-        Data::Object(fields) if !fields.is_empty() => {
-            for (key, value) in fields {
-                match value {
-                    Data::Text(text) if !text.contains('\n') => {
-                        push_line(out, &format!("- {}: {}", inline_code(key), text));
-                    }
-                    Data::Bool(value) => {
-                        push_line(out, &format!("- {}: {value}", inline_code(key)));
-                    }
-                    Data::Number(value) => {
-                        push_line(out, &format!("- {}: {value}", inline_code(key)));
-                    }
-                    Data::Null => {
-                        push_line(out, &format!("- {}: null", inline_code(key)));
-                    }
-                    Data::Text(text) => {
-                        push_line(out, &format!("- {}:", inline_code(key)));
-                        out.push('\n');
-                        write_fenced(out, text, "text");
-                    }
-                    other => {
-                        push_line(out, &format!("- {}:", inline_code(key)));
-                        out.push('\n');
-                        let json = serde_json::to_string_pretty(other).unwrap_or_default();
-                        write_fenced(out, &json, "json");
-                    }
-                }
-            }
-            out.push('\n');
-        }
-        other => {
-            let json = serde_json::to_string_pretty(other).unwrap_or_default();
-            write_fenced(out, &json, "json");
-        }
-    }
-}
-
-fn write_tool_content(out: &mut String, tool: &Tool<'_>, level: usize, metadata: bool) -> bool {
-    let mut wrote = false;
-    for (index, call) in tool.calls.iter().enumerate() {
-        wrote = true;
-        let title = if tool.calls.len() == 1 {
-            "Input".to_string()
-        } else {
-            format!("Input {}", index + 1)
-        };
-        heading(out, level, &title);
-        if let Some(status) = call.status {
-            push_line(out, &format!("- Status: {}", inline_code(status)));
-        }
-        if let Some(arguments) = &call.arguments {
-            out.push('\n');
-            write_data(out, arguments);
-        } else if metadata {
-            push_line(out, "- Arguments not recorded");
-            out.push('\n');
-        }
-    }
-    for (index, result) in tool.results.iter().enumerate() {
-        wrote = true;
-        let title = if tool.results.len() == 1 {
-            "Result".to_string()
-        } else {
-            format!("Result {}", index + 1)
-        };
-        heading(out, level, &title);
-        if let Some(wrapper) = &result.wrapper {
-            let outcome = match wrapper.status {
-                semantic::Status::Completed => "completed",
-                _ => "failed",
-            };
-            push_line(
-                out,
-                &format!(
-                    "- Script {outcome} · {} · {}",
-                    elapsed(wrapper.duration),
-                    wrapper.evidence.as_str()
-                ),
-            );
-        }
-        out.push('\n');
-        match &result.parts {
-            Some(parts) => {
-                if !write_parts(out, parts, level + 1) {
-                    push_line(out, "(empty)");
-                    out.push('\n');
-                }
-            }
-            None => {
-                push_line(out, "Content unavailable");
-                out.push('\n');
-            }
-        }
-    }
-    if let Some(duration) = tool.call_to_result {
-        if metadata {
-            push_line(out, &format!("- Call to result: ≈{}", elapsed(duration)));
-            out.push('\n');
-        }
-    }
-    wrote
-}
-
-fn command_text(command: &Command<'_>) -> String {
-    match command {
-        Command::Line(line) => (*line).to_owned(),
-        Command::Argv(args) => args
-            .iter()
-            .map(|arg| {
-                if arg.is_empty() || arg.contains(char::is_whitespace) || arg.contains('"') {
-                    format!("{arg:?}")
+                    write_text_block(out, &value);
                 } else {
-                    (*arg).to_owned()
+                    push_line(out, &format!("- {}: {}", inline_code(&key), value));
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+            }
+            BlockKind::Text(text) => {
+                if !text.is_empty() {
+                    write_text_block(out, &text);
+                }
+            }
+            BlockKind::Message { parts, .. } => {
+                let text = parts.join("\n");
+                write_text_block(out, &text);
+            }
+            BlockKind::Command { language, script } => write_fenced(out, &script, language),
+            BlockKind::Code { language, text } => write_fenced(out, &text, language),
+            BlockKind::Diff(diff) => write_fenced(out, &diff, "diff"),
+        }
     }
+    true
 }
 
-fn write_shell_content(out: &mut String, shell: &super::semantic::Shell<'_>, level: usize) -> bool {
-    let mut wrote = false;
-    if shell.command.is_some() || shell.script.is_some() {
-        heading(out, level, "Command");
-        let text = shell
-            .script
-            .map(str::to_owned)
-            .or_else(|| shell.command.as_ref().map(command_text))
-            .unwrap_or_default();
-        write_fenced(out, &text, "");
-        wrote = true;
-    }
-    if let Some(name) = shell.shell {
-        push_line(out, &format!("- Shell: {}", inline_code(name)));
-    }
-    if let Some(cwd) = shell.cwd {
-        push_line(out, &format!("- Working directory: {}", inline_code(cwd)));
-    }
-    for path in &shell.paths {
-        push_line(out, &format!("- Path: {}", inline_code(path)));
-    }
-    if let Some(exit_code) = shell.exit_code {
-        push_line(out, &format!("- Exit code: {exit_code}"));
-    }
-    if shell.shell.is_some()
-        || shell.cwd.is_some()
-        || !shell.paths.is_empty()
-        || shell.exit_code.is_some()
-    {
-        out.push('\n');
-    }
-    if let Some(output) = &shell.output {
-        heading(out, level, "Output");
-        if !write_parts(out, output, level + 1) {
-            push_line(out, "(empty)");
-            out.push('\n');
-        }
-        wrote = true;
-    }
-    wrote
-}
-
-fn operation_name(operation: &Option<Operation<'_>>) -> String {
-    match operation {
-        Some(Operation::Add) => "Add".into(),
-        Some(Operation::Update) => "Update".into(),
-        Some(Operation::Delete) => "Delete".into(),
-        Some(Operation::Move) => "Move".into(),
-        Some(Operation::Other(name)) => one_line(name),
-        None => "File change".into(),
-    }
-}
-
-fn write_files_content(out: &mut String, files: &super::semantic::Files<'_>, level: usize) -> bool {
-    let mut wrote = false;
-    if let Some(changes) = &files.changes {
-        wrote = true;
-        if changes.is_empty() {
-            push_line(out, "No file changes");
-            out.push('\n');
-        }
-        for change in changes {
-            heading(out, level, &operation_name(&change.operation));
-            push_line(out, &format!("- Path: {}", inline_code(change.path)));
-            if let Some(destination) = change.destination {
-                push_line(out, &format!("- Destination: {}", inline_code(destination)));
-            }
-            if let Some(diff) = change.diff {
-                write_fenced(out, diff, "diff");
-            }
-            if let Some(content) = change.content {
-                write_fenced(out, content, "text");
-            }
-            out.push('\n');
-        }
-    }
-    for (title, value) in [("Output", files.stdout), ("Error output", files.stderr)] {
-        if let Some(text) = value {
-            heading(out, level, title);
-            write_fenced(out, text, "text");
-            wrote = true;
-        }
-    }
-    wrote
-}
-
-fn write_generic_content(out: &mut String, generic: &Generic<'_>, level: usize) -> bool {
-    match generic {
-        Generic::Retrieval { query, result } => {
-            let mut wrote = false;
-            if let Some(query) = query {
-                heading(out, level, "Query");
-                write_text_block(out, query);
-                wrote = true;
-            }
-            if let Some(result) = result {
-                heading(out, level, "Result");
-                match &result.parts {
-                    Some(parts) if parts.iter().all(|part| part.is_empty()) => {
-                        push_line(out, "(empty)");
-                        out.push('\n');
-                    }
-                    Some(parts) => write_text_block(out, &parts.join("\n")),
-                    None => {
-                        push_line(out, "Content unavailable");
-                        out.push('\n');
-                    }
-                }
-                wrote = true;
-            }
-            wrote
-        }
-        Generic::Compaction {
-            previous_window,
-            window,
-        } => {
-            let mut wrote = false;
-            if let Some(previous) = previous_window {
-                push_line(
-                    out,
-                    &format!("- Previous window: {}", inline_code(previous)),
-                );
-                wrote = true;
-            }
-            if let Some(window) = window {
-                push_line(out, &format!("- Window: {}", inline_code(window)));
-                wrote = true;
-            }
-            if wrote {
-                out.push('\n');
-            }
-            wrote
-        }
-        Generic::Child { thread } => {
-            if let Some(thread) = thread {
-                push_line(out, &format!("- Thread: {}", inline_code(thread)));
-                out.push('\n');
-                true
-            } else {
-                false
-            }
-        }
-    }
-}
-
-fn write_parts(out: &mut String, parts: &[Part<'_>], level: usize) -> bool {
-    let mut wrote = false;
-    let mut number = 0usize;
-    for part in parts {
-        wrote = true;
-        match part {
-            Part::Text(text) => {
-                if text.is_empty() {
-                    push_line(out, "(empty)");
-                    out.push('\n');
-                } else {
-                    write_fenced(out, text, "text");
-                }
-            }
-            Part::Other(data) => write_data(out, data),
-            Part::Command(chunk) => {
-                number += 1;
-                if number > 1 {
-                    heading(out, level, &format!("Execution {number}"));
-                } else if level > 1 {
-                    push_line(out, &format!("- Execution {number}"));
-                }
-                let mut metrics = Vec::new();
-                if let Some(code) = chunk.exit_code {
-                    metrics.push(format!("exit {code}"));
-                }
-                if let Some(duration) = chunk.duration() {
-                    metrics.push(elapsed(duration));
-                }
-                if let Some(tokens) = chunk.original_token_count {
-                    metrics.push(format!("{tokens} original tokens"));
-                }
-                metrics.push(chunk.evidence.as_str().to_string());
-                push_line(out, &format!("- {}", metrics.join(" · ")));
-                if let Some(id) = &chunk.chunk_id {
-                    push_line(out, &format!("- Chunk: {}", inline_code(id)));
-                }
-                if let Some(id) = chunk.session_id {
-                    push_line(out, &format!("- Session: {id}"));
-                }
-                out.push('\n');
-                write_fenced(out, &chunk.output, "text");
-            }
-        }
-    }
-    wrote
-}
-
-fn write_round(out: &mut String, round: RoundResource<'_>, level: usize) {
+fn write_round(
+    out: &mut String,
+    access: &SessionAccess<'_>,
+    round: RoundResource<'_>,
+    level: usize,
+) {
     let model = round.model();
     let view = model.semantic();
     heading(
@@ -1233,7 +797,7 @@ fn write_round(out: &mut String, round: RoundResource<'_>, level: usize) {
         out.push('\n');
     } else {
         for occurrence in inputs {
-            write_round_occurrence(out, occurrence, level + 2);
+            write_round_occurrence(out, access, occurrence, level + 2);
         }
     }
 
@@ -1244,12 +808,17 @@ fn write_round(out: &mut String, round: RoundResource<'_>, level: usize) {
         out.push('\n');
     } else {
         for occurrence in outputs {
-            write_round_occurrence(out, occurrence, level + 2);
+            write_round_occurrence(out, access, occurrence, level + 2);
         }
     }
 }
 
-fn write_round_occurrence(out: &mut String, occurrence: ContextOccurrence<'_>, level: usize) {
+fn write_round_occurrence(
+    out: &mut String,
+    access: &SessionAccess<'_>,
+    occurrence: ContextOccurrence<'_>,
+    level: usize,
+) {
     let position = occurrence.index() + 1;
     let side = match occurrence.direction() {
         ContextDirection::Input => "Input",
@@ -1282,11 +851,12 @@ fn write_round_occurrence(out: &mut String, occurrence: ContextOccurrence<'_>, l
     }
     write_retention_fields(out, occurrence);
     out.push('\n');
-    write_occurrence_content(out, occurrence, level + 1);
+    write_occurrence_content(out, access, occurrence, level + 1);
 }
 
 fn write_occurrence_document(
     out: &mut String,
+    access: &SessionAccess<'_>,
     occurrence: ContextOccurrence<'_>,
     level: usize,
     include_content_heading: bool,
@@ -1335,7 +905,7 @@ fn write_occurrence_document(
     if include_content_heading {
         heading(out, level + 1, "Content");
     }
-    write_occurrence_content(out, occurrence, level + 1);
+    write_occurrence_content(out, access, occurrence, level + 1);
 }
 
 fn write_retention_fields(out: &mut String, occurrence: ContextOccurrence<'_>) {
@@ -1359,34 +929,20 @@ fn write_retention_fields(out: &mut String, occurrence: ContextOccurrence<'_>) {
     }
 }
 
-fn write_occurrence_content(out: &mut String, occurrence: ContextOccurrence<'_>, level: usize) {
-    let Some(value) = occurrence.content() else {
+fn write_occurrence_content(
+    out: &mut String,
+    access: &SessionAccess<'_>,
+    occurrence: ContextOccurrence<'_>,
+    level: usize,
+) {
+    if occurrence.content().is_none() {
         push_line(out, "Content unavailable");
         out.push('\n');
         return;
-    };
+    }
     let view = occurrence.semantic();
-    match view.content {
-        Content::Message(message) => {
-            if message.body.parts.is_some() {
-                write_message_body(out, &message);
-            } else {
-                let pretty =
-                    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-                write_fenced(out, &pretty, "json");
-            }
-        }
-        Content::Tool(tool) => {
-            if !write_tool_content(out, &tool, level, false) {
-                push_line(out, "No content recorded");
-                out.push('\n');
-            }
-        }
-        _ => {
-            if !write_semantic_content(out, &view, level) {
-                push_line(out, "No content recorded");
-                out.push('\n');
-            }
-        }
+    if !write_semantic_content(out, access.session(), &view, level) {
+        push_line(out, "No content recorded");
+        out.push('\n');
     }
 }
