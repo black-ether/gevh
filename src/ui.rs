@@ -1584,7 +1584,7 @@ fn draw_tile(
 ///
 /// Cells are written individually rather than through `set_stringn`, for the same reason the emoji
 /// blocks are: a wide glyph occupies two cells and `set_stringn` would let the second one be
-/// overwritten by the next character. `vt100` tells us which cells are wide, so the continuation
+/// overwritten by the next character. The emulator tells us which cells are wide, so the continuation
 /// cell is written as a blank with the same style and skipped over.
 fn draw_pty_tab(
     f: &mut Frame,

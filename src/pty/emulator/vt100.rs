@@ -1,4 +1,4 @@
-//! Production vt100 backend behind the emulator boundary.
+//! Optional vt100 fallback backend behind the emulator boundary.
 
 use super::{indexed_color, Cell, InputModes, MouseEncoding, MouseTracking, ScreenSnapshot};
 use ratatui::style::{Color as R, Modifier};

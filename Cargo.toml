@@ -8,11 +8,11 @@ description = "Throwaway visual prototype of the Session (fake data, no producti
 default-run = "gevh"
 
 [features]
-# vt100 remains the default backend. Build the isolated Alacritty backend with
-# `--no-default-features --features alacritty`.
-default = ["vt100"]
-vt100 = ["dep:vt100"]
+# Alacritty is the default backend. Build the optional vt100 fallback with
+# `--no-default-features --features vt100`.
+default = ["alacritty"]
 alacritty = ["dep:alacritty_terminal"]
+vt100 = ["dep:vt100"]
 
 # Pins copied from gev-editor. Do not bump without asking.
 [dependencies]
@@ -33,9 +33,9 @@ unicode-segmentation = "1.14.0"
 # Approved addition: the same pty layer herdr uses, so the real-shell tab works on Unix (forkpty)
 # and Windows (ConPTY). This is the only new dependency.
 portable-pty = "0.9.0"
-# Parses the pty's raw output into a screen. Lighter than herdr's ghostty-vt: pure Rust, no FFI.
+# Optional emulator fallback selected by the `vt100` feature.
 vt100 = { version = "0.18.1", optional = true }
-# Optional alternate emulator backend selected by the `alacritty` feature.
+# Default emulator backend selected by the `alacritty` feature.
 alacritty_terminal = { version = "=0.26.0", default-features = false, optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 

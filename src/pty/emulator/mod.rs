@@ -18,7 +18,7 @@ use alacritty::Engine as Backend;
 #[cfg(all(not(feature = "alacritty"), feature = "vt100"))]
 use vt100::Engine as Backend;
 #[cfg(not(any(feature = "alacritty", feature = "vt100")))]
-compile_error!("enable either the default `vt100` feature or the `alacritty` feature");
+compile_error!("enable either the default `alacritty` feature or the `vt100` fallback feature");
 
 #[cfg(test)]
 mod tests;

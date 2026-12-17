@@ -2,8 +2,8 @@
 //! terminal emulator boundary in `pty::emulator`.
 //!
 //! The emulator is replaceable without changing portable-pty transport, process
-//! lifecycle, workspace ownership or pane placement. vt100 remains the default
-//! backend; the `alacritty` Cargo feature selects the alacritty_terminal backend.
+//! lifecycle, workspace ownership or pane placement. Alacritty is the default
+//! backend; the `vt100` Cargo feature selects the optional vt100 fallback.
 
 mod emulator;
 mod input;

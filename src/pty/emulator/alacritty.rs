@@ -1,4 +1,4 @@
-//! Alacritty backend behind the emulator boundary.
+//! Default Alacritty backend behind the emulator boundary.
 //!
 //! Compatibility handling lives in a `Handler` wrapper around `Term`, so raw
 //! bytes are never rewritten before parsing. The wrapper maps the legacy X10
@@ -240,11 +240,13 @@ impl Engine {
         };
         let listener = Listener::default();
         let replies = Arc::clone(&listener.replies);
-        let mut config = Config::default();
-        config.scrolling_history = history;
-        config.kitty_keyboard = false;
-        // gevh never performs clipboard operations from emulator sequences.
-        config.osc52 = Osc52::Disabled;
+        let config = Config {
+            scrolling_history: history,
+            kitty_keyboard: false,
+            // gevh never performs clipboard operations from emulator sequences.
+            osc52: Osc52::Disabled,
+            ..Config::default()
+        };
         let mut inner = Term::new(config, &size, listener);
         // gevh enables alternate scrolling only through an explicit mode 1007.
         Handler::unset_private_mode(&mut inner, NamedPrivateMode::AlternateScroll.into());
