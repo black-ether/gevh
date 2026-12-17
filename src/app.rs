@@ -170,6 +170,15 @@ pub struct CustomShell {
     pub error: Option<String>,
 }
 
+/// Path prompt and feedback state for exporting one session as Markdown.
+pub struct ExportPrompt {
+    pub session: SessionId,
+    pub input: PromptInput,
+    pub error: Option<String>,
+    /// The actual saved path after a successful write.
+    pub saved: Option<String>,
+}
+
 /// Identifies a shell for the lifetime of this workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShellId(u64);
@@ -208,6 +217,7 @@ pub struct HitRects {
     pub metadata_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub detail_pin_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) detail_copy_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) export_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
     /// (stable tab id, owning pane, rect) for each tab drawn last frame.
     pub tabs: Vec<(TabId, crate::bsp::PaneId, Rect)>,
@@ -420,6 +430,7 @@ pub struct App {
     /// Open harness-aware Discover popup beneath a Session tab's menu.
     pub discover_menu: Option<DiscoverMenu>,
     pub custom_shell: Option<CustomShell>,
+    pub(crate) export_prompt: Option<ExportPrompt>,
     pub settings_page: SettingsPage,
     pub(crate) prompt: PromptInput,
     last_tick: Instant,
@@ -810,6 +821,7 @@ impl App {
             session_menu: None,
             discover_menu: None,
             custom_shell: None,
+            export_prompt: None,
             settings_page: SettingsPage::default(),
             theme: crate::appearance::Theme::default(),
             session_colors: crate::appearance::SessionColors::default(),
@@ -1897,6 +1909,13 @@ impl App {
             prompt.input.paste(text);
             return;
         }
+        if let Some(prompt) = &mut self.export_prompt {
+            if prompt.saved.is_none() {
+                prompt.input.paste(text);
+                prompt.error = None;
+            }
+            return;
+        }
         if self.layout_menu.is_some()
             || self.bottom_menu.is_some()
             || self.tab_menu.is_some() && self.custom_shell.is_none()
@@ -2059,6 +2078,7 @@ mod catalog;
 mod codex_watch;
 mod detail;
 mod discovery;
+mod export;
 mod input_key;
 mod input_mouse;
 mod panes;

@@ -38,6 +38,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if let Some(prompt) = &app.custom_shell {
             draw_custom_shell(frame, prompt, &palette, " Shell executable path ");
         }
+        if let Some(prompt) = &app.export_prompt {
+            draw_export_prompt(frame, prompt, &palette);
+        }
         if app.confirm_quit {
             draw_quit_confirmation(frame, app);
         }
@@ -476,6 +479,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_custom_shell(frame, prompt, &palette, " Shell executable path ");
         hits.file_links.clear();
     }
+    if let Some(prompt) = &app.export_prompt {
+        draw_export_prompt(frame, prompt, &palette);
+        hits.file_links.clear();
+    }
     if app.confirm_quit {
         draw_quit_confirmation(frame, app);
     }
@@ -567,6 +574,22 @@ fn draw_custom_shell(
     palette: &Palette,
     title: &str,
 ) {
+    draw_path_prompt(
+        frame,
+        &prompt.input,
+        prompt.error.as_deref(),
+        palette,
+        title,
+    );
+}
+
+fn draw_path_prompt(
+    frame: &mut Frame,
+    input: &crate::app::PromptInput,
+    error: Option<&str>,
+    palette: &Palette,
+    title: &str,
+) {
     let screen = frame.area();
     let width = screen.width.min(70);
     let height = screen.height.min(6);
@@ -583,9 +606,9 @@ fn draw_custom_shell(
     frame.render_widget(Clear, popup);
     frame.render_widget(Block::bordered().title(title).style(style), popup);
     let field_width = usize::from(width - 2);
-    let caret = prompt.input.cursor;
+    let caret = input.cursor;
     let mut offset = 0;
-    let before = prompt.input.text[..caret]
+    let before = input.text[..caret]
         .iter()
         .rev()
         .take_while(|c| {
@@ -597,7 +620,7 @@ fn draw_custom_shell(
             true
         })
         .count();
-    let visible: String = prompt.input.text[caret - before..].iter().collect();
+    let visible: String = input.text[caret - before..].iter().collect();
     let field = Rect::new(popup.x + 1, popup.y + 1, width - 2, 1);
     frame.render_widget(Paragraph::new(visible).style(style), field);
     frame.set_cursor_position((field.x + offset as u16, field.y));
@@ -608,17 +631,58 @@ fn draw_custom_shell(
             hints,
         );
     }
-    if let Some(error) = &prompt.error {
+    if let Some(error) = error {
         let lines = height.saturating_sub(4);
         if lines > 0 {
             frame.render_widget(
-                Paragraph::new(error.as_str())
+                Paragraph::new(error)
                     .style(style.fg(Color::LightRed))
                     .wrap(Wrap { trim: true }),
                 Rect::new(field.x, field.y + 2, field.width, lines),
             );
         }
     }
+}
+
+fn draw_export_prompt(frame: &mut Frame, prompt: &crate::app::ExportPrompt, palette: &Palette) {
+    if prompt.saved.is_none() {
+        draw_path_prompt(
+            frame,
+            &prompt.input,
+            prompt.error.as_deref(),
+            palette,
+            " Export session Markdown ",
+        );
+        return;
+    }
+    let screen = frame.area();
+    let width = screen.width.min(78);
+    let height = screen.height.min(8);
+    if width < 3 || height < 3 {
+        return;
+    }
+    let popup = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let style = Style::new().fg(Color::White).bg(palette.surface);
+    let saved = prompt.saved.as_deref().unwrap_or_default();
+    let text = format!(
+        "Saved session export to:
+{saved}
+
+Enter/Esc to close"
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(Block::bordered().title(" Export complete ").style(style))
+            .style(style)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
 }
 
 fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
@@ -2023,9 +2087,40 @@ fn draw_pane(
                     f.buffer_mut()[(x, y)].set_fg(palette.muted);
                 }
             }
+            let controls_left = if y == inner.y { x } else { inner.x };
+            let export_space = start.saturating_sub(controls_left).saturating_sub(1);
+            let export_label = if export_space >= 7 {
+                " Export"
+            } else if export_space >= 4 {
+                " Exp"
+            } else {
+                ""
+            };
+            let export_width = export_label.width() as u16;
+            let export_rect = if !export_label.is_empty() && export_space >= export_width {
+                let rect = Rect::new(start - 1 - export_width, y, export_width, 1);
+                let style = if imported {
+                    Style::new().fg(ink).bold()
+                } else {
+                    Style::new().fg(palette.muted)
+                };
+                f.buffer_mut().set_stringn(
+                    rect.x,
+                    rect.y,
+                    export_label,
+                    export_width.into(),
+                    style,
+                );
+                hits.export_buttons.push((id, rect));
+                Some(rect)
+            } else {
+                None
+            };
             if imported {
-                let (right_edge, y, room) = if room >= needed {
-                    (start - 1, y, room - width - 1)
+                let mode_right = export_rect.map_or(start - 1, |rect| rect.x.saturating_sub(1));
+                let mode_room = mode_right.saturating_sub(controls_left);
+                let (right_edge, y, room) = if mode_room >= 3 {
+                    (mode_right, y, mode_room)
                 } else {
                     (inner.right(), area.bottom() - 1, inner.width)
                 };
@@ -2035,7 +2130,7 @@ fn draw_pane(
                     _ => ("E", "C"),
                 };
                 let width = (left.len() + right.len() + 3) as u16;
-                let button = Rect::new(right_edge - width, y, width, 1);
+                let button = Rect::new(right_edge.saturating_sub(width), y, width, 1);
                 let active = Style::new()
                     .fg(if light_pane {
                         palette.background

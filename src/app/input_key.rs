@@ -153,6 +153,32 @@ impl App {
             return;
         }
 
+        if let Some(mut prompt) = self.export_prompt.take() {
+            if prompt.saved.is_some() {
+                match key.code {
+                    KeyCode::Enter | KeyCode::Esc => return,
+                    _ => {
+                        self.export_prompt = Some(prompt);
+                        return;
+                    }
+                }
+            }
+            match key.code {
+                KeyCode::Esc => return,
+                KeyCode::Enter => {
+                    self.submit_export_prompt(prompt);
+                    return;
+                }
+                _ => {
+                    prompt.input.edit(key);
+                    prompt.error = None;
+                    self.feedback = None;
+                    self.export_prompt = Some(prompt);
+                    return;
+                }
+            }
+        }
+
         if self.confirm_quit {
             match (key.code, key.modifiers) {
                 (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE) => {

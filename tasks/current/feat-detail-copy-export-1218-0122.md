@@ -142,12 +142,12 @@ Stop after reporting.
 - [ ] Confirm Q2.1 committed; record starting revision
 - [x] Detail Copy control and complete Markdown copy (Execution, Context, Follow/Pinned)
 - [x] Detail Copy viewport/folding independence, feedback, invalid/stale rejection
-- [ ] Session Export control and complete chronological Execution Markdown export
-- [ ] Export snapshot, metadata/markers, serializer reuse, wall-mode independence
-- [ ] Filename sanitization, overwrite protection, path/failure feedback
-- [ ] Serialization only on request, no unnecessary clones, failure isolation
-- [ ] Focused tests for all listed cases
-- [ ] Verify exported Markdown against gev and Codex fixtures
+- [x] Session Export control and complete chronological Execution Markdown export
+- [x] Export snapshot, metadata/markers, serializer reuse, wall-mode independence
+- [x] Filename sanitization, overwrite protection, path/failure feedback
+- [x] Serialization only on request, no unnecessary clones, failure isolation
+- [x] Focused tests for all listed cases
+- [x] Verify exported Markdown against gev and Codex fixtures
 - [ ] Focused tests, formatting, strict Clippy, one integration gate
 - [ ] Physical testing instructions
 - [ ] Commit locally only
@@ -156,6 +156,7 @@ Stop after reporting.
 
 - 2026-12-18 01:22:07 +0800 CST: Created task record; confirmed Q2.1 committed at `076d54d`.
 - Detail Copy: added Detail `Copy` control, on-demand target resolution through the shared serializer, clipboard queue and concise feedback; focused tests pass.
+- 2026-12-18 01:34:47 +0800 CST: Session Export implemented with Session header control, path prompt, sanitized default filename, create-new write, complete Execution serializer output and live snapshot/failure tests; focused tests, full lib suite, integration gate, fmt and strict Clippy pass.
 
 ## Report
 

@@ -1,10 +1,11 @@
 use super::test_support::*;
-use super::workspace::{SessionSource, StaticSession};
+use super::workspace::{Lifecycle, LiveBinding, SessionSource, StaticSession};
 use super::*;
 use crate::session::semantic::{Content, Part};
 use crate::session::{import, Session};
 use ratatui::{backend::TestBackend, Terminal};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn load(adapter: &str, file: &str) -> Session {
     import(adapter, &Path::new("tests/fixtures").join(file)).unwrap()
@@ -326,6 +327,10 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
         Some(expected_round.as_str())
     );
 
+    // Pinning the Context round keeps it as the copy target while Follow would
+    // move to the newly selected occurrence.
+    let pin = app.hits.detail_pin_buttons[0].1;
+    click(&mut app, pin);
     let start = app
         .context()
         .rows
@@ -334,6 +339,16 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
         .expect("round with inputs")
         .start;
     app.view_mut().sel = Some(start);
+    frame(&mut app, &mut terminal);
+    let button = app.hits.detail_copy_buttons[0].1;
+    click(&mut app, button);
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(expected_round.as_str())
+    );
+
+    let pin = app.hits.detail_pin_buttons[0].1;
+    click(&mut app, pin);
     frame(&mut app, &mut terminal);
     let input = app.detail_input(pane).expect("selected context occurrence");
     let expected_occurrence = app
@@ -572,4 +587,273 @@ fn global_ctrl_c_semantics_and_clipboard_copy_remain_unchanged_by_detail_copy() 
     app.confirm_quit = false;
     app.copy_selection = true;
     assert!(app.take_selection_copy().is_none());
+}
+
+fn temp_export_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gevh-q22-{label}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn live_snapshot(snapshot: Session) -> SessionSource {
+    let mut binding = LiveBinding::waiting(ShellId(0), "gev");
+    binding.state = Lifecycle::Following;
+    binding.installed = Some(snapshot);
+    SessionSource::Live(binding)
+}
+
+#[test]
+fn export_control_writes_complete_execution_markdown_under_presentation_filtering() {
+    let mut app = App::from_session(load("codex", "codex.jsonl"));
+    let id = app.current_session_id();
+    // Context mode, a narrow viewport and a parked selection must not narrow
+    // the export to the currently visible or currently projected bricks.
+    app.view_mut().in_context = true;
+    app.view_mut().sel = Some(1);
+    app.view_mut().follow = false;
+    app.view_mut().scroll = 0;
+    let mut terminal = Terminal::new(TestBackend::new(120, 18)).unwrap();
+    frame(&mut app, &mut terminal);
+    let button = app
+        .hits
+        .export_buttons
+        .iter()
+        .find(|(pane, _)| *pane == app.win.layout.focus())
+        .expect("Session Export control")
+        .1;
+    let dir = temp_export_dir("control");
+    let path = dir.join("full-session.md");
+
+    click(&mut app, button);
+    let prompt = app.export_prompt.as_ref().expect("export path prompt");
+    assert!(prompt.saved.is_none() && prompt.error.is_none());
+    assert!(
+        prompt
+            .input
+            .text
+            .iter()
+            .collect::<String>()
+            .ends_with(".md"),
+        "default export filename should carry a Markdown extension"
+    );
+    assert!(!path.exists(), "opening the prompt must not write a file");
+
+    {
+        let prompt = app.export_prompt.as_mut().unwrap();
+        let text: Vec<char> = path.to_string_lossy().chars().collect();
+        prompt.input.cursor = text.len();
+        prompt.input.text = text;
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 18);
+    let prompt = app.export_prompt.as_ref().expect("saved feedback prompt");
+    assert_eq!(
+        prompt.saved.as_deref(),
+        Some(path.to_string_lossy().as_ref())
+    );
+    assert!(prompt.error.is_none());
+    assert!(app
+        .feedback
+        .as_deref()
+        .is_some_and(|text| text.contains(&path.to_string_lossy().to_string())));
+
+    let expected = app.ws.session_access(id).unwrap().markdown_execution();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, expected);
+    assert!(written.contains("## Activity 1 ·"));
+    assert!(written.contains("## Activity 169 ·"));
+    assert!(written.contains("sample output 24"));
+    assert!(app
+        .ws
+        .session_access(id)
+        .unwrap()
+        .markdown_context()
+        .contains("## Round 01"));
+    assert!(!written.contains("## Round 01"));
+    let all_ids: Vec<String> = app
+        .ws
+        .session_access(id)
+        .unwrap()
+        .activity_ids()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(all_ids.len(), 169);
+    for id in &all_ids {
+        assert!(written.contains(&format!("- Activity ID: `{id}`")));
+    }
+
+    frame(&mut app, &mut terminal);
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("Saved session export to:"));
+    assert!(screen.contains(&path.to_string_lossy().to_string()));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 18);
+    assert!(app.export_prompt.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn export_filename_sanitization_and_default_derivation() {
+    use super::export::sanitize_export_filename;
+    assert_eq!(
+        sanitize_export_filename(r#"a/b\c:d*e?f"g<h>i|j"#),
+        "a_b_c_d_e_f_g_h_i_j"
+    );
+    assert_eq!(sanitize_export_filename(" .. "), "session");
+    assert_eq!(sanitize_export_filename("CON"), "_CON");
+    assert_eq!(sanitize_export_filename("lpt1.txt"), "_lpt1.txt");
+    assert_eq!(sanitize_export_filename("trailing... "), "trailing");
+    assert!(!sanitize_export_filename("a\0b\nc").contains(['\0', '\n']));
+
+    let mut snapshot = load("gev", "gev/need/events.jsonl");
+    snapshot.metadata.title = crate::session::SessionTitle::Established("Plan: One/Two?".into());
+    let app = App::from_session(snapshot);
+    let name = app
+        .default_export_filename(app.current_session_id())
+        .expect("default filename");
+    assert_eq!(name, "gev-Plan_ One_Two_.md");
+    assert!(!name.contains(['/', '\\', ':', '?', '*']));
+
+    let mut snapshot = load("gev", "gev/need/events.jsonl");
+    snapshot.metadata.title = crate::session::SessionTitle::Established("CON".into());
+    let app = App::from_session(snapshot);
+    let name = app
+        .default_export_filename(app.current_session_id())
+        .unwrap();
+    assert_eq!(name, "gev-CON.md");
+}
+
+#[test]
+fn export_never_overwrites_and_reports_the_real_path_or_failure() {
+    let mut app = App::from_session(load("gev", "gev/need/events.jsonl"));
+    let id = app.current_session_id();
+    let dir = temp_export_dir("overwrite");
+    let path = dir.join("existing.md");
+    std::fs::write(&path, "keep me").unwrap();
+
+    let error = app
+        .write_session_export(id, &path.to_string_lossy())
+        .unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
+
+    let pane = app.win.layout.focus();
+    app.open_export_prompt(pane);
+    {
+        let prompt = app.export_prompt.as_mut().unwrap();
+        let text: Vec<char> = path.to_string_lossy().chars().collect();
+        prompt.input.cursor = text.len();
+        prompt.input.text = text;
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 18);
+    let prompt = app.export_prompt.as_ref().unwrap();
+    assert!(prompt.saved.is_none());
+    assert!(prompt
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("already exists"));
+    assert!(app
+        .feedback
+        .as_deref()
+        .is_some_and(|text| text.contains("Export failed") && text.contains("already exists")));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
+
+    let new_path = dir.join("new.md");
+    let saved = app
+        .write_session_export(id, &new_path.to_string_lossy())
+        .unwrap();
+    assert_eq!(saved, std::path::absolute(&new_path).unwrap());
+    assert!(new_path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn live_snapshot_export_is_coherent_and_failure_isolated() {
+    let partial = load("gev", "gev/need/events.jsonl");
+    let full = load("codex", "codex.jsonl");
+    let mut app = App::new();
+    let live_id = app.ws.insert_synthetic(live_snapshot(partial.clone()));
+    let dir = temp_export_dir("live");
+    let first_path = dir.join("first.md");
+    let second_path = dir.join("second.md");
+
+    app.write_session_export(live_id, &first_path.to_string_lossy())
+        .unwrap();
+    let first = std::fs::read_to_string(&first_path).unwrap();
+    assert_eq!(first, partial.access().markdown_execution());
+    assert!(first.contains("fixture answer"));
+    assert!(!first.contains("sample output 24"));
+
+    // A live update replaces the installed snapshot atomically.
+    app.ws
+        .get_mut(live_id)
+        .unwrap()
+        .install_snapshot(full.clone());
+    let before = app.ws.session_access(live_id).unwrap().markdown_execution();
+    let missing = dir.join("missing").join("export.md");
+    let error = app
+        .write_session_export(live_id, &missing.to_string_lossy())
+        .unwrap_err();
+    assert!(error.contains("Cannot create"), "{error}");
+    assert_eq!(
+        app.ws.session_access(live_id).unwrap().markdown_execution(),
+        before
+    );
+    assert!(app.ws.get(live_id).unwrap().live().is_some());
+
+    app.write_session_export(live_id, &second_path.to_string_lossy())
+        .unwrap();
+    let second = std::fs::read_to_string(&second_path).unwrap();
+    assert_eq!(second, before);
+    assert_eq!(second, full.access().markdown_execution());
+    assert!(second.contains("sample output 24"));
+    assert!(!second.contains("fixture answer"));
+    assert_eq!(std::fs::read_to_string(&first_path).unwrap(), first);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exported_markdown_matches_existing_gev_and_codex_fixtures() {
+    let dir = temp_export_dir("fixtures");
+    for (adapter, file, expected_tokens) in [
+        (
+            "gev",
+            "gev/need/events.jsonl",
+            vec!["fixture answer", "NEED: lines 2-2", "fixture data"],
+        ),
+        (
+            "codex",
+            "codex.jsonl",
+            vec!["sample output 24", "## Session records"],
+        ),
+        (
+            "gev",
+            "broken.jsonl",
+            vec![
+                "## Diagnostics",
+                "Line 2: malformed record",
+                "Content unavailable",
+            ],
+        ),
+    ] {
+        let app = App::from_session(load(adapter, file));
+        let id = app.current_session_id();
+        let path = dir.join(format!("{}.md", file.replace(['/', '.'], "_")));
+        app.write_session_export(id, &path.to_string_lossy())
+            .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let expected = app.ws.session_access(id).unwrap().markdown_execution();
+        assert_eq!(written, expected, "{adapter} {file}");
+        for token in expected_tokens {
+            assert!(written.contains(token), "{adapter} {file}: missing {token}");
+        }
+        assert!(!written.contains('\u{fffd}'));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

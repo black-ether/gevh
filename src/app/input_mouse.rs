@@ -320,6 +320,15 @@ impl App {
             self.detail_scroll_drag = None;
             self.feedback = None;
         }
+        if self
+            .export_prompt
+            .as_ref()
+            .is_some_and(|p| p.saved.is_some())
+            && m.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            self.export_prompt = None;
+            return;
+        }
         if self.child_gesture(m) {
             return;
         }
@@ -358,6 +367,7 @@ impl App {
             || self.confirm_quit
             || self.custom_shell.is_some()
             || self.layout_name.is_some()
+            || self.export_prompt.is_some()
         {
             return;
         }
@@ -789,6 +799,17 @@ impl App {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let point = (m.column, m.row).into();
+                if let Some(&(owner, _)) = self.hits.export_buttons.iter().find(|(owner, rect)| {
+                    rect.contains(point)
+                        && matches!(
+                            self.kind_in(*owner),
+                            crate::app::pane::Kind::Wall | crate::app::pane::Kind::SessionTab(_)
+                        )
+                }) {
+                    self.win.layout.set_focus(owner);
+                    self.open_export_prompt(owner);
+                    return;
+                }
                 if let Some(&(pane, _, size)) = self
                     .hits
                     .size_buttons
