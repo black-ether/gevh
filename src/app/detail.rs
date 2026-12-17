@@ -92,6 +92,80 @@ pub(crate) struct DetailView {
     pub(crate) viewport: TextViewport,
 }
 
+fn detail_copy_status_label(view: &crate::session::semantic::SemanticActivity<'_>) -> &'static str {
+    use crate::data::Status;
+    use crate::session::semantic::Content;
+    let status = Status::from(view.status);
+    match (&view.content, status) {
+        (Content::Message(_), Status::Unknown) => "recorded",
+        (Content::Model(model), Status::Unknown) if model.response_recorded => "Response recorded",
+        (Content::Tool(tool), Status::Unknown) if !tool.results.is_empty() => "Result recorded",
+        _ => match status {
+            Status::Running => "running",
+            Status::Completed => "done",
+            Status::Unknown => "unknown",
+            Status::Incomplete => "incomplete",
+            Status::Failed => "failed",
+            Status::Cancelled => "cancelled",
+        },
+    }
+}
+
+fn detail_copy_progress(
+    record: &SessionRecord,
+    snapshot: &crate::session::Session,
+    view: &crate::session::semantic::SemanticActivity<'_>,
+    position: usize,
+    count: usize,
+) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if let Some(live) = record.live() {
+        return vec![format!(
+            "Observed · {position}/{count} · {}s elapsed",
+            live.seconds
+        )];
+    }
+    let Some(activity) = snapshot.resolve(view.id) else {
+        return Vec::new();
+    };
+    crate::execution::session_progress(record.playback(), activity, position, count, u16::MAX)
+}
+
+fn detail_copy_summary(
+    record: &SessionRecord,
+    snapshot: &crate::session::Session,
+    view: &crate::session::semantic::SemanticActivity<'_>,
+    number: &str,
+    state: &str,
+    in_context: bool,
+    include_timing_rows: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut header = format!("{number}{}  {state}", crate::execution::title(view));
+    let timing = crate::execution::timing(view, in_context);
+    if !timing.is_empty() {
+        header.push_str("  ");
+        header.push_str(&timing);
+    }
+    lines.push(header);
+    if include_timing_rows {
+        lines.extend(crate::execution::execution_timing(view));
+    }
+    let position = record
+        .projection()
+        .wall_ids
+        .iter()
+        .position(|slot| slot == view.id)
+        .map_or(0, |index| index + 1);
+    let count = record.projection().wall_ids.len();
+    lines.extend(detail_copy_progress(
+        record, snapshot, view, position, count,
+    ));
+    lines
+}
+
 impl App {
     /// The open Detail tab of a pane, if any. Inspection state is keyed by this
     /// stable tab identity, so closing the tab discards it and reopening creates
@@ -421,31 +495,77 @@ impl App {
                 | Resource::ContextOccurrence { session, .. } => *session,
             })
             .ok_or_else(|| "session unavailable".to_owned())?;
-        match resource {
+        let body = match &resource {
             Resource::Activity { id, .. } => if include_metadata {
-                access.markdown_activity(&id)
+                access.markdown_activity(id)
             } else {
-                access.markdown_activity_content(&id)
+                access.markdown_activity_content(id)
             }
-            .ok_or_else(|| "selected activity unavailable".to_owned()),
+            .ok_or_else(|| "selected activity unavailable".to_owned())?,
             Resource::ContextRound { id, .. } => if include_metadata {
-                access.markdown_context_round(&id)
+                access.markdown_context_round(id)
             } else {
-                access.markdown_context_round_content(&id)
+                access.markdown_context_round_content(id)
             }
-            .ok_or_else(|| "selected round unavailable".to_owned()),
+            .ok_or_else(|| "selected round unavailable".to_owned())?,
             Resource::ContextOccurrence {
                 round,
                 direction,
                 index,
                 ..
             } => if include_metadata {
-                access.markdown_context_occurrence(&round, direction, index)
+                access.markdown_context_occurrence(round, *direction, *index)
             } else {
-                access.markdown_context_occurrence_content(&round, direction, index)
+                access.markdown_context_occurrence_content(round, *direction, *index)
             }
-            .ok_or_else(|| "selected occurrence unavailable".to_owned()),
+            .ok_or_else(|| "selected occurrence unavailable".to_owned())?,
+        };
+        if include_metadata {
+            return Ok(body);
         }
+        let in_context = self.detail_in_context();
+        let summary = match &resource {
+            Resource::Activity { id, .. } | Resource::ContextRound { id, .. } => {
+                let view = snapshot
+                    .semantic_activity(id)
+                    .ok_or_else(|| "selected activity unavailable".to_owned())?;
+                let position = record
+                    .projection()
+                    .wall_ids
+                    .iter()
+                    .position(|slot| slot == id)
+                    .map_or(0, |index| index + 1);
+                detail_copy_summary(
+                    record,
+                    snapshot,
+                    &view,
+                    &format!("#{position} "),
+                    detail_copy_status_label(&view),
+                    in_context,
+                    !in_context,
+                )
+            }
+            Resource::ContextOccurrence {
+                round,
+                direction,
+                index,
+                ..
+            } => {
+                let Some(occurrence) = access.context_occurrence(round, *direction, *index) else {
+                    return Err("selected occurrence unavailable".to_owned());
+                };
+                let view = occurrence.semantic();
+                let number = format!("R{:02}·{} ", occurrence.round_number(), index + 1);
+                let state = format!("{:?}", occurrence.evidence());
+                detail_copy_summary(record, snapshot, &view, &number, &state, true, false)
+            }
+        };
+        let mut out = summary.join("\n");
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&body);
+        Ok(out)
     }
 
     /// Whether the Detail pane's current target can be copied. This checks
