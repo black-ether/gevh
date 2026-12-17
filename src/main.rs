@@ -202,6 +202,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "cannot resolve the Codex sessions directory; set CODEX_HOME or a home directory",
         )?;
         app.watch_codex(root);
+    } else if let Some(root) = gevh::codex_sessions_dir() {
+        // Recording browser works on demand without enabling automatic monitoring.
+        app.configure_codex_recordings(root);
     }
 
     if let Some(path) = options.gev {

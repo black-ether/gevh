@@ -8,6 +8,7 @@
 
 use super::workspace::SessionEntry;
 use super::*;
+use std::path::Path;
 
 impl App {
     /// Active sessions for the tab menu's `Sessions` list.
@@ -33,6 +34,7 @@ impl App {
         if self.tab_menu.is_some() {
             self.shell_menu = None;
             self.detached_menu = None;
+            self.recording_menu = None;
             self.session_menu = Some(SessionMenu::default());
         }
     }
@@ -41,10 +43,143 @@ impl App {
         if self.tab_menu.is_some() {
             self.shell_menu = None;
             self.detached_menu = None;
+            self.recording_menu = None;
             self.session_menu = Some(SessionMenu {
                 selected: 0,
                 history: true,
             });
+        }
+    }
+
+    /// Open the on-demand Codex recording browser from the History picker.
+    /// Metadata-only catalog is scanned once; no recording contents are read
+    /// and the automatic watcher baseline is untouched.
+    pub(super) fn open_recording_menu(&mut self) -> bool {
+        if self.tab_menu.is_none() || !self.session_menu.as_ref().is_some_and(|menu| menu.history) {
+            return false;
+        }
+        let (entries, error) = match self.ws.codex_recordings() {
+            Some(Ok(entries)) => (entries, None),
+            Some(Err(error)) => (Vec::new(), Some(error.to_string())),
+            None => (
+                Vec::new(),
+                Some("No Codex recordings directory configured".into()),
+            ),
+        };
+        let mut menu = RecordingMenu {
+            entries,
+            matches: Vec::new(),
+            filter: String::new(),
+            selected: 0,
+            error,
+        };
+        menu.refilter();
+        self.recording_menu = Some(menu);
+        self.hits = HitRects::default();
+        true
+    }
+
+    /// Inspect the recording at `index` in the browser's filtered list as a
+    /// recorded snapshot, or explicitly follow it live when `follow` is true.
+    pub(super) fn choose_recording(&mut self, index: usize, follow: bool) -> bool {
+        let Some(entry) = self
+            .recording_menu
+            .as_ref()
+            .and_then(|menu| menu.visible_entries().nth(index))
+            .cloned()
+        else {
+            return false;
+        };
+        let result = if follow {
+            self.follow_recording(&entry.path)
+        } else {
+            self.inspect_recording_snapshot(&entry.path)
+        };
+        let session = match result {
+            Ok(session) => session,
+            Err(error) => {
+                if let Some(menu) = &mut self.recording_menu {
+                    menu.error = Some(error);
+                }
+                return false;
+            }
+        };
+        let pane = self.tab_menu.map(|(pane, _)| pane);
+        let tab = self.tab_menu_tab.take();
+        self.tab_menu = None;
+        self.shell_menu = None;
+        self.detached_menu = None;
+        self.session_menu = None;
+        self.recording_menu = None;
+        if let Some(pane) = pane {
+            self.win.layout.set_focus(pane);
+            self.bind_pane_session(pane, session, tab);
+            // Deliberate selection makes the inspected view manual even when
+            // placeholder adoption already bound it to the new session.
+            let target = tab
+                .and_then(|tab| self.win.tab_strip(pane)?.tab(tab))
+                .and_then(|tab| match tab.kind() {
+                    TabKind::Session(view) => Some(view),
+                    _ => None,
+                })
+                .or_else(|| self.pane_session_view(pane));
+            if let Some(view) = target {
+                if self.win.views.get(view).session == Some(session) {
+                    self.win.views.get_mut(view).automatic = false;
+                }
+            }
+        } else if let Some(view) = self.default_view_id() {
+            self.bind_session_view(view, session);
+        }
+        self.select_playback_target(session);
+        self.hits = HitRects::default();
+        true
+    }
+
+    /// Full import of one selected recording as a snapshot. An already
+    /// registered canonical path reuses its record without re-import.
+    fn inspect_recording_snapshot(&mut self, path: &Path) -> Result<SessionId, String> {
+        if let Some(id) = self.ws.session_for_recording(path) {
+            self.sync_session(id);
+            return Ok(id);
+        }
+        let (id, placeholders) = self
+            .ws
+            .register_recorded_snapshot("codex", path.to_path_buf())?;
+        self.adopt_placeholders(&placeholders, id);
+        self.adopt_empty_session_views(id);
+        self.sync_session(id);
+        Ok(id)
+    }
+
+    /// Explicitly follow one selected recording live without a terminal or new
+    /// question. An existing snapshot record for the same canonical path is
+    /// upgraded in place; a live record is reused.
+    fn follow_recording(&mut self, path: &Path) -> Result<SessionId, String> {
+        if let Some(id) = self.ws.session_for_recording(path) {
+            if self.ws.follow_existing_live(id, path.to_path_buf())? {
+                self.sync_session(id);
+            }
+            return Ok(id);
+        }
+        match self.ws.register_live(None, "codex", path.to_path_buf()) {
+            super::workspace::RegisterOutcome::Registered { id, placeholders } => {
+                self.adopt_placeholders(&placeholders, id);
+                self.adopt_empty_session_views(id);
+                self.sync_session(id);
+                Ok(id)
+            }
+            super::workspace::RegisterOutcome::Duplicate => {
+                let id = self
+                    .ws
+                    .session_for_recording(path)
+                    .ok_or_else(|| "recording is already registered".to_owned())?;
+                if self.ws.follow_existing_live(id, path.to_path_buf())? {
+                    self.sync_session(id);
+                }
+                Ok(id)
+            }
+            super::workspace::RegisterOutcome::Failed { message } => Err(message),
         }
     }
 
@@ -65,6 +200,7 @@ impl App {
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
+        self.recording_menu = None;
         let Some(session) = session else {
             return;
         };
@@ -163,6 +299,9 @@ impl App {
     /// entries and already disconnected records are left alone.
     pub(super) fn stop_following_selected(&mut self, index: usize) {
         if self.session_menu.as_ref().is_some_and(|menu| menu.history) {
+            return;
+        }
+        if self.recording_menu.is_some() {
             return;
         }
         let entries = self.active_session_entries();

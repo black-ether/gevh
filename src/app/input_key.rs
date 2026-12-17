@@ -126,6 +126,7 @@ impl App {
                     self.shell_menu = None;
                     self.detached_menu = None;
                     self.session_menu = None;
+                    self.recording_menu = None;
                 }
                 KeyCode::Enter => {
                     let text = prompt.input.text.iter().collect::<String>();
@@ -247,6 +248,60 @@ impl App {
                 }
                 return;
             }
+            if self.recording_menu.is_some() {
+                let count = self
+                    .recording_menu
+                    .as_ref()
+                    .map_or(0, |menu| menu.matches.len());
+                let selected = self.recording_menu.as_ref().map_or(0, |menu| menu.selected);
+                match (key.code, key.modifiers) {
+                    (KeyCode::Esc | KeyCode::Left, _) => self.recording_menu = None,
+                    (KeyCode::Up, _) => {
+                        if let Some(menu) = &mut self.recording_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    (KeyCode::Down, _) => {
+                        if let Some(menu) = &mut self.recording_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    (KeyCode::Enter, _) => {
+                        self.choose_recording(selected, false);
+                    }
+                    (KeyCode::Char('f' | 'F'), KeyModifiers::CONTROL) => {
+                        self.choose_recording(selected, true);
+                    }
+                    (KeyCode::Char('u' | 'U'), KeyModifiers::CONTROL) => {
+                        if let Some(menu) = &mut self.recording_menu {
+                            menu.filter.clear();
+                            menu.selected = 0;
+                            menu.error = None;
+                            menu.refilter();
+                        }
+                    }
+                    (KeyCode::Backspace, _) => {
+                        if let Some(menu) = &mut self.recording_menu {
+                            menu.filter.pop();
+                            menu.selected = 0;
+                            menu.error = None;
+                            menu.refilter();
+                        }
+                    }
+                    (KeyCode::Char(c), modifiers)
+                        if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT =>
+                    {
+                        if let Some(menu) = &mut self.recording_menu {
+                            menu.filter.push(c);
+                            menu.selected = 0;
+                            menu.error = None;
+                            menu.refilter();
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if self.session_menu.is_some() {
                 let count = self.session_menu_entries().len();
                 let selected = self.session_menu.as_ref().map_or(0, |menu| menu.selected);
@@ -268,6 +323,9 @@ impl App {
                     }
                     KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
                         self.choose_session(selected, true);
+                    }
+                    KeyCode::Char('r') if key.modifiers.is_empty() => {
+                        self.open_recording_menu();
                     }
                     KeyCode::Char('s') if key.modifiers.is_empty() => self.open_session_menu(),
                     KeyCode::Char('h') if key.modifiers.is_empty() => self.open_history_menu(),
@@ -296,6 +354,7 @@ impl App {
                     self.shell_menu = None;
                     self.detached_menu = None;
                     self.session_menu = None;
+                    self.recording_menu = None;
                 }
                 KeyCode::Right => self.open_shell_menu(),
                 KeyCode::Char('d') if key.modifiers.is_empty() => self.detach_from_tab_menu(),

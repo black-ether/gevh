@@ -271,6 +271,7 @@ impl App {
         if self.tab_menu.is_some() && !self.detached_terminals().is_empty() {
             self.shell_menu = None;
             self.session_menu = None;
+            self.recording_menu = None;
             self.detached_menu = Some(DetachedMenu { selected: 0 });
         }
     }
@@ -283,6 +284,7 @@ impl App {
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
+        self.recording_menu = None;
         let Some(shell_id) = shell_id else {
             return;
         };
@@ -305,6 +307,7 @@ impl App {
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
+        self.recording_menu = None;
         self.win.layout.set_focus(pane);
         self.detach_active_terminal(pane);
         self.hits = HitRects::default();

@@ -28,7 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::codex_watch::{CodexCandidate, Watch as CodexWatch};
+use super::codex_watch::{CodexCandidate, RecordingEntry, Watch as CodexWatch};
 use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
@@ -179,6 +179,10 @@ pub(crate) struct Workspace {
     discovery: Discovery,
     /// Optional bounded Codex recordings discovery, independent of terminals.
     codex_watch: Option<CodexWatch>,
+    /// Trusted Codex sessions root for the on-demand recording catalog. Set
+    /// independently of live discovery; catalog scans never disturb the
+    /// watcher baseline.
+    codex_recordings_root: Option<PathBuf>,
     /// Terminal processes, keyed by monotonically assigned, workspace-local
     /// [`ShellId`]. Key order is creation order.
     pub(crate) shells: BTreeMap<ShellId, PtyTab>,
@@ -201,6 +205,7 @@ impl Default for Workspace {
             removed_recordings: BTreeSet::new(),
             discovery: Discovery::new(),
             codex_watch: None,
+            codex_recordings_root: None,
             shells: BTreeMap::new(),
             missing_shells: BTreeMap::new(),
             shared: BTreeSet::new(),
@@ -419,7 +424,7 @@ impl Workspace {
         path: PathBuf,
     ) -> RegisterOutcome {
         let key = canonical_recording_path(&path);
-        if self.sessions.find_by_recording(&key).is_some() {
+        if self.session_for_recording(&key).is_some() {
             return RegisterOutcome::Duplicate;
         }
         #[cfg(test)]
@@ -686,7 +691,115 @@ impl Workspace {
 
     /// Start bounded Codex rollout discovery under one trusted sessions root.
     pub(crate) fn watch_codex(&mut self, root: PathBuf) {
+        self.codex_recordings_root = Some(root.clone());
         self.codex_watch = Some(CodexWatch::new(root));
+    }
+
+    /// Configure the trusted Codex sessions root for the on-demand recording
+    /// catalog without enabling automatic live discovery.
+    pub(crate) fn configure_codex_recordings(&mut self, root: PathBuf) {
+        self.codex_recordings_root = Some(root);
+    }
+
+    /// Lightweight on-demand catalog of eligible Codex recordings. `None` when
+    /// no trusted root is configured; catalog scans are metadata-only and do
+    /// not modify the live watcher's baseline.
+    pub(crate) fn codex_recordings(&self) -> Option<io::Result<Vec<RecordingEntry>>> {
+        let root = self.codex_recordings_root.as_ref()?;
+        Some(super::codex_watch::catalog(root))
+    }
+
+    /// The registered session whose recording path resolves to `path`, if any.
+    /// Matches canonical paths across live and imported/recorded records.
+    pub(crate) fn session_for_recording(&self, path: &Path) -> Option<SessionId> {
+        let key = canonical_recording_path(path);
+        self.sessions.find_by_recording(&key).or_else(|| {
+            self.sessions
+                .records
+                .values()
+                .find(|record| {
+                    record
+                        .recording_path()
+                        .is_some_and(|recorded| canonical_recording_path(recorded) == key)
+                })
+                .map(|record| record.id)
+        })
+    }
+
+    /// Import one selected recording as a full recorded snapshot. The file is
+    /// read only after selection; an already registered canonical path returns
+    /// the existing session without a duplicate record or re-import.
+    pub(crate) fn register_recorded_snapshot(
+        &mut self,
+        adapter: &'static str,
+        path: PathBuf,
+    ) -> Result<(SessionId, Vec<SessionId>), String> {
+        let key = canonical_recording_path(&path);
+        if let Some(id) = self.session_for_recording(&key) {
+            return Ok((id, Vec::new()));
+        }
+        let (playback, snapshot) =
+            Playback::load(adapter, &path).map_err(|error| error.to_string())?;
+        if snapshot.activities.is_empty() {
+            return Err(format!(
+                "no {adapter} activities found ({} diagnostics), check the file and adapter",
+                snapshot.diagnostics.len()
+            ));
+        }
+        let (id, placeholders) = self.insert_session(
+            SessionSource::Recorded(RecordedSession {
+                playback,
+                installed: Some(snapshot),
+            }),
+            Some(key.clone()),
+            WaitingRetirement::MatchingShell(None),
+            DefaultPolicy::Registration,
+        );
+        self.removed_recordings.remove(&key);
+        Ok((id, placeholders))
+    }
+
+    /// Attach live following to an existing record for the same canonical
+    /// recording, preserving its SessionId and installed snapshot. Used by
+    /// explicit manual following of an inspected snapshot and by automatic
+    /// resume-on-growth. Returns whether a reader was attached; an already live
+    /// reader is left untouched.
+    pub(crate) fn follow_existing_live(
+        &mut self,
+        id: SessionId,
+        path: PathBuf,
+    ) -> Result<bool, String> {
+        let Some(record) = self.sessions.records.get(&id) else {
+            return Err("session record is unavailable".into());
+        };
+        if record.live().is_some_and(|live| live.reader.is_some()) {
+            return Ok(false);
+        }
+        let snapshot = record.snapshot().cloned();
+        let native_id = record.native_id();
+        let key = canonical_recording_path(&path);
+        let mut binding = LiveBinding::monitoring("codex");
+        binding.installed = snapshot;
+        binding.native_id = native_id;
+        binding
+            .attach(key.clone())
+            .map_err(|error| error.to_string())?;
+        let was_playback = self.playback_session == Some(id);
+        if let Some(record) = self.sessions.records.get_mut(&id) {
+            record.adopt_live(binding, key.clone());
+        }
+        self.sessions.by_recording.insert(key.clone(), id);
+        self.removed_recordings.remove(&key);
+        if was_playback {
+            self.playback_session = self
+                .sessions
+                .records
+                .values()
+                .rev()
+                .find(|record| record.id != id && record.playback().is_some())
+                .map(|record| record.id);
+        }
+        Ok(true)
     }
 
     pub(crate) fn has_codex_watch(&self) -> bool {

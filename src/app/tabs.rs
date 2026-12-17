@@ -73,6 +73,7 @@ impl App {
                 self.shell_menu = None;
                 self.detached_menu = None;
                 self.session_menu = None;
+                self.recording_menu = None;
                 self.win.layout.set_focus(id);
                 if let Some(kind) = kind {
                     self.set_kind_in(id, kind);

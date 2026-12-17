@@ -85,6 +85,49 @@ pub struct SessionMenu {
     pub history: bool,
 }
 
+/// Selection, filter and cached catalog of the on-demand Codex recording
+/// browser opened from the History picker. The catalog is scanned once when the
+/// browser opens; filtering and navigation only touch this in-memory snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordingMenu {
+    pub(crate) entries: Vec<codex_watch::RecordingEntry>,
+    /// Indices into `entries` matching the current filter, in catalog order.
+    pub(crate) matches: Vec<usize>,
+    pub(crate) filter: String,
+    pub(crate) selected: usize,
+    /// Catalog scan or selection error shown in the browser.
+    pub(crate) error: Option<String>,
+}
+
+impl RecordingMenu {
+    pub(crate) fn refilter(&mut self) {
+        let needle = self.filter.to_ascii_lowercase();
+        self.matches = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.matches_filter(&needle))
+            .map(|(index, _)| index)
+            .collect();
+        if self.selected >= self.matches.len() {
+            self.selected = self.matches.len().saturating_sub(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_entry(&self) -> Option<&codex_watch::RecordingEntry> {
+        self.matches
+            .get(self.selected)
+            .and_then(|index| self.entries.get(*index))
+    }
+
+    pub(crate) fn visible_entries(&self) -> impl Iterator<Item = &codex_watch::RecordingEntry> {
+        self.matches
+            .iter()
+            .filter_map(|index| self.entries.get(*index))
+    }
+}
+
 #[derive(Default)]
 pub struct CustomShell {
     pub input: PromptInput,
@@ -138,6 +181,8 @@ pub struct HitRects {
     pub detached_menu: Option<(Rect, usize)>,
     /// (popup, first visible row) for the session-picker submenu.
     pub session_menu: Option<(Rect, usize)>,
+    /// (popup, first visible row) for the recording browser.
+    pub recording_menu: Option<(Rect, usize)>,
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
@@ -310,6 +355,8 @@ pub struct App {
     pub detached_menu: Option<DetachedMenu>,
     /// Open session picker beneath the tab menu.
     pub session_menu: Option<SessionMenu>,
+    /// Open on-demand Codex recording browser beneath the History picker.
+    pub recording_menu: Option<RecordingMenu>,
     pub custom_shell: Option<CustomShell>,
     pub settings_page: SettingsPage,
     pub(crate) prompt: PromptInput,
@@ -696,6 +743,7 @@ impl App {
             shell_menu: None,
             detached_menu: None,
             session_menu: None,
+            recording_menu: None,
             custom_shell: None,
             settings_page: SettingsPage::default(),
             theme: crate::appearance::Theme::default(),
@@ -856,6 +904,12 @@ impl App {
     /// `root` (the resolved `sessions` directory).
     pub fn watch_codex(&mut self, root: std::path::PathBuf) {
         self.ws.watch_codex(root);
+    }
+
+    /// Configure the Codex sessions directory for the on-demand recording
+    /// catalog without starting automatic live discovery.
+    pub fn configure_codex_recordings(&mut self, root: std::path::PathBuf) {
+        self.ws.configure_codex_recordings(root);
     }
 
     /// The live binding of the default inspection session, when it is live.
@@ -1538,6 +1592,7 @@ impl App {
     fn open_shell_menu(&mut self) {
         self.detached_menu = None;
         self.session_menu = None;
+        self.recording_menu = None;
         self.shell_menu = Some(ShellMenu {
             choices: crate::shell::detected(),
             selected: 0,
@@ -1560,6 +1615,7 @@ impl App {
             self.shell_menu = None;
             self.detached_menu = None;
             self.session_menu = None;
+            self.recording_menu = None;
             self.win.layout.set_focus(id);
             self.open_shell_with(&path);
         }
@@ -1586,6 +1642,7 @@ impl App {
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
+        self.recording_menu = None;
         Ok(())
     }
 
@@ -1844,6 +1901,8 @@ mod nav_tests;
 mod playback_tests;
 #[cfg(test)]
 mod question_tests;
+#[cfg(test)]
+mod recording_browser_tests;
 #[cfg(test)]
 mod repository_metadata_tests;
 #[cfg(test)]

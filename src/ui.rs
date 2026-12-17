@@ -283,17 +283,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     }
                 }
             }
-            if app.session_menu.is_some() {
+            if app.session_menu.is_some() && app.recording_menu.is_none() {
                 let history = app.session_menu.as_ref().is_some_and(|menu| menu.history);
                 let selected = app.session_menu.as_ref().map_or(0, |menu| menu.selected);
                 let entries = app.session_menu_entries();
-                if !entries.is_empty() {
-                    let selected = selected.min(entries.len() - 1);
+                if !entries.is_empty() || history {
+                    let selected = if entries.is_empty() {
+                        0
+                    } else {
+                        selected.min(entries.len() - 1)
+                    };
                     let session_width = 42u16.min(area.right().saturating_sub(popup.right()));
                     if session_width >= 10 {
-                        let count = entries
-                            .len()
-                            .min(usize::from(area.height.saturating_sub(2)));
+                        let count = if entries.is_empty() {
+                            1
+                        } else {
+                            entries
+                                .len()
+                                .min(usize::from(area.height.saturating_sub(2)))
+                        };
                         let first = (selected + 1).saturating_sub(count);
                         let height = count as u16 + 2;
                         let session_popup = Rect::new(
@@ -303,33 +311,41 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             height,
                         );
                         let text_width = usize::from(session_width.saturating_sub(3));
-                        let rows = entries
-                            .iter()
-                            .skip(first)
-                            .take(count)
-                            .enumerate()
-                            .map(|(offset, entry)| {
-                                let marker = if entry.default { " · default" } else { "" };
-                                let title = display_title(&entry.title);
-                                let line = Line::from(trunc(
-                                    &format!(
-                                        " #{} {} · {}{} · {}",
-                                        entry.id, entry.harness, entry.status, marker, title
-                                    ),
-                                    text_width,
-                                ));
-                                if first + offset == selected {
-                                    line.style(
-                                        Style::new().fg(palette.background).bg(palette.accent),
-                                    )
-                                } else {
-                                    line
-                                }
-                            })
-                            .collect::<Vec<_>>();
+                        let rows = if entries.is_empty() {
+                            vec![Line::from(trunc(
+                                " No history sessions · r recordings",
+                                text_width,
+                            ))
+                            .style(Style::new().fg(palette.muted))]
+                        } else {
+                            entries
+                                .iter()
+                                .skip(first)
+                                .take(count)
+                                .enumerate()
+                                .map(|(offset, entry)| {
+                                    let marker = if entry.default { " · default" } else { "" };
+                                    let title = display_title(&entry.title);
+                                    let line = Line::from(trunc(
+                                        &format!(
+                                            " #{} {} · {}{} · {}",
+                                            entry.id, entry.harness, entry.status, marker, title
+                                        ),
+                                        text_width,
+                                    ));
+                                    if first + offset == selected {
+                                        line.style(
+                                            Style::new().fg(palette.background).bg(palette.accent),
+                                        )
+                                    } else {
+                                        line
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        };
                         frame.render_widget(Clear, session_popup);
                         let title = if history {
-                            " History (Enter bind · x remove) "
+                            " History (Enter bind · x remove · r recordings) "
                         } else {
                             " Sessions (bind · u stop · x remove) "
                         };
@@ -339,17 +355,88 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                                 .style(Style::new().fg(Color::White).bg(palette.surface)),
                             session_popup,
                         );
-                        for offset in 0..count {
-                            frame.buffer_mut().set_stringn(
-                                session_popup.right() - 2,
-                                session_popup.y + 1 + offset as u16,
-                                "×",
-                                1,
-                                Style::new().fg(Color::LightRed).bg(palette.surface),
-                            );
+                        if !entries.is_empty() {
+                            for offset in 0..count {
+                                frame.buffer_mut().set_stringn(
+                                    session_popup.right() - 2,
+                                    session_popup.y + 1 + offset as u16,
+                                    "×",
+                                    1,
+                                    Style::new().fg(Color::LightRed).bg(palette.surface),
+                                );
+                            }
                         }
                         hits.session_menu = Some((session_popup, first));
                     }
+                }
+            }
+            if let Some(menu) = &app.recording_menu {
+                let session_width = 64u16.min(area.right().saturating_sub(popup.right()));
+                if session_width >= 10 {
+                    let inner_rows = usize::from(area.height.saturating_sub(2)).max(1);
+                    let row_capacity = inner_rows.saturating_sub(1).max(1);
+                    let selected = menu.selected.min(menu.matches.len().saturating_sub(1));
+                    let first = (selected + 1).saturating_sub(row_capacity);
+                    let visible = menu.matches.len().saturating_sub(first).min(row_capacity);
+                    let entry_rows = if menu.matches.is_empty() { 1 } else { visible };
+                    let height = (entry_rows + 3).min(usize::from(area.height)).max(1) as u16;
+                    let recording_popup = Rect::new(
+                        popup.right(),
+                        (y + types.len() as u16 + 2).min(area.bottom().saturating_sub(height)),
+                        session_width,
+                        height,
+                    );
+                    let text_width = usize::from(session_width.saturating_sub(3));
+                    let error = menu.error.as_deref();
+                    let mut filter_text = format!(" Filter: {}", menu.filter);
+                    if let Some(error) = error {
+                        filter_text.push_str(&format!(" · {error}"));
+                    }
+                    let mut rows = vec![Line::from(trunc(&filter_text, text_width))
+                        .style(Style::new().fg(palette.muted))];
+                    if menu.matches.is_empty() {
+                        let message = error.unwrap_or(if menu.filter.is_empty() {
+                            "No recordings"
+                        } else {
+                            "No matching recordings"
+                        });
+                        rows.push(Line::from(trunc(&format!(" {message}"), text_width)));
+                    } else {
+                        for (offset, index) in
+                            menu.matches.iter().skip(first).take(entry_rows).enumerate()
+                        {
+                            let Some(entry) = menu.entries.get(*index) else {
+                                continue;
+                            };
+                            let label = if entry.identity != entry.filename {
+                                format!(" {} · {} · {}", entry.date, entry.identity, entry.filename)
+                            } else {
+                                format!(" {} · {}", entry.date, entry.filename)
+                            };
+                            let line = Line::from(trunc(&label, text_width));
+                            if first + offset == selected {
+                                rows.push(
+                                    line.style(
+                                        Style::new().fg(palette.background).bg(palette.accent),
+                                    ),
+                                );
+                            } else {
+                                rows.push(line);
+                            }
+                        }
+                    }
+                    let title = format!(
+                        " Recordings ({}) · Enter inspect · Ctrl+F follow ",
+                        menu.matches.len()
+                    );
+                    frame.render_widget(Clear, recording_popup);
+                    frame.render_widget(
+                        Paragraph::new(rows)
+                            .block(Block::bordered().title(title))
+                            .style(Style::new().fg(Color::White).bg(palette.surface)),
+                        recording_popup,
+                    );
+                    hits.recording_menu = Some((recording_popup, first));
                 }
             }
             hits.file_links.clear();

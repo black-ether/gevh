@@ -173,6 +173,29 @@ impl App {
                     changed = true;
                 }
                 RegisterOutcome::Duplicate => {
+                    // A previously inspected snapshot (or imported recording)
+                    // for this path must still resume-on-growth like automatic
+                    // discovery did before manual inspection existed. Actively
+                    // followed or explicitly stopped records stay untouched.
+                    if let Some(id) = self.ws.session_for_recording(&candidate.path) {
+                        let snapshot_only = self
+                            .ws
+                            .get(id)
+                            .is_some_and(|record| record.live().is_none());
+                        if snapshot_only {
+                            match self.ws.follow_existing_live(id, candidate.path.clone()) {
+                                Ok(true) => {
+                                    self.sync_session(id);
+                                    changed = true;
+                                }
+                                Ok(false) => {}
+                                Err(_) => {
+                                    self.ws.codex_failed(&candidate.path, now);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     self.ws.codex_seen(&candidate.path, candidate.len);
                 }
                 RegisterOutcome::Failed { .. } => {

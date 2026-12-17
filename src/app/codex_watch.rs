@@ -161,6 +161,124 @@ impl Watch {
     }
 }
 
+/// One eligible recording in the on-demand catalog. Catalog construction is
+/// metadata-only: it never opens a recording and never affects the live
+/// watcher's baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordingEntry {
+    pub(crate) path: PathBuf,
+    /// Calendar date from the `YYYY/MM/DD` hierarchy (or filename fallback).
+    pub(crate) date: String,
+    /// Recorded thread identity when the filename carries a UUID, otherwise
+    /// the recording filename.
+    pub(crate) identity: String,
+    pub(crate) filename: String,
+    pub(crate) len: u64,
+}
+
+impl RecordingEntry {
+    /// Whether a filter substring matches the date, identity or filename.
+    pub(crate) fn matches_filter(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self.date.to_ascii_lowercase().contains(needle)
+            || self.identity.to_ascii_lowercase().contains(needle)
+            || self.filename.to_ascii_lowercase().contains(needle)
+    }
+}
+
+/// Lightweight on-demand catalog of eligible recordings under the trusted
+/// sessions root. Uses the same bounded enumeration and link/root checks as
+/// live discovery but does not update or read the watcher state.
+pub(crate) fn catalog(root: &Path) -> io::Result<Vec<RecordingEntry>> {
+    let found = discover(root)?;
+    let mut entries: Vec<RecordingEntry> = found
+        .into_iter()
+        .map(|(path, len)| recording_entry(path, len))
+        .collect();
+    // Newest date first; ties stay deterministic by identity and path.
+    entries.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| a.identity.cmp(&b.identity))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(entries)
+}
+
+fn recording_entry(path: PathBuf, len: u64) -> RecordingEntry {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let date = recording_date(&path, &filename);
+    let identity = uuid_in(&filename).unwrap_or_else(|| filename.clone());
+    RecordingEntry {
+        path,
+        date,
+        identity,
+        filename,
+        len,
+    }
+}
+
+fn all_digits(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn recording_date(path: &Path, filename: &str) -> String {
+    let calendar = (|| {
+        let day = path.parent()?.file_name()?.to_str()?;
+        let month = path.parent()?.parent()?.file_name()?.to_str()?;
+        let year = path.parent()?.parent()?.parent()?.file_name()?.to_str()?;
+        (all_digits(day, 2) && all_digits(month, 2) && all_digits(year, 4))
+            .then(|| format!("{year}-{month}-{day}"))
+    })();
+    if let Some(date) = calendar {
+        return date;
+    }
+    // Filename fallback for non-standard layouts: rollout-YYYY-MM-DD...
+    let stamp = filename.strip_prefix("rollout-").unwrap_or(filename);
+    if stamp.as_bytes().get(4) == Some(&b'-')
+        && stamp.as_bytes().get(7) == Some(&b'-')
+        && stamp.len() >= 10
+        && stamp.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && stamp.as_bytes()[5..7].iter().all(u8::is_ascii_digit)
+        && stamp.as_bytes()[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return stamp[..10].to_owned();
+    }
+    "Unknown".into()
+}
+
+/// Find a canonical 8-4-4-4-12 UUID substring without a regex dependency.
+fn uuid_in(name: &str) -> Option<String> {
+    const HYPHENS: [usize; 4] = [8, 13, 18, 23];
+    let bytes = name.as_bytes();
+    if bytes.len() < 36 {
+        return None;
+    }
+    for start in 0..=bytes.len() - 36 {
+        let segment = &bytes[start..start + 36];
+        let shaped = (0..36).all(|i| {
+            if HYPHENS.contains(&i) {
+                segment[i] == b'-'
+            } else {
+                segment[i].is_ascii_hexdigit()
+            }
+        });
+        if !shaped {
+            continue;
+        }
+        let clean_before = start == 0 || !bytes[start - 1].is_ascii_hexdigit();
+        let clean_after = start + 36 == bytes.len() || !bytes[start + 36].is_ascii_hexdigit();
+        if clean_before && clean_after {
+            return Some(String::from_utf8_lossy(segment).into_owned());
+        }
+    }
+    None
+}
+
 fn date_dir(entry: &std::fs::DirEntry, digits: usize) -> bool {
     let Ok(file_type) = entry.file_type() else {
         return false;

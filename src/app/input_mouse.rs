@@ -241,6 +241,7 @@ impl App {
                 self.shell_menu = None;
                 self.detached_menu = None;
                 self.session_menu = None;
+                self.recording_menu = None;
                 self.playback_control(action);
                 return;
             }
@@ -261,6 +262,7 @@ impl App {
                 self.shell_menu = None;
                 self.detached_menu = None;
                 self.session_menu = None;
+                self.recording_menu = None;
                 return;
             }
         }
@@ -296,6 +298,7 @@ impl App {
             self.shell_menu = None;
             self.detached_menu = None;
             self.session_menu = None;
+            self.recording_menu = None;
             return;
         }
         if self.layout_menu.is_some() {
@@ -361,6 +364,39 @@ impl App {
             }
             if let Some((popup, first)) = self
                 .hits
+                .recording_menu
+                .filter(|(area, _)| area.contains(point))
+            {
+                let count = self
+                    .recording_menu
+                    .as_ref()
+                    .map_or(0, |menu| menu.matches.len());
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        if let Some(menu) = &mut self.recording_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(menu) = &mut self.recording_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if m.row > popup.y + 1
+                            && m.row < popup.bottom() - 1
+                            && m.column > popup.x
+                            && m.column < popup.right() - 1 =>
+                    {
+                        let index = first + usize::from(m.row - popup.y - 2);
+                        self.choose_recording(index, false);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if let Some((popup, first)) = self
+                .hits
                 .session_menu
                 .filter(|(area, _)| area.contains(point))
             {
@@ -394,6 +430,10 @@ impl App {
                 return;
             }
             self.detached_menu = None;
+            if self.recording_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
+                return;
+            }
+            self.recording_menu = None;
             if self.session_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
                 return;
             }
@@ -465,6 +505,7 @@ impl App {
             self.shell_menu = None;
             self.detached_menu = None;
             self.session_menu = None;
+            self.recording_menu = None;
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 return;
             }
@@ -524,6 +565,7 @@ impl App {
                 self.shell_menu = None;
                 self.detached_menu = None;
                 self.session_menu = None;
+                self.recording_menu = None;
             }
             return;
         }
