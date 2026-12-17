@@ -176,7 +176,7 @@ impl App {
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
-        self.recording_menu = None;
+        self.discover_menu = None;
         self.custom_shell = None;
         // Zoom is presentation over one tree, so a structural change drops it, and so does a tab
         // plan that belonged to the replaced layout.

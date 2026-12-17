@@ -183,7 +183,10 @@ impl App {
                             .get(id)
                             .is_some_and(|record| record.live().is_none());
                         if snapshot_only {
-                            match self.ws.follow_existing_live(id, candidate.path.clone()) {
+                            match self
+                                .ws
+                                .follow_existing_live(id, candidate.path.clone(), "codex")
+                            {
                                 Ok(true) => {
                                     self.sync_session(id);
                                     changed = true;

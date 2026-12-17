@@ -101,22 +101,48 @@ fn pick(app: &mut App, pane: crate::bsp::PaneId, session: SessionId) {
         .active_session_entries()
         .iter()
         .position(|entry| entry.id == session);
-    let (history, index) = match active {
-        Some(index) => (false, index),
-        None => (
-            true,
-            app.history_session_entries()
-                .iter()
-                .position(|entry| entry.id == session)
-                .expect("the session is listed"),
-        ),
-    };
-    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    app.session_menu = Some(SessionMenu {
-        selected: index,
-        history,
-    });
-    app.choose_session(index, false);
+    if let Some(index) = active {
+        app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+        app.session_menu = Some(SessionMenu { selected: index });
+        app.choose_session(index, false);
+    } else {
+        let session_tab = app
+            .win
+            .tab_strip(pane)
+            .and_then(|strip| {
+                strip
+                    .tabs()
+                    .iter()
+                    .find(|tab| matches!(tab.kind(), TabKind::Session(_)))
+                    .map(|tab| tab.id())
+            })
+            .or_else(|| {
+                app.add_session_tab(pane);
+                app.win.tab_strip(pane).and_then(|strip| {
+                    strip
+                        .tabs()
+                        .iter()
+                        .find(|tab| matches!(tab.kind(), TabKind::Session(_)))
+                        .map(|tab| tab.id())
+                })
+            });
+        app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+        app.tab_menu_tab = session_tab;
+        assert!(app.open_discover_menu());
+        let harness = match app.ws.get(session).map(SessionRecord::harness) {
+            Some(name) if name.eq_ignore_ascii_case("codex") => crate::app::Harness::Codex,
+            _ => crate::app::Harness::Gev,
+        };
+        app.select_discover_harness(harness);
+        let index = app
+            .discover_menu
+            .as_ref()
+            .unwrap()
+            .visible_entries()
+            .position(|entry| entry.session == Some(session))
+            .expect("the session is listed");
+        assert!(app.choose_discover(index, super::sessions::DiscoverAction::Inspect));
+    }
     assert!(app.tab_menu.is_none() && app.session_menu.is_none());
 }
 

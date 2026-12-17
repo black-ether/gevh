@@ -72,7 +72,19 @@ fn detail_pane(app: &mut App) -> crate::bsp::PaneId {
 
 fn open_menus(app: &mut App) {
     let pane = app.win.layout.focus();
+    let tab_id = app
+        .win
+        .tab_strip(pane)
+        .and_then(|strip| {
+            strip
+                .tabs()
+                .iter()
+                .find(|tab| matches!(tab.kind(), TabKind::Session(_)))
+                .map(|tab| tab.id())
+        })
+        .expect("a Session tab exists");
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+    app.tab_menu_tab = Some(tab_id);
 }
 
 #[test]
@@ -628,7 +640,8 @@ fn session_picker_lists_identity_harness_status_and_binds_and_removes() {
         .unwrap();
     let menu = terminal.backend().to_string();
     assert!(menu.contains("s Sessions (1)"), "{menu}");
-    assert!(menu.contains("h History (1)"), "{menu}");
+    assert!(menu.contains("h Discover"), "{menu}");
+    assert!(!menu.contains("h History"));
 
     // Active sessions only in `s Sessions`.
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), 10);
@@ -646,22 +659,31 @@ fn session_picker_lists_identity_harness_status_and_binds_and_removes() {
     assert_eq!(app.view_session(view), second);
     assert!(app.tab_menu.is_none() && app.session_menu.is_none());
 
-    // Retained history lists completed, disconnected and imported sessions.
+    // Discover lists retained workspace sessions for the selected harness.
     open_menus(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 10);
-    assert!(app.session_menu.is_some_and(|menu| menu.history));
+    assert!(app.discover_menu.is_some());
+    app.select_discover_harness(crate::app::Harness::Gev);
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
-    let history = terminal.backend().to_string();
-    assert!(history.contains(&format!("#{first} gev")), "{history}");
-    assert!(history.contains("ended"), "{history}");
-    assert!(history.contains("default"), "{history}");
-    assert!(!history.contains(&format!("#{second} gev")), "{history}");
-    assert!(!history.contains("following"), "{history}");
+    let discover = terminal.backend().to_string();
+    assert!(discover.contains("Discover"), "{discover}");
+    assert!(discover.contains("Codex"), "{discover}");
+    assert!(discover.contains("gev"), "{discover}");
+    assert!(discover.contains("first"), "{discover}");
+    assert!(discover.contains("Inspect"), "{discover}");
+    assert!(discover.contains("Follow"), "{discover}");
 
-    // Explicitly remove the first retained session from the history menu.
-    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 10);
+    // Explicitly remove the first retained session from Discover.
+    let index = app
+        .discover_menu
+        .as_ref()
+        .unwrap()
+        .visible_entries()
+        .position(|entry| entry.session == Some(first))
+        .expect("the retained session is listed");
+    app.choose_discover(index, super::sessions::DiscoverAction::Remove);
     assert!(app.ws.get(first).is_none());
     assert!(app.ws.get(second).is_some());
     assert_eq!(app.view_session(view), second);

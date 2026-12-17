@@ -241,7 +241,7 @@ impl App {
                 self.shell_menu = None;
                 self.detached_menu = None;
                 self.session_menu = None;
-                self.recording_menu = None;
+                self.discover_menu = None;
                 self.playback_control(action);
                 return;
             }
@@ -262,7 +262,7 @@ impl App {
                 self.shell_menu = None;
                 self.detached_menu = None;
                 self.session_menu = None;
-                self.recording_menu = None;
+                self.discover_menu = None;
                 return;
             }
         }
@@ -298,7 +298,7 @@ impl App {
             self.shell_menu = None;
             self.detached_menu = None;
             self.session_menu = None;
-            self.recording_menu = None;
+            self.discover_menu = None;
             return;
         }
         if self.layout_menu.is_some() {
@@ -362,34 +362,54 @@ impl App {
                 }
                 return;
             }
-            if let Some((popup, first)) = self
+            if let Some(hits) = self
                 .hits
-                .recording_menu
-                .filter(|(area, _)| area.contains(point))
+                .discover
+                .clone()
+                .filter(|hits| hits.popup.contains(point))
             {
                 let count = self
-                    .recording_menu
+                    .discover_menu
                     .as_ref()
                     .map_or(0, |menu| menu.matches.len());
+                let selected = self.discover_menu.as_ref().map_or(0, |menu| menu.selected);
                 match m.kind {
                     MouseEventKind::ScrollUp => {
-                        if let Some(menu) = &mut self.recording_menu {
+                        if let Some(menu) = &mut self.discover_menu {
                             menu.selected = menu.selected.saturating_sub(1);
                         }
                     }
                     MouseEventKind::ScrollDown => {
-                        if let Some(menu) = &mut self.recording_menu {
+                        if let Some(menu) = &mut self.discover_menu {
                             menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
                         }
                     }
-                    MouseEventKind::Down(MouseButton::Left)
-                        if m.row > popup.y + 1
-                            && m.row < popup.bottom() - 1
-                            && m.column > popup.x
-                            && m.column < popup.right() - 1 =>
-                    {
-                        let index = first + usize::from(m.row - popup.y - 2);
-                        self.choose_recording(index, false);
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some((harness, _)) = hits
+                            .harness_tabs
+                            .iter()
+                            .find(|(_, rect)| rect.contains(point))
+                        {
+                            self.select_discover_harness(*harness);
+                        } else if hits.refresh.is_some_and(|rect| rect.contains(point)) {
+                            self.refresh_discover_menu();
+                        } else if hits.inspect.is_some_and(|rect| rect.contains(point)) {
+                            self.choose_discover(selected, sessions::DiscoverAction::Inspect);
+                        } else if hits.follow.is_some_and(|rect| rect.contains(point)) {
+                            self.choose_discover(selected, sessions::DiscoverAction::Follow);
+                        } else if m.column > hits.popup.x
+                            && m.column < hits.popup.right() - 1
+                            && m.row >= hits.rows_y
+                            && m.row < hits.rows_y.saturating_add(hits.rows_height)
+                        {
+                            let index = hits.first + usize::from(m.row - hits.rows_y);
+                            if index < count {
+                                if let Some(menu) = &mut self.discover_menu {
+                                    menu.selected = index;
+                                }
+                                self.choose_discover(index, sessions::DiscoverAction::Inspect);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -430,10 +450,10 @@ impl App {
                 return;
             }
             self.detached_menu = None;
-            if self.recording_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
+            if self.discover_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
                 return;
             }
-            self.recording_menu = None;
+            self.discover_menu = None;
             if self.session_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
                 return;
             }
@@ -493,10 +513,12 @@ impl App {
                         self.detach_from_tab_menu();
                     } else if row == types + 2 {
                         self.open_detached_menu();
+                    } else if row == types + 3 && !self.tab_menu_on_session_tab() {
+                        self.session_menu = None;
                     } else if row == types + 3 {
                         self.open_session_menu();
-                    } else if row == types + 4 {
-                        self.open_history_menu();
+                    } else if row == types + 4 && self.tab_menu_on_session_tab() {
+                        self.open_discover_menu();
                     }
                 }
                 return;
@@ -505,7 +527,7 @@ impl App {
             self.shell_menu = None;
             self.detached_menu = None;
             self.session_menu = None;
-            self.recording_menu = None;
+            self.discover_menu = None;
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 return;
             }
@@ -565,7 +587,7 @@ impl App {
                 self.shell_menu = None;
                 self.detached_menu = None;
                 self.session_menu = None;
-                self.recording_menu = None;
+                self.discover_menu = None;
             }
             return;
         }

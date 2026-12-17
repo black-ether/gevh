@@ -126,7 +126,7 @@ impl App {
                     self.shell_menu = None;
                     self.detached_menu = None;
                     self.session_menu = None;
-                    self.recording_menu = None;
+                    self.discover_menu = None;
                 }
                 KeyCode::Enter => {
                     let text = prompt.input.text.iter().collect::<String>();
@@ -248,53 +248,65 @@ impl App {
                 }
                 return;
             }
-            if self.recording_menu.is_some() {
+            if self.discover_menu.is_some() {
                 let count = self
-                    .recording_menu
+                    .discover_menu
                     .as_ref()
                     .map_or(0, |menu| menu.matches.len());
-                let selected = self.recording_menu.as_ref().map_or(0, |menu| menu.selected);
+                let selected = self.discover_menu.as_ref().map_or(0, |menu| menu.selected);
                 match (key.code, key.modifiers) {
-                    (KeyCode::Esc | KeyCode::Left, _) => self.recording_menu = None,
+                    (KeyCode::Esc, _) => self.discover_menu = None,
+                    (KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right, _) => {
+                        self.cycle_discover_harness(matches!(
+                            key.code,
+                            KeyCode::BackTab | KeyCode::Left
+                        ));
+                    }
+                    (KeyCode::Char('r' | 'R'), KeyModifiers::CONTROL) | (KeyCode::F(5), _) => {
+                        self.refresh_discover_menu();
+                    }
                     (KeyCode::Up, _) => {
-                        if let Some(menu) = &mut self.recording_menu {
+                        if let Some(menu) = &mut self.discover_menu {
                             menu.selected = menu.selected.saturating_sub(1);
                         }
                     }
                     (KeyCode::Down, _) => {
-                        if let Some(menu) = &mut self.recording_menu {
+                        if let Some(menu) = &mut self.discover_menu {
                             menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
                         }
                     }
                     (KeyCode::Enter, _) => {
-                        self.choose_recording(selected, false);
+                        self.choose_discover(selected, sessions::DiscoverAction::Inspect);
                     }
                     (KeyCode::Char('f' | 'F'), KeyModifiers::CONTROL) => {
-                        self.choose_recording(selected, true);
+                        self.choose_discover(selected, sessions::DiscoverAction::Follow);
+                    }
+                    (KeyCode::Char('x' | 'X') | KeyCode::Delete, _) => {
+                        self.choose_discover(selected, sessions::DiscoverAction::Remove);
                     }
                     (KeyCode::Char('u' | 'U'), KeyModifiers::CONTROL) => {
-                        if let Some(menu) = &mut self.recording_menu {
+                        if let Some(menu) = &mut self.discover_menu {
                             menu.filter.clear();
                             menu.selected = 0;
-                            menu.error = None;
+                            menu.error_clear();
                             menu.refilter();
                         }
                     }
                     (KeyCode::Backspace, _) => {
-                        if let Some(menu) = &mut self.recording_menu {
+                        if let Some(menu) = &mut self.discover_menu {
                             menu.filter.pop();
                             menu.selected = 0;
-                            menu.error = None;
+                            menu.error_clear();
                             menu.refilter();
                         }
                     }
                     (KeyCode::Char(c), modifiers)
                         if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT =>
                     {
-                        if let Some(menu) = &mut self.recording_menu {
+                        if let Some(menu) = &mut self.discover_menu {
                             menu.filter.push(c);
                             menu.selected = 0;
-                            menu.error = None;
+                            menu.error_clear();
                             menu.refilter();
                         }
                     }
@@ -324,11 +336,6 @@ impl App {
                     KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
                         self.choose_session(selected, true);
                     }
-                    KeyCode::Char('r') if key.modifiers.is_empty() => {
-                        self.open_recording_menu();
-                    }
-                    KeyCode::Char('s') if key.modifiers.is_empty() => self.open_session_menu(),
-                    KeyCode::Char('h') if key.modifiers.is_empty() => self.open_history_menu(),
                     _ => {}
                 }
                 return;
@@ -354,13 +361,21 @@ impl App {
                     self.shell_menu = None;
                     self.detached_menu = None;
                     self.session_menu = None;
-                    self.recording_menu = None;
+                    self.discover_menu = None;
                 }
                 KeyCode::Right => self.open_shell_menu(),
                 KeyCode::Char('d') if key.modifiers.is_empty() => self.detach_from_tab_menu(),
                 KeyCode::Char('t') if key.modifiers.is_empty() => self.open_detached_menu(),
-                KeyCode::Char('s') if key.modifiers.is_empty() => self.open_session_menu(),
-                KeyCode::Char('h') if key.modifiers.is_empty() => self.open_history_menu(),
+                KeyCode::Char('s') if key.modifiers.is_empty() => {
+                    if self.tab_menu_on_session_tab() {
+                        self.open_session_menu();
+                    }
+                }
+                KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    if self.tab_menu_on_session_tab() {
+                        self.open_discover_menu();
+                    }
+                }
                 KeyCode::Char(number @ '1'..='5') if key.modifiers.is_empty() => {
                     self.choose_tab_type((number as u8 - b'1') as usize);
                 }

@@ -1,12 +1,12 @@
-//! L5.1b: on-demand Codex recording catalog, browser selection, snapshot
-//! inspection and explicit live following.
-//!
-//! Deterministic rollout fixtures under temporary trusted roots. No Codex
-//! process is launched and no terminal is created for Codex recordings.
+//! L5.2: harness-aware Discover catalog, lazy loading, title correlation,
+//! deduplication, history retention, inspection and explicit following.
 
+use super::catalog::CatalogTitleSource;
 use super::workspace::Lifecycle;
+use super::workspace::SessionSource;
 use super::*;
 use crate::session::Session as Snapshot;
+use crate::session::SessionTitle;
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 fn temp_root(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "gevh-codex-browser-{name}-{}-{}",
+        "gevh-discover-{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -153,6 +153,57 @@ fn recording(thread: &str, session: Option<&str>) -> String {
     text
 }
 
+fn write_index(sessions_root: &Path, lines: &[serde_json::Value]) {
+    let index = sessions_root.parent().unwrap().join("session_index.jsonl");
+    let body = lines
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    std::fs::write(index, body).unwrap();
+}
+
+fn gev_recording(root: &Path, dir: &str, lines: &[serde_json::Value]) -> PathBuf {
+    let dir = root.join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.jsonl");
+    let body = lines
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn gev_fixture_recording(root: &Path, dir: &str) -> PathBuf {
+    copy_dir(Path::new("tests/fixtures/gev/direct"), &root.join(dir));
+    root.join(dir).join("events.jsonl")
+}
+
+fn gev_start(session_id: &str, title: Option<&str>, ts: &str) -> serde_json::Value {
+    let mut value = json!({
+        "kind": "session_start",
+        "session_id": session_id,
+        "ts": ts,
+    });
+    if let Some(title) = title {
+        value["title"] = json!(title);
+    }
+    value
+}
+
 fn key(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
 }
@@ -161,17 +212,37 @@ fn ctrl_key(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::CONTROL), 24);
 }
 
-fn open_browser(app: &mut App) {
-    let pane = app.win.layout.focus();
-    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    key(app, KeyCode::Char('h'));
-    assert!(app.session_menu.as_ref().is_some_and(|menu| menu.history));
-    key(app, KeyCode::Char('r'));
-    assert!(app.recording_menu.is_some());
+fn session_tab_ids(app: &App, pane: crate::bsp::PaneId) -> Vec<TabId> {
+    app.win
+        .tab_strip(pane)
+        .into_iter()
+        .flat_map(|strip| strip.tabs().iter())
+        .filter_map(|tab| match tab.kind() {
+            TabKind::Session(_) => Some(tab.id()),
+            _ => None,
+        })
+        .collect()
 }
 
-fn recording_id(app: &App, path: &Path) -> Option<SessionId> {
-    app.ws.session_for_recording(path)
+fn open_menu_on_session_tab(app: &mut App) -> crate::bsp::PaneId {
+    let pane = app.win.layout.focus();
+    let tab_id = app
+        .win
+        .tab_strip(pane)
+        .and_then(TabStrip::active_tab)
+        .filter(|tab| matches!(tab.kind(), TabKind::Session(_)))
+        .map(Tab::id)
+        .or_else(|| session_tab_ids(app, pane).first().copied())
+        .expect("a Session tab exists");
+    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+    app.tab_menu_tab = Some(tab_id);
+    pane
+}
+
+fn open_discover(app: &mut App) {
+    open_menu_on_session_tab(app);
+    key(app, KeyCode::Char('h'));
+    assert!(app.discover_menu.is_some());
 }
 
 fn frame_text(app: &mut App, width: u16) -> String {
@@ -181,114 +252,20 @@ fn frame_text(app: &mut App, width: u16) -> String {
     terminal.backend().to_string()
 }
 
-#[test]
-fn catalog_lists_existing_recordings_metadata_and_filters_from_history() {
-    let root = temp_root("catalog");
-    let uuid = "11111111-2222-3333-4444-555555555555";
-    let dated = rollout_path(
-        &root,
-        "2026",
-        "12",
-        "17",
-        &format!("rollout-2026-12-17T15-46-02-{uuid}.jsonl"),
+fn mouse_click(app: &mut App, x: u16, y: u16) {
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+        24,
     );
-    std::fs::write(&dated, recording("thread-dated", Some("session-dated"))).unwrap();
-    let plain = rollout_path(&root, "2026", "12", "16", "rollout-plain.jsonl");
-    std::fs::write(&plain, recording("thread-plain", Some("session-plain"))).unwrap();
-    // Ineligible entries stay out of the catalog.
-    std::fs::write(
-        rollout_path(&root, "2026", "12", "16", "other.jsonl"),
-        "{}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        rollout_path(&root, "2026", "12", "16", "rollout-compressed.jsonl.zst"),
-        b"z",
-    )
-    .unwrap();
-    std::fs::write(
-        rollout_path(&root, "2026", "12", "16", "rollout-empty.jsonl"),
-        b"",
-    )
-    .unwrap();
+}
 
-    let mut app = App::new();
-    app.watch_codex(root.clone());
-    app.tick();
-    assert_eq!(
-        live_records(&app).len(),
-        0,
-        "startup baselines without importing existing recordings"
-    );
-    assert_eq!(app.ws.live_reader_count(), 0);
-
-    open_browser(&mut app);
-    let menu = app.recording_menu.as_ref().unwrap();
-    assert_eq!(menu.entries.len(), 2);
-    assert_eq!(menu.entries[0].date, "2026-12-17");
-    assert_eq!(menu.entries[0].identity, uuid);
-    assert_eq!(
-        menu.entries[0].filename,
-        format!("rollout-2026-12-17T15-46-02-{uuid}.jsonl")
-    );
-    assert_eq!(menu.entries[1].date, "2026-12-16");
-    assert_eq!(menu.entries[1].identity, "rollout-plain.jsonl");
-    assert_eq!(menu.entries[1].filename, "rollout-plain.jsonl");
-
-    // Case-insensitive filtering matches identity, date and filename fallback.
-    for c in "PLAIN".chars() {
-        key(&mut app, KeyCode::Char(c));
-    }
-    let menu = app.recording_menu.as_ref().unwrap();
-    assert_eq!(menu.filter, "PLAIN");
-    assert_eq!(menu.matches.len(), 1);
-    assert_eq!(
-        menu.selected_entry().unwrap().path,
-        plain.canonicalize().unwrap()
-    );
-
-    let frame = frame_text(&mut app, 140);
-    assert!(frame.contains("Recordings (1)"), "{frame}");
-    assert!(frame.contains("2026-12-16"), "{frame}");
-    assert!(frame.contains("rollout-plain.jsonl"), "{frame}");
-
-    ctrl_key(&mut app, KeyCode::Char('u'));
-    for c in "555555".chars() {
-        key(&mut app, KeyCode::Char(c));
-    }
-    assert_eq!(app.recording_menu.as_ref().unwrap().matches.len(), 1);
-    assert_eq!(
-        app.recording_menu
-            .as_ref()
-            .unwrap()
-            .selected_entry()
-            .unwrap()
-            .path,
-        dated.canonicalize().unwrap()
-    );
-    assert_eq!(
-        app.recording_menu
-            .as_ref()
-            .unwrap()
-            .selected_entry()
-            .unwrap()
-            .identity,
-        uuid
-    );
-
-    // Selection never imported anything on its own.
-    assert_eq!(app.ws.session_entries().len(), 1, "only the demo remains");
-    assert_eq!(app.ws.live_reader_count(), 0);
-    assert!(app.ws.shells.is_empty() && app.ws.missing_shells.is_empty());
-
-    // Esc returns to History; a second Esc closes the picker.
-    key(&mut app, KeyCode::Esc);
-    assert!(app.recording_menu.is_none());
-    assert!(app.session_menu.as_ref().is_some_and(|menu| menu.history));
-    key(&mut app, KeyCode::Esc);
-    assert!(app.session_menu.is_none());
-    drop(app);
-    cleanup(&root);
+fn recording_id(app: &App, path: &Path) -> Option<SessionId> {
+    app.ws.session_for_recording(path)
 }
 
 fn live_records(app: &App) -> Vec<SessionId> {
@@ -305,72 +282,579 @@ fn live_records(app: &App) -> Vec<SessionId> {
 }
 
 #[test]
-fn snapshot_inspection_imports_selected_recording_without_growth_or_reader() {
-    let root = temp_root("snapshot");
-    let path = rollout_path(&root, "2026", "12", "17", "rollout-snapshot.jsonl");
-    std::fs::write(
-        &path,
-        recording("thread-snapshot", Some("session-snapshot")),
-    )
-    .unwrap();
+fn sessions_and_discover_are_scoped_to_session_tab_dropdowns() {
     let mut app = App::new();
-    app.watch_codex(root.clone());
-    app.tick();
-    open_browser(&mut app);
-    key(&mut app, KeyCode::Enter);
+    let pane = open_menu_on_session_tab(&mut app);
+    let menu = frame_text(&mut app, 110);
+    assert!(menu.contains("s Sessions (0)"), "{menu}");
+    assert!(menu.contains("h Discover"), "{menu}");
+    assert!(!menu.contains("h History"), "{menu}");
+    assert!(!menu.contains("Recordings"), "{menu}");
+    assert!(menu.contains(" d Detach"), "{menu}");
+    assert!(menu.contains(" t Detached"), "{menu}");
+    assert!(menu.contains(" 1 Session"), "{menu}");
 
-    assert!(app.recording_menu.is_none() && app.tab_menu.is_none());
-    let id = recording_id(&app, &path).expect("selected recording registered");
-    let record = app.ws.get(id).unwrap();
-    assert!(
-        record.playback().is_some(),
-        "snapshot reuses recorded playback"
-    );
-    assert!(
-        record.live().is_none(),
-        "snapshot inspection starts no reader"
-    );
-    let snapshot: &Snapshot = record.snapshot().unwrap();
-    assert_eq!(snapshot.turns.len(), 1);
-    assert!(!snapshot.activities.is_empty());
-    assert_eq!(
-        record.recording_path().map(Path::to_path_buf),
-        Some(path.canonicalize().unwrap())
-    );
-    assert_eq!(record.native_id().as_deref(), Some("thread-snapshot"));
-    let view = app
-        .win
-        .views
-        .ids()
-        .find(|view| app.win.views.get(*view).session == Some(id))
-        .expect("a Session view inspects the snapshot");
-    assert!(!app.win.views.get(view).automatic);
-    assert_eq!(app.ws.playback_id(), Some(id));
-    assert_eq!(app.ws.live_reader_count(), 0);
-    assert!(app.ws.shells.is_empty() && app.ws.missing_shells.is_empty());
-
-    // No growth and no second discovery pass changes the inspected snapshot.
-    std::thread::sleep(Duration::from_millis(1100));
-    app.tick();
-    assert!(app.ws.get(id).unwrap().live().is_none());
-    assert_eq!(live_records(&app).len(), 0);
-    assert_eq!(app.ws.get(id).unwrap().snapshot().unwrap().turns.len(), 1);
-    drop(app);
-    cleanup(&root);
+    // A non-Session tab dropdown keeps general tab operations but hides
+    // Sessions and Discover, and their keyboard shortcuts do nothing.
+    let detail = app.detail_tab_id(pane).expect("default Detail tab");
+    app.tab_menu_tab = Some(detail);
+    let detail_menu = frame_text(&mut app, 110);
+    assert!(detail_menu.contains(" d Detach"), "{detail_menu}");
+    assert!(detail_menu.contains(" t Detached"), "{detail_menu}");
+    assert!(!detail_menu.contains("s Sessions"), "{detail_menu}");
+    assert!(!detail_menu.contains("Discover"), "{detail_menu}");
+    key(&mut app, KeyCode::Char('s'));
+    assert!(app.session_menu.is_none());
+    key(&mut app, KeyCode::Char('h'));
+    assert!(app.discover_menu.is_none());
 }
 
 #[test]
-fn explicit_following_imports_existing_prefix_and_tracks_growth() {
-    let root = temp_root("follow");
-    let path = rollout_path(&root, "2026", "12", "17", "rollout-follow.jsonl");
-    std::fs::write(&path, recording("thread-follow", Some("session-follow"))).unwrap();
-    let mut app = App::new();
-    app.watch_codex(root.clone());
-    app.tick();
-    open_browser(&mut app);
-    ctrl_key(&mut app, KeyCode::Char('f'));
+fn catalogs_load_lazily_cache_and_refresh_explicitly() {
+    let base = temp_root("lazy");
+    let sessions = base.join("sessions");
+    let first = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        "rollout-2026-12-17T00-00-00-11111111-1111-1111-1111-111111111111.jsonl",
+    );
+    std::fs::write(
+        &first,
+        recording("11111111-1111-1111-1111-111111111111", None),
+    )
+    .unwrap();
+    let gev_root = base.join("gev");
+    gev_recording(
+        &gev_root,
+        "one-aaaa111122223333",
+        &[gev_start(
+            "aaaa111122223333",
+            Some("Gev one"),
+            "2026-12-15T00:00:00.000Z",
+        )],
+    );
 
-    let id = recording_id(&app, &path).expect("followed recording registered");
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions.clone());
+    app.configure_gev_recordings(vec![gev_root.clone()]);
+    let loads = catalog::catalog_loads();
+
+    // Startup, ticks, rendering and opening the tab menu never scan catalogs.
+    app.tick();
+    let _ = frame_text(&mut app, 120);
+    open_menu_on_session_tab(&mut app);
+    let menu = frame_text(&mut app, 120);
+    assert!(menu.contains("h Discover"));
+    app.tick();
+    let _ = frame_text(&mut app, 120);
+    assert_eq!(
+        catalog::catalog_loads(),
+        loads,
+        "no scan while Discover closed"
+    );
+    assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
+    assert_eq!(app.ws.live_reader_count(), 0);
+
+    // A file added while Discover is closed is only seen when it opens.
+    let late = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "16",
+        "rollout-2026-12-16T00-00-00-22222222-2222-2222-2222-222222222222.jsonl",
+    );
+    std::fs::write(
+        &late,
+        recording("22222222-2222-2222-2222-222222222222", None),
+    )
+    .unwrap();
+    app.tick();
+    let _ = frame_text(&mut app, 120);
+    assert_eq!(catalog::catalog_loads(), loads);
+
+    key(&mut app, KeyCode::Char('h'));
+    assert_eq!(catalog::catalog_loads(), loads + 1, "Codex loads on open");
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.harness, Harness::Codex);
+    assert_eq!(menu.entries().len(), 2);
+
+    // Filtering and navigation operate on the cached entries.
+    for c in "2222".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(app.discover_menu.as_ref().unwrap().matches.len(), 1);
+    for _ in 0..5 {
+        let _ = frame_text(&mut app, 120);
+        app.tick();
+    }
+    assert_eq!(catalog::catalog_loads(), loads + 1);
+    ctrl_key(&mut app, KeyCode::Char('u'));
+
+    // Selecting a harness loads only that harness once, then stays cached.
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
+    assert_eq!(catalog::catalog_loads(), loads + 2);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
+    key(&mut app, KeyCode::BackTab);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
+    assert_eq!(catalog::catalog_loads(), loads + 2, "cached harness");
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(catalog::catalog_loads(), loads + 2, "cached harness");
+
+    // Explicit refresh reloads the selected harness.
+    key(&mut app, KeyCode::F(5));
+    assert_eq!(catalog::catalog_loads(), loads + 3);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
+}
+
+#[test]
+fn harness_tabs_are_keyboard_and_mouse_accessible() {
+    let base = temp_root("tabs");
+    let sessions = base.join("sessions");
+    let codex = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        "rollout-2026-12-17T00-00-00-33333333-3333-3333-3333-333333333333.jsonl",
+    );
+    std::fs::write(
+        &codex,
+        recording("33333333-3333-3333-3333-333333333333", None),
+    )
+    .unwrap();
+    write_index(
+        &sessions,
+        &[json!({"id": "33333333-3333-3333-3333-333333333333", "thread_name": "Codex thread"})],
+    );
+    let gev_root = base.join("gev");
+    gev_recording(
+        &gev_root,
+        "one-bbbb111122223333",
+        &[gev_start(
+            "bbbb111122223333",
+            Some("Gev thread"),
+            "2026-12-14T00:00:00.000Z",
+        )],
+    );
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions);
+    app.configure_gev_recordings(vec![gev_root]);
+    open_discover(&mut app);
+    let frame = frame_text(&mut app, 110);
+    assert!(frame.contains("Codex thread"), "{frame}");
+    assert!(frame.contains("Discover"), "{frame}");
+    assert!(frame.contains("Inspect"), "{frame}");
+    assert!(frame.contains("Follow"), "{frame}");
+    assert!(frame.contains("Refresh"), "{frame}");
+
+    let hits = app.hits.discover.clone().expect("discover hit rects");
+    let codex_tab = hits
+        .harness_tabs
+        .iter()
+        .find(|(harness, _)| *harness == Harness::Codex)
+        .unwrap()
+        .1;
+    let gev_tab = hits
+        .harness_tabs
+        .iter()
+        .find(|(harness, _)| *harness == Harness::Gev)
+        .unwrap()
+        .1;
+    mouse_click(&mut app, gev_tab.x + 1, gev_tab.y);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
+    let frame = frame_text(&mut app, 110);
+    assert!(frame.contains("Gev thread"), "{frame}");
+    assert!(!frame.contains("Codex thread"), "{frame}");
+
+    mouse_click(&mut app, codex_tab.x + 1, codex_tab.y);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
+    key(&mut app, KeyCode::Left);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
+}
+
+#[test]
+fn codex_index_titles_correlate_by_thread_id_and_stay_distinct_from_recording_metadata() {
+    let base = temp_root("codex-titles");
+    let sessions = base.join("sessions");
+    let uuid_one = "44444444-1111-2222-3333-444444444444";
+    let uuid_two = "55555555-1111-2222-3333-555555555555";
+    let indexed = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        &format!("rollout-2026-12-17T10-00-00-{uuid_one}.jsonl"),
+    );
+    std::fs::write(&indexed, recording(uuid_one, Some("shared-session"))).unwrap();
+    let unindexed = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "16",
+        &format!("rollout-2026-12-16T10-00-00-{uuid_two}.jsonl"),
+    );
+    std::fs::write(&unindexed, recording(uuid_two, Some("shared-two"))).unwrap();
+    let plain = rollout_path(&sessions, "2026", "12", "15", "rollout-plain.jsonl");
+    std::fs::write(&plain, recording("plain-thread", None)).unwrap();
+    write_index(
+        &sessions,
+        &[
+            json!({"id": uuid_one, "thread_name": "Indexed title"}),
+            json!({"id": "rollout-plain.jsonl", "thread_name": "Not authoritative"}),
+            json!({"id": uuid_two, "thread_name": ""}),
+            json!({"id": uuid_two, "thread_name": null}),
+        ],
+    );
+
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions.clone());
+    open_discover(&mut app);
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    assert_eq!(entries.len(), 3);
+
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path.as_deref() == Some(indexed.canonicalize().unwrap().as_path()))
+        .expect("indexed recording listed");
+    assert_eq!(entry.native_id, uuid_one);
+    assert_eq!(entry.short_id(), &uuid_one[..8]);
+    assert_eq!(
+        entry.title,
+        SessionTitle::Established("Indexed title".into())
+    );
+    assert_eq!(entry.title_source, CatalogTitleSource::CodexIndex);
+
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path.as_deref() == Some(unindexed.canonicalize().unwrap().as_path()))
+        .unwrap();
+    assert_eq!(entry.title, SessionTitle::Unavailable);
+    assert_eq!(entry.title_source, CatalogTitleSource::None);
+    assert_eq!(entry.display_title(), "Untitled");
+
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path.as_deref() == Some(plain.canonicalize().unwrap().as_path()))
+        .unwrap();
+    assert_eq!(
+        entry.title,
+        SessionTitle::Unavailable,
+        "filename fallback never matches an index title"
+    );
+    assert_eq!(entry.display_title(), "Untitled");
+
+    let frame = frame_text(&mut app, 140);
+    assert!(
+        frame.contains(&format!("{} · Indexed title · 2026-12-17", &uuid_one[..8])),
+        "{frame}"
+    );
+    assert!(
+        frame.contains(&format!("{} · Untitled · 2026-12-16", &uuid_two[..8])),
+        "{frame}"
+    );
+    assert!(!frame.contains(uuid_one), "full ID is not shown in rows");
+
+    // A retained Codex session keeps its recorded metadata title distinct
+    // from an index title for the same thread, and deduplicates the disk entry.
+    drop(app);
+    let mut snapshot: Snapshot = crate::session::import("codex", &indexed).unwrap();
+    snapshot.metadata.title = SessionTitle::Established("Recorded metadata".into());
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions);
+    app.ws
+        .insert_synthetic(SessionSource::Static(super::workspace::StaticSession {
+            snapshot,
+        }));
+    open_discover(&mut app);
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    let matching: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.native_id == uuid_one)
+        .collect();
+    assert_eq!(matching.len(), 1, "identity deduplication");
+    assert_eq!(
+        matching[0].title,
+        SessionTitle::Established("Recorded metadata".into())
+    );
+    assert_eq!(
+        matching[0].title_source,
+        CatalogTitleSource::RecordingMetadata
+    );
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn gev_titles_use_bounded_recording_metadata_and_untitled_fallback() {
+    let base = temp_root("gev-titles");
+    let root = base.join("root");
+    let titled = gev_recording(
+        &root,
+        "one-cccc111122223333",
+        &[gev_start(
+            "cccc111122223333",
+            Some("Gev conversation"),
+            "2026-12-15T08:00:00.000Z",
+        )],
+    );
+    gev_recording(
+        &root,
+        "two-dddd111122223333",
+        &[gev_start(
+            "dddd111122223333",
+            None,
+            "2026-12-14T08:00:00.000Z",
+        )],
+    );
+    gev_recording(
+        &root,
+        "three-eeee111122223333",
+        &[
+            gev_start("eeee111122223333", None, "2026-12-13T08:00:00.000Z"),
+            json!({
+                "kind": "metadata_update",
+                "session_id": "eeee111122223333",
+                "title": "Updated title",
+                "ts": "2026-12-13T08:00:01.000Z"
+            }),
+        ],
+    );
+    // The metadata reader is bounded: a title beyond the prefix budget is not
+    // read and stays a neutral Untitled fallback.
+    let far = root.join("four-ffff111122223333");
+    std::fs::create_dir_all(&far).unwrap();
+    let noise = json!({"kind": "noise", "ts": "2026-12-12T00:00:00.000Z"});
+    let mut body = format!(
+        "{}\n",
+        gev_start("ffff111122223333", None, "2026-12-12T00:00:00.000Z")
+    );
+    for _ in 0..3000 {
+        body.push_str(&format!("{noise}\n"));
+    }
+    body.push_str(&format!(
+        "{}\n",
+        json!({
+            "kind": "metadata_update",
+            "session_id": "ffff111122223333",
+            "title": "Too far to read",
+            "ts": "2026-12-12T00:00:01.000Z"
+        })
+    ));
+    std::fs::write(far.join("events.jsonl"), body).unwrap();
+
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root]);
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(app.ws.session_entries().len(), 1, "no history imported");
+
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path.as_deref() == Some(titled.canonicalize().unwrap().as_path()))
+        .unwrap();
+    assert_eq!(entry.native_id, "cccc111122223333");
+    assert_eq!(entry.short_id(), "cccc1111");
+    assert_eq!(
+        entry.title,
+        SessionTitle::Established("Gev conversation".into())
+    );
+    assert_eq!(entry.title_source, CatalogTitleSource::RecordingMetadata);
+    assert_eq!(entry.date, "2026-12-15");
+
+    let untitled = entries
+        .iter()
+        .find(|entry| entry.native_id == "dddd111122223333")
+        .unwrap();
+    assert_eq!(untitled.title, SessionTitle::Unavailable);
+    assert_eq!(untitled.display_title(), "Untitled");
+    assert_eq!(untitled.title_source, CatalogTitleSource::None);
+
+    let updated = entries
+        .iter()
+        .find(|entry| entry.native_id == "eeee111122223333")
+        .unwrap();
+    assert_eq!(
+        updated.title,
+        SessionTitle::Established("Updated title".into())
+    );
+
+    let far = entries
+        .iter()
+        .find(|entry| entry.native_id == "ffff111122223333")
+        .unwrap();
+    assert_eq!(far.title, SessionTitle::Unavailable);
+    assert_eq!(far.display_title(), "Untitled");
+
+    let frame = frame_text(&mut app, 140);
+    assert!(
+        frame.contains("cccc1111 · Gev conversation · 2026-12-15"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("dddd1111 · Untitled · 2026-12-14"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("eeee1111 · Updated title · 2026-12-13"),
+        "{frame}"
+    );
+
+    // Filtering matches the title, the full native ID (including beyond the
+    // first eight characters) and the date.
+    for c in "conversation".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(app.discover_menu.as_ref().unwrap().matches.len(), 1);
+    ctrl_key(&mut app, KeyCode::Char('u'));
+    for c in "111122223333".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(
+        app.discover_menu.as_ref().unwrap().matches.len(),
+        4,
+        "full ID tail matches every session"
+    );
+    ctrl_key(&mut app, KeyCode::Char('u'));
+    for c in "2026-12-14".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(app.discover_menu.as_ref().unwrap().matches.len(), 1);
+    assert_eq!(
+        app.discover_menu
+            .as_ref()
+            .unwrap()
+            .selected_entry()
+            .unwrap()
+            .native_id,
+        "dddd111122223333"
+    );
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn retained_and_disk_entries_deduplicate_and_removal_is_preserved() {
+    let base = temp_root("dedup");
+    let root_a = base.join("a");
+    let root_b = base.join("b");
+    let path = gev_fixture_recording(&root_a, "one");
+    gev_fixture_recording(&root_b, "copy");
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root_a.clone(), root_b.clone()]);
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries().len(), 1, "identity deduplication");
+    assert_eq!(menu.selected_entry().unwrap().native_id, "18f087dc052a4ffc");
+    assert!(menu.selected_entry().unwrap().session.is_none());
+
+    // Inspect imports the full snapshot only now and binds it as retained.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.discover_menu.is_none());
+    let id = recording_id(&app, &path).expect("inspected recording registered");
+    assert_eq!(
+        app.ws.session_entries().len(),
+        1,
+        "one record replaces demo"
+    );
+    assert_eq!(app.ws.live_reader_count(), 0);
+    assert!(app.ws.shells.is_empty() && app.ws.missing_shells.is_empty());
+
+    // Reopening deduplicates the retained record against both disk entries by
+    // canonical path and identity.
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries().len(), 1);
+    assert_eq!(menu.selected_entry().unwrap().session, Some(id));
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn removal_from_discover_removes_retained_record_and_suppresses_recording() {
+    let base = temp_root("remove");
+    let root = base.join("root");
+    let path = gev_fixture_recording(&root, "one");
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root]);
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Enter);
+    let id = recording_id(&app, &path).unwrap();
+
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.selected_entry().unwrap().session, Some(id));
+    key(&mut app, KeyCode::Char('x'));
+    assert!(app.ws.get(id).is_none());
+    assert!(app.discover_menu.is_some());
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 0);
+
+    key(&mut app, KeyCode::Esc);
+    assert!(app.discover_menu.is_none());
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(
+        app.discover_menu.as_ref().unwrap().entries().len(),
+        0,
+        "explicit removal suppresses rediscovery"
+    );
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn desktop_actions_inspect_and_follow_work_from_mouse_buttons() {
+    let base = temp_root("actions");
+    let sessions = base.join("sessions");
+    let path = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        "rollout-2026-12-17T00-00-00-66666666-6666-6666-6666-666666666666.jsonl",
+    );
+    std::fs::write(
+        &path,
+        recording(
+            "66666666-6666-6666-6666-666666666666",
+            Some("session-actions"),
+        ),
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions);
+    open_discover(&mut app);
+    assert_eq!(app.ws.live_reader_count(), 0);
+    assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
+
+    // Click the visible Inspect button.
+    let _ = frame_text(&mut app, 120);
+    let inspect = app.hits.discover.as_ref().unwrap().inspect.unwrap();
+    mouse_click(&mut app, inspect.x + 1, inspect.y);
+    let id = recording_id(&app, &path).expect("inspected snapshot registered");
+    let record = app.ws.get(id).unwrap();
+    assert!(record.playback().is_some());
+    assert!(record.live().is_none());
+    assert_eq!(app.ws.live_reader_count(), 0);
+    assert!(app.ws.shells.is_empty() && app.ws.missing_shells.is_empty());
+
+    // Reopen, render and click the visible Follow button; the snapshot is
+    // upgraded in place and tracks subsequent growth.
+    open_discover(&mut app);
+    let _ = frame_text(&mut app, 120);
+    let follow = app.hits.discover.as_ref().unwrap().follow.unwrap();
+    mouse_click(&mut app, follow.x + 1, follow.y);
     until(&mut app, |app| {
         app.ws.get(id).is_some_and(|record| {
             record.live().is_some_and(|live| {
@@ -380,15 +864,17 @@ fn explicit_following_imports_existing_prefix_and_tracks_growth() {
                 .is_some_and(|snapshot| snapshot.turns.len() == 1)
         })
     });
-    assert!(app.ws.shells.is_empty() && app.ws.missing_shells.is_empty());
+    assert_eq!(app.ws.session_entries().len(), 1, "no duplicate record");
+    assert_eq!(live_records(&app), vec![id]);
     assert_eq!(app.ws.live_reader_count(), 1);
+    assert!(app.ws.shells.is_empty() && app.ws.missing_shells.is_empty());
 
     append(
         &path,
         &format!(
             "{}{}{}",
             task_started("turn-2"),
-            user_message(5, "follow-user", "appended"),
+            user_message(5, "actions-user", "appended"),
             task_complete("turn-2")
         ),
     );
@@ -398,144 +884,183 @@ fn explicit_following_imports_existing_prefix_and_tracks_growth() {
             .and_then(|record| record.snapshot())
             .is_some_and(|snapshot| snapshot.turns.len() == 2)
     });
-    let record = app.ws.get(id).unwrap();
-    assert_eq!(record.live().unwrap().state, Lifecycle::Following);
-    assert!(record.live().unwrap().reader.is_some());
-    assert_eq!(
-        live_records(&app),
-        vec![id],
-        "following creates no duplicate record"
-    );
     drop(app);
-    cleanup(&root);
+    cleanup(&base);
 }
 
 #[test]
-fn duplicate_prevention_switch_and_snapshot_promotion() {
-    let root = temp_root("duplicate");
-    let first = rollout_path(&root, "2026", "12", "17", "rollout-first.jsonl");
-    let second = rollout_path(&root, "2026", "12", "16", "rollout-second.jsonl");
-    std::fs::write(&first, recording("thread-first", Some("session-first"))).unwrap();
-    std::fs::write(&second, recording("thread-second", Some("session-second"))).unwrap();
-    let mut app = App::new();
-    app.watch_codex(root.clone());
-    app.tick();
-
-    open_browser(&mut app);
-    key(&mut app, KeyCode::Enter);
-    let first_id = recording_id(&app, &first).unwrap();
-    let baseline = app.ws.session_entries().len();
-
-    // Selecting the same recording again reuses the record without re-import.
-    open_browser(&mut app);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(recording_id(&app, &first), Some(first_id));
-    assert_eq!(app.ws.session_entries().len(), baseline);
-    assert_eq!(live_records(&app).len(), 0);
-
-    // Switching to another recording binds the view and switches playback.
-    open_browser(&mut app);
-    key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Enter);
-    let second_id = recording_id(&app, &second).unwrap();
-    assert_ne!(first_id, second_id);
-    assert_eq!(app.ws.session_entries().len(), baseline + 1);
-    let bound = app
-        .win
-        .views
-        .ids()
-        .find(|view| app.win.views.get(*view).session == Some(second_id))
-        .unwrap();
-    assert!(!app.win.views.get(bound).automatic);
-    assert_eq!(app.ws.playback_id(), Some(second_id));
-    assert!(!app.ws.get(first_id).unwrap().playback().unwrap().playing());
-    assert_eq!(app.ws.live_reader_count(), 0);
-
-    // Explicitly following an already inspected snapshot upgrades it in place.
-    open_browser(&mut app);
-    ctrl_key(&mut app, KeyCode::Char('f'));
-    until(&mut app, |app| {
-        app.ws.get(first_id).is_some_and(|record| {
-            record
-                .live()
-                .is_some_and(|live| live.state == Lifecycle::Following && live.reader.is_some())
-                && record
-                    .snapshot()
-                    .is_some_and(|snapshot| snapshot.turns.len() == 1)
-        })
-    });
-    assert_eq!(recording_id(&app, &first), Some(first_id));
-    assert_eq!(
-        app.ws.session_entries().len(),
-        baseline + 1,
-        "promotion preserves the existing SessionId"
+fn retained_history_keeps_inspection_and_following_access() {
+    let base = temp_root("retained");
+    let sessions = base.join("sessions");
+    let path = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        "rollout-2026-12-17T00-00-00-77777777-7777-7777-7777-777777777777.jsonl",
     );
-    assert_eq!(app.ws.live_reader_count(), 1);
-    append(
-        &first,
-        &format!("{}{}", task_started("turn-2"), task_complete("turn-2")),
+    std::fs::write(
+        &path,
+        recording(
+            "77777777-7777-7777-7777-777777777777",
+            Some("session-retained"),
+        ),
+    )
+    .unwrap();
+    write_index(
+        &sessions,
+        &[json!({"id": "77777777-7777-7777-7777-777777777777", "thread_name": "Retained title"})],
     );
-    until(&mut app, |app| {
-        app.ws
-            .get(first_id)
-            .and_then(|record| record.snapshot())
-            .is_some_and(|snapshot| snapshot.turns.len() == 2)
-    });
-    assert_eq!(live_records(&app), vec![first_id]);
-    drop(app);
-    cleanup(&root);
-}
-
-#[test]
-fn automatic_resume_on_growth_promotes_a_previously_inspected_snapshot() {
-    let root = temp_root("resume");
-    let path = rollout_path(&root, "2026", "12", "16", "rollout-resume.jsonl");
-    std::fs::write(&path, recording("thread-resume", Some("session-resume"))).unwrap();
     let mut app = App::new();
-    app.watch_codex(root.clone());
-    app.tick();
-    open_browser(&mut app);
+    app.configure_codex_recordings(sessions);
+    open_discover(&mut app);
     key(&mut app, KeyCode::Enter);
     let id = recording_id(&app, &path).unwrap();
     assert!(app.ws.get(id).unwrap().live().is_none());
 
-    // Growth of an existing recording is automatic resume: it must follow
-    // even though the same path was manually inspected first.
-    append(
-        &path,
-        &format!(
-            "{}{}{}{}",
-            event(json!({"type": "thread_settings_applied", "thread_id": "thread-resume"})),
-            task_started("turn-2"),
-            user_message(5, "resume-user", "resumed"),
-            task_complete("turn-2")
-        ),
+    // Retained history remains reachable through Discover even with the
+    // recording removed from disk; it can be inspected again.
+    std::fs::remove_file(&path).unwrap();
+    open_discover(&mut app);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries().len(), 1);
+    assert_eq!(menu.selected_entry().unwrap().session, Some(id));
+    assert_eq!(
+        menu.selected_entry().unwrap().display_title(),
+        "Retained title"
     );
-    until(&mut app, |app| {
-        app.ws.get(id).is_some_and(|record| {
-            record
-                .live()
-                .is_some_and(|live| live.state == Lifecycle::Following && live.reader.is_some())
-                && record
-                    .snapshot()
-                    .is_some_and(|snapshot| snapshot.turns.len() == 2)
-        })
-    });
-    assert_eq!(recording_id(&app, &path), Some(id));
-    assert_eq!(live_records(&app), vec![id]);
-    assert_eq!(app.ws.live_reader_count(), 1);
+    assert_eq!(
+        menu.selected_entry().unwrap().title_source,
+        CatalogTitleSource::CodexIndex
+    );
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.ws.session_entries().len(), 1, "reuses retained record");
+
+    open_discover(&mut app);
+    ctrl_key(&mut app, KeyCode::Char('f'));
+    // The missing recording file surfaces an error and keeps the retained
+    // record intact.
+    assert!(app.ws.get(id).is_some());
+    assert!(app.discover_menu.as_ref().unwrap().error().is_some());
     drop(app);
-    cleanup(&root);
+    cleanup(&base);
+}
+
+#[test]
+fn automatic_codex_monitoring_stays_independent_of_discover() {
+    let base = temp_root("independent");
+    let sessions = base.join("sessions");
+    let existing = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        "rollout-2026-12-17T00-00-00-88888888-8888-8888-8888-888888888888.jsonl",
+    );
+    std::fs::write(
+        &existing,
+        recording(
+            "88888888-8888-8888-8888-888888888888",
+            Some("session-existing"),
+        ),
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.watch_codex(sessions.clone());
+    app.tick();
+    assert_eq!(
+        live_records(&app).len(),
+        0,
+        "startup baseline defers history"
+    );
+
+    // Opening and closing Discover does not register or modify the watcher's
+    // baseline, and a later new recording is still automatically monitored.
+    open_discover(&mut app);
+    assert_eq!(live_records(&app).len(), 0);
+    assert_eq!(app.ws.live_reader_count(), 0);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.tab_menu.is_none() && app.discover_menu.is_none());
+
+    let fresh = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "18",
+        "rollout-2026-12-18T00-00-00-99999999-9999-9999-9999-999999999999.jsonl",
+    );
+    std::fs::write(
+        &fresh,
+        recording(
+            "99999999-9999-9999-9999-999999999999",
+            Some("session-fresh"),
+        ),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    until(&mut app, |app| app.ws.live_reader_count() == 1);
+    let fresh_id = recording_id(&app, &fresh).expect("new recording monitored");
+    assert!(app.ws.get(fresh_id).unwrap().live().is_some());
+    assert!(
+        recording_id(&app, &existing).is_none(),
+        "startup recording stays unimported"
+    );
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn narrow_widths_keep_essential_controls_and_clicks_inside_popup() {
+    let base = temp_root("narrow");
+    let sessions = base.join("sessions");
+    let path = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        "rollout-2026-12-17T00-00-00-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl",
+    );
+    std::fs::write(
+        &path,
+        recording("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", None),
+    )
+    .unwrap();
+    write_index(
+        &sessions,
+        &[json!({"id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "thread_name": "Narrow title"})],
+    );
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions);
+    open_discover(&mut app);
+    let frame = frame_text(&mut app, 40);
+    assert!(frame.contains("Discover"), "{frame}");
+    assert!(frame.contains("Codex"), "{frame}");
+    assert!(frame.contains("gev"), "{frame}");
+    assert!(frame.contains("Inspect"), "{frame}");
+    assert!(frame.contains("Follow"), "{frame}");
+    assert!(frame.contains("Refresh"), "{frame}");
+    assert!(frame.contains("Narrow title"), "{frame}");
+
+    let hits = app.hits.discover.clone().unwrap();
+    let area = Rect::new(0, 0, 40, 24);
+    assert!(area.contains((hits.popup.x, hits.popup.y).into()));
+    assert!(hits.popup.right() <= 40);
+    assert!(hits.inspect.is_some() && hits.follow.is_some() && hits.refresh.is_some());
+    for (_, rect) in &hits.harness_tabs {
+        assert!(rect.right() <= hits.popup.right(), "{rect:?}");
+    }
 }
 
 #[test]
 fn large_catalog_stays_bounded_and_interactive() {
-    let root = temp_root("large");
+    let base = temp_root("large");
+    let sessions = base.join("sessions");
     let total = 2000usize;
     for day in 1..=20 {
         for index in 0..total / 20 {
             let path = rollout_path(
-                &root,
+                &sessions,
                 "2026",
                 "12",
                 &format!("{day:02}"),
@@ -545,21 +1070,21 @@ fn large_catalog_stays_bounded_and_interactive() {
         }
     }
     let mut app = App::new();
-    app.configure_codex_recordings(root.clone());
-    let pane = app.win.layout.focus();
-    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    key(&mut app, KeyCode::Char('h'));
-
+    app.configure_codex_recordings(sessions.clone());
+    open_menu_on_session_tab(&mut app);
+    let loads = catalog::catalog_loads();
     let started = Instant::now();
-    key(&mut app, KeyCode::Char('r'));
+    key(&mut app, KeyCode::Char('h'));
     let opened = started.elapsed();
-    assert_eq!(app.recording_menu.as_ref().unwrap().entries.len(), total);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), total);
     eprintln!("large catalog: entries={total} open={opened:?}");
     assert!(
         opened < Duration::from_secs(5),
         "catalog scan made the app unresponsive: {opened:?}"
     );
+    assert_eq!(catalog::catalog_loads(), loads + 1);
     assert_eq!(app.ws.live_reader_count(), 0);
+    assert_eq!(app.ws.session_entries().len(), 1);
 
     let started = Instant::now();
     for _ in 0..50 {
@@ -574,13 +1099,23 @@ fn large_catalog_stays_bounded_and_interactive() {
         interactive < Duration::from_secs(3),
         "large catalog interaction was unresponsive: {interactive:?}"
     );
-    assert_eq!(app.recording_menu.as_ref().unwrap().selected, 50);
+    assert_eq!(app.discover_menu.as_ref().unwrap().selected, 50);
+    assert_eq!(catalog::catalog_loads(), loads + 1, "cached interaction");
 
-    // A new file on disk is not rescanned by interaction or ticks.
-    let extra = rollout_path(&root, "2026", "12", "21", "rollout-extra.jsonl");
+    // A new file on disk is not rescanned by interaction or ticks; explicit
+    // refresh picks it up.
+    let extra = rollout_path(&sessions, "2026", "12", "21", "rollout-extra.jsonl");
     std::fs::write(&extra, "{\"type\":\"session_meta\",\"payload\":{}}\n").unwrap();
     app.tick();
-    assert_eq!(app.recording_menu.as_ref().unwrap().entries.len(), total);
+    let _ = frame_text(&mut app, 140);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), total);
+    assert_eq!(catalog::catalog_loads(), loads + 1);
+    key(&mut app, KeyCode::F(5));
+    assert_eq!(catalog::catalog_loads(), loads + 2);
+    assert_eq!(
+        app.discover_menu.as_ref().unwrap().entries().len(),
+        total + 1
+    );
     drop(app);
-    cleanup(&root);
+    cleanup(&base);
 }

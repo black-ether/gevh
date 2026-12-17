@@ -527,19 +527,19 @@ fn completed_history_picker_pin_and_session_ids_survive() {
         "the Detail pin resolves while its record remains"
     );
 
-    // The session picker binds a manual view to the retained history.
-    let index = app
-        .history_session_entries()
-        .iter()
-        .position(|entry| entry.id == first)
-        .unwrap();
+    // The Discover picker binds a manual view to the retained history.
+    app.add_session_tab(pane);
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    app.open_history_menu();
-    app.session_menu = Some(SessionMenu {
-        selected: index,
-        history: true,
-    });
-    app.choose_session(index, false);
+    assert!(app.open_discover_menu());
+    app.select_discover_harness(crate::app::Harness::Gev);
+    let index = app
+        .discover_menu
+        .as_ref()
+        .unwrap()
+        .visible_entries()
+        .position(|entry| entry.session == Some(first))
+        .expect("retained session is in Discover");
+    assert!(app.choose_discover(index, super::sessions::DiscoverAction::Inspect));
     let picked = app
         .pane_session_view(pane)
         .expect("picker created a Session view");

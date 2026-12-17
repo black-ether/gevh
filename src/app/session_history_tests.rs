@@ -109,7 +109,27 @@ fn frame_text(app: &mut App, width: u16) -> String {
 
 fn menu_frame(app: &mut App, width: u16) -> String {
     let pane = app.win.layout.focus();
+    if !app.win.tab_strip(pane).is_some_and(|strip| {
+        strip
+            .tabs()
+            .iter()
+            .any(|tab| matches!(tab.kind(), TabKind::Session(_)))
+    }) {
+        app.add_session_tab(pane);
+    }
+    let tab_id = app
+        .win
+        .tab_strip(pane)
+        .and_then(|strip| {
+            strip
+                .tabs()
+                .iter()
+                .rfind(|tab| matches!(tab.kind(), TabKind::Session(_)))
+                .map(|tab| tab.id())
+        })
+        .expect("a Session tab exists");
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+    app.tab_menu_tab = Some(tab_id);
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
@@ -196,10 +216,11 @@ fn active_and_history_lists_separate_sessions_and_imported_recordings() {
 
     let tab_menu = menu_frame(&mut app, 110);
     assert!(tab_menu.contains("s Sessions (3)"), "{tab_menu}");
-    assert!(tab_menu.contains("h History (4)"), "{tab_menu}");
+    assert!(tab_menu.contains("h Discover"), "{tab_menu}");
+    assert!(!tab_menu.contains("h History"));
 
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), 10);
-    assert!(app.session_menu.is_some_and(|menu| !menu.history));
+    assert!(app.session_menu.is_some());
     assert_eq!(
         ids(&app.session_menu_entries()),
         [waiting, following, draining]
@@ -227,35 +248,46 @@ fn active_and_history_lists_separate_sessions_and_imported_recordings() {
 
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 10);
     app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 10);
-    assert!(app.session_menu.is_some_and(|menu| menu.history));
-    assert_eq!(
-        ids(&app.session_menu_entries()),
-        [ended, disconnected, static_id, recorded]
-    );
-    let history_frame = {
+    assert!(app.discover_menu.is_some());
+    app.select_discover_harness(crate::app::Harness::Gev);
+    let gev_ids: Vec<SessionId> = app
+        .discover_menu
+        .as_ref()
+        .unwrap()
+        .visible_entries()
+        .filter_map(|entry| entry.session)
+        .collect();
+    assert!(gev_ids.contains(&ended), "{gev_ids:?}");
+    assert!(gev_ids.contains(&disconnected), "{gev_ids:?}");
+    assert!(gev_ids.contains(&static_id), "{gev_ids:?}");
+    assert!(!gev_ids.contains(&following), "{gev_ids:?}");
+    assert!(!gev_ids.contains(&recorded), "{gev_ids:?}");
+    let gev_frame = {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 24)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         terminal.backend().to_string()
     };
+    assert!(gev_frame.contains("Discover"), "{gev_frame}");
+    assert!(gev_frame.contains("Codex"), "{gev_frame}");
+    assert!(gev_frame.contains("gev"), "{gev_frame}");
+    assert!(gev_frame.contains("Inspect"), "{gev_frame}");
+    assert!(gev_frame.contains("Follow"), "{gev_frame}");
     assert!(
-        history_frame.contains(&format!("#{ended} gev")),
-        "{history_frame}"
+        !gev_frame.contains(&format!("#{following} gev")),
+        "{gev_frame}"
     );
-    assert!(history_frame.contains("ended"), "{history_frame}");
-    assert!(
-        history_frame.contains(&format!("#{static_id} gev")),
-        "{history_frame}"
-    );
-    assert!(history_frame.contains("loaded"), "{history_frame}");
-    assert!(
-        history_frame.contains(&format!("#{recorded} codex")),
-        "{history_frame}"
-    );
-    assert!(
-        !history_frame.contains(&format!("#{following} gev")),
-        "{history_frame}"
-    );
+
+    app.select_discover_harness(crate::app::Harness::Codex);
+    let codex_ids: Vec<SessionId> = app
+        .discover_menu
+        .as_ref()
+        .unwrap()
+        .visible_entries()
+        .filter_map(|entry| entry.session)
+        .collect();
+    assert!(codex_ids.contains(&recorded), "{codex_ids:?}");
+    assert!(!codex_ids.contains(&ended), "{codex_ids:?}");
 }
 
 #[test]
@@ -381,15 +413,19 @@ fn manual_historical_inspection_survives_empty_presentation_and_new_sessions() {
     assert!(frame_text(&mut app, 100).contains("No active sessions"));
 
     // Bind the empty presentation to the completed historical record through
-    // the History menu; it becomes a manual historical view.
+    // Discover; it becomes a manual historical view.
     assert_eq!(ids(&app.history_session_entries()), [first]);
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    app.open_history_menu();
-    app.session_menu = Some(SessionMenu {
-        selected: 0,
-        history: true,
-    });
-    app.choose_session(0, false);
+    assert!(app.open_discover_menu());
+    app.select_discover_harness(crate::app::Harness::Gev);
+    let index = app
+        .discover_menu
+        .as_ref()
+        .unwrap()
+        .visible_entries()
+        .position(|entry| entry.session == Some(first))
+        .expect("retained session is listed");
+    assert!(app.choose_discover(index, super::sessions::DiscoverAction::Inspect));
     assert_eq!(app.view_session(view), first);
     assert!(!app.win.views.get(view).automatic);
     assert_eq!(app.win.views.get(view).session, Some(first));
@@ -499,7 +535,7 @@ fn opening_and_exiting_without_a_question_is_not_history() {
     );
     let menu = menu_frame(&mut app, 110);
     assert!(menu.contains("s Sessions (0)"), "{menu}");
-    assert!(menu.contains("h History (0)"), "{menu}");
+    assert!(menu.contains("h Discover"), "{menu}");
 
     // Manual views and references to the retained runtime record still resolve.
     let manual = app.win.views.allocate(empty);
@@ -549,7 +585,7 @@ fn successful_turns_are_listed_in_history() {
     let session = newest_id(&app);
     until(&mut app, |app| ended(app, session));
     assert_eq!(ids(&app.history_session_entries()), [session]);
-    assert!(menu_frame(&mut app, 110).contains("h History (1)"));
+    assert!(menu_frame(&mut app, 110).contains("h Discover"));
     drop(app);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -28,7 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::codex_watch::{CodexCandidate, RecordingEntry, Watch as CodexWatch};
+use super::codex_watch::{CodexCandidate, Watch as CodexWatch};
 use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
@@ -183,6 +183,9 @@ pub(crate) struct Workspace {
     /// independently of live discovery; catalog scans never disturb the
     /// watcher baseline.
     codex_recordings_root: Option<PathBuf>,
+    /// Explicit gev recording-root override for the on-demand catalog. When
+    /// empty, the catalog uses the known supported logging locations.
+    gev_recordings_roots: Vec<PathBuf>,
     /// Terminal processes, keyed by monotonically assigned, workspace-local
     /// [`ShellId`]. Key order is creation order.
     pub(crate) shells: BTreeMap<ShellId, PtyTab>,
@@ -206,6 +209,7 @@ impl Default for Workspace {
             discovery: Discovery::new(),
             codex_watch: None,
             codex_recordings_root: None,
+            gev_recordings_roots: Vec::new(),
             shells: BTreeMap::new(),
             missing_shells: BTreeMap::new(),
             shared: BTreeSet::new(),
@@ -701,19 +705,66 @@ impl Workspace {
         self.codex_recordings_root = Some(root);
     }
 
-    /// Lightweight on-demand catalog of eligible Codex recordings. `None` when
-    /// no trusted root is configured; catalog scans are metadata-only and do
-    /// not modify the live watcher's baseline.
-    pub(crate) fn codex_recordings(&self) -> Option<io::Result<Vec<RecordingEntry>>> {
-        let root = self.codex_recordings_root.as_ref()?;
-        Some(super::codex_watch::catalog(root))
+    pub(crate) fn codex_catalog_root(&self) -> Option<&Path> {
+        self.codex_recordings_root.as_deref()
     }
 
-    /// The registered session whose recording path resolves to `path`, if any.
-    /// Matches canonical paths across live and imported/recorded records.
-    pub(crate) fn session_for_recording(&self, path: &Path) -> Option<SessionId> {
-        let key = canonical_recording_path(path);
-        self.sessions.find_by_recording(&key).or_else(|| {
+    /// Restrict the on-demand gev catalog to explicit trusted roots.
+    pub(crate) fn configure_gev_recordings(&mut self, roots: Vec<PathBuf>) {
+        self.gev_recordings_roots = roots;
+    }
+
+    /// Roots for the on-demand gev catalog, using only known recording
+    /// sources and supported logging locations.
+    pub(crate) fn gev_catalog_roots(&self) -> Vec<PathBuf> {
+        if self.gev_recordings_roots.is_empty() {
+            super::catalog::known_gev_roots(self)
+        } else {
+            super::catalog::dedup_roots(self.gev_recordings_roots.clone())
+        }
+    }
+
+    /// Existing recording roots inferred from retained or active session
+    /// recording paths (both gevh launch roots and gev session directories).
+    pub(crate) fn recording_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for record in self.sessions.records.values() {
+            let Some(path) = record.recording_path() else {
+                continue;
+            };
+            if path.file_name().and_then(|name| name.to_str()) != Some("events.jsonl") {
+                continue;
+            }
+            if let Some(root) = path.parent().and_then(Path::parent) {
+                roots.push(root.to_path_buf());
+            }
+        }
+        roots
+    }
+
+    pub(crate) fn session_for_native_id(
+        &self,
+        harness: &str,
+        native_id: &str,
+    ) -> Option<SessionId> {
+        if native_id.is_empty() {
+            return None;
+        }
+        self.sessions
+            .records
+            .values()
+            .find(|record| {
+                record.harness().eq_ignore_ascii_case(harness)
+                    && record.native_id().as_deref() == Some(native_id)
+            })
+            .map(|record| record.id)
+    }
+
+    /// The registered session whose canonical recording key matches, without
+    /// re-canonicalizing the path. Catalog entries already carry canonical
+    /// paths and must stay lightweight.
+    pub(crate) fn session_for_recording_key(&self, key: &Path) -> Option<SessionId> {
+        self.sessions.find_by_recording(key).or_else(|| {
             self.sessions
                 .records
                 .values()
@@ -724,6 +775,18 @@ impl Workspace {
                 })
                 .map(|record| record.id)
         })
+    }
+
+    /// Whether a canonical recording key was explicitly removed.
+    pub(crate) fn is_removed_recording_key(&self, key: &Path) -> bool {
+        self.removed_recordings.contains(key)
+    }
+
+    /// The registered session whose recording path resolves to `path`, if any.
+    /// Matches canonical paths across live and imported/recorded records.
+    pub(crate) fn session_for_recording(&self, path: &Path) -> Option<SessionId> {
+        let key = canonical_recording_path(path);
+        self.session_for_recording_key(&key)
     }
 
     /// Import one selected recording as a full recorded snapshot. The file is
@@ -768,6 +831,7 @@ impl Workspace {
         &mut self,
         id: SessionId,
         path: PathBuf,
+        harness: &'static str,
     ) -> Result<bool, String> {
         let Some(record) = self.sessions.records.get(&id) else {
             return Err("session record is unavailable".into());
@@ -778,7 +842,7 @@ impl Workspace {
         let snapshot = record.snapshot().cloned();
         let native_id = record.native_id();
         let key = canonical_recording_path(&path);
-        let mut binding = LiveBinding::monitoring("codex");
+        let mut binding = LiveBinding::monitoring(harness);
         binding.installed = snapshot;
         binding.native_id = native_id;
         binding
@@ -1171,6 +1235,10 @@ impl SessionRecord {
 
     pub(crate) fn recording_key(&self) -> Option<&Path> {
         self.recording_key.as_deref()
+    }
+
+    pub(crate) fn id(&self) -> SessionId {
+        self.id
     }
 
     pub(crate) fn is_demo(&self) -> bool {

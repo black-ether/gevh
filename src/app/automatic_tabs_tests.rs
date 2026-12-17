@@ -636,10 +636,7 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
     assert_eq!(app.kind_in(pane), pane::Kind::SessionTab(1));
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     app.open_session_menu();
-    app.session_menu = Some(SessionMenu {
-        selected: index,
-        history: false,
-    });
+    app.session_menu = Some(SessionMenu { selected: index });
     app.choose_session(index, false);
     assert_eq!(app.view_session(manual_view), second_id);
     assert_eq!(app.view_session(first_view), first_id);

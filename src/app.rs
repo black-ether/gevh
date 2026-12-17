@@ -76,34 +76,70 @@ pub struct DetachedMenu {
     pub selected: usize,
 }
 
-/// Selection state of the session-picker submenu of the tab menu.
+/// Selection state of the active-session submenu of the tab menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionMenu {
     pub selected: usize,
-    /// True when the submenu is the retained-history list, false for active
-    /// sessions.
-    pub history: bool,
 }
 
-/// Selection, filter and cached catalog of the on-demand Codex recording
-/// browser opened from the History picker. The catalog is scanned once when the
-/// browser opens; filtering and navigation only touch this in-memory snapshot.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecordingMenu {
-    pub(crate) entries: Vec<codex_watch::RecordingEntry>,
-    /// Indices into `entries` matching the current filter, in catalog order.
+/// Selection, filter and per-harness cache of the on-demand Discover popup.
+/// Catalogs load only when Discover opens, a harness tab is first selected or
+/// an explicit refresh is requested; filtering and navigation use the cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoverMenu {
+    pub harness: catalog::Harness,
+    /// Cached catalog entries per harness (`Harness::index`).
+    pub(crate) cache: [Option<Vec<catalog::CatalogEntry>>; 2],
+    pub(crate) errors: [Option<String>; 2],
+    /// Indices into the selected harness cache matching the filter.
     pub(crate) matches: Vec<usize>,
     pub(crate) filter: String,
     pub(crate) selected: usize,
-    /// Catalog scan or selection error shown in the browser.
-    pub(crate) error: Option<String>,
 }
 
-impl RecordingMenu {
+impl Default for DiscoverMenu {
+    fn default() -> Self {
+        Self {
+            harness: catalog::Harness::Codex,
+            cache: [None, None],
+            errors: [None, None],
+            matches: Vec::new(),
+            filter: String::new(),
+            selected: 0,
+        }
+    }
+}
+
+impl DiscoverMenu {
+    pub(crate) fn entries(&self) -> &[catalog::CatalogEntry] {
+        self.cache[self.harness.index()].as_deref().unwrap_or(&[])
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.errors[self.harness.index()].as_deref()
+    }
+
+    pub(crate) fn error_clear(&mut self) {
+        let slot = self.harness.index();
+        self.errors[slot] = None;
+    }
+
+    pub(crate) fn set_cache(
+        &mut self,
+        harness: catalog::Harness,
+        entries: Vec<catalog::CatalogEntry>,
+        error: Option<String>,
+    ) {
+        let slot = harness.index();
+        self.cache[slot] = Some(entries);
+        self.errors[slot] = error;
+    }
+
     pub(crate) fn refilter(&mut self) {
         let needle = self.filter.to_ascii_lowercase();
-        self.matches = self
-            .entries
+        let harness = self.harness;
+        let entries = self.cache[harness.index()].as_deref().unwrap_or(&[]);
+        self.matches = entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.matches_filter(&needle))
@@ -115,16 +151,16 @@ impl RecordingMenu {
     }
 
     #[cfg(test)]
-    pub(crate) fn selected_entry(&self) -> Option<&codex_watch::RecordingEntry> {
+    pub(crate) fn selected_entry(&self) -> Option<&catalog::CatalogEntry> {
         self.matches
             .get(self.selected)
-            .and_then(|index| self.entries.get(*index))
+            .and_then(|index| self.entries().get(*index))
     }
 
-    pub(crate) fn visible_entries(&self) -> impl Iterator<Item = &codex_watch::RecordingEntry> {
+    pub(crate) fn visible_entries(&self) -> impl Iterator<Item = &catalog::CatalogEntry> {
         self.matches
             .iter()
-            .filter_map(|index| self.entries.get(*index))
+            .filter_map(|index| self.entries().get(*index))
     }
 }
 
@@ -181,8 +217,8 @@ pub struct HitRects {
     pub detached_menu: Option<(Rect, usize)>,
     /// (popup, first visible row) for the session-picker submenu.
     pub session_menu: Option<(Rect, usize)>,
-    /// (popup, first visible row) for the recording browser.
-    pub recording_menu: Option<(Rect, usize)>,
+    /// Popup hit rectangles for the Discover catalog.
+    pub discover: Option<DiscoverHits>,
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
@@ -192,6 +228,19 @@ pub struct HitRects {
     pub panel: Option<Rect>,
     /// Visible wall pane bodies, used to recognize clicks on empty cells.
     pub wall_bodies: Vec<(crate::bsp::PaneId, Rect)>,
+}
+
+#[derive(Clone, Default)]
+pub struct DiscoverHits {
+    pub popup: Rect,
+    /// Vertical bounds of the clickable entry rows.
+    pub rows_y: u16,
+    pub rows_height: u16,
+    pub first: usize,
+    pub harness_tabs: Vec<(catalog::Harness, Rect)>,
+    pub inspect: Option<Rect>,
+    pub follow: Option<Rect>,
+    pub refresh: Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -297,6 +346,7 @@ impl SettingsPage {
     }
 }
 
+pub use catalog::Harness;
 pub use codex_watch::codex_sessions_dir;
 pub(crate) use window::WindowState;
 
@@ -355,8 +405,8 @@ pub struct App {
     pub detached_menu: Option<DetachedMenu>,
     /// Open session picker beneath the tab menu.
     pub session_menu: Option<SessionMenu>,
-    /// Open on-demand Codex recording browser beneath the History picker.
-    pub recording_menu: Option<RecordingMenu>,
+    /// Open harness-aware Discover popup beneath a Session tab's menu.
+    pub discover_menu: Option<DiscoverMenu>,
     pub custom_shell: Option<CustomShell>,
     pub settings_page: SettingsPage,
     pub(crate) prompt: PromptInput,
@@ -743,7 +793,7 @@ impl App {
             shell_menu: None,
             detached_menu: None,
             session_menu: None,
-            recording_menu: None,
+            discover_menu: None,
             custom_shell: None,
             settings_page: SettingsPage::default(),
             theme: crate::appearance::Theme::default(),
@@ -910,6 +960,11 @@ impl App {
     /// catalog without starting automatic live discovery.
     pub fn configure_codex_recordings(&mut self, root: std::path::PathBuf) {
         self.ws.configure_codex_recordings(root);
+    }
+
+    /// Restrict the on-demand gev catalog to explicit trusted roots.
+    pub fn configure_gev_recordings(&mut self, roots: Vec<std::path::PathBuf>) {
+        self.ws.configure_gev_recordings(roots);
     }
 
     /// The live binding of the default inspection session, when it is live.
@@ -1592,7 +1647,7 @@ impl App {
     fn open_shell_menu(&mut self) {
         self.detached_menu = None;
         self.session_menu = None;
-        self.recording_menu = None;
+        self.discover_menu = None;
         self.shell_menu = Some(ShellMenu {
             choices: crate::shell::detected(),
             selected: 0,
@@ -1615,7 +1670,7 @@ impl App {
             self.shell_menu = None;
             self.detached_menu = None;
             self.session_menu = None;
-            self.recording_menu = None;
+            self.discover_menu = None;
             self.win.layout.set_focus(id);
             self.open_shell_with(&path);
         }
@@ -1642,7 +1697,7 @@ impl App {
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
-        self.recording_menu = None;
+        self.discover_menu = None;
         Ok(())
     }
 
@@ -1857,6 +1912,7 @@ pub mod pane {
     }
 }
 
+mod catalog;
 mod codex_watch;
 mod detail;
 mod discovery;

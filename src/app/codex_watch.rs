@@ -37,7 +37,7 @@ fn non_empty_var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-fn platform_home() -> Option<PathBuf> {
+pub(crate) fn platform_home() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(profile) = non_empty_var("USERPROFILE") {
@@ -174,16 +174,6 @@ pub(crate) struct RecordingEntry {
     pub(crate) identity: String,
     pub(crate) filename: String,
     pub(crate) len: u64,
-}
-
-impl RecordingEntry {
-    /// Whether a filter substring matches the date, identity or filename.
-    pub(crate) fn matches_filter(&self, needle: &str) -> bool {
-        needle.is_empty()
-            || self.date.to_ascii_lowercase().contains(needle)
-            || self.identity.to_ascii_lowercase().contains(needle)
-            || self.filename.to_ascii_lowercase().contains(needle)
-    }
 }
 
 /// Lightweight on-demand catalog of eligible recordings under the trusted

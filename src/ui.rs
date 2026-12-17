@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Glyphs, HitRects, Scrollbar, SettingsPage};
+use crate::app::{App, DiscoverHits, Glyphs, Harness, HitRects, Scrollbar, SettingsPage};
 use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
 use crate::layout::Size;
@@ -131,7 +131,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some((id, anchor)) = app.tab_menu {
         let types = app.tab_types_in(id);
-        let height = types.len() as u16 + 6;
+        let session_tab = app.tab_menu_on_session_tab();
+        let height = types.len() as u16 + if session_tab { 6 } else { 4 };
         let width = 18;
         let shell_width = 22;
         let x = anchor
@@ -157,14 +158,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 " t Detached ({})",
                 app.detached_count()
             )));
-            rows.push(Line::from(format!(
-                " s Sessions ({})",
-                app.active_session_entries().len()
-            )));
-            rows.push(Line::from(format!(
-                " h History ({})",
-                app.history_session_entries().len()
-            )));
+            if session_tab {
+                rows.push(Line::from(format!(
+                    " s Sessions ({})",
+                    app.active_session_entries().len()
+                )));
+                rows.push(Line::from(" h Discover"));
+            }
             frame.render_widget(Clear, popup);
             frame.render_widget(
                 Paragraph::new(rows)
@@ -283,25 +283,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     }
                 }
             }
-            if app.session_menu.is_some() && app.recording_menu.is_none() {
-                let history = app.session_menu.as_ref().is_some_and(|menu| menu.history);
+            if app.session_menu.is_some() && app.discover_menu.is_none() {
                 let selected = app.session_menu.as_ref().map_or(0, |menu| menu.selected);
                 let entries = app.session_menu_entries();
-                if !entries.is_empty() || history {
-                    let selected = if entries.is_empty() {
-                        0
-                    } else {
-                        selected.min(entries.len() - 1)
-                    };
+                if !entries.is_empty() {
+                    let selected = selected.min(entries.len() - 1);
                     let session_width = 42u16.min(area.right().saturating_sub(popup.right()));
                     if session_width >= 10 {
-                        let count = if entries.is_empty() {
-                            1
-                        } else {
-                            entries
-                                .len()
-                                .min(usize::from(area.height.saturating_sub(2)))
-                        };
+                        let count = entries
+                            .len()
+                            .min(usize::from(area.height.saturating_sub(2)));
                         let first = (selected + 1).saturating_sub(count);
                         let height = count as u16 + 2;
                         let session_popup = Rect::new(
@@ -311,133 +302,172 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             height,
                         );
                         let text_width = usize::from(session_width.saturating_sub(3));
-                        let rows = if entries.is_empty() {
-                            vec![Line::from(trunc(
-                                " No history sessions · r recordings",
-                                text_width,
-                            ))
-                            .style(Style::new().fg(palette.muted))]
-                        } else {
-                            entries
-                                .iter()
-                                .skip(first)
-                                .take(count)
-                                .enumerate()
-                                .map(|(offset, entry)| {
-                                    let marker = if entry.default { " · default" } else { "" };
-                                    let title = display_title(&entry.title);
-                                    let line = Line::from(trunc(
-                                        &format!(
-                                            " #{} {} · {}{} · {}",
-                                            entry.id, entry.harness, entry.status, marker, title
-                                        ),
-                                        text_width,
-                                    ));
-                                    if first + offset == selected {
-                                        line.style(
-                                            Style::new().fg(palette.background).bg(palette.accent),
-                                        )
-                                    } else {
-                                        line
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                        };
+                        let rows = entries
+                            .iter()
+                            .skip(first)
+                            .take(count)
+                            .enumerate()
+                            .map(|(offset, entry)| {
+                                let marker = if entry.default { " · default" } else { "" };
+                                let title = display_title(&entry.title);
+                                let line = Line::from(trunc(
+                                    &format!(
+                                        " #{} {} · {}{} · {}",
+                                        entry.id, entry.harness, entry.status, marker, title
+                                    ),
+                                    text_width,
+                                ));
+                                if first + offset == selected {
+                                    line.style(
+                                        Style::new().fg(palette.background).bg(palette.accent),
+                                    )
+                                } else {
+                                    line
+                                }
+                            })
+                            .collect::<Vec<_>>();
                         frame.render_widget(Clear, session_popup);
-                        let title = if history {
-                            " History (Enter bind · x remove · r recordings) "
-                        } else {
-                            " Sessions (bind · u stop · x remove) "
-                        };
                         frame.render_widget(
                             Paragraph::new(rows)
-                                .block(Block::bordered().title(title))
+                                .block(
+                                    Block::bordered()
+                                        .title(" Sessions (bind · u stop · x remove) "),
+                                )
                                 .style(Style::new().fg(Color::White).bg(palette.surface)),
                             session_popup,
                         );
-                        if !entries.is_empty() {
-                            for offset in 0..count {
-                                frame.buffer_mut().set_stringn(
-                                    session_popup.right() - 2,
-                                    session_popup.y + 1 + offset as u16,
-                                    "×",
-                                    1,
-                                    Style::new().fg(Color::LightRed).bg(palette.surface),
-                                );
-                            }
+                        for offset in 0..count {
+                            frame.buffer_mut().set_stringn(
+                                session_popup.right() - 2,
+                                session_popup.y + 1 + offset as u16,
+                                "×",
+                                1,
+                                Style::new().fg(Color::LightRed).bg(palette.surface),
+                            );
                         }
                         hits.session_menu = Some((session_popup, first));
                     }
                 }
             }
-            if let Some(menu) = &app.recording_menu {
-                let session_width = 64u16.min(area.right().saturating_sub(popup.right()));
-                if session_width >= 10 {
-                    let inner_rows = usize::from(area.height.saturating_sub(2)).max(1);
-                    let row_capacity = inner_rows.saturating_sub(1).max(1);
-                    let selected = menu.selected.min(menu.matches.len().saturating_sub(1));
-                    let first = (selected + 1).saturating_sub(row_capacity);
-                    let visible = menu.matches.len().saturating_sub(first).min(row_capacity);
-                    let entry_rows = if menu.matches.is_empty() { 1 } else { visible };
-                    let height = (entry_rows + 3).min(usize::from(area.height)).max(1) as u16;
-                    let recording_popup = Rect::new(
-                        popup.right(),
-                        (y + types.len() as u16 + 2).min(area.bottom().saturating_sub(height)),
-                        session_width,
-                        height,
-                    );
-                    let text_width = usize::from(session_width.saturating_sub(3));
-                    let error = menu.error.as_deref();
-                    let mut filter_text = format!(" Filter: {}", menu.filter);
-                    if let Some(error) = error {
-                        filter_text.push_str(&format!(" · {error}"));
-                    }
-                    let mut rows = vec![Line::from(trunc(&filter_text, text_width))
-                        .style(Style::new().fg(palette.muted))];
-                    if menu.matches.is_empty() {
-                        let message = error.unwrap_or(if menu.filter.is_empty() {
-                            "No recordings"
-                        } else {
-                            "No matching recordings"
-                        });
-                        rows.push(Line::from(trunc(&format!(" {message}"), text_width)));
+            if let Some(menu) = &app.discover_menu {
+                let discover_width = area.width.saturating_sub(2).clamp(10, 78);
+                let row_capacity = usize::from(area.height.saturating_sub(6)).max(1);
+                let selected = menu.selected.min(menu.matches.len().saturating_sub(1));
+                let first = (selected + 1).saturating_sub(row_capacity);
+                let visible = menu.matches.len().saturating_sub(first).min(row_capacity);
+                let entry_rows = if menu.matches.is_empty() { 1 } else { visible };
+                let height = (entry_rows + 5).min(usize::from(area.height)).max(1) as u16;
+                let x = if popup.right() + discover_width <= area.right() {
+                    popup.right()
+                } else {
+                    area.right().saturating_sub(discover_width)
+                }
+                .max(area.x);
+                let discover_popup = Rect::new(
+                    x,
+                    (y + types.len() as u16 + 2).min(area.bottom().saturating_sub(height)),
+                    discover_width,
+                    height,
+                );
+                let text_width = usize::from(discover_width.saturating_sub(3));
+                // Harness tabs: clickable and keyboard-switchable (Tab/Left/Right).
+                let mut tabs_line = vec![Span::raw(" ")];
+                let mut harness_tabs = Vec::new();
+                let mut tab_x = discover_popup.x + 1;
+                for harness in Harness::ALL {
+                    let label = format!(" {} ", harness.label());
+                    let width = label.chars().count() as u16;
+                    let style = if menu.harness == harness {
+                        Style::new().fg(palette.background).bg(palette.accent)
                     } else {
-                        for (offset, index) in
-                            menu.matches.iter().skip(first).take(entry_rows).enumerate()
-                        {
-                            let Some(entry) = menu.entries.get(*index) else {
-                                continue;
-                            };
-                            let label = if entry.identity != entry.filename {
-                                format!(" {} · {} · {}", entry.date, entry.identity, entry.filename)
-                            } else {
-                                format!(" {} · {}", entry.date, entry.filename)
-                            };
-                            let line = Line::from(trunc(&label, text_width));
-                            if first + offset == selected {
-                                rows.push(
-                                    line.style(
-                                        Style::new().fg(palette.background).bg(palette.accent),
-                                    ),
-                                );
-                            } else {
-                                rows.push(line);
-                            }
+                        Style::new().fg(palette.muted)
+                    };
+                    tabs_line.push(Span::styled(label, style));
+                    tabs_line.push(Span::raw(" "));
+                    harness_tabs.push((harness, Rect::new(tab_x, discover_popup.y + 1, width, 1)));
+                    tab_x += width + 1;
+                }
+                let error = menu.error();
+                let mut filter_text = format!(" Filter: {}", menu.filter);
+                if let Some(error) = error {
+                    filter_text.push_str(&format!(" · {error}"));
+                }
+                let filter_line = Line::from(trunc(&filter_text, text_width))
+                    .style(Style::new().fg(palette.muted));
+                let rows_y = discover_popup.y + 3;
+                let entries = menu.entries();
+                let mut rows = vec![Line::from(tabs_line), filter_line];
+                if menu.matches.is_empty() {
+                    let message = error.unwrap_or(if menu.filter.is_empty() {
+                        "No entries"
+                    } else {
+                        "No matching entries"
+                    });
+                    rows.push(Line::from(trunc(&format!(" {message}"), text_width)));
+                } else {
+                    for (offset, index) in
+                        menu.matches.iter().skip(first).take(entry_rows).enumerate()
+                    {
+                        let Some(entry) = entries.get(*index) else {
+                            continue;
+                        };
+                        let label = format!(
+                            " {} · {} · {}",
+                            entry.short_id(),
+                            entry.display_title(),
+                            entry.date
+                        );
+                        let line = Line::from(trunc(&label, text_width));
+                        if first + offset == selected {
+                            rows.push(
+                                line.style(Style::new().fg(palette.background).bg(palette.accent)),
+                            );
+                        } else {
+                            rows.push(line);
                         }
                     }
-                    let title = format!(
-                        " Recordings ({}) · Enter inspect · Ctrl+F follow ",
-                        menu.matches.len()
-                    );
-                    frame.render_widget(Clear, recording_popup);
-                    frame.render_widget(
-                        Paragraph::new(rows)
-                            .block(Block::bordered().title(title))
-                            .style(Style::new().fg(Color::White).bg(palette.surface)),
-                        recording_popup,
-                    );
-                    hits.recording_menu = Some((recording_popup, first));
                 }
+                frame.render_widget(Clear, discover_popup);
+                frame.render_widget(
+                    Paragraph::new(rows)
+                        .block(Block::bordered().title(format!(
+                            " Discover ({}) · {} ",
+                            menu.matches.len(),
+                            menu.harness.label()
+                        )))
+                        .style(Style::new().fg(Color::White).bg(palette.surface)),
+                    discover_popup,
+                );
+                // Draw clickable action buttons on the popup's action row.
+                let actions_y = discover_popup.y + 3 + entry_rows as u16;
+                let mut action_x = discover_popup.x + 1;
+                let mut push_action =
+                    |frame: &mut ratatui::Frame, label: &str, style: Style| -> Rect {
+                        let rect = Rect::new(action_x, actions_y, label.chars().count() as u16, 1);
+                        frame.buffer_mut().set_stringn(
+                            action_x,
+                            actions_y,
+                            label,
+                            label.chars().count(),
+                            style,
+                        );
+                        action_x += label.chars().count() as u16 + 1;
+                        rect
+                    };
+                let button_style = Style::new().fg(palette.accent).bg(palette.surface);
+                let inspect = push_action(frame, "Inspect", button_style);
+                let follow = push_action(frame, "Follow", button_style);
+                let refresh = push_action(frame, "Refresh", button_style);
+                hits.discover = Some(DiscoverHits {
+                    popup: discover_popup,
+                    rows_y,
+                    rows_height: entry_rows as u16,
+                    first,
+                    harness_tabs,
+                    inspect: Some(inspect),
+                    follow: Some(follow),
+                    refresh: Some(refresh),
+                });
             }
             hits.file_links.clear();
         }

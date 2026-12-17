@@ -48,7 +48,8 @@ fn menu_frame(app: &mut App, history: bool) -> String {
     let pane = app.win.layout.focus();
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     if history {
-        app.open_history_menu();
+        assert!(app.open_discover_menu());
+        app.select_discover_harness(crate::app::Harness::Gev);
     } else {
         app.open_session_menu();
     }
@@ -300,11 +301,11 @@ fn pickers_show_current_titles_and_neutral_missing_title_fallback() {
             SessionTitle::Established("Live title".into()),
         ),
     ));
-    let history = app.ws.insert_synthetic(static_source(snapshot(
+    let _history = app.ws.insert_synthetic(static_source(snapshot(
         "history12345678",
         SessionTitle::Established("History title".into()),
     )));
-    let legacy = app.ws.insert_synthetic(static_source(snapshot(
+    let _legacy = app.ws.insert_synthetic(static_source(snapshot(
         "legacy123456789",
         SessionTitle::Unavailable,
     )));
@@ -325,12 +326,10 @@ fn pickers_show_current_titles_and_neutral_missing_title_fallback() {
     let history_frame = menu_frame(&mut app, true);
     assert!(history_frame.contains("History title"), "{history_frame}");
     assert!(history_frame.contains("Untitled"), "{history_frame}");
-    assert!(
-        !history_frame.contains(&format!("#{active} gev")),
-        "{history_frame}"
-    );
-    assert!(history_frame.contains(&format!("#{history} gev")));
-    assert!(history_frame.contains(&format!("#{legacy} gev")));
+    assert!(history_frame.contains("history1"), "{history_frame}");
+    assert!(history_frame.contains("legacy12"), "{history_frame}");
+    assert!(!history_frame.contains("active12"), "{history_frame}");
+    assert!(history_frame.contains("Discover"), "{history_frame}");
 }
 
 #[test]

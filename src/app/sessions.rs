@@ -1,14 +1,22 @@
-//! Session picker in the existing tab menu.
+//! Tab-menu session pickers.
 //!
-//! Active live sessions and retained historical sessions are separate lists
-//! (`s Sessions`, `h History`). Choosing one binds a Session tab (its view) to
-//! that session without changing the default inspection target or active
-//! monitoring; `x` explicitly removes a retained record without touching
-//! terminals or resolving references to another session.
+//! `s Sessions` lists active live sessions. `h Discover` opens the
+//! harness-aware catalog of retained workspace sessions and on-disk
+//! recordings. Choosing an entry binds the Session tab, `x` removes a
+//! retained record, and the Discover popup offers explicit Inspect and
+//! Follow actions without importing unrelated history.
 
+use super::catalog::{self, CatalogEntry, Harness};
 use super::workspace::SessionEntry;
 use super::*;
 use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiscoverAction {
+    Inspect,
+    Follow,
+    Remove,
+}
 
 impl App {
     /// Active sessions for the tab menu's `Sessions` list.
@@ -16,106 +24,226 @@ impl App {
         self.ws.active_session_entries()
     }
 
-    /// Retained inactive sessions for the tab menu's `History` list.
+    /// Retained inactive sessions (workspace history).
+    #[cfg(test)]
     pub(crate) fn history_session_entries(&self) -> Vec<SessionEntry> {
         self.ws.history_session_entries()
     }
 
-    /// Entries of the session menu currently open (active or historical).
+    /// Entries of the active-session menu currently open.
     pub(crate) fn session_menu_entries(&self) -> Vec<SessionEntry> {
-        if self.session_menu.as_ref().is_some_and(|menu| menu.history) {
-            self.history_session_entries()
-        } else {
-            self.active_session_entries()
-        }
+        self.active_session_entries()
+    }
+
+    /// Whether the open tab menu belongs to a Session tab. Sessions and
+    /// Discover are shown only for a Session tab's dropdown.
+    pub(crate) fn tab_menu_on_session_tab(&self) -> bool {
+        let Some((pane, _)) = self.tab_menu else {
+            return false;
+        };
+        let tab = match self.tab_menu_tab {
+            Some(tab_id) => self.win.tab_strip(pane).and_then(|strip| strip.tab(tab_id)),
+            None => self.win.tab_strip(pane).and_then(TabStrip::active_tab),
+        };
+        tab.is_some_and(|tab| matches!(tab.kind(), TabKind::Session(_)))
     }
 
     pub(super) fn open_session_menu(&mut self) {
-        if self.tab_menu.is_some() {
+        if self.tab_menu.is_some() && self.tab_menu_on_session_tab() {
             self.shell_menu = None;
             self.detached_menu = None;
-            self.recording_menu = None;
+            self.discover_menu = None;
             self.session_menu = Some(SessionMenu::default());
         }
     }
 
-    pub(super) fn open_history_menu(&mut self) {
-        if self.tab_menu.is_some() {
-            self.shell_menu = None;
-            self.detached_menu = None;
-            self.recording_menu = None;
-            self.session_menu = Some(SessionMenu {
-                selected: 0,
-                history: true,
-            });
-        }
-    }
-
-    /// Open the on-demand Codex recording browser from the History picker.
-    /// Metadata-only catalog is scanned once; no recording contents are read
-    /// and the automatic watcher baseline is untouched.
-    pub(super) fn open_recording_menu(&mut self) -> bool {
-        if self.tab_menu.is_none() || !self.session_menu.as_ref().is_some_and(|menu| menu.history) {
+    /// Open the harness-aware Discover popup from a Session tab's menu. The
+    /// selected harness catalog is loaded here and nowhere earlier.
+    pub(super) fn open_discover_menu(&mut self) -> bool {
+        if self.tab_menu.is_none() || !self.tab_menu_on_session_tab() {
             return false;
         }
-        let (entries, error) = match self.ws.codex_recordings() {
-            Some(Ok(entries)) => (entries, None),
-            Some(Err(error)) => (Vec::new(), Some(error.to_string())),
-            None => (
-                Vec::new(),
-                Some("No Codex recordings directory configured".into()),
-            ),
-        };
-        let mut menu = RecordingMenu {
-            entries,
-            matches: Vec::new(),
-            filter: String::new(),
-            selected: 0,
-            error,
-        };
+        self.shell_menu = None;
+        self.detached_menu = None;
+        self.session_menu = None;
+        let mut menu = DiscoverMenu::default();
+        let harness = menu.harness;
+        let (entries, error) = catalog::load(&self.ws, harness);
+        menu.set_cache(harness, entries, error);
         menu.refilter();
-        self.recording_menu = Some(menu);
+        self.discover_menu = Some(menu);
         self.hits = HitRects::default();
         true
     }
 
-    /// Inspect the recording at `index` in the browser's filtered list as a
-    /// recorded snapshot, or explicitly follow it live when `follow` is true.
-    pub(super) fn choose_recording(&mut self, index: usize, follow: bool) -> bool {
+    /// Cycle the Discover harness tabs in the given direction.
+    pub(super) fn cycle_discover_harness(&mut self, reverse: bool) -> bool {
+        let Some(harness) = self.discover_menu.as_ref().map(|menu| menu.harness) else {
+            return false;
+        };
+        let all = Harness::ALL;
+        let index = all.iter().position(|item| *item == harness).unwrap_or(0);
+        let next = if reverse {
+            all[(index + all.len() - 1) % all.len()]
+        } else {
+            all[(index + 1) % all.len()]
+        };
+        self.select_discover_harness(next)
+    }
+
+    /// Select a harness tab, loading its catalog only if it is not cached yet.
+    pub(super) fn select_discover_harness(&mut self, harness: Harness) -> bool {
+        let Some(menu) = &mut self.discover_menu else {
+            return false;
+        };
+        if menu.harness == harness {
+            return true;
+        }
+        menu.harness = harness;
+        menu.selected = 0;
+        if menu.cache[harness.index()].is_none() {
+            let (entries, error) = catalog::load(&self.ws, harness);
+            if let Some(menu) = &mut self.discover_menu {
+                menu.set_cache(harness, entries, error);
+            }
+        }
+        if let Some(menu) = &mut self.discover_menu {
+            menu.refilter();
+        }
+        true
+    }
+
+    /// Explicit refresh: reload the selected harness catalog from disk and
+    /// retained records, replacing its cache.
+    pub(super) fn refresh_discover_menu(&mut self) -> bool {
+        let Some(harness) = self.discover_menu.as_ref().map(|menu| menu.harness) else {
+            return false;
+        };
+        let (entries, error) = catalog::load(&self.ws, harness);
+        if let Some(menu) = &mut self.discover_menu {
+            menu.set_cache(harness, entries, error);
+            menu.refilter();
+        }
+        true
+    }
+
+    /// Perform an action on the filtered Discover entry at `index`.
+    pub(super) fn choose_discover(&mut self, index: usize, action: DiscoverAction) -> bool {
         let Some(entry) = self
-            .recording_menu
+            .discover_menu
             .as_ref()
             .and_then(|menu| menu.visible_entries().nth(index))
             .cloned()
         else {
             return false;
         };
-        let result = if follow {
-            self.follow_recording(&entry.path)
-        } else {
-            self.inspect_recording_snapshot(&entry.path)
+        match action {
+            DiscoverAction::Inspect => self.inspect_catalog_entry(&entry),
+            DiscoverAction::Follow => self.follow_catalog_entry(&entry),
+            DiscoverAction::Remove => self.remove_catalog_entry(&entry),
+        }
+    }
+
+    fn remove_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
+        let Some(session) = entry.session else {
+            return false;
         };
-        let session = match result {
-            Ok(session) => session,
-            Err(error) => {
-                if let Some(menu) = &mut self.recording_menu {
-                    menu.error = Some(error);
-                }
+        if !self.remove_session_record(session) {
+            return false;
+        }
+        let harness = self
+            .discover_menu
+            .as_ref()
+            .map_or(entry.harness, |menu| menu.harness);
+        if let Some(menu) = &mut self.discover_menu {
+            if let Some(slot) = menu.cache[harness.index()].as_mut() {
+                slot.retain(|cached| cached.session != Some(session));
+            }
+            menu.error_clear();
+            menu.refilter();
+        }
+        true
+    }
+
+    fn inspect_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
+        let session = if let Some(session) = entry.session {
+            session
+        } else {
+            let Some(path) = entry.path.as_deref() else {
+                self.set_discover_error("No recording available to inspect");
                 return false;
+            };
+            match self.inspect_recording_snapshot(entry.harness.adapter(), path) {
+                Ok(session) => session,
+                Err(error) => {
+                    self.set_discover_error(error);
+                    return false;
+                }
             }
         };
+        self.finish_discover_selection(session);
+        true
+    }
+
+    fn follow_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
+        let Some(path) = entry.path.clone() else {
+            self.set_discover_error("No recording path available to follow");
+            return false;
+        };
+        let adapter = entry.harness.adapter();
+        let session = if let Some(session) = entry.session {
+            let already_live = self
+                .ws
+                .get(session)
+                .is_some_and(|record| record.live().is_some());
+            if already_live {
+                self.sync_session(session);
+                session
+            } else {
+                match self.ws.follow_existing_live(session, path, adapter) {
+                    Ok(changed) => {
+                        if changed {
+                            self.sync_session(session);
+                        }
+                        session
+                    }
+                    Err(error) => {
+                        self.set_discover_error(error);
+                        return false;
+                    }
+                }
+            }
+        } else {
+            match self.follow_recording(adapter, &path) {
+                Ok(session) => session,
+                Err(error) => {
+                    self.set_discover_error(error);
+                    return false;
+                }
+            }
+        };
+        self.finish_discover_selection(session);
+        true
+    }
+
+    fn set_discover_error(&mut self, error: impl Into<String>) {
+        let error = error.into();
+        if let Some(menu) = &mut self.discover_menu {
+            menu.errors[menu.harness.index()] = Some(error);
+        }
+    }
+
+    fn finish_discover_selection(&mut self, session: SessionId) {
         let pane = self.tab_menu.map(|(pane, _)| pane);
         let tab = self.tab_menu_tab.take();
         self.tab_menu = None;
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
-        self.recording_menu = None;
+        self.discover_menu = None;
         if let Some(pane) = pane {
             self.win.layout.set_focus(pane);
             self.bind_pane_session(pane, session, tab);
-            // Deliberate selection makes the inspected view manual even when
-            // placeholder adoption already bound it to the new session.
             let target = tab
                 .and_then(|tab| self.win.tab_strip(pane)?.tab(tab))
                 .and_then(|tab| match tab.kind() {
@@ -133,19 +261,22 @@ impl App {
         }
         self.select_playback_target(session);
         self.hits = HitRects::default();
-        true
     }
 
     /// Full import of one selected recording as a snapshot. An already
     /// registered canonical path reuses its record without re-import.
-    fn inspect_recording_snapshot(&mut self, path: &Path) -> Result<SessionId, String> {
+    fn inspect_recording_snapshot(
+        &mut self,
+        adapter: &'static str,
+        path: &Path,
+    ) -> Result<SessionId, String> {
         if let Some(id) = self.ws.session_for_recording(path) {
             self.sync_session(id);
             return Ok(id);
         }
         let (id, placeholders) = self
             .ws
-            .register_recorded_snapshot("codex", path.to_path_buf())?;
+            .register_recorded_snapshot(adapter, path.to_path_buf())?;
         self.adopt_placeholders(&placeholders, id);
         self.adopt_empty_session_views(id);
         self.sync_session(id);
@@ -155,14 +286,21 @@ impl App {
     /// Explicitly follow one selected recording live without a terminal or new
     /// question. An existing snapshot record for the same canonical path is
     /// upgraded in place; a live record is reused.
-    fn follow_recording(&mut self, path: &Path) -> Result<SessionId, String> {
+    fn follow_recording(
+        &mut self,
+        adapter: &'static str,
+        path: &Path,
+    ) -> Result<SessionId, String> {
         if let Some(id) = self.ws.session_for_recording(path) {
-            if self.ws.follow_existing_live(id, path.to_path_buf())? {
+            if self
+                .ws
+                .follow_existing_live(id, path.to_path_buf(), adapter)?
+            {
                 self.sync_session(id);
             }
             return Ok(id);
         }
-        match self.ws.register_live(None, "codex", path.to_path_buf()) {
+        match self.ws.register_live(None, adapter, path.to_path_buf()) {
             super::workspace::RegisterOutcome::Registered { id, placeholders } => {
                 self.adopt_placeholders(&placeholders, id);
                 self.adopt_empty_session_views(id);
@@ -174,7 +312,10 @@ impl App {
                     .ws
                     .session_for_recording(path)
                     .ok_or_else(|| "recording is already registered".to_owned())?;
-                if self.ws.follow_existing_live(id, path.to_path_buf())? {
+                if self
+                    .ws
+                    .follow_existing_live(id, path.to_path_buf(), adapter)?
+                {
                     self.sync_session(id);
                 }
                 Ok(id)
@@ -183,16 +324,10 @@ impl App {
         }
     }
 
-    /// Bind the selected session to the tab menu's Session view, or remove the
-    /// selected record when `remove` is true. The index addresses whichever
-    /// list (active sessions or retained history) is open.
+    /// Bind the selected active session to the tab menu's Session view, or
+    /// remove the selected record when `remove` is true.
     pub(super) fn choose_session(&mut self, index: usize, remove: bool) {
-        let history = self.session_menu.as_ref().is_some_and(|menu| menu.history);
-        let entries = if history {
-            self.history_session_entries()
-        } else {
-            self.active_session_entries()
-        };
+        let entries = self.active_session_entries();
         let session = entries.get(index).map(|entry| entry.id);
         let pane = self.tab_menu.map(|(pane, _)| pane);
         let tab = self.tab_menu_tab.take();
@@ -200,7 +335,7 @@ impl App {
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
-        self.recording_menu = None;
+        self.discover_menu = None;
         let Some(session) = session else {
             return;
         };
@@ -298,10 +433,7 @@ impl App {
     /// Stop following the selected active-session entry. Retained history
     /// entries and already disconnected records are left alone.
     pub(super) fn stop_following_selected(&mut self, index: usize) {
-        if self.session_menu.as_ref().is_some_and(|menu| menu.history) {
-            return;
-        }
-        if self.recording_menu.is_some() {
+        if self.discover_menu.is_some() {
             return;
         }
         let entries = self.active_session_entries();
