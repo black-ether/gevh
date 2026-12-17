@@ -275,7 +275,7 @@ fn context_occurrence_access_matches_detail_input_metadata() {
 }
 
 #[test]
-fn execution_detail_copy_copies_complete_selected_activity() {
+fn execution_detail_copy_respects_metadata_expansion_and_consumes_once() {
     let s = load("codex", "codex.jsonl");
     let mut app = App::from_session(s);
     let mut terminal = Terminal::new(TestBackend::new(180, 30)).unwrap();
@@ -295,13 +295,11 @@ fn execution_detail_copy_copies_complete_selected_activity() {
     let DetailId::Imported(activity_id) = target.id else {
         panic!("expected imported activity target");
     };
-    let expected = app
-        .ws
-        .session_access(app.current_session_id())
-        .unwrap()
-        .markdown_activity(&activity_id)
-        .unwrap();
-    assert!(expected.contains(&format!("- Activity ID: `{activity_id}`")));
+    let access = app.ws.session_access(app.current_session_id()).unwrap();
+    let expected_content = access.markdown_activity_content(&activity_id).unwrap();
+    let expected_full = access.markdown_activity(&activity_id).unwrap();
+    assert!(expected_full.contains(&format!("- Activity ID: `{activity_id}`")));
+    assert!(!expected_content.contains("- Activity ID:"));
     let button = app
         .hits
         .detail_copy_buttons
@@ -311,10 +309,36 @@ fn execution_detail_copy_copies_complete_selected_activity() {
         .1;
     click(&mut app, button);
 
-    assert_eq!(app.take_markdown_copy().as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(expected_content.as_str())
+    );
     assert_eq!(app.feedback.as_deref(), Some("Copied Markdown"));
     // The clipboard payload is consumed once, never copied repeatedly.
     assert!(app.take_markdown_copy().is_none());
+
+    let metadata = app
+        .hits
+        .metadata_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("Metadata toggle")
+        .1;
+    click(&mut app, metadata);
+    frame(&mut app, &mut terminal);
+    assert!(app.detail_view(detail).unwrap().viewport.metadata);
+    let button = app
+        .hits
+        .detail_copy_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("Detail Copy control")
+        .1;
+    click(&mut app, button);
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(expected_full.as_str())
+    );
 }
 
 #[test]
@@ -333,13 +357,23 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
     let DetailId::Imported(round_id) = target.id else {
         panic!("expected round target");
     };
-    let expected_round = app
-        .ws
-        .session_access(app.current_session_id())
-        .unwrap()
-        .markdown_context_round(&round_id)
-        .unwrap();
+    let access = app.ws.session_access(app.current_session_id()).unwrap();
+    let expected_round_content = access.markdown_context_round_content(&round_id).unwrap();
+    let expected_round = access.markdown_context_round(&round_id).unwrap();
     assert!(expected_round.contains("# Round 01"));
+    assert!(expected_round_content.contains("File: piped input (text)"));
+    assert!(!expected_round_content.contains("# Round 01"));
+    let button = app.hits.detail_copy_buttons[0].1;
+    click(&mut app, button);
+    let copied_round_content = app.take_markdown_copy().unwrap();
+    assert_eq!(copied_round_content, expected_round_content);
+    assert!(!copied_round_content.contains("Round ID"));
+    assert!(!copied_round_content.contains("Evidence"));
+    assert!(!copied_round_content.contains("- Origin:"));
+
+    let metadata = app.hits.metadata_buttons[0].1;
+    click(&mut app, metadata);
+    frame(&mut app, &mut terminal);
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
     let copied_round = app.take_markdown_copy().unwrap();
@@ -374,10 +408,15 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
     click(&mut app, pin);
     frame(&mut app, &mut terminal);
     let input = app.detail_input(pane).expect("selected context occurrence");
-    let expected_occurrence = app
-        .ws
-        .session_access(app.current_session_id())
-        .unwrap()
+    let access = app.ws.session_access(app.current_session_id()).unwrap();
+    let expected_occurrence_content = access
+        .markdown_context_occurrence_content(
+            &input.model.id,
+            crate::session::ContextDirection::Input,
+            input.index,
+        )
+        .unwrap();
+    let expected_occurrence = access
         .markdown_context_occurrence(
             &input.model.id,
             crate::session::ContextDirection::Input,
@@ -386,6 +425,17 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
         .unwrap();
     assert!(expected_occurrence.contains(&format!("- Round ID: `{}`", input.model.id)));
     assert!(expected_occurrence.contains("Content"));
+    assert!(!expected_occurrence_content.contains("Round ID"));
+    let button = app.hits.detail_copy_buttons[0].1;
+    click(&mut app, button);
+    let copied_occurrence_content = app.take_markdown_copy().unwrap();
+    assert_eq!(copied_occurrence_content, expected_occurrence_content);
+    assert!(!copied_occurrence_content.contains("- Direction:"));
+    assert!(!copied_occurrence_content.contains("- Evidence:"));
+
+    let metadata = app.hits.metadata_buttons[0].1;
+    click(&mut app, metadata);
+    frame(&mut app, &mut terminal);
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
     let copied_occurrence = app.take_markdown_copy().unwrap();
@@ -427,6 +477,7 @@ fn pinned_detail_copy_resolves_its_own_target_while_follow_tracks_selection() {
 
     app.win.views.get_mut(view).sel = Some(12);
     frame(&mut app, &mut terminal);
+    app.detail_view_mut(detail).viewport.metadata = true;
     let copy = app
         .hits
         .detail_copy_buttons
@@ -472,6 +523,7 @@ fn pinned_detail_copy_resolves_its_own_target_while_follow_tracks_selection() {
         .1;
     click(&mut app, pin);
     frame(&mut app, &mut terminal);
+    app.detail_view_mut(detail).viewport.metadata = true;
     let copy = app
         .hits
         .detail_copy_buttons
@@ -487,7 +539,7 @@ fn pinned_detail_copy_resolves_its_own_target_while_follow_tracks_selection() {
 }
 
 #[test]
-fn detail_copy_is_independent_of_viewport_scroll_and_metadata_folding() {
+fn detail_copy_is_complete_regardless_of_viewport_scroll_and_metadata_state() {
     use crate::session::Ingestor;
     let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     let body = (0..80)
@@ -508,9 +560,6 @@ fn detail_copy_is_independent_of_viewport_scroll_and_metadata_folding() {
     frame(&mut app, &mut terminal);
     assert!(!body_text(&app, &terminal, pane).contains("unique-line-79"));
 
-    app.detail_view_mut(pane).viewport.metadata = true;
-    app.detail_view_mut(pane).viewport.scroll = 400;
-    frame(&mut app, &mut terminal);
     let activity = app
         .detail_id(pane)
         .and_then(|target| match target.id {
@@ -518,17 +567,37 @@ fn detail_copy_is_independent_of_viewport_scroll_and_metadata_folding() {
             _ => None,
         })
         .unwrap();
-    let expected = app
-        .ws
-        .session_access(app.current_session_id())
-        .unwrap()
-        .markdown_activity(&activity)
-        .unwrap();
-    assert!(expected.contains("unique-line-00"));
-    assert!(expected.contains("unique-line-79"));
+    let access = app.ws.session_access(app.current_session_id()).unwrap();
+    let expected_content = access.markdown_activity_content(&activity).unwrap();
+    let expected_full = access.markdown_activity(&activity).unwrap();
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
-    assert_eq!(app.take_markdown_copy().as_deref(), Some(expected.as_str()));
+    let collapsed = app.take_markdown_copy().unwrap();
+    assert_eq!(collapsed, expected_content);
+    assert!(collapsed.contains("unique-line-00"));
+    assert!(collapsed.contains("unique-line-79"));
+    assert!(!collapsed.contains("- Activity ID:"));
+
+    app.detail_view_mut(pane).viewport.metadata = true;
+    app.detail_view_mut(pane).viewport.scroll = 400;
+    frame(&mut app, &mut terminal);
+    let button = app.hits.detail_copy_buttons[0].1;
+    click(&mut app, button);
+    let expanded = app.take_markdown_copy().unwrap();
+    assert_eq!(expanded, expected_full);
+    assert!(expanded.contains("- Activity ID:"));
+    assert!(expanded.contains("unique-line-00"));
+    assert!(expanded.contains("unique-line-79"));
+
+    app.detail_view_mut(pane).viewport.metadata = false;
+    app.detail_view_mut(pane).viewport.scroll = 400;
+    frame(&mut app, &mut terminal);
+    let button = app.hits.detail_copy_buttons[0].1;
+    click(&mut app, button);
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(expected_content.as_str())
+    );
 }
 
 #[test]
@@ -611,6 +680,220 @@ fn global_ctrl_c_semantics_and_clipboard_copy_remain_unchanged_by_detail_copy() 
     app.confirm_quit = false;
     app.copy_selection = true;
     assert!(app.take_selection_copy().is_none());
+}
+
+#[test]
+fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
+    use crate::session::Ingestor;
+    let commentary = "I’ll check the accepted evaluation and repository state first, then trace the existing import path and use its fixtures to verify incremental replay.";
+    let assistant_markdown = "# Result\n\n- one\n- two\n\n```rust\nfn main() {}\n```";
+    let literal_json = r#"{"exit_code":3,"output":"literal"}"#;
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        serde_json::json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":1},
+            "payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":commentary}]}
+        }),
+        serde_json::json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":2},
+            "payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":assistant_markdown}]}
+        }),
+        serde_json::json!({
+            "type":"event_msg",
+            "payload":{
+                "type":"item_completed",
+                "item":{
+                    "id":"cmd1","type":"CommandExecution",
+                    "command":["pwsh.exe","-NoProfile","-Command","first\nsecond"],
+                    "cwd":"repo","parsed_cmd":[{"path":"src/a.rs"}],
+                    "exit_code":0,"duration":{"secs":0,"nanos":12},
+                    "aggregated_output":literal_json,"status":"completed"
+                }
+            }
+        }),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let mut app = App::from_session(reader.finish());
+    let mut terminal = Terminal::new(TestBackend::new(180, 30)).unwrap();
+    let wall = app.win.layout.focus();
+    let detail = app
+        .win
+        .layout
+        .split(wall, crate::bsp::Dir::Horizontal, 0.6)
+        .unwrap();
+    app.set_kind_in(detail, pane::Kind::Detail);
+    let view = app.view_id(wall, None).unwrap();
+    frame(&mut app, &mut terminal);
+    let session = app.current_session_id();
+    let ids: Vec<String> = app
+        .ws
+        .session_access(session)
+        .unwrap()
+        .activity_ids()
+        .map(str::to_owned)
+        .collect();
+    let mut collapsed = Vec::new();
+    for activity_id in &ids {
+        let slot = (0..app.slots(app.win.views.get(view)))
+            .find(|&index| {
+                matches!(
+                    app.slot_id(view, index).id,
+                    DetailId::Imported(ref id) if id == activity_id
+                )
+            })
+            .unwrap_or_else(|| panic!("missing slot for {activity_id}"));
+        app.win.views.get_mut(view).sel = Some(slot);
+        frame(&mut app, &mut terminal);
+        let access = app.ws.session_access(session).unwrap();
+        let expected_content = access.markdown_activity_content(activity_id).unwrap();
+        let expected_full = access.markdown_activity(activity_id).unwrap();
+        let copy = app
+            .hits
+            .detail_copy_buttons
+            .iter()
+            .find(|(pane, _)| *pane == detail)
+            .expect("Detail Copy control")
+            .1;
+        click(&mut app, copy);
+        let copied = app.take_markdown_copy().unwrap();
+        assert_eq!(copied, expected_content);
+        assert!(!copied.contains("- Activity ID:"));
+        assert!(!copied.contains("- Duration:"));
+        assert!(!copied.contains("## Evidence"));
+        collapsed.push((activity_id.clone(), copied));
+
+        let metadata = app
+            .hits
+            .metadata_buttons
+            .iter()
+            .find(|(pane, _)| *pane == detail)
+            .expect("Metadata toggle")
+            .1;
+        click(&mut app, metadata);
+        frame(&mut app, &mut terminal);
+        let copy = app
+            .hits
+            .detail_copy_buttons
+            .iter()
+            .find(|(pane, _)| *pane == detail)
+            .expect("Detail Copy control")
+            .1;
+        click(&mut app, copy);
+        let expanded = app.take_markdown_copy().unwrap();
+        assert_eq!(expanded, expected_full);
+        assert!(expanded.contains("- Activity ID:"));
+        assert!(expanded.contains("## Evidence"));
+        app.detail_view_mut(detail).viewport.metadata = false;
+    }
+    let commentary_copied = collapsed
+        .iter()
+        .find(|(_, text)| text.contains(commentary))
+        .map(|(_, text)| text.as_str())
+        .expect("commentary copy");
+    assert_eq!(commentary_copied, format!("{commentary}\n\n"));
+    let assistant_copied = collapsed
+        .iter()
+        .find(|(_, text)| text.contains(assistant_markdown))
+        .map(|(_, text)| text.as_str())
+        .expect("assistant Markdown copy");
+    assert_eq!(assistant_copied, format!("{assistant_markdown}\n\n"));
+    let command_copied = collapsed
+        .iter()
+        .find(|(_, text)| text.contains("## Command"))
+        .map(|(_, text)| text.as_str())
+        .expect("command copy");
+    assert!(command_copied.contains("```powershell\nfirst\nsecond\n```"));
+    assert!(command_copied.contains(literal_json));
+    assert!(!command_copied.contains("```json"));
+    assert!(!command_copied.contains("- Exit code:"));
+}
+
+#[test]
+fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
+    let mut app = App::from_session(load("codex", "codex.jsonl"));
+    let mut terminal = Terminal::new(TestBackend::new(220, 34)).unwrap();
+    let wall = app.win.layout.focus();
+    let right = app
+        .win
+        .layout
+        .split(wall, crate::bsp::Dir::Horizontal, 0.62)
+        .unwrap();
+    let top = app
+        .win
+        .layout
+        .split(right, crate::bsp::Dir::Vertical, 0.5)
+        .unwrap();
+    app.set_kind_in(top, pane::Kind::Detail);
+    app.set_kind_in(right, pane::Kind::Detail);
+    let view = app.view_id(wall, None).unwrap();
+    let (first, second) = {
+        let access = app.ws.session_access(app.current_session_id()).unwrap();
+        let activities: Vec<String> = access.activity_ids().map(str::to_owned).collect();
+        (activities[12].clone(), activities[77].clone())
+    };
+    let access = app.ws.session_access(app.current_session_id()).unwrap();
+    let first_content = access.markdown_activity_content(&first).unwrap();
+    let first_full = access.markdown_activity(&first).unwrap();
+    let second_content = access.markdown_activity_content(&second).unwrap();
+    assert!(!first_content.contains("- Activity ID:"));
+    assert!(first_full.contains("- Activity ID:"));
+    assert!(!second_content.contains("- Activity ID:"));
+
+    app.win.views.get_mut(view).sel = Some(12);
+    frame(&mut app, &mut terminal);
+    app.detail_view_mut(top).viewport.metadata = true;
+    let copy = |app: &App, pane: crate::bsp::PaneId| {
+        app.hits
+            .detail_copy_buttons
+            .iter()
+            .find(|(p, _)| *p == pane)
+            .expect("Detail Copy control")
+            .1
+    };
+    let rect = copy(&app, top);
+    click(&mut app, rect);
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(first_full.as_str())
+    );
+    let rect = copy(&app, right);
+    click(&mut app, rect);
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(first_content.as_str())
+    );
+
+    let pin = app
+        .hits
+        .detail_pin_buttons
+        .iter()
+        .find(|(pane, _)| *pane == top)
+        .expect("pinned Detail control")
+        .1;
+    click(&mut app, pin);
+    app.win.views.get_mut(view).sel = Some(77);
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.detail_id(top),
+        Some(app.current_target(DetailId::Imported(first)))
+    );
+    assert!(app.detail_view(top).unwrap().viewport.metadata);
+    assert!(!app.detail_view(right).unwrap().viewport.metadata);
+    let rect = copy(&app, top);
+    click(&mut app, rect);
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(first_full.as_str())
+    );
+    let rect = copy(&app, right);
+    click(&mut app, rect);
+    assert_eq!(
+        app.take_markdown_copy().as_deref(),
+        Some(second_content.as_str())
+    );
 }
 
 fn temp_export_dir(label: &str) -> PathBuf {

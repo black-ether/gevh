@@ -828,6 +828,32 @@ warning text
 }
 
 #[test]
+fn context_round_content_is_semantic_body_without_round_or_occurrence_metadata() {
+    let gev = load("gev", "gev/need/events.jsonl");
+    let access = gev.access();
+    let round = access.rounds().nth(1).unwrap();
+    let content = access.markdown_context_round_content(round.id()).unwrap();
+    assert!(content.contains("[gev fetched: lines 2–2]\n2: fixture data"));
+    assert!(content.contains("fixture answer"));
+    for forbidden in [
+        "Round 02",
+        "Model ID",
+        "Activity ID",
+        "Direction:",
+        "Position:",
+        "Evidence:",
+        "Origin:",
+        "Retention:",
+        "Line:",
+    ] {
+        assert!(
+            !content.contains(forbidden),
+            "leaked {forbidden:?}\n{content}"
+        );
+    }
+}
+
+#[test]
 fn context_occurrence_markdown_is_human_readable_and_keeps_occurrence_identity() {
     let gev = load("gev", "gev/need/events.jsonl");
     let access = gev.access();

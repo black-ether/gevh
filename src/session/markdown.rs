@@ -113,6 +113,20 @@ impl<'a> MarkdownSerializer<'a> {
         Some(out)
     }
 
+    /// Semantic body of one round's ordered inputs and outputs, without metadata.
+    pub fn context_round_content(&self, id: &str) -> Option<String> {
+        let round = self.access.round(id)?;
+        let mut out = String::new();
+        for occurrence in round.inputs().chain(round.outputs()) {
+            write_occurrence_content(&mut out, &self.access, occurrence, 2);
+        }
+        if out.is_empty() {
+            push_line(&mut out, "(none)");
+            out.push('\n');
+        }
+        Some(out)
+    }
+
     /// Complete Markdown document for one round-specific occurrence.
     pub fn context_occurrence(
         &self,

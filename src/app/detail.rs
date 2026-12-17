@@ -344,8 +344,8 @@ impl App {
     /// The complete Markdown resource the Detail pane currently targets.
     ///
     /// Resolution is performed on demand from the live Detail state, never from
-    /// rendered lines, viewport state or metadata folding. The returned resource
-    /// is serialized through the shared session serializer.
+    /// rendered lines or scrolling. The pane's Metadata expansion state selects
+    /// between its semantic body and the comprehensive serialization.
     pub(crate) fn detail_copy_markdown(&self, pane: crate::bsp::PaneId) -> Result<String, String> {
         #[derive(Clone, Debug, PartialEq)]
         enum Resource {
@@ -365,6 +365,9 @@ impl App {
             },
         }
 
+        let include_metadata = self
+            .detail_view(pane)
+            .is_some_and(|view| view.viewport.metadata);
         let target = self
             .detail_id(pane)
             .ok_or_else(|| "no selected resource".to_owned())?;
@@ -419,20 +422,29 @@ impl App {
             })
             .ok_or_else(|| "session unavailable".to_owned())?;
         match resource {
-            Resource::Activity { id, .. } => access
-                .markdown_activity(&id)
-                .ok_or_else(|| "selected activity unavailable".to_owned()),
-            Resource::ContextRound { id, .. } => access
-                .markdown_context_round(&id)
-                .ok_or_else(|| "selected round unavailable".to_owned()),
+            Resource::Activity { id, .. } => if include_metadata {
+                access.markdown_activity(&id)
+            } else {
+                access.markdown_activity_content(&id)
+            }
+            .ok_or_else(|| "selected activity unavailable".to_owned()),
+            Resource::ContextRound { id, .. } => if include_metadata {
+                access.markdown_context_round(&id)
+            } else {
+                access.markdown_context_round_content(&id)
+            }
+            .ok_or_else(|| "selected round unavailable".to_owned()),
             Resource::ContextOccurrence {
                 round,
                 direction,
                 index,
                 ..
-            } => access
-                .markdown_context_occurrence(&round, direction, index)
-                .ok_or_else(|| "selected occurrence unavailable".to_owned()),
+            } => if include_metadata {
+                access.markdown_context_occurrence(&round, direction, index)
+            } else {
+                access.markdown_context_occurrence_content(&round, direction, index)
+            }
+            .ok_or_else(|| "selected occurrence unavailable".to_owned()),
         }
     }
 
