@@ -7,6 +7,11 @@
 
 mod emulator;
 mod input;
+pub(crate) mod recording;
+
+pub(crate) use recording::{
+    InputOrigin, RecorderOptions, StartInfo, TerminalRecorder, TerminalRecorderHandle,
+};
 
 use emulator::Emulator;
 pub use emulator::ScreenSnapshot;
@@ -84,9 +89,11 @@ pub struct PtyTab {
     pub title: String,
     emulator: Arc<Mutex<Emulator>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
     rx: Receiver<()>,
+    reader_thread: Option<thread::JoinHandle<()>>,
+    terminal_recorder: Option<TerminalRecorder>,
     /// Last size we resized the pty to, so we only call `resize` when it actually changed.
     size: (u16, u16),
     /// The executable this tab was started with, so a saved tab can be reopened with the same
@@ -114,9 +121,26 @@ impl PtyTab {
     }
 
     pub fn spawn(cols: u16, rows: u16, shell: &std::path::Path) -> std::io::Result<Self> {
+        Self::spawn_with_directory(
+            cols,
+            rows,
+            shell,
+            recording::terminal_recordings_dir(),
+            RecorderOptions::default(),
+        )
+    }
+
+    fn spawn_with_directory(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        directory: Option<PathBuf>,
+        options: RecorderOptions,
+    ) -> std::io::Result<Self> {
         let mut command = CommandBuilder::new(shell);
         let root = pane_environment(&mut command)?;
-        let mut tab = Self::spawn_command(cols, rows, shell, command)?;
+        let mut tab =
+            Self::spawn_command_recording(cols, rows, shell, command, directory, options)?;
         tab.recording_root = root;
         Ok(tab)
     }
@@ -125,7 +149,37 @@ impl PtyTab {
         cols: u16,
         rows: u16,
         shell: &std::path::Path,
+        cmd: CommandBuilder,
+    ) -> std::io::Result<Self> {
+        Self::spawn_command_recording(
+            cols,
+            rows,
+            shell,
+            cmd,
+            recording::terminal_recordings_dir(),
+            RecorderOptions::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_command_with_recording(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        cmd: CommandBuilder,
+        directory: Option<PathBuf>,
+        options: RecorderOptions,
+    ) -> std::io::Result<Self> {
+        Self::spawn_command_recording(cols, rows, shell, cmd, directory, options)
+    }
+
+    fn spawn_command_recording(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
         mut cmd: CommandBuilder,
+        recording_directory: Option<PathBuf>,
+        recorder_options: RecorderOptions,
     ) -> std::io::Result<Self> {
         let pty = portable_pty::native_pty_system();
         let size = PtySize {
@@ -160,6 +214,21 @@ impl PtyTab {
             cmd.env_remove("PROMPT_COMMAND");
         }
 
+        let start_info = StartInfo {
+            shell_path: shell_path.to_string_lossy().into_owned(),
+            shell_title: title.clone(),
+            shell_argv: cmd
+                .get_argv()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            initial_columns: size.cols,
+            initial_rows: size.rows,
+            working_directory: cmd.get_cwd().map(|cwd| cwd.to_string_lossy().into_owned()),
+        };
+        let terminal_recorder =
+            TerminalRecorder::start(recording_directory, start_info, recorder_options);
+
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         // The slave must be dropped on this side, or EOF never arrives when the child exits.
         drop(pair.slave);
@@ -171,12 +240,14 @@ impl PtyTab {
         let (tx, rx) = mpsc::sync_channel(1);
         let emulator_for_thread = Arc::clone(&emulator);
         let writer_for_thread = Arc::clone(&writer);
-        thread::spawn(move || {
+        let recorder_for_thread = terminal_recorder.handle();
+        let reader_thread = thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        recorder_for_thread.record_output(&buf[..n]);
                         let Ok(mut emulator) = emulator_for_thread.lock() else {
                             break;
                         };
@@ -187,10 +258,13 @@ impl PtyTab {
                             let Ok(mut writer) = writer_for_thread.lock() else {
                                 break;
                             };
-                            if writer
-                                .write_all(&replies)
-                                .and_then(|()| writer.flush())
-                                .is_err()
+                            if write_to_pty(
+                                &mut **writer,
+                                &replies,
+                                InputOrigin::ProtocolReply,
+                                &recorder_for_thread,
+                            )
+                            .is_err()
                             {
                                 break;
                             }
@@ -209,9 +283,11 @@ impl PtyTab {
             title,
             emulator,
             writer,
-            master: pair.master,
+            master: Some(pair.master),
             child,
             rx,
+            reader_thread: Some(reader_thread),
+            terminal_recorder: Some(terminal_recorder),
             size: (size.cols, size.rows),
             shell: shell_path,
             exit: None,
@@ -219,9 +295,16 @@ impl PtyTab {
     }
 
     /// Ends the shell. Closing a tab must not leave an orphan holding the pty open.
-    fn kill(&mut self) {
+    /// Returns the exit status when the process end was actually confirmed.
+    fn kill(&mut self) -> Option<String> {
+        if let Some(status) = self.exit.clone() {
+            return Some(status);
+        }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        match self.child.wait() {
+            Ok(status) => Some(format!("exited: {status}")),
+            Err(_) => None,
+        }
     }
 
     /// True if the child has exited.
@@ -255,28 +338,68 @@ impl PtyTab {
         if let Ok(mut emulator) = self.emulator.lock() {
             emulator.resize(cols, rows);
         }
-        let _ = self.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
+        let resized = self.master.as_ref().is_some_and(|master| {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .is_ok()
         });
         self.size = (cols, rows);
+        if resized {
+            if let Some(recorder) = self.terminal_recorder.as_ref() {
+                recorder.handle_ref().record_resize(cols, rows);
+            }
+        }
     }
 
-    fn write(&mut self, bytes: &[u8]) {
+    fn write(&mut self, origin: InputOrigin, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.scroll_to(0);
-        self.write_bytes(bytes);
+        self.write_bytes(origin, bytes);
     }
 
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        if let Ok(mut writer) = self.writer.lock() {
-            let _ = writer.write_all(bytes);
-            let _ = writer.flush();
+    fn write_bytes(&mut self, origin: InputOrigin, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
         }
+        if let Ok(mut writer) = self.writer.lock() {
+            match self.terminal_recorder.as_ref() {
+                Some(recorder) => {
+                    let _ = write_to_pty(&mut **writer, bytes, origin, recorder.handle_ref());
+                }
+                None => {
+                    let _ = writer.write_all(bytes);
+                    let _ = writer.flush();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_status(&self) -> Option<recording::RecordingStatus> {
+        self.terminal_recorder
+            .as_ref()
+            .map(TerminalRecorder::status)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_id(&self) -> Option<&str> {
+        self.terminal_recorder
+            .as_ref()
+            .map(TerminalRecorder::recording_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_path(&self) -> Option<PathBuf> {
+        self.terminal_recorder
+            .as_ref()
+            .and_then(|recorder| recorder.path().map(std::path::Path::to_path_buf))
     }
 
     pub(crate) fn scroll_history(&mut self, rows: isize) {
@@ -353,12 +476,474 @@ impl PtyTab {
 
 impl Drop for PtyTab {
     fn drop(&mut self) {
-        self.kill();
+        let confirmed_status = self.kill();
+        // Close the master before joining the reader so it observes EOF after the
+        // child is gone; the recorder then finalizes with every read output queued.
+        self.master.take();
+        if let Some(thread) = self.reader_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(recorder) = self.terminal_recorder.take() {
+            let _ = recorder.finalize(confirmed_status);
+        }
+    }
+}
+
+fn write_to_pty(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+    origin: InputOrigin,
+    recorder: &TerminalRecorderHandle,
+) -> io::Result<()> {
+    let mut written = 0usize;
+    let mut write_error = None;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => {
+                write_error = Some(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole input buffer",
+                ));
+                break;
+            }
+            Ok(count) => {
+                written += count.min(bytes.len() - written);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                write_error = Some(error);
+                break;
+            }
+        }
+    }
+    if written > 0 {
+        recorder.record_input(origin, &bytes[..written]);
+    }
+    let flush_result = writer.flush();
+    match write_error {
+        Some(error) => Err(error),
+        None => flush_result,
     }
 }
 
 fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
+}
+
+#[cfg(test)]
+mod recording_transport_tests {
+    use super::*;
+    use crate::pty::recording::RecordingState;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gevh-pty-recording-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn start_info() -> StartInfo {
+        StartInfo {
+            shell_path: "/bin/sh".into(),
+            shell_title: "sh".into(),
+            shell_argv: vec!["sh".into()],
+            initial_columns: 80,
+            initial_rows: 24,
+            working_directory: None,
+        }
+    }
+
+    fn read_records(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn decode_bytes(record: &Value) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let text = record["bytes"].as_str().unwrap();
+        let bytes = text.as_bytes();
+        let mut output = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let value = |byte: u8| {
+                TABLE
+                    .iter()
+                    .position(|&candidate| candidate == byte)
+                    .unwrap() as u32
+            };
+            let a = value(bytes[i]);
+            let b = value(bytes[i + 1]);
+            let c = if bytes[i + 2] == b'=' {
+                0
+            } else {
+                value(bytes[i + 2])
+            };
+            let d = if bytes[i + 3] == b'=' {
+                0
+            } else {
+                value(bytes[i + 3])
+            };
+            output.push(((a << 2) | (b >> 4)) as u8);
+            if bytes[i + 2] != b'=' {
+                output.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+            }
+            if bytes[i + 3] != b'=' {
+                output.push((((c & 0x03) << 6) | d) as u8);
+            }
+            i += 4;
+        }
+        output
+    }
+
+    struct RecordingWriter {
+        data: Vec<u8>,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct PartialThenFail {
+        data: Vec<u8>,
+        calls: usize,
+    }
+
+    impl Write for PartialThenFail {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                let count = buf.len().min(3);
+                self.data.extend_from_slice(&buf[..count]);
+                Ok(count)
+            } else {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "partial failure"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FlushFail {
+        data: Vec<u8>,
+    }
+
+    impl Write for FlushFail {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    struct ZeroWriter;
+
+    impl Write for ZeroWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn screen_text(tab: &PtyTab) -> String {
+        tab.screen_snapshot()
+            .lines
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn write_boundary_records_only_successful_bytes_and_handles_partial_failures() {
+        let dir = temp_dir("write-boundary");
+        let recorder =
+            TerminalRecorder::start(Some(dir.clone()), start_info(), RecorderOptions::default());
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+
+        let mut partial = PartialThenFail {
+            data: Vec::new(),
+            calls: 0,
+        };
+        let error = write_to_pty(&mut partial, b"abcdef", InputOrigin::Key, &handle).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(partial.data, b"abc");
+
+        let mut zero = ZeroWriter;
+        assert_eq!(
+            write_to_pty(&mut zero, b"ignored", InputOrigin::Mouse, &handle)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+
+        let mut reply = RecordingWriter { data: Vec::new() };
+        write_to_pty(
+            &mut reply,
+            b"\x1b[1;1R",
+            InputOrigin::ProtocolReply,
+            &handle,
+        )
+        .unwrap();
+        assert_eq!(reply.data, b"\x1b[1;1R");
+
+        let mut flush_fail = FlushFail { data: Vec::new() };
+        assert!(
+            write_to_pty(&mut flush_fail, b"flush-bytes", InputOrigin::Paste, &handle,).is_err()
+        );
+        assert_eq!(flush_fail.data, b"flush-bytes");
+
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Complete);
+        let records = read_records(&path);
+        let inputs: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .filter(|record| record["kind"] == "input")
+            .map(|record| {
+                (
+                    record["origin"].as_str().unwrap().to_owned(),
+                    decode_bytes(record),
+                )
+            })
+            .collect();
+        assert_eq!(inputs.len(), 3, "{records:#?}");
+        assert_eq!(inputs[0].0, "key");
+        assert_eq!(inputs[0].1, b"abc");
+        assert_eq!(inputs[1].0, "protocol_reply");
+        assert_eq!(inputs[1].1, b"\x1b[1;1R");
+        assert_eq!(inputs[2].0, "paste");
+        assert_eq!(inputs[2].1, b"flush-bytes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recorder_open_failure_does_not_block_pty_writes() {
+        let root = temp_dir("open-failure-write");
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let recorder = TerminalRecorder::start(
+            Some(blocker.join("recordings")),
+            start_info(),
+            RecorderOptions::default(),
+        );
+        let handle = recorder.handle();
+        let mut writer = RecordingWriter { data: Vec::new() };
+        write_to_pty(&mut writer, b"still-delivered", InputOrigin::Key, &handle).unwrap();
+        assert_eq!(writer.data, b"still-delivered");
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Failed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bounded_real_pty_recording_round_trips_output_input_resize_and_end() {
+        let dir = temp_dir("real-pty");
+        let (shell_name, mut command) = if cfg!(windows) {
+            let mut cmd = CommandBuilder::new("cmd.exe");
+            cmd.args([
+                "/d",
+                "/c",
+                "echo RECORDING_REAL_PTY_OK & ping -n 2 127.0.0.1 >nul",
+            ]);
+            (std::path::PathBuf::from("cmd.exe"), cmd)
+        } else {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "printf 'RECORDING_REAL_PTY_OK\\n'; sleep 1"]);
+            (std::path::PathBuf::from("sh"), cmd)
+        };
+        command.cwd(std::env::current_dir().unwrap());
+        let mut tab = PtyTab::spawn_command_with_recording(
+            80,
+            24,
+            &shell_name,
+            command,
+            Some(dir.clone()),
+            RecorderOptions::default(),
+        )
+        .unwrap();
+        let id = tab.recording_id().unwrap().to_owned();
+        let path = tab.recording_path().unwrap();
+        assert_eq!(
+            tab.recording_status().unwrap().state,
+            RecordingState::Active
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_output = false;
+        while Instant::now() < deadline {
+            tab.pump();
+            let text = screen_text(&tab);
+            if text.contains("RECORDING_REAL_PTY_OK") {
+                saw_output = true;
+                break;
+            }
+            if tab.exited() && !text.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_output,
+            "shell did not print its marker: {}",
+            screen_text(&tab)
+        );
+
+        tab.paste("recorded-input");
+        tab.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        tab.resize(100, 30);
+        tab.resize(100, 30);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !tab.exited() {
+            tab.pump();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(tab.exited(), "PTY command did not exit");
+        drop(tab);
+
+        let records = read_records(&path);
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record["version"], recording::FORMAT_VERSION);
+            assert_eq!(record["seq"], (index + 1) as u64);
+        }
+        let start = &records[0];
+        assert_eq!(start["kind"], "terminal_start");
+        assert_eq!(start["recording_id"], id);
+        assert_eq!(start["initial_columns"], 80);
+        assert_eq!(start["initial_rows"], 24);
+        assert_eq!(
+            start["working_directory"],
+            std::env::current_dir().unwrap().to_string_lossy().as_ref()
+        );
+        let mut output = Vec::new();
+        let mut inputs = Vec::new();
+        let mut resizes = Vec::new();
+        let mut gaps = 0;
+        let mut terminal_end = None;
+        for record in &records {
+            match record["kind"].as_str().unwrap() {
+                "output" => output.extend(decode_bytes(record)),
+                "input" => inputs.push((
+                    record["origin"].as_str().unwrap().to_owned(),
+                    decode_bytes(record),
+                )),
+                "resize" => resizes.push((
+                    record["columns"].as_u64().unwrap(),
+                    record["rows"].as_u64().unwrap(),
+                )),
+                "recording_gap" => gaps += 1,
+                "terminal_end" => terminal_end = Some(record.clone()),
+                _ => {}
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&output).contains("RECORDING_REAL_PTY_OK"),
+            "{records:#?}"
+        );
+        assert_eq!(gaps, 0);
+        let paste: Vec<&[u8]> = inputs
+            .iter()
+            .filter(|(origin, _)| origin == "paste")
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        let key: Vec<&[u8]> = inputs
+            .iter()
+            .filter(|(origin, _)| origin == "key")
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        assert_eq!(paste, [b"recorded-input".as_slice()]);
+        assert_eq!(key, [b"x".as_slice()]);
+        assert!(inputs
+            .iter()
+            .all(|(origin, _)| matches!(origin.as_str(), "paste" | "key" | "protocol_reply")));
+        assert_eq!(resizes, [(100, 30)]);
+        assert!(terminal_end.is_some());
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], true);
+        assert_eq!(end["terminal_end_confirmed"], true);
+        assert_eq!(end["event_count"], (records.len() - 1) as u64);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn terminal_session_continues_when_recording_file_cannot_be_created() {
+        let root = temp_dir("terminal-open-failure");
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let (shell_name, command) = if cfg!(windows) {
+            let mut cmd = CommandBuilder::new("cmd.exe");
+            cmd.args(["/d", "/c", "echo RECORDING_FAILURE_TERMINAL_OK"]);
+            (std::path::PathBuf::from("cmd.exe"), cmd)
+        } else {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "printf 'RECORDING_FAILURE_TERMINAL_OK\\n'"]);
+            (std::path::PathBuf::from("sh"), cmd)
+        };
+        let mut tab = PtyTab::spawn_command_with_recording(
+            80,
+            24,
+            &shell_name,
+            command,
+            Some(blocker.join("recordings")),
+            RecorderOptions::default(),
+        );
+        let mut saw_output = false;
+        if let Ok(tab) = &mut tab {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                tab.pump();
+                if screen_text(tab).contains("RECORDING_FAILURE_TERMINAL_OK") {
+                    saw_output = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let status = tab.recording_status().unwrap();
+            assert_eq!(status.state, RecordingState::Failed, "{status:?}");
+            assert!(status.reason.is_some());
+        }
+        assert!(
+            tab.is_ok(),
+            "terminal spawn failed when only recording failed"
+        );
+        assert!(saw_output, "terminal output stopped after recorder failure");
+        drop(tab);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]

@@ -2141,6 +2141,8 @@ mod shortcut_tests;
 #[cfg(test)]
 mod tab_strip_tests;
 #[cfg(test)]
+mod terminal_recording_tests;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod view_tests;

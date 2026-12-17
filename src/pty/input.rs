@@ -1,5 +1,6 @@
 //! Input is negotiated on the reader thread. Never use a rendered frame for modes.
 use super::emulator::{InputModes, MouseEncoding as Encoding, MouseTracking as Tracking};
+use super::recording::InputOrigin;
 use super::PtyTab;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseButton, MouseEventKind as Mouse,
@@ -89,10 +90,10 @@ impl PtyTab {
             .unwrap_or_default()
     }
     pub(crate) fn key(&mut self, key: KeyEvent) {
-        self.write(&encode_key(key, self.modes()));
+        self.write(InputOrigin::Key, &encode_key(key, self.modes()));
     }
     pub(crate) fn paste(&mut self, text: &str) {
-        self.write(&self.modes().paste(text));
+        self.write(InputOrigin::Paste, &self.modes().paste(text));
     }
     pub(crate) fn history_wheel(&mut self, event: Mouse) {
         match event {
@@ -115,9 +116,9 @@ impl PtyTab {
             // Passive motion can cross a viewport scrolled with the host gutter.
             // Report it without returning the reader to the live prompt.
             if event == Mouse::Moved {
-                self.write_bytes(&bytes);
+                self.write_bytes(InputOrigin::Mouse, &bytes);
             } else {
-                self.write(&bytes);
+                self.write(InputOrigin::Mouse, &bytes);
             }
             return true;
         }
