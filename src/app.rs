@@ -207,6 +207,7 @@ pub struct HitRects {
     pub detail_scrollbars: Vec<Scrollbar>,
     pub metadata_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub detail_pin_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) detail_copy_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
     /// (stable tab id, owning pane, rect) for each tab drawn last frame.
     pub tabs: Vec<(TabId, crate::bsp::PaneId, Rect)>,
@@ -399,6 +400,8 @@ pub struct App {
     pub(crate) selection: Option<crate::selection::Selection>,
     pub(crate) terminal_selection: Option<crate::selection::TerminalSelection>,
     copy_selection: bool,
+    markdown_copy: Option<String>,
+    pub(crate) feedback: Option<String>,
     pub quit: bool,
     pub confirm_quit: bool,
     pub(crate) bottom_values: [usize; 3],
@@ -790,6 +793,8 @@ impl App {
             selection: None,
             terminal_selection: None,
             copy_selection: false,
+            markdown_copy: None,
+            feedback: None,
             quit: false,
             confirm_quit: false,
             bottom_values: [0; 3],
@@ -1845,6 +1850,11 @@ impl App {
         let selection = self.terminal_selection.as_mut()?;
         selection.text = text;
         Some(selection.text.as_str())
+    }
+
+    /// Markdown queued by the Detail Copy control for the next clipboard write.
+    pub fn take_markdown_copy(&mut self) -> Option<String> {
+        self.markdown_copy.take()
     }
 
     pub(crate) fn bottom_options(&self, field: BottomField) -> &'static [&'static str] {

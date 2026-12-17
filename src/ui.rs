@@ -2309,16 +2309,34 @@ fn draw_detail_tab(
         f.render_widget(Paragraph::new("Live").centered().style(style), live);
         actions_end = live.x;
     }
+    let copy_available = app.detail_copy_available(pane);
+    let copy_style = if copy_available {
+        key_style(&palette)
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        placeholder_style
+    };
+    let copy_label = " Copy";
+    let copy_width = copy_label.width() as u16;
+    let copy_x =
+        body.x + (" Edit ".width() + 1 + " Clean ".width() + 1 + " Restore ".width() + 1) as u16;
+    let copy_rect = Rect::new(copy_x, body.y, copy_width, 1);
+    if copy_x.saturating_add(copy_width) <= actions_end {
+        hits.detail_copy_buttons.push((pane, copy_rect));
+    }
     let actions = Line::from(vec![
         Span::styled(" Edit ", placeholder_style),
         Span::raw(" "),
         Span::styled(" Clean ", placeholder_style),
         Span::raw(" "),
         Span::styled(" Restore ", placeholder_style),
+        Span::raw(" "),
+        Span::styled(copy_label, copy_style),
     ]);
     f.render_widget(
         Paragraph::new(actions),
-        Rect::new(body.x, body.y, actions_end - body.x, 1),
+        Rect::new(body.x, body.y, actions_end.saturating_sub(body.x), 1),
     );
     f.render_widget(Paragraph::new(Span::styled(pin_label, pin_style)), button);
     if body.height == 1 {
@@ -2984,6 +3002,18 @@ fn repository_bar_text(
 fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     use crate::app::BottomField;
     let palette = app.theme.palette();
+    if let Some(feedback) = &app.feedback {
+        let color = if feedback.contains("unavailable") || feedback.starts_with("Cannot") {
+            Color::LightRed
+        } else {
+            palette.accent
+        };
+        f.render_widget(
+            Paragraph::new(trunc(feedback, usize::from(area.width))).style(Style::new().fg(color)),
+            area,
+        );
+        return;
+    }
     let glyphs = match app.glyphs {
         Glyphs::Text => " text ",
         Glyphs::Emoji => " emoji ",

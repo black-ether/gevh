@@ -78,6 +78,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, viewport_h: u16) {
+        self.feedback = None;
         let rendered_active = self
             .selection
             .as_ref()

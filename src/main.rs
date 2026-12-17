@@ -450,6 +450,13 @@ where
                     CopyToClipboard::to_clipboard_from(text)
                 );
             }
+            if let Some(text) = app.take_markdown_copy() {
+                use crossterm::clipboard::CopyToClipboard;
+                let _ = crossterm::execute!(
+                    terminal.backend_mut(),
+                    CopyToClipboard::to_clipboard_from(&text)
+                );
+            }
             // ratatui strips escape sequences from cells. Attach the hyperlink after drawing.
             if app.osc8 {
                 for link in &app.hits.file_links {

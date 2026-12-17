@@ -341,6 +341,150 @@ impl App {
         self.open_path(&crate::ui::file_url(&path.to_string_lossy()));
     }
 
+    /// The complete Markdown resource the Detail pane currently targets.
+    ///
+    /// Resolution is performed on demand from the live Detail state, never from
+    /// rendered lines, viewport state or metadata folding. The returned resource
+    /// is serialized through the shared session serializer.
+    pub(crate) fn detail_copy_markdown(&self, pane: crate::bsp::PaneId) -> Result<String, String> {
+        #[derive(Clone, Debug, PartialEq)]
+        enum Resource {
+            Activity {
+                session: SessionId,
+                id: String,
+            },
+            ContextRound {
+                session: SessionId,
+                id: String,
+            },
+            ContextOccurrence {
+                session: SessionId,
+                round: String,
+                direction: crate::session::ContextDirection,
+                index: usize,
+            },
+        }
+
+        let target = self
+            .detail_id(pane)
+            .ok_or_else(|| "no selected resource".to_owned())?;
+        let record = self
+            .ws
+            .get(target.session)
+            .ok_or_else(|| "session unavailable".to_owned())?;
+        let snapshot = record
+            .snapshot()
+            .ok_or_else(|| "session has no recorded content".to_owned())?;
+        let resource = match &target.id {
+            DetailId::Input { round, source } => {
+                let context = &record.projection().context;
+                let slot = context
+                    .slot(round, Some(*source))
+                    .ok_or_else(|| "selected occurrence unavailable".to_owned())?;
+                let input = context
+                    .input(snapshot, slot)
+                    .ok_or_else(|| "selected occurrence unavailable".to_owned())?;
+                Resource::ContextOccurrence {
+                    session: target.session,
+                    round: input.model.id.clone(),
+                    direction: crate::session::ContextDirection::Input,
+                    index: input.index,
+                }
+            }
+            DetailId::Imported(id) => {
+                let is_round = self.detail_in_context()
+                    && snapshot
+                        .resolve(id)
+                        .is_some_and(|activity| activity.round.is_some());
+                if is_round {
+                    Resource::ContextRound {
+                        session: target.session,
+                        id: id.clone(),
+                    }
+                } else {
+                    Resource::Activity {
+                        session: target.session,
+                        id: id.clone(),
+                    }
+                }
+            }
+            DetailId::Demo(_) => return Err("demo events have no session Markdown".into()),
+        };
+        let access = self
+            .ws
+            .session_access(match &resource {
+                Resource::Activity { session, .. }
+                | Resource::ContextRound { session, .. }
+                | Resource::ContextOccurrence { session, .. } => *session,
+            })
+            .ok_or_else(|| "session unavailable".to_owned())?;
+        match resource {
+            Resource::Activity { id, .. } => access
+                .markdown_activity(&id)
+                .ok_or_else(|| "selected activity unavailable".to_owned()),
+            Resource::ContextRound { id, .. } => access
+                .markdown_context_round(&id)
+                .ok_or_else(|| "selected round unavailable".to_owned()),
+            Resource::ContextOccurrence {
+                round,
+                direction,
+                index,
+                ..
+            } => access
+                .markdown_context_occurrence(&round, direction, index)
+                .ok_or_else(|| "selected occurrence unavailable".to_owned()),
+        }
+    }
+
+    /// Whether the Detail pane's current target can be copied. This checks
+    /// resolution only; it never serializes during rendering.
+    pub(crate) fn detail_copy_available(&self, pane: crate::bsp::PaneId) -> bool {
+        let Some(target) = self.detail_id(pane) else {
+            return false;
+        };
+        let Some(record) = self.ws.get(target.session) else {
+            return false;
+        };
+        let Some(snapshot) = record.snapshot() else {
+            return false;
+        };
+        match &target.id {
+            DetailId::Demo(_) => false,
+            DetailId::Input { round, source } => {
+                let context = &record.projection().context;
+                context
+                    .slot(round, Some(*source))
+                    .is_some_and(|slot| context.input(snapshot, slot).is_some())
+            }
+            DetailId::Imported(id) => {
+                if self.detail_in_context() {
+                    snapshot
+                        .resolve(id)
+                        .is_some_and(|activity| activity.round.is_some())
+                } else {
+                    snapshot.resolve(id).is_some()
+                }
+            }
+        }
+    }
+
+    /// Serialize the current Detail target and queue it for clipboard delivery.
+    /// Rejects unavailable targets without retaining an older queued copy.
+    pub(crate) fn copy_detail_markdown(&mut self, pane: crate::bsp::PaneId) -> bool {
+        self.markdown_copy = None;
+        match self.detail_copy_markdown(pane) {
+            Ok(markdown) => {
+                self.markdown_copy = Some(markdown);
+                self.feedback = Some("Copied Markdown".into());
+                true
+            }
+            Err(reason) => {
+                self.feedback = Some(format!("Copy unavailable · {reason}"));
+                false
+            }
+        }
+    }
+
     pub(super) fn toggle_live(&mut self, pane: crate::bsp::PaneId) {
         let tab = self.ensure_detail_tab(pane);
         let view = self.win.details.entry(tab).or_default();

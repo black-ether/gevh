@@ -318,6 +318,7 @@ impl App {
             self.drag = None;
             self.shell_scroll_drag = None;
             self.detail_scroll_drag = None;
+            self.feedback = None;
         }
         if self.child_gesture(m) {
             return;
@@ -847,6 +848,15 @@ impl App {
                 {
                     self.win.layout.set_focus(pane);
                     self.toggle_detail_pin(pane);
+                    return;
+                }
+                if let Some(&(pane, _)) =
+                    self.hits.detail_copy_buttons.iter().find(|(pane, rect)| {
+                        rect.contains(point) && self.kind_in(*pane) == pane::Kind::Detail
+                    })
+                {
+                    self.win.layout.set_focus(pane);
+                    self.copy_detail_markdown(pane);
                     return;
                 }
                 if let Some(&(pane, _)) = self
