@@ -535,7 +535,7 @@ where
                     dirty = true;
                 }
                 Event::Resize(_, _) => {
-                    app.clear_text_selection();
+                    app.clear_rendered_selection();
                     app.hits = Default::default();
                     app.invalidate_wall_geometry(); // force re-flow
                     dirty = true;

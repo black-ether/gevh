@@ -613,6 +613,9 @@ impl App {
             .selection
             .as_ref()
             .is_some_and(|selection| selection.area.pane == pane && selection.area.kind != kind)
+            || self.terminal_selection.as_ref().is_some_and(|selection| {
+                selection.pane == pane && kind != pane::Kind::Shell(selection.shell)
+            })
         {
             self.clear_text_selection();
         }

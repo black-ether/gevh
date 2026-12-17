@@ -97,6 +97,36 @@ impl Emulator {
         self.backend.modes()
     }
 
+    /// Whether this backend tracks terminal selections in grid/scrollback
+    /// coordinates instead of rendered screen cells.
+    pub const fn supports_scrollback_selection() -> bool {
+        cfg!(feature = "alacritty")
+    }
+
+    pub fn begin_selection(&mut self, row: u16, col: u16) {
+        self.backend.begin_selection(row, col);
+    }
+
+    pub fn extend_selection(&mut self, row: u16, col: u16) {
+        self.backend.extend_selection(row, col);
+    }
+
+    pub fn finish_selection(&mut self) -> bool {
+        self.backend.finish_selection()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.backend.clear_selection();
+    }
+
+    pub fn has_selection_state(&self) -> bool {
+        self.backend.has_selection_state()
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.backend.selection_text()
+    }
+
     pub fn snapshot(&self) -> ScreenSnapshot {
         self.backend.snapshot()
     }
@@ -119,6 +149,7 @@ pub struct Cell {
     pub modifiers: ratatui::style::Modifier,
     pub wide: bool,
     pub wide_cont: bool,
+    pub selected: bool,
 }
 
 impl Cell {
@@ -131,6 +162,7 @@ impl Cell {
             modifiers: ratatui::style::Modifier::empty(),
             wide: false,
             wide_cont: false,
+            selected: false,
         }
     }
 }

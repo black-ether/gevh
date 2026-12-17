@@ -172,6 +172,147 @@ impl App {
             .is_some_and(|tab| tab.mouse(m.kind, m.modifiers, x, y))
     }
 
+    fn begin_terminal_selection(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        shell: ShellId,
+        area: Rect,
+        m: MouseEvent,
+    ) {
+        let col = m
+            .column
+            .saturating_sub(area.x)
+            .min(area.width.saturating_sub(1));
+        let row = m
+            .row
+            .saturating_sub(area.y)
+            .min(area.height.saturating_sub(1));
+        self.clear_text_selection();
+        let started = self.ws.shells.get_mut(&shell).is_some_and(|tab| {
+            if tab.supports_scrollback_selection() {
+                tab.begin_selection(row, col);
+                true
+            } else {
+                false
+            }
+        });
+        if started {
+            self.terminal_selection =
+                Some(crate::selection::TerminalSelection::new(pane, shell, area));
+        }
+    }
+
+    fn update_terminal_drag(&mut self, m: MouseEvent, auto_scroll: bool) {
+        let Some(selection) = self.terminal_selection.as_ref() else {
+            return;
+        };
+        if !selection.dragging {
+            return;
+        }
+        let (pane, shell, area) = (selection.pane, selection.shell, selection.area);
+        if self.kind_in(pane) != pane::Kind::Shell(shell)
+            || !self
+                .ws
+                .shells
+                .get(&shell)
+                .is_some_and(crate::pty::PtyTab::has_selection_state)
+        {
+            self.clear_terminal_selection();
+            return;
+        }
+        let width = area.width.max(1);
+        let height = area.height.max(1);
+        let col = if m.column < area.x {
+            0
+        } else if m.column >= area.x + width {
+            width - 1
+        } else {
+            m.column - area.x
+        };
+        let (row, scroll) = if m.row < area.y {
+            (0, Some((area.y - m.row) as isize))
+        } else if m.row >= area.y + height {
+            (
+                height - 1,
+                Some(-((m.row - (area.y + height - 1)) as isize)),
+            )
+        } else {
+            (m.row - area.y, None)
+        };
+        if let Some(tab) = self.ws.shells.get_mut(&shell) {
+            if auto_scroll {
+                if let Some(rows) = scroll {
+                    tab.scroll_history(rows);
+                }
+            }
+            tab.extend_selection(row, col);
+        }
+    }
+
+    fn finish_terminal_drag(&mut self) {
+        let Some(selection) = self.terminal_selection.as_ref() else {
+            return;
+        };
+        let shell = selection.shell;
+        let active = self
+            .ws
+            .shells
+            .get_mut(&shell)
+            .is_some_and(crate::pty::PtyTab::finish_selection);
+        if active {
+            if let Some(selection) = self.terminal_selection.as_mut() {
+                selection.dragging = false;
+            }
+            self.copy_selection = true;
+        } else {
+            self.clear_terminal_selection();
+        }
+    }
+
+    fn wheel_terminal_drag(&mut self, m: MouseEvent) {
+        let Some(selection) = self.terminal_selection.as_ref() else {
+            return;
+        };
+        if !selection.dragging {
+            return;
+        }
+        let shell = selection.shell;
+        let rows = match m.kind {
+            MouseEventKind::ScrollUp => 3,
+            MouseEventKind::ScrollDown => -3,
+            _ => return,
+        };
+        if let Some(tab) = self.ws.shells.get_mut(&shell) {
+            tab.scroll_history(rows);
+        }
+        self.update_terminal_drag(m, false);
+    }
+
+    fn handle_terminal_gesture(&mut self, m: MouseEvent) -> bool {
+        let Some(selection) = self.terminal_selection.as_ref() else {
+            return false;
+        };
+        if !selection.dragging {
+            return false;
+        }
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.update_terminal_drag(m, true);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.update_terminal_drag(m, true);
+                self.finish_terminal_drag();
+                true
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.wheel_terminal_drag(m);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.drag = None;
@@ -204,17 +345,22 @@ impl App {
         ) {
             self.context_drag = None;
         }
-        if matches!(
-            m.kind,
-            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-        ) {
+        if matches!(m.kind, MouseEventKind::Down(_)) {
             self.clear_text_selection();
+        } else if matches!(
+            m.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.clear_rendered_selection();
         }
         if self.settings_open
             || self.confirm_quit
             || self.custom_shell.is_some()
             || self.layout_name.is_some()
         {
+            return;
+        }
+        if self.handle_terminal_gesture(m) {
             return;
         }
         if !matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
@@ -570,6 +716,16 @@ impl App {
                     if let MouseEventKind::Down(button) = m.kind {
                         self.child_drag = Some((pane, shell, button));
                     }
+                    return;
+                }
+                if m.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self
+                        .ws
+                        .shells
+                        .get(&shell)
+                        .is_some_and(|tab| tab.supports_scrollback_selection())
+                {
+                    self.begin_terminal_selection(pane, shell, area.rect, m);
                     return;
                 }
             }

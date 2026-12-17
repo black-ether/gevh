@@ -5,7 +5,7 @@
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 use unicode_width::UnicodeWidthStr;
 
-use crate::{app::pane::Kind, bsp::PaneId};
+use crate::{app::pane::Kind, app::ShellId, bsp::PaneId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextArea {
@@ -31,6 +31,30 @@ impl TextArea {
             _ => x.clamp(self.rect.x, right),
         };
         (row, col)
+    }
+}
+
+/// A terminal gesture target. The actual anchor, endpoint and wrapped-line
+/// extraction stay in the terminal emulator, referenced by grid/scrollback
+/// coordinates rather than rendered cells.
+#[derive(Debug)]
+pub(crate) struct TerminalSelection {
+    pub pane: PaneId,
+    pub shell: ShellId,
+    pub area: Rect,
+    pub dragging: bool,
+    pub text: String,
+}
+
+impl TerminalSelection {
+    pub fn new(pane: PaneId, shell: ShellId, area: Rect) -> Self {
+        Self {
+            pane,
+            shell,
+            area,
+            dragging: true,
+            text: String::new(),
+        }
     }
 }
 

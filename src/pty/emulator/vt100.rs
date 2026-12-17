@@ -74,6 +74,24 @@ impl Engine {
         screen.set_scrollback(screen.scrollback().saturating_add_signed(rows));
     }
 
+    pub fn begin_selection(&mut self, _row: u16, _col: u16) {}
+
+    pub fn extend_selection(&mut self, _row: u16, _col: u16) {}
+
+    pub fn finish_selection(&mut self) -> bool {
+        false
+    }
+
+    pub fn clear_selection(&mut self) {}
+
+    pub fn has_selection_state(&self) -> bool {
+        false
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        None
+    }
+
     pub fn modes(&self) -> InputModes {
         let screen = self.parser.screen();
         InputModes {
@@ -131,6 +149,7 @@ impl Engine {
                             modifiers,
                             wide: cell.is_wide(),
                             wide_cont: cell.is_wide_continuation(),
+                            selected: false,
                         });
                     }
                     None => line.push(Cell::blank()),

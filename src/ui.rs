@@ -557,6 +557,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
     }
+    app.sync_terminal_selection(&hits);
     app.hits = hits;
 }
 
@@ -1622,6 +1623,9 @@ fn draw_pty_tab(
                 continue;
             }
             let mut style = Style::new().fg(cell.fg).add_modifier(cell.modifiers);
+            if cell.selected {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
             if let Some(c) = cell.bg {
                 // `Reset` would punch a hole through the panel's own black, so treat it as none.
                 if c != Color::Reset {
@@ -1662,8 +1666,10 @@ fn draw_pty_tab(
             if lines[row as usize][col as usize].wide_cont {
                 col = col.saturating_sub(1);
             }
-            if let Some(cell) = f.buffer_mut().cell_mut((body.x + col, body.y + row)) {
-                cell.modifier.toggle(Modifier::REVERSED);
+            if !lines[row as usize][col as usize].selected {
+                if let Some(cell) = f.buffer_mut().cell_mut((body.x + col, body.y + row)) {
+                    cell.modifier.toggle(Modifier::REVERSED);
+                }
             }
         }
     }

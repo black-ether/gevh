@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell as AlacrittyCell, Flags};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
@@ -225,6 +226,8 @@ pub(super) struct Engine {
     replies: Arc<Mutex<Vec<u8>>>,
     cols: usize,
     rows: usize,
+    selection_active: bool,
+    selection_anchor_is_start: bool,
 }
 
 impl Engine {
@@ -254,11 +257,14 @@ impl Engine {
             replies,
             cols: cols as usize,
             rows: rows as usize,
+            selection_active: false,
+            selection_anchor_is_start: true,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+        self.sync_selection_after_change();
     }
 
     pub fn take_replies(&mut self) -> Vec<u8> {
@@ -274,6 +280,7 @@ impl Engine {
         self.term.resize(Size { rows, cols });
         self.cols = cols;
         self.rows = rows;
+        self.sync_selection_after_change();
     }
 
     pub fn scroll_to(&mut self, offset: u16) {
@@ -287,6 +294,107 @@ impl Engine {
     pub fn scroll(&mut self, rows: isize) {
         let delta = i32::try_from(rows).unwrap_or(if rows < 0 { i32::MIN } else { i32::MAX });
         self.term.scroll_display(Scroll::Delta(delta));
+    }
+
+    fn viewport_point(&self, row: u16, col: u16) -> Point {
+        let row = usize::from(row).min(self.rows.saturating_sub(1));
+        let col = usize::from(col).min(self.cols.saturating_sub(1));
+        let display_offset = self.term.grid().display_offset() as i32;
+        Point::new(Line(row as i32 - display_offset), Column(col))
+    }
+
+    fn sync_selection_after_change(&mut self) {
+        if self.term.selection.is_none() {
+            self.selection_active = false;
+            self.selection_anchor_is_start = true;
+        } else if self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.to_range(&self.term))
+            .is_none()
+        {
+            self.clear_selection();
+        }
+    }
+
+    pub fn begin_selection(&mut self, row: u16, col: u16) {
+        let point = self.viewport_point(row, col);
+        let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
+        selection.update(point, Side::Right);
+        self.term.selection = Some(selection);
+        self.selection_active = false;
+        self.selection_anchor_is_start = true;
+    }
+
+    pub fn extend_selection(&mut self, row: u16, col: u16) {
+        let point = self.viewport_point(row, col);
+        let Some(range) = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.to_range(&self.term))
+        else {
+            self.clear_selection();
+            return;
+        };
+        let anchor = if self.selection_active && !self.selection_anchor_is_start {
+            range.end
+        } else {
+            range.start
+        };
+        if point == anchor {
+            let mut selection = Selection::new(SelectionType::Simple, anchor, Side::Left);
+            selection.update(anchor, Side::Right);
+            self.term.selection = Some(selection);
+            self.selection_active = false;
+            self.selection_anchor_is_start = true;
+        } else {
+            let (start, end, anchor_is_start) = if anchor < point {
+                (anchor, point, true)
+            } else {
+                (point, anchor, false)
+            };
+            let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+            selection.update(end, Side::Right);
+            self.term.selection = Some(selection);
+            self.selection_active = true;
+            self.selection_anchor_is_start = anchor_is_start;
+        }
+    }
+
+    pub fn finish_selection(&mut self) -> bool {
+        if !self.selection_active || self.term.selection.is_none() {
+            self.clear_selection();
+            return false;
+        }
+        let active = self
+            .term
+            .selection_to_string()
+            .is_some_and(|text| !text.is_empty());
+        if !active {
+            self.clear_selection();
+        }
+        active
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+        self.selection_active = false;
+        self.selection_anchor_is_start = true;
+    }
+
+    pub fn has_selection_state(&self) -> bool {
+        self.term.selection.is_some()
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        if !self.selection_active || self.term.selection.is_none() {
+            return None;
+        }
+        self.term
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
     }
 
     pub fn modes(&self) -> InputModes {
@@ -321,6 +429,14 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> ScreenSnapshot {
+        let selection_range = if self.selection_active {
+            self.term
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.to_range(&self.term))
+        } else {
+            None
+        };
         let grid = self.term.grid();
         let cols = self.cols;
         let rows = self.rows;
@@ -329,7 +445,7 @@ impl Engine {
         let mut lines = Vec::with_capacity(rows);
         for r in 0..rows {
             let line = Line(r as i32 - display_offset as i32);
-            lines.push(capture_row(&grid[line], cols));
+            lines.push(capture_row(&grid[line], cols, line, selection_range));
         }
         let cursor = (display_offset == 0 && mode.contains(TermMode::SHOW_CURSOR)).then(|| {
             let point = grid.cursor.point;
@@ -347,10 +463,22 @@ impl Engine {
     }
 }
 
-fn capture_row(row: &alacritty_terminal::grid::Row<AlacrittyCell>, cols: usize) -> Vec<Cell> {
+fn capture_row(
+    row: &alacritty_terminal::grid::Row<AlacrittyCell>,
+    cols: usize,
+    line: Line,
+    selection: Option<SelectionRange>,
+) -> Vec<Cell> {
     let mut cells = Vec::with_capacity(cols);
     for col in 0..cols {
         let cell = &row[Column(col)];
+        let selected = selection.is_some_and(|range| {
+            let point = Point::new(line, Column(col));
+            range.contains(point)
+                || (cell.flags.contains(Flags::WIDE_CHAR)
+                    && col + 1 < cols
+                    && range.contains(Point::new(line, Column(col + 1))))
+        });
         let spacer = cell
             .flags
             .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
@@ -388,6 +516,7 @@ fn capture_row(row: &alacritty_terminal::grid::Row<AlacrittyCell>, cols: usize) 
             modifiers,
             wide: cell.flags.contains(Flags::WIDE_CHAR),
             wide_cont: spacer,
+            selected,
         });
     }
     cells

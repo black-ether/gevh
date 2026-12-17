@@ -109,6 +109,10 @@ impl App {
             .selection
             .as_ref()
             .is_some_and(|selection| selection.area.kind == pane::Kind::Shell(shell_id))
+            || self
+                .terminal_selection
+                .as_ref()
+                .is_some_and(|selection| selection.shell == shell_id)
         {
             self.clear_text_selection();
         }
@@ -165,7 +169,11 @@ impl App {
         }
         if self.selection.as_ref().is_some_and(|selection| {
             selection.area.pane == pane && selection.area.kind == pane::Kind::Shell(shell_id)
-        }) {
+        }) || self
+            .terminal_selection
+            .as_ref()
+            .is_some_and(|selection| selection.pane == pane && selection.shell == shell_id)
+        {
             self.clear_text_selection();
         }
         if self

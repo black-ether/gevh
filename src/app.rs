@@ -397,6 +397,7 @@ pub struct App {
     shell_scroll_drag: Option<(crate::bsp::PaneId, ShellId, u16)>,
     pub hits: HitRects,
     pub(crate) selection: Option<crate::selection::Selection>,
+    pub(crate) terminal_selection: Option<crate::selection::TerminalSelection>,
     copy_selection: bool,
     pub quit: bool,
     pub confirm_quit: bool,
@@ -787,6 +788,7 @@ impl App {
             shell_scroll_drag: None,
             hits: HitRects::default(),
             selection: None,
+            terminal_selection: None,
             copy_selection: false,
             quit: false,
             confirm_quit: false,
@@ -1693,6 +1695,9 @@ impl App {
         for tab in self.ws.shells.values_mut() {
             changed |= tab.pump();
         }
+        if changed {
+            self.sync_terminal_selection_state();
+        }
         changed
     }
 
@@ -1759,17 +1764,87 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn clear_terminal_selection(&mut self) {
+        if let Some(selection) = self.terminal_selection.take() {
+            if let Some(tab) = self.ws.shells.get_mut(&selection.shell) {
+                tab.clear_selection();
+            }
+            if self.selection.is_none() {
+                self.copy_selection = false;
+            }
+        }
+    }
+
+    pub fn clear_rendered_selection(&mut self) {
+        if self.selection.take().is_some() && self.terminal_selection.is_none() {
+            self.copy_selection = false;
+        }
+    }
+
     pub fn clear_text_selection(&mut self) {
+        self.clear_terminal_selection();
         self.selection = None;
         self.copy_selection = false;
     }
 
+    fn sync_terminal_selection_state(&mut self) {
+        let Some(selection) = self.terminal_selection.as_ref() else {
+            return;
+        };
+        let valid = self.kind_in(selection.pane) == pane::Kind::Shell(selection.shell)
+            && self
+                .ws
+                .shells
+                .get(&selection.shell)
+                .is_some_and(crate::pty::PtyTab::has_selection_state);
+        if !valid {
+            self.clear_terminal_selection();
+        }
+    }
+
+    pub(crate) fn sync_terminal_selection(&mut self, hits: &HitRects) {
+        let Some(selection) = self.terminal_selection.as_ref() else {
+            return;
+        };
+        let area = hits
+            .text_areas
+            .iter()
+            .find(|a| a.pane == selection.pane && a.kind == pane::Kind::Shell(selection.shell))
+            .map(|a| a.rect);
+        let valid = area.is_some()
+            && self.kind_in(selection.pane) == pane::Kind::Shell(selection.shell)
+            && self
+                .ws
+                .shells
+                .get(&selection.shell)
+                .is_some_and(crate::pty::PtyTab::has_selection_state);
+        if !valid {
+            self.clear_terminal_selection();
+        } else if let (Some(area), Some(selection)) = (area, self.terminal_selection.as_mut()) {
+            selection.area = area;
+        }
+    }
+
+    fn terminal_selection_text(&self) -> Option<String> {
+        let selection = self.terminal_selection.as_ref()?;
+        self.ws
+            .shells
+            .get(&selection.shell)
+            .and_then(crate::pty::PtyTab::selection_text)
+    }
+
     /// Clipboard I/O follows the next draw so it uses the revalidated visible range.
     pub fn take_selection_copy(&mut self) -> Option<&str> {
-        if std::mem::take(&mut self.copy_selection) {
-            return self.selection.as_ref()?.text();
+        if !std::mem::take(&mut self.copy_selection) {
+            return None;
         }
-        None
+        if let Some(selection) = self.selection.as_ref() {
+            return selection.text();
+        }
+        let text = self.terminal_selection_text()?;
+        let selection = self.terminal_selection.as_mut()?;
+        selection.text = text;
+        Some(selection.text.as_str())
     }
 
     pub(crate) fn bottom_options(&self, field: BottomField) -> &'static [&'static str] {

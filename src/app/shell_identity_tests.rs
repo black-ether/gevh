@@ -451,7 +451,13 @@ fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
     render(&mut terminal, &mut app);
     assert_eq!(app.take_selection_copy(), Some("SELECT"));
     assert!(!app.confirm_quit);
-    assert!(app.selection.as_ref().unwrap().is_active());
+    assert!(
+        app.selection.as_ref().is_some_and(|s| s.is_active())
+            || app
+                .terminal_selection
+                .as_ref()
+                .is_some_and(|selection| !selection.dragging)
+    );
 
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
@@ -468,7 +474,7 @@ fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
         );
     }
     render(&mut terminal, &mut app);
-    assert!(app.selection.is_none());
+    assert!(app.selection.is_none() && app.terminal_selection.is_none());
     assert!(app.take_selection_copy().is_none());
     app.handle_key(ctrl_c, 20);
     assert!(!app.confirm_quit);
@@ -679,4 +685,483 @@ fn closing_a_pane_detaches_its_owned_shell_and_only_unselected_active_shared_she
         );
         assert!(!app.win.tabs.contains_key(&pane));
     }
+}
+
+#[cfg(feature = "alacritty")]
+fn send_mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) {
+    app.handle_mouse(
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        },
+        20,
+    );
+}
+
+#[cfg(feature = "alacritty")]
+fn marker_position(
+    app: &App,
+    shell: ShellId,
+    area: ratatui::layout::Rect,
+    needle: &str,
+) -> (u16, u16) {
+    let snapshot = app.ws.shells[&shell].screen_snapshot();
+    for (row, line) in snapshot.lines.iter().enumerate() {
+        let mut text = String::new();
+        for cell in line {
+            if !cell.wide_cont {
+                text.push_str(&cell.text);
+            }
+        }
+        if let Some(byte) = text.find(needle) {
+            let col = text[..byte].chars().count();
+            return (area.x + col as u16, area.y + row as u16);
+        }
+    }
+    panic!(
+        "marker {needle:?} not found on screen:\n{}",
+        screen(app, shell)
+    );
+}
+
+#[cfg(feature = "alacritty")]
+fn drag_select(app: &mut App, start: (u16, u16), end: (u16, u16), modifiers: KeyModifiers) {
+    send_mouse(
+        app,
+        MouseEventKind::Down(MouseButton::Left),
+        start.0,
+        start.1,
+        modifiers,
+    );
+    send_mouse(
+        app,
+        MouseEventKind::Drag(MouseButton::Left),
+        end.0,
+        end.1,
+        modifiers,
+    );
+    send_mouse(
+        app,
+        MouseEventKind::Up(MouseButton::Left),
+        end.0,
+        end.1,
+        modifiers,
+    );
+}
+
+#[cfg(feature = "alacritty")]
+#[test]
+fn scrollback_selection_handles_wheel_autoscroll_pane_bounds_and_copy() {
+    let mut app = App::new();
+    let origin = app.win.layout.focus();
+    let shell = open_shared_shell(&mut app);
+    let other = app
+        .win
+        .layout
+        .split(origin, crate::bsp::Dir::Horizontal, 0.6)
+        .unwrap();
+    app.set_kind_in(other, Kind::System);
+    app.win.layout.set_focus(other);
+    app.handle_paste("NEIGHBOR");
+    app.win.layout.set_focus(origin);
+    #[cfg(windows)]
+    let command = "for /L %i in (1,1,80) do @echo LINE_%i";
+    #[cfg(not(windows))]
+    let command = "i=1; while [ $i -le 80 ]; do echo LINE_$i; i=$((i+1)); done";
+    run_in(&mut app, origin, shell, command);
+    wait_for(&mut app, shell, "LINE_80");
+    wait_quiet(&mut app, shell);
+
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(130, 34)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let rect = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == origin)
+        .unwrap()
+        .rect;
+
+    // Backward drag from the live bottom over one viewport, then wheel while
+    // still holding the gesture to extend through multiple viewport lengths.
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        rect.x + 8,
+        rect.y + rect.height - 1,
+        KeyModifiers::NONE,
+    );
+    send_mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        rect.x + 4,
+        rect.y,
+        KeyModifiers::NONE,
+    );
+    let wheel_steps = (rect.height / 3 + 4) as usize;
+    for _ in 0..wheel_steps {
+        send_mouse(
+            &mut app,
+            MouseEventKind::ScrollUp,
+            rect.x + 4,
+            rect.y,
+            KeyModifiers::NONE,
+        );
+    }
+    let snapshot = app.ws.shells[&shell].screen_snapshot();
+    assert!(
+        snapshot.scrollback > rect.height,
+        "wheel selection did not extend through several viewports: {}",
+        snapshot.scrollback
+    );
+    assert!(!snapshot.lines[0][0].selected);
+    assert!(snapshot.lines[0][4].selected);
+    assert!(app
+        .terminal_selection
+        .as_ref()
+        .is_some_and(|selection| selection.dragging));
+
+    send_mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        rect.x + 4,
+        rect.y,
+        KeyModifiers::NONE,
+    );
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let copied = app
+        .take_selection_copy()
+        .expect("completed scrollback selection copies")
+        .to_owned();
+    assert!(copied.lines().count() > usize::from(rect.height));
+    assert!(
+        copied.lines().filter(|line| line.contains("LINE_")).count() > 20,
+        "selection missed scrollback content: {copied:?}"
+    );
+
+    // Scrolling after completion keeps the selection and its text.
+    for _ in 0..(wheel_steps + 4) {
+        send_mouse(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            rect.x + 1,
+            rect.y + 1,
+            KeyModifiers::NONE,
+        );
+    }
+    assert_eq!(app.ws.shells[&shell].screen_snapshot().scrollback, 0);
+    assert!(app.terminal_selection.is_some());
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let bottom = rect.y + rect.height - 1;
+    let snapshot = app.ws.shells[&shell].screen_snapshot();
+    assert!(snapshot.lines[rect.height as usize - 1][0].selected);
+    assert!(!snapshot.lines[rect.height as usize - 1][10].selected);
+    assert!(terminal.backend().buffer()[(rect.x, bottom)]
+        .modifier
+        .contains(ratatui::style::Modifier::REVERSED));
+    assert!(!terminal.backend().buffer()[(rect.x + 10, bottom)]
+        .modifier
+        .contains(ratatui::style::Modifier::REVERSED));
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 20);
+    assert!(!app.confirm_quit);
+    assert_eq!(
+        app.take_selection_copy(),
+        Some(copied.as_str()),
+        "Ctrl+C copies the preserved selection instead of interrupting"
+    );
+
+    // Dragging into an adjacent pane stays clamped to the originating terminal.
+    let neighbor = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == other)
+        .unwrap()
+        .rect;
+    drag_select(
+        &mut app,
+        (rect.x + 1, rect.y + 1),
+        (neighbor.x + 2, neighbor.y + 2),
+        KeyModifiers::NONE,
+    );
+    let isolated = app.take_selection_copy().map(str::to_owned);
+    assert!(isolated.is_some());
+    assert!(!isolated.unwrap().contains("NEIGHBOR"));
+    let selection = app.terminal_selection.as_ref().unwrap();
+    assert_eq!(selection.pane, origin);
+    assert_eq!(selection.shell, shell);
+
+    // Dragging above the content boundary auto-scrolls the terminal.
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        rect.x + 1,
+        rect.y + 2,
+        KeyModifiers::NONE,
+    );
+    send_mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        rect.x + 1,
+        rect.y.saturating_sub(1),
+        KeyModifiers::NONE,
+    );
+    assert!(app.ws.shells[&shell].screen_snapshot().scrollback > 0);
+    assert!(app
+        .terminal_selection
+        .as_ref()
+        .is_some_and(|selection| selection.dragging));
+    send_mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        rect.x + 1,
+        rect.y.saturating_sub(1),
+        KeyModifiers::NONE,
+    );
+    assert!(app
+        .terminal_selection
+        .as_ref()
+        .is_some_and(|selection| !selection.dragging));
+}
+
+#[cfg(feature = "alacritty")]
+fn quiet_terminal(app: &mut App, pane: crate::bsp::PaneId) -> ShellId {
+    #[cfg(windows)]
+    let shell_path = std::path::PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    #[cfg(not(windows))]
+    let shell_path = std::path::PathBuf::from("/bin/sh");
+    let mut command = portable_pty::CommandBuilder::new(&shell_path);
+    #[cfg(windows)]
+    command.args(["/c", "pause >nul"]);
+    #[cfg(not(windows))]
+    command.args(["-c", "sleep 30"]);
+    let mut tab = crate::pty::PtyTab::spawn_command(80, 24, &shell_path, command).unwrap();
+    let mut stream = Vec::new();
+    for n in 1..=12 {
+        stream.extend_from_slice(format!("LIFE_LINE_{n:02}\r\n").as_bytes());
+    }
+    tab.feed(&stream);
+    let shell = app.insert_shell(tab, pane);
+    app.set_kind_in(pane, Kind::Shell(shell));
+    shell
+}
+
+#[cfg(feature = "alacritty")]
+#[test]
+fn scrollback_selection_lifecycle_resize_alternate_screen_and_detach() {
+    let mut app = App::new();
+    let origin = app.win.layout.focus();
+    let shell = quiet_terminal(&mut app, origin);
+    let marker = "LIFE_LINE_05";
+
+    let render = |app: &mut App, width, height| {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal
+    };
+    let mut terminal = render(&mut app, 120, 32);
+    let rect = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == origin)
+        .unwrap()
+        .rect;
+    let (x, y) = marker_position(&app, shell, rect, marker);
+    drag_select(
+        &mut app,
+        (x, y),
+        (x + marker.len() as u16 - 1, y),
+        KeyModifiers::NONE,
+    );
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.take_selection_copy(), Some(marker));
+    let base = app.ws.shells[&shell]
+        .selection_text()
+        .expect("terminal selection text");
+    assert_eq!(base, marker);
+
+    // Height-only resize preserves selection through the emulator.
+    let _ = render(&mut app, 120, 38);
+    assert!(app.terminal_selection.is_some());
+    assert_eq!(
+        app.ws.shells[&shell].selection_text().as_deref(),
+        Some(base.as_str())
+    );
+
+    // Width change clears both emulator and presentation selection.
+    terminal = render(&mut app, 100, 38);
+    assert!(app.terminal_selection.is_none());
+    assert!(app.ws.shells[&shell].selection_text().is_none());
+
+    // Reselect, then alternate-screen transition clears safely.
+    let rect = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == origin)
+        .unwrap()
+        .rect;
+    let (x, y) = marker_position(&app, shell, rect, marker);
+    drag_select(
+        &mut app,
+        (x, y),
+        (x + marker.len() as u16 - 1, y),
+        KeyModifiers::NONE,
+    );
+    assert!(app.terminal_selection.is_some());
+    app.ws
+        .shells
+        .get_mut(&shell)
+        .unwrap()
+        .feed(b"\x1b[?1049hALT");
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    assert!(app.terminal_selection.is_none());
+    assert!(app.ws.shells[&shell].selection_text().is_none());
+    app.ws.shells.get_mut(&shell).unwrap().feed(b"\x1b[?1049l");
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    assert!(app.terminal_selection.is_none());
+
+    // Tab change clears; detachment clears; attachment starts clean.
+    let rect = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == origin)
+        .unwrap()
+        .rect;
+    let (x, y) = marker_position(&app, shell, rect, marker);
+    drag_select(
+        &mut app,
+        (x, y),
+        (x + marker.len() as u16 - 1, y),
+        KeyModifiers::NONE,
+    );
+    assert!(app.terminal_selection.is_some());
+    app.set_kind_in(origin, Kind::Detail);
+    assert!(app.terminal_selection.is_none());
+    assert!(app.ws.shells[&shell].selection_text().is_none());
+    app.set_kind_in(origin, Kind::Shell(shell));
+    terminal = render(&mut app, 100, 38);
+    let rect = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == origin)
+        .unwrap()
+        .rect;
+    let (x, y) = marker_position(&app, shell, rect, marker);
+    drag_select(
+        &mut app,
+        (x, y),
+        (x + marker.len() as u16 - 1, y),
+        KeyModifiers::NONE,
+    );
+    assert!(app.detach_active_terminal(origin));
+    assert!(app.terminal_selection.is_none());
+    assert!(app.ws.shells[&shell].selection_text().is_none());
+    app.win.layout.set_focus(origin);
+    assert!(app.attach_terminal(shell));
+    assert!(app.terminal_selection.is_none());
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let rect = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == origin)
+        .unwrap()
+        .rect;
+    let (x, y) = marker_position(&app, shell, rect, marker);
+    drag_select(
+        &mut app,
+        (x, y),
+        (x + marker.len() as u16 - 1, y),
+        KeyModifiers::NONE,
+    );
+    assert!(app.terminal_selection.is_some());
+    app.terminate_terminal(shell);
+    assert!(app.terminal_selection.is_none());
+}
+
+#[cfg(feature = "alacritty")]
+#[test]
+fn child_mouse_tracking_and_shift_override_keep_host_selection_priority() {
+    let mut app = App::new();
+    let origin = app.win.layout.focus();
+    let shell = open_shared_shell(&mut app);
+    #[cfg(windows)]
+    {
+        run_in(&mut app, origin, shell, "set m=OK");
+        run_in(&mut app, origin, shell, "echo TRACK_%m%_123");
+    }
+    #[cfg(not(windows))]
+    run_in(
+        &mut app,
+        origin,
+        shell,
+        "m=OK; printf 'TRACK_%s_123\\n' \"$m\"",
+    );
+    wait_for(&mut app, shell, "TRACK_OK_123");
+    wait_quiet(&mut app, shell);
+    app.ws
+        .shells
+        .get_mut(&shell)
+        .unwrap()
+        .feed(b"\x1b[?1002h\x1b[?1006h");
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let rect = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|a| a.pane == origin)
+        .unwrap()
+        .rect;
+    let (x, y) = marker_position(&app, shell, rect, "TRACK_OK_123");
+    let end = x + "TRACK_OK_123".len() as u16 - 1;
+
+    // Shift-drag overrides child mouse tracking and selects host text.
+    drag_select(&mut app, (x, y), (end, y), KeyModifiers::SHIFT);
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    assert!(app.terminal_selection.is_some());
+    assert!(app.child_drag.is_none());
+    assert_eq!(app.take_selection_copy(), Some("TRACK_OK_123"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 20);
+    assert!(!app.confirm_quit);
+    assert_eq!(app.take_selection_copy(), Some("TRACK_OK_123"));
+
+    // A plain press clears the host selection and is reported to the child;
+    // drag/release continue the child gesture instead of starting host selection.
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        x,
+        y,
+        KeyModifiers::NONE,
+    );
+    assert!(app.terminal_selection.is_none());
+    assert!(app.child_drag.is_some());
+    send_mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        end,
+        y,
+        KeyModifiers::NONE,
+    );
+    send_mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        end,
+        y,
+        KeyModifiers::NONE,
+    );
+    assert!(app.child_drag.is_none());
+    assert!(app.terminal_selection.is_none());
+
+    // Ctrl+C with no valid selection still falls through to terminal input.
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 20);
+    assert!(!app.confirm_quit);
+    assert!(app.take_selection_copy().is_none());
 }

@@ -78,18 +78,21 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, viewport_h: u16) {
-        let had_selection = self
+        let rendered_active = self
             .selection
             .as_ref()
             .is_some_and(crate::selection::Selection::is_active);
+        let terminal_active = self.terminal_selection_text().is_some();
+        let had_selection = rendered_active || terminal_active;
         let copy_chord = key.modifiers == KeyModifiers::CONTROL
             || (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
                 && !self.shortcuts.is_bound(key));
-        if had_selection
-            && matches!(key.code, KeyCode::Char('c' | 'C'))
-            && copy_chord
-            && self.selection.as_ref().and_then(|s| s.text()).is_some()
-        {
+        let has_text = if rendered_active {
+            self.selection.as_ref().and_then(|s| s.text()).is_some()
+        } else {
+            terminal_active
+        };
+        if had_selection && matches!(key.code, KeyCode::Char('c' | 'C')) && copy_chord && has_text {
             self.copy_selection = true;
             return;
         }

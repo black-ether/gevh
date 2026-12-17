@@ -96,8 +96,8 @@ impl PtyTab {
     }
     pub(crate) fn history_wheel(&mut self, event: Mouse) {
         match event {
-            Mouse::ScrollUp => self.scroll(3),
-            Mouse::ScrollDown => self.scroll(-3),
+            Mouse::ScrollUp => self.scroll_history(3),
+            Mouse::ScrollDown => self.scroll_history(-3),
             _ => {}
         }
     }

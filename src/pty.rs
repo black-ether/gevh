@@ -279,15 +279,65 @@ impl PtyTab {
         }
     }
 
-    fn scroll(&mut self, rows: isize) {
+    pub(crate) fn scroll_history(&mut self, rows: isize) {
         if let Ok(mut emulator) = self.emulator.lock() {
             emulator.scroll(rows);
         }
     }
 
+    pub(crate) const fn supports_scrollback_selection(&self) -> bool {
+        Emulator::supports_scrollback_selection()
+    }
+
+    pub(crate) fn begin_selection(&mut self, row: u16, col: u16) {
+        if let Ok(mut emulator) = self.emulator.lock() {
+            emulator.begin_selection(row, col);
+        }
+    }
+
+    pub(crate) fn extend_selection(&mut self, row: u16, col: u16) {
+        if let Ok(mut emulator) = self.emulator.lock() {
+            emulator.extend_selection(row, col);
+        }
+    }
+
+    pub(crate) fn finish_selection(&mut self) -> bool {
+        self.emulator
+            .lock()
+            .map(|mut emulator| emulator.finish_selection())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        if let Ok(mut emulator) = self.emulator.lock() {
+            emulator.clear_selection();
+        }
+    }
+
+    pub(crate) fn has_selection_state(&self) -> bool {
+        self.emulator
+            .lock()
+            .map(|emulator| emulator.has_selection_state())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn selection_text(&self) -> Option<String> {
+        self.emulator
+            .lock()
+            .ok()
+            .and_then(|emulator| emulator.selection_text())
+    }
+
     pub fn scroll_to(&mut self, offset: u16) {
         if let Ok(mut emulator) = self.emulator.lock() {
             emulator.scroll_to(offset);
+        }
+    }
+
+    #[cfg(all(test, feature = "alacritty"))]
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        if let Ok(mut emulator) = self.emulator.lock() {
+            emulator.feed(bytes);
         }
     }
 
