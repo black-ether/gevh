@@ -557,12 +557,13 @@ impl App {
             None => (Size::default(), Size::default()),
         };
         format!(
-            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\n",
+            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
             self.show_repository_bar, self.theme.label(), self.brick_weight.label(),
             colors.background.label(), colors.input.label(), colors.output.label(),
             colors.request.label(), colors.answer.label(), colors.selection.label(),
             execution.label(), context.label(), colors.profile, colors.thresholds.0,
+            self.monitor_gev, self.monitor_codex,
         )
     }
 
@@ -616,6 +617,14 @@ impl App {
                 }
                 "repository" => {
                     self.show_repository_bar = value.parse().unwrap_or(self.show_repository_bar);
+                    continue;
+                }
+                "monitor_gev" => {
+                    self.monitor_gev = value.parse().unwrap_or(self.monitor_gev);
+                    continue;
+                }
+                "monitor_codex" => {
+                    self.monitor_codex = value.parse().unwrap_or(self.monitor_codex);
                     continue;
                 }
                 "theme" => {

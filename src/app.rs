@@ -325,22 +325,24 @@ impl PromptInput {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsPage {
     #[default]
     Shortcuts,
     Display,
     Theme,
     Session,
+    Monitoring,
 }
 
 impl SettingsPage {
     fn adjacent(self, reverse: bool) -> Self {
-        const PAGES: [SettingsPage; 4] = [
+        const PAGES: [SettingsPage; 5] = [
             SettingsPage::Shortcuts,
             SettingsPage::Display,
             SettingsPage::Theme,
             SettingsPage::Session,
+            SettingsPage::Monitoring,
         ];
         PAGES[(self as usize + if reverse { PAGES.len() - 1 } else { 1 }) % PAGES.len()]
     }
@@ -371,6 +373,12 @@ pub struct App {
     pub show_bottom_bar: bool,
     pub show_repository_bar: bool,
     pub show_shortcut_hints: bool,
+    /// Persistent automatic-discovery preferences per harness.
+    pub monitor_gev: bool,
+    pub monitor_codex: bool,
+    /// `--watch-codex` forces Codex monitoring for this run without changing
+    /// the saved preference or writing it back.
+    codex_startup_override: bool,
     pub shortcuts: crate::shortcuts::Shortcuts,
     pub system_metrics: crate::metrics::Metrics,
     /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
@@ -804,6 +812,9 @@ impl App {
             show_repository_bar: true,
             show_timeline: true,
             show_shortcut_hints: true,
+            monitor_gev: true,
+            monitor_codex: true,
+            codex_startup_override: false,
             shortcuts: crate::shortcuts::Shortcuts::new(),
             last_tick: Instant::now(),
             system_metrics: crate::metrics::Metrics::default(),
@@ -960,6 +971,53 @@ impl App {
     /// catalog without starting automatic live discovery.
     pub fn configure_codex_recordings(&mut self, root: std::path::PathBuf) {
         self.ws.configure_codex_recordings(root);
+    }
+
+    /// Configure the Codex recordings root at startup. `startup_override` is
+    /// the explicit `--watch-codex` flag: it forces monitoring for this run
+    /// without modifying the saved preference.
+    pub fn configure_codex_startup(&mut self, root: std::path::PathBuf, startup_override: bool) {
+        self.codex_startup_override = startup_override;
+        if self.codex_monitoring_enabled() {
+            self.ws.watch_codex(root);
+        } else {
+            self.ws.configure_codex_recordings(root);
+        }
+    }
+
+    pub(crate) fn gev_monitoring_enabled(&self) -> bool {
+        self.monitor_gev
+    }
+
+    pub(crate) fn codex_monitoring_enabled(&self) -> bool {
+        self.monitor_codex || self.codex_startup_override
+    }
+
+    /// Apply the gev automatic-discovery preference. Existing readers and
+    /// retained sessions are untouched; only new automatic scans are gated.
+    pub(crate) fn set_gev_monitoring(&mut self, enabled: bool) {
+        self.monitor_gev = enabled;
+    }
+
+    /// Apply the Codex monitoring preference immediately: disabling drops the
+    /// watcher (existing readers stay alive) and enabling starts a fresh
+    /// watcher, which baselines current recordings on its first scan.
+    pub(crate) fn set_codex_monitoring(&mut self, enabled: bool) {
+        self.monitor_codex = enabled;
+        self.codex_startup_override = false;
+        if enabled {
+            if let Some(root) = self
+                .ws
+                .codex_catalog_root()
+                .map(std::path::Path::to_path_buf)
+            {
+                if !self.ws.has_codex_watch() {
+                    self.ws.watch_codex(root);
+                }
+            }
+        } else {
+            self.ws.stop_codex_watch();
+        }
     }
 
     /// Restrict the on-demand gev catalog to explicit trusted roots.

@@ -67,6 +67,12 @@ impl App {
                 };
             }
             (Session, KeyCode::Char('2')) => self.brick_weight = self.brick_weight.next(),
+            (Monitoring, KeyCode::Char('1')) => {
+                self.set_gev_monitoring(!self.monitor_gev);
+            }
+            (Monitoring, KeyCode::Char('2')) => {
+                self.set_codex_monitoring(!self.codex_monitoring_enabled());
+            }
             _ => {}
         }
     }

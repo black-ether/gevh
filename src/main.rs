@@ -125,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --watch-codex              monitor Codex rollouts (CODEX_HOME or ~/.codex/sessions)\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
              Headless render bench: cargo run --release --bin bench"
         );
@@ -197,14 +197,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Saved terminal tabs are fresh shells; the layout itself never starts processes.
         app.open_restored_terminals();
     }
-    if options.watch_codex {
-        let root = gevh::codex_sessions_dir().ok_or(
-            "cannot resolve the Codex sessions directory; set CODEX_HOME or a home directory",
-        )?;
-        app.watch_codex(root);
-    } else if let Some(root) = gevh::codex_sessions_dir() {
-        // Recording browser works on demand without enabling automatic monitoring.
-        app.configure_codex_recordings(root);
+    if let Some(root) = gevh::codex_sessions_dir() {
+        app.configure_codex_startup(root, options.watch_codex);
+    } else if options.watch_codex {
+        return Err(
+            "cannot resolve the Codex sessions directory; set CODEX_HOME or a home directory"
+                .into(),
+        );
     }
 
     if let Some(path) = options.gev {
@@ -368,6 +367,45 @@ fn wheel_bursts_preserve_coordinates_order_and_frame_boundaries() {
     );
     assert_eq!(count, WHEEL_BATCH);
     assert_eq!(queue.len(), 1);
+}
+
+#[test]
+fn watch_codex_flag_overrides_saved_preference_without_rewriting_it() {
+    let root = std::env::temp_dir().join(format!(
+        "gevh-watch-flag-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut app = gevh::App::new();
+    app.restore_appearance("monitor_codex=false\n");
+    assert!(!app.monitor_codex);
+    app.configure_codex_startup(root.clone(), true);
+    assert!(
+        !app.monitor_codex,
+        "--watch-codex does not change the saved preference"
+    );
+    assert!(app
+        .appearance_preferences()
+        .contains("monitor_codex=false\n"));
+    assert_eq!(app.next_wakeup(), Some(Duration::from_millis(250)));
+
+    let mut disabled = gevh::App::new();
+    disabled.restore_appearance("monitor_codex=false\n");
+    disabled.configure_codex_startup(root.clone(), false);
+    assert!(
+        disabled.next_wakeup().is_none(),
+        "disabled startup starts no watcher"
+    );
+
+    let mut default = gevh::App::new();
+    default.configure_codex_startup(root.clone(), false);
+    assert!(default.monitor_codex);
+    assert_eq!(default.next_wakeup(), Some(Duration::from_millis(250)));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn run<B: ratatui::backend::Backend + io::Write>(

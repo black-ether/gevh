@@ -660,6 +660,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         SettingsPage::Display => 9,
         SettingsPage::Theme => 8,
         SettingsPage::Session => 15,
+        SettingsPage::Monitoring => 8,
     });
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
@@ -772,6 +773,20 @@ fn draw_settings(frame: &mut Frame, app: &App) {
             .collect();
             (" Settings / Session ".into(), lines)
         }
+        SettingsPage::Monitoring => {
+            let lines = [
+                ("1 gev monitoring", app.gev_monitoring_enabled()),
+                ("2 Codex monitoring", app.codex_monitoring_enabled()),
+            ]
+            .into_iter()
+            .map(|(label, enabled)| {
+                let state = if enabled { "Enabled" } else { "Disabled" };
+                Line::from(format!(" {label:<22} {state}"))
+            })
+            .chain(settings_navigation())
+            .collect();
+            (" Settings / Monitoring ".into(), lines)
+        }
     };
     frame.render_widget(Clear, area);
     frame.render_widget(
@@ -829,7 +844,7 @@ fn shortcut_settings<'a>(app: &'a App, height: u16, palette: &Palette) -> (Strin
     }));
     lines.push(Line::from(
         if !editor.searching && !editor.capturing && editor.message.is_empty() {
-            " Tab Display · Shift+Tab Session"
+            " Tab/Shift+Tab switch pages"
         } else {
             editor.message
         },
@@ -4072,7 +4087,10 @@ mod tests {
         app.view_mut().sel = Some(0);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
-        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);
+        // Settings pages are Shortcuts, Display, Theme, Session, Monitoring.
+        for _ in 0..2 {
+            app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);
+        }
         for _ in 0..7 {
             app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), 24);
         }

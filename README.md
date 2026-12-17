@@ -18,7 +18,7 @@ Humans navigate these resources visually. Future native gev integration will all
 
 The objective is to make agent work observable, navigable and accessible without requiring every piece of information to occupy the model's context.
 
-Implemented today: terminal panes with detach and attach, concurrent live monitoring of recorded `gev` sessions and Codex rollouts (`--watch-codex`), the harness-aware Discover catalog, Execution and Context walls, Detail inspection, recorded playback with seeking, and the local `gevh::session` library with `inspect` and `bench` binaries. Planned: native `gev` integration that exposes sessions, terminals and execution records to agents, and further harnesses beyond the current `gev` and Codex adapters.
+Implemented today: terminal panes with detach and attach, concurrent live monitoring of recorded `gev` sessions and Codex rollouts (both enabled by default and configurable in Settings → Monitoring), the harness-aware Discover catalog, Execution and Context walls, Detail inspection, recorded playback with seeking, and the local `gevh::session` library with `inspect` and `bench` binaries. Planned: native `gev` integration that exposes sessions, terminals and execution records to agents, and further harnesses beyond the current `gev` and Codex adapters.
 
 ## Build and run
 
@@ -29,7 +29,7 @@ cargo build --release
 cargo run --release                 # synthetic demo; submit a request to start
 cargo run --release -- --stress     # 5,000-brick stress demo
 cargo run --release -- --gev FILE   # managed gev editor pane for FILE
-cargo run --release -- --watch-codex # also monitor new and growing Codex rollouts
+cargo run --release -- --watch-codex # force Codex monitoring for this run
 cargo run --release -- --session codex tests/fixtures/codex.jsonl
 cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl
 cargo run --release -- --help       # usage, no terminal needed
@@ -48,9 +48,9 @@ cargo run --release --bin inspect -- gev <events.jsonl> [round]  # read-only JSO
 
 Start `gevh`, open a shell with `Ctrl-R` (or split with `Alt-L` / `Alt-J`) and run `gev open Cargo.toml` from the repository. Press `a` in the editor to start logging; no request is needed. The Session shows **Monitoring**, and the recording attaches to the shell's private logging directory. Recordings may contain prompts, files and answers and remain on disk. An existing `GEV_AI_LOG_DIR` or `ai.toml` logging destination disables automatic attachment. See [session discovery, history and recording import](docs/SESSION-IMPORT.md#ordinary-terminal-panes).
 
-Every live recording is monitored concurrently with its own reader, whether it comes from a gev terminal or a Codex rollout. Records stay inspectable after completion or disconnection. In a Session tab's menu, `s` lists active sessions and `h` opens **Discover**, the harness-aware catalog of retained workspace sessions and on-disk recordings with Codex and gev tabs; its catalog loads on demand. Enter inspects, Ctrl+F follows live, `x` removes a retained record and Ctrl+R refreshes. Each new live session gets a Session tab labelled with its harness and session id (for example `gev1`); automatic tabs close when their session ends, while manually opened or rebound views stay. When the last automatic Session tab has nowhere to fall back to, it shows an empty **No active sessions** view, which the next live session adopts.
+Every live recording is monitored concurrently with its own reader, whether it comes from a gev terminal or a Codex rollout. Records stay inspectable after completion or disconnection. In a Session tab's menu, `s` lists active sessions and `h` opens **Discover**, the harness-aware catalog of retained workspace sessions and on-disk recordings with Codex and gev tabs; the selected harness catalog refreshes when Discover opens, other tabs load on demand, entries are cached only while the popup is open, and reopening or Ctrl+R reloads recordings and Codex index titles. Enter inspects, Ctrl+F follows live, `x` removes a retained record and Ctrl+R refreshes. Each new live session gets a Session tab labelled with its harness and session id (for example `gev1`); automatic tabs close when their session ends, while manually opened or rebound views stay. When the last automatic Session tab has nowhere to fall back to, it shows an empty **No active sessions** view, which the next live session adopts.
 
-`--watch-codex` additionally monitors Codex rollouts under `CODEX_HOME/sessions` (default `~/.codex/sessions`) without terminal association: existing recordings are baselined as history, and new or growing recordings are followed as they append. Recorded working directory and session-start branch and commit come from the rollout itself; the conversation title comes from Codex's `session_index.jsonl` and is kept distinct from recorded metadata. See [session discovery, history and recording import](docs/SESSION-IMPORT.md#live-codex-monitoring).
+Codex rollouts under `CODEX_HOME/sessions` (default `~/.codex/sessions`) are monitored automatically by default without terminal association; existing recordings are baselined as history, and new or growing recordings are followed as they append. Disable automatic gev or Codex discovery on the Settings **Monitoring** page; existing readers, retained sessions, terminals and explicit Discover following stay available. `--watch-codex` forces Codex monitoring for one run without changing the saved preference. Recorded working directory and session-start branch and commit come from the rollout itself; the conversation title comes from Codex's `session_index.jsonl` and is kept distinct from recorded metadata. See [session discovery, history and recording import](docs/SESSION-IMPORT.md#live-codex-monitoring).
 
 `--gev FILE` opens a managed pane running `gev open FILE` with its own private logging directory. The installed gev-editor extension must inherit its environment. Press `a` in the editor to start logging. Logs may include document text and prompts. Each launch has its own waiting record, terminal association and lifecycle. See [managed gev](docs/SESSION-IMPORT.md#managed-gev).
 
@@ -109,6 +109,7 @@ Defaults shown on screen and editable in Settings:
 - **Display**: top bar, bottom bar, shortcut hint bar and playback timeline visibility.
 - **Theme**: Slate, Ocean, Forest, Plum.
 - **Session**: input and output context colors, brick text weight, Session background, Request and Answer brick colors, selection highlight, and Execution colors (Rounds or Duration; see [duration profiles](docs/DURATION-PROFILE.md)).
+- **Monitoring**: independent automatic discovery toggles for gev terminals and Codex rollouts, both enabled by default; disabling stops new automatic discovery without affecting existing readers, retained sessions, terminals or explicit Discover following.
 
 Changes apply immediately and are restored on restart. Preferences live in `appearance.conf`, `shortcuts.conf` and `layout.conf` under the platform config directory's `gevh/`. Saved layouts restore the split tree, ratios, focus and each pane's tab strip; terminal tabs reopen as fresh shells, and detached terminals are never persisted. A managed `--gev` launch uses a temporary layout and preserves saved pane arrangements.
 

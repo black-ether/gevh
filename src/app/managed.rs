@@ -60,6 +60,9 @@ impl App {
     }
 
     fn scan(&mut self) -> bool {
+        if !self.monitor_gev {
+            return false;
+        }
         let now = Instant::now();
         if !self.ws.discovery_scan_due(now) {
             return false;

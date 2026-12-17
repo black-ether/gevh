@@ -262,6 +262,58 @@ fn failed_registration_keeps_the_candidate_recoverable_with_a_cooldown() {
 }
 
 #[test]
+fn disabling_gev_monitoring_stops_discovery_and_keeps_readers_and_terminals() {
+    let mut app = App::new();
+    let (shell_a, root_a) = spawn_rooted_shell(&mut app);
+    let path_a = write_recording(&root_a, "a", "sa", "");
+    until(&mut app, |app| session_by_name(app, "sa").is_some());
+    let a = session_by_name(&app, "sa").unwrap();
+
+    app.set_gev_monitoring(false);
+    assert!(!app.monitor_gev);
+    assert!(!app.gev_monitoring_enabled());
+    assert!(!app.appearance_preferences().contains("monitor_gev=true\n"));
+
+    // Existing reader keeps ingesting and the terminal keeps running.
+    append(&path_a, &turn_line("sa", 1));
+    until(&mut app, |app| {
+        app.ws
+            .get(a)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 1)
+    });
+    assert!(app.ws.shells.contains_key(&shell_a));
+    assert!(!app.ws.shells.get_mut(&shell_a).unwrap().exited());
+    assert_eq!(
+        app.ws.get(a).unwrap().live().unwrap().state,
+        Lifecycle::Following
+    );
+
+    // New recordings in existing and new shells are not automatically discovered.
+    let _path_b = write_recording(&root_a, "b", "sb", "");
+    let (_shell_b, root_b) = spawn_rooted_shell(&mut app);
+    let _path_c = write_recording(&root_b, "c", "sc", "");
+    std::thread::sleep(Duration::from_millis(400));
+    for _ in 0..10 {
+        app.tick();
+    }
+    assert!(session_by_name(&app, "sb").is_none());
+    assert!(session_by_name(&app, "sc").is_none());
+    assert_eq!(app.ws.live_reader_count(), 1);
+
+    // Re-enabling discovery registers what appeared while disabled.
+    app.set_gev_monitoring(true);
+    assert!(app.gev_monitoring_enabled());
+    until(&mut app, |app| {
+        session_by_name(app, "sb").is_some() && session_by_name(app, "sc").is_some()
+    });
+    assert!(session_by_name(&app, "sa").is_some());
+    drop(app);
+    let _ = std::fs::remove_dir_all(root_a);
+    let _ = std::fs::remove_dir_all(root_b);
+}
+
+#[test]
 fn session_lifecycle_changes_stay_isolated() {
     let mut app = App::new();
     let (shell_a, root_a) = spawn_rooted_shell(&mut app);

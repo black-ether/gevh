@@ -1254,3 +1254,208 @@ fn codex_recorded_metadata_reaches_summary_presentation_and_index_title() {
     drop(app);
     cleanup(&base);
 }
+
+#[test]
+fn monitoring_preferences_default_enabled_persist_and_apply_from_settings() {
+    let mut app = App::new();
+    assert!(app.monitor_gev);
+    assert!(app.monitor_codex);
+    assert!(app.gev_monitoring_enabled());
+    assert!(app.codex_monitoring_enabled());
+    let prefs = app.appearance_preferences();
+    assert!(prefs.contains("monitor_gev=true\n"), "{prefs}");
+    assert!(prefs.contains("monitor_codex=true\n"), "{prefs}");
+
+    app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
+    assert!(app.settings_open);
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24);
+    assert_eq!(app.settings_page, SettingsPage::Monitoring);
+    let text = buffer_rows(&mut app, 100, 24).join("\n");
+    assert!(text.contains("Settings / Monitoring"), "{text}");
+    assert!(text.contains("1 gev monitoring"), "{text}");
+    assert!(text.contains("2 Codex monitoring"), "{text}");
+    assert!(text.contains("Enabled"), "{text}");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), 24);
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), 24);
+    assert!(!app.monitor_gev);
+    assert!(!app.monitor_codex);
+    assert!(!app.gev_monitoring_enabled());
+    assert!(!app.codex_monitoring_enabled());
+    let prefs = app.appearance_preferences();
+    assert!(prefs.contains("monitor_gev=false\n"), "{prefs}");
+    assert!(prefs.contains("monitor_codex=false\n"), "{prefs}");
+    let text = buffer_rows(&mut app, 100, 24).join("\n");
+    assert!(!text.contains("Enabled"), "{text}");
+    assert!(text.contains("Disabled"), "{text}");
+
+    let mut restored = App::new();
+    restored.restore_appearance(&prefs);
+    assert!(!restored.monitor_gev);
+    assert!(!restored.monitor_codex);
+    assert_eq!(restored.appearance_preferences(), prefs);
+
+    restored.settings_open = true;
+    restored.settings_page = SettingsPage::Shortcuts;
+    restored.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 24);
+    assert_eq!(restored.settings_page, SettingsPage::Display);
+}
+
+#[test]
+fn codex_startup_monitoring_defaults_enabled_and_watch_flag_overrides_without_saving() {
+    let root = temp_root("startup-pref");
+    let history = rollout_path(&root, "2026", "12", "17", "rollout-history.jsonl");
+    std::fs::write(
+        &history,
+        codex_recording("thread-history", Some("session-history")),
+    )
+    .unwrap();
+
+    let mut default_app = App::new();
+    default_app.configure_codex_startup(root.clone(), false);
+    assert!(default_app.monitor_codex);
+    assert!(default_app.codex_monitoring_enabled());
+    assert!(default_app.ws.has_codex_watch());
+
+    // Saved preference disabled: normal startup configures the catalog only.
+    let mut disabled = App::new();
+    disabled.restore_appearance("monitor_codex=false\n");
+    disabled.configure_codex_startup(root.clone(), false);
+    assert!(!disabled.monitor_codex);
+    assert!(!disabled.codex_monitoring_enabled());
+    assert!(!disabled.ws.has_codex_watch());
+    assert_eq!(disabled.ws.codex_catalog_root(), Some(root.as_path()));
+    let fresh = rollout_path(&root, "2026", "12", "18", "rollout-fresh.jsonl");
+    std::fs::write(
+        &fresh,
+        codex_recording("thread-fresh", Some("session-fresh")),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..5 {
+        disabled.tick();
+    }
+    assert_eq!(
+        live_record_ids(&disabled).len(),
+        0,
+        "disabled startup does not monitor"
+    );
+
+    // --watch-codex forces monitoring for this run without rewriting the preference.
+    let mut app = App::new();
+    app.restore_appearance("monitor_codex=false\n");
+    app.configure_codex_startup(root.clone(), true);
+    assert!(!app.monitor_codex, "saved preference is unchanged");
+    assert!(app.codex_monitoring_enabled());
+    assert!(app.ws.has_codex_watch());
+    let prefs = app.appearance_preferences();
+    assert!(prefs.contains("monitor_codex=false\n"), "{prefs}");
+    app.tick();
+    std::thread::sleep(Duration::from_millis(1100));
+    app.tick();
+    assert_eq!(
+        live_record_ids(&app).len(),
+        0,
+        "startup baselines the existing archive"
+    );
+    let later = rollout_path(&root, "2026", "12", "19", "rollout-later.jsonl");
+    std::fs::write(
+        &later,
+        codex_recording("thread-later", Some("session-later")),
+    )
+    .unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-later").is_some_and(|id| following(app, id))
+    });
+    assert!(record_for_thread(&app, "thread-later").is_some());
+    assert!(record_for_thread(&app, "thread-history").is_none());
+    assert!(record_for_thread(&app, "thread-fresh").is_none());
+    drop(default_app);
+    drop(disabled);
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn disabling_codex_monitoring_stops_new_discovery_and_keeps_existing_readers() {
+    let root = temp_root("toggle");
+    let mut app = App::new();
+    app.watch_codex(root.clone());
+    app.tick();
+    let first_thread = "thread-first-toggle";
+    let first = rollout_path(&root, "2026", "12", "17", "rollout-first.jsonl");
+    std::fs::write(&first, codex_recording(first_thread, Some("session-first"))).unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, first_thread).is_some_and(|id| following(app, id))
+    });
+    let first_id = record_for_thread(&app, first_thread).unwrap();
+
+    app.set_codex_monitoring(false);
+    assert!(!app.monitor_codex);
+    assert!(!app.codex_monitoring_enabled());
+    assert!(!app.ws.has_codex_watch());
+    assert_eq!(app.ws.codex_catalog_root(), Some(root.as_path()));
+
+    // Existing reader keeps following appends with monitoring disabled.
+    append(
+        &first,
+        &format!(
+            "{}{}{}{}",
+            task_started("turn-2"),
+            user_message(5, "t2-user", "again"),
+            assistant_message(6, "t2-assistant", "resumed"),
+            task_complete("turn-2"),
+        ),
+    );
+    until(&mut app, |app| {
+        app.ws
+            .get(first_id)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 2)
+    });
+    assert_eq!(
+        app.ws.get(first_id).unwrap().live().unwrap().state,
+        Lifecycle::Following
+    );
+
+    // A new recording created while disabled is not discovered.
+    let second_thread = "thread-second-toggle";
+    let second = rollout_path(&root, "2026", "12", "18", "rollout-second.jsonl");
+    std::fs::write(
+        &second,
+        codex_recording(second_thread, Some("session-second")),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..5 {
+        app.tick();
+    }
+    assert!(record_for_thread(&app, second_thread).is_none());
+    assert_eq!(app.ws.live_reader_count(), 1);
+
+    // Re-enabling starts a fresh watcher that baselines current recordings.
+    app.set_codex_monitoring(true);
+    assert!(app.monitor_codex);
+    assert!(app.codex_monitoring_enabled());
+    assert!(app.ws.has_codex_watch());
+    app.tick();
+    std::thread::sleep(Duration::from_millis(1100));
+    app.tick();
+    assert!(
+        record_for_thread(&app, second_thread).is_none(),
+        "re-enable baselines the archive"
+    );
+    let third_thread = "thread-third-toggle";
+    let third = rollout_path(&root, "2026", "12", "19", "rollout-third.jsonl");
+    std::fs::write(&third, codex_recording(third_thread, Some("session-third"))).unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, third_thread).is_some_and(|id| following(app, id))
+    });
+    assert!(record_for_thread(&app, second_thread).is_none());
+    assert!(
+        app.ws.get(first_id).is_some(),
+        "retained session is unaffected by the toggle"
+    );
+    drop(app);
+    cleanup(&root);
+}

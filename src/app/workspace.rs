@@ -907,6 +907,12 @@ impl Workspace {
         self.codex_watch.is_some()
     }
 
+    /// Stop automatic Codex discovery while keeping the trusted recordings
+    /// root, cached title index and every existing session reader.
+    pub(crate) fn stop_codex_watch(&mut self) {
+        self.codex_watch = None;
+    }
+
     pub(crate) fn codex_scan_due(&self, now: Instant) -> bool {
         self.codex_watch
             .as_ref()

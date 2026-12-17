@@ -1119,3 +1119,225 @@ fn large_catalog_stays_bounded_and_interactive() {
     drop(app);
     cleanup(&base);
 }
+
+#[test]
+fn reopening_discover_refreshes_new_recordings_and_updated_index_titles() {
+    let base = temp_root("reopen-codex");
+    let sessions = base.join("sessions");
+    let uuid_one = "12121212-1111-2222-3333-121212121212";
+    let uuid_two = "23232323-1111-2222-3333-232323232323";
+    let first = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        &format!("rollout-2026-12-17T00-00-00-{uuid_one}.jsonl"),
+    );
+    std::fs::write(&first, recording(uuid_one, Some("session-one"))).unwrap();
+    write_index(
+        &sessions,
+        &[json!({"id": uuid_one, "thread_name": "Original title"})],
+    );
+
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions.clone());
+    open_discover(&mut app);
+    let loads = catalog::catalog_loads();
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].title,
+        SessionTitle::Established("Original title".into())
+    );
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.discover_menu.is_none() && app.tab_menu.is_none());
+    assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
+
+    // A new recording and a renamed index title while Discover is closed.
+    let second = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "18",
+        &format!("rollout-2026-12-18T00-00-00-{uuid_two}.jsonl"),
+    );
+    std::fs::write(&second, recording(uuid_two, Some("session-two"))).unwrap();
+    write_index(
+        &sessions,
+        &[
+            json!({"id": uuid_one, "thread_name": "Renamed title"}),
+            json!({"id": uuid_two, "thread_name": "Second title"}),
+        ],
+    );
+    app.tick();
+    let _ = frame_text(&mut app, 140);
+    app.tick();
+    let _ = frame_text(&mut app, 140);
+    assert_eq!(
+        catalog::catalog_loads(),
+        loads,
+        "closed Discover never scans the catalog"
+    );
+    assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
+    assert_eq!(app.ws.live_reader_count(), 0);
+
+    // Reopening loads a fresh selected-harness catalog.
+    open_discover(&mut app);
+    assert_eq!(catalog::catalog_loads(), loads + 1);
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    assert_eq!(entries.len(), 2, "new recording becomes visible");
+    let old = entries.iter().find(|e| e.native_id == uuid_one).unwrap();
+    assert_eq!(old.title, SessionTitle::Established("Renamed title".into()));
+    assert_eq!(old.title_source, CatalogTitleSource::CodexIndex);
+    let new = entries.iter().find(|e| e.native_id == uuid_two).unwrap();
+    assert_eq!(new.title, SessionTitle::Established("Second title".into()));
+    assert_eq!(new.title_source, CatalogTitleSource::CodexIndex);
+    let frame = frame_text(&mut app, 140);
+    assert!(frame.contains("Renamed title"), "{frame}");
+    assert!(frame.contains("Second title"), "{frame}");
+    assert_eq!(app.ws.session_entries().len(), 1);
+    assert_eq!(app.ws.live_reader_count(), 0);
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn discover_popup_cache_lifetime_refreshes_gev_recordings_only_on_reopen() {
+    let base = temp_root("reopen-gev");
+    let root = base.join("root");
+    gev_recording(
+        &root,
+        "one-aaaa111122223333",
+        &[gev_start(
+            "aaaa111122223333",
+            Some("Gev one"),
+            "2026-12-15T00:00:00.000Z",
+        )],
+    );
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root.clone()]);
+    open_discover(&mut app);
+    // The default Codex tab has no configured root; visiting gev loads it on demand.
+    key(&mut app, KeyCode::Right);
+    let loads = catalog::catalog_loads();
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
+
+    // A new recording while the popup is open stays invisible until it reopens.
+    gev_recording(
+        &root,
+        "two-bbbb111122223333",
+        &[gev_start(
+            "bbbb111122223333",
+            Some("Gev two"),
+            "2026-12-16T00:00:00.000Z",
+        )],
+    );
+    for _ in 0..5 {
+        app.tick();
+        let _ = frame_text(&mut app, 140);
+    }
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Up);
+    for c in "gev".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    ctrl_key(&mut app, KeyCode::Char('u'));
+    assert_eq!(
+        catalog::catalog_loads(),
+        loads,
+        "filtering, navigation and rendering use the popup cache"
+    );
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
+
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.discover_menu.is_none());
+    gev_recording(
+        &root,
+        "three-cccc111122223333",
+        &[gev_start(
+            "cccc111122223333",
+            Some("Gev three"),
+            "2026-12-17T00:00:00.000Z",
+        )],
+    );
+    for _ in 0..5 {
+        app.tick();
+        let _ = frame_text(&mut app, 140);
+    }
+    assert_eq!(
+        catalog::catalog_loads(),
+        loads,
+        "no historical catalog scans while Discover is closed"
+    );
+
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(catalog::catalog_loads(), loads + 2);
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    assert_eq!(entries.len(), 3, "reopened catalog sees new recordings");
+    assert!(entries.iter().any(|e| e.native_id == "bbbb111122223333"));
+    assert!(entries.iter().any(|e| e.native_id == "cccc111122223333"));
+    assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
+    assert_eq!(app.ws.live_reader_count(), 0);
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn manual_following_remains_available_while_automatic_monitoring_is_disabled() {
+    let base = temp_root("manual-follow-off");
+    let sessions = base.join("sessions");
+    let uuid = "34343434-1111-2222-3333-343434343434";
+    let codex_path = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        &format!("rollout-2026-12-17T00-00-00-{uuid}.jsonl"),
+    );
+    std::fs::write(&codex_path, recording(uuid, Some("session-manual"))).unwrap();
+    let gev_root = base.join("gev");
+    let gev_path = gev_recording(
+        &gev_root,
+        "one-dddd111122223333",
+        &[gev_start(
+            "dddd111122223333",
+            Some("Manual gev"),
+            "2026-12-15T00:00:00.000Z",
+        )],
+    );
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions);
+    app.configure_gev_recordings(vec![gev_root]);
+    app.set_codex_monitoring(false);
+    app.set_gev_monitoring(false);
+    assert!(!app.codex_monitoring_enabled());
+    assert!(!app.gev_monitoring_enabled());
+
+    open_discover(&mut app);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
+    ctrl_key(&mut app, KeyCode::Char('f'));
+    let codex_id = recording_id(&app, &codex_path).expect("Codex recording followed");
+    assert!(app.ws.get(codex_id).unwrap().live().is_some());
+    assert!(app
+        .ws
+        .get(codex_id)
+        .unwrap()
+        .live()
+        .unwrap()
+        .reader
+        .is_some());
+
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
+    ctrl_key(&mut app, KeyCode::Char('f'));
+    let gev_id = recording_id(&app, &gev_path).expect("gev recording followed");
+    assert!(app.ws.get(gev_id).unwrap().live().is_some());
+    assert!(app.ws.get(gev_id).unwrap().live().unwrap().reader.is_some());
+    drop(app);
+    cleanup(&base);
+}
