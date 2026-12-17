@@ -28,6 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::codex_watch::{CodexCandidate, Watch as CodexWatch};
 use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
@@ -145,7 +146,8 @@ pub(crate) enum RegisterOutcome {
 
 /// Which waiting placeholder a real insertion may retire.
 enum WaitingRetirement {
-    MatchingShell(ShellId),
+    /// Only a waiting placeholder owned by this terminal shell, if any.
+    MatchingShell(Option<ShellId>),
     All,
 }
 
@@ -175,6 +177,8 @@ pub(crate) struct Workspace {
     removed_recordings: BTreeSet<PathBuf>,
     /// Discovery throttle, per-root errors and registration retry cooldown.
     discovery: Discovery,
+    /// Optional bounded Codex recordings discovery, independent of terminals.
+    codex_watch: Option<CodexWatch>,
     /// Terminal processes, keyed by monotonically assigned, workspace-local
     /// [`ShellId`]. Key order is creation order.
     pub(crate) shells: BTreeMap<ShellId, PtyTab>,
@@ -196,6 +200,7 @@ impl Default for Workspace {
             playback_session: None,
             removed_recordings: BTreeSet::new(),
             discovery: Discovery::new(),
+            codex_watch: None,
             shells: BTreeMap::new(),
             missing_shells: BTreeMap::new(),
             shared: BTreeSet::new(),
@@ -396,7 +401,7 @@ impl Workspace {
         self.insert_session(
             SessionSource::Live(binding),
             None,
-            WaitingRetirement::MatchingShell(shell),
+            WaitingRetirement::MatchingShell(Some(shell)),
             DefaultPolicy::Install,
         )
     }
@@ -409,7 +414,7 @@ impl Workspace {
     /// when its own recording registers; no unrelated session is transformed.
     pub(crate) fn register_live(
         &mut self,
-        shell: ShellId,
+        shell: Option<ShellId>,
         harness: &'static str,
         path: PathBuf,
     ) -> RegisterOutcome {
@@ -426,16 +431,20 @@ impl Workspace {
                 };
             }
         }
-        let waiting = self
-            .sessions
-            .records
-            .iter()
-            .find(|(_, record)| {
-                record.is_waiting_placeholder()
-                    && record.live().is_some_and(|live| live.shell == shell)
-            })
-            .map(|(id, _)| *id);
-        let mut binding = LiveBinding::waiting(shell, harness);
+        let waiting = shell.and_then(|shell| {
+            self.sessions
+                .records
+                .iter()
+                .find(|(_, record)| {
+                    record.is_waiting_placeholder()
+                        && record.live().is_some_and(|live| live.shell == Some(shell))
+                })
+                .map(|(id, _)| *id)
+        });
+        let mut binding = match shell {
+            Some(shell) => LiveBinding::waiting(shell, harness),
+            None => LiveBinding::monitoring(harness),
+        };
         if let Some(previous) = waiting
             .and_then(|id| self.sessions.records.get(&id))
             .and_then(SessionRecord::live)
@@ -675,6 +684,78 @@ impl Workspace {
         true
     }
 
+    /// Start bounded Codex rollout discovery under one trusted sessions root.
+    pub(crate) fn watch_codex(&mut self, root: PathBuf) {
+        self.codex_watch = Some(CodexWatch::new(root));
+    }
+
+    pub(crate) fn has_codex_watch(&self) -> bool {
+        self.codex_watch.is_some()
+    }
+
+    pub(crate) fn codex_scan_due(&self, now: Instant) -> bool {
+        self.codex_watch
+            .as_ref()
+            .is_some_and(|watch| watch.scan_due(now))
+    }
+
+    /// Run one throttled Codex discovery pass. Returns new/grown candidates;
+    /// the caller commits each candidate with [`Self::codex_seen`] or
+    /// [`Self::codex_failed`].
+    pub(crate) fn scan_codex(&mut self, now: Instant) -> Vec<CodexCandidate> {
+        self.codex_watch
+            .as_mut()
+            .map_or_else(Vec::new, |watch| watch.scan(now))
+    }
+
+    pub(crate) fn codex_seen(&mut self, path: &Path, len: u64) {
+        if let Some(watch) = &mut self.codex_watch {
+            watch.mark_seen(path, len);
+        }
+    }
+
+    pub(crate) fn codex_failed(&mut self, path: &Path, now: Instant) {
+        if let Some(watch) = &mut self.codex_watch {
+            watch.failed(path, now);
+        }
+    }
+
+    pub(crate) fn codex_retry_ready(&self, path: &Path, now: Instant) -> bool {
+        self.codex_watch
+            .as_ref()
+            .is_none_or(|watch| watch.retry_ready(path, now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn codex_watch_error(&self) -> Option<&str> {
+        self.codex_watch.as_ref().and_then(CodexWatch::error)
+    }
+
+    /// Stop following a recording while retaining its snapshot and history.
+    /// Observation ends without claiming the recording's session ended;
+    /// the retained record stays in History as disconnected.
+    pub(crate) fn stop_following(&mut self, id: SessionId) -> bool {
+        let Some(live) = self
+            .sessions
+            .records
+            .get_mut(&id)
+            .and_then(SessionRecord::live_mut)
+        else {
+            return false;
+        };
+        if live.reader.is_none() && live.path.is_none() {
+            return false;
+        }
+        if matches!(live.state, Lifecycle::Ended | Lifecycle::Disconnected) {
+            return false;
+        }
+        // Dropping the reader stops the worker without publishing an end.
+        live.reader = None;
+        live.state = Lifecycle::Disconnected;
+        live.status = "Stopped following".into();
+        true
+    }
+
     pub(crate) fn scan_discovery(&mut self) -> super::discovery::Scan {
         let waiting: Vec<ShellId> = self
             .sessions
@@ -682,7 +763,7 @@ impl Workspace {
             .values()
             .filter_map(SessionRecord::live)
             .filter(|live| live.state == Lifecycle::Waiting)
-            .map(|live| live.shell)
+            .filter_map(|live| live.shell)
             .collect();
         super::discovery::scan(&mut self.shells, &waiting)
     }
@@ -740,8 +821,17 @@ impl Workspace {
                 .records
                 .get(&id)
                 .and_then(SessionRecord::live)
-                .map(|live| live.shell)
+                .and_then(|live| live.shell)
             else {
+                let live = self
+                    .sessions
+                    .records
+                    .get_mut(&id)
+                    .and_then(SessionRecord::live_mut)
+                    .map(|live| live.poll(false));
+                if let Some(polled) = live {
+                    polls.push((id, polled));
+                }
                 continue;
             };
             let shell_exited = self.shells.get_mut(&shell).is_none_or(PtyTab::exited);
@@ -792,7 +882,7 @@ impl Workspace {
             .records
             .values_mut()
             .filter_map(SessionRecord::live_mut)
-            .find(|live| live.shell == shell && live.state == Lifecycle::Waiting)
+            .find(|live| live.shell == Some(shell) && live.state == Lifecycle::Waiting)
         {
             if live.status == formatted {
                 return false;
@@ -1173,10 +1263,11 @@ impl SessionRecord {
         }
     }
 
-    /// The session's harness-native ID, retained in full.
+    /// The session's recorded native identity (Codex thread id when present),
+    /// retained in full.
     pub(crate) fn native_id(&self) -> Option<String> {
         self.snapshot()
-            .and_then(|snapshot| snapshot.session_id.clone())
+            .and_then(|snapshot| snapshot.native_id().map(str::to_owned))
             .or_else(|| self.live().and_then(|live| live.native_id.clone()))
     }
 
@@ -1383,12 +1474,14 @@ impl RecordedSession {
 /// to the reader: the snapshot is this session's data, so it stays owned and
 /// readable after the reader finishes, disconnects or is dropped.
 pub(crate) struct LiveBinding {
-    /// The shell whose process was launched to produce the recording; an
-    /// association, never an identity.
-    pub(crate) shell: ShellId,
+    /// The shell whose process was launched to produce the recording, when the
+    /// recording is associated with one; an association, never an identity.
+    /// Shell-independent recordings (Codex rollouts) have none.
+    pub(crate) shell: Option<ShellId>,
     pub(crate) reader: Option<Reader>,
     harness: &'static str,
-    /// The harness's own session id. Evidence and display only, never identity.
+    /// The harness's own native identity (thread id when recorded). Evidence
+    /// and display only, never identity.
     pub(crate) native_id: Option<String>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) state: Lifecycle,
@@ -1419,13 +1512,30 @@ pub(crate) struct LivePoll {
 impl LiveBinding {
     pub(crate) fn waiting(shell: ShellId, harness: &'static str) -> Self {
         Self {
-            shell,
+            shell: Some(shell),
             harness,
             native_id: None,
             path: None,
             reader: None,
             state: Lifecycle::Waiting,
             status: "Waiting for recording".into(),
+            start: Instant::now(),
+            seconds: 0,
+            installed: None,
+        }
+    }
+
+    /// A recording monitored without terminal ownership. The recording exists
+    /// independently of any shell; following never claims a process is alive.
+    pub(crate) fn monitoring(harness: &'static str) -> Self {
+        Self {
+            shell: None,
+            harness,
+            native_id: None,
+            path: None,
+            reader: None,
+            state: Lifecycle::Following,
+            status: "Monitoring".into(),
             start: Instant::now(),
             seconds: 0,
             installed: None,
@@ -1522,7 +1632,7 @@ impl LiveBinding {
                 };
             }
         };
-        self.native_id.clone_from(&session.session_id);
+        self.native_id = session.native_id().map(str::to_owned);
         self.installed = Some(session);
         changed = true;
         LivePoll {

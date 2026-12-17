@@ -331,7 +331,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         let title = if history {
                             " History (Enter bind · x remove) "
                         } else {
-                            " Sessions (Enter bind · x remove) "
+                            " Sessions (bind · u stop · x remove) "
                         };
                         frame.render_widget(
                             Paragraph::new(rows)
@@ -2849,8 +2849,9 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     let focused_record = app.inspected_record();
     let position = if let Some(record) = focused_record {
         if let Some(live) = record.live() {
+            let harness = record.harness();
             Some(format!(
-                "gev · {} · {} observed · {}s elapsed",
+                "{harness} · {} · {} observed · {}s elapsed",
                 live.status,
                 record.projection().wall_ids.len(),
                 live.seconds
@@ -2926,9 +2927,10 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
                 .is_some_and(|id| app.win.views.get(id).in_context);
             let mode = if in_context { "Context" } else { "Execution" };
             if let Some(live) = record.live() {
+                let harness = record.harness();
                 let labels = [
                     fit_status(&format!("{position} · "), &meta, "", free),
-                    fit_status(&format!("gev · {} · ", live.status), &meta, "", free),
+                    fit_status(&format!("{harness} · {} · ", live.status), &meta, "", free),
                     fit_status(&format!("{} · ", live.status), &meta, "", free),
                 ];
                 let label = labels.iter().flatten().next().cloned().unwrap_or_else(|| {
@@ -3049,10 +3051,7 @@ fn fit_status(prefix: &str, meta: &str, suffix: &str, free: u16) -> Option<Strin
 }
 
 fn native_id_label(snapshot: &crate::session::Session) -> Option<String> {
-    snapshot
-        .session_id
-        .as_deref()
-        .map(crate::session::short_session_id)
+    snapshot.native_id().map(crate::session::short_session_id)
 }
 
 fn trunc(s: &str, max: usize) -> String {

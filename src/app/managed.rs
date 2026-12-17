@@ -110,6 +110,24 @@ impl App {
         harness: &'static str,
         path: PathBuf,
     ) -> RegisterOutcome {
+        self.register_with_shell(Some(shell), harness, path)
+    }
+
+    /// Register a live recording that has no terminal association.
+    pub(crate) fn register_monitored(
+        &mut self,
+        harness: &'static str,
+        path: PathBuf,
+    ) -> RegisterOutcome {
+        self.register_with_shell(None, harness, path)
+    }
+
+    fn register_with_shell(
+        &mut self,
+        shell: Option<ShellId>,
+        harness: &'static str,
+        path: PathBuf,
+    ) -> RegisterOutcome {
         let outcome = self.ws.register_live(shell, harness, path);
         match outcome {
             RegisterOutcome::Registered { id, placeholders } => {
@@ -128,6 +146,43 @@ impl App {
         }
     }
 
+    /// Bounded, throttled shell-independent Codex discovery. Each candidate is
+    /// offered to registration; removal suppression and canonical-path
+    /// deduplication reuse the existing workspace semantics.
+    fn scan_codex(&mut self) -> bool {
+        if !self.ws.has_codex_watch() {
+            return false;
+        }
+        let now = Instant::now();
+        if !self.ws.codex_scan_due(now) {
+            return false;
+        }
+        let candidates = self.ws.scan_codex(now);
+        let mut changed = false;
+        for candidate in candidates {
+            if !self.ws.codex_retry_ready(&candidate.path, now) {
+                continue;
+            }
+            if self.ws.is_removed_recording(&candidate.path) {
+                self.ws.codex_seen(&candidate.path, candidate.len);
+                continue;
+            }
+            match self.register_monitored("codex", candidate.path.clone()) {
+                RegisterOutcome::Registered { .. } => {
+                    self.ws.codex_seen(&candidate.path, candidate.len);
+                    changed = true;
+                }
+                RegisterOutcome::Duplicate => {
+                    self.ws.codex_seen(&candidate.path, candidate.len);
+                }
+                RegisterOutcome::Failed { .. } => {
+                    self.ws.codex_failed(&candidate.path, now);
+                }
+            }
+        }
+        changed
+    }
+
     pub(super) fn poll_managed(&mut self) -> bool {
         let polls = self.ws.poll_live_readers();
         let mut changed = false;
@@ -138,6 +193,7 @@ impl App {
             changed |= polled.changed;
         }
         changed |= self.scan();
+        changed |= self.scan_codex();
         changed |= self.prune_terminal_automatic_tabs();
         changed
     }
@@ -217,7 +273,14 @@ mod tests {
         let cmd = CommandBuilder::new("/bin/sh");
         app.attach_gev(cmd, root.clone()).unwrap();
         let id = app.ws.default_id();
-        let shell = app.ws.get(id).unwrap().live().unwrap().shell;
+        let shell = app
+            .ws
+            .get(id)
+            .unwrap()
+            .live()
+            .unwrap()
+            .shell
+            .expect("managed launch shell");
         (id, shell, root)
     }
 
@@ -242,7 +305,7 @@ mod tests {
         for (id, shell) in [(w1, s1), (w2, s2)] {
             let live = app.ws.get(id).unwrap().live().unwrap();
             assert_eq!(live.state, Lifecycle::Waiting);
-            assert_eq!(live.shell, shell);
+            assert_eq!(live.shell, Some(shell));
             assert!(live.path.is_none());
         }
         let view = app.win.views.allocate(w1);
@@ -259,7 +322,7 @@ mod tests {
             })
         });
         let record2 = app.ws.get(w2).unwrap();
-        assert_eq!(record2.live().unwrap().shell, s2);
+        assert_eq!(record2.live().unwrap().shell, Some(s2));
         assert_eq!(record2.live().unwrap().path.as_deref(), Some(p2.as_path()));
         assert_eq!(
             record2.snapshot().unwrap().session_id.as_deref(),
@@ -284,7 +347,7 @@ mod tests {
             })
         });
         let record1 = app.ws.get(w1).unwrap();
-        assert_eq!(record1.live().unwrap().shell, s1);
+        assert_eq!(record1.live().unwrap().shell, Some(s1));
         assert_eq!(record1.live().unwrap().path.as_deref(), Some(p1.as_path()));
         assert_eq!(
             record1.snapshot().unwrap().session_id.as_deref(),
@@ -350,7 +413,7 @@ mod tests {
             app.ws.get(w1).unwrap().live().unwrap().state,
             Lifecycle::Waiting
         );
-        assert_eq!(app.ws.get(w1).unwrap().live().unwrap().shell, s1);
+        assert_eq!(app.ws.get(w1).unwrap().live().unwrap().shell, Some(s1));
 
         // A recoverable registration failure leaves the waiting launch waiting
         // and registers after the cooldown.
@@ -438,7 +501,7 @@ mod tests {
         );
         assert_eq!(
             app.ws.get(waiting).unwrap().live().unwrap().shell,
-            waiting_shell
+            Some(waiting_shell)
         );
         assert_eq!(
             app.ws.default_session_id(),
@@ -451,7 +514,7 @@ mod tests {
             .unwrap()
             .live()
             .is_some_and(|live| live.state == Lifecycle::Following && live.reader.is_some()));
-        assert!(app.ws.get(ordinary_id).unwrap().live().unwrap().shell == ordinary_shell);
+        assert!(app.ws.get(ordinary_id).unwrap().live().unwrap().shell == Some(ordinary_shell));
 
         recording(&waiting_root, "managed");
         until(&mut app, |a| {
@@ -474,7 +537,7 @@ mod tests {
         );
         assert_eq!(
             app.ws.get(waiting).unwrap().live().unwrap().shell,
-            waiting_shell
+            Some(waiting_shell)
         );
         assert!(app
             .ws
@@ -595,7 +658,7 @@ mod tests {
         });
         assert!(app
             .live()
-            .is_some_and(|m| m.state == Lifecycle::Following && m.shell == id));
+            .is_some_and(|m| m.state == Lifecycle::Following && m.shell == Some(id)));
 
         assert!(app.detach_active_terminal(pane));
         assert_eq!(app.detached_terminals(), [id]);
@@ -613,13 +676,13 @@ mod tests {
         });
         assert!(app
             .live()
-            .is_some_and(|m| m.state == Lifecycle::Following && m.shell == id));
+            .is_some_and(|m| m.state == Lifecycle::Following && m.shell == Some(id)));
         assert!(app.ws.shells.contains_key(&id));
 
         assert!(app.attach_terminal(id));
         assert!(app.tab_is_open(pane, pane::Kind::Shell(id)));
         assert!(app.detached_terminals().is_empty());
-        assert_eq!(app.live().unwrap().shell, id);
+        assert_eq!(app.live().unwrap().shell, Some(id));
         file.write_all(b"{\"kind\":\"session_end\"}\n").unwrap();
         until(&mut app, |a| {
             a.live().is_some_and(|m| m.state == Lifecycle::Ended)
@@ -890,7 +953,12 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         assert_eq!(entries.len(), 2);
         let shells: Vec<ShellId> = entries
             .iter()
-            .filter_map(|entry| app.ws.get(entry.id).and_then(|r| r.live()).map(|l| l.shell))
+            .filter_map(|entry| {
+                app.ws
+                    .get(entry.id)
+                    .and_then(|r| r.live())
+                    .and_then(|l| l.shell)
+            })
             .collect();
         assert!(shells.contains(&first_shell) && shells.contains(&second_shell));
         assert_eq!(app.live_reader_count(), 2);
@@ -978,7 +1046,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             for view in app.win.views.ids().collect::<Vec<_>>() {
                 app.bind_session_view(view, waiting);
             }
-            let id = app.live().unwrap().shell;
+            let id = app.live().unwrap().shell.expect("managed launch shell");
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 32);
             assert_eq!(app.kind(), pane::Kind::Shell(id));
             let mut term = Terminal::new(TestBackend::new(160, 55)).unwrap();
@@ -1092,7 +1160,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         let mut app = App::from_session(Default::default());
         app.open_prompt_workspace();
         app.launch_gev(Path::new("Cargo.toml")).unwrap();
-        let id = app.live().unwrap().shell;
+        let id = app.live().unwrap().shell.expect("managed launch shell");
         let wait = |app: &mut App, monitor: bool| {
             for _ in 0..200 {
                 thread::sleep(Duration::from_millis(30));

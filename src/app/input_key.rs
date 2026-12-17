@@ -263,6 +263,9 @@ impl App {
                         }
                     }
                     KeyCode::Enter => self.choose_session(selected, false),
+                    KeyCode::Char('u') if key.modifiers.is_empty() => {
+                        self.stop_following_selected(selected)
+                    }
                     KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
                         self.choose_session(selected, true);
                     }

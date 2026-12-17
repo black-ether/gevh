@@ -252,6 +252,7 @@ impl SettingsPage {
     }
 }
 
+pub use codex_watch::codex_sessions_dir;
 pub(crate) use window::WindowState;
 
 pub struct App {
@@ -849,6 +850,12 @@ impl App {
     /// or discovering a live session never redirects it.
     pub(crate) fn playback(&self) -> Option<&Playback> {
         self.ws.playback_record().and_then(SessionRecord::playback)
+    }
+
+    /// Start shell-independent monitoring of Codex rollout recordings under
+    /// `root` (the resolved `sessions` directory).
+    pub fn watch_codex(&mut self, root: std::path::PathBuf) {
+        self.ws.watch_codex(root);
     }
 
     /// The live binding of the default inspection session, when it is live.
@@ -1454,6 +1461,9 @@ impl App {
         if self.ws.has_live_reader() {
             return Some(Duration::from_millis(50));
         }
+        if self.ws.has_codex_watch() {
+            return Some(Duration::from_millis(250));
+        }
         if self.timeline_drag.is_some() {
             return None;
         }
@@ -1790,6 +1800,7 @@ pub mod pane {
     }
 }
 
+mod codex_watch;
 mod detail;
 mod discovery;
 mod input_key;
@@ -1813,6 +1824,8 @@ mod automatic_tab_lifecycle_tests;
 mod automatic_tabs_tests;
 #[cfg(test)]
 mod close_tests;
+#[cfg(test)]
+mod codex_monitoring_tests;
 #[cfg(test)]
 mod detached_tests;
 #[cfg(test)]

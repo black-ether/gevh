@@ -315,6 +315,9 @@ impl State {
         }
         match row["type"].as_str().unwrap_or("") {
             "session_meta" => {
+                // The thread id is the native recording identity; the session
+                // id is preserved separately (shared by parent/child threads).
+                // Activity keys keep both fields, so correlation stays stable.
                 s.session_id = id(&p["session_id"]);
                 s.thread_id = id(&p["id"]);
                 s.records.push(obs("session_meta"));

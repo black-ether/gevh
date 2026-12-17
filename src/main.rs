@@ -24,6 +24,7 @@ struct Options {
     gev: Option<std::path::PathBuf>,
     no_osc8: bool,
     source: Option<(String, std::path::PathBuf)>,
+    watch_codex: bool,
 }
 
 impl Options {
@@ -33,6 +34,7 @@ impl Options {
             match arg.to_str() {
                 Some("--stress" | "-s") => options.stress = true,
                 Some("--no-osc8") => options.no_osc8 = true,
+                Some("--watch-codex") => options.watch_codex = true,
                 Some("--gev") if options.gev.is_none() => {
                     options.gev = Some(args.next().ok_or("expected --gev FILE")?.into())
                 }
@@ -77,6 +79,8 @@ impl Options {
 fn session_arguments_and_sources() {
     let parse = |s: &str| Options::parse(s.split_whitespace().map(Into::into));
     assert!(parse("").unwrap().load().unwrap().is_none());
+    assert!(parse("--watch-codex").unwrap().watch_codex);
+    assert!(!parse("").unwrap().watch_codex);
     for invalid in [
         "--gev",
         "--gev file --stress",
@@ -121,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --watch-codex              monitor Codex rollouts (CODEX_HOME or ~/.codex/sessions)\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
              Headless render bench: cargo run --release --bin bench"
         );
@@ -192,6 +196,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         restore_workspace(&mut app, path);
         // Saved terminal tabs are fresh shells; the layout itself never starts processes.
         app.open_restored_terminals();
+    }
+    if options.watch_codex {
+        let root = gevh::codex_sessions_dir().ok_or(
+            "cannot resolve the Codex sessions directory; set CODEX_HOME or a home directory",
+        )?;
+        app.watch_codex(root);
     }
 
     if let Some(path) = options.gev {

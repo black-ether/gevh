@@ -286,6 +286,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// The recorded harness-native identity used for presentation and
+    /// enumeration. Codex records a thread id separately from its session id;
+    /// older recordings without one fall back to the recorded session id. No
+    /// identifier is invented when both are absent.
+    pub fn native_id(&self) -> Option<&str> {
+        self.thread_id.as_deref().or(self.session_id.as_deref())
+    }
+
     // All keys are local to the enclosing source, session and optional thread.
     pub(super) fn item(&mut self, line: usize, role: &str, value: Value) -> Occurrence {
         let mut item = Occurrence {

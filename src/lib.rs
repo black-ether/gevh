@@ -16,7 +16,7 @@ mod shell;
 mod shortcuts;
 mod ui;
 
-pub use app::{pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage, TabId};
+pub use app::{codex_sessions_dir, pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage, TabId};
 pub use appearance::{preferences_path, save_preferences};
 pub use bsp::Dir;
 pub use data::seed_workspace;

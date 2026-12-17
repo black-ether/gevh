@@ -1,0 +1,1086 @@
+//! L5.1: shell-independent live Codex monitoring.
+//!
+//! Deterministic rollout fixtures in temporary session roots; no Codex process
+//! is launched and no terminal is created for Codex recordings.
+
+use super::workspace::Lifecycle;
+use super::*;
+use crate::pty::PtyTab;
+use portable_pty::CommandBuilder;
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+fn temp_root(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gevh-codex-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cleanup(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !ready(app) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "condition timed out"
+        );
+        std::thread::sleep(Duration::from_millis(16));
+        app.tick();
+    }
+}
+
+fn append(path: &Path, text: &str) {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+fn rollout_path(root: &Path, year: &str, month: &str, day: &str, name: &str) -> PathBuf {
+    let dir = root.join(year).join(month).join(day);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+fn row(value: serde_json::Value) -> String {
+    format!("{value}\n")
+}
+
+fn meta_line(payload: serde_json::Value) -> String {
+    row(json!({
+        "type": "session_meta",
+        "ordinal": 0,
+        "timestamp": "2026-12-17T00:00:00.000Z",
+        "payload": payload
+    }))
+}
+
+fn meta(thread: &str, session: Option<&str>) -> String {
+    let mut payload = json!({"id": thread, "cli_version": "0.177.3"});
+    if let Some(session) = session {
+        payload["session_id"] = json!(session);
+    }
+    meta_line(payload)
+}
+
+fn event(payload: serde_json::Value) -> String {
+    row(json!({
+        "type": "event_msg",
+        "timestamp": "2026-12-17T00:00:01.000Z",
+        "payload": payload
+    }))
+}
+
+fn task_started(turn: &str) -> String {
+    event(json!({"type": "task_started", "turn_id": turn}))
+}
+
+fn task_complete(turn: &str) -> String {
+    event(json!({"type": "task_complete", "turn_id": turn}))
+}
+
+fn turn_aborted(turn: &str) -> String {
+    event(json!({"type": "turn_aborted", "turn_id": turn, "reason": "interrupted"}))
+}
+
+fn thread_settings(thread: &str) -> String {
+    event(json!({"type": "thread_settings_applied", "thread_id": thread}))
+}
+
+fn response_item(seq: u64, sampled: u64, payload: serde_json::Value) -> String {
+    row(json!({
+        "type": "response_item",
+        "timestamp": "2026-12-17T00:00:02.000Z",
+        "metadata": {
+            "history_sequence": seq,
+            "sampled_through_sequence": sampled
+        },
+        "payload": payload
+    }))
+}
+
+fn user_message(seq: u64, id: &str, text: &str) -> String {
+    response_item(
+        seq,
+        seq.saturating_sub(1),
+        json!({
+            "type": "message",
+            "role": "user",
+            "id": id,
+            "content": [{"type": "input_text", "text": text}]
+        }),
+    )
+}
+
+fn assistant_message(seq: u64, id: &str, text: &str) -> String {
+    response_item(
+        seq,
+        seq.saturating_sub(1),
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "id": id,
+            "content": [{"type": "output_text", "text": text}]
+        }),
+    )
+}
+
+fn completed_turn(thread: &str, turn: &str, seq: u64) -> String {
+    let mut text = task_started(turn);
+    text.push_str(&user_message(seq, &format!("{turn}-user"), "hello"));
+    text.push_str(&assistant_message(
+        seq + 1,
+        &format!("{turn}-assistant"),
+        "hi",
+    ));
+    text.push_str(&task_complete(turn));
+    let _ = thread;
+    text
+}
+
+fn codex_recording(thread: &str, session: Option<&str>) -> String {
+    let mut text = meta(thread, session);
+    text.push_str(&completed_turn(thread, "turn-1", 1));
+    text
+}
+
+fn live_record_ids(app: &App) -> Vec<SessionId> {
+    app.ws
+        .session_entries()
+        .into_iter()
+        .map(|entry| entry.id)
+        .filter(|id| {
+            app.ws
+                .get(*id)
+                .is_some_and(|record| record.live().is_some())
+        })
+        .collect()
+}
+
+fn record_for_thread(app: &App, thread: &str) -> Option<SessionId> {
+    app.ws
+        .session_entries()
+        .into_iter()
+        .map(|entry| entry.id)
+        .find(|id| {
+            app.ws.get(*id).is_some_and(|record| {
+                record.live().is_some() && record.native_id().as_deref() == Some(thread)
+            })
+        })
+}
+
+fn following(app: &App, id: SessionId) -> bool {
+    app.ws.get(id).is_some_and(|record| {
+        record.live().is_some_and(|live| {
+            live.state == Lifecycle::Following
+                && live.reader.is_some()
+                && record.snapshot().is_some()
+        })
+    })
+}
+
+fn link_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(from, to)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(from, to)
+    }
+}
+
+#[test]
+fn discovery_scope_ignores_unrelated_empty_compressed_and_linked_recordings() {
+    let root = temp_root("scope");
+    let outside = temp_root("scope-outside");
+    let outside_target = outside.join("rollout-outside.jsonl");
+    std::fs::write(
+        &outside_target,
+        codex_recording("thread-outside", Some("s-out")),
+    )
+    .unwrap();
+
+    let history = rollout_path(&root, "2026", "12", "17", "rollout-history.jsonl");
+    std::fs::write(&history, codex_recording("thread-history", Some("s-hist"))).unwrap();
+    std::fs::write(
+        rollout_path(&root, "2026", "12", "17", "other.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rollout_path(&root, "2026", "12", "17", "rollout-old.jsonl.zst"),
+        b"compressed-bytes",
+    )
+    .unwrap();
+    std::fs::write(
+        rollout_path(&root, "2026", "12", "17", "rollout-empty.jsonl"),
+        b"",
+    )
+    .unwrap();
+    let shallow = root.join("2026").join("12");
+    std::fs::create_dir_all(&shallow).unwrap();
+    std::fs::write(shallow.join("rollout-shallow.jsonl"), "{}\n").unwrap();
+    let linked = rollout_path(&root, "2026", "12", "17", "rollout-escape.jsonl");
+    let link_ok = link_file(&outside_target, &linked).is_ok();
+
+    let mut app = App::new();
+    app.watch_codex(root.clone());
+    app.tick();
+    assert!(app.ws.codex_watch_error().is_none());
+    assert!(
+        live_record_ids(&app).is_empty(),
+        "historical files are baselined"
+    );
+
+    // New files outside the date hierarchy and unrelated names stay ignored.
+    std::fs::write(
+        root.join("rollout-root.jsonl"),
+        codex_recording("thread-root", None),
+    )
+    .unwrap();
+    std::fs::write(
+        rollout_path(&root, "2026", "12", "17", "other-new.jsonl"),
+        codex_recording("thread-other", None),
+    )
+    .unwrap();
+    std::fs::write(
+        rollout_path(&root, "2026", "12", "17", "rollout-new.jsonl.zst"),
+        codex_recording("thread-compressed", None),
+    )
+    .unwrap();
+    std::fs::write(
+        rollout_path(&root, "2026", "12", "17", "rollout-empty-new.jsonl"),
+        b"",
+    )
+    .unwrap();
+    std::fs::write(
+        shallow.join("rollout-shallow-new.jsonl"),
+        codex_recording("thread-shallow", None),
+    )
+    .unwrap();
+    if link_ok {
+        append(
+            &outside_target,
+            &user_message(9, "outside-late", "late growth through a link"),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    app.tick();
+    assert!(
+        live_record_ids(&app).is_empty(),
+        "unrelated, empty, compressed, wrong-depth and linked files are ignored"
+    );
+
+    let valid = rollout_path(&root, "2026", "12", "17", "rollout-valid.jsonl");
+    std::fs::write(
+        &valid,
+        codex_recording("thread-valid", Some("session-valid")),
+    )
+    .unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-valid").is_some_and(|id| following(app, id))
+    });
+    assert_eq!(
+        live_record_ids(&app).len(),
+        1,
+        "only the valid new recording is registered"
+    );
+    let id = record_for_thread(&app, "thread-valid").unwrap();
+    assert_eq!(
+        app.ws
+            .get(id)
+            .unwrap()
+            .recording_path()
+            .map(Path::to_path_buf),
+        Some(valid.canonicalize().unwrap())
+    );
+    drop(app);
+    cleanup(&root);
+    cleanup(&outside);
+}
+
+#[test]
+fn startup_baseline_defers_resumed_recordings_until_growth() {
+    let root = temp_root("baseline");
+    let first = rollout_path(&root, "2026", "12", "16", "rollout-first.jsonl");
+    let second = rollout_path(&root, "2026", "12", "16", "rollout-second.jsonl");
+    std::fs::write(
+        &first,
+        codex_recording("thread-first", Some("session-shared")),
+    )
+    .unwrap();
+    std::fs::write(
+        &second,
+        codex_recording("thread-second", Some("session-shared")),
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.watch_codex(root.clone());
+    app.tick();
+    std::thread::sleep(Duration::from_millis(1100));
+    app.tick();
+    assert!(
+        live_record_ids(&app).is_empty(),
+        "startup baseline must not open or import the archive"
+    );
+    assert_eq!(app.ws.live_reader_count(), 0);
+
+    // Resumed session: the same rollout grows after a gap; its existing prefix
+    // is imported before following the new data.
+    let resumed = format!(
+        "{}{}{}{}{}",
+        thread_settings("thread-first"),
+        task_started("turn-2"),
+        user_message(5, "t2-user", "again"),
+        assistant_message(6, "t2-assistant", "resumed"),
+        task_complete("turn-2"),
+    );
+    append(&first, &resumed);
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-first").is_some_and(|id| {
+            following(app, id)
+                && app
+                    .ws
+                    .get(id)
+                    .and_then(|record| record.snapshot())
+                    .is_some_and(|snapshot| snapshot.turns.len() == 2)
+        })
+    });
+    assert_eq!(
+        live_record_ids(&app).len(),
+        1,
+        "unrelated baselined recordings stay unregistered"
+    );
+    let id = record_for_thread(&app, "thread-first").unwrap();
+    let snapshot = app.ws.get(id).unwrap().snapshot().unwrap();
+    assert_eq!(snapshot.thread_id.as_deref(), Some("thread-first"));
+    assert_eq!(snapshot.session_id.as_deref(), Some("session-shared"));
+    assert_eq!(snapshot.turns.len(), 2, "existing prefix plus resumed turn");
+
+    // Following continues appended data after the resumed prefix.
+    append(
+        &first,
+        &format!(
+            "{}{}{}{}",
+            task_started("turn-3"),
+            user_message(9, "t3-user", "later"),
+            assistant_message(10, "t3-assistant", "ok"),
+            task_complete("turn-3"),
+        ),
+    );
+    until(&mut app, |app| {
+        app.ws
+            .get(id)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 3)
+    });
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn new_recording_discovery_registers_without_a_shell_and_presents_thread_id() {
+    let root = temp_root("new");
+    let mut app = App::new();
+    app.watch_codex(root.clone());
+    app.tick();
+    let thread = "thread-1111-aaaa2222";
+    let path = rollout_path(&root, "2026", "12", "17", "rollout-new.jsonl");
+    std::fs::write(
+        &path,
+        codex_recording(thread, Some("session-1111-bbbb3333")),
+    )
+    .unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, thread).is_some_and(|id| following(app, id))
+    });
+    let id = record_for_thread(&app, thread).unwrap();
+    assert_eq!(app.ws.live_reader_count(), 1);
+    assert!(
+        app.ws.shells.is_empty() && app.ws.missing_shells.is_empty(),
+        "no terminal or placeholder is created for Codex"
+    );
+    let record = app.ws.get(id).unwrap();
+    let live = record.live().unwrap();
+    assert_eq!(live.shell, None, "no shell ownership is fabricated");
+    assert_eq!(
+        live.path.as_deref(),
+        Some(path.canonicalize().unwrap().as_path())
+    );
+    assert_eq!(record.native_id().as_deref(), Some(thread));
+    assert_eq!(record.tab_label(), format!("codex{id}"));
+    let view_bound = app.win.tabs.values().flat_map(|strip| strip.tabs().iter()).any(
+        |tab| matches!(tab.kind(), TabKind::Session(view) if app.win.views.get(view).session == Some(id)),
+    );
+    assert!(view_bound, "registration reuses the automatic Session tab");
+    assert_eq!(app.next_wakeup(), Some(Duration::from_millis(50)));
+
+    let summaries = app.ws.session_summaries();
+    let summary = summaries
+        .iter()
+        .find(|entry| entry.id == id)
+        .expect("codex session enumerated");
+    assert_eq!(summary.harness, "codex");
+    assert_eq!(summary.native_id.as_deref(), Some(thread));
+    assert_eq!(summary.lifecycle, "following");
+    assert_eq!(summary.title, crate::session::SessionTitle::Unavailable);
+    assert_eq!(
+        summary.repository,
+        crate::session::SessionRepository::Unavailable
+    );
+
+    // Existing metadata presentation shows the abbreviated thread id and the
+    // neutral unavailable title, and labels the live status by harness.
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 24)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let bottom: String = (0..160).map(|x| buffer[(x, 23)].symbol()).collect();
+    assert!(
+        bottom.contains(&crate::session::short_session_id(thread)),
+        "{bottom}"
+    );
+    assert!(bottom.contains("Untitled"), "{bottom}");
+    assert!(bottom.contains("codex"), "{bottom}");
+    assert!(!bottom.contains("gev ·"), "{bottom}");
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn concurrent_threads_sharing_a_session_id_stay_distinct() {
+    let root = temp_root("threads");
+    let shared = "session-shared-0001";
+    let a = rollout_path(&root, "2026", "12", "17", "rollout-a.jsonl");
+    let b = rollout_path(&root, "2026", "12", "17", "rollout-b.jsonl");
+    let mut app = App::new();
+    app.watch_codex(root.clone());
+    app.tick();
+    std::fs::write(&a, codex_recording("thread-a-1111", Some(shared))).unwrap();
+    std::fs::write(&b, codex_recording("thread-b-2222", Some(shared))).unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-a-1111").is_some()
+            && record_for_thread(app, "thread-b-2222").is_some()
+            && live_record_ids(app).len() == 2
+            && live_record_ids(app).iter().all(|id| following(app, *id))
+    });
+    let id_a = record_for_thread(&app, "thread-a-1111").unwrap();
+    let id_b = record_for_thread(&app, "thread-b-2222").unwrap();
+    assert_ne!(id_a, id_b);
+    for (id, thread) in [(id_a, "thread-a-1111"), (id_b, "thread-b-2222")] {
+        let record = app.ws.get(id).unwrap();
+        let snapshot = record.snapshot().unwrap();
+        assert_eq!(snapshot.session_id.as_deref(), Some(shared));
+        assert_eq!(snapshot.thread_id.as_deref(), Some(thread));
+        assert_eq!(record.native_id().as_deref(), Some(thread));
+        assert_eq!(record.live().unwrap().shell, None);
+    }
+    let summaries = app.ws.session_summaries();
+    let native_ids: std::collections::BTreeSet<_> = summaries
+        .iter()
+        .filter(|entry| entry.id == id_a || entry.id == id_b)
+        .filter_map(|entry| entry.native_id.clone())
+        .collect();
+    assert_eq!(
+        native_ids,
+        ["thread-a-1111".to_owned(), "thread-b-2222".to_owned()].into()
+    );
+    assert_eq!(
+        app.ws.get(id_a).unwrap().tab_label(),
+        format!("codex{id_a}")
+    );
+    assert_eq!(
+        app.ws.get(id_b).unwrap().tab_label(),
+        format!("codex{id_b}")
+    );
+    assert!(app
+        .win
+        .views
+        .ids()
+        .any(|view| app.win.views.get(view).automatic
+            && app.win.views.get(view).session == Some(id_b)));
+
+    append(
+        &a,
+        &format!(
+            "{}{}{}{}",
+            task_started("turn-2"),
+            user_message(5, "a-user", "only a"),
+            assistant_message(6, "a-assistant", "a2"),
+            task_complete("turn-2"),
+        ),
+    );
+    until(&mut app, |app| {
+        app.ws
+            .get(id_a)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 2)
+    });
+    assert_eq!(
+        app.ws.get(id_b).unwrap().snapshot().unwrap().turns.len(),
+        1,
+        "shared session_id does not couple distinct threads"
+    );
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn canonical_path_deduplication_holds_without_a_shell() {
+    let root = temp_root("dedup");
+    let path = rollout_path(&root, "2026", "12", "17", "rollout-dup.jsonl");
+    std::fs::write(&path, codex_recording("thread-dup", Some("session-dup"))).unwrap();
+    let alias_dir = path.parent().unwrap().join("alias");
+    std::fs::create_dir(&alias_dir).unwrap();
+    let alias = alias_dir.join("..").join(path.file_name().unwrap());
+    let mut app = App::new();
+    assert!(matches!(
+        app.register_monitored("codex", path.clone()),
+        workspace::RegisterOutcome::Registered { .. }
+    ));
+    let id = app.current_session_id();
+    until(&mut app, |app| following(app, id));
+    assert!(matches!(
+        app.register_monitored("codex", alias),
+        workspace::RegisterOutcome::Duplicate
+    ));
+    assert_eq!(live_record_ids(&app).len(), 1);
+    assert_eq!(app.ws.live_reader_count(), 1);
+    assert_eq!(app.current_session_id(), id);
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn shell_independent_following_tracks_appends_without_terminals() {
+    let root = temp_root("shellfree");
+    let path = rollout_path(&root, "2026", "12", "17", "rollout-live.jsonl");
+    std::fs::write(&path, codex_recording("thread-live", Some("session-live"))).unwrap();
+    let mut app = App::new();
+    app.register_monitored("codex", path.clone());
+    let id = app.current_session_id();
+    until(&mut app, |app| following(app, id));
+    assert_eq!(app.ws.get(id).unwrap().live().unwrap().shell, None);
+    assert!(app.ws.shells.is_empty() && app.ws.missing_shells.is_empty());
+    append(
+        &path,
+        &format!(
+            "{}{}{}",
+            task_started("turn-2"),
+            user_message(5, "late-user", "live"),
+            task_complete("turn-2"),
+        ),
+    );
+    until(&mut app, |app| {
+        app.ws
+            .get(id)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 2)
+    });
+    let record = app.ws.get(id).unwrap();
+    assert_eq!(record.live().unwrap().state, Lifecycle::Following);
+    assert!(record.live().unwrap().reader.is_some());
+    assert!(app.ws.shells.is_empty());
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn partial_jsonl_writes_wait_for_the_delayed_complete_record() {
+    let root = temp_root("partial");
+    let path = rollout_path(&root, "2026", "12", "17", "rollout-partial.jsonl");
+    let mut initial = meta("thread-partial", Some("session-partial"));
+    initial.push_str(&task_started("turn-1"));
+    std::fs::write(&path, &initial).unwrap();
+    let mut app = App::new();
+    app.register_monitored("codex", path.clone());
+    let id = app.current_session_id();
+    until(&mut app, |app| {
+        following(app, id)
+            && app
+                .ws
+                .get(id)
+                .and_then(|record| record.snapshot())
+                .is_some_and(|snapshot| snapshot.turns.len() == 1)
+    });
+    let before = {
+        let snapshot = app.ws.get(id).unwrap().snapshot().unwrap();
+        (
+            snapshot.activities.len(),
+            snapshot.raw_records.len(),
+            snapshot.diagnostics.len(),
+        )
+    };
+
+    let complete = user_message(2, "partial-user", "split across writes");
+    let split = complete.len() / 2;
+    append(&path, &complete[..split]);
+    std::thread::sleep(Duration::from_millis(280));
+    app.tick();
+    let during = app.ws.get(id).unwrap().snapshot().unwrap();
+    assert_eq!(
+        (
+            during.activities.len(),
+            during.raw_records.len(),
+            during.diagnostics.len()
+        ),
+        before,
+        "a partial line is neither ingested nor diagnosed"
+    );
+
+    // Delayed completion of the record, followed by a complete one.
+    append(&path, &complete[split..]);
+    append(&path, &task_complete("turn-1"));
+    until(&mut app, |app| {
+        app.ws
+            .get(id)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| {
+                snapshot.activities.len() > before.0
+                    && snapshot
+                        .turns
+                        .get("turn-1")
+                        .is_some_and(|rows| rows.len() == 2)
+            })
+    });
+    let snapshot = app.ws.get(id).unwrap().snapshot().unwrap();
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn turn_completion_and_interruption_do_not_end_the_session() {
+    let root = temp_root("turns");
+    let path = rollout_path(&root, "2026", "12", "17", "rollout-turns.jsonl");
+    let mut text = meta("thread-turns", Some("session-turns"));
+    text.push_str(&completed_turn("thread-turns", "turn-1", 1));
+    text.push_str(&task_started("turn-2"));
+    text.push_str(&user_message(5, "t2-user", "interrupt me"));
+    text.push_str(&turn_aborted("turn-2"));
+    std::fs::write(&path, &text).unwrap();
+    let mut app = App::new();
+    app.register_monitored("codex", path.clone());
+    let id = app.current_session_id();
+    until(&mut app, |app| {
+        app.ws
+            .get(id)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 2)
+    });
+    let snapshot = app.ws.get(id).unwrap().snapshot().unwrap();
+    assert!(snapshot.turns["turn-1"]
+        .iter()
+        .any(|row| row.event == "task_complete"));
+    let aborted = snapshot.turns["turn-2"]
+        .iter()
+        .find(|row| row.event == "turn_aborted")
+        .expect("turn_aborted recorded");
+    assert_eq!(aborted.native["reason"], "interrupted");
+    let record = app.ws.get(id).unwrap();
+    assert_eq!(record.live().unwrap().state, Lifecycle::Following);
+    assert!(record.live().unwrap().reader.is_some());
+    assert_eq!(record.live().unwrap().status, "Monitoring");
+    assert_eq!(record.lifecycle_status(), "following");
+
+    std::thread::sleep(Duration::from_millis(400));
+    app.tick();
+    assert_eq!(
+        app.ws.get(id).unwrap().live().unwrap().state,
+        Lifecycle::Following,
+        "inactivity is not session termination"
+    );
+    assert!(app.ws.get(id).unwrap().live().unwrap().reader.is_some());
+    assert!(app
+        .active_session_entries()
+        .iter()
+        .any(|entry| entry.id == id));
+    assert!(!app
+        .history_session_entries()
+        .iter()
+        .any(|entry| entry.id == id));
+
+    append(
+        &path,
+        &format!("{}{}", task_started("turn-3"), task_complete("turn-3")),
+    );
+    until(&mut app, |app| {
+        app.ws
+            .get(id)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 3)
+    });
+    assert_eq!(
+        app.ws.get(id).unwrap().live().unwrap().state,
+        Lifecycle::Following
+    );
+    drop(app);
+    cleanup(&root);
+}
+
+#[test]
+fn recording_replacement_and_truncation_disconnect_without_ending() {
+    for mode in ["replace", "truncate"] {
+        let root = temp_root(mode);
+        let path = rollout_path(&root, "2026", "12", "17", "rollout-change.jsonl");
+        std::fs::write(
+            &path,
+            codex_recording("thread-change", Some("session-change")),
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.register_monitored("codex", path.clone());
+        let id = app.current_session_id();
+        until(&mut app, |app| {
+            following(app, id)
+                && app
+                    .ws
+                    .get(id)
+                    .and_then(|record| record.snapshot())
+                    .is_some_and(|snapshot| snapshot.turns.len() == 1)
+        });
+        let before = app.ws.get(id).unwrap().snapshot().unwrap().turns.len();
+        if mode == "replace" {
+            std::fs::rename(&path, path.with_extension("old")).unwrap();
+            std::fs::write(&path, codex_recording("thread-other", None)).unwrap();
+        } else {
+            std::fs::write(&path, b"").unwrap();
+        }
+        let expected = if mode == "replace" {
+            "recording replaced"
+        } else {
+            "recording truncated"
+        };
+        until(&mut app, |app| {
+            app.ws.get(id).is_some_and(|record| {
+                record.live().is_some_and(|live| {
+                    live.state == Lifecycle::Disconnected
+                        && live.reader.is_none()
+                        && live
+                            .status
+                            .starts_with(&format!("Recording error · {expected}"))
+                })
+            })
+        });
+        let record = app.ws.get(id).unwrap();
+        assert_eq!(record.lifecycle_status(), "disconnected");
+        assert_eq!(
+            record.snapshot().unwrap().turns.len(),
+            before,
+            "the snapshot is retained on disconnection"
+        );
+        assert!(app
+            .history_session_entries()
+            .iter()
+            .any(|entry| entry.id == id));
+        assert!(!app
+            .active_session_entries()
+            .iter()
+            .any(|entry| entry.id == id));
+        drop(app);
+        cleanup(&root);
+    }
+}
+
+#[test]
+fn stop_following_retains_history_and_removal_suppresses_rediscovery() {
+    let root = temp_root("stop");
+    let mut app = App::new();
+    app.watch_codex(root.clone());
+    app.tick();
+    let path = rollout_path(&root, "2026", "12", "17", "rollout-stop.jsonl");
+    std::fs::write(&path, codex_recording("thread-stop", Some("session-stop"))).unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-stop").is_some_and(|id| following(app, id))
+    });
+    let id = record_for_thread(&app, "thread-stop").unwrap();
+    let before = app.ws.get(id).unwrap().snapshot().unwrap().turns.len();
+
+    // Explicit user stop through the existing session picker `u` action.
+    let pane = app.win.layout.focus();
+    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+    app.open_session_menu();
+    let index = app
+        .active_session_entries()
+        .iter()
+        .position(|entry| entry.id == id)
+        .expect("codex session is active");
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), 24);
+    assert_eq!(index, 0);
+    {
+        let record = app.ws.get(id).expect("record retained");
+        let live = record.live().unwrap();
+        assert_eq!(live.state, Lifecycle::Disconnected);
+        assert!(live.reader.is_none());
+        assert_eq!(live.status, "Stopped following");
+        assert_eq!(record.snapshot().unwrap().turns.len(), before);
+    }
+    assert!(!app
+        .active_session_entries()
+        .iter()
+        .any(|entry| entry.id == id));
+    assert!(app
+        .history_session_entries()
+        .iter()
+        .any(|entry| entry.id == id));
+
+    // Monitoring suppression: later growth neither revives nor re-follows it.
+    append(
+        &path,
+        &format!("{}{}", task_started("turn-2"), task_complete("turn-2")),
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..4 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let record = app.ws.get(id).unwrap();
+    assert_eq!(record.live().unwrap().state, Lifecycle::Disconnected);
+    assert_eq!(record.snapshot().unwrap().turns.len(), before);
+    assert_eq!(live_record_ids(&app).len(), 1);
+
+    // Explicit removal suppresses the canonical path from discovery.
+    assert!(app.remove_session_record(id));
+    assert!(app.ws.get(id).is_none());
+    append(
+        &path,
+        &format!("{}{}", task_started("turn-3"), task_complete("turn-3")),
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..4 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        live_record_ids(&app).is_empty(),
+        "explicitly removed recording is not revived"
+    );
+    // A distinct new rollout still registers.
+    let other = rollout_path(&root, "2026", "12", "18", "rollout-other.jsonl");
+    std::fs::write(
+        &other,
+        codex_recording("thread-other", Some("session-other")),
+    )
+    .unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-other").is_some_and(|id| following(app, id))
+    });
+    let other_id = record_for_thread(&app, "thread-other").unwrap();
+    // Explicit removal while following also stops and suppresses the path.
+    assert!(app.remove_session_record(other_id));
+    assert!(app.ws.get(other_id).is_none());
+    append(
+        &other,
+        &format!(
+            "{}{}",
+            task_started("turn-next"),
+            task_complete("turn-next")
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..4 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        live_record_ids(&app).is_empty(),
+        "removal while following suppresses rediscovery"
+    );
+    drop(app);
+    cleanup(&root);
+}
+
+fn spawn_rooted_shell(app: &mut App) -> (ShellId, PathBuf) {
+    let pane = app.win.layout.focus();
+    let mut cmd = CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
+    cmd.env_remove("GEV_AI_LOG_DIR");
+    cmd.env("GEV_CONFIG_DIR", crate::pty::launch_root().unwrap());
+    let root = crate::pty::pane_environment(&mut cmd).unwrap().unwrap();
+    let mut tab = PtyTab::spawn_command(80, 24, Path::new("shell"), cmd).unwrap();
+    tab.recording_root = Some(root.clone());
+    let id = app.insert_shell(tab, pane);
+    app.set_kind_in(pane, pane::Kind::Shell(id));
+    app.win.layout.set_focus(pane);
+    (id, root)
+}
+
+fn gev_recording(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.jsonl");
+    std::fs::write(
+        &path,
+        format!("{{\"kind\":\"session_start\",\"session_id\":\"{name}\"}}\n"),
+    )
+    .unwrap();
+    path
+}
+
+fn gev_turn(session: &str, turn: u64) -> String {
+    format!(
+        "{{\"kind\":\"turn_start\",\"question\":\"q{turn}\",\"session_id\":\"{session}\",\"target\":{{\"breadcrumb\":\"\",\"kind\":\"document\",\"ranges\":[]}},\"ts\":\"2026-12-15T00:00:0{turn}.000Z\",\"turn_id\":{turn}}}\n"
+    )
+}
+
+#[test]
+fn concurrent_gev_and_codex_recordings_remain_independently_monitored() {
+    let codex_root = temp_root("mixed-codex");
+    let mut app = App::new();
+    app.watch_codex(codex_root.clone());
+    app.tick();
+    let (shell, gev_root) = spawn_rooted_shell(&mut app);
+    let gev_path = gev_recording(&gev_root, "gev-mixed");
+    let codex_path = rollout_path(&codex_root, "2026", "12", "17", "rollout-mixed.jsonl");
+    std::fs::write(&codex_path, meta("thread-mixed", Some("session-mixed"))).unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-mixed").is_some_and(|id| following(app, id))
+            && app.ws.session_entries().iter().any(|entry| {
+                app.ws
+                    .get(entry.id)
+                    .and_then(|record| record.snapshot())
+                    .and_then(|snapshot| snapshot.session_id.as_deref())
+                    == Some("gev-mixed")
+                    && app.ws.get(entry.id).is_some_and(|record| {
+                        record.live().is_some_and(|live| live.reader.is_some())
+                    })
+            })
+    });
+    let codex = record_for_thread(&app, "thread-mixed").unwrap();
+    let gev = app
+        .ws
+        .session_entries()
+        .into_iter()
+        .map(|entry| entry.id)
+        .find(|id| {
+            app.ws
+                .get(*id)
+                .and_then(|record| record.snapshot())
+                .and_then(|snapshot| snapshot.session_id.as_deref())
+                == Some("gev-mixed")
+        })
+        .unwrap();
+    assert_eq!(
+        app.ws.get(codex).unwrap().live().unwrap().shell,
+        None,
+        "codex remains shell-independent"
+    );
+    assert_eq!(
+        app.ws.get(gev).unwrap().live().unwrap().shell,
+        Some(shell),
+        "gev keeps its terminal association"
+    );
+    assert_eq!(app.ws.live_reader_count(), 2);
+
+    append(&gev_path, &gev_turn("gev-mixed", 1));
+    until(&mut app, |app| {
+        app.ws
+            .get(gev)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 1)
+    });
+    assert_eq!(
+        app.ws.get(codex).unwrap().snapshot().unwrap().turns.len(),
+        0,
+        "gev append does not reach the codex snapshot"
+    );
+
+    append(
+        &codex_path,
+        &format!("{}{}", task_started("turn-c1"), task_complete("turn-c1")),
+    );
+    until(&mut app, |app| {
+        app.ws
+            .get(codex)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 1)
+    });
+    assert_eq!(app.ws.get(gev).unwrap().snapshot().unwrap().turns.len(), 1);
+
+    app.terminate_terminal(shell);
+    until(&mut app, |app| {
+        app.ws.get(gev).is_some_and(|record| {
+            record.live().is_some_and(|live| {
+                matches!(live.state, Lifecycle::Draining | Lifecycle::Disconnected)
+                    && live.reader.is_none()
+            })
+        })
+    });
+    assert_eq!(
+        app.ws.get(codex).unwrap().live().unwrap().state,
+        Lifecycle::Following
+    );
+    assert!(app.ws.get(codex).unwrap().live().unwrap().reader.is_some());
+    append(
+        &codex_path,
+        &format!("{}{}", task_started("turn-c2"), task_complete("turn-c2")),
+    );
+    until(&mut app, |app| {
+        app.ws
+            .get(codex)
+            .and_then(|record| record.snapshot())
+            .is_some_and(|snapshot| snapshot.turns.len() == 2)
+    });
+    drop(app);
+    cleanup(&codex_root);
+    cleanup(&gev_root);
+}
+
+#[test]
+#[ignore = "manual Codex discovery cost measurement"]
+fn codex_discovery_cost() {
+    let root = temp_root("cost");
+    let mut files = Vec::new();
+    for year in ["2025", "2026"] {
+        for month in 1..=12 {
+            for day in 1..=5 {
+                let path = rollout_path(
+                    &root,
+                    year,
+                    &format!("{month:02}"),
+                    &format!("{day:02}"),
+                    &format!("rollout-{year}-{month:02}-{day:02}.jsonl"),
+                );
+                std::fs::write(&path, "{\"type\":\"session_meta\",\"payload\":{}}\n").unwrap();
+                files.push(path);
+            }
+        }
+    }
+    let mut watch = super::codex_watch::Watch::new(root.clone());
+    let start = Instant::now();
+    watch.scan(Instant::now());
+    let baseline = start.elapsed();
+    let mut now = Instant::now();
+    let start = Instant::now();
+    let runs = 200u32;
+    for _ in 0..runs {
+        now += super::codex_watch::SCAN_INTERVAL;
+        let _ = watch.scan(now);
+    }
+    let steady = start.elapsed() / runs;
+    eprintln!(
+        "codex discovery: files={} baseline={:?} steady={:?} per scan",
+        files.len(),
+        baseline,
+        steady
+    );
+    cleanup(&root);
+}

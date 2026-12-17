@@ -217,7 +217,7 @@ fn a_failed_discovery_root_does_not_block_other_roots() {
         .ws
         .get(session_by_name(&app, "good").unwrap())
         .and_then(|record| record.live())
-        .is_some_and(|live| live.shell == good_shell));
+        .is_some_and(|live| live.shell == Some(good_shell)));
     drop(app);
     let _ = std::fs::remove_dir_all(good_root);
 }
@@ -618,7 +618,7 @@ fn ordinary_discovery_keeps_unrelated_waiting_launch_record() {
         Lifecycle::Waiting,
         "ordinary discovery does not retire an unrelated waiting launch"
     );
-    assert_eq!(still_waiting.live().unwrap().shell, waiting_shell);
+    assert_eq!(still_waiting.live().unwrap().shell, Some(waiting_shell));
     assert_eq!(
         app.view().session,
         Some(waiting),

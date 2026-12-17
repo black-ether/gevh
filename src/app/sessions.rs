@@ -146,6 +146,32 @@ impl App {
         true
     }
 
+    /// Stop following a live recording while retaining its snapshot and
+    /// History entry. The record becomes disconnected without claiming the
+    /// recording's session ended; automatic tabs retire through the existing
+    /// terminal-lifecycle pruning.
+    pub(crate) fn stop_following_session(&mut self, session: SessionId) -> bool {
+        let stopped = self.ws.stop_following(session);
+        if stopped {
+            self.prune_terminal_automatic_tabs();
+            self.hits = HitRects::default();
+        }
+        stopped
+    }
+
+    /// Stop following the selected active-session entry. Retained history
+    /// entries and already disconnected records are left alone.
+    pub(super) fn stop_following_selected(&mut self, index: usize) {
+        if self.session_menu.as_ref().is_some_and(|menu| menu.history) {
+            return;
+        }
+        let entries = self.active_session_entries();
+        let Some(session) = entries.get(index).map(|entry| entry.id) else {
+            return;
+        };
+        self.stop_following_session(session);
+    }
+
     /// Explicitly remove one session record. Associated terminals stay alive;
     /// views and Detail targets naming the removed identity become unresolved.
     pub(crate) fn remove_session_record(&mut self, session: SessionId) -> bool {

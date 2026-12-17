@@ -807,6 +807,92 @@ fn gev_metadata_incremental_ingestion_matches_offline_import() {
 }
 
 #[test]
+fn codex_native_identity_separates_thread_and_session() {
+    // Current recordings carry both the thread id and the parent/session id.
+    let mut current = stream();
+    send(
+        &mut current,
+        json!({
+            "type": "session_meta",
+            "payload": {"id": "thread-a", "session_id": "shared-session"}
+        }),
+    );
+    let s = current.snapshot();
+    assert_eq!(s.thread_id.as_deref(), Some("thread-a"));
+    assert_eq!(s.session_id.as_deref(), Some("shared-session"));
+    assert_eq!(s.native_id(), Some("thread-a"));
+    assert_eq!(
+        s.projection(None).unwrap()["thread"],
+        json!("thread-a"),
+        "session and thread stay separate in projections"
+    );
+    assert_eq!(
+        s.projection(None).unwrap()["session"],
+        json!("shared-session")
+    );
+
+    // Existing usage correlation still checks both recorded identifiers.
+    send(
+        &mut current,
+        json!({
+            "type": "token_usage_record",
+            "payload": {
+                "session_id": "shared-session",
+                "thread_id": "thread-a",
+                "response_id": "r1",
+                "usage": {"input_tokens": 1}
+            }
+        }),
+    );
+    assert!(current.snapshot().diagnostics.is_empty());
+    send(
+        &mut current,
+        json!({
+            "type": "token_usage_record",
+            "payload": {
+                "session_id": "shared-session",
+                "thread_id": "thread-other",
+                "response_id": "r2",
+                "usage": {"input_tokens": 1}
+            }
+        }),
+    );
+    assert!(current
+        .snapshot()
+        .diagnostics
+        .iter()
+        .any(|(_, message)| message == "foreign usage record"));
+
+    // Older recordings may omit one or both identifiers; nothing is invented.
+    let mut legacy_thread = stream();
+    send(
+        &mut legacy_thread,
+        json!({"type": "session_meta", "payload": {"id": "only-thread"}}),
+    );
+    let s = legacy_thread.snapshot();
+    assert_eq!(s.thread_id.as_deref(), Some("only-thread"));
+    assert_eq!(s.session_id, None);
+    assert_eq!(s.native_id(), Some("only-thread"));
+
+    let mut legacy_session = stream();
+    send(
+        &mut legacy_session,
+        json!({"type": "session_meta", "payload": {"session_id": "only-session"}}),
+    );
+    let s = legacy_session.snapshot();
+    assert_eq!(s.thread_id, None);
+    assert_eq!(s.session_id.as_deref(), Some("only-session"));
+    assert_eq!(s.native_id(), Some("only-session"));
+
+    let mut empty = stream();
+    send(&mut empty, json!({"type": "session_meta", "payload": {}}));
+    let s = empty.snapshot();
+    assert_eq!(s.thread_id, None);
+    assert_eq!(s.session_id, None);
+    assert_eq!(s.native_id(), None);
+}
+
+#[test]
 fn native_id_abbreviation_uses_last_eight_unicode_scalars() {
     assert_eq!(short_session_id("0123456789abcdef"), "…89abcdef");
     assert_eq!(short_session_id("12345678"), "12345678");
