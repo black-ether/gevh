@@ -4,6 +4,8 @@
 
 **Outcome:** done
 
+**Tested revision:** `1c7b849` (baseline `9f898b2`; the tested tree matches this commit except this task-record wording)
+
 **What changed:**
 
 - Codex sessions now consume authoritative recorded metadata. `session_meta.cwd` sets the recorded working directory and later `turn_context.cwd` rows update it; `session_meta.git` supplies branch and commit hash (explicit `null` is recorded absence). `SessionMetadata.working_dir` and `Repository` gained optional fields so Codex can carry partial repository metadata: root, name, detached flag and file status stay unset and no repository URL, Git query or inference is added. gev metadata behavior is unchanged (its `root`/`name` now wrap the same recorded values).
