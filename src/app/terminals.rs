@@ -332,7 +332,17 @@ impl App {
             .unwrap_or((79, 24));
         // Every user-spawned shell gets its own private recording root; the
         // per-root `recording_root` on the terminal is the only discovery gate.
-        crate::pty::PtyTab::spawn(cols, rows, shell)
+        let directory = self
+            .recording_directory_override
+            .clone()
+            .or_else(crate::pty::recording::terminal_recordings_dir);
+        crate::pty::PtyTab::spawn_configured(
+            cols,
+            rows,
+            shell,
+            directory,
+            self.terminal_recording_capture(),
+        )
     }
 
     /// Adds a shell to the workspace and binds it to the pane that asked for it.

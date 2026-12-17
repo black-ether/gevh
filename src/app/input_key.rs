@@ -73,6 +73,12 @@ impl App {
             (Monitoring, KeyCode::Char('2')) => {
                 self.set_codex_monitoring(!self.codex_monitoring_enabled());
             }
+            (Recording, KeyCode::Char('1')) => {
+                self.set_terminal_input_recording(!self.record_terminal_input);
+            }
+            (Recording, KeyCode::Char('2')) => {
+                self.set_terminal_output_recording(!self.record_terminal_output);
+            }
             _ => {}
         }
     }
@@ -182,11 +188,10 @@ impl App {
         if self.confirm_quit {
             match (key.code, key.modifiers) {
                 (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE) => {
-                    self.confirm_quit = false;
-                    self.quit = true;
+                    self.accept_quit_confirmation();
                 }
                 (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => {
-                    self.confirm_quit = false;
+                    self.cancel_quit_confirmation();
                 }
                 _ => {}
             }

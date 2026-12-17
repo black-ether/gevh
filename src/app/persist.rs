@@ -557,13 +557,14 @@ impl App {
             None => (Size::default(), Size::default()),
         };
         format!(
-            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\n",
+            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
             self.show_repository_bar, self.theme.label(), self.brick_weight.label(),
             colors.background.label(), colors.input.label(), colors.output.label(),
             colors.request.label(), colors.answer.label(), colors.selection.label(),
             execution.label(), context.label(), colors.profile, colors.thresholds.0,
             self.monitor_gev, self.monitor_codex,
+            self.record_terminal_input, self.record_terminal_output,
         )
     }
 
@@ -627,6 +628,16 @@ impl App {
                     self.monitor_codex = value.parse().unwrap_or(self.monitor_codex);
                     continue;
                 }
+                "record_input" => {
+                    self.record_terminal_input =
+                        value.parse().unwrap_or(self.record_terminal_input);
+                    continue;
+                }
+                "record_output" => {
+                    self.record_terminal_output =
+                        value.parse().unwrap_or(self.record_terminal_output);
+                    continue;
+                }
                 "theme" => {
                     if let Some(theme) = [Theme::Slate, Theme::Ocean, Theme::Forest, Theme::Plum]
                         .into_iter()
@@ -658,5 +669,6 @@ impl App {
                 *choice = *preset;
             }
         }
+        self.apply_terminal_recording_settings();
     }
 }

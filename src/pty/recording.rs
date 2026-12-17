@@ -9,13 +9,13 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const FORMAT_NAME: &str = "gevh-terminal-recording";
 pub(crate) const FORMAT_VERSION: u32 = 1;
@@ -23,6 +23,7 @@ const BYTE_ENCODING: &str = "base64";
 const WRITER_BUFFER_BYTES: usize = 64 * 1024;
 pub(crate) const DEFAULT_QUEUE_EVENTS: usize = 256;
 pub(crate) const DEFAULT_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,7 +105,6 @@ pub(crate) struct RecordingStatus {
 struct Shared {
     recording_id: String,
     path: Option<PathBuf>,
-    capture: CaptureOptions,
     limits: RecordingLimits,
     state: Mutex<WriterState>,
     wake: Condvar,
@@ -112,6 +112,7 @@ struct Shared {
 }
 
 struct WriterState {
+    capture: CaptureOptions,
     queue: VecDeque<Queued>,
     queued_bytes: usize,
     pending_gap: Option<Gap>,
@@ -145,13 +146,14 @@ enum EventBody {
     Input { origin: InputOrigin, bytes: Vec<u8> },
     Output { bytes: Vec<u8> },
     Resize { columns: u16, rows: u16 },
+    CaptureState { input: bool, output: bool },
 }
 
 impl EventBody {
     fn data_len(&self) -> usize {
         match self {
             Self::Input { bytes, .. } | Self::Output { bytes } => bytes.len(),
-            Self::Resize { .. } => 0,
+            Self::Resize { .. } | Self::CaptureState { .. } => 0,
         }
     }
 }
@@ -192,34 +194,74 @@ impl TerminalRecorderHandle {
         lock(&self.shared.status).clone()
     }
 
-    pub(crate) fn record_input(&self, origin: InputOrigin, bytes: &[u8]) {
-        if !self.shared.capture.input || bytes.is_empty() {
+    #[cfg(test)]
+    pub(crate) fn capture(&self) -> CaptureOptions {
+        lock(&self.shared.state).capture
+    }
+
+    pub(crate) fn set_capture(&self, capture: CaptureOptions) {
+        let mut state = lock(&self.shared.state);
+        if state.capture == capture {
             return;
         }
-        self.enqueue(EventBody::Input {
-            origin,
-            bytes: bytes.to_vec(),
-        });
+        state.capture = capture;
+        if state.writer_finished || state.closing.is_some() {
+            return;
+        }
+        self.push_event(
+            &mut state,
+            EventBody::CaptureState {
+                input: capture.input,
+                output: capture.output,
+            },
+        );
+    }
+
+    pub(crate) fn record_input(&self, origin: InputOrigin, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.shared.state);
+        if state.writer_finished || state.closing.is_some() || !state.capture.input {
+            return;
+        }
+        self.push_event(
+            &mut state,
+            EventBody::Input {
+                origin,
+                bytes: bytes.to_vec(),
+            },
+        );
     }
 
     pub(crate) fn record_output(&self, bytes: &[u8]) {
-        if !self.shared.capture.output || bytes.is_empty() {
+        if bytes.is_empty() {
             return;
         }
-        self.enqueue(EventBody::Output {
-            bytes: bytes.to_vec(),
-        });
+        let mut state = lock(&self.shared.state);
+        if state.writer_finished || state.closing.is_some() || !state.capture.output {
+            return;
+        }
+        self.push_event(
+            &mut state,
+            EventBody::Output {
+                bytes: bytes.to_vec(),
+            },
+        );
     }
 
     pub(crate) fn record_resize(&self, columns: u16, rows: u16) {
-        self.enqueue(EventBody::Resize { columns, rows });
-    }
-
-    fn enqueue(&self, body: EventBody) {
         let mut state = lock(&self.shared.state);
         if state.writer_finished || state.closing.is_some() {
             return;
         }
+        if !state.capture.input && !state.capture.output {
+            return;
+        }
+        self.push_event(&mut state, EventBody::Resize { columns, rows });
+    }
+
+    fn push_event(&self, state: &mut WriterState, body: EventBody) {
         let timestamp = now_unix_ms();
         // Move a pending gap ahead of newer events as soon as the queue has room.
         if let Some(gap) = state.pending_gap.take() {
@@ -332,9 +374,9 @@ impl TerminalRecorder {
             shared: Arc::new(Shared {
                 recording_id,
                 path: path.clone(),
-                capture: options.capture,
                 limits: options.limits,
                 state: Mutex::new(WriterState {
+                    capture: options.capture,
                     queue: VecDeque::new(),
                     queued_bytes: 0,
                     pending_gap: None,
@@ -383,7 +425,6 @@ impl TerminalRecorder {
         &self.handle
     }
 
-    #[cfg(test)]
     pub(crate) fn status(&self) -> RecordingStatus {
         self.handle.status()
     }
@@ -393,7 +434,6 @@ impl TerminalRecorder {
         self.handle.recording_id()
     }
 
-    #[cfg(test)]
     pub(crate) fn path(&self) -> Option<&Path> {
         self.handle.path()
     }
@@ -410,7 +450,35 @@ impl TerminalRecorder {
 
     fn close_inner(&mut self, process_status: Option<String>) {
         self.handle.begin_close(process_status);
-        if let Some(thread) = self.thread.take() {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let mut finished = false;
+        {
+            let mut state = lock(&self.handle.shared.state);
+            loop {
+                if state.writer_finished {
+                    finished = true;
+                    break;
+                }
+                if thread.is_finished() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = self
+                    .handle
+                    .shared
+                    .wake
+                    .wait_timeout(state, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+            }
+        }
+        if finished || thread.is_finished() {
             if thread.join().is_err() {
                 self.handle.set_status(
                     RecordingState::Incomplete,
@@ -418,6 +486,14 @@ impl TerminalRecorder {
                 );
                 self.handle.mark_writer_finished();
             }
+        } else {
+            // A wedged writer must not block application exit indefinitely.
+            drop(thread);
+            self.handle.set_status(
+                RecordingState::Incomplete,
+                Some("recorder writer did not finish before the shutdown deadline".into()),
+            );
+            self.handle.mark_writer_finished();
         }
     }
 }
@@ -451,6 +527,18 @@ fn writer_main(
         handle.mark_writer_finished();
         return;
     }
+    let lock_path = recording_lock_path(&path);
+    let _lock = match RecordingLock::acquire(lock_path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            handle.set_status(
+                RecordingState::Failed,
+                Some(format!("cannot lock recording file: {error}")),
+            );
+            handle.mark_writer_finished();
+            return;
+        }
+    };
     let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
         Ok(file) => file,
         Err(error) => {
@@ -482,6 +570,8 @@ fn writer_main(
             initial_columns: start.initial_columns,
             initial_rows: start.initial_rows,
             working_directory: start.working_directory.as_deref(),
+            capture_input: options.capture.input,
+            capture_output: options.capture.output,
         },
     };
     if let Err(error) = write_envelope(&mut writer, &start_record).and_then(|()| writer.flush()) {
@@ -556,6 +646,9 @@ fn writer_main(
                         bytes: base64_encode(&bytes),
                     },
                     EventBody::Resize { columns, rows } => Body::Resize { columns, rows },
+                    EventBody::CaptureState { input, output } => {
+                        Body::CaptureState { input, output }
+                    }
                 };
                 let record = Envelope {
                     format: FORMAT_NAME,
@@ -734,6 +827,46 @@ fn injected_write_failure(
     None
 }
 
+pub(crate) fn recording_lock_path(path: &Path) -> PathBuf {
+    path.with_extension("jsonl.lock")
+}
+
+struct RecordingLock {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl RecordingLock {
+    fn acquire(path: PathBuf) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file: Some(file),
+                path,
+            }),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "recording is locked by another process",
+            )),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+impl Drop for RecordingLock {
+    fn drop(&mut self) {
+        // Release the lock before unlinking; retention cleanup uses the same
+        // companion lock to distinguish active recordings from abandoned ones.
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn write_failure_marker(
     writer: &mut BufWriter<File>,
     seq: &mut u64,
@@ -797,6 +930,8 @@ enum Body<'a> {
         initial_columns: u16,
         initial_rows: u16,
         working_directory: Option<&'a str>,
+        capture_input: bool,
+        capture_output: bool,
     },
     Input {
         origin: InputOrigin,
@@ -808,6 +943,10 @@ enum Body<'a> {
     Resize {
         columns: u16,
         rows: u16,
+    },
+    CaptureState {
+        input: bool,
+        output: bool,
     },
     RecordingGap {
         reason: &'a str,
@@ -1417,6 +1556,125 @@ mod tests {
         let records = read_records(status.path.as_ref().unwrap());
         assert!(records.iter().any(|record| record["kind"] == "input"));
         assert!(!records.iter().any(|record| record["kind"] == "output"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn capture_state_transitions_are_explicit_and_disable_payloads() {
+        let dir = temp_dir("capture-transitions");
+        let recorder = start_recorder(&dir, RecorderOptions::default());
+        let id = recorder.recording_id().to_owned();
+        let path = recorder.path().unwrap().to_path_buf();
+        let handle = recorder.handle();
+        handle.record_output(b"one");
+        handle.set_capture(CaptureOptions {
+            input: false,
+            output: true,
+        });
+        handle.record_input(InputOrigin::Key, b"hidden-input");
+        handle.record_output(b"two");
+        handle.set_capture(CaptureOptions {
+            input: false,
+            output: false,
+        });
+        handle.record_input(InputOrigin::Paste, b"hidden-both");
+        handle.record_output(b"hidden-output");
+        handle.record_resize(120, 40);
+        handle.set_capture(CaptureOptions {
+            input: true,
+            output: false,
+        });
+        handle.record_input(InputOrigin::Key, b"visible-input");
+        handle.record_output(b"hidden-output-2");
+        handle.set_capture(CaptureOptions {
+            input: false,
+            output: true,
+        });
+        handle.record_output(b"visible-output");
+        let status = recorder.finalize(Some("exited: 0".into()));
+        assert_eq!(status.state, RecordingState::Complete, "{status:?}");
+        assert_eq!(status.recording_id, id);
+        let records = read_records(&path);
+        assert_sequences(&records);
+        assert_eq!(records[0]["kind"], "terminal_start");
+        assert_eq!(records[0]["recording_id"], id);
+        assert_eq!(records[0]["capture_input"], true);
+        assert_eq!(records[0]["capture_output"], true);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["kind"] == "terminal_start")
+                .count(),
+            1
+        );
+
+        let transitions: Vec<(bool, bool)> = records
+            .iter()
+            .filter(|r| r["kind"] == "capture_state")
+            .map(|r| {
+                (
+                    r["input"].as_bool().unwrap(),
+                    r["output"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            transitions,
+            vec![(false, true), (false, false), (true, false), (false, true)]
+        );
+        let mut outputs = Vec::new();
+        let mut inputs = Vec::new();
+        let mut kinds = Vec::new();
+        for record in &records {
+            kinds.push(record["kind"].as_str().unwrap());
+            match record["kind"].as_str().unwrap() {
+                "output" => outputs.extend(event_bytes(record)),
+                "input" => inputs.extend(event_bytes(record)),
+                _ => {}
+            }
+        }
+        assert_eq!(outputs, b"onetwovisible-output");
+        assert_eq!(inputs, b"visible-input");
+        assert!(
+            !kinds.contains(&"resize"),
+            "both disabled stays minimal: {kinds:?}"
+        );
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], true);
+        assert_eq!(end["terminal_end_confirmed"], true);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn writer_failure_finalizes_promptly_with_incomplete_end() {
+        let dir = temp_dir("failure-finalize");
+        let options = RecorderOptions {
+            fail_once_after_records: Some(2),
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        handle.record_output(b"first");
+        handle.record_output(b"second");
+        let start = std::time::Instant::now();
+        let status = recorder.finalize(Some("exited: 0".into()));
+        assert!(
+            start.elapsed() < SHUTDOWN_TIMEOUT,
+            "failed writer must not block finalization"
+        );
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        assert!(status.reason.as_deref().unwrap().contains("injected"));
+        let records = read_records(status.path.as_ref().unwrap());
+        let failure = records
+            .iter()
+            .find(|record| record["kind"] == "recording_failure")
+            .expect("failure marker");
+        assert!(failure["message"].as_str().unwrap().contains("injected"));
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        assert!(end["reason"].as_str().unwrap().contains("injected"));
         let _ = fs::remove_dir_all(dir);
     }
 

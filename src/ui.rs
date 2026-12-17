@@ -17,6 +17,7 @@ use crate::layout::Size;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.playback_frame = None;
+    app.poll_quit_retention();
     app.settle_zoom();
     app.ensure_layout_strips();
     let area = frame.area();
@@ -719,11 +720,15 @@ fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
 
 fn draw_settings(frame: &mut Frame, app: &App) {
     let screen = frame.area();
-    let width = screen.width.min(66);
+    let width = screen.width.min(match app.settings_page {
+        SettingsPage::Recording => 78,
+        _ => 66,
+    });
     let height = screen.height.min(match app.settings_page {
         SettingsPage::Shortcuts => 20,
         SettingsPage::Display => 9,
         SettingsPage::Theme => 8,
+        SettingsPage::Recording => 8,
         SettingsPage::Session => 15,
         SettingsPage::Monitoring => 8,
     });
@@ -767,6 +772,23 @@ fn draw_settings(frame: &mut Frame, app: &App) {
             .chain(settings_navigation())
             .collect();
             (" Settings / Theme ".into(), lines)
+        }
+        SettingsPage::Recording => {
+            let row = |label: &str, enabled: bool| {
+                let state = if enabled { "Enabled" } else { "Disabled" };
+                Line::from(format!(" {label:<24} {state}"))
+            };
+            let lines = [
+                row("1 Record terminal input", app.record_terminal_input),
+                row("2 Record terminal output", app.record_terminal_output),
+                Line::from(
+                    " Recordings may contain sensitive data and are not automatically filtered.",
+                ),
+            ]
+            .into_iter()
+            .chain(settings_navigation())
+            .collect();
+            (" Settings / Terminal Recording ".into(), lines)
         }
         SettingsPage::Session => {
             let colors = &app.session_colors;
@@ -4218,8 +4240,8 @@ mod tests {
         app.view_mut().sel = Some(0);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
-        // Settings pages are Shortcuts, Display, Theme, Session, Monitoring.
-        for _ in 0..2 {
+        // Settings pages are Shortcuts, Display, Theme, Session, Monitoring, Recording.
+        for _ in 0..3 {
             app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);
         }
         for _ in 0..7 {

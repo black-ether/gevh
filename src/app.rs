@@ -344,16 +344,18 @@ pub enum SettingsPage {
     Theme,
     Session,
     Monitoring,
+    Recording,
 }
 
 impl SettingsPage {
     fn adjacent(self, reverse: bool) -> Self {
-        const PAGES: [SettingsPage; 5] = [
+        const PAGES: [SettingsPage; 6] = [
             SettingsPage::Shortcuts,
             SettingsPage::Display,
             SettingsPage::Theme,
             SettingsPage::Session,
             SettingsPage::Monitoring,
+            SettingsPage::Recording,
         ];
         PAGES[(self as usize + if reverse { PAGES.len() - 1 } else { 1 }) % PAGES.len()]
     }
@@ -387,6 +389,8 @@ pub struct App {
     /// Persistent automatic-discovery preferences per harness.
     pub monitor_gev: bool,
     pub monitor_codex: bool,
+    pub(crate) record_terminal_input: bool,
+    pub(crate) record_terminal_output: bool,
     /// `--watch-codex` forces Codex monitoring for this run without changing
     /// the saved preference or writing it back.
     codex_startup_override: bool,
@@ -432,6 +436,10 @@ pub struct App {
     pub custom_shell: Option<CustomShell>,
     pub(crate) export_prompt: Option<ExportPrompt>,
     pub settings_page: SettingsPage,
+    pub(crate) recording_directory_override: Option<std::path::PathBuf>,
+    retention_rx: Option<std::sync::mpsc::Receiver<crate::pty::retention::RetentionReport>>,
+    quit_retention_triggered: bool,
+    pub(crate) last_retention_report: Option<crate::pty::retention::RetentionReport>,
     pub(crate) prompt: PromptInput,
     last_tick: Instant,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
@@ -823,6 +831,10 @@ impl App {
             custom_shell: None,
             export_prompt: None,
             settings_page: SettingsPage::default(),
+            recording_directory_override: None,
+            retention_rx: None,
+            quit_retention_triggered: false,
+            last_retention_report: None,
             theme: crate::appearance::Theme::default(),
             session_colors: crate::appearance::SessionColors::default(),
             brick_weight: crate::appearance::BrickWeight::default(),
@@ -833,6 +845,8 @@ impl App {
             show_shortcut_hints: true,
             monitor_gev: true,
             monitor_codex: true,
+            record_terminal_input: true,
+            record_terminal_output: true,
             codex_startup_override: false,
             shortcuts: crate::shortcuts::Shortcuts::new(),
             last_tick: Instant::now(),
@@ -1609,8 +1623,12 @@ impl App {
         let now = Instant::now();
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         self.last_tick += Duration::from_millis(elapsed_ms);
+        let retention_changed = self.poll_quit_retention();
         let term_changed = self.pump_shells() | self.poll_managed();
-        self.advance_playback(now) || self.advance_session(elapsed_ms) || term_changed
+        self.advance_playback(now)
+            || self.advance_session(elapsed_ms)
+            || term_changed
+            || retention_changed
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
@@ -1712,6 +1730,7 @@ impl App {
         for tab in self.ws.shells.values_mut() {
             changed |= tab.pump();
         }
+        self.poll_recording_feedback();
         if changed {
             self.sync_terminal_selection_state();
         }
@@ -2087,6 +2106,7 @@ mod playback;
 mod sessions;
 mod tab_strip;
 mod tabs;
+mod terminal_recording;
 mod terminals;
 mod window;
 mod workspace;

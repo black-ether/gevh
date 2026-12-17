@@ -8,9 +8,11 @@
 mod emulator;
 mod input;
 pub(crate) mod recording;
+pub(crate) mod retention;
 
 pub(crate) use recording::{
-    InputOrigin, RecorderOptions, StartInfo, TerminalRecorder, TerminalRecorderHandle,
+    CaptureOptions, InputOrigin, RecorderOptions, StartInfo, TerminalRecorder,
+    TerminalRecorderHandle,
 };
 
 use emulator::Emulator;
@@ -94,6 +96,7 @@ pub struct PtyTab {
     rx: Receiver<()>,
     reader_thread: Option<thread::JoinHandle<()>>,
     terminal_recorder: Option<TerminalRecorder>,
+    recording_feedback_reported: bool,
     /// Last size we resized the pty to, so we only call `resize` when it actually changed.
     size: (u16, u16),
     /// The executable this tab was started with, so a saved tab can be reopened with the same
@@ -120,13 +123,22 @@ impl PtyTab {
         &self.shell
     }
 
-    pub fn spawn(cols: u16, rows: u16, shell: &std::path::Path) -> std::io::Result<Self> {
+    pub(crate) fn spawn_configured(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        directory: Option<PathBuf>,
+        capture: CaptureOptions,
+    ) -> std::io::Result<Self> {
         Self::spawn_with_directory(
             cols,
             rows,
             shell,
-            recording::terminal_recordings_dir(),
-            RecorderOptions::default(),
+            directory,
+            RecorderOptions {
+                capture,
+                ..Default::default()
+            },
         )
     }
 
@@ -288,6 +300,7 @@ impl PtyTab {
             rx,
             reader_thread: Some(reader_thread),
             terminal_recorder: Some(terminal_recorder),
+            recording_feedback_reported: false,
             size: (size.cols, size.rows),
             shell: shell_path,
             exit: None,
@@ -395,11 +408,41 @@ impl PtyTab {
             .map(TerminalRecorder::recording_id)
     }
 
-    #[cfg(test)]
     pub(crate) fn recording_path(&self) -> Option<PathBuf> {
         self.terminal_recorder
             .as_ref()
             .and_then(|recorder| recorder.path().map(std::path::Path::to_path_buf))
+    }
+
+    pub(crate) fn set_recording_capture(&self, capture: CaptureOptions) {
+        if let Some(recorder) = self.terminal_recorder.as_ref() {
+            recorder.handle_ref().set_capture(capture);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_capture(&self) -> Option<CaptureOptions> {
+        self.terminal_recorder
+            .as_ref()
+            .map(|recorder| recorder.handle_ref().capture())
+    }
+
+    pub(crate) fn take_recording_feedback(&mut self) -> Option<String> {
+        if self.recording_feedback_reported {
+            return None;
+        }
+        let recorder = self.terminal_recorder.as_ref()?;
+        let status = recorder.status();
+        let label = match status.state {
+            recording::RecordingState::Failed => "failed",
+            recording::RecordingState::Incomplete => "incomplete",
+            recording::RecordingState::Active | recording::RecordingState::Complete => return None,
+        };
+        self.recording_feedback_reported = true;
+        Some(format!(
+            "Terminal recording {label}: {}",
+            status.reason.unwrap_or_else(|| "unknown error".into())
+        ))
     }
 
     pub(crate) fn scroll_history(&mut self, rows: isize) {
