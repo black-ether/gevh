@@ -2073,6 +2073,8 @@ mod close_tests;
 #[cfg(test)]
 mod codex_monitoring_tests;
 #[cfg(test)]
+mod content_access_tests;
+#[cfg(test)]
 mod detached_tests;
 #[cfg(test)]
 mod detail_tests;

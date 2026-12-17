@@ -36,7 +36,7 @@ use crate::pty::PtyTab;
 use crate::session::live::{Reader, Update};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Session as Snapshot;
-use crate::session::{gev, SessionRepository, SessionTitle};
+use crate::session::{gev, SessionAccess, SessionRepository, SessionTitle};
 
 /// Identifies one session for the lifetime of the workspace.
 ///
@@ -613,19 +613,43 @@ impl Workspace {
             .filter(|record| {
                 record.is_demo() || record.is_active_session() || record.is_history_session()
             })
-            .map(|record| SessionSummary {
-                id: record.id,
-                native_id: record.native_id(),
-                harness: record.harness(),
-                title: record.title(),
-                index_title: self.index_title(record),
-                repository: record.repository(),
-                working_dir: record.working_dir(),
-                lifecycle: record.lifecycle_status(),
-                recording: record.recording_path().map(Path::to_path_buf),
-                demo: record.is_demo(),
-            })
+            .map(|record| self.summary(record))
             .collect()
+    }
+
+    /// Lightweight summary for one registered workspace session identity,
+    /// including records that currently have no open view.
+    #[allow(dead_code)]
+    pub(crate) fn session_summary(&self, id: SessionId) -> Option<SessionSummary> {
+        self.sessions
+            .records
+            .get(&id)
+            .map(|record| self.summary(record))
+    }
+
+    /// Structured access to one registered session's installed snapshot by
+    /// workspace identity. Independent of panes, tabs, views and Detail state.
+    #[allow(dead_code)]
+    pub(crate) fn session_access(&self, id: SessionId) -> Option<SessionAccess<'_>> {
+        self.sessions
+            .records
+            .get(&id)
+            .and_then(SessionRecord::content_access)
+    }
+
+    fn summary(&self, record: &SessionRecord) -> SessionSummary {
+        SessionSummary {
+            id: record.id,
+            native_id: record.native_id(),
+            harness: record.harness(),
+            title: record.title(),
+            index_title: self.index_title(record),
+            repository: record.repository(),
+            working_dir: record.working_dir(),
+            lifecycle: record.lifecycle_status(),
+            recording: record.recording_path().map(Path::to_path_buf),
+            demo: record.is_demo(),
+        }
     }
 
     fn session_entry(&self, record: &SessionRecord) -> SessionEntry {
@@ -1537,6 +1561,13 @@ impl SessionRecord {
             SessionSource::Recorded(recorded) => Some(recorded.playback.path()),
             SessionSource::Live(live) => live.path.as_deref().or(self.recording_key.as_deref()),
         }
+    }
+
+    /// Structured content access to this record's current snapshot, independent
+    /// of any pane, tab, view or Detail pin/follow state.
+    #[allow(dead_code)]
+    pub(crate) fn content_access(&self) -> Option<SessionAccess<'_>> {
+        self.snapshot().map(Snapshot::access)
     }
 
     /// The installed snapshot every caller means by "the session", if it has one.

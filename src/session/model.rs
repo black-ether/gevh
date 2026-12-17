@@ -16,6 +16,17 @@ pub enum Evidence {
     Unavailable,
 }
 
+impl Evidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recorded => "Recorded",
+            Self::HashVerified => "HashVerified",
+            Self::Inferred => "Inferred",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Occurrence {
     pub line: usize,
@@ -372,6 +383,39 @@ impl Session {
     }
     pub fn execution(&self) -> impl Iterator<Item = &Activity> {
         self.activities.iter()
+    }
+    /// Activities in chronological Execution order.
+    ///
+    /// The reducer can observe an item on the same line before creating its
+    /// linked model activity. Only that tie is broken, so a late link never
+    /// moves an earlier observation.
+    pub fn execution_order(&self) -> Vec<&Activity> {
+        fn parent(link: &Link) -> Option<&str> {
+            match link {
+                Link::Parent { parent, .. } => Some(parent),
+                Link::RequestedBy(id) => Some(id),
+                _ => None,
+            }
+        }
+        let mut order = Vec::with_capacity(self.activities.len());
+        for row in self
+            .activities
+            .chunk_by(|a, b| a.records[0].line == b.records[0].line)
+        {
+            let start = order.len();
+            order.extend(row);
+            if let Some(model) = row.iter().position(|a| a.round.is_some()) {
+                if let Some(child) = row[..model].iter().position(|a| {
+                    a.links
+                        .iter()
+                        .filter_map(parent)
+                        .any(|id| id == row[model].id)
+                }) {
+                    order[start + child..=start + model].rotate_right(1);
+                }
+            }
+        }
+        order
     }
     pub fn context(&self, n: usize) -> Option<&Round> {
         self.execution()

@@ -394,7 +394,7 @@ fn duration(r: &Observation) -> Option<Duration> {
     Some(Duration::new(d["secs"].as_u64()?, ns as u32))
 }
 
-fn timing(a: &Activity) -> Timing<'_> {
+pub(crate) fn timing(a: &Activity) -> Timing<'_> {
     let completion = a.message_completion.as_deref();
     let evidence = || completion.into_iter().chain(own(a).rev());
     let ms = |key: &str| evidence().find_map(|r| r.native.get(key)?.as_u64());

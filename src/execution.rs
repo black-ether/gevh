@@ -87,25 +87,7 @@ fn parent(link: &Link) -> Option<(&str, Evidence)> {
 /// The reducer observes the item before creating its model on the same row.
 /// Only break that tie. A late link never moves an earlier observation.
 pub(crate) fn wall_order(s: &Session) -> Vec<&Activity> {
-    let mut order = Vec::with_capacity(s.activities.len());
-    for row in s
-        .activities
-        .chunk_by(|a, b| a.records[0].line == b.records[0].line)
-    {
-        let start = order.len();
-        order.extend(row);
-        if let Some(model) = row.iter().position(|a| a.round.is_some()) {
-            if let Some(child) = row[..model].iter().position(|a| {
-                a.links
-                    .iter()
-                    .filter_map(parent)
-                    .any(|(id, _)| id == row[model].id)
-            }) {
-                order[start + child..=start + model].rotate_right(1);
-            }
-        }
-    }
-    order
+    s.execution_order()
 }
 
 fn text(lines: &mut Vec<String>, value: &str) {

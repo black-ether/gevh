@@ -1,11 +1,17 @@
+mod access;
 mod codex;
+#[cfg(test)]
+mod content_tests;
 pub(crate) mod gev;
 pub(crate) mod live;
+mod markdown;
 mod model;
 pub(crate) mod playback;
 pub mod semantic;
 #[cfg(test)]
 mod tests;
+pub use access::*;
+pub use markdown::*;
 pub use model::*;
 use serde_json::Value;
 use std::{
