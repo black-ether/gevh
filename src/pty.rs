@@ -1,12 +1,15 @@
-//! A shell backed by a PTY, read through a background thread and parsed by `vt100`.
+//! A shell backed by a PTY, read through a background thread and parsed by the
+//! terminal emulator boundary in `pty::emulator`.
 //!
-//! This is the `portable-pty` half of what herdr does. It is **not** as faithful as herdr: herdr
-//! embeds `ghostty-vt`, a full terminal model with scrollback and wide-cell correctness. Here the
-//! emulator is `vt100`, which handles cursor addressing, colours, alt-screen entry/exit and basic
-//! SGR, but not everything a modern shell throws at it. The honest summary is: simple commands,
-//! prompts, ANSI colour and most TUIs work; exotic features degrade.
+//! The emulator is replaceable without changing portable-pty transport, process
+//! lifecycle, workspace ownership or pane placement. vt100 remains the default
+//! backend; the `alacritty` Cargo feature selects the alacritty_terminal backend.
 
+mod emulator;
 mod input;
+
+use emulator::Emulator;
+pub use emulator::ScreenSnapshot;
 
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver, TrySendError};
@@ -14,38 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
-
-#[derive(Default)]
-struct TerminalReplies {
-    alternate_scroll: bool,
-    bytes: Vec<u8>,
-}
-
-impl vt100::Callbacks for TerminalReplies {
-    fn unhandled_csi(
-        &mut self,
-        screen: &mut vt100::Screen,
-        prefix: Option<u8>,
-        intermediate: Option<u8>,
-        params: &[&[u16]],
-        command: char,
-    ) {
-        if prefix == Some(b'?')
-            && intermediate.is_none()
-            && matches!(command, 'h' | 'l')
-            && params.contains(&&[1007][..])
-        {
-            self.alternate_scroll = command == 'h';
-        }
-        // ConPTY sends CSI 6 n and waits for a cursor report before it accepts keyboard input.
-        if prefix.is_none() && intermediate.is_none() && params == [&[6][..]] && command == 'n' {
-            let (row, col) = screen.cursor_position();
-            let (_, cols) = screen.size();
-            let col = col.min(cols.get() - 1);
-            let _ = write!(self.bytes, "\x1b[{};{}R", row + 1, col + 1);
-        }
-    }
-}
 
 use std::{
     io,
@@ -111,7 +82,7 @@ pub struct PtyTab {
     pub(crate) seen: std::collections::HashSet<PathBuf>,
     /// Title shown in the tab bar, e.g. `sh`.
     pub title: String,
-    parser: Arc<Mutex<vt100::Parser<TerminalReplies>>>,
+    emulator: Arc<Mutex<Emulator>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -196,14 +167,9 @@ impl PtyTab {
         let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
         let writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(io_err)?));
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
-            nz(size.rows),
-            nz(size.cols),
-            2000,
-            TerminalReplies::default(),
-        )));
+        let emulator = Arc::new(Mutex::new(Emulator::new(size.rows, size.cols)));
         let (tx, rx) = mpsc::sync_channel(1);
-        let parser_for_thread = Arc::clone(&parser);
+        let emulator_for_thread = Arc::clone(&emulator);
         let writer_for_thread = Arc::clone(&writer);
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -211,12 +177,12 @@ impl PtyTab {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let Ok(mut parser) = parser_for_thread.lock() else {
+                        let Ok(mut emulator) = emulator_for_thread.lock() else {
                             break;
                         };
-                        parser.process(&buf[..n]);
-                        let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
-                        drop(parser);
+                        emulator.feed(&buf[..n]);
+                        let replies = emulator.take_replies();
+                        drop(emulator);
                         if !replies.is_empty() {
                             let Ok(mut writer) = writer_for_thread.lock() else {
                                 break;
@@ -241,7 +207,7 @@ impl PtyTab {
             recording_root: None,
             seen: Default::default(),
             title,
-            parser,
+            emulator,
             writer,
             master: pair.master,
             child,
@@ -286,8 +252,8 @@ impl PtyTab {
         if self.size == (cols, rows) {
             return;
         }
-        if let Ok(mut p) = self.parser.lock() {
-            p.set_size(nz(rows), nz(cols));
+        if let Ok(mut emulator) = self.emulator.lock() {
+            emulator.resize(cols, rows);
         }
         let _ = self.master.resize(PtySize {
             rows,
@@ -314,83 +280,25 @@ impl PtyTab {
     }
 
     fn scroll(&mut self, rows: isize) {
-        if let Ok(mut parser) = self.parser.lock() {
-            let screen = parser.screen_mut();
-            screen.set_scrollback(screen.scrollback().saturating_add_signed(rows));
+        if let Ok(mut emulator) = self.emulator.lock() {
+            emulator.scroll(rows);
         }
     }
 
     pub fn scroll_to(&mut self, offset: u16) {
-        if let Ok(mut parser) = self.parser.lock() {
-            parser.screen_mut().set_scrollback(usize::from(offset));
+        if let Ok(mut emulator) = self.emulator.lock() {
+            emulator.scroll_to(offset);
         }
     }
 
     /// The visible screen as rows of cells, so the renderer can restyle them with the app's own
     /// styles instead of trusting the pty to have drawn a background.
     pub fn screen_snapshot(&self) -> ScreenSnapshot {
-        let Ok(parser) = self.parser.lock() else {
-            return ScreenSnapshot::default();
-        };
-        let screen = parser.screen();
-        let (rows, cols) = screen.size();
-        let (rows, cols) = (rows.get(), cols.get());
-        let mut out = Vec::with_capacity(rows as usize);
-        for r in 0..rows {
-            let mut line = Vec::with_capacity(cols as usize);
-            for c in 0..cols {
-                match screen.cell(r, c) {
-                    Some(cell) => {
-                        let mut text = cell.contents().to_string();
-                        if text.is_empty() {
-                            text.push(' ');
-                        }
-                        let mut modifiers = ratatui::style::Modifier::empty();
-                        if cell.bold() {
-                            modifiers |= ratatui::style::Modifier::BOLD;
-                        }
-                        if cell.italic() {
-                            modifiers |= ratatui::style::Modifier::ITALIC;
-                        }
-                        if cell.underline() {
-                            modifiers |= ratatui::style::Modifier::UNDERLINED;
-                        }
-                        if cell.inverse() {
-                            modifiers |= ratatui::style::Modifier::REVERSED;
-                        }
-                        line.push(Cell {
-                            text,
-                            fg: conv(cell.fgcolor()),
-                            bg: Some(conv(cell.bgcolor())),
-                            modifiers,
-                            wide: cell.is_wide(),
-                            wide_cont: cell.is_wide_continuation(),
-                        });
-                    }
-                    None => line.push(Cell::blank()),
-                }
-            }
-            out.push(line);
-        }
-        let cursor = (screen.scrollback() == 0 && !screen.hide_cursor()).then(|| {
-            let (row, col) = screen.cursor_position();
-            (col.min(cols - 1), row)
-        });
-        ScreenSnapshot {
-            lines: out,
-            cursor,
-            scrollback: screen.scrollback() as u16,
-            history: screen.scrollback_len() as u16,
-        }
+        self.emulator
+            .lock()
+            .map(|emulator| emulator.snapshot())
+            .unwrap_or_default()
     }
-}
-
-#[derive(Default)]
-pub struct ScreenSnapshot {
-    pub lines: Vec<Vec<Cell>>,
-    pub cursor: Option<(u16, u16)>,
-    pub scrollback: u16,
-    pub history: u16,
 }
 
 impl Drop for PtyTab {
@@ -399,79 +307,8 @@ impl Drop for PtyTab {
     }
 }
 
-/// One screen cell, already resolved to a ratatui colour.
-#[derive(Clone, Debug)]
-pub struct Cell {
-    pub text: String,
-    pub fg: ratatui::style::Color,
-    pub bg: Option<ratatui::style::Color>,
-    pub modifiers: ratatui::style::Modifier,
-    pub wide: bool,
-    pub wide_cont: bool,
-}
-
-impl Cell {
-    fn blank() -> Self {
-        Self {
-            text: " ".to_string(),
-            fg: ratatui::style::Color::Reset,
-            bg: None,
-            modifiers: ratatui::style::Modifier::empty(),
-            wide: false,
-            wide_cont: false,
-        }
-    }
-}
-
-fn conv(c: vt100::Color) -> ratatui::style::Color {
-    use ratatui::style::Color as R;
-    match c {
-        vt100::Color::Default => R::Reset,
-        vt100::Color::Idx(i) => match i {
-            0 => R::Black,
-            1 => R::Red,
-            2 => R::Green,
-            3 => R::Yellow,
-            4 => R::Blue,
-            5 => R::Magenta,
-            6 => R::Cyan,
-            7 => R::Gray,
-            8 => R::DarkGray,
-            9 => R::LightRed,
-            10 => R::LightGreen,
-            11 => R::LightYellow,
-            12 => R::LightBlue,
-            13 => R::LightMagenta,
-            14 => R::LightCyan,
-            15 => R::White,
-            n => R::Indexed(n),
-        },
-        vt100::Color::Rgb(r, g, b) => R::Rgb(r, g, b),
-    }
-}
-
-/// vt100 0.18 takes `NonZeroU16` dimensions; rows and cols are already clamped to >= 1.
-fn nz(v: u16) -> std::num::NonZeroU16 {
-    std::num::NonZeroU16::new(v.max(1)).expect("clamped to at least 1")
-}
-
 fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reports_the_current_cursor_position_for_a_split_query() {
-        let mut parser =
-            vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalReplies::default());
-        parser.process(b"\x1b[3;4H\x1b[6");
-        assert!(parser.callbacks().bytes.is_empty());
-        parser.process(b"n\x1b[1;80Hx\x1b[6n");
-        assert_eq!(parser.callbacks().bytes, b"\x1b[3;4R\x1b[1;80R");
-    }
 }
 
 #[cfg(test)]

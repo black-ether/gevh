@@ -7,6 +7,13 @@ description = "Throwaway visual prototype of the Session (fake data, no producti
 # Demo, bench and local session inspector. `cargo run` means the demo.
 default-run = "gevh"
 
+[features]
+# vt100 remains the default backend. Build the isolated Alacritty backend with
+# `--no-default-features --features alacritty`.
+default = ["vt100"]
+vt100 = ["dep:vt100"]
+alacritty = ["dep:alacritty_terminal"]
+
 # Pins copied from gev-editor. Do not bump without asking.
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +34,9 @@ unicode-segmentation = "1.14.0"
 # and Windows (ConPTY). This is the only new dependency.
 portable-pty = "0.9.0"
 # Parses the pty's raw output into a screen. Lighter than herdr's ghostty-vt: pure Rust, no FFI.
-vt100 = "0.18.1"
+vt100 = { version = "0.18.1", optional = true }
+# Optional alternate emulator backend selected by the `alacritty` feature.
+alacritty_terminal = { version = "=0.26.0", default-features = false, optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]

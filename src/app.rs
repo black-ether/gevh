@@ -1510,7 +1510,7 @@ impl App {
             && kind
                 .emoji()
                 .width()
-                .is_some_and(|w| w <= size.dims().0.into())
+                .is_some_and(|w| w <= usize::from(size.dims().0))
         {
             kind.emoji().to_string()
         } else {

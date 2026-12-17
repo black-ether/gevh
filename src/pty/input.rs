@@ -1,35 +1,11 @@
 //! Input is negotiated on the reader thread. Never use a rendered frame for modes.
-use super::{PtyTab, TerminalReplies};
+use super::emulator::{InputModes, MouseEncoding as Encoding, MouseTracking as Tracking};
+use super::PtyTab;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseButton, MouseEventKind as Mouse,
 };
-use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Tracking};
 
-#[derive(Default, Clone, Copy)]
-struct Modes {
-    tracking: Tracking,
-    encoding: Encoding,
-    alternate: bool,
-    alternate_scroll: bool,
-    cursor: bool,
-    keypad: bool,
-    paste: bool,
-}
-
-impl Modes {
-    fn read(parser: &vt100::Parser<TerminalReplies>) -> Self {
-        let s = parser.screen();
-        Self {
-            tracking: s.mouse_protocol_mode(),
-            encoding: s.mouse_protocol_encoding(),
-            alternate: s.alternate_screen(),
-            alternate_scroll: parser.callbacks().alternate_scroll,
-            cursor: s.application_cursor(),
-            keypad: s.application_keypad(),
-            paste: s.bracketed_paste(),
-        }
-    }
-
+impl InputModes {
     fn paste(self, text: &str) -> Vec<u8> {
         if self.paste {
             format!("\x1b[200~{text}\x1b[201~").into_bytes()
@@ -106,10 +82,10 @@ impl Modes {
 }
 
 impl PtyTab {
-    fn modes(&self) -> Modes {
-        self.parser
+    fn modes(&self) -> InputModes {
+        self.emulator
             .lock()
-            .map(|p| Modes::read(&p))
+            .map(|emulator| emulator.modes())
             .unwrap_or_default()
     }
     pub(crate) fn key(&mut self, key: KeyEvent) {
@@ -129,7 +105,7 @@ impl PtyTab {
     /// True if this event belongs to the terminal, including host scrollback.
     pub(crate) fn mouse(&mut self, event: Mouse, mods: KeyModifiers, x: u16, y: u16) -> bool {
         let modes = if self.exit.is_some() {
-            Modes::default()
+            InputModes::default()
         } else {
             self.modes()
         };
@@ -157,7 +133,7 @@ impl PtyTab {
 }
 /// Turns a crossterm key into the bytes a terminal would send. This is the part that makes a real
 /// shell usable: arrows are `ESC [ A`, Ctrl-A is `0x01`, Alt-x is `ESC x`.
-fn encode_key(key: KeyEvent, modes: Modes) -> Vec<u8> {
+fn encode_key(key: KeyEvent, modes: InputModes) -> Vec<u8> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -272,7 +248,7 @@ mod tests {
     const N: KeyModifiers = KeyModifiers::NONE;
     #[test]
     fn tracking_and_coordinate_limits() {
-        let mut m = Modes {
+        let mut m = InputModes {
             tracking: Tracking::Press,
             ..Default::default()
         };
@@ -303,21 +279,17 @@ mod tests {
     }
     #[test]
     fn successive_batches_change_wheel_keys_and_paste() {
-        let mut p = vt100::Parser::new_with_callbacks(
-            super::super::nz(10),
-            super::super::nz(40),
-            10,
-            TerminalReplies::default(),
-        );
-        let wheel = |p: &_| Modes::read(p).mouse(ScrollDown, N, 3, 4);
+        use super::super::emulator::Emulator;
+        let mut emulator = Emulator::with_history(10, 40, 10);
+        let wheel = |emulator: &Emulator| emulator.modes().mouse(ScrollDown, N, 3, 4);
         let up = KeyEvent::new(KeyCode::Up, N);
-        assert_eq!(wheel(&p), None);
-        assert_eq!(encode_key(up, Modes::read(&p)), b"\x1b[A");
-        p.process(b"\x1b[?1049h\x1b[?100");
-        assert_eq!(wheel(&p), None);
-        p.process(b"7h\x1b[?1h\x1b[?2004h\x1b=");
-        let m = Modes::read(&p);
-        assert_eq!(wheel(&p).unwrap(), b"\x1bOB");
+        assert_eq!(wheel(&emulator), None);
+        assert_eq!(encode_key(up, emulator.modes()), b"\x1b[A");
+        emulator.feed(b"\x1b[?1049h\x1b[?100");
+        assert_eq!(wheel(&emulator), None);
+        emulator.feed(b"7h\x1b[?1h\x1b[?2004h\x1b=");
+        let m = emulator.modes();
+        assert_eq!(wheel(&emulator).unwrap(), b"\x1bOB");
         assert_eq!(encode_key(up, m), b"\x1bOA");
         assert_eq!(
             encode_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL), m),
@@ -331,12 +303,12 @@ mod tests {
         pad.state = KeyEventState::KEYPAD;
         assert_eq!(encode_key(pad, m), b"\x1bOy");
         assert_eq!(m.paste("a\nb"), b"\x1b[200~a\nb\x1b[201~");
-        p.process(b"\x1b[?1000;1006h");
-        assert_eq!(wheel(&p).unwrap(), b"\x1b[<65;4;5M");
-        p.process(b"\x1b[?1000;1007;1;2004l");
-        assert_eq!(wheel(&p), None);
-        assert_eq!(Modes::read(&p).paste("a\nb"), b"a\nb");
-        p.process(b"\x1b[?47l\x1b[?1007h");
-        assert_eq!(wheel(&p), None);
+        emulator.feed(b"\x1b[?1000;1006h");
+        assert_eq!(wheel(&emulator).unwrap(), b"\x1b[<65;4;5M");
+        emulator.feed(b"\x1b[?1000;1007;1;2004l");
+        assert_eq!(wheel(&emulator), None);
+        assert_eq!(emulator.modes().paste("a\nb"), b"a\nb");
+        emulator.feed(b"\x1b[?47l\x1b[?1007h");
+        assert_eq!(wheel(&emulator), None);
     }
 }
