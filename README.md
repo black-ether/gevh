@@ -18,7 +18,7 @@ Humans navigate these resources visually. Future native gev integration will all
 
 The objective is to make agent work observable, navigable and accessible without requiring every piece of information to occupy the model's context.
 
-Implemented today: terminal panes with detach and attach, concurrent live monitoring of recorded `gev` sessions, Execution and Context walls, Detail inspection, recorded playback with seeking, and the local `gevh::session` library with `inspect` and `bench` binaries. Planned: native `gev` integration that exposes sessions, terminals and execution records to agents, and further harnesses beyond the current `gev` and Codex recording readers.
+Implemented today: terminal panes with detach and attach, concurrent live monitoring of recorded `gev` sessions and Codex rollouts (`--watch-codex`), the harness-aware Discover catalog, Execution and Context walls, Detail inspection, recorded playback with seeking, and the local `gevh::session` library with `inspect` and `bench` binaries. Planned: native `gev` integration that exposes sessions, terminals and execution records to agents, and further harnesses beyond the current `gev` and Codex adapters.
 
 ## Build and run
 
@@ -29,6 +29,7 @@ cargo build --release
 cargo run --release                 # synthetic demo; submit a request to start
 cargo run --release -- --stress     # 5,000-brick stress demo
 cargo run --release -- --gev FILE   # managed gev editor pane for FILE
+cargo run --release -- --watch-codex # also monitor new and growing Codex rollouts
 cargo run --release -- --session codex tests/fixtures/codex.jsonl
 cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl
 cargo run --release -- --help       # usage, no terminal needed
@@ -47,7 +48,9 @@ cargo run --release --bin inspect -- gev <events.jsonl> [round]  # read-only JSO
 
 Start `gevh`, open a shell with `Ctrl-R` (or split with `Alt-L` / `Alt-J`) and run `gev open Cargo.toml` from the repository. Press `a` in the editor to start logging; no request is needed. The Session shows **Monitoring**, and the recording attaches to the shell's private logging directory. Recordings may contain prompts, files and answers and remain on disk. An existing `GEV_AI_LOG_DIR` or `ai.toml` logging destination disables automatic attachment. See [session discovery, history and recording import](docs/SESSION-IMPORT.md#ordinary-terminal-panes).
 
-Every live recording is monitored concurrently with its own reader. Records stay inspectable after completion or disconnection. In the tab menu, `s` lists active sessions and `h` lists history: Enter binds the pane's Session tab to a record, and `x` removes it. Each new live session gets a Session tab labelled with its harness and session id (for example `gev1`); automatic tabs close when their session ends, while manually opened or rebound views stay. When the last automatic Session tab has nowhere to fall back to, it shows an empty **No active sessions** view, which the next live session adopts.
+Every live recording is monitored concurrently with its own reader, whether it comes from a gev terminal or a Codex rollout. Records stay inspectable after completion or disconnection. In a Session tab's menu, `s` lists active sessions and `h` opens **Discover**, the harness-aware catalog of retained workspace sessions and on-disk recordings with Codex and gev tabs; its catalog loads on demand. Enter inspects, Ctrl+F follows live, `x` removes a retained record and Ctrl+R refreshes. Each new live session gets a Session tab labelled with its harness and session id (for example `gev1`); automatic tabs close when their session ends, while manually opened or rebound views stay. When the last automatic Session tab has nowhere to fall back to, it shows an empty **No active sessions** view, which the next live session adopts.
+
+`--watch-codex` additionally monitors Codex rollouts under `CODEX_HOME/sessions` (default `~/.codex/sessions`) without terminal association: existing recordings are baselined as history, and new or growing recordings are followed as they append. Recorded working directory and session-start branch and commit come from the rollout itself; the conversation title comes from Codex's `session_index.jsonl` and is kept distinct from recorded metadata. See [session discovery, history and recording import](docs/SESSION-IMPORT.md#live-codex-monitoring).
 
 `--gev FILE` opens a managed pane running `gev open FILE` with its own private logging directory. The installed gev-editor extension must inherit its environment. Press `a` in the editor to start logging. Logs may include document text and prompts. Each launch has its own waiting record, terminal association and lifecycle. See [managed gev](docs/SESSION-IMPORT.md#managed-gev).
 
@@ -58,7 +61,7 @@ Every live recording is monitored concurrently with its own reader. Records stay
 ## Interface
 
 - **Panes**: the area under the top bar is a BSP pane tree. `Alt-L` and `Alt-J` split the focused pane side by side or stacked, `Alt-Z` zooms it, `Alt-↑` / `Alt-↓` resize it by 2%, dragging a divider resizes both sides, and `Ctrl+Alt+arrows` move focus. On terminals at least 76×24, startup opens a workspace: imported sessions split off a Detail pane, while the synthetic demo opens Feedback and Request panes.
-- **Tabs**: every pane has a tab strip: Session, `D` (Detail), Feedback, Request and one tab per shell. Right-click a tab for the type menu (`1`–`5`), `d` detach, `t` detached terminals, `s` sessions and `h` history. Shift-click `+` reopens closed tabs. Closing a Terminal tab terminates its process; closing a pane detaches its terminals, which keep running and can be reattached from `t`.
+- **Tabs**: every pane has a tab strip: Session, `D` (Detail), Feedback, Request and one tab per shell. Right-click a tab for the type menu (`1`–`5`), `d` detach, `t` detached terminals, `s` sessions and `h` Discover (session and Discover entries appear only on a Session tab). Shift-click `+` reopens closed tabs. Closing a Terminal tab terminates its process; closing a pane detaches its terminals, which keep running and can be reattached from `t`.
 - **Session wall**: Execution shows activities as bricks; Context shows model rounds with their ordered inputs. Click **Execution / Context** in the toolbar to switch; each Session view keeps its own mode, selection, scroll, Follow state, pan and brick size. `←` / `→` step through arrival order, `k` / `j` move by row, and `Enter` opens Detail. Brick grammar, density, panning and the input-token axis are in [the Context wall guide](docs/context-wall/README.md); Execution Detail content is in [Semantic activities](docs/SEMANTIC-ACTIVITY.md), [activity duration](docs/ACTIVITY-DURATION.md) and [model response timing](docs/MODEL-RESPONSE-TIMING.md); Execution colors are in [duration profiles](docs/DURATION-PROFILE.md). `t` cycles brick size Small → Large → Micro → Compact; `e` switches text glyphs to emoji mode, which draws glyphs on a black board without block fills; `a` toggles animation while the synthetic demo is running.
 - **Detail**: `D` shows the selected activity or context input: header with status, direction, token count and elapsed time, the clickable `↗ file` link (`o` opens it), and the recorded content. `p` pins or unpins the Detail target, `Enter` toggles Metadata, and **Live** follows current observation progress. `--no-osc8` disables OSC 8 hyperlink emission; clicking the link and `o` still open the file.
 - **Feedback and Request**: in the synthetic demo, the Request tab accepts a question and `Enter` starts local context gathering; Feedback renders the mock answer as Markdown or static HTML. Imported sessions inspect recorded answers and prompts in Detail instead.
@@ -83,7 +86,7 @@ Defaults shown on screen and editable in Settings:
 | `Ctrl-W` | close the focused pane (its terminals detach); on the last pane, open the quit prompt |
 | `Ctrl-←` / `Ctrl-→` | previous / next tab |
 | `Ctrl+Alt+Arrow` | move focus to the neighboring pane |
-| Right-click a tab | type menu (`1`–`5`), `d` detach, `t` detached terminals, `s` sessions, `h` history |
+| Right-click a tab | type menu (`1`–`5`), `d` detach, `t` detached terminals, `s` sessions, `h` Discover |
 | Shift-click `+` | restore closed tabs in that pane |
 | `←` / `→`, `k` / `j` | select a brick by arrival order / by row |
 | `Enter` | submit the prompt or open Detail for the selection |

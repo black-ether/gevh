@@ -57,6 +57,16 @@ impl App {
         }
     }
 
+    /// Load one harness catalog, refreshing the bounded Codex title index
+    /// alongside a Codex load so the summary and presentation titles stay
+    /// current with the index.
+    fn load_catalog(&mut self, harness: Harness) -> (Vec<CatalogEntry>, Option<String>) {
+        if harness == Harness::Codex {
+            self.ws.refresh_codex_index();
+        }
+        catalog::load(&self.ws, harness)
+    }
+
     /// Open the harness-aware Discover popup from a Session tab's menu. The
     /// selected harness catalog is loaded here and nowhere earlier.
     pub(super) fn open_discover_menu(&mut self) -> bool {
@@ -68,7 +78,7 @@ impl App {
         self.session_menu = None;
         let mut menu = DiscoverMenu::default();
         let harness = menu.harness;
-        let (entries, error) = catalog::load(&self.ws, harness);
+        let (entries, error) = self.load_catalog(harness);
         menu.set_cache(harness, entries, error);
         menu.refilter();
         self.discover_menu = Some(menu);
@@ -102,7 +112,7 @@ impl App {
         menu.harness = harness;
         menu.selected = 0;
         if menu.cache[harness.index()].is_none() {
-            let (entries, error) = catalog::load(&self.ws, harness);
+            let (entries, error) = self.load_catalog(harness);
             if let Some(menu) = &mut self.discover_menu {
                 menu.set_cache(harness, entries, error);
             }
@@ -119,7 +129,7 @@ impl App {
         let Some(harness) = self.discover_menu.as_ref().map(|menu| menu.harness) else {
             return false;
         };
-        let (entries, error) = catalog::load(&self.ws, harness);
+        let (entries, error) = self.load_catalog(harness);
         if let Some(menu) = &mut self.discover_menu {
             menu.set_cache(harness, entries, error);
             menu.refilter();

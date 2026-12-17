@@ -1084,3 +1084,173 @@ fn codex_discovery_cost() {
     );
     cleanup(&root);
 }
+
+fn write_title_index(sessions_root: &Path, entries: &[serde_json::Value]) {
+    let index = sessions_root.parent().unwrap().join("session_index.jsonl");
+    let body = entries
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    std::fs::write(index, body).unwrap();
+}
+
+fn buffer_rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect()
+}
+
+#[test]
+fn codex_recorded_metadata_reaches_summary_presentation_and_index_title() {
+    use crate::session::{RepositoryFileState, SessionRepository, SessionTitle};
+
+    let base = temp_root("metadata");
+    let root = base.join("sessions");
+    std::fs::create_dir_all(&root).unwrap();
+    let uuid = "66666666-1111-2222-3333-666666666666";
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    write_title_index(&root, &[json!({"id": uuid, "thread_name": "Indexed talk"})]);
+
+    let mut app = App::new();
+    app.watch_codex(root.clone());
+    app.tick();
+    let path = rollout_path(
+        &root,
+        "2026",
+        "12",
+        "17",
+        &format!("rollout-2026-12-17T00-00-00-{uuid}.jsonl"),
+    );
+    let mut text = meta_line(json!({
+        "id": uuid,
+        "session_id": "session-meta",
+        "cli_version": "0.177.3",
+        "cwd": "/work/alpha",
+        "git": {"branch": "main", "commit_hash": head}
+    }));
+    text.push_str(&completed_turn(uuid, "turn-1", 1));
+    std::fs::write(&path, text).unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, uuid).is_some_and(|id| following(app, id))
+    });
+    let id = record_for_thread(&app, uuid).unwrap();
+
+    // Recorded metadata stays recorded: cwd and session-start Git only, with
+    // no invented repository root, name, file status or recorded title.
+    let record = app.ws.get(id).unwrap();
+    assert_eq!(record.title(), SessionTitle::Unavailable);
+    assert_eq!(record.native_id().as_deref(), Some(uuid));
+    let snapshot = record.snapshot().unwrap();
+    assert_eq!(
+        snapshot.metadata.working_dir.as_deref(),
+        Some("/work/alpha")
+    );
+    let repository = record.repository().repository().cloned().unwrap();
+    assert_eq!(repository.branch.as_deref(), Some("main"));
+    assert_eq!(repository.head.as_deref(), Some(head));
+    assert_eq!(repository.root, None);
+    assert_eq!(repository.name, None);
+    assert_eq!(
+        repository.file_status.state,
+        RepositoryFileState::Unavailable
+    );
+    assert_eq!(
+        snapshot.metadata.title,
+        SessionTitle::Unavailable,
+        "the index title never rewrites recorded metadata"
+    );
+
+    // Summary exposes recorded metadata and the index title separately.
+    let summaries = app.ws.session_summaries();
+    let summary = summaries.iter().find(|entry| entry.id == id).unwrap();
+    assert_eq!(summary.harness, "codex");
+    assert_eq!(summary.title, SessionTitle::Unavailable);
+    assert_eq!(
+        summary.index_title,
+        SessionTitle::Established("Indexed talk".into()),
+        "the Codex index provides the conversation title"
+    );
+    assert_eq!(summary.working_dir.as_deref(), Some("/work/alpha"));
+    assert_eq!(summary.repository, SessionRepository::Present(repository));
+
+    // Presentation: bottom bar shows the index title, and the repository row
+    // shows only recorded fields labelled as session start.
+    let rows = buffer_rows(&mut app, 160, 24);
+    let bottom = &rows[23];
+    assert!(bottom.contains("Indexed talk"), "{bottom}");
+    assert!(!bottom.contains("Untitled"), "{bottom}");
+    let repository_row = &rows[22];
+    assert!(
+        repository_row.contains("main · abcdef1 · at session start"),
+        "{repository_row}"
+    );
+    assert!(!repository_row.contains("unknown"), "{repository_row}");
+    assert!(
+        !repository_row.contains("Status unavailable"),
+        "{repository_row}"
+    );
+
+    // Discover reuses the same index title for the active retained session,
+    // keeping the index source distinct from recorded metadata.
+    let pane = app.win.layout.focus();
+    let tab_id = app
+        .win
+        .tab_strip(pane)
+        .and_then(TabStrip::active_tab)
+        .map(Tab::id)
+        .expect("an automatic Session tab exists");
+    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
+    app.tab_menu_tab = Some(tab_id);
+    assert!(app.open_discover_menu());
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.native_id == uuid)
+        .expect("active session listed once");
+    assert_eq!(
+        entry.title,
+        SessionTitle::Established("Indexed talk".into())
+    );
+    assert_eq!(
+        entry.title_source,
+        super::catalog::CatalogTitleSource::CodexIndex
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.native_id == uuid)
+            .count(),
+        1,
+        "retained record and disk recording deduplicate"
+    );
+
+    // The index is the latest title: a rename appears after the next catalog
+    // refresh while the recorded metadata title remains unavailable.
+    write_title_index(&root, &[json!({"id": uuid, "thread_name": "Renamed talk"})]);
+    assert!(app.refresh_discover_menu());
+    let entries = app.discover_menu.as_ref().unwrap().entries();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.native_id == uuid)
+        .unwrap();
+    assert_eq!(
+        entry.title,
+        SessionTitle::Established("Renamed talk".into())
+    );
+    let summaries = app.ws.session_summaries();
+    let summary = summaries.iter().find(|entry| entry.id == id).unwrap();
+    assert_eq!(
+        summary.index_title,
+        SessionTitle::Established("Renamed talk".into())
+    );
+    assert_eq!(summary.title, SessionTitle::Unavailable);
+    assert_eq!(app.ws.get(id).unwrap().title(), SessionTitle::Unavailable);
+    let rows = buffer_rows(&mut app, 160, 24);
+    assert!(rows[23].contains("Renamed talk"), "{}", rows[23]);
+    drop(app);
+    cleanup(&base);
+}

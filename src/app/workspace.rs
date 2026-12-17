@@ -28,7 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::codex_watch::{CodexCandidate, Watch as CodexWatch};
+use super::codex_watch::{self, CodexCandidate, Watch as CodexWatch};
 use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
@@ -124,8 +124,13 @@ pub(crate) struct SessionSummary {
     pub(crate) native_id: Option<String>,
     pub(crate) harness: String,
     pub(crate) title: SessionTitle,
+    /// Latest title read from the Codex title index for this thread. Kept
+    /// separate from the recorded metadata title above.
+    pub(crate) index_title: SessionTitle,
     /// Recorded repository metadata, including its availability state.
     pub(crate) repository: SessionRepository,
+    /// Latest recorded working directory (session-level or repository cwd).
+    pub(crate) working_dir: Option<String>,
     pub(crate) lifecycle: &'static str,
     pub(crate) recording: Option<PathBuf>,
     pub(crate) demo: bool,
@@ -183,6 +188,9 @@ pub(crate) struct Workspace {
     /// independently of live discovery; catalog scans never disturb the
     /// watcher baseline.
     codex_recordings_root: Option<PathBuf>,
+    /// Latest bounded read of the Codex title index beside that root. Reloaded
+    /// when the root is configured and whenever the Codex catalog loads.
+    codex_index: BTreeMap<String, String>,
     /// Explicit gev recording-root override for the on-demand catalog. When
     /// empty, the catalog uses the known supported logging locations.
     gev_recordings_roots: Vec<PathBuf>,
@@ -209,6 +217,7 @@ impl Default for Workspace {
             discovery: Discovery::new(),
             codex_watch: None,
             codex_recordings_root: None,
+            codex_index: BTreeMap::new(),
             gev_recordings_roots: Vec::new(),
             shells: BTreeMap::new(),
             missing_shells: BTreeMap::new(),
@@ -609,7 +618,9 @@ impl Workspace {
                 native_id: record.native_id(),
                 harness: record.harness(),
                 title: record.title(),
+                index_title: self.index_title(record),
                 repository: record.repository(),
+                working_dir: record.working_dir(),
                 lifecycle: record.lifecycle_status(),
                 recording: record.recording_path().map(Path::to_path_buf),
                 demo: record.is_demo(),
@@ -697,16 +708,42 @@ impl Workspace {
     pub(crate) fn watch_codex(&mut self, root: PathBuf) {
         self.codex_recordings_root = Some(root.clone());
         self.codex_watch = Some(CodexWatch::new(root));
+        self.refresh_codex_index();
     }
 
     /// Configure the trusted Codex sessions root for the on-demand recording
     /// catalog without enabling automatic live discovery.
     pub(crate) fn configure_codex_recordings(&mut self, root: PathBuf) {
         self.codex_recordings_root = Some(root);
+        self.refresh_codex_index();
     }
 
     pub(crate) fn codex_catalog_root(&self) -> Option<&Path> {
         self.codex_recordings_root.as_deref()
+    }
+
+    /// Reload the bounded Codex title index beside the trusted sessions root.
+    /// Called when the root is configured and whenever the Codex catalog loads,
+    /// never during ticks or rendering.
+    pub(crate) fn refresh_codex_index(&mut self) {
+        self.codex_index = self
+            .codex_recordings_root
+            .as_deref()
+            .map(codex_watch::index_titles)
+            .unwrap_or_default();
+    }
+
+    /// The latest Codex title-index title for a record's native identity, when
+    /// indexed. Recorded metadata stays separate in `SessionRecord::title`.
+    pub(crate) fn index_title(&self, record: &SessionRecord) -> SessionTitle {
+        if !record.harness().eq_ignore_ascii_case("codex") {
+            return SessionTitle::Unavailable;
+        }
+        record
+            .native_id()
+            .and_then(|id| self.codex_index.get(&id))
+            .map(|title| SessionTitle::Established(title.clone()))
+            .unwrap_or(SessionTitle::Unavailable)
     }
 
     /// Restrict the on-demand gev catalog to explicit trusted roots.
@@ -1469,6 +1506,19 @@ impl SessionRecord {
             .map_or(SessionRepository::Unavailable, |snapshot| {
                 snapshot.metadata.repository.clone()
             })
+    }
+
+    /// The latest working directory recorded for the session, falling back to
+    /// the recorded repository cwd for harnesses that only record it there.
+    pub(crate) fn working_dir(&self) -> Option<String> {
+        let snapshot = self.snapshot()?;
+        snapshot.metadata.working_dir.clone().or_else(|| {
+            snapshot
+                .metadata
+                .repository
+                .repository()
+                .and_then(|repository| repository.working_dir.clone())
+        })
     }
 
     /// The session's recording path when its source is backed by a recording.

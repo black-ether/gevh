@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -159,6 +160,45 @@ impl Watch {
         self.baseline.insert(path.to_path_buf(), len);
         self.retry.remove(path);
     }
+}
+
+/// Title-index read bounds: the index is small but never read unbounded.
+const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_INDEX_LINES: usize = 8192;
+
+/// Latest Codex thread titles from the `session_index.jsonl` next to the
+/// trusted sessions root. Missing or malformed rows are ignored; the read is
+/// bounded by file size and line count. Titles come only from the index and
+/// are kept distinct from recorded session metadata.
+pub(crate) fn index_titles(sessions_root: &Path) -> BTreeMap<String, String> {
+    let Some(parent) = sessions_root.parent() else {
+        return BTreeMap::new();
+    };
+    let index = parent.join("session_index.jsonl");
+    let Ok(file) = std::fs::File::open(index) else {
+        return BTreeMap::new();
+    };
+    let reader = BufReader::new(file.take(MAX_INDEX_BYTES));
+    let mut titles = BTreeMap::new();
+    for line in reader.lines().take(MAX_INDEX_LINES) {
+        let Ok(line) = line else {
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(name) = value["thread_name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        titles.insert(id.to_owned(), name.to_owned());
+    }
+    titles
 }
 
 /// One eligible recording in the on-demand catalog. Catalog construction is

@@ -27,8 +27,8 @@ fn repository(
 ) -> Repository {
     Repository {
         working_dir: Some(format!("/work/{name}")),
-        root: format!("/work/{name}"),
-        name: name.to_owned(),
+        root: Some(format!("/work/{name}")),
+        name: Some(name.to_owned()),
         branch: branch.map(str::to_owned),
         detached,
         head: head.map(str::to_owned),
@@ -156,9 +156,11 @@ fn enumeration_includes_repository_metadata_and_availability() {
         .repository()
         .expect("active repository metadata");
     assert!(active_entry.repository.is_available());
+    assert_eq!(active_entry.working_dir.as_deref(), Some("/work/alpha"));
+    assert_eq!(active_entry.index_title, SessionTitle::Unavailable);
     assert_eq!(recorded.working_dir.as_deref(), Some("/work/alpha"));
-    assert_eq!(recorded.root, "/work/alpha");
-    assert_eq!(recorded.name, "alpha");
+    assert_eq!(recorded.root.as_deref(), Some("/work/alpha"));
+    assert_eq!(recorded.name.as_deref(), Some("alpha"));
     assert_eq!(recorded.branch.as_deref(), Some("feature/repo"));
     assert_eq!(recorded.head.as_deref(), Some(head));
     assert!(!recorded.detached);
@@ -579,8 +581,14 @@ fn detached_head_missing_commit_and_narrow_width_repository_bar() {
     }
     let snapshot = app.snapshot().unwrap();
     let recorded = snapshot.metadata.repository.repository().unwrap();
-    assert_eq!(recorded.name, "a-very-long-repository-name");
-    assert_eq!(recorded.root, "/work/a-very-long-repository-name");
+    assert_eq!(
+        recorded.name.as_deref(),
+        Some("a-very-long-repository-name")
+    );
+    assert_eq!(
+        recorded.root.as_deref(),
+        Some("/work/a-very-long-repository-name")
+    );
     assert_eq!(recorded.head.as_deref(), Some(head));
     assert_eq!(
         recorded.file_status.state,

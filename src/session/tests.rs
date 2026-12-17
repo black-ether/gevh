@@ -995,8 +995,8 @@ fn gev_repository_metadata_updates_clearing_and_activity_isolation() {
         .expect("repository metadata");
     assert!(snapshot.metadata.repository.is_available());
     assert_eq!(present.working_dir.as_deref(), Some("/work"));
-    assert_eq!(present.root, "/work/repo-one");
-    assert_eq!(present.name, "repo-one");
+    assert_eq!(present.root.as_deref(), Some("/work/repo-one"));
+    assert_eq!(present.name.as_deref(), Some("repo-one"));
     assert_eq!(present.branch.as_deref(), Some("main"));
     assert!(!present.detached);
     assert_eq!(present.head.as_deref(), Some(head));
@@ -1038,7 +1038,7 @@ fn gev_repository_metadata_updates_clearing_and_activity_isolation() {
     );
     let snapshot = reader.snapshot();
     let present = snapshot.metadata.repository.repository().unwrap();
-    assert_eq!(present.name, "repo-two");
+    assert_eq!(present.name.as_deref(), Some("repo-two"));
     assert_eq!(present.branch_label(), "feature");
     assert_eq!(present.file_status.state, RepositoryFileState::Modified);
     assert_eq!(present.file_status.index, None);
@@ -1059,8 +1059,14 @@ fn gev_repository_metadata_updates_clearing_and_activity_isolation() {
         SessionTitle::Established("Title stays".into())
     );
     assert_eq!(
-        snapshot.metadata.repository.repository().unwrap().name,
-        "repo-two",
+        snapshot
+            .metadata
+            .repository
+            .repository()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("repo-two"),
         "title updates leave repository metadata untouched"
     );
 
@@ -1098,7 +1104,7 @@ fn gev_repository_metadata_updates_clearing_and_activity_isolation() {
     );
     let after = reader.snapshot();
     let present = after.metadata.repository.repository().unwrap();
-    assert_eq!(present.name, "repo-detached");
+    assert_eq!(present.name.as_deref(), Some("repo-detached"));
     assert_eq!(present.branch_label(), "detached");
     assert_eq!(present.short_head(), None);
     assert_eq!(present.file_status.state, RepositoryFileState::Unavailable);
@@ -1141,7 +1147,7 @@ fn gev_session_start_repository_and_foreign_metadata_rejection() {
         SessionTitle::Established("Started".into())
     );
     let present = snapshot.metadata.repository.repository().unwrap();
-    assert_eq!(present.name, "repo-start");
+    assert_eq!(present.name.as_deref(), Some("repo-start"));
     assert_eq!(
         present.file_status.state,
         RepositoryFileState::StagedModified
@@ -1169,8 +1175,14 @@ fn gev_session_start_repository_and_foreign_metadata_rejection() {
     );
     let snapshot = reader.snapshot();
     assert_eq!(
-        snapshot.metadata.repository.repository().unwrap().name,
-        "repo-start",
+        snapshot
+            .metadata
+            .repository
+            .repository()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("repo-start"),
         "foreign repository metadata must not change this session"
     );
     assert_eq!(
@@ -1271,7 +1283,7 @@ fn gev_repository_incremental_ingestion_matches_offline_import() {
     ];
     assert_eq!(
         seen.iter()
-            .map(|repository| repository.repository().map(|r| r.name.as_str()))
+            .map(|repository| { repository.repository().and_then(|r| r.name.as_deref()) })
             .collect::<Vec<_>>(),
         expected_names
     );
@@ -1283,12 +1295,180 @@ fn gev_repository_incremental_ingestion_matches_offline_import() {
         serde_json::to_value(&offline).unwrap()
     );
     let present = offline.metadata.repository.repository().unwrap();
-    assert_eq!(present.name, "repo-c");
+    assert_eq!(present.name.as_deref(), Some("repo-c"));
     assert_eq!(present.branch_label(), "detached");
     assert_eq!(present.file_status.state, RepositoryFileState::Ignored);
     assert_eq!(
         offline.metadata.title,
         SessionTitle::Established("After repo".into())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn codex_metadata_decodes_recorded_cwd_and_session_start_git() {
+    let mut reader = stream();
+    send(
+        &mut reader,
+        json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "thread-meta",
+                "session_id": "session-meta",
+                "cwd": "/work/alpha",
+                "git": {
+                    "branch": "feature/codex",
+                    "commit_hash": "abcdef1234567890abcdef1234567890abcdef12"
+                }
+            }
+        }),
+    );
+    let s = reader.snapshot();
+    assert_eq!(s.metadata.working_dir.as_deref(), Some("/work/alpha"));
+    let repository = s.metadata.repository.repository().expect("recorded git");
+    assert_eq!(repository.branch.as_deref(), Some("feature/codex"));
+    assert_eq!(
+        repository.short_head().as_deref(),
+        Some("abcdef1"),
+        "commit id is kept in full and abbreviated only for display"
+    );
+    assert_eq!(
+        repository.root, None,
+        "Codex records no repository root; none is invented"
+    );
+    assert_eq!(repository.name, None, "no repository name is invented");
+    assert!(!repository.detached, "detached state is not inferred");
+    assert_eq!(
+        repository.file_status,
+        RepositoryFileStatus::default(),
+        "Codex records no file status"
+    );
+    assert_eq!(
+        s.metadata.title,
+        SessionTitle::Unavailable,
+        "the recording carries no title metadata"
+    );
+
+    // A later turn context updates the working directory only.
+    send(
+        &mut reader,
+        json!({
+            "type": "turn_context",
+            "payload": {"turn_id": "t1", "cwd": "/work/beta"}
+        }),
+    );
+    let s = reader.snapshot();
+    assert_eq!(s.metadata.working_dir.as_deref(), Some("/work/beta"));
+    assert_eq!(
+        s.metadata.repository.repository().unwrap().head.as_deref(),
+        Some("abcdef1234567890abcdef1234567890abcdef12"),
+        "git facts stay as recorded at session creation"
+    );
+    // A turn context without a cwd leaves the recorded directory unchanged.
+    send(
+        &mut reader,
+        json!({"type": "turn_context", "payload": {"turn_id": "t2"}}),
+    );
+    assert_eq!(
+        reader.snapshot().metadata.working_dir.as_deref(),
+        Some("/work/beta")
+    );
+
+    // Absent git stays unavailable; explicit null is recorded absence; empty
+    // strings never become values.
+    let mut without_git = stream();
+    send(
+        &mut without_git,
+        json!({"type": "session_meta", "payload": {"id": "t"}}),
+    );
+    assert_eq!(
+        without_git.snapshot().metadata.repository,
+        SessionRepository::Unavailable
+    );
+    assert_eq!(without_git.snapshot().metadata.working_dir, None);
+
+    let mut cleared_git = stream();
+    send(
+        &mut cleared_git,
+        json!({"type": "session_meta", "payload": {"id": "t", "cwd": "", "git": null}}),
+    );
+    assert_eq!(
+        cleared_git.snapshot().metadata.repository,
+        SessionRepository::Cleared
+    );
+    assert_eq!(cleared_git.snapshot().metadata.working_dir, None);
+
+    let mut empty_git = stream();
+    send(
+        &mut empty_git,
+        json!({
+            "type": "session_meta",
+            "payload": {"id": "t", "git": {"branch": "", "repository_url": "https://example.invalid/r.git"}}
+        }),
+    );
+    let repository = empty_git
+        .snapshot()
+        .metadata
+        .repository
+        .repository()
+        .expect("a recorded git object stays present");
+    assert_eq!(repository.branch, None);
+    assert_eq!(repository.head, None);
+    assert_eq!(repository.branch_label(), "unknown");
+    assert_eq!(repository.name, None);
+    assert_eq!(repository.root, None);
+}
+
+#[test]
+fn codex_metadata_incremental_ingestion_matches_offline_import() {
+    let rows = [
+        json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "thread-meta",
+                "session_id": "session-meta",
+                "cwd": "/work/alpha",
+                "git": {"branch": "main", "commit_hash": "1111111111111111111111111111111111111111"}
+            }
+        }),
+        json!({"type": "turn_context", "payload": {"turn_id": "t1", "cwd": "/work/beta"}}),
+        json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+        json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}}),
+    ];
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    let dir = std::env::temp_dir().join(format!(
+        "gevh-codex-metadata-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("rollout-metadata.jsonl");
+    std::fs::write(&path, &text).unwrap();
+
+    let offline = import("codex", &path).unwrap();
+    let mut incremental = Ingestor::new("codex", &path).unwrap();
+    for line in text.split_inclusive('\n') {
+        incremental.push(line.as_bytes());
+    }
+    let incremental = incremental.finish();
+    assert_eq!(incremental.metadata, offline.metadata);
+    assert_eq!(
+        serde_json::to_value(&incremental).unwrap(),
+        serde_json::to_value(&offline).unwrap()
+    );
+    assert_eq!(offline.metadata.working_dir.as_deref(), Some("/work/beta"));
+    assert_eq!(
+        offline
+            .metadata
+            .repository
+            .repository()
+            .unwrap()
+            .branch
+            .as_deref(),
+        Some("main")
     );
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -94,8 +94,8 @@ fn repository_metadata(value: &Value) -> Option<SessionRepository> {
             let name = non_empty(object.get("name"))?;
             Some(SessionRepository::Present(Repository {
                 working_dir: non_empty(object.get("working_dir")),
-                root,
-                name,
+                root: Some(root),
+                name: Some(name),
                 branch: non_empty(object.get("branch")),
                 detached: object
                     .get("detached")

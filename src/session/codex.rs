@@ -72,6 +72,29 @@ fn item(s: &mut Session, n: usize, p: &Value) -> Occurrence {
     o
 }
 
+fn non_empty(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Decode the recorded `session_meta.git` value. Codex records the branch and
+/// commit hash (and sometimes a repository URL) at session creation; it never
+/// records a repository root, name or file status, so those stay unset rather
+/// than being inferred or queried from Git. `null` is explicit absence.
+fn repository_metadata(value: &Value) -> Option<SessionRepository> {
+    match value {
+        Value::Null => Some(SessionRepository::Cleared),
+        Value::Object(object) => Some(SessionRepository::Present(Repository {
+            branch: non_empty(object.get("branch")),
+            head: non_empty(object.get("commit_hash")),
+            ..Repository::default()
+        })),
+        _ => None,
+    }
+}
+
 fn unresolved(s: &mut Session, mut obs: Observation, row: &Value, why: &str) {
     s.diagnostics.push((obs.line, why.into()));
     obs.native.insert("unresolved".into(), row.clone());
@@ -320,6 +343,14 @@ impl State {
                 // Activity keys keep both fields, so correlation stays stable.
                 s.session_id = id(&p["session_id"]);
                 s.thread_id = id(&p["id"]);
+                // The working directory and Git identity are recorded at
+                // session creation; later turn contexts may update the cwd.
+                if let Some(cwd) = non_empty(p.get("cwd")) {
+                    s.metadata.working_dir = Some(cwd);
+                }
+                if let Some(repository) = p.get("git").and_then(repository_metadata) {
+                    s.metadata.repository = repository;
+                }
                 s.records.push(obs("session_meta"));
                 let base = &p["base_instructions"];
                 if let Some(text) = base.as_str().or_else(|| base["text"].as_str()) {
@@ -342,6 +373,10 @@ impl State {
                     || matches!(k, "task_started" | "task_complete" | "turn_aborted") =>
             {
                 let event = if row["type"] == "turn_context" {
+                    // Each turn context may record the cwd used for that turn.
+                    if let Some(cwd) = non_empty(p.get("cwd")) {
+                        s.metadata.working_dir = Some(cwd);
+                    }
                     "turn_context"
                 } else {
                     k

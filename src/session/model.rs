@@ -190,12 +190,17 @@ pub struct RepositoryFileStatus {
     pub worktree: Option<char>,
 }
 
-/// Repository facts recorded for a gev session, with full paths and commit id.
+/// Repository facts recorded for a session, with full paths and commit id.
+///
+/// Harnesses record different subsets: gev records the root, name, HEAD and
+/// opened-file status, while Codex records only branch, commit hash and
+/// repository URL at session creation. Fields a harness did not record stay
+/// `None` or their default; gevh never fills them from the current repository.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Repository {
     pub working_dir: Option<String>,
-    pub root: String,
-    pub name: String,
+    pub root: Option<String>,
+    pub name: Option<String>,
     pub branch: Option<String>,
     pub detached: bool,
     pub head: Option<String>,
@@ -250,10 +255,16 @@ impl SessionRepository {
 }
 
 /// Shared session metadata reduced from recording events.
+///
+/// `working_dir` is the latest working directory recorded by the harness for
+/// the session itself. Harnesses that record it only as part of repository
+/// metadata leave this `None` and keep their `Repository::working_dir`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SessionMetadata {
     pub title: SessionTitle,
     pub repository: SessionRepository,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
 }
 
 /// Deterministic native session ID abbreviation: the last eight Unicode

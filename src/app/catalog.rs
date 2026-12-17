@@ -15,8 +15,6 @@ const MAX_GEV_ROOTS: usize = 256;
 const MAX_GEV_ENTRIES: usize = 8192;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 const MAX_METADATA_LINES: usize = 128;
-const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_INDEX_LINES: usize = 8192;
 
 thread_local! {
     static CATALOG_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -106,6 +104,17 @@ impl CatalogEntry {
     }
 }
 
+/// Apply the Codex title index to an entry only when the recording carried no
+/// title metadata of its own, keeping the two sources distinct.
+fn indexed_title(entry: &mut CatalogEntry, index: &BTreeMap<String, String>) {
+    if entry.harness == Harness::Codex && entry.title_source == CatalogTitleSource::None {
+        if let Some(title) = index.get(&entry.native_id) {
+            entry.title = crate::session::SessionTitle::Established(title.clone());
+            entry.title_source = CatalogTitleSource::CodexIndex;
+        }
+    }
+}
+
 /// Load one harness catalog from retained workspace records and on-disk
 /// metadata only. Called only when Discover opens, a harness tab is selected
 /// for the first time, or the user explicitly refreshes.
@@ -128,12 +137,7 @@ pub(crate) fn load(ws: &Workspace, harness: Harness) -> (Vec<CatalogEntry>, Opti
             continue;
         };
         let mut catalog = retained_entry(record, harness);
-        if harness == Harness::Codex && catalog.title_source == CatalogTitleSource::None {
-            if let Some(title) = codex_index.get(&catalog.native_id) {
-                catalog.title = crate::session::SessionTitle::Established(title.clone());
-                catalog.title_source = CatalogTitleSource::CodexIndex;
-            }
-        }
+        indexed_title(&mut catalog, &codex_index);
         if entries.iter().any(|existing: &CatalogEntry| {
             existing.session == catalog.session
                 || (!catalog.native_id.is_empty() && existing.native_id == catalog.native_id)
@@ -252,37 +256,10 @@ fn retained_date(record: &SessionRecord) -> String {
     "Unknown".into()
 }
 
-/// Codex title index next to the trusted sessions root. Missing or malformed
-/// rows are ignored; the read is bounded by file size and line count.
+/// Codex title index next to the trusted sessions root, reusing the bounded
+/// reader from Codex discovery.
 fn codex_index(sessions_root: &Path) -> BTreeMap<String, String> {
-    let Some(parent) = sessions_root.parent() else {
-        return BTreeMap::new();
-    };
-    let index = parent.join("session_index.jsonl");
-    let Ok(file) = std::fs::File::open(index) else {
-        return BTreeMap::new();
-    };
-    let reader = BufReader::new(file.take(MAX_INDEX_BYTES));
-    let mut titles = BTreeMap::new();
-    for line in reader.lines().take(MAX_INDEX_LINES) {
-        let Ok(line) = line else {
-            break;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        let Some(name) = value["thread_name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-        else {
-            continue;
-        };
-        titles.insert(id.to_owned(), name.to_owned());
-    }
-    titles
+    codex_watch::index_titles(sessions_root)
 }
 
 fn is_uuid(id: &str) -> bool {
@@ -363,25 +340,17 @@ fn load_codex(
         }
         if let Some(session) = ws.session_for_native_id("codex", &native_id) {
             if let Some(record) = ws.get(session) {
-                add_entry(
-                    entries,
-                    &mut paths,
-                    &mut ids,
-                    &mut sessions,
-                    retained_entry(record, Harness::Codex),
-                );
+                let mut retained = retained_entry(record, Harness::Codex);
+                indexed_title(&mut retained, index);
+                add_entry(entries, &mut paths, &mut ids, &mut sessions, retained);
             }
             continue;
         }
         if let Some(session) = ws.session_for_recording_key(&path) {
             if let Some(record) = ws.get(session) {
-                add_entry(
-                    entries,
-                    &mut paths,
-                    &mut ids,
-                    &mut sessions,
-                    retained_entry(record, Harness::Codex),
-                );
+                let mut retained = retained_entry(record, Harness::Codex);
+                indexed_title(&mut retained, index);
+                add_entry(entries, &mut paths, &mut ids, &mut sessions, retained);
             }
             continue;
         }

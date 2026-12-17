@@ -495,7 +495,7 @@ fn playback_and_seeking_follow_repository_changes() {
     let reader = Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
     let (mut p, session) = Playback::prepare("gev", reader, bytes);
     let present = session.metadata.repository.repository().unwrap();
-    assert_eq!(present.name, "gamma");
+    assert_eq!(present.name.as_deref(), Some("gamma"));
     assert_eq!(
         present.file_status.state,
         RepositoryFileState::StagedModified
@@ -506,7 +506,7 @@ fn playback_and_seeking_follow_repository_changes() {
         let open = p.open().expect("the replayed prefix is open");
         assert_eq!(open.session_id.as_deref(), Some("repo-play"));
         let repository = open.metadata.repository.repository().unwrap();
-        assert_eq!(repository.name, name);
+        assert_eq!(repository.name.as_deref(), Some(name));
         assert_eq!(repository.file_status.state, state);
     }
     p.seek(Duration::ZERO, &mut s);
@@ -543,8 +543,56 @@ fn playback_and_seeking_follow_repository_changes() {
     assert!(s.is_some());
     let finalized = s.as_ref().unwrap();
     assert_eq!(
-        finalized.metadata.repository.repository().unwrap().name,
-        "gamma"
+        finalized
+            .metadata
+            .repository
+            .repository()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("gamma")
     );
     assert!(p.open().is_none());
+}
+
+#[test]
+fn playback_and_seeking_follow_codex_cwd_updates_with_session_start_git() {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let rows = [
+        serde_json::json!({"type":"session_meta","timestamp":"2026-12-17T00:00:00.000Z","payload":{"id":"thread-play","cwd":"/work/alpha","git":{"branch":"main","commit_hash":head}}}),
+        serde_json::json!({"type":"turn_context","timestamp":"2026-12-17T00:00:01.000Z","payload":{"turn_id":"t1","cwd":"/work/beta"}}),
+        serde_json::json!({"type":"turn_context","timestamp":"2026-12-17T00:00:02.000Z","payload":{"turn_id":"t2","cwd":"/work/gamma"}}),
+        serde_json::json!({"type":"event_msg","timestamp":"2026-12-17T00:00:03.000Z","payload":{"type":"task_started","turn_id":"t2"}}),
+    ];
+    let bytes: Vec<u8> = rows
+        .iter()
+        .flat_map(|row| format!("{row}\n").into_bytes())
+        .collect();
+    let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let (mut p, session) = Playback::prepare("codex", reader, bytes);
+    assert_eq!(session.metadata.working_dir.as_deref(), Some("/work/gamma"));
+    let check = |p: &Playback, cwd: &str| {
+        let open = p.open().expect("the replayed prefix is open");
+        assert_eq!(open.metadata.working_dir.as_deref(), Some(cwd));
+        let repository = open.metadata.repository.repository().unwrap();
+        assert_eq!(repository.branch.as_deref(), Some("main"));
+        assert_eq!(repository.head.as_deref(), Some(head));
+        assert_eq!(repository.root, None);
+        assert_eq!(repository.name, None);
+        assert_eq!(
+            open.metadata.title,
+            crate::session::SessionTitle::Unavailable
+        );
+    };
+    let mut finalized = None;
+    p.seek(Duration::ZERO, &mut finalized);
+    check(&p, "/work/alpha");
+    p.seek(Duration::from_millis(1500), &mut finalized);
+    check(&p, "/work/beta");
+    p.seek(Duration::from_millis(2500), &mut finalized);
+    check(&p, "/work/gamma");
+    // Seeking backwards rebuilds the prefix, so earlier recorded cwd returns.
+    p.seek(Duration::from_millis(500), &mut finalized);
+    check(&p, "/work/alpha");
+    assert!(finalized.is_none());
 }

@@ -2914,32 +2914,50 @@ fn draw_repository_bar(f: &mut Frame, app: &App, area: Rect) {
     let Some(repository) = app.inspected_repository() else {
         return;
     };
+    // Codex records only session-start Git facts; gev records repository
+    // metadata that is explicitly updated during the session.
+    let session_start = app
+        .inspected_record()
+        .is_some_and(|record| record.harness().eq_ignore_ascii_case("codex"));
     let palette = app.theme.palette();
-    let text = repository_bar_text(&repository, usize::from(area.width));
+    let text = repository_bar_text(&repository, usize::from(area.width), session_start);
     f.render_widget(
         Paragraph::new(text).style(Style::new().fg(palette.muted)),
         area,
     );
 }
 
-/// Compact recorded repository row: `name · branch · short-head · status`.
-/// The values are the recorded snapshot only and never imply the repository's
-/// current on-disk state; narrow widths truncate the presentation only.
-fn repository_bar_text(repository: &crate::session::Repository, width: usize) -> String {
+/// Compact recorded repository row. gev shows `name · branch · short-head ·
+/// status`; Codex shows only the branch and commit it recorded, labelled `at
+/// session start` because those values are never refreshed. The values are the
+/// recorded snapshot only and never imply the repository's current on-disk
+/// state; narrow widths truncate the presentation only.
+fn repository_bar_text(
+    repository: &crate::session::Repository,
+    width: usize,
+    session_start: bool,
+) -> String {
     if width == 0 {
         return String::new();
     }
-    let head = repository
-        .short_head()
-        .unwrap_or_else(|| "no commit".to_owned());
-    let full = [
-        repository.name.as_str(),
-        repository.branch_label(),
-        head.as_str(),
-        repository.file_status.state.label(),
-    ]
-    .join(" · ");
-    trunc(&full, width)
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(name) = &repository.name {
+        parts.push(name.clone());
+    }
+    if !session_start || repository.branch.is_some() || repository.detached {
+        parts.push(repository.branch_label().to_owned());
+    }
+    match repository.short_head() {
+        Some(head) => parts.push(head),
+        None if !session_start => parts.push("no commit".to_owned()),
+        None => {}
+    }
+    if session_start {
+        parts.push("at session start".to_owned());
+    } else {
+        parts.push(repository.file_status.state.label().to_owned());
+    }
+    trunc(&parts.join(" · "), width)
 }
 
 fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
@@ -3034,9 +3052,17 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
             let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
             let count = s.diagnostics.len();
             let free = area.right().saturating_sub(x);
+            // A Codex recording carries no title metadata of its own; the
+            // conversation title comes from the Codex title index and stays
+            // distinct from recorded metadata in the session model.
+            let title = if s.metadata.title.is_available() {
+                s.metadata.title.clone()
+            } else {
+                app.ws.index_title(record)
+            };
             let meta = match native_id_label(s) {
-                Some(id) => format!("{id} · {}", display_title(&s.metadata.title)),
-                None => display_title(&s.metadata.title).to_owned(),
+                Some(id) => format!("{id} · {}", display_title(&title)),
+                None => display_title(&title).to_owned(),
             };
             // The status text reports the Session wall the focused pane is showing.
             let in_context = app

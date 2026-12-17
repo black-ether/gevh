@@ -3,23 +3,14 @@
 ## Current
 
 - Documentation consolidation — D0, D1, D2a, D2b and D3 complete.
-- L4.3a — Automatic session tabs, active/history separation and empty-session filtering implemented.
+- L4.3 — Session metadata complete: authoritative identity and title capture, repository, branch and HEAD metadata, consumption, enumeration and display.
+- L5 — Live Codex integration complete for the implemented scope: independent rollout discovery and monitoring, recorded Codex metadata and the harness-aware Discover catalog.
 
 ## Next
 
-### L4.3 — Session metadata
+### L5 — Live Codex integration (remaining)
 
-- L4.3b.1 — Authoritative session identity and title metadata in gev.
-- L4.3b.2 — Consume and display session metadata in gevh; lightweight session enumeration.
-- L4.3c.1 — Capture working directory, repository, branch and HEAD metadata at the source.
-- L4.3c.2 — Display repository metadata and improve session status bars.
-
-### L5 — Live Codex integration
-
-- Discover and monitor running Codex sessions.
 - Associate recordings with terminal instances where reliable evidence exists.
-- Reuse existing session lifecycle, metadata, inspection and history mechanisms.
-- Support concurrent monitoring across harnesses.
 
 ## Future
 
@@ -78,5 +69,7 @@
 - L4.1 — Workspace and window ownership separation; accepted with non-blocking observations.
 - R2 — Architecture map consolidation.
 - L4.2 — Concurrent monitoring and independent session lifecycle; maintainer smoke testing completed.
+- L4.3 — Session metadata.
+- L5 — Live Codex integration: shell-independent discovery and monitoring, live metadata and harness-aware Discover catalog; terminal/process association deferred.
 
 Implementation history, acceptance decisions, outstanding verification and maintenance evidence remain in `tasks/archive/`.
