@@ -7,7 +7,7 @@ use super::access::{
     ActivityResource, ContextDirection, ContextOccurrence, Diagnostic, RoundResource, SessionAccess,
 };
 use super::document::{self, BlockKind, Document};
-use super::group::{InferenceGroup, MemberRelation};
+use super::group::{ActionGroup, InferenceGroup, MemberRelation};
 use super::semantic::{self, Content, ResponseTiming, SemanticActivity};
 use super::{
     Evidence, Link, Occurrence, Session, SessionMetadata, SessionRepository, SessionTitle,
@@ -75,13 +75,41 @@ impl<'a> MarkdownSerializer<'a> {
             write_diagnostics(&mut out, &diagnostics);
         }
 
-        for (index, activity) in self.access.activities().enumerate() {
+        let session = self.access.session();
+        let projection = super::wall_projection(session);
+        let absorbed: std::collections::BTreeSet<&str> = projection
+            .actions
+            .values()
+            .map(|action| action.command.as_str())
+            .collect();
+        let mut exported = 0usize;
+        for activity in self.access.activities() {
+            if absorbed.contains(activity.id()) {
+                continue;
+            }
+            exported += 1;
+            if let Some(action) = projection.action(activity.id()) {
+                let view = activity.semantic();
+                let label = session
+                    .semantic_activity(&action.command)
+                    .map(|command| document::presentation_label(session, &command))
+                    .unwrap_or_else(|| document::presentation_label(session, &view));
+                heading(
+                    &mut out,
+                    2,
+                    &format!("Activity {} · {}", exported, one_line(&label)),
+                );
+                if let Some(body) = action_export_body(session, action) {
+                    out.push_str(&body);
+                }
+                continue;
+            }
             let view = activity.semantic();
-            let label = document::presentation_label(self.access.session(), &view);
+            let label = document::presentation_label(session, &view);
             heading(
                 &mut out,
                 2,
-                &format!("Activity {} · {}", index + 1, one_line(&label)),
+                &format!("Activity {} · {}", exported, one_line(&label)),
             );
             write_activity_body(&mut out, &self.access, activity, &view, 2, false);
         }
@@ -883,6 +911,88 @@ pub(crate) fn grouped_activity(session: &Session, group: &InferenceGroup) -> Opt
         out.push('\n');
     }
     write_relationships(&mut out, &access, activity);
+    Some(out)
+}
+
+/// Markdown for the expanded semantic sections of one correlated Action brick.
+pub(crate) fn action_content_with_expansion(
+    session: &Session,
+    group: &ActionGroup,
+    expansion: &BTreeMap<String, bool>,
+) -> Option<String> {
+    session.resolve(&group.tool)?;
+    session.resolve(&group.command)?;
+    let mut document = document::action(session, group);
+    document.apply_section_expansion(expansion);
+    let mut out = String::new();
+    write_document(&mut out, &document, 2, false);
+    Some(out)
+}
+
+/// Complete Markdown document for one correlated Action brick.
+pub(crate) fn action_activity(session: &Session, group: &ActionGroup) -> Option<String> {
+    let access = SessionAccess::new(session);
+    let tool = access.activity(&group.tool)?;
+    let view = tool.semantic();
+    let mut out = String::new();
+    heading(&mut out, 1, &document::presentation_label(session, &view));
+    write_activity_metadata(&mut out, &access, tool, &view, true);
+    heading(&mut out, 2, "Content");
+    let document = document::action(session, group);
+    write_document(&mut out, &document, 3, true);
+    heading(&mut out, 2, "Evidence");
+    for occurrence in tool.details() {
+        write_occurrence_fields(&mut out, occurrence);
+        out.push('\n');
+    }
+    push_line(
+        &mut out,
+        &format!(
+            "- Membership: Command · {} · {}",
+            inline_code(&group.command),
+            group.evidence.as_str()
+        ),
+    );
+    out.push('\n');
+    write_relationships(&mut out, &access, tool);
+    if let Some(command) = access.activity(&group.command) {
+        heading(&mut out, 2, "Observed command");
+        let command_view = command.semantic();
+        write_activity_metadata(&mut out, &access, command, &command_view, true);
+        write_relationships(&mut out, &access, command);
+    }
+    Some(out)
+}
+
+fn action_export_body(session: &Session, group: &ActionGroup) -> Option<String> {
+    let access = SessionAccess::new(session);
+    let tool = access.activity(&group.tool)?;
+    let view = tool.semantic();
+    let mut out = String::new();
+    write_activity_metadata(&mut out, &access, tool, &view, false);
+    let document = document::action(session, group);
+    write_document(&mut out, &document, 3, true);
+    heading(&mut out, 3, "Evidence");
+    for occurrence in tool.details() {
+        write_occurrence_fields(&mut out, occurrence);
+        out.push('\n');
+    }
+    push_line(
+        &mut out,
+        &format!(
+            "- Membership: Command · {} · {}",
+            inline_code(&group.command),
+            group.evidence.as_str()
+        ),
+    );
+    out.push('\n');
+    write_relationships(&mut out, &access, tool);
+    if let Some(command) = access.activity(&group.command) {
+        heading(&mut out, 3, "Observed command");
+        let command_view = command.semantic();
+        write_activity_metadata(&mut out, &access, command, &command_view, false);
+        write_relationships(&mut out, &access, command);
+    }
     Some(out)
 }
 

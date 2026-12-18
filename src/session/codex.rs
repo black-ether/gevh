@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct State {
@@ -10,6 +11,7 @@ pub struct State {
     compaction: usize,
     base_instructions: Option<usize>,
     messages: std::collections::BTreeMap<(String, String), MessageMatch>,
+    commands: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -102,6 +104,416 @@ fn unresolved(s: &mut Session, mut obs: Observation, row: &Value, why: &str) {
 }
 
 // Missing turn IDs are wildcards only for a unique native match.
+fn time_ms(raw: &str) -> Option<u64> {
+    if let Ok(ms) = raw.parse::<i64>() {
+        return u64::try_from(ms).ok();
+    }
+    let ts =
+        time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()?;
+    u64::try_from(ts.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+fn observation_ms(r: &Observation) -> Option<u64> {
+    r.observed_at.as_deref().and_then(time_ms)
+}
+
+fn activity_time_ms(a: &Activity) -> Option<u64> {
+    a.records.iter().filter_map(observation_ms).min()
+}
+
+fn command_start_ms(a: &Activity) -> Option<u64> {
+    a.records
+        .iter()
+        .find_map(|r| r.native.get("started_at_ms").and_then(Value::as_u64))
+}
+
+fn occurrence_value<'a>(s: &'a Session, o: &'a Occurrence) -> Option<&'a Value> {
+    o.content_id.as_deref().and_then(|id| s.content.get(id))
+}
+
+fn value_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                value_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                out.push(text.to_owned());
+            } else if let Some(text) = map.get("output").and_then(Value::as_str) {
+                out.push(text.to_owned());
+            } else if let Some(text) = map.get("content").and_then(Value::as_str) {
+                out.push(text.to_owned());
+            }
+        }
+        _ => (),
+    }
+}
+
+fn occurrence_texts(s: &Session, o: &Occurrence) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(value) = occurrence_value(s, o) {
+        value_strings(value, &mut out);
+    }
+    out
+}
+
+fn result_texts(s: &Session, a: &Activity) -> Vec<String> {
+    let mut out = Vec::new();
+    for o in a.details.iter().filter(|o| o.role.ends_with("_output")) {
+        value_strings(occurrence_value(s, o).unwrap_or(&Value::Null), &mut out);
+    }
+    out
+}
+
+fn running_cell_id(text: &str) -> Option<String> {
+    let marker = "Script running with cell ID ";
+    let rest = &text[text.find(marker)? + marker.len()..];
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    (end > 0).then(|| rest[..end].to_owned())
+}
+
+fn is_wait_tool(s: &Session, a: &Activity) -> bool {
+    a.details
+        .iter()
+        .filter(|o| matches!(o.role.as_str(), "function_call" | "custom_tool_call"))
+        .filter_map(|o| occurrence_value(s, o))
+        .any(|v| v["name"].as_str() == Some("wait"))
+}
+
+fn wait_cell_id(s: &Session, a: &Activity) -> Option<String> {
+    for o in a
+        .details
+        .iter()
+        .filter(|o| matches!(o.role.as_str(), "function_call" | "custom_tool_call"))
+    {
+        let v = occurrence_value(s, o)?;
+        if v["name"].as_str() != Some("wait") {
+            continue;
+        }
+        let args = &v["arguments"];
+        let parsed = args
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let object = parsed.as_ref().unwrap_or(args);
+        if let Some(cell) = object.get("cell_id").and_then(id) {
+            return Some(cell);
+        }
+    }
+    None
+}
+
+fn occurrence_time_ms(a: &Activity, o: &Occurrence) -> Option<u64> {
+    a.records
+        .iter()
+        .find(|r| r.line == o.line)
+        .and_then(observation_ms)
+        .or_else(|| {
+            a.records
+                .iter()
+                .rev()
+                .filter(|r| r.event.ends_with("_output"))
+                .find_map(observation_ms)
+        })
+}
+
+fn terminal_times(s: &Session, tools: &[usize]) -> BTreeMap<usize, u64> {
+    let mut owners: BTreeMap<String, usize> = BTreeMap::new();
+    for &idx in tools {
+        let a = &s.activities[idx];
+        if is_wait_tool(s, a) {
+            continue;
+        }
+        for text in result_texts(s, a) {
+            if let Some(cell) = running_cell_id(&text) {
+                owners.entry(cell).or_insert(idx);
+            }
+        }
+    }
+    let mut terminal: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut end = |idx: usize, ts: u64| {
+        terminal
+            .entry(idx)
+            .and_modify(|current| *current = (*current).min(ts))
+            .or_insert(ts);
+    };
+    for &idx in tools {
+        let a = &s.activities[idx];
+        let wait_cell = is_wait_tool(s, a).then(|| wait_cell_id(s, a)).flatten();
+        for o in a.details.iter().filter(|o| o.role.ends_with("_output")) {
+            let texts = occurrence_texts(s, o);
+            let running = texts.iter().any(|text| running_cell_id(text).is_some());
+            let Some(ts) = occurrence_time_ms(a, o) else {
+                continue;
+            };
+            if let Some(cell) = &wait_cell {
+                if !running {
+                    if let Some(&owner) = owners.get(cell) {
+                        end(owner, ts);
+                    }
+                }
+            } else if !running {
+                end(idx, ts);
+            }
+        }
+    }
+    terminal
+}
+
+fn argument_command_matches(v: &Value, script: &str) -> bool {
+    let same = |value: &Value| match value {
+        Value::String(s) => s == script,
+        Value::Array(items) => items.iter().any(|item| item.as_str() == Some(script)),
+        _ => false,
+    };
+    ["cmd", "command", "script", "code"]
+        .into_iter()
+        .any(|key| v.get(key).is_some_and(|value| same(value)))
+}
+
+fn quoted_literals(input: &str) -> Vec<&str> {
+    let mut literals = Vec::new();
+    let bytes = input.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let quote = bytes[index];
+        if !matches!(quote, b'`' | b'\'' | b'"') {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        let mut escaped = false;
+        let mut closed = None;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == quote {
+                closed = Some(end);
+                break;
+            }
+            end += 1;
+        }
+        if let Some(end) = closed {
+            if let Ok(literal) = std::str::from_utf8(&bytes[start..end]) {
+                literals.push(literal);
+            }
+            index = end + 1;
+        } else {
+            break;
+        }
+    }
+    literals
+}
+
+fn template_matches(template: &str, script: &str) -> bool {
+    if !template.contains("${") {
+        return false;
+    }
+    let mut literals = Vec::new();
+    let mut cursor = 0;
+    while let Some(open) = template[cursor..].find("${") {
+        let open = cursor + open;
+        literals.push(&template[cursor..open]);
+        let Some(close) = template[open + 2..].find('}') else {
+            return false;
+        };
+        cursor = open + 2 + close + 1;
+    }
+    literals.push(&template[cursor..]);
+    if literals.iter().map(|part| part.len()).sum::<usize>() < 8 {
+        return false;
+    }
+    let Some(prefix) = literals.first() else {
+        return false;
+    };
+    let Some(suffix) = literals.last() else {
+        return false;
+    };
+    if !script.starts_with(prefix) || !script.ends_with(suffix) {
+        return false;
+    }
+    let mut at = prefix.len();
+    let limit = script.len().saturating_sub(suffix.len());
+    for part in &literals[1..literals.len().saturating_sub(1)] {
+        let Some(found) = script[at..limit].find(part) else {
+            return false;
+        };
+        at += found + part.len();
+    }
+    at < limit
+}
+
+fn script_variants(script: &str) -> Vec<&str> {
+    let mut variants = vec![script];
+    for (open, close) in [("@'\n", "\n'@"), ("@'\r\n", "\r\n'@")] {
+        if let Some(start) = script.find(open) {
+            let body = start + open.len();
+            if let Some(end) = script[body..].find(close) {
+                let inner = &script[body..body + end];
+                variants.push(inner);
+                variants.push(inner.trim_end_matches(['\r', '\n']));
+            }
+        }
+    }
+    variants
+}
+
+fn tool_input_matches_script(input: &str, script: &str) -> bool {
+    if input == script {
+        return true;
+    }
+    let variants = script_variants(script);
+    let stripped: Vec<&str> = variants
+        .iter()
+        .map(|variant| variant.trim_end_matches(['\r', '\n']))
+        .collect();
+    for literal in quoted_literals(input) {
+        let literal = literal.trim_end_matches(['\r', '\n']);
+        for candidate in &stripped {
+            if !candidate.is_empty()
+                && (literal == *candidate
+                    || template_matches(literal, candidate)
+                    || (literal.len() >= 16 && candidate.contains(literal)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn tool_call_matches_script(s: &Session, a: &Activity, script: &str) -> bool {
+    if script.is_empty() {
+        return false;
+    }
+    for o in a
+        .details
+        .iter()
+        .filter(|o| matches!(o.role.as_str(), "function_call" | "custom_tool_call"))
+    {
+        let Some(v) = occurrence_value(s, o) else {
+            continue;
+        };
+        if let Some(args) = v.get("arguments") {
+            if let Some(raw) = args.as_str() {
+                if raw == script {
+                    return true;
+                }
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                    if argument_command_matches(&parsed, script) {
+                        return true;
+                    }
+                }
+            } else if argument_command_matches(args, script) {
+                return true;
+            }
+        }
+        if let Some(input) = v.get("input").and_then(Value::as_str) {
+            if tool_input_matches_script(input, script) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn text_matches_output(text: &str, output: &str) -> bool {
+    if text == output {
+        return true;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) else {
+        return false;
+    };
+    value_matches_output(&parsed, output)
+}
+
+fn value_matches_output(value: &Value, output: &str) -> bool {
+    match value {
+        Value::String(text) => text_matches_output(text, output),
+        Value::Array(items) => items.iter().any(|item| value_matches_output(item, output)),
+        Value::Object(map) => {
+            if map.get("output").and_then(Value::as_str) == Some(output) {
+                return true;
+            }
+            map.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text_matches_output(text, output))
+        }
+        _ => false,
+    }
+}
+
+fn result_contains_output(s: &Session, a: &Activity, output: &str) -> bool {
+    if output.is_empty() {
+        return false;
+    }
+    a.details
+        .iter()
+        .filter(|o| o.role.ends_with("_output"))
+        .filter_map(|o| occurrence_value(s, o))
+        .any(|value| value_matches_output(value, output))
+}
+
+fn collect_session_ids(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 20
+                && trimmed.chars().all(|c| c.is_ascii_digit())
+            {
+                out.insert(trimmed.to_owned());
+            }
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    collect_session_ids(&parsed, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_session_ids(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(session) = map.get("session_id").and_then(id) {
+                out.insert(session);
+            }
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                collect_session_ids(&Value::String(text.to_owned()), out);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn tool_session_ids(s: &Session, a: &Activity) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for o in a.details.iter().filter(|o| o.role.ends_with("_output")) {
+        if let Some(value) = occurrence_value(s, o) {
+            collect_session_ids(value, &mut out);
+        }
+    }
+    out
+}
+
+struct ToolCandidate {
+    idx: usize,
+    id: String,
+    line: usize,
+    call_ms: Option<u64>,
+    terminal: Option<u64>,
+    turn: Option<String>,
+    wait: bool,
+    session_ids: BTreeSet<String>,
+}
+
 fn unique(mut candidates: impl Iterator<Item = usize>) -> Result<Option<usize>, ()> {
     let first = candidates.next();
     if candidates.next().is_some() {
@@ -134,6 +546,189 @@ fn lookup(
 }
 
 impl State {
+    fn command_script_value<'a>(&self, s: &'a Session, a: &'a Activity) -> Option<&'a str> {
+        let value = a.details.last().and_then(|o| occurrence_value(s, o))?;
+        super::semantic::command_script(value)
+    }
+
+    fn reconcile_commands(&mut self, s: &mut Session) {
+        if self.commands.is_empty() {
+            return;
+        }
+        let tool_indices: Vec<usize> = s
+            .activities
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind == Kind::Tool)
+            .map(|(index, _)| index)
+            .collect();
+        if tool_indices.is_empty() {
+            return;
+        }
+        let terminal = terminal_times(s, &tool_indices);
+        let tools: Vec<ToolCandidate> = tool_indices
+            .iter()
+            .filter_map(|&idx| {
+                let activity = &s.activities[idx];
+                let wait = is_wait_tool(s, activity);
+                let call_ms = activity
+                    .records
+                    .iter()
+                    .filter(|r| matches!(r.event.as_str(), "function_call" | "custom_tool_call"))
+                    .filter_map(observation_ms)
+                    .min()
+                    .or_else(|| activity_time_ms(activity));
+                Some(ToolCandidate {
+                    idx,
+                    id: activity.id.clone(),
+                    line: activity
+                        .records
+                        .iter()
+                        .map(|r| r.line)
+                        .min()
+                        .unwrap_or(usize::MAX),
+                    call_ms,
+                    terminal: terminal.get(&idx).copied(),
+                    turn: activity.turn.clone(),
+                    wait,
+                    session_ids: tool_session_ids(s, activity),
+                })
+            })
+            .collect();
+        let mut updates: Vec<(usize, Option<(String, Evidence)>)> = Vec::new();
+        for &index in &self.commands {
+            let command = &s.activities[index];
+            if command.links.iter().any(|link| {
+                matches!(
+                    link,
+                    Link::Parent {
+                        evidence: Evidence::Recorded,
+                        ..
+                    }
+                )
+            }) {
+                continue;
+            }
+            let Some(start) = command_start_ms(command) else {
+                updates.push((index, None));
+                continue;
+            };
+            let window = command
+                .records
+                .iter()
+                .find_map(|r| r.native.get("window_id").and_then(id));
+            let historical = window
+                .as_deref()
+                .is_some_and(|w| self.window.as_deref().is_some_and(|current| current != w));
+            if historical {
+                updates.push((index, None));
+                continue;
+            }
+            let compatible: Vec<&ToolCandidate> = tools
+                .iter()
+                .filter(|tool| {
+                    !tool.wait
+                        && tool.line > self.compaction
+                        && tool
+                            .turn
+                            .as_deref()
+                            .is_none_or(|turn| command.turn.as_deref().is_none_or(|c| c == turn))
+                        && tool.call_ms.is_some_and(|call| call <= start)
+                })
+                .collect();
+            let active = |tool: &ToolCandidate| {
+                tool.call_ms.is_some_and(|call| call <= start)
+                    && tool.terminal.is_none_or(|end| end >= start)
+            };
+            let mut chosen: Option<(String, Evidence)> = None;
+            if let Some(process) = command
+                .records
+                .iter()
+                .rev()
+                .find_map(|r| r.native.get("process_id").and_then(id))
+            {
+                let matches: Vec<_> = compatible
+                    .iter()
+                    .copied()
+                    .filter(|tool| tool.session_ids.contains(&process))
+                    .collect();
+                if matches.len() == 1 {
+                    chosen = Some((matches[0].id.clone(), Evidence::Recorded));
+                }
+            }
+            if chosen.is_none() {
+                if let Some(output) = command
+                    .details
+                    .last()
+                    .and_then(|o| occurrence_value(s, o))
+                    .and_then(|v| v["output"].as_str())
+                    .filter(|output| !output.is_empty())
+                {
+                    let matches: Vec<_> = compatible
+                        .iter()
+                        .copied()
+                        .filter(|tool| result_contains_output(s, &s.activities[tool.idx], output))
+                        .collect();
+                    let candidates = if matches.len() <= 1 {
+                        matches
+                    } else {
+                        matches.into_iter().filter(|tool| active(tool)).collect()
+                    };
+                    if candidates.len() == 1 {
+                        chosen = Some((candidates[0].id.clone(), Evidence::Inferred));
+                    }
+                }
+            }
+            let script = self.command_script_value(s, command).map(str::to_owned);
+            if chosen.is_none() {
+                if let Some(script) = script.as_deref() {
+                    let matches: Vec<_> = compatible
+                        .iter()
+                        .copied()
+                        .filter(|tool| tool_call_matches_script(s, &s.activities[tool.idx], script))
+                        .collect();
+                    let candidates: Vec<_> = if matches.len() <= 1 {
+                        matches
+                    } else {
+                        matches.into_iter().filter(|tool| active(tool)).collect()
+                    };
+                    if candidates.len() == 1 {
+                        chosen = Some((candidates[0].id.clone(), Evidence::Inferred));
+                    }
+                }
+            }
+            if chosen.is_none() && script.is_none() {
+                let scope = command.turn.clone().or_else(|| self.turn.clone());
+                let command_line = command.records[0].line;
+                let matches: Vec<_> = tools
+                    .iter()
+                    .filter(|tool| {
+                        !tool.wait
+                            && tool.line <= command_line
+                            && tool.turn == scope
+                            && tool.line > self.compaction
+                            && !s.activities[tool.idx].records.iter().any(|record| {
+                                record.event.ends_with("_output") && record.line <= command_line
+                            })
+                    })
+                    .collect();
+                if matches.len() == 1 {
+                    chosen = Some((matches[0].id.clone(), Evidence::Inferred));
+                }
+            }
+            updates.push((index, chosen));
+        }
+        for (index, chosen) in updates {
+            let command = &mut s.activities[index];
+            command
+                .links
+                .retain(|link| !matches!(link, Link::Parent { .. }));
+            if let Some((parent, evidence)) = chosen {
+                command.links.push(Link::Parent { parent, evidence });
+            }
+        }
+    }
+
     // A late output may precede every intervening user item in sampled history.
     // Missing sequence evidence cannot establish which side it belongs to.
     fn sampled_user_since(&self, line: usize, bound: Option<u64>) -> Option<bool> {
@@ -432,6 +1027,11 @@ impl State {
                 let turn = id(&p["turn_id"]);
                 let mut parent = None;
                 if kind == Kind::Command {
+                    for field in ["id", "process_id", "source"] {
+                        if !i[field].is_null() {
+                            record.native.insert(field.into(), i[field].clone());
+                        }
+                    }
                     let window = id(&p["window_id"])
                         .or_else(|| id(&i["window_id"]))
                         .or_else(|| id(&row["metadata"]["window_id"]));
@@ -466,20 +1066,7 @@ impl State {
                     } else if historical {
                         Err(())
                     } else {
-                        let scope = turn.clone().or_else(|| self.turn.clone());
-                        unique(
-                            s.activities
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, a)| {
-                                    a.kind == Kind::Tool
-                                        && a.turn == scope
-                                        && a.records[0].line > self.compaction
-                                        && !a.records.iter().any(|r| r.event.ends_with("_output"))
-                                })
-                                .map(|(j, _)| j),
-                        )
-                        .map(|v| v.map(|i| (i, Evidence::Inferred)))
+                        Ok(None)
                     };
                     match candidate {
                         Ok(Some((j, evidence))) => {
@@ -503,16 +1090,22 @@ impl State {
                     }))),
                     _ => None,
                 };
-                let a = s.activity(
-                    kind,
-                    id(&p["turn_id"]).or_else(|| self.turn.clone()),
-                    key(&i["id"], n),
-                    record,
-                );
+                let is_command = kind == Kind::Command;
+                let activity_turn = id(&p["turn_id"]).or_else(|| self.turn.clone());
+                let activity_key = key(&i["id"], n);
+                let activity_id = s.activity_id(&kind, &activity_turn, &activity_key);
+                let a = s.activity(kind, activity_turn, activity_key, record);
                 a.details.extend(details);
                 a.links.extend(parent);
                 if let Some(thread) = child {
                     a.links.push(Link::UnresolvedThread(thread))
+                }
+                if is_command {
+                    if let Some(index) = s.activities.iter().position(|a| a.id == activity_id) {
+                        if !self.commands.contains(&index) {
+                            self.commands.push(index);
+                        }
+                    }
                 }
             }
             "response_item" => {
@@ -713,8 +1306,14 @@ impl State {
             "event_msg" if matches!(k, "token_count" | "thread_settings_applied") => (),
             other => s.diagnostics.push((n, format!("unknown {other}/{k}"))),
         }
+        if !self.commands.is_empty() {
+            self.reconcile_commands(s);
+        }
     }
     pub fn finish(&mut self, s: &mut Session) {
+        if !self.commands.is_empty() {
+            self.reconcile_commands(s);
+        }
         for a in &mut s.activities {
             if let Some(r) = &mut a.round {
                 if r.response_id.is_none() && r.usage.is_none() {

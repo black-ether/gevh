@@ -7,6 +7,7 @@ use std::time::Duration;
 mod response;
 pub use response::*;
 mod tools;
+pub(crate) use tools::command_script;
 pub use tools::*;
 #[cfg(test)]
 mod tests;

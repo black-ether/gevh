@@ -187,18 +187,24 @@ fn detail_copy_summary(
     include_timing_rows: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+    let command_view = record
+        .projection()
+        .wall
+        .action(view.id)
+        .and_then(|action| snapshot.semantic_activity(&action.command));
+    let display = command_view.as_ref().unwrap_or(view);
     let mut header = format!(
         "{number}{}  {state}",
-        crate::execution::title_for(snapshot, view)
+        crate::execution::title_for(snapshot, display)
     );
-    let timing = crate::execution::timing(view, in_context);
+    let timing = crate::execution::timing(display, in_context);
     if !timing.is_empty() {
         header.push_str("  ");
         header.push_str(&timing);
     }
     lines.push(header);
     if include_timing_rows {
-        lines.extend(crate::execution::execution_timing(view));
+        lines.extend(crate::execution::execution_timing(display));
     }
     let position = record
         .projection()
@@ -445,7 +451,9 @@ impl App {
         if snapshot.resolve(id).is_none() {
             return Vec::new();
         }
-        let document = if let Some(group) = record.projection().group(id) {
+        let document = if let Some(action) = record.projection().wall.action(id) {
+            crate::session::document::action(snapshot, action)
+        } else if let Some(group) = record.projection().group(id) {
             crate::session::document::inference(snapshot, group)
         } else {
             let Some(view) = snapshot.semantic_activity(id) else {
@@ -673,7 +681,20 @@ impl App {
             .ok_or_else(|| "session unavailable".to_owned())?;
         let in_context = self.detail_in_context();
         let body = match &resource {
-            Resource::Activity { id, .. } => if let Some(group) = (!in_context)
+            Resource::Activity { id, .. } => if let Some(action) = (!in_context)
+                .then(|| record.projection().wall.action(id))
+                .flatten()
+            {
+                if include_metadata {
+                    crate::session::action_activity(snapshot, action)
+                } else {
+                    crate::session::action_content_with_expansion(
+                        snapshot,
+                        action,
+                        &section_expansion,
+                    )
+                }
+            } else if let Some(group) = (!in_context)
                 .then(|| record.projection().group(id))
                 .flatten()
             {
@@ -729,12 +750,21 @@ impl App {
                     .projection()
                     .brick_slot(id)
                     .map_or(0, |index| index + 1);
+                let action_view = if in_context {
+                    None
+                } else {
+                    record
+                        .projection()
+                        .wall
+                        .action(id)
+                        .and_then(|action| snapshot.semantic_activity(&action.command))
+                };
                 detail_copy_summary(
                     record,
                     snapshot,
                     &view,
                     &format!("#{position} "),
-                    detail_copy_status_label(&view),
+                    detail_copy_status_label(action_view.as_ref().unwrap_or(&view)),
                     in_context,
                     !in_context,
                 )

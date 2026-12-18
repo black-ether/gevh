@@ -854,3 +854,120 @@ fn codex_lengthy_tool_result_collapses_and_user_expansion_overrides_default() {
     assert!(!expanded_copy.contains("## Input"), "{expanded_copy}");
     assert!(!expanded_copy.contains("## Output"), "{expanded_copy}");
 }
+
+#[test]
+fn late_command_evidence_merges_action_without_duplicate_brick_or_selection_loss() {
+    use serde_json::json;
+    const T0: u64 = 1_767_225_600_000;
+    let stamp = |offset: u64| {
+        let total = T0 + offset;
+        let seconds = (total / 1000 - T0 / 1000) % 86_400;
+        format!(
+            "2026-01-01T{:02}:{:02}:{:02}.{:03}Z",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60,
+            total % 1000
+        )
+    };
+    let rows = vec![
+        json!({
+            "timestamp": stamp(1000),
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "turn_id": "t1",
+                "name": "exec",
+                "call_id": "call-a",
+                "input": "await eval(load(''))(`Get-Date -Format o`)"
+            }
+        }),
+        json!({
+            "timestamp": stamp(2500),
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "started_at_ms": T0 + 1050,
+                "completed_at_ms": T0 + 2600,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "exec-a",
+                    "process_id": "4242",
+                    "command": [r"C:\Program Files\PowerShell\7\pwsh.exe", "-Command", "Get-Date -Format o"],
+                    "cwd": r"C:\repo",
+                    "source": "unified_exec",
+                    "status": "failed",
+                    "exit_code": 1,
+                    "aggregated_output": "clock output",
+                    "durationMs": 1550
+                }
+            }
+        }),
+        json!({
+            "timestamp": stamp(2700),
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "turn_id": "t1",
+                "call_id": "call-a",
+                "output": "4242"
+            }
+        }),
+    ];
+    let mut reader =
+        crate::session::Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+            .unwrap();
+    reader.push(format!("{}\n", rows[0]).as_bytes());
+    let prefix = reader.snapshot().clone();
+    let tool = prefix
+        .execution()
+        .find(|a| a.kind == crate::session::Kind::Tool)
+        .unwrap();
+    let tool_id = tool.id.clone();
+    let mut app = App::from_session(prefix);
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    frame(&mut app, &mut terminal);
+    let wall = app.view_id(0, None).unwrap();
+    let slot = app
+        .wall_ids()
+        .iter()
+        .position(|id| id == &tool_id)
+        .expect("tool brick");
+    let before_ids = app.wall_ids().to_vec();
+    app.win.views.get_mut(wall).sel = Some(slot);
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.detail_id(detail).unwrap().id,
+        DetailId::Imported(tool_id.clone())
+    );
+
+    reader.push(format!("{}\n", rows[1]).as_bytes());
+    reader.push(format!("{}\n", rows[2]).as_bytes());
+    let full = reader.finish();
+    *app.installed_snapshot_mut().unwrap() = full;
+    app.sync_wall();
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.wall_ids(), before_ids.as_slice());
+    assert_eq!(
+        app.slot_id(wall, slot).id,
+        DetailId::Imported(tool_id.clone())
+    );
+    assert_eq!(
+        app.detail_id(detail).unwrap().id,
+        DetailId::Imported(tool_id.clone())
+    );
+    let screen = body_text(&app, &terminal, detail);
+    assert_eq!(screen.matches("Get-Date -Format o").count(), 1, "{screen}");
+    assert!(!screen.contains("await eval"), "{screen}");
+    assert!(screen.contains("Exit code · 1"), "{screen}");
+    assert!(screen.contains("clock output"), "{screen}");
+    assert!(
+        screen.contains("Action · original invocation · collapsed"),
+        "{screen}"
+    );
+    let copy = app.detail_copy_markdown(detail).unwrap();
+    assert_eq!(copy.matches("Get-Date -Format o").count(), 1, "{copy}");
+    assert!(!copy.contains("await eval"), "{copy}");
+}

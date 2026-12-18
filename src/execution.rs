@@ -709,6 +709,55 @@ pub(crate) fn grouped_playback_detail_interactive(
     }
 }
 
+pub(crate) fn action_playback_detail_interactive(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    group: &crate::session::ActionGroup,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
+    let mut body = Body {
+        lines: vec![],
+        palette,
+        reveal: player.map(|player| Reveal {
+            player,
+            rate,
+            pending: false,
+            activity: s.resolve(view.id).expect("activity from current snapshot"),
+        }),
+        focused_section: sections.1.map(str::to_owned),
+        sections: Vec::new(),
+    };
+    let mut document = document::action(s, group);
+    document.apply_section_expansion(sections.0);
+    body.document(document);
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    GroupedDetail {
+        lines: body.lines,
+        pending,
+        sections: body.sections,
+    }
+}
+
+pub(crate) fn action_metadata(
+    s: &Session,
+    tool: &Activity,
+    group: &crate::session::ActionGroup,
+) -> Vec<Line<'static>> {
+    let mut lines = metadata(s, tool);
+    if let Some(command) = s.resolve(&group.command) {
+        lines.push(Line::default());
+        lines.push(Line::raw(format!(
+            "Member Command · {} · {:?}",
+            command.id, group.evidence
+        )));
+        lines.extend(metadata(s, command));
+    }
+    lines
+}
+
 pub(crate) fn grouped_metadata(
     s: &Session,
     a: &Activity,

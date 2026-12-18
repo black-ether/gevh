@@ -3,7 +3,7 @@
 //! Grouping is a read-only presentation projection over the shared session
 //! model. It never mutates activities, rounds, occurrences or relationships.
 
-use super::semantic::{self, Status};
+use super::semantic::{self, Content, Status};
 use super::{Activity, Evidence, Kind, Link, Occurrence, Session};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,18 +41,31 @@ pub(crate) struct InferenceGroup {
     pub related: Vec<RelatedActivity>,
 }
 
+/// One reliable one-to-one tool invocation and observed shell execution.
+#[derive(Clone, Debug)]
+pub(crate) struct ActionGroup {
+    pub tool: String,
+    pub command: String,
+    pub evidence: Evidence,
+}
+
 /// Derived Execution-wall projection. `slots` resolves every original activity
 /// identity to its owning brick slot, including absorbed activities.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WallProjection {
     pub bricks: Vec<String>,
     pub groups: BTreeMap<String, InferenceGroup>,
+    pub actions: BTreeMap<String, ActionGroup>,
     pub slots: BTreeMap<String, usize>,
 }
 
 impl WallProjection {
     pub(crate) fn group(&self, id: &str) -> Option<&InferenceGroup> {
         self.groups.get(id)
+    }
+
+    pub(crate) fn action(&self, id: &str) -> Option<&ActionGroup> {
+        self.actions.get(id)
     }
 
     pub(crate) fn slot_of(&self, id: &str) -> Option<usize> {
@@ -184,9 +197,70 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
         }
     }
 
+    // A tool invocation and its observed shell execution are one Action brick
+    // only when both sides have exactly one reliable partner and the recorded
+    // shell command is present. One-to-many and ambiguous links stay separate.
+    let mut command_parents: BTreeMap<String, Vec<(String, Evidence)>> = BTreeMap::new();
+    let mut tool_commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for activity in &order {
+        if activity.kind != Kind::Command {
+            continue;
+        }
+        let has_command = session.semantic_activity(&activity.id).is_some_and(
+            |view| matches!(view.content, Content::Shell(ref shell) if shell.command.is_some()),
+        );
+        if !has_command {
+            continue;
+        }
+        let mut parents: Vec<(String, Evidence)> = Vec::new();
+        for link in &activity.links {
+            if let Link::Parent { parent, evidence } = link {
+                if session
+                    .resolve(parent)
+                    .is_some_and(|tool| tool.kind == Kind::Tool)
+                    && !parents.iter().any(|(id, _)| id == parent)
+                {
+                    parents.push((parent.clone(), *evidence));
+                }
+            }
+        }
+        if parents.len() != 1 {
+            continue;
+        }
+        let (tool, evidence) = &parents[0];
+        command_parents.insert(activity.id.clone(), vec![(tool.clone(), *evidence)]);
+        tool_commands
+            .entry(tool.clone())
+            .or_default()
+            .push(activity.id.clone());
+    }
+    let mut action_owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut action_evidence: BTreeMap<String, Evidence> = BTreeMap::new();
+    for (tool, commands) in &tool_commands {
+        if commands.len() != 1 {
+            continue;
+        }
+        let command = &commands[0];
+        if command_parents
+            .get(command)
+            .is_none_or(|parents| parents.len() != 1 || parents[0].0 != *tool)
+        {
+            continue;
+        }
+        action_owners.insert(command.clone(), tool.clone());
+        if let Some(parents) = command_parents.get(command) {
+            action_evidence.insert(tool.clone(), parents[0].1);
+        }
+    }
+
     let mut bricks = Vec::new();
     for activity in &order {
         if let Some((owner, ..)) = owners.get(&activity.id) {
+            if owner != &activity.id {
+                continue;
+            }
+        }
+        if let Some(owner) = action_owners.get(&activity.id) {
             if owner != &activity.id {
                 continue;
             }
@@ -201,6 +275,28 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
             if owner == brick && activity_id != brick {
                 slots.insert(activity_id.clone(), slot);
             }
+        }
+        for (command_id, tool_id) in &action_owners {
+            if tool_id == brick {
+                slots.insert(command_id.clone(), slot);
+            }
+        }
+    }
+
+    let mut actions = BTreeMap::new();
+    for (command, tool) in &action_owners {
+        if bricks.iter().any(|brick| brick == tool) {
+            actions.insert(
+                tool.clone(),
+                ActionGroup {
+                    tool: tool.clone(),
+                    command: command.clone(),
+                    evidence: action_evidence
+                        .get(tool)
+                        .copied()
+                        .unwrap_or(Evidence::Unavailable),
+                },
+            );
         }
     }
 
@@ -270,6 +366,7 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
     WallProjection {
         bricks,
         groups,
+        actions,
         slots,
     }
 }
@@ -1226,5 +1323,469 @@ mod tests {
             );
         }
         assert!(!export.contains("Retained input"));
+    }
+
+    const T0: u64 = 1_767_225_600_000;
+
+    fn stamp(offset: u64) -> String {
+        let total = T0 + offset;
+        let seconds = (total / 1000 - T0 / 1000) % 86_400;
+        format!(
+            "2026-01-01T{:02}:{:02}:{:02}.{:03}Z",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60,
+            total % 1000
+        )
+    }
+
+    fn exec_call(offset: u64, call: &str, script: &str) -> Value {
+        json!({
+            "timestamp": stamp(offset),
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "turn_id": "t1",
+                "name": "exec",
+                "call_id": call,
+                "input": format!("await eval(load(''))(`{script}`)")
+            }
+        })
+    }
+
+    fn exec_result(offset: u64, call: &str, output: &str) -> Value {
+        json!({
+            "timestamp": stamp(offset),
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "turn_id": "t1",
+                "call_id": call,
+                "output": output
+            }
+        })
+    }
+
+    fn command_row(
+        offset: u64,
+        id: &str,
+        script: &str,
+        started: u64,
+        completed: u64,
+        status: &str,
+        exit: i64,
+        output: &str,
+    ) -> Value {
+        json!({
+            "timestamp": stamp(offset),
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "started_at_ms": T0 + started,
+                "completed_at_ms": T0 + completed,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": id,
+                    "command": [r"C:\Program Files\PowerShell\7\pwsh.exe", "-Command", script],
+                    "cwd": r"C:\repo",
+                    "source": "unified_exec",
+                    "status": status,
+                    "exit_code": exit,
+                    "aggregated_output": output,
+                    "durationMs": completed - started
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn correlated_exec_action_is_one_brick_and_keeps_both_activities() {
+        let mut rows = vec![
+            exec_call(1000, "call-a", "Get-Date -Format o"),
+            command_row(
+                2500,
+                "exec-a",
+                "Get-Date -Format o",
+                1050,
+                2600,
+                "failed",
+                1,
+                "clock output",
+            ),
+            exec_result(2700, "call-a", "4242"),
+        ];
+        rows[1]["payload"]["item"]["process_id"] = json!("4242");
+        let session = codex_rows(&rows);
+        let tool = session
+            .activities
+            .iter()
+            .find(|a| a.kind == Kind::Tool)
+            .unwrap();
+        let command = session
+            .activities
+            .iter()
+            .find(|a| a.kind == Kind::Command)
+            .unwrap();
+        let tool_id = tool.id.clone();
+        let command_id = command.id.clone();
+        assert!(session.resolve(&tool_id).unwrap().records.len() >= 2);
+        assert!(session
+            .resolve(&command_id)
+            .unwrap()
+            .details
+            .iter()
+            .any(|o| {
+                session
+                    .content
+                    .get(o.content_id.as_deref().unwrap())
+                    .is_some_and(|v| v["command"].is_array())
+            }));
+
+        let wall = wall_projection(&session);
+        assert!(wall.bricks.contains(&tool_id));
+        assert!(!wall.bricks.contains(&command_id));
+        assert_eq!(wall.slot_of(&tool_id), wall.slot_of(&command_id));
+        assert!(wall.slot_of(&tool_id).is_some());
+        assert_eq!(wall.actions.len(), 1);
+        let action = wall.action(&tool_id).unwrap();
+        assert_eq!(action.command, command_id);
+        assert_eq!(action.evidence, Evidence::Recorded);
+        assert!(session.resolve(&command_id).unwrap().links.iter().any(|link| {
+            matches!(link, Link::Parent { parent, evidence: Evidence::Recorded } if parent == &tool_id)
+        }));
+
+        let doc = document::action(&session, action);
+        assert!(doc.blocks.iter().any(|block| {
+            matches!(&block.kind, BlockKind::Section(title) if title == "Action")
+        }));
+        assert!(doc.blocks.iter().any(|block| {
+            matches!(&block.kind, BlockKind::Section(title) if title == "Action · original invocation" && block.collapsed)
+        }));
+        let copied =
+            crate::session::action_content_with_expansion(&session, action, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(copied.matches("Get-Date -Format o").count(), 1, "{copied}");
+        assert!(!copied.contains("await eval"), "{copied}");
+        assert!(copied.contains("Shell"), "{copied}");
+        assert!(copied.contains("Exit code · 1"), "{copied}");
+        assert!(copied.contains("clock output"), "{copied}");
+
+        let full = crate::session::action_activity(&session, action).unwrap();
+        assert!(full.contains("await eval"), "{full}");
+        assert!(full.contains("## Observed command"), "{full}");
+        assert!(full.contains("Status: Failed"), "{full}");
+        let export = session.access().markdown_execution();
+        assert_eq!(export.matches("## Activity ").count(), wall.bricks.len());
+        assert!(export.contains(&tool_id) && export.contains(&command_id));
+        assert!(export.contains("Observed command"), "{export}");
+
+        // Late process evidence upgrades correlation without creating another brick.
+        let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        reader.push(format!("{}\n", rows[0]).as_bytes());
+        let before = reader.snapshot();
+        let before_wall = wall_projection(before);
+        let before_slot = before_wall.slot_of(&tool_id).unwrap();
+        assert!(before_wall.actions.is_empty());
+        reader.push(format!("{}\n", rows[1]).as_bytes());
+        let partial = reader.snapshot();
+        let partial_wall = wall_projection(partial);
+        assert_eq!(partial_wall.slot_of(&tool_id), Some(before_slot));
+        assert_eq!(partial_wall.slot_of(&command_id), Some(before_slot));
+        assert_eq!(
+            partial_wall.action(&tool_id).unwrap().evidence,
+            Evidence::Inferred
+        );
+        reader.push(format!("{}\n", rows[2]).as_bytes());
+        let live = reader.finish();
+        let live_wall = wall_projection(&live);
+        assert_eq!(live_wall.slot_of(&tool_id), Some(before_slot));
+        assert_eq!(
+            live_wall.action(&tool_id).unwrap().evidence,
+            Evidence::Recorded
+        );
+        assert_eq!(
+            format!("{:?}", live_wall),
+            format!("{:?}", wall_projection(&codex_rows(&rows)))
+        );
+    }
+
+    #[test]
+    fn late_command_start_orders_correlated_action_before_later_invocation() {
+        let rows = vec![
+            exec_call(1000, "call-a", "echo A"),
+            exec_result(
+                1100,
+                "call-a",
+                "Script running with cell ID g1:2\nWall time 0.0 seconds\nOutput:\n",
+            ),
+            exec_call(5000, "call-b", "echo B"),
+            command_row(5100, "exec-b", "echo B", 5050, 5200, "completed", 0, "B"),
+            exec_result(5300, "call-b", "B"),
+            command_row(6000, "exec-a", "echo A", 1050, 6000, "completed", 0, "A"),
+        ];
+        let session = codex_rows(&rows);
+        let tool_a = session
+            .activities
+            .iter()
+            .find(|a| a.kind == Kind::Tool && a.records[0].line == 1)
+            .unwrap();
+        let tool_b = session
+            .activities
+            .iter()
+            .find(|a| a.kind == Kind::Tool && a.records[0].line == 3)
+            .unwrap();
+        let wall = wall_projection(&session);
+        assert!(wall.bricks.contains(&tool_a.id));
+        assert!(wall.bricks.contains(&tool_b.id));
+        assert!(wall.slot_of(&tool_a.id) < wall.slot_of(&tool_b.id));
+        assert_eq!(wall.actions.len(), 2);
+
+        // The late-arriving completion for A still ends in the same projection
+        // as offline import, and never moves selection away from A's tool brick.
+        let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        let mut stable_slot = None;
+        for (index, row) in rows.iter().enumerate() {
+            reader.push(format!("{}\n", row).as_bytes());
+            let snapshot = reader.snapshot();
+            let current = wall_projection(snapshot);
+            let slot = current.slot_of(&tool_a.id).unwrap();
+            assert_eq!(*stable_slot.get_or_insert(slot), slot);
+            if index < 5 {
+                assert!(current.bricks.contains(&tool_a.id));
+            }
+        }
+        let live = reader.finish();
+        let live_wall = wall_projection(&live);
+        assert_eq!(
+            format!("{:?}", live_wall),
+            format!("{:?}", wall_projection(&codex_rows(&rows)))
+        );
+        assert!(live_wall.slot_of(&tool_a.id) < live_wall.slot_of(&tool_b.id));
+    }
+
+    #[test]
+    fn late_command_start_orders_before_later_invocation_without_correlation() {
+        let rows = vec![
+            exec_call(5000, "call-late", "echo later"),
+            exec_result(5200, "call-late", "later"),
+            command_row(
+                6000,
+                "exec-early-1",
+                "echo early one",
+                1050,
+                6000,
+                "completed",
+                0,
+                "one",
+            ),
+            command_row(
+                6100,
+                "exec-early-2",
+                "echo early two",
+                1100,
+                6100,
+                "completed",
+                0,
+                "two",
+            ),
+        ];
+        let session = codex_rows(&rows);
+        let wall = wall_projection(&session);
+        let tool = session
+            .activities
+            .iter()
+            .find(|a| a.kind == Kind::Tool)
+            .unwrap();
+        let early: Vec<_> = session
+            .activities
+            .iter()
+            .filter(|a| a.kind == Kind::Command)
+            .collect();
+        assert_eq!(early.len(), 2);
+        // Without reliable invocation evidence these remain separate operations.
+        assert!(wall.actions.is_empty());
+        for command in &early {
+            assert_eq!(command.turn.as_deref(), Some("t1"));
+            assert_eq!(
+                command
+                    .records
+                    .iter()
+                    .find_map(|r| r.native.get("started_at_ms"))
+                    .and_then(Value::as_u64),
+                Some(
+                    T0 + if command.records[0].line == 3 {
+                        1050
+                    } else {
+                        1100
+                    }
+                )
+            );
+        }
+        let first = wall.slot_of(&early[0].id).unwrap();
+        let second = wall.slot_of(&early[1].id).unwrap();
+        let later = wall.slot_of(&tool.id).unwrap();
+        assert!(first < second && second < later, "{wall:?}");
+        let export = session.access().markdown_execution();
+        let at_first = export.find(&early[0].id).unwrap();
+        let at_second = export.find(&early[1].id).unwrap();
+        let at_later = export.find(&tool.id).unwrap();
+        assert!(at_first < at_second && at_second < at_later);
+    }
+
+    #[test]
+    fn ambiguous_and_one_to_many_commands_stay_distinct() {
+        let ambiguous = codex_rows(&[
+            exec_call(100, "call-a", "echo same"),
+            exec_call(120, "call-b", "echo same"),
+            command_row(400, "exec-1", "echo same", 150, 350, "completed", 0, "same"),
+            command_row(500, "exec-2", "echo same", 180, 450, "completed", 0, "same"),
+            exec_result(600, "call-a", "same"),
+            exec_result(700, "call-b", "same"),
+        ]);
+        let wall = wall_projection(&ambiguous);
+        assert!(wall.actions.is_empty());
+        let relevant: Vec<_> = ambiguous
+            .activities
+            .iter()
+            .filter(|a| matches!(a.kind, Kind::Tool | Kind::Command))
+            .collect();
+        assert_eq!(relevant.len(), 4);
+        assert!(relevant.iter().all(|a| wall.bricks.contains(&a.id)));
+        for command in ambiguous
+            .activities
+            .iter()
+            .filter(|a| a.kind == Kind::Command)
+        {
+            assert!(
+                !command
+                    .links
+                    .iter()
+                    .any(|link| matches!(link, Link::Parent { .. })),
+                "identical concurrent commands must not be correlated"
+            );
+        }
+
+        let one_to_many = codex_rows(&[
+            exec_call(100, "call-a", "echo twice"),
+            command_row(200, "exec-1", "echo twice", 120, 180, "completed", 0, "one"),
+            command_row(300, "exec-2", "echo twice", 130, 190, "completed", 0, "two"),
+            command_row(
+                400,
+                "exec-3",
+                "diff unrelated",
+                250,
+                350,
+                "completed",
+                0,
+                "x",
+            ),
+        ]);
+        let wall = wall_projection(&one_to_many);
+        assert!(wall.actions.is_empty());
+        let relevant: Vec<_> = one_to_many
+            .activities
+            .iter()
+            .filter(|a| matches!(a.kind, Kind::Tool | Kind::Command))
+            .collect();
+        assert_eq!(relevant.len(), 4);
+        assert!(relevant.iter().all(|a| wall.bricks.contains(&a.id)));
+        let tool = one_to_many
+            .activities
+            .iter()
+            .find(|a| a.kind == Kind::Tool)
+            .unwrap();
+        let linked: Vec<_> = one_to_many
+            .activities
+            .iter()
+            .filter(|a| a.kind == Kind::Command)
+            .filter(|a| {
+                a.links
+                    .iter()
+                    .any(|link| matches!(link, Link::Parent { parent, .. } if parent == &tool.id))
+            })
+            .collect();
+        assert_eq!(
+            linked.len(),
+            2,
+            "one invocation can retain two observed commands"
+        );
+        let unlinked = one_to_many
+            .activities
+            .iter()
+            .filter(|a| a.kind == Kind::Command)
+            .find(|a| !a.links.iter().any(|l| matches!(l, Link::Parent { .. })))
+            .unwrap();
+        assert!(wall.bricks.contains(&unlinked.id));
+    }
+
+    #[test]
+    fn polling_wait_remains_separate_from_correlated_exec_action() {
+        let rows = vec![
+            exec_call(100, "call-exec", "echo long"),
+            exec_result(
+                150,
+                "call-exec",
+                "Script running with cell ID g1:2\nWall time 0.0 seconds\nOutput:\n",
+            ),
+            json!({
+                "timestamp": stamp(200),
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "turn_id": "t1",
+                    "name": "wait",
+                    "call_id": "call-wait",
+                    "arguments": "{\"cell_id\":\"g1:2\"}"
+                }
+            }),
+            json!({
+                "timestamp": stamp(2100),
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "turn_id": "t1",
+                    "call_id": "call-wait",
+                    "output": "Script completed\nWall time 2.0 seconds\nOutput:\nlong"
+                }
+            }),
+            command_row(
+                2200,
+                "exec-1",
+                "echo long",
+                110,
+                2150,
+                "completed",
+                0,
+                "long",
+            ),
+        ];
+        let session = codex_rows(&rows);
+        let wall = wall_projection(&session);
+        let named = |name: &str| {
+            session.activities.iter().find(|a| {
+                a.kind == Kind::Tool
+                    && a.details.iter().any(|o| {
+                        o.content_id
+                            .as_deref()
+                            .and_then(|id| session.content.get(id))
+                            .is_some_and(|v| v["name"] == name)
+                    })
+            })
+        };
+        let exec = named("exec").unwrap();
+        let wait = named("wait").unwrap();
+        assert!(wall.action(&exec.id).is_some());
+        assert!(wall.action(&wait.id).is_none());
+        assert!(wall.bricks.contains(&exec.id));
+        assert!(wall.bricks.contains(&wait.id));
+        assert_eq!(wall.actions.len(), 1);
+        let command = session
+            .activities
+            .iter()
+            .find(|a| a.kind == Kind::Command)
+            .unwrap();
+        assert_eq!(wall.slot_of(&exec.id), wall.slot_of(&command.id));
+        assert_ne!(wall.slot_of(&wait.id), wall.slot_of(&exec.id));
     }
 }

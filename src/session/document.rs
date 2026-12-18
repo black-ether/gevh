@@ -4,7 +4,7 @@
 //! the terminal Detail renderer and the Markdown serializer. It never reads
 //! rendered cells, viewport state or raw native records.
 
-use super::group::{GroupMember, InferenceGroup, MemberRelation};
+use super::group::{ActionGroup, GroupMember, InferenceGroup, MemberRelation};
 use super::semantic::{
     self, is_config_text, is_injected_text, message_category, message_text, Category, Command,
     Content, Data, Generic, Message, Model, Operation, Part, Role, SemanticActivity, Tool,
@@ -520,6 +520,11 @@ impl Document {
     }
 
     fn shell(&mut self, shell: &semantic::Shell<'_>, record: usize, policy: DisplayPolicy) {
+        self.shell_action(shell, record, policy);
+        self.shell_output(shell, record, policy);
+    }
+
+    fn shell_action(&mut self, shell: &semantic::Shell<'_>, record: usize, policy: DisplayPolicy) {
         let command = shell.command.as_ref().map(|command| {
             let (language, text) = if let Some(script) = shell.script {
                 (shell_language(shell.shell), script.to_owned())
@@ -565,6 +570,9 @@ impl Document {
                 self.metrics(format!("Exit code · {exit}"), None);
             }
         }
+    }
+
+    fn shell_output(&mut self, shell: &semantic::Shell<'_>, record: usize, policy: DisplayPolicy) {
         if let Some(output) = &shell.output {
             let stats = part_stats_text(output);
             self.section_policy("Tool Result", Category::ToolResult, stats, policy, None);
@@ -600,6 +608,15 @@ impl Document {
             });
             self.data(arguments, reveal);
         }
+        self.tool_results(tool, policy);
+        if tool.calls.is_empty() && tool.results.is_empty() {
+            if let Some(name) = name {
+                self.field("Tool", name, None);
+            }
+        }
+    }
+
+    fn tool_results(&mut self, tool: &Tool<'_>, policy: DisplayPolicy) {
         for result in &tool.results {
             let stats = result
                 .parts
@@ -632,10 +649,30 @@ impl Document {
                 self.text("Content unavailable", None);
             }
         }
-        if tool.calls.is_empty() && tool.results.is_empty() {
-            if let Some(name) = name {
-                self.field("Tool", name, None);
+    }
+
+    fn original_invocation(&mut self, tool: &Tool<'_>) {
+        let name = tool.name.filter(|name| !name.is_empty());
+        self.push_section("Action · original invocation", true, None);
+        if let Some(name) = name {
+            self.field("Tool", name, None);
+        }
+        for call in &tool.calls {
+            if let Some(status) = call.status {
+                self.metrics(format!("Call item · {status}"), None);
             }
+            if let Some(arguments) = &call.arguments {
+                let reveal = Some(RevealSpec {
+                    record: call.line,
+                    unit: RevealUnit::Text,
+                });
+                self.data(arguments, reveal);
+            } else {
+                self.text("Arguments not recorded", None);
+            }
+        }
+        if tool.calls.is_empty() {
+            self.text("Invocation unavailable", None);
         }
     }
 
@@ -1214,6 +1251,60 @@ fn occurrence_role(activity: &super::Activity) -> &str {
         .last()
         .map(|occurrence| occurrence.role.as_str())
         .unwrap_or("unknown")
+}
+
+/// Compose one reliable tool invocation and shell execution as one Action brick.
+///
+/// The observed shell command is shown once. The original invocation stays in
+/// a collapsed section and in the underlying structured activities.
+pub(crate) fn action(session: &Session, group: &ActionGroup) -> Document {
+    let policy = DisplayPolicy::for_session(session);
+    let mut document = Document::new();
+    let tool_view = session.semantic_activity(&group.tool);
+    let command_view = session.semantic_activity(&group.command);
+    let record = session
+        .resolve(&group.command)
+        .and_then(|activity| activity.records.last())
+        .map_or(0, |record| record.line);
+    let mut combined = false;
+    if let (Some(tool_view), Some(command_view)) = (&tool_view, &command_view) {
+        if let (Content::Tool(tool), Content::Shell(shell)) =
+            (&tool_view.content, &command_view.content)
+        {
+            let has_shell_action = shell.command.is_some()
+                || shell.shell.is_some()
+                || shell.cwd.is_some()
+                || !shell.paths.is_empty()
+                || shell.exit_code.is_some();
+            if has_shell_action {
+                document.shell_action(shell, record, policy);
+                if shell.output.is_some() {
+                    document.shell_output(shell, record, policy);
+                } else {
+                    document.tool_results(tool, policy);
+                }
+                document.original_invocation(tool);
+                combined = true;
+            } else {
+                document.tool(tool, policy);
+                combined = true;
+            }
+        }
+    }
+    if !combined {
+        if let Some(view) = tool_view.as_ref().or(command_view.as_ref()) {
+            match &view.content {
+                Content::Tool(tool) => document.tool(tool, policy),
+                Content::Shell(shell) => document.shell(shell, record, policy),
+                _ => (),
+            }
+        }
+    }
+    if document.blocks.is_empty() {
+        document.push(BlockKind::Text("No content recorded".into()), None);
+    }
+    document.assign_section_keys();
+    document
 }
 
 /// Compose the grouped semantic document for one inference round.

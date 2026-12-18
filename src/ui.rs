@@ -2740,13 +2740,17 @@ fn draw_detail_tab(
         .map_or("", |event| event.io.label());
     let (id, title, st, tokens, timing, file) = if let Some((s, view)) = &imported {
         use crate::execution;
+        let display = detail_record
+            .and_then(|record| record.projection().wall.action(view.id))
+            .and_then(|action| s.semantic_activity(&action.command));
+        let display = display.as_ref().unwrap_or(view);
         (
             index as u64 + 1,
-            execution::title_for(s, view),
-            Status::from(view.status),
+            execution::title_for(s, display),
+            Status::from(display.status),
             None,
-            execution::timing(view, in_context),
-            execution::target(&view.content),
+            execution::timing(display, in_context),
+            execution::target(&display.content),
         )
     } else {
         let ev = detail_record
@@ -2952,6 +2956,7 @@ fn draw_detail_tab(
         let mut pending = false;
         let mut progress_row = 0;
         let playback_for_detail = detail_record.and_then(|record| record.playback());
+        let action = detail_record.and_then(|record| record.projection().wall.action(view.id));
         let group = detail_record.and_then(|record| record.projection().group(view.id));
         let (section_expansion, focused_section) = app
             .detail_view(pane)
@@ -2968,13 +2973,27 @@ fn draw_detail_tab(
             crate::execution::input_detail(s, i, &view, &palette, expanded, playback_for_detail)
         } else if expanded {
             let activity = s.resolve(view.id).unwrap();
-            match group {
-                Some(group) => crate::execution::grouped_metadata(s, activity, group),
-                None => crate::execution::metadata(s, activity),
+            match (action, group) {
+                (Some(action), _) => crate::execution::action_metadata(s, activity, action),
+                (None, Some(group)) => crate::execution::grouped_metadata(s, activity, group),
+                (None, None) => crate::execution::metadata(s, activity),
             }
         } else {
-            let (mut lines, unfinished) = match group {
-                Some(group) => {
+            let (mut lines, unfinished) = match (action, group) {
+                (Some(action), _) => {
+                    let rendered = crate::execution::action_playback_detail_interactive(
+                        s,
+                        &view,
+                        action,
+                        &palette,
+                        playback_for_detail,
+                        app.win.reveal_rate,
+                        (&section_expansion, focused_section.as_deref()),
+                    );
+                    detail_sections = rendered.sections;
+                    (rendered.lines, rendered.pending)
+                }
+                (None, Some(group)) => {
                     let rendered = crate::execution::grouped_playback_detail_interactive(
                         s,
                         &view,
@@ -2987,7 +3006,7 @@ fn draw_detail_tab(
                     detail_sections = rendered.sections;
                     (rendered.lines, rendered.pending)
                 }
-                None => {
+                (None, None) => {
                     let rendered = crate::execution::content_playback_detail_interactive(
                         s,
                         &view,

@@ -13,12 +13,12 @@ pub mod semantic;
 #[cfg(test)]
 mod tests;
 pub use access::*;
-pub(crate) use group::{owns_input, wall_projection, InferenceGroup, WallProjection};
+pub(crate) use group::{owns_input, wall_projection, ActionGroup, InferenceGroup, WallProjection};
 pub use markdown::*;
 #[allow(unused_imports)]
 pub(crate) use markdown::{
-    activity_content_with_expansion, grouped_activity, grouped_content,
-    grouped_content_with_expansion,
+    action_activity, action_content_with_expansion, activity_content_with_expansion,
+    grouped_activity, grouped_content, grouped_content_with_expansion,
 };
 pub use model::*;
 use serde_json::Value;

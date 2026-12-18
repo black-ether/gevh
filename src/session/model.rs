@@ -387,8 +387,10 @@ impl Session {
     /// Activities in chronological Execution order.
     ///
     /// The reducer can observe an item on the same line before creating its
-    /// linked model activity. Only that tie is broken, so a late link never
-    /// moves an earlier observation.
+    /// linked model activity. That insertion tie is resolved first. A shell
+    /// command uses its recorded item start when present, so a completion
+    /// event recorded late still stays with the invocation that started it.
+    /// Activities without timing evidence keep source order.
     pub fn execution_order(&self) -> Vec<&Activity> {
         fn parent(link: &Link) -> Option<&str> {
             match link {
@@ -397,6 +399,30 @@ impl Session {
                 _ => None,
             }
         }
+        fn clock(raw: &str) -> Option<u64> {
+            if let Ok(ms) = raw.parse::<i64>() {
+                return u64::try_from(ms).ok();
+            }
+            let ts =
+                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                    .ok()?;
+            u64::try_from(ts.unix_timestamp_nanos() / 1_000_000).ok()
+        }
+        let anchor = |a: &Activity| -> Option<u64> {
+            if a.kind == Kind::Command {
+                if let Some(ms) = a
+                    .records
+                    .iter()
+                    .find_map(|r| r.native.get("started_at_ms").and_then(Value::as_u64))
+                {
+                    return Some(ms);
+                }
+            }
+            a.records
+                .iter()
+                .filter_map(|r| r.observed_at.as_deref().and_then(clock))
+                .min()
+        };
         let mut order = Vec::with_capacity(self.activities.len());
         for row in self
             .activities
@@ -415,7 +441,56 @@ impl Session {
                 }
             }
         }
-        order
+        let anchors: Vec<Option<u64>> = order.iter().map(|activity| anchor(activity)).collect();
+        let mut timed: Vec<(u64, usize, &Activity)> = Vec::new();
+        for (index, activity) in order.iter().enumerate() {
+            if activity.kind != Kind::Command {
+                continue;
+            }
+            let Some(mut key) = anchors[index] else {
+                continue;
+            };
+            // A child cannot precede its own tool invocation when clocks differ.
+            if let Some(parent_key) = activity.links.iter().filter_map(parent).find_map(|id| {
+                order
+                    .iter()
+                    .position(|candidate| candidate.id == id)
+                    .and_then(|parent_index| anchors[parent_index])
+            }) {
+                key = key.max(parent_key);
+            }
+            timed.push((key, index, activity));
+        }
+        let timed_indices: std::collections::BTreeSet<usize> =
+            timed.iter().map(|(_, index, _)| *index).collect();
+        if timed.is_empty() {
+            return order;
+        }
+        timed.sort_by_key(|(key, index, _)| (*key, *index));
+        let base: Vec<&Activity> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, activity)| (!timed_indices.contains(&index)).then_some(*activity))
+            .collect();
+        let mut result = Vec::with_capacity(order.len());
+        let mut base_index = 0usize;
+        let mut timed_index = 0usize;
+        while base_index < base.len() || timed_index < timed.len() {
+            let take_timed = if timed_index < timed.len() && base_index < base.len() {
+                let (key, ..) = timed[timed_index];
+                anchor(base[base_index]).is_some_and(|base_key| key < base_key)
+            } else {
+                timed_index < timed.len()
+            };
+            if take_timed {
+                result.push(timed[timed_index].2);
+                timed_index += 1;
+            } else {
+                result.push(base[base_index]);
+                base_index += 1;
+            }
+        }
+        result
     }
     pub fn context(&self, n: usize) -> Option<&Round> {
         self.execution()

@@ -342,6 +342,20 @@ fn wrapper<'a>(argv: &[&'a str]) -> Option<(&'a str, &'a str)> {
     Some((exe, *rest.get(index + 1)?))
 }
 
+/// Recorded shell script from a CommandExecution-style command value.
+pub(crate) fn command_script(v: &Value) -> Option<&str> {
+    match &v["command"] {
+        Value::String(s) => (!s.is_empty()).then_some(s.as_str()),
+        Value::Array(args) => {
+            let argv: Vec<&str> = args.iter().map(Value::as_str).collect::<Option<_>>()?;
+            wrapper(&argv)
+                .map(|(_, script)| script)
+                .filter(|script| !script.is_empty())
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn shell<'a>(a: &Activity, v: &'a Value) -> Shell<'a> {
     let command = match &v["command"] {
         Value::String(s) => Some(Command::Line(s)),
