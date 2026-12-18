@@ -207,6 +207,10 @@ Commit locally. Do not push or merge.
 
 Stop after reporting.
 
+## Follow-ups
+
+- 2026-12-18T10:52:56+08:00: `push it`
+
 ## Requirements checklist
 
 - [x] B1: discarded accepted events make completeness false; detached writer cannot overwrite incomplete with complete; gaps/loss recorded; bounded shutdown; lock/file ownership preserved; timeout/finalization race defined; regression tests.
