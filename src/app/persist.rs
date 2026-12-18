@@ -129,7 +129,11 @@ fn parse_pane_tabs(fields: &[&str]) -> Option<ParsedPane> {
     if hidden.iter().any(|kind| {
         !matches!(
             kind,
-            pane::Kind::Wall | pane::Kind::Detail | pane::Kind::Answer | pane::Kind::System
+            pane::Kind::Wall
+                | pane::Kind::Detail
+                | pane::Kind::Answer
+                | pane::Kind::System
+                | pane::Kind::Changes
         )
     }) {
         return None;
@@ -155,7 +159,12 @@ fn parse_pane_tabs(fields: &[&str]) -> Option<ParsedPane> {
     for tab in &extra {
         slots.push(TabSlot::Named(pane::Kind::SessionTab(*tab)));
     }
-    for kind in [pane::Kind::Detail, pane::Kind::Answer, pane::Kind::System] {
+    for kind in [
+        pane::Kind::Detail,
+        pane::Kind::Answer,
+        pane::Kind::System,
+        pane::Kind::Changes,
+    ] {
         if !hidden.contains(&kind) {
             slots.push(TabSlot::Named(kind));
         }
@@ -202,6 +211,10 @@ fn parse_tab_strip(
     if session != extra {
         return None;
     }
+    // Changes is deliberately absent: layout files written before it existed
+    // neither list it in the strip nor declare it hidden, and must keep
+    // loading (and round-tripping) exactly as written. A closed Changes tab
+    // is recorded by its absence from the strip alone.
     let mut closed = [
         pane::Kind::Wall,
         pane::Kind::Detail,
@@ -254,6 +267,8 @@ impl App {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            // See parse_tab_strip: Changes stays out of the hidden field so
+            // pre-Changes layouts round-trip byte-identically.
             let hidden = [
                 pane::Kind::Wall,
                 pane::Kind::Detail,
@@ -303,6 +318,7 @@ impl App {
                     TabKind::Detail => Some(TabSlot::Named(pane::Kind::Detail)),
                     TabKind::Answer => Some(TabSlot::Named(pane::Kind::Answer)),
                     TabKind::System => Some(TabSlot::Named(pane::Kind::System)),
+                    TabKind::Changes => Some(TabSlot::Named(pane::Kind::Changes)),
                     TabKind::Shell(shell) => {
                         let owned = !self.ws.is_shared(shell)
                             && (self.ws.shells.contains_key(&shell)
@@ -419,6 +435,10 @@ impl App {
                         pane::Kind::System => {
                             let tab_id = self.win.allocate_tab_id();
                             Tab::new(tab_id, TabKind::System)
+                        }
+                        pane::Kind::Changes => {
+                            let tab_id = self.win.allocate_tab_id();
+                            Tab::new(tab_id, TabKind::Changes)
                         }
                         pane::Kind::Shell(_) => continue,
                     },

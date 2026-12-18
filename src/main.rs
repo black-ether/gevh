@@ -125,7 +125,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  \
+             Alt+G opens the Changes tab (git-modified files + side-by-side diff;\n  \
+             GEVH_CHANGES_REPO overrides which repository it watches)\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
              Headless render bench: cargo run --release --bin bench"
         );
@@ -153,6 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed_workspace();
         App::new()
     };
+    app.enable_changes_watch();
     let preferences = preferences_path();
     let shortcut_preferences = preferences
         .as_ref()

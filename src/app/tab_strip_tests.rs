@@ -328,6 +328,7 @@ fn tab_cycling_and_ctrl_g_use_explicit_strip_identity() {
         app.tab_id_for_kind(pane, pane::Kind::Detail).unwrap(),
         app.tab_id_for_kind(pane, pane::Kind::Answer).unwrap(),
         app.tab_id_for_kind(pane, pane::Kind::System).unwrap(),
+        app.tab_id_for_kind(pane, pane::Kind::Changes).unwrap(),
     ];
     let order: Vec<_> = app
         .win

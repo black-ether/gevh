@@ -438,7 +438,7 @@ fn automatic_tabs_persist_as_existing_slots_without_runtime_session_ids() {
     let second_id = newest_id(&app);
     let saved = app.current_layout_preferences();
     assert!(
-        saved.contains("session,session-1,detail,answer,system"),
+        saved.contains("session,session-1,detail,answer,system,changes"),
         "{saved}"
     );
     assert!(!saved.contains(&app.ws.get(first_id).unwrap().tab_label()));
@@ -451,7 +451,14 @@ fn automatic_tabs_persist_as_existing_slots_without_runtime_session_ids() {
             .open_tabs(pane)
             .filter_map(pane::Kind::config_name)
             .collect::<Vec<_>>(),
-        ["session", "session-1", "detail", "answer", "system"]
+        [
+            "session",
+            "session-1",
+            "detail",
+            "answer",
+            "system",
+            "changes"
+        ]
     );
     assert_eq!(reopened.extra_session_tabs(pane), vec![1]);
     drop(app);

@@ -8,14 +8,15 @@ fn tab_rank(kind: TabKind) -> u8 {
         TabKind::Detail => 1,
         TabKind::Answer => 2,
         TabKind::System => 3,
-        TabKind::Shell(_) => 4,
+        TabKind::Changes => 4,
+        TabKind::Shell(_) => 5,
     }
 }
 
 /// Insert a newly opened tab at its canonical position in a pane strip.
 ///
 /// Session tabs stay together (default slot 0 first, extras in order); the
-/// fixed default tabs follow in Detail/Answer/System order; terminal tabs keep
+/// fixed default tabs follow in Detail/Answer/System/Changes order; terminal tabs keep
 /// creation order by `ShellId`. This is the order the derived strip used to
 /// present, now stored explicitly.
 pub(super) fn insert_tab_canonical(strip: &mut TabStrip, tab: Tab) {
@@ -26,7 +27,7 @@ pub(super) fn insert_tab_canonical(strip: &mut TabStrip, tab: Tab) {
             .iter()
             .rposition(|existing| matches!(existing.kind(), TabKind::Session(_)))
             .map_or(0, |index| index + 1),
-        TabKind::Detail | TabKind::Answer | TabKind::System => {
+        TabKind::Detail | TabKind::Answer | TabKind::System | TabKind::Changes => {
             let rank = tab_rank(tab.kind());
             strip
                 .tabs()
@@ -57,7 +58,7 @@ impl App {
         pane: crate::bsp::PaneId,
     ) -> &'static [(&'static str, Option<pane::Kind>)] {
         if self.pane_imported(pane) {
-            &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4]]
+            &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4], TAB_TYPES[5]]
         } else {
             &TAB_TYPES
         }
@@ -216,7 +217,7 @@ impl App {
     }
 
     /// Build the legacy default strip for a pane that did not get one
-    /// explicitly: primary Session tab, Detail, Answer, System, plus explicit
+    /// explicitly: primary Session tab, Detail, Answer, System, Changes, plus explicit
     /// tabs for explicitly shared shells, with Detail active.
     pub(super) fn add_default_strip(&mut self, pane: crate::bsp::PaneId) -> TabId {
         let session = self.inspection_session_in(pane);
@@ -230,6 +231,8 @@ impl App {
         strip.push(Tab::new(answer_id, TabKind::Answer));
         let system_id = self.win.allocate_tab_id();
         strip.push(Tab::new(system_id, TabKind::System));
+        let changes_id = self.win.allocate_tab_id();
+        strip.push(Tab::new(changes_id, TabKind::Changes));
         strip.activate(detail_id);
         let shared: Vec<ShellId> = self.ws.shared_shells().collect();
         for shell in shared {
@@ -530,6 +533,7 @@ impl App {
             pane::Kind::Detail,
             pane::Kind::Answer,
             pane::Kind::System,
+            pane::Kind::Changes,
         ] {
             if !self.tab_is_open(id, kind) {
                 let _ = self.open_tab_for_kind(id, kind);
@@ -563,6 +567,10 @@ impl App {
             pane::Kind::System => {
                 let id = self.win.allocate_tab_id();
                 (Tab::new(id, TabKind::System), id)
+            }
+            pane::Kind::Changes => {
+                let id = self.win.allocate_tab_id();
+                (Tab::new(id, TabKind::Changes), id)
             }
             // Private (and detached) terminals are only placed by their own
             // creation or the explicit recovery attach path; the test-only

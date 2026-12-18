@@ -58,11 +58,12 @@ impl BottomField {
     }
 }
 
-pub const TAB_TYPES: [(&str, Option<pane::Kind>); 5] = [
+pub const TAB_TYPES: [(&str, Option<pane::Kind>); 6] = [
     ("Session", Some(pane::Kind::Wall)),
     ("Details", Some(pane::Kind::Detail)),
     ("Feedback", Some(pane::Kind::Answer)),
     ("Request", Some(pane::Kind::System)),
+    ("Changes", Some(pane::Kind::Changes)),
     ("Shell", None),
 ];
 
@@ -231,6 +232,10 @@ pub struct HitRects {
     /// Popup hit rectangles for the Discover catalog.
     pub discover: Option<DiscoverHits>,
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
+    /// (owning pane, file index, rect) for each Changes tile drawn last frame.
+    pub(crate) changes_tiles: Vec<(crate::bsp::PaneId, usize, Rect)>,
+    /// The open diff popup's rect, for click-outside-to-close and wheel.
+    pub(crate) diff_popup: Option<Rect>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
     /// Which pane is at a given cell, so clicks and the wheel land in the pane under the pointer.
@@ -441,6 +446,8 @@ pub struct App {
     quit_retention_triggered: bool,
     pub(crate) last_retention_report: Option<crate::pty::retention::RetentionReport>,
     pub(crate) prompt: PromptInput,
+    /// Changes tab: git snapshot, tile selection and diff popup state.
+    pub(crate) changes: changes::ChangesState,
     last_tick: Instant,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
     spinner_phase: u64,
@@ -853,6 +860,7 @@ impl App {
             system_metrics: crate::metrics::Metrics::default(),
             osc8: true,
             prompt: PromptInput::default(),
+            changes: changes::ChangesState::default(),
             spinner_phase: 0,
         };
         app.install_initial_strip();
@@ -1624,11 +1632,13 @@ impl App {
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         self.last_tick += Duration::from_millis(elapsed_ms);
         let retention_changed = self.poll_quit_retention();
+        let changes_changed = self.poll_changes();
         let term_changed = self.pump_shells() | self.poll_managed();
         self.advance_playback(now)
             || self.advance_session(elapsed_ms)
             || term_changed
             || retention_changed
+            || changes_changed
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
@@ -2062,6 +2072,8 @@ pub mod pane {
         Answer,
         /// Compose a question for the model.
         System,
+        /// Modified files in the repository, as glyph tiles with diffs.
+        Changes,
         /// A shell tab by its stable identity.
         Shell(super::ShellId),
     }
@@ -2074,6 +2086,7 @@ pub mod pane {
                     Self::Detail => "detail",
                     Self::Answer => "answer",
                     Self::System => "system",
+                    Self::Changes => "changes",
                     Self::SessionTab(tab) => return Some(format!("session-{tab}")),
                     Self::Shell(_) => return None,
                 }
@@ -2087,6 +2100,7 @@ pub mod pane {
                 "detail" => Self::Detail,
                 "answer" => Self::Answer,
                 "system" => Self::System,
+                "changes" => Self::Changes,
                 _ => Self::SessionTab(name.strip_prefix("session-")?.parse().ok()?),
             })
         }
@@ -2094,6 +2108,7 @@ pub mod pane {
 }
 
 mod catalog;
+mod changes;
 mod codex_watch;
 mod detail;
 mod discovery;

@@ -371,6 +371,33 @@ impl App {
         {
             return;
         }
+        if self.changes.diff.is_some() {
+            // The diff window is modal: wheel scrolls it, a click outside
+            // closes it, everything else is swallowed.
+            let point = (m.column, m.row).into();
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    if let Some(popup) = &mut self.changes.diff {
+                        popup.scroll += 3;
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(popup) = &mut self.changes.diff {
+                        popup.scroll = popup.scroll.saturating_sub(3);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left)
+                    if !self
+                        .hits
+                        .diff_popup
+                        .is_some_and(|rect| rect.contains(point)) =>
+                {
+                    self.changes.diff = None;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.handle_terminal_gesture(m) {
             return;
         }
@@ -907,8 +934,18 @@ impl App {
                     return;
                 }
 
-                // The file link in the detail pane is a real link: try to open it.
                 let position = (m.column, m.row).into();
+                // A Changes tile pops its diff window.
+                if let Some(&(pane, index, _)) =
+                    self.hits.changes_tiles.iter().find(|(pane, _, rect)| {
+                        rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                    })
+                {
+                    self.win.layout.set_focus(pane);
+                    self.open_changes_diff_at(index);
+                    return;
+                }
+                // The file link in the detail pane is a real link: try to open it.
                 if let Some(link) = self
                     .hits
                     .file_links
@@ -1035,6 +1072,10 @@ impl App {
                         }
                     }
                     pane::Kind::System => {}
+                    pane::Kind::Changes => {
+                        let cols = self.changes.cols.max(1) as isize;
+                        self.move_changes_selection(if rows > 0 { cols } else { -cols });
+                    }
                     pane::Kind::Wall | pane::Kind::SessionTab(_) => {
                         if let Some(view) = self.session_view(id) {
                             self.note_session_input(view);

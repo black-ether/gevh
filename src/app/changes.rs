@@ -1,0 +1,464 @@
+//! Changes tab state: background git polling, tile selection and the diff
+//! popup. Rendering lives in `ui.rs`; git parsing and diff rows in
+//! `crate::changes`.
+
+use super::*;
+use crate::changes::{load_diff, snapshot_repo, DiffDocument, RepoSnapshot};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::Instant;
+
+/// How often the background thread re-runs `git status`.
+const POLL_INTERVAL: Duration = Duration::from_millis(700);
+/// How long a newly modified tile keeps its pop highlight.
+pub(crate) const POP_DURATION: Duration = Duration::from_millis(900);
+
+pub(crate) struct DiffPopup {
+    pub(crate) path: String,
+    pub(crate) status: &'static str,
+    pub(crate) doc: DiffDocument,
+    pub(crate) scroll: usize,
+    pub(crate) h_scroll: usize,
+}
+
+struct Watch {
+    root_tx: Sender<PathBuf>,
+    snap_rx: Receiver<RepoSnapshot>,
+}
+
+#[derive(Default)]
+pub(crate) struct ChangesState {
+    pub(crate) snapshot: RepoSnapshot,
+    /// Selected tile, named by repo-relative path so reordering keeps it.
+    pub(crate) selected: Option<String>,
+    /// First visible tile row; adjusted by the draw pass.
+    pub(crate) scroll_rows: usize,
+    /// Grid columns at the last draw, for Up/Down selection movement.
+    pub(crate) cols: usize,
+    pub(crate) diff: Option<DiffPopup>,
+    /// When each path was first seen modified, for the pop highlight.
+    pub(crate) popped: HashMap<String, Instant>,
+    watch: Option<Watch>,
+    root_sent: Option<PathBuf>,
+    applied_once: bool,
+    last_sync_poll: Option<Instant>,
+}
+
+impl App {
+    /// Start the background git poller. Called by the interactive binary;
+    /// tests and bench never spawn git unless they ask or open the panel.
+    pub fn enable_changes_watch(&mut self) {
+        if self.changes.watch.is_some() {
+            return;
+        }
+        let (root_tx, root_rx) = channel::<PathBuf>();
+        let (snap_tx, snap_rx) = channel::<RepoSnapshot>();
+        std::thread::spawn(move || {
+            let mut root: Option<PathBuf> = None;
+            let mut last_sent: Option<RepoSnapshot> = None;
+            loop {
+                match root_rx.recv_timeout(POLL_INTERVAL) {
+                    Ok(new_root) => root = Some(new_root),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                let Some(current) = &root else { continue };
+                let snapshot = snapshot_repo(current);
+                if last_sent.as_ref() != Some(&snapshot) {
+                    if snap_tx.send(snapshot.clone()).is_err() {
+                        break;
+                    }
+                    last_sent = Some(snapshot);
+                }
+            }
+        });
+        self.changes.watch = Some(Watch { root_tx, snap_rx });
+        self.changes.root_sent = None;
+    }
+
+    /// Which repository the panel watches: explicit override, then the
+    /// inspected session's recorded repository, then the launch directory.
+    fn changes_root(&self) -> PathBuf {
+        if let Some(dir) = std::env::var_os("GEVH_CHANGES_REPO") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+        if let Some(repository) = self.inspected_repository() {
+            if let Some(root) = repository.root.filter(|root| !root.is_empty()) {
+                return PathBuf::from(root);
+            }
+            if let Some(dir) = repository.working_dir.filter(|dir| !dir.is_empty()) {
+                return PathBuf::from(dir);
+            }
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    pub(crate) fn changes_count(&self) -> usize {
+        self.changes.snapshot.files.len() + self.changes.snapshot.truncated
+    }
+
+    fn changes_panel_visible(&self) -> bool {
+        self.win
+            .tabs
+            .keys()
+            .any(|&pane| self.kind_in(pane) == pane::Kind::Changes)
+    }
+
+    /// Drain the poller (or poll synchronously while the panel is visible
+    /// and no watcher runs). Returns whether anything visible changed.
+    pub(crate) fn poll_changes(&mut self) -> bool {
+        let mut changed = false;
+        if self.changes.watch.is_some() {
+            let root = self.changes_root();
+            if self.changes.root_sent.as_ref() != Some(&root) {
+                if let Some(watch) = &self.changes.watch {
+                    let _ = watch.root_tx.send(root.clone());
+                }
+                self.changes.root_sent = Some(root);
+            }
+            let mut latest = None;
+            if let Some(watch) = &self.changes.watch {
+                while let Ok(snapshot) = watch.snap_rx.try_recv() {
+                    latest = Some(snapshot);
+                }
+            }
+            if let Some(snapshot) = latest {
+                changed |= self.apply_changes_snapshot(snapshot);
+            }
+        } else if self.changes_panel_visible()
+            && self
+                .changes
+                .last_sync_poll
+                .is_none_or(|at| at.elapsed() >= POLL_INTERVAL)
+        {
+            self.changes.last_sync_poll = Some(Instant::now());
+            let snapshot = snapshot_repo(&self.changes_root());
+            changed |= self.apply_changes_snapshot(snapshot);
+        }
+        // The pop highlight fades in steps; keep redrawing while it lasts.
+        let now = Instant::now();
+        self.changes
+            .popped
+            .retain(|_, at| now.duration_since(*at) < POP_DURATION);
+        changed || !self.changes.popped.is_empty()
+    }
+
+    pub(crate) fn apply_changes_snapshot(&mut self, snapshot: RepoSnapshot) -> bool {
+        if snapshot == self.changes.snapshot && self.changes.applied_once {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.changes.snapshot, snapshot);
+        let first = !self.changes.applied_once;
+        self.changes.applied_once = true;
+        if !first && previous.error.is_none() && previous.root == self.changes.snapshot.root {
+            let known: std::collections::HashSet<&str> = previous
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            for file in &self.changes.snapshot.files {
+                if !known.contains(file.path.as_str()) {
+                    self.changes
+                        .popped
+                        .insert(file.path.clone(), Instant::now());
+                }
+            }
+        }
+        // Keep the selection on its file; fall back to the first tile.
+        let files = &self.changes.snapshot.files;
+        if self
+            .changes
+            .selected
+            .as_ref()
+            .is_none_or(|path| !files.iter().any(|file| &file.path == path))
+        {
+            self.changes.selected = files.first().map(|file| file.path.clone());
+        }
+        // A diff window open on a file that changed again reloads in place,
+        // keeping its scroll position.
+        if let Some(popup) = &self.changes.diff {
+            let path = popup.path.clone();
+            let before = previous.files.iter().find(|file| file.path == path);
+            let after = self
+                .changes
+                .snapshot
+                .files
+                .iter()
+                .find(|file| file.path == path);
+            if before != after {
+                let root = self.changes.snapshot.root.clone();
+                let (doc, status) = match after {
+                    Some(file) => (load_diff(&root, file), file.status_label()),
+                    None => (DiffDocument::default(), "clean"),
+                };
+                if let Some(popup) = &mut self.changes.diff {
+                    popup.doc = doc;
+                    popup.status = status;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn selected_changes_index(&self) -> Option<usize> {
+        let selected = self.changes.selected.as_ref()?;
+        self.changes
+            .snapshot
+            .files
+            .iter()
+            .position(|file| &file.path == selected)
+    }
+
+    pub(crate) fn move_changes_selection(&mut self, delta: isize) {
+        let files = &self.changes.snapshot.files;
+        if files.is_empty() {
+            return;
+        }
+        let current = self.selected_changes_index().unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, files.len() as isize - 1) as usize;
+        self.changes.selected = Some(files[next].path.clone());
+    }
+
+    pub(crate) fn open_changes_diff_at(&mut self, index: usize) {
+        let Some(file) = self.changes.snapshot.files.get(index).cloned() else {
+            return;
+        };
+        self.changes.selected = Some(file.path.clone());
+        let doc = load_diff(&self.changes.snapshot.root, &file);
+        self.changes.diff = Some(DiffPopup {
+            path: file.path.clone(),
+            status: file.status_label(),
+            doc,
+            scroll: 0,
+            h_scroll: 0,
+        });
+    }
+
+    pub(crate) fn open_selected_changes_diff(&mut self) {
+        if let Some(index) = self.selected_changes_index() {
+            self.open_changes_diff_at(index);
+        }
+    }
+
+    pub(crate) fn refresh_changes_now(&mut self) {
+        if let Some(watch) = &self.changes.watch {
+            // The poller re-runs git on every root message, same root or not.
+            let root = self.changes_root();
+            let _ = watch.root_tx.send(root.clone());
+            self.changes.root_sent = Some(root);
+        } else {
+            self.changes.last_sync_poll = Some(Instant::now());
+            let snapshot = snapshot_repo(&self.changes_root());
+            self.apply_changes_snapshot(snapshot);
+        }
+    }
+
+    /// Keys while the diff window is open. Returns true when consumed;
+    /// anything else (quit, splits, ...) keeps its global meaning.
+    pub(crate) fn handle_diff_key(&mut self, key: KeyEvent) -> bool {
+        let Some(popup) = &mut self.changes.diff else {
+            return false;
+        };
+        let page = 20usize;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.changes.diff = None,
+            KeyCode::Down | KeyCode::Char('j') => popup.scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') => popup.scroll = popup.scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => popup.scroll += page,
+            KeyCode::PageUp => popup.scroll = popup.scroll.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => popup.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => popup.scroll = usize::MAX / 2,
+            KeyCode::Right | KeyCode::Char('l') => popup.h_scroll += 8,
+            KeyCode::Left | KeyCode::Char('h') => popup.h_scroll = popup.h_scroll.saturating_sub(8),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Keys while the Changes panel itself is focused.
+    pub(crate) fn handle_changes_key(&mut self, key: KeyEvent) -> bool {
+        let cols = self.changes.cols.max(1) as isize;
+        match key.code {
+            KeyCode::Right | KeyCode::Char('l') => self.move_changes_selection(1),
+            KeyCode::Left | KeyCode::Char('h') => self.move_changes_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_changes_selection(cols),
+            KeyCode::Up | KeyCode::Char('k') => self.move_changes_selection(-cols),
+            KeyCode::Enter | KeyCode::Char(' ') => self.open_selected_changes_diff(),
+            KeyCode::Char('r') => self.refresh_changes_now(),
+            KeyCode::Home => self.move_changes_selection(isize::MIN / 2),
+            KeyCode::End => self.move_changes_selection(isize::MAX / 2),
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changes::ChangedFile;
+
+    fn snapshot(paths: &[&str]) -> RepoSnapshot {
+        RepoSnapshot {
+            root: PathBuf::from("/repo"),
+            branch: Some("main".to_owned()),
+            files: paths
+                .iter()
+                .map(|path| ChangedFile {
+                    path: (*path).to_owned(),
+                    index: ' ',
+                    worktree: 'M',
+                    ..ChangedFile::default()
+                })
+                .collect(),
+            truncated: 0,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn selection_follows_its_file_and_new_files_pop() {
+        let mut app = App::new();
+        assert!(app.apply_changes_snapshot(snapshot(&["a.rs", "b.rs"])));
+        assert_eq!(app.changes.selected.as_deref(), Some("a.rs"));
+        assert!(app.changes.popped.is_empty(), "first snapshot does not pop");
+        app.move_changes_selection(1);
+        assert_eq!(app.changes.selected.as_deref(), Some("b.rs"));
+        // Reorder plus a new file: selection stays, the new file pops.
+        assert!(app.apply_changes_snapshot(snapshot(&["c.rs", "b.rs", "a.rs"])));
+        assert_eq!(app.changes.selected.as_deref(), Some("b.rs"));
+        assert!(app.changes.popped.contains_key("c.rs"));
+        // Selected file disappears: fall back to the first tile.
+        assert!(app.apply_changes_snapshot(snapshot(&["a.rs"])));
+        assert_eq!(app.changes.selected.as_deref(), Some("a.rs"));
+        // Identical snapshot is not a change.
+        assert!(!app.apply_changes_snapshot(snapshot(&["a.rs"])));
+    }
+
+    fn frame(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn frame_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let area = buffer.area;
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn panel_tiles_and_diff_popup_render_from_a_real_repo() {
+        let root = std::env::temp_dir().join(format!("gevh-changes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("src/app.rs"), "one\nlet x = 1;\nthree\n").unwrap();
+        std::fs::write(root.join("gone.txt"), "bye\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(root.join("src/app.rs"), "one\nlet x = 2;\nthree\nfour\n").unwrap();
+        std::fs::write(root.join("fresh.txt"), "new\n").unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+
+        let snapshot = crate::changes::snapshot_repo(&root);
+        assert_eq!(snapshot.error, None);
+        assert_eq!(snapshot.files.len(), 3, "{snapshot:?}");
+        let app_rs = snapshot
+            .files
+            .iter()
+            .find(|file| file.path == "src/app.rs")
+            .unwrap();
+        assert_eq!((app_rs.additions, app_rs.deletions), (Some(2), Some(1)));
+
+        let mut app = App::new();
+        app.apply_changes_snapshot(snapshot);
+        app.set_kind(pane::Kind::Changes);
+        let buffer = frame(&mut app, 120, 36);
+        let text = frame_text(&buffer);
+        assert!(text.contains("\u{f044}"), "{text}");
+        assert!(text.contains("app.rs"), "{text}");
+        assert!(text.contains("fresh.txt"), "{text}");
+        assert!(text.contains("gone.txt"), "{text}");
+        assert!(text.contains("3 modified"), "{text}");
+        // The glyph tiles and the tab badge are orange.
+        let orange = ratatui::style::Color::Rgb(255, 149, 0);
+        let glyph_cells = buffer
+            .content
+            .iter()
+            .filter(|cell| cell.symbol() == "\u{f044}" && cell.fg == orange)
+            .count();
+        assert!(glyph_cells >= 3, "orange glyph cells: {glyph_cells}");
+
+        // Enter pops the side-by-side diff for the selected file.
+        app.changes.selected = Some("src/app.rs".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        assert!(app.changes.diff.is_some());
+        let buffer = frame(&mut app, 120, 36);
+        let text = frame_text(&buffer);
+        assert!(text.contains("@@ -1,3 +1,4 @@"), "{text}");
+        let changed_row = text
+            .lines()
+            .find(|line| line.contains("let x = 1;"))
+            .expect("old line drawn");
+        assert!(
+            changed_row.contains("let x = 2;"),
+            "old and new share a row: {changed_row}"
+        );
+        assert!(text.contains("HEAD \u{2192} working tree"), "{text}");
+
+        // Esc closes the window, not the panel.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20);
+        assert!(app.changes.diff.is_none());
+        assert_eq!(app.kind(), pane::Kind::Changes);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changes_tab_survives_a_layout_round_trip() {
+        let mut app = App::new();
+        app.set_kind(pane::Kind::Changes);
+        let saved = app.layout_preferences();
+        assert!(saved.contains("changes"), "{saved}");
+        let mut reopened = App::new();
+        reopened.restore_layout(&saved).unwrap();
+        assert_eq!(reopened.kind(), pane::Kind::Changes);
+        assert_eq!(reopened.layout_preferences(), saved);
+    }
+
+    #[test]
+    fn grid_movement_clamps() {
+        let mut app = App::new();
+        app.apply_changes_snapshot(snapshot(&["a", "b", "c", "d", "e"]));
+        app.changes.cols = 2;
+        app.handle_changes_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.changes.selected.as_deref(), Some("c"));
+        app.handle_changes_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.changes.selected.as_deref(), Some("e"));
+        app.handle_changes_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.changes.selected.as_deref(), Some("e"));
+    }
+}

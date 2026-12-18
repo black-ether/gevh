@@ -153,7 +153,12 @@ fn ids(entries: &[super::workspace::SessionEntry]) -> Vec<SessionId> {
 
 fn sole_session_pane(app: &mut App) -> PaneId {
     let pane = app.win.layout.focus();
-    for kind in [pane::Kind::Answer, pane::Kind::System, pane::Kind::Detail] {
+    for kind in [
+        pane::Kind::Answer,
+        pane::Kind::System,
+        pane::Kind::Changes,
+        pane::Kind::Detail,
+    ] {
         app.set_kind_in(pane, kind);
         app.close_focused_tab();
     }

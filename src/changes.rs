@@ -454,7 +454,7 @@ pub(crate) fn side_by_side(old: &str, new: &str) -> Vec<DiffRow> {
     let mut rows: Vec<DiffRow> = Vec::new();
     let mut pending_del: Vec<usize> = Vec::new();
     let mut pending_ins: Vec<usize> = Vec::new();
-    let mut flush = |rows: &mut Vec<DiffRow>, del: &mut Vec<usize>, ins: &mut Vec<usize>| {
+    let flush = |rows: &mut Vec<DiffRow>, del: &mut Vec<usize>, ins: &mut Vec<usize>| {
         let paired = del.len().min(ins.len());
         for k in 0..paired {
             let (o, n) = (del[k], ins[k]);
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn numstat_parses_counts_binary_and_renames() {
-        let out = b"3\t1\tsrc/app.rs\0-\t-\timg.png\02\t0\t\0old.rs\0new.rs\0";
+        let out = b"3\t1\tsrc/app.rs\0-\t-\timg.png\x002\t0\t\0old.rs\0new.rs\0";
         let counts = parse_numstat_z(out);
         assert_eq!(counts["src/app.rs"], (Some(3), Some(1)));
         assert_eq!(counts["img.png"], (None, None));

@@ -179,9 +179,12 @@ fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
 
     app.handle_key(close, 5);
     app.handle_key(close, 5);
-    app.handle_key(close, 5);
     assert_eq!(app.kind(), pane::Kind::System);
     assert!(app.tab_is_open(id, pane::Kind::System));
+
+    app.handle_key(close, 5);
+    assert_eq!(app.kind(), pane::Kind::Changes);
+    assert!(app.tab_is_open(id, pane::Kind::Changes));
     assert!(!app.can_close_focused_tab());
 }
 

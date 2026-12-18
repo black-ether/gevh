@@ -197,6 +197,9 @@ impl App {
             }
             return;
         }
+        if self.changes.diff.is_some() && self.handle_diff_key(key) {
+            return;
+        }
         // Physical interrupt and Escape belong to the focused terminal even
         // before discovery or after a recording ends. Modal controls win.
         if self.kind_is_shell()
@@ -526,6 +529,10 @@ impl App {
                 self.set_kind(pane::Kind::Detail);
                 return;
             }
+            KeyCode::Char('g') if alt => {
+                self.set_kind(pane::Kind::Changes);
+                return;
+            }
             KeyCode::Right if ctrl => {
                 self.next_tab();
                 return;
@@ -559,6 +566,10 @@ impl App {
                 None if matches!(key.code, KeyCode::Char(_)) => self.prompt.edit(key),
                 None => {}
             }
+            return;
+        }
+        if self.kind() == pane::Kind::Changes {
+            self.handle_changes_key(key);
             return;
         }
         let Some(key) = self.shortcuts.resolve(key, Scope::Local) else {
