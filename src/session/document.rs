@@ -147,6 +147,7 @@ pub(crate) fn content(session: &Session, view: &SemanticActivity<'_>) -> Documen
     if document.blocks.is_empty() {
         document.push(BlockKind::Text("No content recorded".into()), None);
     }
+    document.assign_section_keys();
     document
 }
 

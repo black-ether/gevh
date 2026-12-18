@@ -2784,13 +2784,18 @@ fn draw_detail_tab(
                     detail_sections = rendered.sections;
                     (rendered.lines, rendered.pending)
                 }
-                None => crate::execution::playback_detail(
-                    s,
-                    &view,
-                    &palette,
-                    playback_for_detail,
-                    app.win.reveal_rate,
-                ),
+                None => {
+                    let rendered = crate::execution::content_playback_detail_interactive(
+                        s,
+                        &view,
+                        &palette,
+                        playback_for_detail,
+                        app.win.reveal_rate,
+                        (&section_expansion, focused_section.as_deref()),
+                    );
+                    detail_sections = rendered.sections;
+                    (rendered.lines, rendered.pending)
+                }
             };
             detail_doc_len = Some(lines.len());
             pending = unfinished;

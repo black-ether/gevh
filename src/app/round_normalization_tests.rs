@@ -588,3 +588,116 @@ fn keyboard_section_focus_scrolls_into_view_when_detail_is_short() {
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("Base greeting rules"), "{screen}");
 }
+
+fn standalone_tool_session() -> crate::session::Session {
+    use crate::session::Ingestor;
+    let mut reader =
+        Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let chunk = serde_json::json!({
+        "chunk_id": "x",
+        "exit_code": 1,
+        "output": "first\nsecond",
+        "original_token_count": 9,
+        "wall_time_seconds": 0.042
+    });
+    for row in [
+        serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "x",
+                "status": "completed",
+                "input": "text(await run())"
+            }
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "x",
+                "output": [
+                    {"type": "input_text", "text": "Script completed\nWall time 1.5 seconds\nOutput:\n"},
+                    {"type": "input_text", "text": chunk.to_string()}
+                ]
+            }
+        }),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    reader.finish()
+}
+
+#[test]
+fn standalone_brick_detail_sections_toggle_mouse_keyboard_and_copy() {
+    let mut app = App::from_session(standalone_tool_session());
+    let wall = app.win.layout.focus();
+    let detail = split_detail(&mut app);
+    let view = app.view_id(wall, None).unwrap();
+    let slot = app
+        .wall_ids()
+        .iter()
+        .position(|id| app.ws.default_session().projection().group(id).is_none())
+        .expect("standalone tool brick");
+    app.win.views.get_mut(view).sel = Some(slot);
+    let mut terminal = Terminal::new(TestBackend::new(180, 50)).unwrap();
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    for title in ["Input", "Result", "Output"] {
+        assert!(screen.contains(&format!("──── {title} ────")), "{screen}");
+    }
+
+    // Mouse toggles a standalone brick section without touching its neighbours.
+    click_section(&mut app, detail, "Input");
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Input · collapsed"), "{screen}");
+    assert!(screen.contains("──── Result ────"), "{screen}");
+    assert!(screen.contains("──── Output ────"), "{screen}");
+    let markdown = detail_copy(&mut app, detail);
+    assert!(!markdown.contains("## Input"), "{markdown}");
+    assert!(markdown.contains("## Result"), "{markdown}");
+    assert!(markdown.contains("## Output"), "{markdown}");
+
+    click_section(&mut app, detail, "Input");
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("──── Input ────"), "{screen}");
+    assert!(!screen.contains("Input · collapsed"), "{screen}");
+    let markdown = detail_copy(&mut app, detail);
+    assert!(markdown.contains("## Input"), "{markdown}");
+    assert!(markdown.contains("## Result"), "{markdown}");
+    assert!(markdown.contains("## Output"), "{markdown}");
+
+    // Keyboard Tab advances from the clicked Input header to Result; Space toggles it.
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(
+        body_text(&app, &terminal, detail).contains("Result · collapsed"),
+        "{}",
+        body_text(&app, &terminal, detail)
+    );
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(
+        !body_text(&app, &terminal, detail).contains("Result · collapsed"),
+        "{}",
+        body_text(&app, &terminal, detail)
+    );
+
+    // Metadata stays independent and contains collapsed sections too.
+    click_section(&mut app, detail, "Input");
+    frame(&mut app, &mut terminal);
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    let metadata = detail_copy(&mut app, detail);
+    assert!(metadata.contains("## Input"), "{metadata}");
+    assert!(metadata.contains("- Activity ID:"), "{metadata}");
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    let markdown = detail_copy(&mut app, detail);
+    assert!(!markdown.contains("## Input"), "{markdown}");
+    assert!(markdown.contains("## Result"), "{markdown}");
+}

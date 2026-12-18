@@ -616,6 +616,20 @@ pub(crate) fn playback_detail(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
 ) -> (Vec<Line<'static>>, bool) {
+    let expansion = BTreeMap::new();
+    let detail =
+        content_playback_detail_interactive(s, view, palette, player, rate, (&expansion, None));
+    (detail.lines, detail.pending)
+}
+
+pub(crate) fn content_playback_detail_interactive(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
         palette,
@@ -625,11 +639,18 @@ pub(crate) fn playback_detail(
             pending: false,
             activity: s.resolve(view.id).expect("activity from current snapshot"),
         }),
-        focused_section: None,
+        focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
     };
-    body.document(document::content(s, view));
-    (body.lines, body.reveal.is_some_and(|r| r.pending))
+    let mut document = document::content(s, view);
+    document.apply_section_expansion(sections.0);
+    body.document(document);
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    GroupedDetail {
+        lines: body.lines,
+        pending,
+        sections: body.sections,
+    }
 }
 
 #[allow(dead_code)]

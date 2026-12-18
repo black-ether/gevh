@@ -442,10 +442,14 @@ impl App {
         if snapshot.resolve(id).is_none() {
             return Vec::new();
         }
-        let Some(group) = record.projection().group(id) else {
-            return Vec::new();
+        let document = if let Some(group) = record.projection().group(id) {
+            crate::session::document::inference(snapshot, group)
+        } else {
+            let Some(view) = snapshot.semantic_activity(id) else {
+                return Vec::new();
+            };
+            crate::session::document::content(snapshot, &view)
         };
-        let document = crate::session::document::inference(snapshot, group);
         document
             .blocks
             .iter()
@@ -682,7 +686,14 @@ impl App {
             } else if include_metadata {
                 access.markdown_activity(id)
             } else {
-                access.markdown_activity_content(id)
+                let view = snapshot
+                    .semantic_activity(id)
+                    .ok_or_else(|| "selected activity unavailable".to_owned())?;
+                Some(crate::session::activity_content_with_expansion(
+                    snapshot,
+                    &view,
+                    &section_expansion,
+                ))
             }
             .ok_or_else(|| "selected activity unavailable".to_owned())?,
             Resource::ContextRound { id, .. } => if include_metadata {

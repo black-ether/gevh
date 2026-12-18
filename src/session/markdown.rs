@@ -796,6 +796,20 @@ fn write_document(out: &mut String, document: &Document, level: usize, include_c
     }
 }
 
+/// Markdown for one activity's expanded semantic sections using the Detail
+/// view's disclosure state. Per-activity library serialization stays complete.
+pub(crate) fn activity_content_with_expansion(
+    session: &Session,
+    view: &SemanticActivity<'_>,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
+    let mut document = document::content(session, view);
+    document.apply_section_expansion(expansion);
+    let mut out = String::new();
+    write_document(&mut out, &document, 2, false);
+    out
+}
+
 /// Markdown for the expanded semantic sections of an inference group. Collapsed
 /// instruction and configuration sections stay exclusively available through
 /// the metadata-expanded serialization and the Detail metadata view.

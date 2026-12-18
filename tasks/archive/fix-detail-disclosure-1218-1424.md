@@ -122,3 +122,47 @@
 2. Select an Execution inference brick, focus Detail, and press `Tab` then `Space`: the focused header (and its leading content when expanded) should be visible even in a short or narrow Detail pane. Repeat after switching the wall to Context and selecting an inference dot.
 3. With the Detail pane focused, click directly on a collapsed section header's visible text, including the second wrapped row of a narrow wrapped header: it should expand immediately and focus the Detail pane. Click again to collapse.
 4. Confirm scrolling, Metadata (`Enter`), Copy, pin/follow, and independent per-view expansion still behave as before.
+
+## Follow-up round (3)
+
+- Agent: pi
+- Started: 2026-12-18 15:33 +0800
+- Completed: 2026-12-18 15:42 +0800
+
+### Prompt
+
+> okay you got it, do it now
+
+(Following clarification from the previous exchange: make standalone brick Detail sections such as `──── Input ────`, `──── Result ────`, and `──── Output ────` interactive with the same disclosure behavior.)
+
+### Requirements
+
+- [x] Standalone brick Detail semantic sections fold and expand on mouse click
+- [x] Keyboard disclosure navigation works for standalone brick sections
+- [x] Independent expansion state per Detail view, Metadata, Copy, pin/follow and existing formatting preserved
+- [x] Focused regression tests and physical verification instructions
+
+### Report
+
+- Outcome: done.
+- What changed:
+  - `src/session/document.rs`: standalone `document::content` semantic documents now get stable per-title section keys just like grouped inference documents.
+  - `src/execution.rs`: added interactive content rendering that applies per-view disclosure state and returns section header metadata, while preserving the existing default playback/detail formatting wrapper.
+  - `src/ui.rs`: standalone brick Detail now renders through the interactive content path, so `Input`, `Result`, `Output`, `Command`, file and retrieval sections share the same mouse/keyboard hit geometry as grouped inference sections.
+  - `src/app/detail.rs`, `src/session/markdown.rs`, `src/session/mod.rs`: standalone brick Detail section discovery and ordinary Copy now follow per-view expansion state; Metadata Copy and library per-activity Markdown APIs stay complete and unchanged.
+  - `src/app/round_normalization_tests.rs`: added regression coverage for a standalone tool brick toggling `Input` by mouse, keyboard and copy independently from `Result`/`Output`, with Metadata independence.
+- Verification:
+  - `cargo fmt --all -- --check` passed.
+  - `cargo clippy --locked --all-targets -- -D warnings` passed.
+  - `cargo test --locked --all-targets -- --test-threads=2` passed: 574 library tests (13 ignored), 9 main tests, 1 duration terminal test, 0 failures.
+- Left over:
+  - Physical terminal verification remains manual; use the round 3 steps below.
+
+### Physical verification (round 3)
+
+1. Run `cargo run --release --locked -- --session codex tests/fixtures/codex.jsonl` with Session and Detail visible.
+2. Select an Execution tool/shell brick (not a round dot). Confirm Detail shows expandable `Input`, `Result`, and `Output` sections.
+3. Click `Input`, confirm it collapses to `Input · collapsed` while `Result` and `Output` remain open; click again to expand. Repeat with `Result` and `Output`.
+4. Focus Detail and press `Tab` then `Space`; confirm the focused standalone header toggles and is scrolled into view in a short pane.
+5. Collapse a section, use Copy, and confirm the copied semantic body omits it while other expanded sections remain complete. Press `Enter` for Metadata, confirm Copy includes the collapsed section and metadata, then return and confirm the section remains collapsed.
+6. Confirm standalone brick formatting, pin/follow behavior, scrolling, and independent per-view expansion remain intact.

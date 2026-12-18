@@ -16,7 +16,10 @@ pub use access::*;
 pub(crate) use group::{owns_input, wall_projection, InferenceGroup, WallProjection};
 pub use markdown::*;
 #[allow(unused_imports)]
-pub(crate) use markdown::{grouped_activity, grouped_content, grouped_content_with_expansion};
+pub(crate) use markdown::{
+    activity_content_with_expansion, grouped_activity, grouped_content,
+    grouped_content_with_expansion,
+};
 pub use model::*;
 use serde_json::Value;
 use std::{
