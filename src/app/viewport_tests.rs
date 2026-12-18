@@ -121,7 +121,7 @@ fn imported_gev_workspace_and_shell() {
         .unwrap();
     let text = body_text(&app, &terminal, detail);
     assert!(
-        text.contains("Retrieval")
+        text.contains("Action")
             && text.contains("fixture data")
             && !text.contains("Parent · Recorded")
     );
@@ -141,7 +141,7 @@ fn imported_gev_workspace_and_shell() {
         mouse(&mut app, kind, x, area.y);
         frame(&mut app, &mut terminal);
     }
-    assert!(app.take_selection_copy().unwrap().contains("Retrieval"));
+    assert!(app.take_selection_copy().unwrap().contains("Action"));
     let toggle = app
         .hits
         .metadata_buttons

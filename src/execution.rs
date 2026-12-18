@@ -23,11 +23,13 @@ pub(crate) fn clean(line: &str) -> String {
         .collect()
 }
 
+#[allow(dead_code)]
 pub(crate) fn title(view: &SemanticActivity<'_>) -> String {
-    match &view.content {
-        Content::Message(m) if m.role == Role::Commentary => "Progress".into(),
-        _ => clean(view.label),
-    }
+    clean(view.presentation_label())
+}
+
+pub(crate) fn title_for(session: &Session, view: &SemanticActivity<'_>) -> String {
+    clean(&document::presentation_label(session, view))
 }
 
 /// Model rounds have a dot of their own. All other slots retain their activity glyph.
@@ -1228,12 +1230,15 @@ mod tests {
         );
         let model_text = detail(&s, model).join("\n");
         let primary = model_text.split("\nMetadata\n").next().unwrap();
-        assert!(primary.contains("Visible summary") && primary.contains("Progress · #"));
+        assert!(
+            primary.contains("Visible summary")
+                && primary.contains("Agent Feedback · progress · #")
+        );
         assert!(model_text.contains("Phase commentary"));
         let progress = s.semantic().find(|a| a.label == "Commentary").unwrap();
-        assert_eq!(title(&progress), "Progress");
+        assert_eq!(title(&progress), "Agent Feedback");
         assert_eq!(brick(&progress.content), Some((Brick::Think, Tone::Output)));
-        assert!(primary.contains("Reasoning text unavailable from the source"));
+        assert!(primary.contains("Thinking · unavailable"));
         for hidden in [
             "A user question",
             "Initial instructions",
@@ -1276,8 +1281,8 @@ mod tests {
         assert_eq!(view(&s, tool).label, "shell");
         let full = detail(&s, tool).join("\n");
         let (primary, metadata) = full.split_once("\nMetadata\n").unwrap();
-        assert!(primary.contains("Input") && primary.contains("echo one\necho two"));
-        assert!(primary.contains("Result") && primary.contains("one\ntwo"));
+        assert!(primary.contains("Action") && primary.contains("echo one\necho two"));
+        assert!(primary.contains("Tool Result") && primary.contains("one\ntwo"));
         assert!(!primary.contains("call_id"));
         assert!(metadata.contains("Raw record · line 1"));
         let file = s.execution().find(|a| a.kind == Kind::FileChange).unwrap();
@@ -1326,8 +1331,8 @@ mod tests {
             let text = detail(&s, tool).join("\n");
             assert!(
                 text.contains("Child Command")
-                    && text.contains("──── Input ────")
-                    && text.contains("──── Result ────")
+                    && text.contains("──── Action · example_tool ────")
+                    && text.contains("──── Tool Result ────")
             );
         }
     }
@@ -1404,13 +1409,23 @@ mod tests {
         assert_eq!(Status::from(tool.status), Status::Unknown);
         assert_eq!(timing(&tool, false), "");
         assert_eq!(duration_line(&tool), "Duration · Unavailable");
-        let text = primary(&s, 0);
+        // The lengthy Codex Tool Result is collapsed by default in Detail; the
+        // complete semantic content remains available through full Markdown.
+        let collapsed = primary(&s, 0);
+        assert!(collapsed.contains("Tool Result · collapsed"), "{collapsed}");
+        let text = s.markdown().activity_content(&s.activities[0].id).unwrap();
         assert!(text.contains(script));
-        assert!(text.contains("Starting\nExecution 1 · 0 ms · 1 original tokens · Inferred\nChunk  running\nSession  73"));
+        assert!(text.contains("## Action · exec"), "{text}");
+        assert!(text.contains("## Tool Result"), "{text}");
+        assert!(text.contains("- Execution 1 · 0 ms · 1 original tokens · Inferred"));
+        assert!(text.contains("- `Chunk`: running"));
+        assert!(text.contains("- `Session`: 73"));
+        assert!(text.contains("- Execution 2 · exit 2 · 1.250 s · 0 original tokens · Inferred"));
+        assert!(text.contains("- `Chunk`: abc"));
+        assert!(!text.contains("## Output"));
         assert!(text
-            .contains("Execution 2 · exit 2 · 1.250 s · 0 original tokens · Inferred\nChunk  abc"));
-        assert_eq!(text.matches("──── Output ────").count(), 2);
-        assert!(text.contains(&format!("one\ntwo\n{literal}")));
+            .replace('\r', "")
+            .contains(&format!("one\ntwo\n{literal}")));
         assert!(text.contains("\"extra\": [") && text.contains("\"text\": \"payload\""));
         assert!(!text.contains("wall_time_seconds") && !text.contains("original_token_count"));
     }
@@ -1443,8 +1458,12 @@ mod tests {
         assert!(primary(&s, 1).contains("$ git -c \"a b\""));
         assert!(primary(&s, 1).ends_with("(empty)"));
         let text = primary(&s, 2);
-        assert!(text.contains("──── Move ────\nPath  src/ui.rs\nDestination  src/new.rs\none\ntwo"));
-        assert!(text.contains("──── Output ────\n(empty)\n\n──── Error output ────\nwarning"));
+        assert!(text.contains(
+            "──── Action · Move ────\nPath  src/ui.rs\nDestination  src/new.rs\none\ntwo"
+        ));
+        assert!(text.contains(
+            "──── Tool Result · output ────\n(empty)\n\n──── Tool Result · error output ────\nwarning"
+        ));
         assert_eq!(
             file(&s, &s.activities[2]),
             workspace_file("src/ui.rs", None)
@@ -1457,7 +1476,7 @@ mod tests {
         let first = primary(&s, 0);
         assert!(first.contains("Model  fixture") && first.contains("Question: retrieve fixture"));
         let retrieval = primary(&s, 1);
-        assert!(retrieval.starts_with("──── Query ────\nNEED: lines 2-2\n\n──── Result ────"));
+        assert!(retrieval.starts_with("──── Action ────\nNEED: lines 2-2\n\n──── Tool Result ────"));
         assert!(retrieval.contains("fixture data"));
         let next = primary(&s, 2);
         assert!(!next.contains("Question: retrieve fixture"));
@@ -1490,7 +1509,7 @@ mod tests {
             .contains("Child Assistant · Recorded · #2"));
         assert_eq!(
             primary(&s, 1),
-            "Tokens · 12 input · 0 cached input · 2 reasoning\nProgress · #2"
+            "Tokens · 12 input · 0 cached input · 2 reasoning\nAgent Feedback · progress · #2"
         );
     }
 

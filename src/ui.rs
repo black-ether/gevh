@@ -2738,11 +2738,11 @@ fn draw_detail_tab(
     let demo_io = detail_record
         .and_then(|record| record.events().get(index))
         .map_or("", |event| event.io.label());
-    let (id, title, st, tokens, timing, file) = if let Some((_, view)) = &imported {
+    let (id, title, st, tokens, timing, file) = if let Some((s, view)) = &imported {
         use crate::execution;
         (
             index as u64 + 1,
-            execution::title(view),
+            execution::title_for(s, view),
             Status::from(view.status),
             None,
             execution::timing(view, in_context),
@@ -4109,7 +4109,7 @@ mod tests {
             let screen = terminal.backend().to_string();
             assert!(screen.contains(title) && screen.contains(body), "{screen}");
             if i == 0 {
-                assert!(screen.contains("Progress"), "{screen}");
+                assert!(screen.contains("Agent Feedback · progress"), "{screen}");
             }
             assert!(!screen.contains(" read") && !screen.contains(" write"));
         }
@@ -4250,7 +4250,7 @@ mod tests {
         let mut app = App::from_session(reader.finish());
         for width in [84, 36] {
             let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-            for (index, title) in [(1, "exec  Result recorded"), (2, "Shell command  failed")] {
+            for (index, title) in [(1, "Action  Result recorded"), (2, "Action  failed")] {
                 app.view_mut().sel = Some(index);
                 terminal
                     .draw(|f| {
@@ -4336,7 +4336,7 @@ mod tests {
         };
         let initial = render(&mut app);
         for token in [
-            "Shell command",
+            "Action",
             "exit 0",
             "42 ms",
             "$ cat ui.rs",

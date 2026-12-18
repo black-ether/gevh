@@ -188,9 +188,13 @@ fn access_and_markdown_agree_with_existing_detail_information() {
                         });
                         if linked {
                             let title = match output.role {
-                                crate::session::semantic::Role::Commentary => "Progress",
-                                crate::session::semantic::Role::FinalAnswer => "Final answer",
-                                _ => "Assistant response",
+                                crate::session::semantic::Role::Commentary => {
+                                    "Agent Feedback · progress"
+                                }
+                                crate::session::semantic::Role::FinalAnswer => {
+                                    "Agent Feedback · final answer"
+                                }
+                                _ => "Agent Feedback · assistant response",
                             };
                             assert!(
                                 content_markdown.contains(&format!("- {title} · #")),
@@ -850,16 +854,16 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(all_collapsed.contains(commentary));
-    assert!(all_collapsed.contains("## Progress"));
+    assert!(all_collapsed.contains("## Agent Feedback · progress"));
     assert!(all_collapsed.contains("\nSession · "));
     assert!(all_collapsed.contains(assistant_markdown));
-    assert!(all_collapsed.contains("## Final answer"));
+    assert!(all_collapsed.contains("## Agent Feedback · final answer"));
     let command_copied = collapsed
         .iter()
-        .find(|(_, text)| text.contains("## Command"))
+        .find(|(_, text)| text.contains("## Action"))
         .map(|(_, text)| text.as_str())
         .expect("command copy");
-    assert!(command_copied.contains("Shell command  done"));
+    assert!(command_copied.contains("Action  done"));
     assert!(command_copied.contains("```powershell\nfirst\nsecond\n```"));
     assert!(command_copied.contains(literal_json));
     assert!(!command_copied.contains("```json"));
@@ -1255,7 +1259,7 @@ fn exported_markdown_matches_existing_gev_and_codex_fixtures() {
         (
             "codex",
             "codex.jsonl",
-            vec!["sample output 24", "example 302", "## Input"],
+            vec!["sample output 24", "example 302", "## Action"],
         ),
         (
             "gev",
@@ -1383,16 +1387,16 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
     for expected in [
         "plain user text\nsecond line",
         assistant_markdown,
-        "## Visible reasoning",
+        "## Thinking",
         "Visible reasoning line",
-        "## Command\n\n```powershell\nfirst\nsecond\n```",
-        "## Output\n\n```text\nline one\nline two\n```",
-        "## Input\n\n- `cmd`:\n\n```bash\necho one\necho two\n```",
+        "## Action\n\n```powershell\nfirst\nsecond\n```",
+        "## Tool Result\n\n```text\nline one\nline two\n```",
+        "## Action · shell\n\n- `cmd`:\n\n```bash\necho one\necho two\n```",
         "- `path`: src/lib.rs",
-        "## Result\n\n```text\ntool result\nline two\n```",
-        "## Update\n\n- `Path`: src/example.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
-        "## Add\n\n- `Path`: src/new.rs\n\n```text\nnew\nfile\n```",
-        "## Error output\n\n```text\nwarning text\n```",
+        "## Tool Result\n\n```text\ntool result\nline two\n```",
+        "## Action · Update\n\n- `Path`: src/example.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
+        "## Action · Add\n\n- `Path`: src/new.rs\n\n```text\nnew\nfile\n```",
+        "## Tool Result · error output\n\n```text\nwarning text\n```",
     ] {
         assert!(all.contains(expected), "missing {expected:?}\n{all}");
     }

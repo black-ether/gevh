@@ -361,19 +361,20 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(headings.contains(&("Base instructions", true)));
-        assert!(headings
-            .iter()
-            .any(|(title, collapsed)| title.starts_with("Harness configuration") && *collapsed));
-        assert!(headings.contains(&("Injected instructions · user", true)));
-        assert!(headings.contains(&("User message", false)));
-        assert!(headings.contains(&("Final answer", false)));
+        assert!(headings.contains(&("Harness Input · base instructions", true)));
+        assert!(headings.iter().any(|(title, collapsed)| {
+            title.starts_with("Harness Input · configuration") && *collapsed
+        }));
+        assert!(headings.contains(&("Harness Input · injected instructions", true)));
+        assert!(headings.contains(&("User Input", false)));
+        assert!(headings.contains(&("Agent Feedback · final answer", false)));
 
         let ordinary = grouped_content(&codex, group).unwrap();
         assert!(ordinary.contains("Hello! What would you like to work on?"));
         assert!(ordinary.contains("hi"));
-        assert!(ordinary.contains("## User message"));
-        assert!(ordinary.contains("## Final answer"));
+        assert!(ordinary.contains("## User Input"));
+        assert!(ordinary.contains("## Agent Feedback · final answer"));
+        assert!(!ordinary.contains("Previous Context"));
         assert!(!ordinary.contains("Base greeting rules"));
         assert!(!ordinary.contains("Use fixture skills"));
         assert!(!ordinary.contains("Follow fixture rules"));
@@ -387,7 +388,9 @@ mod tests {
         assert!(full.contains("Membership: Output"));
         assert!(full.contains("Membership: Input"));
         assert!(full.contains("- Activity ID:"));
+        assert!(full.contains("Harness Input · unavailable"), "{full}");
         assert!(full.contains("Content unavailable"));
+        assert!(!full.contains("Retained input"));
         assert!(!full.contains("Raw record"));
 
         let gev = load("gev", "gev/direct/events.jsonl");
@@ -462,7 +465,10 @@ mod tests {
             })
             .expect("a commentary round");
         let content = grouped_content(&session, commentary).unwrap();
-        assert!(content.contains("## Progress"), "{content}");
+        assert!(
+            content.contains("## Agent Feedback · progress"),
+            "{content}"
+        );
         assert!(content.contains("Evidence · Inferred"), "{content}");
 
         // A tool-call-only round keeps its brick and references its standalone
@@ -481,8 +487,11 @@ mod tests {
             })
             .expect("a tool-call-only round");
         let content = grouped_content(&session, tool_only).unwrap();
-        assert!(content.contains("## Tool calls"), "{content}");
-        assert!(!content.contains("## Final answer"), "{content}");
+        assert!(content.contains("## Action · related"), "{content}");
+        assert!(
+            !content.contains("## Agent Feedback · final answer"),
+            "{content}"
+        );
         assert!(!content.contains("No content recorded"), "{content}");
     }
 
@@ -535,13 +544,23 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(headings.contains(&("Retained input · assistant", true)));
-        assert!(headings.contains(&("User message", false)));
+        assert!(headings.contains(&("Previous Context", true)));
+        assert!(headings.contains(&("User Input", false)));
+        assert!(headings
+            .iter()
+            .all(|(title, _)| !title.contains("Retained input")));
+        let ordinary = grouped_content(&session, second).unwrap();
+        assert!(ordinary.contains("question two"));
+        assert!(ordinary.contains("answer two"));
+        assert!(!ordinary.contains("question one"));
+        assert!(!ordinary.contains("answer one"));
         let full = grouped_activity(&session, second).unwrap();
         assert!(full.contains("answer one"));
         assert!(full.contains("question one"));
         assert!(full.contains("question two"));
         assert!(full.contains("answer two"));
+        assert!(full.contains("## Previous Context"));
+        assert!(full.contains("Agent Feedback · final answer"));
         // Both new messages are absorbed once, and the retained answer is not a
         // second member of the second round.
         assert_eq!(
@@ -856,5 +875,356 @@ mod tests {
             b.start,
             b.dot
         )));
+    }
+
+    fn section_states(doc: &document::Document) -> Vec<(String, bool)> {
+        doc.blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Section(title) => Some((title.clone(), block.collapsed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_section(doc: &document::Document, title: &str) -> bool {
+        section_states(doc).iter().any(|(name, _)| name == title)
+    }
+
+    #[test]
+    fn display_policy_uses_harness_defaults_and_length_rules() {
+        // Short harness input: collapsed for Codex, readable for gev.
+        let codex_greeting = load("codex", "greeting-codex.jsonl");
+        let wall = wall_projection(&codex_greeting);
+        let group = wall.group(&wall.bricks[0]).unwrap();
+        let doc = document::inference(&codex_greeting, group);
+        assert!(section_states(&doc)
+            .iter()
+            .any(|(title, collapsed)| title == "Harness Input · base instructions" && *collapsed));
+        assert!(section_states(&doc)
+            .iter()
+            .any(|(title, collapsed)| title == "User Input" && !*collapsed));
+        assert!(section_states(&doc).iter().any(|(title, collapsed)| {
+            title == "Agent Feedback · final answer" && !*collapsed
+        }));
+
+        let mut gev_greeting = codex_greeting.clone();
+        gev_greeting.source = "gev:fixture".into();
+        let wall = wall_projection(&gev_greeting);
+        let group = wall.group(&wall.bricks[0]).unwrap();
+        let doc = document::inference(&gev_greeting, group);
+        assert!(section_states(&doc)
+            .iter()
+            .any(|(title, collapsed)| title == "Harness Input · base instructions" && !*collapsed));
+
+        // Length-based collapse for gev instructions: a long developer message
+        // collapses, and a long reasoning summary collapses as Thinking.
+        let long_dev = (0..20)
+            .map(|i| format!("developer rule {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_reasoning = (0..12)
+            .map(|i| format!("reasoning line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let session = codex_rows(&[
+            json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"developer","content":long_dev}}),
+            json!({"type":"response_item","metadata":{"history_sequence":2},"payload":{"type":"message","role":"user","content":"question"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":2},"payload":{"type":"reasoning","summary":[{"type":"summary_text","text":long_reasoning}]}}),
+            json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":2},"payload":{"type":"message","role":"assistant","phase":"final_answer","content":"answer"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":5,"output_tokens":2}}}),
+        ]);
+        let wall = wall_projection(&session);
+        let model = wall
+            .bricks
+            .iter()
+            .find(|id| session.resolve(id).unwrap().round.is_some())
+            .unwrap();
+        let group = wall.group(model).unwrap();
+        let codex_doc = document::inference(&session, group);
+        assert!(section_states(&codex_doc)
+            .iter()
+            .any(
+                |(title, collapsed)| title == "Harness Input · developer instructions"
+                    && *collapsed
+            ));
+        assert!(section_states(&codex_doc)
+            .iter()
+            .any(|(title, collapsed)| title == "Thinking" && *collapsed));
+        let mut gev_session = session.clone();
+        gev_session.source = "gev:fixture".into();
+        let wall = wall_projection(&gev_session);
+        let model = wall
+            .bricks
+            .iter()
+            .find(|id| gev_session.resolve(id).unwrap().round.is_some())
+            .unwrap();
+        let group = wall.group(model).unwrap();
+        let gev_doc = document::inference(&gev_session, group);
+        assert!(section_states(&gev_doc)
+            .iter()
+            .any(
+                |(title, collapsed)| title == "Harness Input · developer instructions"
+                    && *collapsed
+            ));
+        assert!(section_states(&gev_doc)
+            .iter()
+            .any(|(title, collapsed)| title == "Thinking" && *collapsed));
+
+        // Unavailable reasoning is compact: no Thinking section is fabricated,
+        // while a recorded summary remains available in a Thinking section.
+        let unavailable = codex_rows(&[
+            json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"question"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"reasoning","summary":[],"encrypted_content":"opaque"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","content":"answer"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":5,"output_tokens":2}}}),
+        ]);
+        let wall = wall_projection(&unavailable);
+        let model = wall
+            .bricks
+            .iter()
+            .find(|id| unavailable.resolve(id).unwrap().round.is_some())
+            .unwrap();
+        let doc = document::inference(&unavailable, wall.group(model).unwrap());
+        assert!(!has_section(&doc, "Thinking"));
+        assert!(doc.blocks.iter().any(|block| match &block.kind {
+            BlockKind::Metrics(text) => text.starts_with("Thinking · unavailable"),
+            _ => false,
+        }));
+
+        let recorded = codex_rows(&[
+            json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"question"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"recorded summary"}]}}),
+            json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","content":"answer"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":5,"output_tokens":2}}}),
+        ]);
+        let wall = wall_projection(&recorded);
+        let model = wall
+            .bricks
+            .iter()
+            .find(|id| recorded.resolve(id).unwrap().round.is_some())
+            .unwrap();
+        let full = grouped_activity(&recorded, wall.group(model).unwrap()).unwrap();
+        assert!(full.contains("## Thinking"), "{full}");
+        assert!(full.contains("recorded summary"), "{full}");
+
+        // Lengthy Codex tool results collapse while Actions stay visible; gev
+        // applies its length threshold to results.
+        let ten_lines = (0..10)
+            .map(|i| format!("result {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tool_session = codex_rows(&[
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"x","input":"run()"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"x","output":ten_lines}}),
+        ]);
+        let tool = tool_session
+            .execution()
+            .find(|activity| activity.kind == Kind::Tool)
+            .unwrap();
+        let view = tool_session.semantic_activity(&tool.id).unwrap();
+        let codex_doc = document::content(&tool_session, &view);
+        assert!(section_states(&codex_doc)
+            .iter()
+            .any(|(title, collapsed)| { title == "Action · exec" && !*collapsed }));
+        assert!(section_states(&codex_doc)
+            .iter()
+            .any(|(title, collapsed)| { title == "Tool Result" && *collapsed }));
+        let mut ten_gev = tool_session.clone();
+        ten_gev.source = "gev:fixture".into();
+        let view = ten_gev.semantic_activity(&tool.id).unwrap();
+        let gev_doc = document::content(&ten_gev, &view);
+        assert!(section_states(&gev_doc)
+            .iter()
+            .any(|(title, collapsed)| { title == "Tool Result" && !*collapsed }));
+        let long_output = (0..20)
+            .map(|i| format!("result {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_session = codex_rows(&[
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"x","input":"run()"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"x","output":long_output}}),
+        ]);
+        let tool = long_session
+            .execution()
+            .find(|activity| activity.kind == Kind::Tool)
+            .unwrap();
+        let view = long_session.semantic_activity(&tool.id).unwrap();
+        let doc = document::content(&long_session, &view);
+        assert!(section_states(&doc)
+            .iter()
+            .any(|(title, collapsed)| { title == "Tool Result" && *collapsed }));
+        let mut long_gev = long_session.clone();
+        long_gev.source = "gev:fixture".into();
+        let view = long_gev.semantic_activity(&tool.id).unwrap();
+        let doc = document::content(&long_gev, &view);
+        assert!(section_states(&doc)
+            .iter()
+            .any(|(title, collapsed)| { title == "Tool Result" && *collapsed }));
+    }
+
+    #[test]
+    fn tool_display_deduplicates_sections_and_preserves_distinct_executions() {
+        let chunk = |id: &str, code: i64, output: &str| {
+            json!({
+                "chunk_id": id,
+                "exit_code": code,
+                "output": output,
+                "original_token_count": 2,
+                "wall_time_seconds": 0.25
+            })
+            .to_string()
+        };
+        let session = codex_rows(&[
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"empty","input":""}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"e","input":"run()","status":"completed"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"e","output":[
+                {"type":"input_text","text": chunk("one", 0, "ok output")},
+                {"type":"input_text","text": chunk("two", 2, "err output")}
+            ]}}),
+        ]);
+        let empty = session
+            .execution()
+            .find(|a| {
+                a.kind == Kind::Tool
+                    && a.details.iter().any(|o| {
+                        o.content_id
+                            .as_ref()
+                            .is_some_and(|id| session.content[id]["call_id"] == "empty")
+                    })
+            })
+            .unwrap();
+        let empty_markdown = session.markdown().activity_content(&empty.id).unwrap();
+        assert!(
+            empty_markdown.contains("## Action · exec"),
+            "{empty_markdown}"
+        );
+        assert!(!empty_markdown.contains("exec · ()"), "{empty_markdown}");
+        assert!(!empty_markdown.contains("## Output"), "{empty_markdown}");
+        assert!(!empty_markdown.contains("## Result"), "{empty_markdown}");
+
+        let tool = session
+            .execution()
+            .find(|a| {
+                a.kind == Kind::Tool
+                    && a.details.iter().any(|o| {
+                        o.content_id
+                            .as_ref()
+                            .is_some_and(|id| session.content[id]["call_id"] == "e")
+                    })
+            })
+            .unwrap();
+        let view = session.semantic_activity(&tool.id).unwrap();
+        let doc = document::content(&session, &view);
+        let titles = section_states(&doc);
+        assert!(titles.iter().all(|(title, _)| {
+            !matches!(title.as_str(), "Input" | "Result" | "Output" | "Command")
+        }));
+        assert!(titles.iter().any(|(title, _)| title == "Action · exec"));
+        assert!(
+            titles
+                .iter()
+                .filter(|(title, _)| title == "Tool Result")
+                .count()
+                == 1
+        );
+        let markdown = session.markdown().activity_content(&tool.id).unwrap();
+        assert!(markdown.contains("## Action · exec"), "{markdown}");
+        assert!(markdown.contains("## Tool Result"), "{markdown}");
+        assert!(!markdown.contains("## Output"), "{markdown}");
+        assert!(!markdown.contains("## Result"), "{markdown}");
+        assert!(markdown.contains("Execution 1") && markdown.contains("Execution 2"));
+        assert_eq!(markdown.matches("ok output").count(), 1, "{markdown}");
+        assert_eq!(markdown.matches("err output").count(), 1, "{markdown}");
+        assert!(markdown.contains("run()"), "{markdown}");
+
+        let shell_session = codex_rows(&[json!({
+            "type":"event_msg",
+            "payload":{"type":"item_completed","item":{
+                "id":"shell","type":"CommandExecution",
+                "command":["sh","-c","check once"],
+                "aggregated_output":"shell output","exit_code":0,"status":"completed"
+            }}
+        })]);
+        let shell = shell_session
+            .execution()
+            .find(|a| a.kind == Kind::Command)
+            .unwrap();
+        let markdown = shell_session
+            .markdown()
+            .activity_content(&shell.id)
+            .unwrap();
+        assert!(markdown.contains("## Action"), "{markdown}");
+        assert!(markdown.contains("## Tool Result"), "{markdown}");
+        assert!(!markdown.contains("## Command"), "{markdown}");
+        assert!(!markdown.contains("## Output"), "{markdown}");
+        assert_eq!(markdown.matches("check once").count(), 1, "{markdown}");
+        assert_eq!(markdown.matches("shell output").count(), 1, "{markdown}");
+    }
+
+    #[test]
+    fn retention_uses_membership_not_text_and_previous_context_expands() {
+        let session = codex_rows(&[
+            json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"same"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","content":"answer one"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":4,"output_tokens":2}}}),
+            json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"message","role":"user","content":"same"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","phase":"final_answer","content":"answer two"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"r2","usage":{"input_tokens":7,"output_tokens":3}}}),
+        ]);
+        let wall = wall_projection(&session);
+        assert_eq!(wall.bricks.len(), 2);
+        let second = session
+            .execution()
+            .filter(|activity| activity.round.is_some())
+            .nth(1)
+            .unwrap();
+        let group = wall.group(&second.id).unwrap();
+        let doc = document::inference(&session, group);
+        let previous = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Section(title) if title == "Previous Context" => {
+                    Some((block.section_key.clone(), block.collapsed))
+                }
+                _ => None,
+            })
+            .expect("previous context section");
+        assert!(previous.1);
+        let ordinary = grouped_content(&session, group).unwrap();
+        // The new, identically worded user message is not mistaken for retained
+        // context; the retained first answer is hidden in Previous Context.
+        assert!(ordinary.contains("## User Input"), "{ordinary}");
+        assert_eq!(ordinary.matches("same").count(), 1, "{ordinary}");
+        assert!(!ordinary.contains("answer one"), "{ordinary}");
+        assert!(ordinary.contains("answer two"), "{ordinary}");
+
+        let mut expansion = BTreeMap::new();
+        expansion.insert(previous.0, true);
+        let expanded =
+            crate::session::grouped_content_with_expansion(&session, group, &expansion).unwrap();
+        assert!(expanded.contains("## Previous Context"), "{expanded}");
+        assert!(expanded.contains("answer one"), "{expanded}");
+        assert!(
+            expanded.contains("Agent Feedback · final answer"),
+            "{expanded}"
+        );
+        assert!(!expanded.contains("Retained input"), "{expanded}");
+
+        let export = session.access().markdown_execution();
+        for expected in [
+            "same",
+            "answer one",
+            "answer two",
+            "User Input",
+            "Agent Feedback",
+        ] {
+            assert!(
+                export.contains(expected),
+                "export missing {expected:?}\n{export}"
+            );
+        }
+        assert!(!export.contains("Retained input"));
     }
 }

@@ -631,11 +631,13 @@ fn human_readable_markdown_matches_expected_content_for_all_semantic_forms() {
                 if model.reasoning.iter().any(|reasoning| reasoning.parts.is_some()))
         })
         .unwrap();
-    assert_eq!(
-        reasoning.content_markdown(),
-        "- Tokens unknown\n\n## Visible reasoning\n\nThink about **this**\nsecond reasoning line\n\n"
+    let reasoning_md = reasoning.content_markdown();
+    assert!(reasoning_md.contains("## Thinking\n"), "{reasoning_md}");
+    assert!(
+        reasoning_md.contains("Think about **this**\nsecond reasoning line"),
+        "{reasoning_md}"
     );
-    assert!(!reasoning.content_markdown().contains("summary_text"));
+    assert!(!reasoning_md.contains("summary_text"));
 
     let unavailable = access
         .activities()
@@ -644,12 +646,14 @@ fn human_readable_markdown_matches_expected_content_for_all_semantic_forms() {
                 if model.reasoning.iter().any(|reasoning| reasoning.parts.is_none()))
         })
         .unwrap();
-    assert_eq!(
-        unavailable.content_markdown(),
-        "- Tokens unknown\n\nReasoning text unavailable from the source\n\n"
+    let unavailable_md = unavailable.content_markdown();
+    assert!(
+        unavailable_md.contains("Thinking · unavailable"),
+        "{unavailable_md}"
     );
-    assert!(!unavailable.content_markdown().contains("opaque"));
-    assert!(!unavailable.content_markdown().contains("encrypted_content"));
+    assert!(!unavailable_md.contains("Visible reasoning"));
+    assert!(!unavailable_md.contains("opaque"));
+    assert!(!unavailable_md.contains("encrypted_content"));
 
     let shell = access
         .activities()
@@ -657,7 +661,7 @@ fn human_readable_markdown_matches_expected_content_for_all_semantic_forms() {
         .unwrap();
     assert_eq!(
         shell.content_markdown(),
-        r##"## Command
+        r##"## Action
 
 ```powershell
 first
@@ -667,8 +671,9 @@ second
 - `Shell`: pwsh.exe
 - `Working directory`: repo
 - `Path`: src/a.rs
+- Exit code · 0
 
-## Output
+## Tool Result
 
 ```text
 {"exit_code":3,"output":"literal"}
@@ -687,7 +692,7 @@ second
         .unwrap();
     assert_eq!(
         tool.content_markdown(),
-        r##"## Input
+        r##"## Action · shell
 
 - `cmd`:
 
@@ -708,7 +713,7 @@ echo two
 
 - `path`: src/lib.rs
 
-## Result
+## Tool Result
 
 ```text
 tool result
@@ -737,22 +742,20 @@ line two
         .unwrap();
     assert_eq!(
         exec.content_markdown(),
-        r##"- Call item · completed
+        r##"## Action · exec
 
-## Input
+- Call item · completed
 
 ```text
 const x = 1
 console.log(x)
 ```
 
-## Result
+## Tool Result
 
 - Script completed · 1.500 s · Inferred
 - Execution 1 · exit 0 · 132 ms · 1 original tokens · Inferred
 - `Chunk`: abc
-
-## Output
 
 ```text
 ok
@@ -770,7 +773,7 @@ output
         .unwrap();
     assert_eq!(
         files.content_markdown(),
-        r##"## Update
+        r##"## Action · Update
 
 - `Path`: src/example.rs
 
@@ -780,7 +783,7 @@ output
 +new
 ```
 
-## Add
+## Action · Add
 
 - `Path`: src/new.rs
 
@@ -789,13 +792,13 @@ new
 file
 ```
 
-## Output
+## Tool Result · output
 
 ```text
 wrote file
 ```
 
-## Error output
+## Tool Result · error output
 
 ```text
 warning text
@@ -880,7 +883,10 @@ fn context_occurrence_markdown_is_human_readable_and_keeps_occurrence_identity()
         .flat_map(|round| round.inputs())
         .find(|occurrence| occurrence.role() == "function_call")
         .unwrap();
-    assert_eq!(call.content_markdown(), "## Input\n\n- `path`: PLAN.md\n");
+    assert_eq!(
+        call.content_markdown(),
+        "## Action · read_file\n\n- `path`: PLAN.md\n"
+    );
     assert!(!call.markdown().contains("{\\\"path\\\":\\\"PLAN.md\\\"}"));
     assert!(!call.markdown().contains("\"arguments\""));
     let context = access.markdown_context();
@@ -894,14 +900,18 @@ fn complete_gev_markdown_has_explicit_human_content_and_no_native_records() {
     let markdown = session.access().markdown_execution();
     for expected in [
         "## Activity 1 · Model inference",
-        "### Recorded user message\n\nFile: piped input (text)\n\nView:\npiped input\n    1  first\n    2  fixture data\n    3  third\n\nQuestion: retrieve fixture\n\n",
-        "### Assistant response\n\nNEED: lines 2-2\n\n",
-        "## Activity 2 · Retrieval",
-        "### Query\n\nNEED: lines 2-2\n\n",
-        "### Result\n\n[gev fetched: lines 2–2]\n2: fixture data\n\n",
+        "### Harness Input · system instructions",
+        "### User Input",
+        "File: piped input (text)\n\nView:\npiped input\n    1  first\n    2  fixture data\n    3  third\n\nQuestion: retrieve fixture",
+        "### Agent Feedback · assistant response\n\n- Native role · assistant · Evidence · Recorded · line 4\n\nNEED: lines 2-2",
+        "## Activity 2 · Action",
+        "### Action\n\nNEED: lines 2-2\n\n",
+        "### Tool Result\n\n[gev fetched: lines 2–2]\n2: fixture data\n\n",
         "## Activity 3 · Model inference",
-        "### Recorded user message\n\n[gev fetched: lines 2–2]\n2: fixture data\n\n",
-        "### Assistant response\n\nfixture answer\n\n",
+        "### User Input",
+        "### Agent Feedback · assistant response",
+        "[gev fetched: lines 2–2]\n2: fixture data",
+        "fixture answer",
     ] {
         assert!(
             markdown.contains(expected),

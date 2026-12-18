@@ -62,6 +62,138 @@ pub enum Content<'a> {
     Generic(Generic<'a>),
 }
 
+/// The six primary presentation categories shared by every harness.
+///
+/// Categories are presentation vocabulary only; native roles, record types,
+/// identities and evidence remain available through the structured resources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Category {
+    Thinking,
+    Action,
+    ToolResult,
+    HarnessInput,
+    UserInput,
+    AgentFeedback,
+}
+
+impl Category {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Thinking => "Thinking",
+            Self::Action => "Action",
+            Self::ToolResult => "Tool Result",
+            Self::HarnessInput => "Harness Input",
+            Self::UserInput => "User Input",
+            Self::AgentFeedback => "Agent Feedback",
+        }
+    }
+}
+
+/// Recorded message text, if any. Unavailable content yields an empty string.
+pub(crate) fn message_text<'a>(message: &'a Message<'a>) -> std::borrow::Cow<'a, str> {
+    match &message.body.parts {
+        Some(parts) => std::borrow::Cow::Owned(parts.join("\n")),
+        None => std::borrow::Cow::Borrowed(""),
+    }
+}
+
+/// Text markers recorded by harnesses for injected instructions or context.
+/// This is evidence from the recording, never an assumption about a native role.
+pub(crate) fn is_injected_text(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("# AGENTS.md instructions for")
+        || text.contains("<INSTRUCTIONS>")
+        || [
+            "<skills_instructions>",
+            "<environment_context>",
+            "<user_instructions>",
+            "<permissions instructions>",
+            "<tools>",
+        ]
+        .iter()
+        .any(|marker| text.starts_with(marker))
+}
+
+pub(crate) fn is_config_text(text: &str) -> bool {
+    let text = text.trim_start();
+    [
+        "<skills_instructions>",
+        "<multi_agent_role>",
+        "<multi_agent_mode>",
+        "<environment_context>",
+        "<configuration",
+        "<permissions instructions>",
+        "<tools>",
+        "<collaboration_mode",
+    ]
+    .iter()
+    .any(|marker| text.starts_with(marker))
+}
+
+pub(crate) fn message_category(role: Role, text: &str) -> Category {
+    match role {
+        Role::BaseInstructions | Role::System | Role::Developer => Category::HarnessInput,
+        Role::User if is_injected_text(text) => Category::HarnessInput,
+        Role::User => Category::UserInput,
+        Role::Commentary | Role::FinalAnswer | Role::Assistant | Role::Other => {
+            Category::AgentFeedback
+        }
+    }
+}
+
+impl SemanticActivity<'_> {
+    /// The primary category of this activity for presentation labels.
+    pub fn category(&self) -> Category {
+        match &self.content {
+            Content::Message(message) => message_category(message.role, &message_text(message)),
+            Content::Model(model) => {
+                if !model.outputs.is_empty() {
+                    Category::AgentFeedback
+                } else if !model.reasoning.is_empty() {
+                    Category::Thinking
+                } else {
+                    Category::AgentFeedback
+                }
+            }
+            Content::Tool(tool) => {
+                if tool.calls.is_empty() && !tool.results.is_empty() {
+                    Category::ToolResult
+                } else {
+                    Category::Action
+                }
+            }
+            Content::Shell(shell) => {
+                if shell.command.is_none() && shell.output.is_some() {
+                    Category::ToolResult
+                } else {
+                    Category::Action
+                }
+            }
+            Content::Files(files) => {
+                if files.changes.is_none() && (files.stdout.is_some() || files.stderr.is_some()) {
+                    Category::ToolResult
+                } else {
+                    Category::Action
+                }
+            }
+            Content::Generic(Generic::Retrieval {
+                query: None,
+                result: Some(_),
+            }) => Category::ToolResult,
+            Content::Generic(Generic::Retrieval { .. } | Generic::Child { .. }) => Category::Action,
+            Content::Generic(Generic::Compaction { .. }) => Category::HarnessInput,
+        }
+    }
+
+    /// Presentation label for Detail headers and Markdown headings.
+    pub fn presentation_label(&self) -> &'static str {
+        match &self.content {
+            Content::Model(_) => "Model inference",
+            _ => self.category().label(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
 pub enum Status {
     Unknown,

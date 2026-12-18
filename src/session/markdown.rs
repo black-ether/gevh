@@ -77,10 +77,11 @@ impl<'a> MarkdownSerializer<'a> {
 
         for (index, activity) in self.access.activities().enumerate() {
             let view = activity.semantic();
+            let label = document::presentation_label(self.access.session(), &view);
             heading(
                 &mut out,
                 2,
-                &format!("Activity {} · {}", index + 1, one_line(view.label)),
+                &format!("Activity {} · {}", index + 1, one_line(&label)),
             );
             write_activity_body(&mut out, &self.access, activity, &view, 2, false);
         }
@@ -394,7 +395,8 @@ fn write_activity(
     include_session_diagnostics: bool,
 ) {
     let view = activity.semantic();
-    heading(out, level, view.label);
+    let label = document::presentation_label(access.session(), &view);
+    heading(out, level, &label);
     write_activity_body(
         out,
         access,
@@ -417,6 +419,14 @@ fn write_activity_metadata(
         &format!("- Activity ID: {}", inline_code(activity.id())),
     );
     push_line(out, &format!("- Kind: {:?}", activity.kind()));
+    push_line(out, &format!("- Label: {}", one_line(view.label)));
+    push_line(
+        out,
+        &format!(
+            "- Category: {}",
+            document::presentation_category(access.session(), view).label()
+        ),
+    );
     if let Some(turn) = activity.turn() {
         push_line(out, &format!("- Turn: {}", inline_code(turn)));
     }
@@ -839,7 +849,7 @@ pub(crate) fn grouped_activity(session: &Session, group: &InferenceGroup) -> Opt
     let activity = access.activity(&group.model)?;
     let view = activity.semantic();
     let mut out = String::new();
-    heading(&mut out, 1, view.label);
+    heading(&mut out, 1, &document::presentation_label(session, &view));
     write_activity_metadata(&mut out, &access, activity, &view, true);
     heading(&mut out, 2, "Content");
     let document = document::inference(session, group);
@@ -884,10 +894,11 @@ fn write_round(
 ) {
     let model = round.model();
     let view = model.semantic();
+    let label = document::presentation_label(access.session(), &view);
     heading(
         out,
         level,
-        &format!("Round {:02} · {}", round.number(), view.label),
+        &format!("Round {:02} · {}", round.number(), label),
     );
     push_line(out, &format!("- Model ID: {}", inline_code(round.id())));
     push_line(out, &format!("- Activity ID: {}", inline_code(round.id())));
@@ -959,6 +970,8 @@ fn write_round_occurrence(
     );
     push_line(out, &format!("- Direction: {side}"));
     push_line(out, &format!("- Position: {position}"));
+    let category = document::presentation_category(access.session(), &occurrence.semantic());
+    push_line(out, &format!("- Category: {}", category.label()));
     if let Some(content_id) = occurrence.content_id() {
         push_line(out, &format!("- Content ID: {}", inline_code(content_id)));
     }
@@ -1005,6 +1018,8 @@ fn write_occurrence_document(
     push_line(out, &format!("- Direction: {side}"));
     push_line(out, &format!("- Position: {}", occurrence.index() + 1));
     push_line(out, &format!("- Role: {}", inline_code(occurrence.role())));
+    let category = document::presentation_category(access.session(), &occurrence.semantic());
+    push_line(out, &format!("- Category: {}", category.label()));
     push_line(out, &format!("- Line: {}", occurrence.line()));
     push_line(
         out,

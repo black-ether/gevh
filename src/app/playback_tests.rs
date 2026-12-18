@@ -283,7 +283,10 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
 }
 
 fn after_progress(screen: &str) -> &str {
-    screen.rsplit("──── Progress ────").next().unwrap_or("")
+    screen
+        .rsplit("──── Agent Feedback · progress ────")
+        .next()
+        .unwrap_or("")
 }
 
 #[test]
@@ -302,7 +305,8 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     app.set_detail_scroll(pane, u16::MAX);
     let first = frame(&mut app, 120);
     assert!(
-        first.contains("Progress") && !after_progress(&first).contains("example 16"),
+        first.contains("Agent Feedback · progress")
+            && !after_progress(&first).contains("example 16"),
         "{first}"
     );
     assert_eq!(app.playback_frame, Some(at(7100)));

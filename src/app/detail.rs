@@ -187,7 +187,10 @@ fn detail_copy_summary(
     include_timing_rows: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut header = format!("{number}{}  {state}", crate::execution::title(view));
+    let mut header = format!(
+        "{number}{}  {state}",
+        crate::execution::title_for(snapshot, view)
+    );
     let timing = crate::execution::timing(view, in_context);
     if !timing.is_empty() {
         header.push_str("  ");

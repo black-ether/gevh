@@ -263,7 +263,7 @@ fn playback_reveals_only_observed_content_and_flushes_at_eof() {
     let (reasoning, pending) = detail(&p, 2);
     assert!(
         pending
-            && reasoning.contains("Visible reasoning")
+            && reasoning.contains("Thinking")
             && !reasoning.contains("summary")
             && !reasoning.contains("opaque"),
         "{reasoning}"
