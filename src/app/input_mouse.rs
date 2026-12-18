@@ -369,6 +369,9 @@ impl App {
             || self.layout_name.is_some()
             || self.export_prompt.is_some()
         {
+            if self.settings_open && self.settings_page == SettingsPage::DataStorage {
+                self.handle_storage_mouse(m);
+            }
             return;
         }
         if self.handle_terminal_gesture(m) {

@@ -806,8 +806,11 @@ mod recording_transport_tests {
     #[test]
     fn write_boundary_records_only_successful_bytes_and_handles_partial_failures() {
         let dir = temp_dir("write-boundary");
-        let recorder =
-            TerminalRecorder::start(Some(dir.to_path_buf()), start_info(), RecorderOptions::default());
+        let recorder = TerminalRecorder::start(
+            Some(dir.to_path_buf()),
+            start_info(),
+            RecorderOptions::default(),
+        );
         let handle = recorder.handle();
         let path = recorder.path().unwrap().to_path_buf();
 

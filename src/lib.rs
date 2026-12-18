@@ -15,6 +15,7 @@ mod selection;
 mod session_view;
 mod shell;
 mod shortcuts;
+mod storage;
 pub mod temp;
 mod ui;
 

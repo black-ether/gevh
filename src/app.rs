@@ -22,6 +22,7 @@ use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
+pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
@@ -231,6 +232,7 @@ pub struct HitRects {
     pub session_menu: Option<(Rect, usize)>,
     /// Popup hit rectangles for the Discover catalog.
     pub discover: Option<DiscoverHits>,
+    pub(crate) storage_buttons: Vec<(StorageButton, Rect)>,
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
@@ -344,22 +346,32 @@ pub enum SettingsPage {
     Display,
     Theme,
     Session,
+    DataStorage,
     Monitoring,
     Recording,
 }
 
 impl SettingsPage {
     fn adjacent(self, reverse: bool) -> Self {
-        const PAGES: [SettingsPage; 6] = [
+        const PAGES: [SettingsPage; 7] = [
             SettingsPage::Shortcuts,
             SettingsPage::Display,
             SettingsPage::Theme,
             SettingsPage::Session,
+            SettingsPage::DataStorage,
             SettingsPage::Monitoring,
             SettingsPage::Recording,
         ];
         PAGES[(self as usize + if reverse { PAGES.len() - 1 } else { 1 }) % PAGES.len()]
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageButton {
+    Refresh,
+    Clean,
+    Confirm,
+    Cancel,
 }
 
 pub use catalog::Harness;
@@ -437,6 +449,8 @@ pub struct App {
     pub custom_shell: Option<CustomShell>,
     pub(crate) export_prompt: Option<ExportPrompt>,
     pub settings_page: SettingsPage,
+    pub(crate) storage_page: storage::StoragePageState,
+    pub(crate) storage_roots_override: Option<crate::storage::StorageRoots>,
     pub(crate) recording_directory_override: Option<std::path::PathBuf>,
     retention_rx: Option<std::sync::mpsc::Receiver<crate::pty::retention::RetentionReport>>,
     quit_retention_triggered: bool,
@@ -832,6 +846,8 @@ impl App {
             custom_shell: None,
             export_prompt: None,
             settings_page: SettingsPage::default(),
+            storage_page: storage::StoragePageState::default(),
+            storage_roots_override: None,
             recording_directory_override: None,
             retention_rx: None,
             quit_retention_triggered: false,
@@ -1672,11 +1688,13 @@ impl App {
         let elapsed_ms = now.duration_since(self.last_tick).as_millis() as u64;
         self.last_tick += Duration::from_millis(elapsed_ms);
         let retention_changed = self.poll_quit_retention();
+        let storage_changed = self.poll_storage();
         let term_changed = self.pump_shells() | self.poll_managed();
         self.advance_playback(now)
             || self.advance_session(elapsed_ms)
             || term_changed
             || retention_changed
+            || storage_changed
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
@@ -1710,6 +1728,9 @@ impl App {
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
+        if self.storage_page.busy() {
+            return Some(Duration::from_millis(50));
+        }
         if self.ws.has_live_reader() {
             return Some(Duration::from_millis(50));
         }
@@ -2152,6 +2173,7 @@ mod panes;
 mod persist;
 mod playback;
 mod sessions;
+mod storage;
 mod tab_strip;
 mod tabs;
 mod terminal_recording;
@@ -2208,6 +2230,8 @@ mod session_target_tests;
 mod shell_identity_tests;
 #[cfg(test)]
 mod shortcut_tests;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tab_strip_tests;
 #[cfg(test)]

@@ -153,11 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let mut app = if let Some(s) = session {
-        s
-    } else {
-        App::new()
-    };
+    let mut app = if let Some(s) = session { s } else { App::new() };
     let data_paths = match application_data_paths() {
         Ok(paths) => Some(paths),
         Err(error) => {
@@ -412,9 +408,8 @@ fn legacy_layout_only_seeds_a_missing_shared_workspace() -> io::Result<()> {
     restore_workspace(&mut app, &path);
     assert_eq!(app.layout_preferences(), shared);
     assert_eq!(std::fs::read_to_string(&legacy)?, old);
-    std::fs::remove_file(path)?;
-    std::fs::remove_file(legacy)?;
-    std::fs::remove_dir(dir)
+    drop(dir);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -434,8 +429,8 @@ fn first_launch_creates_the_shortcut_file_and_later_launches_preserve_it() -> io
         load_or_create_preferences(&path, &defaults)?,
         "Ctrl+c = F6\n"
     );
-    std::fs::remove_file(path)?;
-    std::fs::remove_dir(directory)
+    drop(directory);
+    Ok(())
 }
 
 #[cfg(test)]

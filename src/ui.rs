@@ -10,7 +10,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DiscoverHits, Glyphs, Harness, HitRects, Scrollbar, SettingsPage};
+use crate::app::{
+    App, DiscoverHits, Glyphs, Harness, HitRects, Scrollbar, SettingsPage, StorageButton,
+};
 use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
 use crate::layout::Size;
@@ -34,7 +36,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             area,
         );
         if app.settings_open {
-            draw_settings(frame, app);
+            draw_settings(frame, app, &mut hits);
         }
         if let Some(prompt) = &app.custom_shell {
             draw_custom_shell(frame, prompt, &palette, " Shell executable path ");
@@ -130,7 +132,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_bottom_bar(frame, app, chunks[5], &mut hits);
     }
     if app.settings_open {
-        draw_settings(frame, app);
+        draw_settings(frame, app, &mut hits);
         hits.file_links.clear();
     }
     if let Some((id, anchor)) = app.tab_menu {
@@ -718,10 +720,11 @@ fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_settings(frame: &mut Frame, app: &App) {
+fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
     let screen = frame.area();
     let width = screen.width.min(match app.settings_page {
         SettingsPage::Recording => 78,
+        SettingsPage::DataStorage => 122,
         _ => 66,
     });
     let height = screen.height.min(match app.settings_page {
@@ -731,6 +734,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         SettingsPage::Recording => 8,
         SettingsPage::Session => 15,
         SettingsPage::Monitoring => 8,
+        SettingsPage::DataStorage => 14,
     });
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
@@ -860,6 +864,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
             .collect();
             (" Settings / Session ".into(), lines)
         }
+        SettingsPage::DataStorage => storage_settings(app, area, hits),
         SettingsPage::Monitoring => {
             let lines = [
                 ("1 gev monitoring", app.gev_monitoring_enabled()),
@@ -886,6 +891,204 @@ fn draw_settings(frame: &mut Frame, app: &App) {
             .style(Style::new().fg(Color::White).bg(palette.surface)),
         area,
     );
+}
+
+fn storage_settings(app: &App, area: Rect, hits: &mut HitRects) -> (String, Vec<Line<'static>>) {
+    use crate::app::StorageScanState;
+    use crate::storage::{format_bytes, format_duration};
+
+    let state = &app.storage_page;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(12);
+    let mut button_line = String::from(" [r] Refresh   [c] Clean Data");
+    let mut buttons = vec![
+        ("[r] Refresh", StorageButton::Refresh),
+        ("[c] Clean Data", StorageButton::Clean),
+    ];
+    let mut help =
+        String::from(" Only inactive gevh scratch artifacts under tests/runtime are deleted.");
+
+    match &state.scan {
+        StorageScanState::Ready(report) => {
+            let root = match (&report.data_root, &report.data_root_error) {
+                (Some(path), None) => format!(" Data root: {}", path.display()),
+                (Some(path), Some(error)) => {
+                    format!(" Data root: {} ({error})", path.display())
+                }
+                (None, Some(error)) => format!(" Data root: unavailable ({error})"),
+                (None, None) => " Data root: unavailable".to_owned(),
+            };
+            lines.push(Line::from(root));
+            lines.push(measured_line("AI session recordings", &report.ai_sessions));
+            lines.push(measured_line(
+                "Terminal recordings",
+                &report.terminal_recordings,
+            ));
+            lines.push(measured_line(
+                "gev scratch (read-only)",
+                &report.gev_scratch,
+            ));
+            lines.push(measured_line("gevh scratch", &report.gevh_scratch));
+            lines.push(Line::from(format!(
+                " Retention:              {}",
+                format_duration(report.retention)
+            )));
+            if let Some(confirming) = &state.confirming {
+                let plural = if confirming.candidates == 1 { "" } else { "s" };
+                lines.push(Line::from(format!(
+                    " Confirm cleanup:       remove {} artifact{} · {}",
+                    confirming.candidates,
+                    plural,
+                    format_bytes(confirming.bytes)
+                )));
+                lines.push(Line::from(
+                    " Press Enter/Y or click Delete to confirm; N/Esc cancels.",
+                ));
+                button_line = String::from(" [Enter/Y] Delete   [N/Esc] Cancel");
+                buttons = vec![
+                    ("[Enter/Y] Delete", StorageButton::Confirm),
+                    ("[N/Esc] Cancel", StorageButton::Cancel),
+                ];
+                help =
+                    String::from(" No session, terminal, settings or gev scratch data is deleted.");
+            } else if state.cleaning {
+                lines.push(Line::from(" Cleaning inactive artifacts…"));
+                lines.push(Line::from(
+                    " Waiting for verified inactive artifacts to be removed.",
+                ));
+            } else {
+                let plural = if report.preview.candidates == 1 {
+                    ""
+                } else {
+                    "s"
+                };
+                let skipped_plural = if report.preview.skipped == 1 { "" } else { "s" };
+                lines.push(Line::from(format!(
+                    " Reclaimable:           {} artifact{} · {} · skipped {} item{}",
+                    report.preview.candidates,
+                    plural,
+                    format_bytes(report.preview.bytes),
+                    report.preview.skipped,
+                    skipped_plural
+                )));
+                lines.push(Line::from(cleanup_detail_line(state)));
+            }
+            if state.cleaning {
+                // Keep the default safety help while cleanup runs.
+            } else if let Some(error) = state
+                .last_cleanup
+                .as_ref()
+                .and_then(|cleanup| cleanup.errors.first())
+            {
+                help = format!(" Error: {error}");
+            } else if state.message.is_some() {
+                // Shown in cleanup_detail_line; keep help focused on safety.
+            } else if let Some(error) = report.preview.errors.first() {
+                help = format!(" Note: {error}");
+            }
+        }
+        StorageScanState::Scanning => {
+            lines.push(Line::from(" Data root: scanning…"));
+            lines.push(Line::from(" AI session recordings  scanning…"));
+            lines.push(Line::from(" Terminal recordings    scanning…"));
+            lines.push(Line::from(" gev scratch (read-only) scanning…"));
+            lines.push(Line::from(" gevh scratch           scanning…"));
+            lines.push(Line::from(format!(
+                " Retention:              {}",
+                format_duration(crate::pty::retention::RETENTION_AGE)
+            )));
+            lines.push(Line::from(" Scanning storage…"));
+            lines.push(Line::from(""));
+        }
+        StorageScanState::Idle => {
+            lines.push(Line::from(" Data root: not scanned"));
+            lines.push(Line::from(" AI session recordings  not scanned"));
+            lines.push(Line::from(" Terminal recordings    not scanned"));
+            lines.push(Line::from(" gev scratch (read-only) not scanned"));
+            lines.push(Line::from(" gevh scratch           not scanned"));
+            lines.push(Line::from(format!(
+                " Retention:              {}",
+                format_duration(crate::pty::retention::RETENTION_AGE)
+            )));
+            lines.push(Line::from(" Ready to scan."));
+            lines.push(Line::from(""));
+        }
+        StorageScanState::Failed(error) => {
+            lines.push(Line::from(" Data root: unavailable"));
+            lines.push(Line::from(" AI session recordings  unavailable"));
+            lines.push(Line::from(" Terminal recordings    unavailable"));
+            lines.push(Line::from(" gev scratch (read-only) unavailable"));
+            lines.push(Line::from(" gevh scratch           unavailable"));
+            lines.push(Line::from(format!(
+                " Retention:              {}",
+                format_duration(crate::pty::retention::RETENTION_AGE)
+            )));
+            lines.push(Line::from(format!(" Scan failed: {error}")));
+            lines.push(Line::from(""));
+        }
+    }
+    // Keep fixed rows for controls/help/navigation even in non-ready states.
+    while lines.len() < 8 {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(button_line.clone()));
+    lines.push(Line::from(help));
+    lines.push(Line::from(" Tab/Shift+Tab switch · Esc close"));
+
+    let content_x = area.x.saturating_add(1);
+    let content_width = area.width.saturating_sub(2);
+    let button_row = area.y.saturating_add(1).saturating_add(9);
+    let content_bottom = area.y.saturating_add(area.height.saturating_sub(1));
+    if content_width > 0 && button_row < content_bottom {
+        let max_x = content_x.saturating_add(content_width);
+        for (label, action) in buttons {
+            if let Some(byte_index) = button_line.find(label) {
+                let offset = UnicodeWidthStr::width(&button_line[..byte_index]) as u16;
+                let x = content_x.saturating_add(offset);
+                let width = UnicodeWidthStr::width(label) as u16;
+                if x < max_x && width > 0 {
+                    let width = width.min(max_x - x);
+                    hits.storage_buttons
+                        .push((action, Rect::new(x, button_row, width, 1)));
+                }
+            }
+        }
+    }
+    (" Settings / Data & Storage ".into(), lines)
+}
+
+fn measured_line(label: &str, measured: &crate::storage::Measured) -> Line<'static> {
+    use crate::storage::format_bytes;
+    let value = match (&measured.path, &measured.error) {
+        (Some(path), None) => format!("{}  {}", format_bytes(measured.usage.bytes), path.display()),
+        (Some(path), Some(error)) => format!(
+            "{}  {}  ({error})",
+            format_bytes(measured.usage.bytes),
+            path.display()
+        ),
+        (None, Some(error)) => format!("unavailable ({error})"),
+        (None, None) => "unavailable".to_owned(),
+    };
+    Line::from(format!(" {label:<23} {value}"))
+}
+
+fn cleanup_detail_line(state: &crate::app::StoragePageState) -> String {
+    if let Some(report) = &state.last_cleanup {
+        let removed_plural = if report.removed == 1 { "" } else { "s" };
+        let skipped_plural = if report.skipped == 1 { "" } else { "s" };
+        format!(
+            " Last cleanup:           Removed {} artifact{} · reclaimed {} · skipped {} item{}",
+            report.removed,
+            removed_plural,
+            crate::storage::format_bytes(report.reclaimed_bytes),
+            report.skipped,
+            skipped_plural
+        )
+    } else if let Some(message) = &state.message {
+        format!(" Notice: {message}")
+    } else {
+        String::new()
+    }
 }
 
 fn settings_navigation() -> [Line<'static>; 2] {
@@ -4406,8 +4609,9 @@ mod tests {
         app.view_mut().sel = Some(0);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
-        // Settings pages are Shortcuts, Display, Theme, Session, Monitoring, Recording.
-        for _ in 0..3 {
+        // Settings pages are Shortcuts, Display, Theme, Session, Data & Storage,
+        // Monitoring, Recording.
+        for _ in 0..4 {
             app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);
         }
         for _ in 0..7 {

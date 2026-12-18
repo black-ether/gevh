@@ -12,18 +12,23 @@ impl App {
         }
         match (key.code, key.modifiers) {
             (KeyCode::Tab, KeyModifiers::NONE) => {
-                self.settings_page = self.settings_page.adjacent(false);
+                let next = self.settings_page.adjacent(false);
+                self.change_settings_page(next);
                 return;
             }
             (KeyCode::BackTab | KeyCode::Tab, KeyModifiers::SHIFT)
             | (KeyCode::BackTab, KeyModifiers::NONE) => {
-                self.settings_page = self.settings_page.adjacent(true);
+                let next = self.settings_page.adjacent(true);
+                self.change_settings_page(next);
                 return;
             }
             _ => {}
         }
         if self.settings_page == Shortcuts {
             self.settings_open = self.shortcuts.edit(key);
+            return;
+        }
+        if self.settings_page == DataStorage && self.handle_storage_key(key) {
             return;
         }
         if !key.modifiers.is_empty() {
@@ -430,6 +435,9 @@ impl App {
             self.drag = None;
             self.detail_scroll_drag = None;
             self.shell_scroll_drag = None;
+            if self.settings_page == SettingsPage::DataStorage {
+                self.storage_page_opened();
+            }
             return;
         }
 
