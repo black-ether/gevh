@@ -82,3 +82,43 @@
 5. Press `Enter` to open Metadata and `Enter` again to return; confirm Metadata content is unchanged and section expansion state is preserved. Use **Copy** while scrolled away from an expanded section and confirm the copied Markdown includes that section in full; with Metadata enabled confirm the copy still includes collapsed sections and metadata.
 6. Split to two Detail panes (or open Detail in another pane), expand different sections in each and confirm they remain independent. Pin a Detail target (`p`), move the Session selection/seek, and confirm pin/follow behavior is unchanged while the pinned view keeps its expansion state.
 7. Resize narrow so a header wraps and scroll it into view; click its wrapped header line to confirm the correct section toggles.
+
+## Follow-up round (2)
+
+- Agent: pi
+- Started: 2026-12-18 15:03 +0800
+- Completed: 2026-12-18 15:16 +0800
+
+### Prompt
+
+> keyboard select works but only in the infernce dot not the bricks, and it doesn't work with mouse click. need another round, you can just log this in the previuos task file
+
+### Requirements
+
+- [x] Grouped Detail disclosure interaction works for inference bricks as well as inference dots
+- [x] Mouse click toggles section headers physically on screen
+- [x] Preserve existing keyboard, Copy, Metadata, pinned/following and formatting behavior
+- [x] Add focused regression coverage and update physical verification instructions
+
+### Report
+
+- Outcome: done.
+- Root causes:
+  - Section hit rectangles were computed with per-line `Paragraph::line_count` calls that omitted the wrapping configuration. Wrapped rows above a header shifted click targets upward and wrapped headers only exposed a one-row hit area, so physical mouse clicks missed or only partly hit headers.
+  - Section line offsets were adjusted before the progress line was inserted, shifting every grouped section hit by one row.
+  - Keyboard focus stayed on the logical section without bringing an off-screen focused header/content into view in short Detail panes.
+- What changed:
+  - `src/ui.rs` now measures each logical line with the same `Wrap { trim: false }` as the rendered paragraph, adjusts section lines after all timing/progress prefix lines are inserted, and maps each visible section header to its full wrapped row span.
+  - Keyboard section focus now scrolls the focused header and leading content rows into view when needed, including short Detail panes.
+  - Regression coverage now asserts mouse clicks on the actual rendered wrapped row (including the second visual row), keyboard expansion for both an Execution inference brick and a Context inference dot, and keyboard focus reveal in a short Detail pane.
+- Verification:
+  - `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked --all-targets -- --test-threads=2` passed: 573 library tests (13 ignored), 9 main tests, 1 duration terminal test, 0 failures.
+- Left over:
+  - Physical terminal verification remains manual; use the updated steps below.
+
+### Physical verification (follow-up round)
+
+1. Run `cargo run --release --locked -- --session codex tests/fixtures/codex.jsonl` in a terminal with Session and Detail visible. Also repeat with `--session codex tests/fixtures/greeting-codex.jsonl`.
+2. Select an Execution inference brick, focus Detail, and press `Tab` then `Space`: the focused header (and its leading content when expanded) should be visible even in a short or narrow Detail pane. Repeat after switching the wall to Context and selecting an inference dot.
+3. With the Detail pane focused, click directly on a collapsed section header's visible text, including the second wrapped row of a narrow wrapped header: it should expand immediately and focus the Detail pane. Click again to collapse.
+4. Confirm scrolling, Metadata (`Enter`), Copy, pin/follow, and independent per-view expansion still behave as before.

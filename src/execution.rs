@@ -114,6 +114,7 @@ fn text(lines: &mut Vec<String>, value: &str) {
 pub(crate) struct DetailSection {
     pub key: String,
     pub line: usize,
+    pub collapsed: bool,
 }
 
 pub(crate) struct GroupedDetail {
@@ -261,6 +262,7 @@ impl Body<'_> {
                     self.sections.push(DetailSection {
                         key,
                         line: self.lines.len() - 1,
+                        collapsed,
                     });
                 }
                 index += 1;

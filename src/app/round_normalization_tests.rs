@@ -479,3 +479,112 @@ fn wrapped_and_scrolled_grouped_detail_section_headers_are_hittable() {
     let copy = app.detail_copy_markdown(detail).unwrap();
     assert!(copy.contains("Follow fixture rules"));
 }
+
+#[test]
+fn grouped_detail_header_mouse_click_uses_rendered_wrapped_rows() {
+    let mut app = App::from_session(greeting_session());
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    let pane_rect = app
+        .hits
+        .pane_rects
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .map(|(_, rect)| *rect)
+        .unwrap();
+    let screen = body_text(&app, &terminal, detail);
+    let rows: Vec<&str> = screen.lines().collect();
+    let row = rows
+        .iter()
+        .position(|line| line.contains("Harness configuration · developer"))
+        .expect("wrapped developer header row");
+    assert!(rows[row + 1].contains("collapsed"), "{screen}");
+    let (rect, key) = app
+        .hits
+        .detail_section_buttons
+        .iter()
+        .filter(|(pane, rect, _)| *pane == detail && rect.y == pane_rect.y + row as u16)
+        .map(|(_, rect, key)| (*rect, key.clone()))
+        .next()
+        .expect("rendered header has a hit rectangle");
+    assert!(key.starts_with("Harness configuration · developer"));
+    assert_eq!(rect.height, 2);
+    assert_eq!(rect.y, pane_rect.y + row as u16);
+
+    // Click the second visual row of the wrapped header, not its first row.
+    click(
+        &mut app,
+        Rect::new(rect.x + 1, pane_rect.y + row as u16 + 1, 1, 1),
+    );
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.detail_view(detail)
+            .unwrap()
+            .viewport
+            .section_expansion()
+            .get(&key),
+        Some(&true)
+    );
+    assert!(
+        !body_text(&app, &terminal, detail)
+            .contains("Harness configuration · developer · collapsed"),
+        "the clicked header expanded"
+    );
+}
+
+#[test]
+fn grouped_detail_keyboard_expands_execution_brick_and_context_dot() {
+    // Execution inference brick (the final-answer `A` tile).
+    let mut app = App::from_session(greeting_session());
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(
+        body_text(&app, &terminal, detail).contains("Base greeting rules"),
+        "{}",
+        body_text(&app, &terminal, detail)
+    );
+
+    // Context inference dot for the same round also supports disclosure keys.
+    let mut app = App::from_session(greeting_session());
+    let wall = app.win.layout.focus();
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    frame(&mut app, &mut terminal);
+    let mode = mode_button(&app, wall);
+    click(&mut app, mode);
+    frame(&mut app, &mut terminal);
+    let dot = app.context().rows[0].dot;
+    let dot_rect = block_for(&app, wall, dot);
+    click(&mut app, dot_rect);
+    frame(&mut app, &mut terminal);
+    assert!(app.detail_in_context());
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(
+        body_text(&app, &terminal, detail).contains("Base greeting rules"),
+        "{}",
+        body_text(&app, &terminal, detail)
+    );
+}
+
+#[test]
+fn keyboard_section_focus_scrolls_into_view_when_detail_is_short() {
+    let mut app = App::from_session(greeting_session());
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Base greeting rules"), "{screen}");
+}

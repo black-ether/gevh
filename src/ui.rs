@@ -2760,6 +2760,7 @@ fn draw_detail_tab(
             })
             .unwrap_or_default();
         let mut detail_sections = Vec::new();
+        let mut detail_doc_len = None;
         let mut lines = if let Some(i) = input {
             crate::execution::input_detail(s, i, &view, &palette, expanded, playback_for_detail)
         } else if expanded {
@@ -2791,7 +2792,7 @@ fn draw_detail_tab(
                     app.win.reveal_rate,
                 ),
             };
-            let doc_len = lines.len();
+            detail_doc_len = Some(lines.len());
             pending = unfinished;
             if in_context {
                 if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
@@ -2830,10 +2831,6 @@ fn draw_detail_tab(
                 });
                 lines.splice(0..0, timing);
             }
-            let prefix = lines.len().saturating_sub(doc_len);
-            for section in &mut detail_sections {
-                section.line += prefix;
-            }
             lines
         };
         let wall_count = detail_record.map_or(0, |record| record.projection().wall_ids.len());
@@ -2859,6 +2856,12 @@ fn draw_detail_tab(
                 .into_iter()
                 .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
         );
+        if let Some(doc_len) = detail_doc_len {
+            let prefix = lines.len().saturating_sub(doc_len);
+            for section in &mut detail_sections {
+                section.line += prefix;
+            }
+        }
         if pending {
             if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
                 app.playback_frame = Some(
@@ -2934,22 +2937,59 @@ fn draw_detail_text(
         content_height = p.line_count(out.width);
     }
     let max_scroll = content_height.saturating_sub(viewport);
-    let scroll = viewport_state.fit(out.height, max_scroll);
-    if !sections.is_empty() && out.width > 0 && out.height > 0 {
-        let heights: Vec<usize> = height_lines
+    viewport_state.fit(out.height, max_scroll);
+    let heights: Vec<usize> = if !sections.is_empty() && out.width > 0 && out.height > 0 {
+        height_lines
             .iter()
-            .map(|line| Paragraph::new(line.clone()).line_count(out.width))
+            .map(|line| {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(out.width)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let focused_span = viewport_state.focused_section().and_then(|key| {
+        let section = sections.iter().find(|section| section.key == key)?;
+        let height = heights.get(section.line).copied()?;
+        if height == 0 {
+            return None;
+        }
+        // Keep the header and leading content rows visible after a keyboard toggle.
+        let follow_lines = if section.collapsed { 1 } else { 2 };
+        let follow: usize = heights
+            .iter()
+            .skip(section.line + 1)
+            .take(follow_lines)
+            .sum();
+        Some((
+            heights[..section.line].iter().sum::<usize>(),
+            height + follow,
+        ))
+    });
+    let scroll = viewport_state.reveal_section(focused_span, usize::from(out.height));
+    if !sections.is_empty() && out.width > 0 && out.height > 0 {
+        let heights_start: Vec<usize> = heights
+            .iter()
+            .scan(0usize, |total, &height| {
+                let start = *total;
+                *total += height;
+                Some(start)
+            })
             .collect();
         let scroll = usize::from(scroll);
         let visible_end = scroll + usize::from(out.height);
         for section in sections {
-            let Some(height) = heights.get(section.line).copied() else {
+            let Some(&start) = heights_start.get(section.line) else {
+                continue;
+            };
+            let Some(&height) = heights.get(section.line) else {
                 continue;
             };
             if height == 0 {
                 continue;
             }
-            let start = heights[..section.line].iter().sum::<usize>();
             let end = start + height;
             let visible_start = start.max(scroll);
             let visible_end = end.min(visible_end);

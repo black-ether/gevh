@@ -46,6 +46,7 @@ pub(crate) struct TextViewport {
     content_scroll: u16,
     section_expansion: BTreeMap<String, bool>,
     focused_section: Option<String>,
+    reveal_focused_section: bool,
     pub(super) event: Option<DetailTarget>,
     pub(super) scroll: u16,
     pub(super) page: u16,
@@ -93,6 +94,23 @@ impl TextViewport {
 
     pub(crate) fn focused_section(&self) -> Option<&str> {
         self.focused_section.as_deref()
+    }
+
+    pub(crate) fn reveal_section(&mut self, span: Option<(usize, usize)>, viewport: usize) -> u16 {
+        if self.reveal_focused_section {
+            self.reveal_focused_section = false;
+            if let Some((start, height)) = span {
+                let max_scroll = usize::from(self.max_scroll);
+                let current = usize::from(self.scroll);
+                if start < current {
+                    self.scroll = start.min(max_scroll) as u16;
+                } else if start.saturating_add(height) > current.saturating_add(viewport) {
+                    let desired = start.saturating_add(height).saturating_sub(viewport);
+                    self.scroll = desired.min(max_scroll) as u16;
+                }
+            }
+        }
+        self.scroll
     }
 
     fn section_expanded(&self, key: &str, default_collapsed: bool) -> bool {
@@ -456,7 +474,9 @@ impl App {
             (None, true) => sections.len() - 1,
         };
         let key = sections[next].0.clone();
-        self.detail_view_mut(pane).viewport.focused_section = Some(key);
+        let viewport = &mut self.detail_view_mut(pane).viewport;
+        viewport.focused_section = Some(key);
+        viewport.reveal_focused_section = true;
     }
 
     pub(super) fn toggle_focused_detail_section(&mut self, pane: crate::bsp::PaneId) {
@@ -478,6 +498,7 @@ impl App {
         let expanded = viewport.section_expanded(&focused, default_collapsed);
         viewport.set_section_expanded(&focused, default_collapsed, !expanded);
         viewport.focused_section = Some(focused);
+        viewport.reveal_focused_section = true;
     }
 
     pub(super) fn set_focused_detail_section(&mut self, pane: crate::bsp::PaneId, expanded: bool) {
@@ -498,6 +519,7 @@ impl App {
         if viewport.section_expanded(&focused, default_collapsed) != expanded {
             viewport.set_section_expanded(&focused, default_collapsed, expanded);
         }
+        viewport.reveal_focused_section = true;
     }
 
     pub(super) fn toggle_detail_section(&mut self, pane: crate::bsp::PaneId, key: &str) {
