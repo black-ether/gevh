@@ -551,6 +551,33 @@ fn recording_settings_apply_immediately_to_active_and_detached_terminals() {
 }
 
 #[test]
+fn default_terminal_recording_uses_isolated_unified_directory() {
+    let mut app = App::new();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let shell = app.focused_shell_id();
+    wait_for_output(&mut app, shell);
+    let path = app.ws.shells[&shell].recording_path().unwrap();
+    let expected = crate::pty::recording::terminal_recordings_dir().unwrap();
+    assert_eq!(path.parent(), Some(expected.as_path()));
+    assert!(expected.ends_with(
+        std::path::Path::new(".gev")
+            .join("gevh")
+            .join("terminal-recordings")
+    ));
+    assert!(
+        expected.starts_with(std::env::temp_dir()),
+        "unit tests must not write to the developer's real home: {}",
+        expected.display()
+    );
+    app.terminate_terminal(shell);
+    let records = read_records(&path);
+    assert_eq!(records.last().unwrap()["kind"], "recording_end");
+    assert_eq!(records.last().unwrap()["complete"], true);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(crate::pty::recording::recording_lock_path(&path));
+}
+
+#[test]
 fn quit_confirmation_runs_retention_once_and_cancel_keeps_terminals_running() {
     let dir = temp_dir("quit-retention");
     let mut app = App::new();

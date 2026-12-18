@@ -1619,33 +1619,17 @@ fn base64_encode(bytes: &[u8]) -> String {
     output
 }
 
-/// Application data root using the same platform convention as preferences.
-#[cfg(not(test))]
-fn application_data_root() -> Option<PathBuf> {
-    use std::env::var_os;
-    if cfg!(windows) {
-        var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-    } else {
-        var_os("XDG_CONFIG_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    }
-}
-
-/// Keep unit tests away from the developer's real recordings directory.
-#[cfg(test)]
-fn application_data_root() -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(format!(
-        "gevh-test-terminal-recordings-data-{}",
-        std::process::id()
-    )))
-}
-
+/// Canonical terminal recordings directory under gevh's application-data root.
+///
+/// Production resolution comes from the shared home convention. Unit tests use
+/// an isolated temporary home so they never write into the developer's real
+/// recordings directory.
 pub(crate) fn terminal_recordings_dir() -> Option<PathBuf> {
-    application_data_root().map(|root| root.join("gevh").join("terminal-recordings"))
+    #[cfg(test)]
+    let paths = crate::app_data::app_data_paths_for_home(&super::test_home()).ok();
+    #[cfg(not(test))]
+    let paths = crate::app_data::application_data_paths().ok();
+    paths.map(|paths| paths.terminal_recordings)
 }
 
 #[cfg(test)]
@@ -2689,9 +2673,67 @@ mod tests {
     }
 
     #[test]
-    fn application_recordings_directory_is_dedicated() {
+    fn application_recordings_directory_is_dedicated_and_isolated_in_tests() {
         let dir = terminal_recordings_dir().unwrap();
-        assert!(dir.ends_with(Path::new("gevh").join("terminal-recordings")));
+        assert!(dir.ends_with(Path::new(".gev").join("gevh").join("terminal-recordings")));
+        assert!(
+            dir.starts_with(std::env::temp_dir()),
+            "unit tests must not use the developer's real home: {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn canonical_recording_directory_is_created_only_when_recording_starts() {
+        let base = temp_dir("canonical-home");
+        let home = base.join("home");
+        let paths = crate::app_data::app_data_paths_for_home(&home).unwrap();
+        assert!(!paths.terminal_recordings.exists());
+        let recorder = start_recorder(&paths.terminal_recordings, RecorderOptions::default());
+        let path = recorder.path().unwrap().to_path_buf();
+        assert_eq!(path.parent(), Some(paths.terminal_recordings.as_path()));
+        assert!(path.starts_with(std::path::absolute(&home).unwrap()));
+        let handle = recorder.handle();
+        handle.record_output(b"canonical");
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Complete, "{status:?}");
+        let records = read_records(&path);
+        assert_sequences(&records);
+        assert_eq!(records.last().unwrap()["complete"], true);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn missing_recording_destination_fails_without_temp_fallback() {
+        let recorder = TerminalRecorder::start(None, start_info(), RecorderOptions::default());
+        let status = recorder.status();
+        assert_eq!(status.state, RecordingState::Failed);
+        assert!(status.path.is_none());
+        assert!(status
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cannot resolve application data directory")));
+    }
+
+    #[test]
+    fn unwritable_recording_destination_fails_without_blocking_terminal() {
+        let base = temp_dir("unwritable-destination");
+        let blocker = base.join("not-a-directory");
+        fs::write(&blocker, b"blocker").unwrap();
+        let destination = blocker.join("terminal-recordings");
+        let recorder = TerminalRecorder::start(
+            Some(destination.clone()),
+            start_info(),
+            RecorderOptions::default(),
+        );
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Failed, "{status:?}");
+        assert!(status
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cannot create recording directory")));
+        assert!(!destination.exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

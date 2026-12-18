@@ -374,20 +374,9 @@ impl BrickWeight {
 }
 
 pub fn preferences_path() -> Option<std::path::PathBuf> {
-    use std::env::var_os;
-    use std::path::PathBuf;
-
-    let directory = if cfg!(windows) {
-        var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-    } else {
-        var_os("XDG_CONFIG_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    }?;
-    Some(directory.join("gevh").join("appearance.conf"))
+    crate::app_data::application_data_paths()
+        .ok()
+        .map(|paths| paths.appearance)
 }
 
 pub fn save_preferences(path: &std::path::Path, settings: &str) -> std::io::Result<()> {

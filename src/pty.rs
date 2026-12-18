@@ -50,22 +50,7 @@ pub(crate) fn launch_root() -> io::Result<PathBuf> {
     Ok(root)
 }
 
-/// Resolve the home directory with gev's convention: `HOME`, then
-/// `USERPROFILE`, then `HOMEDRIVE` + `HOMEPATH`. Empty values are unset.
-pub(crate) fn resolve_home(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let get_non_empty = |key: &str| get(key).filter(|value| !value.is_empty());
-    if let Some(home) = get_non_empty("HOME") {
-        return Some(PathBuf::from(home));
-    }
-    if let Some(home) = get_non_empty("USERPROFILE") {
-        return Some(PathBuf::from(home));
-    }
-    let drive = get_non_empty("HOMEDRIVE")?;
-    let path = get_non_empty("HOMEPATH")?;
-    let mut home = PathBuf::from(drive);
-    home.push(path);
-    Some(home)
-}
+pub(crate) use crate::app_data::resolve_home;
 
 /// Canonical default gev recording root: `<home>/.gev/sessions`.
 pub(crate) fn sessions_root_for_home(home: &Path) -> io::Result<PathBuf> {
@@ -1149,7 +1134,11 @@ mod environment_tests {
             "HOMEPATH" => os("\\Users\\gev"),
             _ => None,
         });
-        assert_eq!(drive_home, Some(PathBuf::from("C:").join("\\Users\\gev")));
+        assert_eq!(drive_home, {
+            let mut expected = PathBuf::from("C:");
+            expected.push("\\Users\\gev");
+            Some(expected)
+        });
         assert_eq!(resolve_home(|_| None), None);
     }
 

@@ -14,8 +14,8 @@ use crossterm::execute;
 use ratatui::Terminal;
 
 use gevh::{
-    draw, preferences_path, save_preferences, seed_workspace, start_metrics, App, Mode,
-    SettingsPage,
+    application_data_paths, draw, preference_candidates, save_preferences, seed_workspace,
+    start_metrics, App, Mode, PreferenceKind, SettingsPage,
 };
 
 #[derive(Default)]
@@ -153,34 +153,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed_workspace();
         App::new()
     };
-    let preferences = preferences_path();
-    let shortcut_preferences = preferences
-        .as_ref()
-        .map(|path| path.with_file_name("shortcuts.conf"));
-    let layout_preferences = preferences
+    let data_paths = match application_data_paths() {
+        Ok(paths) => Some(paths),
+        Err(error) => {
+            eprintln!("gevh: persistent preferences unavailable: {error}");
+            None
+        }
+    };
+    let preferences = data_paths.as_ref().map(|paths| paths.appearance.clone());
+    let shortcut_preferences = data_paths.as_ref().map(|paths| paths.shortcuts.clone());
+    let layout_preferences = data_paths
         .as_ref()
         .filter(|_| options.gev.is_none())
-        .map(|path| path.with_file_name("layout.conf"));
-    if let Some(saved) = preferences.as_ref().and_then(|path| {
-        std::fs::read_to_string(path)
-            .or_else(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    let config_dir = path.parent().and_then(std::path::Path::parent);
-                    config_dir.map_or(Err(error), |dir| {
-                        std::fs::read_to_string(dir.join("gev-pro").join("appearance.conf"))
-                    })
-                } else {
-                    Err(error)
-                }
-            })
-            .ok()
-    }) {
-        app.restore_appearance(&saved);
+        .map(|paths| paths.layout.clone());
+    if let (Some(paths), Some(path)) = (data_paths.as_ref(), preferences.as_ref()) {
+        let candidates = preference_candidates(paths, PreferenceKind::Appearance);
+        match read_preference_candidates(&candidates) {
+            Ok(Some((_, saved))) => app.restore_appearance(&saved),
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "gevh: cannot read appearance preferences {}: {error}",
+                path.display()
+            ),
+        }
     }
     app.osc8 = !options.no_osc8 && !imported;
-    if let Some(path) = &shortcut_preferences {
-        if let Ok(saved) = load_or_create_preferences(path, &app.shortcuts.preferences()) {
-            app.shortcuts.restore_preferences(&saved);
+    if let (Some(paths), Some(path)) = (data_paths.as_ref(), shortcut_preferences.as_ref()) {
+        let candidates = preference_candidates(paths, PreferenceKind::Shortcuts);
+        match load_shortcut_preferences(path, &candidates, &app.shortcuts.preferences()) {
+            Ok(saved) => app.shortcuts.restore_preferences(&saved),
+            Err(error) => eprintln!(
+                "gevh: cannot read shortcut preferences {}: {error}",
+                path.display()
+            ),
         }
     }
     if options.stress {
@@ -192,8 +197,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         app.open_prompt_workspace();
     }
-    if let Some(path) = &layout_preferences {
-        restore_workspace(&mut app, path);
+    if let (Some(paths), Some(path)) = (data_paths.as_ref(), layout_preferences.as_ref()) {
+        let candidates = preference_candidates(paths, PreferenceKind::Layout);
+        restore_workspace_from(&mut app, path, &candidates);
         // Saved terminal tabs are fresh shells; the layout itself never starts processes.
         app.open_restored_terminals();
     }
@@ -226,43 +232,158 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     res
 }
 
-fn restore_workspace(app: &mut App, path: &std::path::Path) {
-    // Prefer the shared workspace. Never overwrite or remove the old imported file.
-    if matches!(path.try_exists(), Ok(false)) {
-        if let Ok(legacy) = std::fs::read_to_string(path.with_file_name("execution-layout.conf")) {
-            // The old imported writer always marked both demo-only tabs closed.
-            let normalized = legacy
-                .replace("\r\n", "\n")
-                .replace("|answer,system\n", "|\n")
-                .replace(",answer,system\n", "\n");
-            app.restore_layout(&normalized);
+fn read_preference_candidates(
+    candidates: &[std::path::PathBuf],
+) -> io::Result<Option<(std::path::PathBuf, String)>> {
+    for path in candidates {
+        match std::fs::read_to_string(path) {
+            Ok(saved) => return Ok(Some((path.clone(), saved))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ))
+            }
         }
     }
-    if let Ok(saved) = load_or_create_preferences(path, &app.layout_preferences()) {
-        app.restore_layout(&saved);
+    Ok(None)
+}
+
+fn create_or_read_preference(path: &std::path::Path, defaults: &str) -> io::Result<String> {
+    std::fs::create_dir_all(path.parent().expect("preferences path has a parent"))?;
+    match std::fs::File::create_new(path) {
+        Ok(mut file) => {
+            file.write_all(defaults.as_bytes())?;
+            Ok(defaults.to_owned())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::read_to_string(path)
+        }
+        Err(error) => Err(error),
     }
 }
 
+#[cfg(test)]
 fn load_or_create_preferences(path: &std::path::Path, defaults: &str) -> io::Result<String> {
     match std::fs::read_to_string(path) {
         Ok(saved) if saved.trim().is_empty() => {
             save_preferences(path, defaults)?;
             Ok(defaults.to_owned())
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path.parent().expect("preferences path has a parent"))?;
-            match std::fs::File::create_new(path) {
-                Ok(mut file) => {
-                    file.write_all(defaults.as_bytes())?;
-                    Ok(defaults.to_owned())
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    std::fs::read_to_string(path)
-                }
-                Err(error) => Err(error),
-            }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_or_read_preference(path, defaults)
         }
         result => result,
+    }
+}
+
+fn load_shortcut_preferences(
+    current: &std::path::Path,
+    candidates: &[std::path::PathBuf],
+    defaults: &str,
+) -> io::Result<String> {
+    match std::fs::read_to_string(current) {
+        Ok(saved) if saved.trim().is_empty() => {
+            save_preferences(current, defaults)?;
+            Ok(defaults.to_owned())
+        }
+        Ok(saved) => Ok(saved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match read_preference_candidates(candidates)? {
+                Some((_, saved)) if !saved.trim().is_empty() => Ok(saved),
+                Some(_) | None => create_or_read_preference(current, defaults),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn normalize_execution_layout(legacy: &str) -> String {
+    // The old imported writer always marked both demo-only tabs closed.
+    legacy
+        .replace("\r\n", "\n")
+        .replace("|answer,system\n", "|\n")
+        .replace(",answer,system\n", "\n")
+}
+
+#[cfg(test)]
+fn restore_workspace(app: &mut App, path: &std::path::Path) {
+    let legacy = path.with_file_name("execution-layout.conf");
+    restore_workspace_from(app, path, &[path.to_path_buf(), legacy]);
+}
+
+fn restore_workspace_from(
+    app: &mut App,
+    path: &std::path::Path,
+    candidates: &[std::path::PathBuf],
+) {
+    let saved = match read_preference_candidates(candidates) {
+        Ok(saved) => saved,
+        Err(error) => {
+            eprintln!("gevh: cannot read layout preferences: {error}");
+            return;
+        }
+    };
+    match saved {
+        Some((source, text)) if source == path => {
+            if text.trim().is_empty() {
+                let defaults = app.layout_preferences();
+                if let Err(error) = save_preferences(path, &defaults) {
+                    eprintln!(
+                        "gevh: cannot save layout preferences {}: {error}",
+                        path.display()
+                    );
+                }
+                app.restore_layout(&defaults);
+            } else {
+                app.restore_layout(&text);
+            }
+        }
+        Some((source, text)) => {
+            let is_execution =
+                source.file_name().and_then(|name| name.to_str()) == Some("execution-layout.conf");
+            if is_execution {
+                // Prefer the shared workspace. Never overwrite or remove the old imported file.
+                let normalized = normalize_execution_layout(&text);
+                app.restore_layout(&normalized);
+                let seeded = app.layout_preferences();
+                match create_or_read_preference(path, &seeded) {
+                    Ok(saved) => {
+                        app.restore_layout(&saved);
+                    }
+                    Err(error) => eprintln!(
+                        "gevh: cannot save layout preferences {}: {error}",
+                        path.display()
+                    ),
+                }
+            } else if text.trim().is_empty() {
+                let defaults = app.layout_preferences();
+                match create_or_read_preference(path, &defaults) {
+                    Ok(saved) => {
+                        app.restore_layout(&saved);
+                    }
+                    Err(error) => eprintln!(
+                        "gevh: cannot save layout preferences {}: {error}",
+                        path.display()
+                    ),
+                }
+            } else {
+                app.restore_layout(&text);
+            }
+        }
+        None => {
+            let defaults = app.layout_preferences();
+            match create_or_read_preference(path, &defaults) {
+                Ok(saved) => {
+                    app.restore_layout(&saved);
+                }
+                Err(error) => eprintln!(
+                    "gevh: cannot save layout preferences {}: {error}",
+                    path.display()
+                ),
+            }
+        }
     }
 }
 
@@ -311,6 +432,180 @@ fn first_launch_creates_the_shortcut_file_and_later_launches_preserve_it() -> io
     );
     std::fs::remove_file(path)?;
     std::fs::remove_dir(directory)
+}
+
+#[cfg(test)]
+mod preference_fallback_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_base(label: &str) -> PathBuf {
+        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gevh-preference-fallback-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn appearance_prefers_new_location_and_preserves_existing_settings() -> io::Result<()> {
+        let base = temp_base("appearance");
+        let new_dir = base.join("home").join(".gev").join("gevh");
+        let legacy_dir = base.join("appdata").join("gevh");
+        let gev_pro_dir = base.join("appdata").join("gev-pro");
+        std::fs::create_dir_all(&new_dir)?;
+        std::fs::create_dir_all(&legacy_dir)?;
+        std::fs::create_dir_all(&gev_pro_dir)?;
+        let new_path = new_dir.join("appearance.conf");
+        let legacy_path = legacy_dir.join("appearance.conf");
+        let gev_pro_path = gev_pro_dir.join("appearance.conf");
+
+        let mut legacy_app = App::new();
+        legacy_app.show_top_bar = false;
+        legacy_app.show_timeline = false;
+        legacy_app.show_shortcut_hints = false;
+        legacy_app.monitor_gev = false;
+        legacy_app.monitor_codex = false;
+        let legacy_settings = legacy_app.appearance_preferences();
+        std::fs::write(&legacy_path, &legacy_settings)?;
+        let candidates = vec![new_path.clone(), legacy_path.clone(), gev_pro_path.clone()];
+        let (source, loaded) = read_preference_candidates(&candidates)?.unwrap();
+        assert_eq!(source, legacy_path);
+        assert_eq!(loaded, legacy_settings);
+        assert!(
+            !new_path.exists(),
+            "reading a legacy file must not create or overwrite the new one"
+        );
+        let mut restored = App::new();
+        restored.restore_appearance(&loaded);
+        assert_eq!(restored.appearance_preferences(), legacy_settings);
+
+        // gev-pro remains the last fallback when the older gevh directory is absent.
+        std::fs::remove_file(&legacy_path)?;
+        std::fs::write(&gev_pro_path, &legacy_settings)?;
+        let (source, loaded) = read_preference_candidates(&candidates)?.unwrap();
+        assert_eq!(source, gev_pro_path);
+        assert_eq!(loaded, legacy_settings);
+
+        // A new-location file always wins; later saves only touch the new location.
+        let mut new_app = App::new();
+        new_app.show_top_bar = true;
+        new_app.show_timeline = true;
+        new_app.show_bottom_bar = false;
+        new_app.monitor_gev = true;
+        let new_settings = new_app.appearance_preferences();
+        save_preferences(&new_path, &new_settings)?;
+        let (source, loaded) = read_preference_candidates(&candidates)?.unwrap();
+        assert_eq!(source, new_path);
+        assert_eq!(loaded, new_settings);
+        assert_eq!(std::fs::read_to_string(&gev_pro_path)?, legacy_settings);
+        std::fs::write(&legacy_path, &legacy_settings)?;
+        let (source, loaded) = read_preference_candidates(&candidates)?.unwrap();
+        assert_eq!(
+            source, new_path,
+            "legacy must never overwrite the new location"
+        );
+        assert_eq!(loaded, new_settings);
+        let _ = std::fs::remove_dir_all(base);
+        Ok(())
+    }
+
+    #[test]
+    fn shortcut_fallback_reads_legacy_and_later_saves_use_new_location() -> io::Result<()> {
+        let base = temp_base("shortcuts");
+        let new_path = base.join("home/.gev/gevh/shortcuts.conf");
+        let legacy_path = base.join("appdata/gevh/shortcuts.conf");
+        std::fs::create_dir_all(legacy_path.parent().unwrap())?;
+        let defaults = App::new().shortcuts.preferences();
+        let legacy = defaults.replace("Ctrl+c = Ctrl+c\n", "Ctrl+c = F6\n");
+        assert_ne!(legacy, defaults);
+        std::fs::write(&legacy_path, &legacy)?;
+        let candidates = vec![new_path.clone(), legacy_path.clone()];
+        let loaded = load_shortcut_preferences(&new_path, &candidates, &defaults)?;
+        assert_eq!(loaded, legacy);
+        assert!(!new_path.exists());
+        let mut app = App::new();
+        app.shortcuts.restore_preferences(&loaded);
+        assert!(app.shortcuts.preferences().contains("Ctrl+c = F6\n"));
+
+        save_preferences(&new_path, &defaults)?;
+        assert_eq!(std::fs::read_to_string(&legacy_path)?, legacy);
+        let loaded = load_shortcut_preferences(&new_path, &candidates, &defaults)?;
+        assert_eq!(
+            loaded, defaults,
+            "the new location is preferred on later launches"
+        );
+        assert_eq!(std::fs::read_to_string(&legacy_path)?, legacy);
+        let _ = std::fs::remove_dir_all(base);
+        Ok(())
+    }
+
+    #[test]
+    fn layout_fallback_preserves_settings_and_does_not_overwrite_new_or_legacy() -> io::Result<()> {
+        let base = temp_base("layout");
+        let new_path = base.join("home/.gev/gevh/layout.conf");
+        let legacy_dir = base.join("appdata/gevh");
+        let legacy_path = legacy_dir.join("layout.conf");
+        let execution_path = legacy_dir.join("execution-layout.conf");
+        std::fs::create_dir_all(&legacy_dir)?;
+        let mut legacy_app = App::new();
+        legacy_app.open_prompt_workspace();
+        legacy_app.split_focused_layout(gevh::Dir::Horizontal, 0.5);
+        let legacy_layout = legacy_app.layout_preferences();
+        std::fs::write(&legacy_path, &legacy_layout)?;
+        let candidates = vec![
+            new_path.clone(),
+            legacy_path.clone(),
+            execution_path.clone(),
+        ];
+        let mut restored = App::new();
+        restore_workspace_from(&mut restored, &new_path, &candidates);
+        assert_eq!(restored.layout_preferences(), legacy_layout);
+        assert!(!new_path.exists());
+
+        let mut new_app = App::new();
+        new_app.split_focused_layout(gevh::Dir::Vertical, 0.4);
+        let new_layout = new_app.layout_preferences();
+        save_preferences(&new_path, &new_layout)?;
+        let mut preferred = App::new();
+        restore_workspace_from(&mut preferred, &new_path, &candidates);
+        assert_eq!(preferred.layout_preferences(), new_layout);
+        assert_eq!(std::fs::read_to_string(&legacy_path)?, legacy_layout);
+
+        // Simulating a legacy layout next to a new file cannot overwrite the new file.
+        std::fs::write(&legacy_path, &legacy_layout)?;
+        let mut preferred = App::new();
+        restore_workspace_from(&mut preferred, &new_path, &candidates);
+        assert_eq!(preferred.layout_preferences(), new_layout);
+        assert_eq!(std::fs::read_to_string(&new_path)?, new_layout);
+        let _ = std::fs::remove_dir_all(base);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_paths_and_unwritable_destinations_are_explicit() -> io::Result<()> {
+        let base = temp_base("destinations");
+        let explicit = base.join("custom").join("appearance.conf");
+        save_preferences(&explicit, "theme=Ocean\n")?;
+        assert_eq!(std::fs::read_to_string(&explicit)?, "theme=Ocean\n");
+
+        let blocker = base.join("not-a-directory");
+        std::fs::write(&blocker, b"blocker")?;
+        let blocked = blocker.join("appearance.conf");
+        assert!(save_preferences(&blocked, "theme=Ocean\n").is_err());
+        let directory_instead_of_file = base.join("directory-as-file");
+        std::fs::create_dir(&directory_instead_of_file)?;
+        assert!(read_preference_candidates(&[directory_instead_of_file]).is_err());
+        assert!(!Path::new(&base.join("home")).exists());
+        let _ = std::fs::remove_dir_all(base);
+        Ok(())
+    }
 }
 
 // Limit time away from redraw, playback and PTY updates during sustained input.
@@ -408,6 +703,27 @@ fn watch_codex_flag_overrides_saved_preference_without_rewriting_it() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn save_preferences_reported(
+    path: &std::path::Path,
+    settings: &str,
+    last_error: &mut Option<String>,
+) -> bool {
+    match save_preferences(path, settings) {
+        Ok(()) => {
+            *last_error = None;
+            true
+        }
+        Err(error) => {
+            let message = format!("gevh: cannot save preferences {}: {error}", path.display());
+            if last_error.as_deref() != Some(message.as_str()) {
+                eprintln!("{message}");
+                *last_error = Some(message);
+            }
+            false
+        }
+    }
+}
+
 fn run<B: ratatui::backend::Backend + io::Write>(
     terminal: &mut Terminal<B>,
     app: &mut App,
@@ -431,6 +747,7 @@ where
     let mut pending = None;
     let mut saved_appearance = preferences.map(|_| app.appearance_preferences());
     let mut saved_layout = layout_preferences.map(|_| app.layout_preferences());
+    let mut last_save_error: Option<String> = None;
     while !app.quit {
         let now = Instant::now();
         if now >= next_refresh {
@@ -518,7 +835,7 @@ where
                     if let Some((path, before)) = shortcuts_before {
                         let after = app.shortcuts.preferences();
                         if before != after {
-                            let _ = save_preferences(path, &after);
+                            save_preferences_reported(path, &after, &mut last_save_error);
                         }
                     }
                     dirty = true;
@@ -553,7 +870,9 @@ where
                 (check_layout, preferences, &mut saved_appearance)
             {
                 let current = app.appearance_preferences();
-                if current != *saved && save_preferences(path, &current).is_ok() {
+                if current != *saved
+                    && save_preferences_reported(path, &current, &mut last_save_error)
+                {
                     *saved = current;
                 }
             }
@@ -561,7 +880,9 @@ where
                 (check_layout, layout_preferences, &mut saved_layout)
             {
                 let current = app.layout_preferences();
-                if current != *saved && save_preferences(path, &current).is_ok() {
+                if current != *saved
+                    && save_preferences_reported(path, &current, &mut last_save_error)
+                {
                     *saved = current;
                 }
             }

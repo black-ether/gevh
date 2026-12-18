@@ -2,6 +2,7 @@
 
 mod answer;
 mod app;
+mod app_data;
 mod appearance;
 mod bsp;
 mod context;
@@ -17,6 +18,9 @@ mod shortcuts;
 mod ui;
 
 pub use app::{codex_sessions_dir, pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage, TabId};
+pub use app_data::{
+    application_data_paths, preference_candidates, ApplicationDataPaths, PreferenceKind,
+};
 pub use appearance::{preferences_path, save_preferences};
 pub use bsp::Dir;
 pub use data::seed_workspace;
