@@ -288,10 +288,26 @@ fn execution_detail_copy_respects_metadata_expansion_and_consumes_once() {
     app.set_kind_in(detail, pane::Kind::Detail);
     frame(&mut app, &mut terminal);
     let view = app.view_id(wall, None).unwrap();
-    app.win.views.get_mut(view).sel = Some(42);
+    let standalone = (0..app.slots(app.win.views.get(view)))
+        .find(|&slot| {
+            matches!(
+                &app.slot_id(view, slot).id,
+                DetailId::Imported(id)
+                    if app.snapshot().unwrap().resolve(id).is_some_and(|a| {
+                        matches!(
+                            a.kind,
+                            crate::session::Kind::Tool
+                                | crate::session::Kind::Command
+                                | crate::session::Kind::FileChange
+                        )
+                    })
+            )
+        })
+        .expect("a standalone brick");
+    app.win.views.get_mut(view).sel = Some(standalone);
     frame(&mut app, &mut terminal);
 
-    let target = app.slot_id(view, 42);
+    let target = app.slot_id(view, standalone);
     let DetailId::Imported(activity_id) = target.id else {
         panic!("expected imported activity target");
     };
@@ -311,7 +327,11 @@ fn execution_detail_copy_respects_metadata_expansion_and_consumes_once() {
 
     let collapsed = app.take_markdown_copy().unwrap();
     assert!(collapsed.ends_with(&expected_content));
-    assert!(collapsed.contains("\nDuration · ") || collapsed.contains("\nResponse · "));
+    assert!(
+        collapsed.contains("\nDuration · ")
+            || collapsed.contains("\nResponse · ")
+            || collapsed.contains("\nCall to result · ")
+    );
     assert!(collapsed.contains("\nSession · "));
     assert!(!collapsed.contains("- Activity ID:"));
     assert_eq!(app.feedback.as_deref(), Some("Copied Markdown"));
@@ -460,10 +480,34 @@ fn pinned_detail_copy_resolves_its_own_target_while_follow_tracks_selection() {
         .unwrap();
     app.set_kind_in(detail, pane::Kind::Detail);
     let view = app.view_id(wall, None).unwrap();
-    let (first, second) = {
+    let (first, second, first_slot, second_slot) = {
+        let record = app.ws.default_session();
+        let projection = record.projection();
         let access = app.ws.session_access(app.current_session_id()).unwrap();
-        let activities: Vec<String> = access.activity_ids().map(str::to_owned).collect();
-        (activities[12].clone(), activities[77].clone())
+        let picked: Vec<(String, usize)> = access
+            .activities()
+            .filter(|activity| {
+                matches!(
+                    activity.kind(),
+                    crate::session::Kind::Tool
+                        | crate::session::Kind::Command
+                        | crate::session::Kind::FileChange
+                ) && projection.wall.brick_id(activity.id()) == Some(activity.id())
+            })
+            .take(2)
+            .map(|activity| {
+                (
+                    activity.id().to_owned(),
+                    projection.brick_slot(activity.id()).unwrap(),
+                )
+            })
+            .collect();
+        (
+            picked[0].0.clone(),
+            picked[1].0.clone(),
+            picked[0].1,
+            picked[1].1,
+        )
     };
     let expected_first = app
         .ws
@@ -478,7 +522,7 @@ fn pinned_detail_copy_resolves_its_own_target_while_follow_tracks_selection() {
         .markdown_activity(&second)
         .unwrap();
 
-    app.win.views.get_mut(view).sel = Some(12);
+    app.win.views.get_mut(view).sel = Some(first_slot);
     frame(&mut app, &mut terminal);
     app.detail_view_mut(detail).viewport.metadata = true;
     let copy = app
@@ -502,7 +546,7 @@ fn pinned_detail_copy_resolves_its_own_target_while_follow_tracks_selection() {
         .unwrap()
         .1;
     click(&mut app, pin);
-    app.win.views.get_mut(view).sel = Some(77);
+    app.win.views.get_mut(view).sel = Some(second_slot);
     frame(&mut app, &mut terminal);
     let copy = app
         .hits
@@ -558,7 +602,7 @@ fn detail_copy_is_complete_regardless_of_viewport_scroll_and_metadata_state() {
     let mut app = App::from_session(reader.finish());
     let pane = app.win.layout.focus();
     app.set_kind_in(pane, pane::Kind::Detail);
-    app.view_mut().sel = Some(1);
+    app.view_mut().sel = Some(0);
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     frame(&mut app, &mut terminal);
     assert!(!body_text(&app, &terminal, pane).contains("unique-line-79"));
@@ -570,9 +614,16 @@ fn detail_copy_is_complete_regardless_of_viewport_scroll_and_metadata_state() {
             _ => None,
         })
         .unwrap();
-    let access = app.ws.session_access(app.current_session_id()).unwrap();
-    let expected_content = access.markdown_activity_content(&activity).unwrap();
-    let expected_full = access.markdown_activity(&activity).unwrap();
+    let group = app
+        .ws
+        .default_session()
+        .projection()
+        .group(&activity)
+        .cloned()
+        .expect("grouped inference");
+    let snapshot = app.snapshot().unwrap();
+    let expected_content = crate::session::grouped_content(snapshot, &group).unwrap();
+    let expected_full = crate::session::grouped_activity(snapshot, &group).unwrap();
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
     let collapsed = app.take_markdown_copy().unwrap();
@@ -731,28 +782,30 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
     let view = app.view_id(wall, None).unwrap();
     frame(&mut app, &mut terminal);
     let session = app.current_session_id();
-    let ids: Vec<String> = app
-        .ws
-        .session_access(session)
-        .unwrap()
-        .activity_ids()
-        .map(str::to_owned)
-        .collect();
     let mut collapsed = Vec::new();
-    for activity_id in &ids {
-        let slot = (0..app.slots(app.win.views.get(view)))
-            .find(|&index| {
-                matches!(
-                    app.slot_id(view, index).id,
-                    DetailId::Imported(ref id) if id == activity_id
-                )
-            })
-            .unwrap_or_else(|| panic!("missing slot for {activity_id}"));
+    for slot in 0..app.slots(app.win.views.get(view)) {
+        let DetailId::Imported(activity_id) = app.slot_id(view, slot).id else {
+            panic!("expected imported brick");
+        };
         app.win.views.get_mut(view).sel = Some(slot);
         frame(&mut app, &mut terminal);
         let access = app.ws.session_access(session).unwrap();
-        let expected_content = access.markdown_activity_content(activity_id).unwrap();
-        let expected_full = access.markdown_activity(activity_id).unwrap();
+        let group = app
+            .ws
+            .default_session()
+            .projection()
+            .group(&activity_id)
+            .cloned();
+        let (expected_content, expected_full) = match &group {
+            Some(group) => (
+                crate::session::grouped_content(app.snapshot().unwrap(), group).unwrap(),
+                crate::session::grouped_activity(app.snapshot().unwrap(), group).unwrap(),
+            ),
+            None => (
+                access.markdown_activity_content(&activity_id).unwrap(),
+                access.markdown_activity(&activity_id).unwrap(),
+            ),
+        };
         let copy = app
             .hits
             .detail_copy_buttons
@@ -792,21 +845,16 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
         assert!(expanded.contains("## Evidence"));
         app.detail_view_mut(detail).viewport.metadata = false;
     }
-    let commentary_copied = collapsed
+    let all_collapsed = collapsed
         .iter()
-        .find(|(_, text)| text.ends_with(&format!("{commentary}\n\n")))
         .map(|(_, text)| text.as_str())
-        .expect("commentary copy");
-    assert!(commentary_copied.contains("Progress  done"));
-    assert!(commentary_copied.contains("\nDuration · "));
-    assert!(commentary_copied.contains("\nSession · "));
-    let assistant_copied = collapsed
-        .iter()
-        .find(|(_, text)| text.ends_with(&format!("{assistant_markdown}\n\n")))
-        .map(|(_, text)| text.as_str())
-        .expect("assistant Markdown copy");
-    assert!(assistant_copied.contains("Final answer  done"));
-    assert!(assistant_copied.contains("\nSession · "));
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_collapsed.contains(commentary));
+    assert!(all_collapsed.contains("## Progress"));
+    assert!(all_collapsed.contains("\nSession · "));
+    assert!(all_collapsed.contains(assistant_markdown));
+    assert!(all_collapsed.contains("## Final answer"));
     let command_copied = collapsed
         .iter()
         .find(|(_, text)| text.contains("## Command"))
@@ -825,15 +873,37 @@ fn collapsed_detail_copy_keeps_visible_header_timing_and_session_progress() {
     app.open_prompt_workspace();
     let pane = app.win.layout.focus();
     app.set_kind_in(pane, pane::Kind::Detail);
-    app.view_mut().sel = Some(7);
+    let slot = (0..app.view().slots)
+        .find(|&slot| {
+            matches!(
+                &app.slot_id(app.view().id(), slot).id,
+                DetailId::Imported(id)
+                    if app.snapshot().unwrap().resolve(id).is_some_and(|a| a.round.is_some())
+            )
+        })
+        .expect("a model brick");
+    app.view_mut().sel = Some(slot);
     let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
     frame(&mut app, &mut terminal);
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
     let copied = app.take_markdown_copy().unwrap();
-    assert!(copied.starts_with("#8 Progress  done\n"), "{copied}");
-    assert!(copied.contains("\nDuration · "), "{copied}");
-    assert!(copied.contains("\nSession · 8/169 (5%) · "), "{copied}");
+    assert!(
+        copied.starts_with(&format!("#{} Model inference  ", slot + 1)),
+        "{copied}"
+    );
+    assert!(
+        copied.contains("\nDuration · ") || copied.contains("\nResponse · "),
+        "{copied}"
+    );
+    assert!(
+        copied.contains(&format!(
+            "\nSession · {}/{} (",
+            slot + 1,
+            app.wall_ids().len()
+        )),
+        "{copied}"
+    );
     assert!(copied.contains(" / 00:11:09\n\n"), "{copied}");
     assert!(!copied.contains("- Activity ID:"), "{copied}");
     assert!(!copied.contains("## Evidence"), "{copied}");
@@ -858,10 +928,34 @@ fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
     app.set_kind_in(top, pane::Kind::Detail);
     app.set_kind_in(right, pane::Kind::Detail);
     let view = app.view_id(wall, None).unwrap();
-    let (first, second) = {
+    let (first, second, first_slot, second_slot) = {
+        let record = app.ws.default_session();
+        let projection = record.projection();
         let access = app.ws.session_access(app.current_session_id()).unwrap();
-        let activities: Vec<String> = access.activity_ids().map(str::to_owned).collect();
-        (activities[12].clone(), activities[77].clone())
+        let picked: Vec<(String, usize)> = access
+            .activities()
+            .filter(|activity| {
+                matches!(
+                    activity.kind(),
+                    crate::session::Kind::Tool
+                        | crate::session::Kind::Command
+                        | crate::session::Kind::FileChange
+                ) && projection.wall.brick_id(activity.id()) == Some(activity.id())
+            })
+            .take(2)
+            .map(|activity| {
+                (
+                    activity.id().to_owned(),
+                    projection.brick_slot(activity.id()).unwrap(),
+                )
+            })
+            .collect();
+        (
+            picked[0].0.clone(),
+            picked[1].0.clone(),
+            picked[0].1,
+            picked[1].1,
+        )
     };
     let access = app.ws.session_access(app.current_session_id()).unwrap();
     let first_content = access.markdown_activity_content(&first).unwrap();
@@ -871,7 +965,7 @@ fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
     assert!(first_full.contains("- Activity ID:"));
     assert!(!second_content.contains("- Activity ID:"));
 
-    app.win.views.get_mut(view).sel = Some(12);
+    app.win.views.get_mut(view).sel = Some(first_slot);
     frame(&mut app, &mut terminal);
     app.detail_view_mut(top).viewport.metadata = true;
     let copy = |app: &App, pane: crate::bsp::PaneId| {
@@ -903,7 +997,7 @@ fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
         .expect("pinned Detail control")
         .1;
     click(&mut app, pin);
-    app.win.views.get_mut(view).sel = Some(77);
+    app.win.views.get_mut(view).sel = Some(second_slot);
     frame(&mut app, &mut terminal);
     assert_eq!(
         app.detail_id(top),
@@ -1278,24 +1372,8 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
     app.set_kind_in(detail, pane::Kind::Detail);
     let view = app.view_id(wall, None).unwrap();
     frame(&mut app, &mut terminal);
-    let session = app.current_session_id();
-    let ids: Vec<String> = app
-        .ws
-        .session_access(session)
-        .unwrap()
-        .activity_ids()
-        .map(str::to_owned)
-        .collect();
     let mut copied = Vec::new();
-    for activity_id in &ids {
-        let slot = (0..app.slots(app.win.views.get(view)))
-            .find(|&index| {
-                matches!(
-                    app.slot_id(view, index).id,
-                    DetailId::Imported(ref id) if id == activity_id
-                )
-            })
-            .unwrap_or_else(|| panic!("missing slot for {activity_id}"));
+    for slot in 0..app.slots(app.win.views.get(view)) {
         app.win.views.get_mut(view).sel = Some(slot);
         frame(&mut app, &mut terminal);
         let button = app
@@ -1308,14 +1386,15 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
         click(&mut app, button);
         copied.push(
             app.take_markdown_copy()
-                .unwrap_or_else(|| panic!("no copied Markdown for {activity_id}")),
+                .unwrap_or_else(|| panic!("no copied Markdown for slot {slot}")),
         );
     }
     let all = copied.join("\n----\n");
     for expected in [
         "plain user text\nsecond line",
         assistant_markdown,
-        "## Visible reasoning\n\nVisible reasoning line\n\n",
+        "## Visible reasoning",
+        "Visible reasoning line",
         "## Command\n\n```powershell\nfirst\nsecond\n```",
         "## Output\n\n```text\nline one\nline two\n```",
         "## Input\n\n- `cmd`:\n\n```bash\necho one\necho two\n```",

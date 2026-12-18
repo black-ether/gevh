@@ -1231,7 +1231,7 @@ impl App {
             view.sel.and_then(|slot| {
                 if view.in_context {
                     let id = projection.context.execution_id(snapshot, slot)?;
-                    projection.wall_ids.iter().position(|v| v == id)
+                    projection.brick_slot(id)
                 } else {
                     let previous = view
                         .other_wall
@@ -1277,6 +1277,49 @@ impl App {
                     record.slot_in_wall(&target.id, !was_context)
                 })
         };
+        let prefer_restored = !was_context && restored.is_some() && {
+            let current_slot = self.win.views.get(view_id).sel;
+            let saved = self
+                .win
+                .views
+                .get(view_id)
+                .other_wall
+                .as_ref()
+                .and_then(|state| state.selected.as_ref())
+                .filter(|target| target.session == session);
+            match (current_slot, saved) {
+                (
+                    Some(slot),
+                    Some(DetailTarget {
+                        id: DetailId::Input { round, source },
+                        ..
+                    }),
+                ) => self.ws.get(session).is_some_and(|record| {
+                    let Some(snapshot) = record.snapshot() else {
+                        return false;
+                    };
+                    let context = &record.projection().context;
+                    context
+                        .slot(round, Some(*source))
+                        .and_then(|slot| context.execution_id(snapshot, slot))
+                        .and_then(|id| record.projection().brick_slot(id))
+                        == Some(slot)
+                }),
+                (
+                    Some(slot),
+                    Some(DetailTarget {
+                        id: DetailId::Imported(id),
+                        ..
+                    }),
+                ) => {
+                    self.ws
+                        .get(session)
+                        .and_then(|record| record.projection().brick_slot(id))
+                        == Some(slot)
+                }
+                _ => false,
+            }
+        };
         let saved = SavedWall {
             selected,
             anchor,
@@ -1300,13 +1343,17 @@ impl App {
         view.slots = slots;
         view.flow = Flow::default();
         view.reveal_mapped = mapped.is_some();
-        view.sel = mapped.or_else(|| {
-            if had_previous {
-                restored
-            } else {
-                (slots > 0).then_some(0)
-            }
-        });
+        view.sel = if prefer_restored {
+            restored
+        } else {
+            mapped.or_else(|| {
+                if had_previous {
+                    restored
+                } else {
+                    (slots > 0).then_some(0)
+                }
+            })
+        };
         view.wall_anchor = state.anchor;
         view.scroll = state.scroll;
         view.follow = state.follow;
@@ -2148,6 +2195,8 @@ mod recording_browser_tests;
 mod repository_metadata_tests;
 #[cfg(test)]
 mod retention_tests;
+#[cfg(test)]
+mod round_normalization_tests;
 #[cfg(test)]
 mod session_history_tests;
 #[cfg(test)]

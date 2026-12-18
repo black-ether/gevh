@@ -270,7 +270,20 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
         .execution()
         .find(|a| a.kind == Kind::Assistant)
         .unwrap();
-    assert_eq!(app.live_id(), Some(DetailId::Imported(active.id.clone())));
+    let slot = app
+        .slot_in_wall(
+            &app.current_target(DetailId::Imported(active.id.clone())),
+            false,
+        )
+        .expect("the active activity projects to a brick");
+    assert_eq!(
+        app.live_id(),
+        Some(DetailId::Imported(app.wall_ids()[slot].clone()))
+    );
+}
+
+fn after_progress(screen: &str) -> &str {
+    screen.rsplit("──── Progress ────").next().unwrap_or("")
 }
 
 #[test]
@@ -286,18 +299,20 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     let at = |ms| t + Duration::from_millis(ms);
     app.control_at(Toggle, t);
     app.advance_playback(at(7067));
+    app.set_detail_scroll(pane, u16::MAX);
     let first = frame(&mut app, 120);
     assert!(
-        first.contains("Progress") && !first.contains("example 16"),
+        first.contains("Progress") && !after_progress(&first).contains("example 16"),
         "{first}"
     );
     assert_eq!(app.playback_frame, Some(at(7100)));
     assert!(!app.advance_playback(at(7099)));
     assert!(app.advance_playback(at(7100)));
     app.control_at(Toggle, at(7367));
+    app.set_detail_scroll(pane, u16::MAX);
     let paused = frame(&mut app, 120);
     assert!(
-        paused.contains("exam") && !paused.contains("examp"),
+        after_progress(&paused).contains("exam") && !after_progress(&paused).contains("examp"),
         "{paused}"
     );
     assert_eq!(app.next_wakeup(), None);
@@ -306,13 +321,16 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     app.control_at(Faster, at(9000));
     app.control_at(Toggle, at(9000));
     app.advance_playback(at(9150));
+    app.set_detail_scroll(pane, u16::MAX);
     let partial = frame(&mut app, 120);
     assert!(
-        partial.contains("example") && !partial.contains("example 16"),
+        after_progress(&partial).contains("example")
+            && !after_progress(&partial).contains("example 16"),
         "{partial}"
     );
     app.advance_playback(at(9300));
-    assert!(frame(&mut app, 120).contains("example 16"));
+    app.set_detail_scroll(pane, u16::MAX);
+    assert!(after_progress(&frame(&mut app, 120)).contains("example 16"));
     assert_eq!(app.playback_frame, None);
     app.control_at(Reset, at(9300));
     app.advance_playback(at(9978));
@@ -336,10 +354,11 @@ fn playback_animation_clock_pause_speed_and_accounting() {
 fn session_progress_follows_the_target_not_the_playhead() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
-    app.view_mut().sel = Some(7);
+    app.view_mut().sel = Some(0);
+    let total = app.wall_ids().len();
     let full = frame(&mut app, 120);
     assert!(
-        full.contains("Session · 8/169 (5%) · 00:00:07 / 00:11:09"),
+        full.contains(&format!("Session · 1/{total} (1%) · 00:00:07 / 00:11:09")),
         "{full}"
     );
     let (pane, pin) = app.hits.detail_pin_buttons[0];
@@ -347,26 +366,36 @@ fn session_progress_follows_the_target_not_the_playhead() {
     let t = Instant::now();
     app.control_at(Toggle, t);
     let waiting = frame(&mut app, 120);
-    assert!(waiting.contains("Waiting for pinned item") && !waiting.contains("8/169"));
+    assert!(
+        waiting.contains("Waiting for pinned item") && !waiting.contains(&format!("1/{total}")),
+        "{waiting}"
+    );
     app.advance_playback(t + Duration::from_millis(7367));
     let current = frame(&mut app, 120);
-    assert!(current.contains("Observed · 8/8 (100%) · 00:00:07 / 00:11:09"));
+    assert!(
+        current.contains("Observed · 1/1 (100%) · 00:00:07 / 00:11:09"),
+        "{current}"
+    );
     app.advance_playback(t + Duration::from_secs(18));
     app.view_mut().sel = Some(0);
     let narrow = frame(&mut app, 72);
-    assert_eq!(app.detail_event_index(pane), Some(7));
+    assert_eq!(app.detail_event_index(pane), Some(0));
     assert!(
-        narrow.contains("Observed · 8/") && narrow.contains("00:00:07 / 00:11:09"),
+        narrow.contains("Observed · 1/") && narrow.contains("00:00:07 / 00:11:09"),
         "{narrow}"
     );
-    assert!(!narrow.contains("8/8 ") && !narrow.contains("8/169"));
+    assert!(
+        !narrow.contains("1/1 ") && !narrow.contains(&format!("1/{total}")),
+        "{narrow}"
+    );
     app.advance_playback(t + Duration::from_secs(700));
     while app.playback().unwrap().playing() {
         app.advance_playback(t + Duration::from_secs(700));
     }
-    assert!(frame(&mut app, 120).contains("Session · 8/169 (5%) · 00:00:07 / 00:11:09"));
+    assert!(
+        frame(&mut app, 120).contains(&format!("Session · 1/{total} (1%) · 00:00:07 / 00:11:09"))
+    );
 }
-
 #[test]
 fn session_progress_keeps_round_and_source_positions_distinct() {
     let mut app = load("codex.jsonl");
@@ -380,21 +409,40 @@ fn session_progress_keeps_round_and_source_positions_distinct() {
     click(&mut app, pin);
     app.toggle_wall();
     let pinned = frame(&mut app, 160);
-    let progress = "Session · 22/169 (13%) · 00:00:28 / 00:11:09";
-    assert!(context.contains(progress));
-    assert!(pinned.contains(progress) && pinned.contains("first seen 00:00:11"));
+    let total = app.wall_ids().len();
+    let position = app
+        .slot_in_wall(
+            &app.current_target(DetailId::Imported(app.context().rows[2].id.clone())),
+            false,
+        )
+        .unwrap()
+        + 1;
+    let percent = (100 * position + total / 2) / total;
+    let progress = format!("Session · {position}/{total} ({percent}%) · 00:00:28 / 00:11:09");
+    assert!(context.contains(&progress), "{context}");
+    assert!(
+        pinned.contains(&progress) && pinned.contains("first seen 00:00:11"),
+        "{pinned}"
+    );
     let mut no_clock = load("context-window.jsonl");
     no_clock.open_prompt_workspace();
-    assert!(frame(&mut no_clock, 120).contains("Session · 1/13 (8%) · — / ≈00:00:02"));
+    let total = no_clock.wall_ids().len();
+    assert!(frame(&mut no_clock, 120).contains(&format!(
+        "Session · 1/{total} ({}%) · — / ≈00:00:02",
+        (100 + total / 2) / total
+    )));
     let mut gev = App::load_recording(
         "gev",
         std::path::Path::new("tests/fixtures/gev/need/events.jsonl"),
     )
     .unwrap();
     gev.open_prompt_workspace();
-    assert!(frame(&mut gev, 120).contains("Session · 1/3 (33%) · 1 ms / 13 ms"));
+    let total = gev.wall_ids().len();
+    assert!(frame(&mut gev, 120).contains(&format!(
+        "Session · 1/{total} ({}%) · 1 ms / 13 ms",
+        (100 + total / 2) / total
+    )));
 }
-
 #[test]
 fn rendered_playback_states() {
     let mut app = load("codex.jsonl");
@@ -402,15 +450,25 @@ fn rendered_playback_states() {
     app.win.ascii_playback = false;
     app.win.reveal_rate = 10;
     frame(&mut app, 112);
-    let live = app.hits.live_buttons[0].1;
+    let (pane, live) = app.hits.live_buttons[0];
     click(&mut app, live);
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     app.control_at(Toggle, t);
     app.advance_playback(at(7367));
+    let progress = frame(&mut app, 112);
+    assert!(
+        progress.contains("Observed · 1/1 (100%) · 00:00:07 / 00:11:09"),
+        "{progress}"
+    );
+    app.set_detail_scroll(pane, u16::MAX);
     let playing = frame(&mut app, 112);
-    assert!(playing.contains("Observed · 8/8 (100%) · 00:00:07 / 00:11:09"));
-    assert!(playing.contains("") && playing.contains("exam") && !playing.contains("example 16"));
+    assert!(
+        playing.contains("")
+            && after_progress(&playing).contains("exam")
+            && !after_progress(&playing).contains("example 16"),
+        "{playing}"
+    );
     println!("---playing---\n{playing}");
     app.control_at(Toggle, at(7367));
     app.control_at(Faster, at(7367));
@@ -677,21 +735,21 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         app.open_prompt_workspace();
         app.restore_appearance(&format!("color_profile={profile}"));
         app.win.reveal_rate = 10;
-        app.view_mut().sel = Some(7);
+        app.view_mut().sel = Some(0);
         frame(&mut app, 120);
         let (pane, pin) = app.hits.detail_pin_buttons[0];
         click(&mut app, pin);
         let pinned = app.detail_id(pane);
         app.seek(Duration::from_millis(7367));
         assert_eq!(app.detail_id(pane), pinned);
-        assert_eq!(app.view().sel, Some(7));
+        assert_eq!(app.view().sel, Some(0));
+        assert!(frame(&mut app, 120).contains("Observed · 1/1 (100%) · 00:00:07"));
+        app.set_detail_scroll(pane, u16::MAX);
         let message = frame(&mut app, 120);
-        assert!(
-            message.contains("example 16") && message.contains("Observed · 8/8 (100%) · 00:00:07"),
-            "{message}"
-        );
+        assert!(message.contains("example 16"), "{message}");
         assert!(app.context().references.is_empty());
         app.seek(Duration::from_secs(18));
+        app.set_detail_scroll(pane, 0);
         assert!(frame(&mut app, 120).contains("00:00:07 / 00:11:09"));
         assert!(!app.context().references.is_empty());
         app.seek(Duration::ZERO);
@@ -712,11 +770,12 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
             "{partial}"
         );
         app.seek(Duration::from_millis(9233));
+        app.set_detail_scroll(pane, u16::MAX);
         let full = frame(&mut app, 120);
         assert!(full.contains("sample input 17"), "{full}");
         assert_eq!(app.context().references[0].1, 21065);
         app.seek(Duration::MAX);
-        assert_eq!(app.wall_ids().len(), 169);
+        assert_eq!(app.wall_ids().len(), 147);
         assert_eq!(app.context().rows.len(), 42);
     }
 }

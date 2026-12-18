@@ -278,9 +278,24 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
             .unwrap()
     };
     let tool = slot(&app, 3);
-    app.view_mut().sel = Some(slot(&app, 5)); // Same text as line two.
+    let round_two = app
+        .wall_ids()
+        .iter()
+        .position(|id| *id == app.context().rows[1].id)
+        .unwrap();
+    // An absorbed user message map to its inference brick, and the round brick
+    // maps to its Context dot.
+    app.view_mut().sel = Some(round_two);
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(app.context().rows[1].start + 4));
+    assert_eq!(app.view().sel, Some(app.context().rows[1].dot));
+    let input = app.context().rows[1].start + 4;
+    app.view_mut().sel = Some(input);
+    app.toggle_wall();
+    assert_eq!(app.view().sel, Some(round_two));
+    app.toggle_wall();
+    assert_eq!(app.view().sel, Some(input));
+    // A standalone tool maps to the occurrence it owns and remembers the
+    // preferred result across mode switches.
     let result = app.context().rows[2].start + 3;
     app.view_mut().sel = Some(result);
     app.toggle_wall();
@@ -288,17 +303,9 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
     app.toggle_wall();
     assert_eq!(app.view().sel, Some(result));
     app.toggle_wall();
-    app.view_mut().sel = Some(slot(&app, 2));
-    app.toggle_wall();
-    assert_eq!(app.view().sel, Some(app.context().rows[2].start + 1));
-    app.view_mut().sel = Some(app.context().rows[3].start + 1); // Replacement copy.
-    app.toggle_wall();
-    assert_eq!(app.view().sel, Some(slot(&app, 2)));
-    app.view_mut().sel = Some(tool);
-    app.toggle_wall();
-    assert_eq!(app.view().sel, Some(app.context().rows[1].start + 2));
-    app.toggle_wall();
     assert_eq!(app.view().sel, Some(tool));
+    app.toggle_wall();
+    assert_eq!(app.view().sel, Some(result));
 }
 
 #[test]

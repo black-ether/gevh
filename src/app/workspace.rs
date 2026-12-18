@@ -1266,10 +1266,22 @@ pub(crate) struct Projection {
     pub(crate) wall_ids: Vec<String>,
     /// The round group each slot belongs to, for tile colour intervals.
     pub(crate) wall_groups: Vec<usize>,
+    /// Derived inference ownership and activity-to-brick aliases.
+    pub(crate) wall: crate::session::WallProjection,
     /// The Context wall's rows, inputs and references.
     pub(crate) context: Context,
     /// The newest activity of this session, for Live Detail.
     pub(crate) live_id: Option<DetailId>,
+}
+
+impl Projection {
+    pub(crate) fn group(&self, id: &str) -> Option<&crate::session::InferenceGroup> {
+        self.wall.group(id)
+    }
+
+    pub(crate) fn brick_slot(&self, id: &str) -> Option<usize> {
+        self.wall.slot_of(id)
+    }
 }
 
 /// One session. The record is the authoritative owner of everything the session
@@ -1425,7 +1437,7 @@ impl SessionRecord {
             self.projection = Projection::default();
             return false;
         };
-        let order = crate::execution::wall_order(snapshot);
+        let wall = crate::session::wall_projection(snapshot);
         let context = Context::new(snapshot);
         let lengths_changed = self
             .projection
@@ -1437,11 +1449,13 @@ impl SessionRecord {
         // Count preceding boundaries in display order, including those above the viewport.
         // The dot closes its interval. This says nothing about the round's actual inputs.
         let mut group = 0;
-        let (wall_ids, wall_groups) = order
-            .into_iter()
-            .map(|activity| {
-                let slot = (activity.id.clone(), group);
-                group += usize::from(activity.round.is_some());
+        let (wall_ids, wall_groups) = wall
+            .bricks
+            .iter()
+            .map(|id| {
+                let round = snapshot.resolve(id).is_some_and(|a| a.round.is_some());
+                let slot = (id.clone(), group);
+                group += usize::from(round);
                 slot
             })
             .unzip();
@@ -1465,10 +1479,12 @@ impl SessionRecord {
                     activity.round.is_none(),
                 )
             })
-            .map(|activity| DetailId::Imported(activity.id.clone()));
+            .and_then(|activity| wall.brick_id(&activity.id))
+            .map(|id| DetailId::Imported(id.to_owned()));
         self.projection = Projection {
             wall_ids,
             wall_groups,
+            wall,
             context,
             live_id,
         };
@@ -1506,7 +1522,7 @@ impl SessionRecord {
         match id {
             DetailId::Input { round, source } => self.projection.context.slot(round, Some(*source)),
             DetailId::Imported(id) if context => self.projection.context.slot(id, None),
-            DetailId::Imported(id) => self.projection.wall_ids.iter().position(|slot| slot == id),
+            DetailId::Imported(id) => self.projection.brick_slot(id),
             DetailId::Demo(_) => None,
         }
     }

@@ -10,7 +10,8 @@ fn imported_codex_navigation_and_pin() {
         crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
             .unwrap();
     let mut app = App::from_session(session);
-    assert_eq!(app.view().slots, 169);
+    assert_eq!(app.view().slots, app.wall_ids().len());
+    assert_eq!(app.snapshot().unwrap().activities.len(), 169);
     assert_eq!(app.next_wakeup(), None);
     assert!(app.events().is_empty());
     let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
@@ -64,11 +65,17 @@ fn imported_codex_navigation_and_pin() {
         .swap(native, 4);
     app.sync_wall();
     frame(&mut app, &mut terminal);
-    assert_eq!(app.detail_event_index(0), Some(4));
+    let expected_index = app
+        .ws
+        .default_session()
+        .projection()
+        .brick_slot(&id)
+        .expect("the pinned tool still owns a brick");
+    assert_eq!(app.detail_event_index(0), Some(expected_index));
     assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
     assert_eq!(app.installed_snapshot().unwrap().activities[4].id, id);
     key(&mut app, KeyCode::Char('p'));
-    assert_eq!(app.detail_event_index(0), Some(3));
+    assert_eq!(app.detail_event_index(0), app.view().sel);
     assert!(app.hits.file_links.is_empty());
 }
 

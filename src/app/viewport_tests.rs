@@ -20,30 +20,66 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
     let links = std::mem::take(&mut s.activities[1].links);
     let mut app = App::from_session(s);
     app.refresh_layout(app.view().id(), 3);
-    app.view_mut().sel = Some(2);
+    let wall = app.wall_ids().to_vec();
+    assert_eq!(wall.len(), 5, "the detached assistant is standalone");
+    let position = |app: &App, id: &str| {
+        app.wall_ids()
+            .iter()
+            .position(|candidate| candidate == id)
+            .unwrap()
+    };
+    let tool = ids[3].clone();
+    let end = ids[4].clone();
+    let tool_slot = position(&app, &tool);
+    let end_slot = position(&app, &end);
+    app.view_mut().sel = Some(end_slot);
     app.toggle_detail_pin(0);
-    app.view_mut().sel = Some(1);
+    app.view_mut().sel = Some(tool_slot);
     app.view_mut().scroll = 1;
     app.prepare_detail(1).viewport.scroll = 7;
     app.installed_snapshot_mut().unwrap().activities[1].links = links;
     app.sync_wall();
-    assert_eq!(app.view().sel, Some(2));
-    assert_eq!(app.view().scroll, 2);
-    assert_eq!(app.detail_event_index(0), Some(1));
+    let projected = app.wall_ids().to_vec();
+    assert_eq!(
+        projected,
+        vec![ids[0].clone(), ids[2].clone(), tool.clone(), end.clone()],
+        "the detached assistant joins its inference brick on reprojection"
+    );
+    let tool_slot = position(&app, &tool);
+    let end_slot = position(&app, &end);
+    assert_eq!(app.view().sel, Some(tool_slot));
+    assert_eq!(
+        app.slot_id(app.view().id(), tool_slot).id,
+        DetailId::Imported(tool.clone())
+    );
+    assert_eq!(app.view().scroll, 1);
     assert_eq!(
         app.detail_id(0),
-        Some(app.current_target(DetailId::Imported(ids[2].clone())))
+        Some(app.current_target(DetailId::Imported(end.clone())))
     );
     assert_eq!(
         app.detail_id(1),
-        Some(app.current_target(DetailId::Imported(ids[1].clone())))
+        Some(app.current_target(DetailId::Imported(tool.clone())))
+    );
+    assert_eq!(
+        app.slot_in_wall(&app.current_target(DetailId::Imported(end.clone())), false),
+        Some(end_slot)
+    );
+    assert_eq!(
+        app.slot_in_wall(
+            &app.current_target(DetailId::Imported(ids[1].clone())),
+            false
+        ),
+        app.slot_in_wall(
+            &app.current_target(DetailId::Imported(ids[2].clone())),
+            false
+        )
     );
     assert_eq!(app.prepare_detail(1).viewport.scroll, 7);
-    assert_eq!(&app.wall_ids()[3..], &ids[3..]);
     app.refresh_layout(app.view().id(), 6);
-    assert_eq!(app.view().scroll, 1);
+    assert_eq!(app.view().scroll, 0);
     app.refresh_layout(app.view().id(), 3);
-    assert_eq!(app.view().scroll, 2);
+    assert_eq!(app.view().scroll, 1);
     app.toggle_detail_pin(0);
     assert_eq!(app.detail_id(0), app.detail_id(1));
     assert!(app

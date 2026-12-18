@@ -155,9 +155,7 @@ fn detail_copy_summary(
     }
     let position = record
         .projection()
-        .wall_ids
-        .iter()
-        .position(|slot| slot == view.id)
+        .brick_slot(view.id)
         .map_or(0, |index| index + 1);
     let count = record.projection().wall_ids.len();
     lines.extend(detail_copy_progress(
@@ -246,10 +244,10 @@ impl App {
         let record = self.ws.get(target.session)?;
         match &target.id {
             DetailId::Demo(id) => record.events().iter().position(|e| e.id == *id),
-            DetailId::Imported(id) => record.projection().wall_ids.iter().position(|x| x == id),
+            DetailId::Imported(id) => record.projection().brick_slot(id),
             DetailId::Input { round, source } => {
                 record.projection().context.slot(round, Some(*source))?;
-                record.projection().wall_ids.iter().position(|x| x == round)
+                record.projection().brick_slot(round)
             }
         }
     }
@@ -285,7 +283,7 @@ impl App {
         self.detail_source_session()
     }
 
-    pub(super) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailTarget> {
+    pub(crate) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailTarget> {
         let detail = self.detail_view(pane);
         if detail.is_some_and(|v| v.live) {
             let session = self.detail_source_session()?;
@@ -398,8 +396,12 @@ impl App {
             let Some(index) = self.target_event_index(&target) else {
                 return;
             };
-            let Some(id) = record.projection().wall_ids.get(index) else {
-                return;
+            let id = match &target.id {
+                DetailId::Imported(id) if snapshot.resolve(id).is_some() => id.as_str(),
+                _ => match record.projection().wall_ids.get(index) {
+                    Some(id) => id.as_str(),
+                    None => return,
+                },
             };
             let Some(activity) = snapshot.resolve(id) else {
                 return;
@@ -495,8 +497,18 @@ impl App {
                 | Resource::ContextOccurrence { session, .. } => *session,
             })
             .ok_or_else(|| "session unavailable".to_owned())?;
+        let in_context = self.detail_in_context();
         let body = match &resource {
-            Resource::Activity { id, .. } => if include_metadata {
+            Resource::Activity { id, .. } => if let Some(group) = (!in_context)
+                .then(|| record.projection().group(id))
+                .flatten()
+            {
+                if include_metadata {
+                    crate::session::grouped_activity(snapshot, group)
+                } else {
+                    crate::session::grouped_content(snapshot, group)
+                }
+            } else if include_metadata {
                 access.markdown_activity(id)
             } else {
                 access.markdown_activity_content(id)
@@ -523,7 +535,6 @@ impl App {
         if include_metadata {
             return Ok(body);
         }
-        let in_context = self.detail_in_context();
         let summary = match &resource {
             Resource::Activity { id, .. } | Resource::ContextRound { id, .. } => {
                 let view = snapshot
@@ -531,9 +542,7 @@ impl App {
                     .ok_or_else(|| "selected activity unavailable".to_owned())?;
                 let position = record
                     .projection()
-                    .wall_ids
-                    .iter()
-                    .position(|slot| slot == id)
+                    .brick_slot(id)
                     .map_or(0, |index| index + 1);
                 detail_copy_summary(
                     record,

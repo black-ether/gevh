@@ -63,11 +63,18 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
         frame(&mut app, &mut terminal);
         assert!(app.win.views.get(following).follow);
 
+        let mut observed = (early, app.snapshot().unwrap().raw_records.len(), early);
         for at in [10u64, 20, 40, 80] {
             play_to(&mut app, t + Duration::from_secs(at));
             frame(&mut app, &mut terminal);
             let slots = app.wall_ids().len();
-            assert!(slots > early, "{width}: no new data arrived at {at}s");
+            let records = app.snapshot().unwrap().raw_records.len();
+            assert!(
+                records > observed.1 || slots != observed.0 || slots > observed.2,
+                "{width}: no new data arrived at {at}s"
+            );
+            observed = (slots, records, slots);
+            assert!(slots > 0);
             for view in [parked, following, hidden] {
                 assert_eq!(
                     app.win.views.get(view).slots,
@@ -91,9 +98,28 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
                 hidden_before,
                 "{width}: the hidden Session tab lost its inspection state at {at}s"
             );
-            // The parked wall inspects the same activity from the same place.
+            // The parked wall keeps its slot; if a new inference brick absorbs the
+            // selected activity, the target follows that brick.
             assert_eq!(app.win.views.get(parked).sel, parked_before.0);
-            assert_eq!(app.slot_id(parked, subject_slot), subject);
+            let current = app.slot_id(parked, subject_slot);
+            let DetailId::Imported(subject_id) = &subject.id else {
+                panic!("the parked subject is an activity");
+            };
+            let DetailId::Imported(current_id) = &current.id else {
+                panic!("the parked target is an activity");
+            };
+            let projection = app.ws.default_session().projection();
+            if current_id != subject_id {
+                assert_eq!(
+                    projection.brick_slot(subject_id),
+                    Some(parked_before.0.unwrap()),
+                    "{width}: the substitution was unrelated at {at}s"
+                );
+            }
+            assert_eq!(
+                projection.brick_slot(current_id),
+                Some(parked_before.0.unwrap())
+            );
             assert_eq!(
                 (
                     app.win.views.get(parked).scroll,
@@ -254,11 +280,23 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
             Some(wall),
             "{at}s: ingestion moved the Detail source"
         );
-        assert_eq!(app.win.views.get(wall).sel, Some(slot));
-        assert_eq!(app.detail_id(right), Some(subject.clone()));
+        assert_eq!(
+            app.win.views.get(wall).sel,
+            app.slot_in_wall(&subject, false)
+        );
+        let selected_slot = app.win.views.get(wall).sel.unwrap();
+        let selected = app.slot_id(wall, selected_slot);
+        assert_eq!(app.detail_id(right), Some(selected.clone()));
+        if selected != subject {
+            assert_eq!(
+                app.slot_in_wall(&subject, false),
+                Some(selected_slot),
+                "{at}s: detail moved to an unrelated target"
+            );
+        }
         assert_eq!(
             app.detail_view(right).unwrap().viewport.event,
-            Some(subject.clone())
+            Some(selected)
         );
     }
 

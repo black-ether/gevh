@@ -1,0 +1,252 @@
+use super::test_support::*;
+use super::*;
+use pane::Kind as PaneKind;
+use ratatui::{backend::TestBackend, Terminal};
+
+fn greeting_session() -> crate::session::Session {
+    crate::session::import(
+        "codex",
+        std::path::Path::new("tests/fixtures/greeting-codex.jsonl"),
+    )
+    .unwrap()
+}
+
+fn greeting_prefix() -> crate::session::Session {
+    let path = std::path::Path::new("tests/fixtures/greeting-codex.jsonl");
+    let bytes = std::fs::read(path).unwrap();
+    let mut reader = crate::session::Ingestor::new("codex", path).unwrap();
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
+    for line in &lines[..9] {
+        reader.push(line);
+    }
+    reader.finish()
+}
+
+fn split_detail(app: &mut App) -> crate::bsp::PaneId {
+    let wall = app.win.layout.focus();
+    let detail = app
+        .win
+        .layout
+        .split(wall, crate::bsp::Dir::Horizontal, 0.6)
+        .unwrap();
+    app.set_kind_in(detail, PaneKind::Detail);
+    detail
+}
+
+#[test]
+fn final_answer_inference_uses_letter_a_while_other_rounds_keep_the_model_dot() {
+    let mut app = App::from_session(greeting_session());
+    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    frame(&mut app, &mut terminal);
+    let rect = app.hits.blocks[0].1;
+    let x = rect.x + (rect.width - 1) / 2;
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(x, rect.y)].symbol(), "A");
+
+    let session =
+        crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+            .unwrap();
+    let mut app = App::from_session(session);
+    let mut terminal = Terminal::new(TestBackend::new(160, 32)).unwrap();
+    frame(&mut app, &mut terminal);
+    let slot = app
+        .wall_ids()
+        .iter()
+        .position(|id| {
+            app.snapshot()
+                .and_then(|s| s.semantic_activity(id))
+                .is_some_and(|view| {
+                    matches!(
+                        view.content,
+                        crate::session::semantic::Content::Model(ref model)
+                            if !model
+                                .outputs
+                                .iter()
+                                .any(|message| message.role == crate::session::semantic::Role::FinalAnswer)
+                    )
+                })
+        })
+        .expect("a non-answer inference round");
+    let rect = block_for(&app, app.win.layout.focus(), slot);
+    let x = rect.x + (rect.width - 1) / 2;
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(x, rect.y)].symbol(), "●");
+}
+
+#[test]
+fn grouped_detail_collapses_instructions_and_copy_uses_the_same_document() {
+    let mut app = App::from_session(greeting_session());
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(180, 44)).unwrap();
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Base instructions · collapsed"), "{screen}");
+    assert!(
+        screen.contains("Harness configuration · developer · collapsed"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Injected instructions · user · collapsed"),
+        "{screen}"
+    );
+    assert!(screen.contains("User message"), "{screen}");
+    assert!(!screen.contains("Base greeting rules"), "{screen}");
+    assert!(!screen.contains("Activity ID"), "{screen}");
+    assert!(!screen.contains("Raw record"), "{screen}");
+
+    let copy = app
+        .hits
+        .detail_copy_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("Detail Copy control")
+        .1;
+    click(&mut app, copy);
+    let ordinary = app.take_markdown_copy().unwrap();
+    assert!(ordinary.contains("hi"));
+    assert!(ordinary.contains("Hello! What would you like to work on?"));
+    assert!(!ordinary.contains("Base greeting rules"));
+    assert!(!ordinary.contains("Follow fixture rules"));
+    assert!(!ordinary.contains("Activity ID"));
+    assert!(!ordinary.contains("\"role\""));
+    assert!(!ordinary.contains("Raw record"));
+
+    app.prepare_detail(detail).viewport.metadata = true;
+    frame(&mut app, &mut terminal);
+    let copy = app
+        .hits
+        .detail_copy_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("Detail Copy control")
+        .1;
+    click(&mut app, copy);
+    let expanded = app.take_markdown_copy().unwrap();
+    assert!(expanded.contains("Base greeting rules"));
+    assert!(expanded.contains("Follow fixture rules"));
+    assert!(expanded.contains("Membership: Output"));
+    assert!(expanded.contains("- Activity ID:"));
+    assert!(!expanded.contains("\"role\""));
+    assert!(!expanded.contains("Raw record"));
+}
+
+#[test]
+fn live_absorption_keeps_selection_coherent_and_a_pin_on_its_original_resource() {
+    let prefix = greeting_prefix();
+    assert_eq!(prefix.activities.len(), 6);
+    let injected = prefix
+        .activities
+        .iter()
+        .find(|a| a.details.first().is_some_and(|o| o.line == 8))
+        .unwrap()
+        .id
+        .clone();
+    let question = prefix
+        .activities
+        .iter()
+        .find(|a| a.details.first().is_some_and(|o| o.line == 9))
+        .unwrap()
+        .id
+        .clone();
+    let mut app = App::from_session(prefix);
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(140, 26)).unwrap();
+    frame(&mut app, &mut terminal);
+    let wall = app.view_id(0, None).unwrap();
+    assert_eq!(app.wall_ids().len(), 6);
+    let injected_slot = app
+        .wall_ids()
+        .iter()
+        .position(|id| id == &injected)
+        .unwrap();
+    let question_slot = app
+        .wall_ids()
+        .iter()
+        .position(|id| id == &question)
+        .unwrap();
+    app.win.views.get_mut(wall).sel = Some(injected_slot);
+    frame(&mut app, &mut terminal);
+    let pin = app
+        .hits
+        .detail_pin_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("Detail Pin control")
+        .1;
+    click(&mut app, pin);
+    let pinned = app.detail_id(detail).unwrap();
+    assert_eq!(pinned.id, DetailId::Imported(injected.clone()));
+    app.win.views.get_mut(wall).sel = Some(question_slot);
+    frame(&mut app, &mut terminal);
+
+    let full = greeting_session();
+    let model = full
+        .execution()
+        .find(|activity| activity.round.is_some())
+        .unwrap()
+        .id
+        .clone();
+    *app.installed_snapshot_mut().unwrap() = full;
+    app.sync_wall();
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.wall_ids().len(), 1);
+    let view = app.win.views.get(wall);
+    assert_eq!(view.sel, Some(0));
+    assert_eq!(app.slot_id(wall, 0).id, DetailId::Imported(model.clone()));
+    let projection = app.ws.default_session().projection();
+    assert_eq!(projection.brick_slot(&question), Some(0));
+    assert_eq!(projection.brick_slot(&injected), Some(0));
+    // The individually pinned message is still itself, not replaced by the
+    // brick that absorbed it, and its Detail Copy remains that resource.
+    assert_eq!(app.detail_id(detail), Some(pinned.clone()));
+    let pinned_copy = app.detail_copy_markdown(detail).unwrap();
+    assert!(pinned_copy.contains("Follow fixture rules"));
+    assert!(!pinned_copy.contains("Hello! What would you like to work on?"));
+    assert!(!pinned_copy.contains("Raw record"));
+
+    app.toggle_detail_pin(detail);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.detail_id(detail), app.slot_id(wall, 0).into());
+    let followed = app.detail_copy_markdown(detail).unwrap();
+    assert!(followed.contains("Hello! What would you like to work on?"));
+    assert!(followed.contains("hi"));
+    assert!(!followed.contains("Base greeting rules"));
+}
+
+#[test]
+fn per_activity_access_and_full_export_are_unchanged_by_grouping() {
+    let session = greeting_session();
+    let access = session.access();
+    let before = access.markdown_execution();
+    assert!(before.contains("Base greeting rules"));
+    assert!(before.contains("hi"));
+    assert!(before.contains("Hello! What would you like to work on?"));
+    let ids: Vec<_> = session.activities.iter().map(|a| a.id.clone()).collect();
+    let mut app = App::from_session(session);
+    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.wall_ids().len(), 1);
+    let snapshot = app.snapshot().unwrap();
+    assert_eq!(snapshot.access().markdown_execution(), before);
+    for id in ids {
+        assert!(snapshot.access().markdown_activity(&id).is_some());
+        assert!(snapshot.access().markdown_activity_content(&id).is_some());
+    }
+}
+
+#[test]
+fn forward_and_backward_playback_seeking_rebuilds_the_same_projection() {
+    let mut app = recording("codex.jsonl");
+    let full = app.wall_ids().to_vec();
+    assert_eq!(full.len(), 147);
+    app.seek(Duration::from_secs(18));
+    let mid = app.wall_ids().to_vec();
+    assert!(mid.len() < full.len());
+    app.seek(Duration::ZERO);
+    assert!(app.wall_ids().is_empty());
+    app.seek(Duration::from_secs(18));
+    assert_eq!(app.wall_ids(), mid);
+    app.seek(Duration::MAX);
+    assert_eq!(app.wall_ids(), full);
+    assert_eq!(app.context().rows.len(), 42);
+}

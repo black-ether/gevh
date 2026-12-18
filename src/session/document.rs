@@ -4,11 +4,12 @@
 //! the terminal Detail renderer and the Markdown serializer. It never reads
 //! rendered cells, viewport state or raw native records.
 
+use super::group::{GroupMember, InferenceGroup, MemberRelation};
 use super::semantic::{
     self, Command, Content, Data, Generic, Message, Model, Operation, Part, Role, SemanticActivity,
     Tool,
 };
-use super::Session;
+use super::{Evidence, Kind, Occurrence, Session};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,7 @@ pub(crate) enum BlockKind {
 pub(crate) struct Block {
     pub kind: BlockKind,
     pub reveal: Option<RevealSpec>,
+    pub collapsed: bool,
 }
 
 pub(crate) struct Document {
@@ -63,7 +65,29 @@ impl Document {
     }
 
     fn push(&mut self, kind: BlockKind, reveal: Option<RevealSpec>) {
-        self.blocks.push(Block { kind, reveal });
+        self.blocks.push(Block {
+            kind,
+            reveal,
+            collapsed: false,
+        });
+    }
+
+    fn push_section(&mut self, title: &str, collapsed: bool, reveal: Option<RevealSpec>) {
+        self.blocks.push(Block {
+            kind: BlockKind::Section(title.to_owned()),
+            reveal,
+            collapsed,
+        });
+    }
+
+    fn append(&mut self, document: Document) {
+        for block in document.blocks {
+            self.blocks.push(Block {
+                kind: block.kind,
+                reveal: block.reveal,
+                collapsed: false,
+            });
+        }
     }
 }
 
@@ -100,7 +124,7 @@ pub(crate) fn content(session: &Session, view: &SemanticActivity<'_>) -> Documen
 
 impl Document {
     fn section(&mut self, title: &str, reveal: Option<RevealSpec>) {
-        self.push(BlockKind::Section(title.to_owned()), reveal);
+        self.push_section(title, false, reveal);
     }
 
     fn metrics(&mut self, text: String, reveal: Option<RevealSpec>) {
@@ -535,6 +559,418 @@ impl Document {
         let json = serde_json::to_string_pretty(data).unwrap_or_default();
         self.code("json", &json, reveal);
     }
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::BaseInstructions => "base instructions",
+        Role::System => "system",
+        Role::Developer => "developer",
+        Role::User => "user",
+        Role::Commentary => "assistant",
+        Role::FinalAnswer => "assistant",
+        Role::Assistant => "assistant",
+        Role::Other => "other",
+    }
+}
+
+fn message_text(message: &Message<'_>) -> String {
+    message
+        .body
+        .parts
+        .as_ref()
+        .map(|parts| parts.join("\n"))
+        .unwrap_or_default()
+}
+
+fn is_config_text(text: &str) -> bool {
+    let text = text.trim_start();
+    [
+        "<skills_instructions>",
+        "<multi_agent_role>",
+        "<multi_agent_mode>",
+        "<environment_context>",
+        "<configuration",
+    ]
+    .iter()
+    .any(|marker| text.starts_with(marker))
+}
+
+fn is_injected_text(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("# AGENTS.md instructions for")
+        || text.contains("<INSTRUCTIONS>")
+        || [
+            "<skills_instructions>",
+            "<environment_context>",
+            "<user_instructions>",
+        ]
+        .iter()
+        .any(|marker| text.starts_with(marker))
+}
+
+fn input_heading(role: Role, raw_role: &str, text: &str) -> (String, bool) {
+    match role {
+        Role::BaseInstructions => ("Base instructions".into(), true),
+        Role::System => ("System instructions".into(), true),
+        Role::Developer => {
+            if is_config_text(text) {
+                (format!("Harness configuration · {raw_role}"), true)
+            } else {
+                ("Developer instructions".into(), true)
+            }
+        }
+        Role::User => {
+            if is_injected_text(text) {
+                (format!("Injected instructions · {raw_role}"), true)
+            } else {
+                ("User message".into(), false)
+            }
+        }
+        Role::Commentary => ("Progress".into(), false),
+        Role::FinalAnswer => ("Final answer".into(), false),
+        Role::Assistant => ("Assistant response".into(), false),
+        Role::Other => (format!("Message · {raw_role}"), false),
+    }
+}
+
+fn output_heading(role: Role) -> &'static str {
+    match role {
+        Role::Commentary => "Progress",
+        Role::FinalAnswer => "Final answer",
+        _ => "Assistant response",
+    }
+}
+
+fn push_message_block(
+    document: &mut Document,
+    message: &Message<'_>,
+    title: &str,
+    collapsed: bool,
+    evidence: Evidence,
+    line: usize,
+) {
+    document.push_section(title, collapsed, None);
+    document.metrics(format!("Evidence · {evidence:?} · line {line}"), None);
+    let reveal = matches!(
+        message.role,
+        Role::Commentary | Role::FinalAnswer | Role::Assistant
+    )
+    .then_some(RevealSpec {
+        record: message.body.line,
+        unit: RevealUnit::Text,
+    });
+    let mut extra = Document::new();
+    extra.message(message, reveal);
+    document.append(extra);
+}
+
+fn push_member(document: &mut Document, session: &Session, member: &GroupMember) {
+    let Some(activity) = session.resolve(&member.id) else {
+        return;
+    };
+    let Some(view) = session.semantic_activity(&member.id) else {
+        return;
+    };
+    if let Content::Message(message) = &view.content {
+        match member.relation {
+            MemberRelation::Output => push_message_block(
+                document,
+                message,
+                output_heading(message.role),
+                false,
+                member.evidence,
+                member.line,
+            ),
+            MemberRelation::Input => {
+                let raw_role = activity
+                    .details
+                    .last()
+                    .map(|o| o.role.as_str())
+                    .unwrap_or_else(|| role_name(message.role));
+                let (title, collapsed) =
+                    input_heading(message.role, raw_role, &message_text(message));
+                push_message_block(
+                    document,
+                    message,
+                    &title,
+                    collapsed,
+                    member.evidence,
+                    member.line,
+                );
+            }
+        }
+    } else {
+        document.push_section(simple_label(&activity.kind), false, None);
+        document.append(content(session, &view));
+    }
+}
+
+fn simple_label(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Instruction => "Instructions",
+        Kind::User => "User message",
+        Kind::Assistant => "Assistant response",
+        Kind::Model => "Model inference",
+        Kind::Tool => "Tool",
+        Kind::Retrieval => "Retrieval",
+        Kind::Command => "Shell command",
+        Kind::FileChange => "File change",
+        Kind::Compaction => "Context compaction",
+        Kind::Child => "Child activity",
+    }
+}
+
+/// Compose the grouped semantic document for one inference round.
+pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> Document {
+    let model_activity = session.resolve(&group.model);
+    let Some(model_view) = session.semantic_activity(&group.model) else {
+        let mut document = Document::new();
+        document.text("No content recorded", None);
+        return document;
+    };
+    let mut document = Document::new();
+    let Content::Model(model) = &model_view.content else {
+        document.text("No content recorded", None);
+        return document;
+    };
+
+    if let Some(name) = model.name {
+        document.field("Model", name, None);
+    }
+    document.metrics(usage(model.usage.as_ref()), None);
+    if model.missing_outputs {
+        document.metrics("Coverage · response items unavailable".into(), None);
+    }
+    if let Some(activity) = model_activity {
+        for gap in activity.gaps.iter() {
+            document.metrics(format!("Coverage · {}", one_line(gap)), None);
+        }
+        if let Some(round) = &activity.round {
+            for gap in &round.gaps {
+                if gap != "response items unavailable" {
+                    document.metrics(format!("Coverage · {}", one_line(gap)), None);
+                }
+            }
+        }
+    }
+
+    enum InputItem<'a> {
+        Member(&'a GroupMember),
+        ModelInput(usize),
+        Occurrence(&'a Occurrence),
+    }
+
+    let mut inputs: Vec<(usize, InputItem<'_>)> = Vec::new();
+    for member in group
+        .members
+        .iter()
+        .filter(|m| m.relation == MemberRelation::Input)
+    {
+        let line = session
+            .resolve(&member.id)
+            .and_then(|a| a.records.first().map(|r| r.line))
+            .map_or(member.line, |first| first.min(member.line));
+        inputs.push((line, InputItem::Member(member)));
+    }
+
+    for (index, message) in model.inputs.iter().enumerate() {
+        inputs.push((message.body.line, InputItem::ModelInput(index)));
+    }
+
+    if let (Some(activity), Some(round)) = (
+        model_activity,
+        model_activity.and_then(|a| a.round.as_ref()),
+    ) {
+        let direct = |occurrence: &Occurrence| {
+            model.inputs.iter().any(|message| {
+                message.body.line == occurrence.line
+                    && role_name(message.role) == occurrence.role
+                    && message.body.content_id == occurrence.content_id.as_deref()
+            })
+        };
+        for occurrence in &round.inputs {
+            let covered = group
+                .members
+                .iter()
+                .filter(|member| member.relation == MemberRelation::Input)
+                .filter_map(|member| session.resolve(&member.id))
+                .any(|activity| super::group::owns_input(activity, occurrence));
+            if covered || direct(occurrence) {
+                continue;
+            }
+            inputs.push((occurrence.line, InputItem::Occurrence(occurrence)));
+        }
+        let _ = activity;
+    }
+    inputs.sort_by_key(|(line, _)| *line);
+
+    for (_, item) in inputs {
+        match item {
+            InputItem::Member(member) => push_member(&mut document, session, member),
+            InputItem::ModelInput(index) => {
+                let message = &model.inputs[index];
+                let raw_role = role_name(message.role);
+                let (title, collapsed) = if matches!(
+                    message.role,
+                    Role::Assistant | Role::Commentary | Role::FinalAnswer
+                ) {
+                    (format!("Retained input · {raw_role}"), true)
+                } else {
+                    input_heading(message.role, raw_role, &message_text(message))
+                };
+                push_message_block(
+                    &mut document,
+                    message,
+                    &title,
+                    collapsed,
+                    message.body.evidence,
+                    message.body.line,
+                );
+            }
+            InputItem::Occurrence(occurrence) => {
+                if occurrence.content_id.is_none() {
+                    let title = match occurrence.role.as_str() {
+                        "developer" | "additional_tools" | "configuration_update" | "system" => {
+                            "Harness configuration".to_owned()
+                        }
+                        role => format!("Unavailable input · {role}"),
+                    };
+                    document.push_section(&title, true, None);
+                    document.metrics(
+                        format!(
+                            "{} · {:?} · line {} · Content unavailable",
+                            occurrence.role, occurrence.evidence, occurrence.line
+                        ),
+                        None,
+                    );
+                } else if let Some(activity) = model_activity {
+                    let view = session.semantic_input(activity, occurrence);
+                    if let Content::Message(message) = &view.content {
+                        let raw_role = occurrence.role.as_str();
+                        let (title, collapsed) = if matches!(
+                            message.role,
+                            Role::Assistant | Role::Commentary | Role::FinalAnswer
+                        ) {
+                            (format!("Retained input · {raw_role}"), true)
+                        } else {
+                            input_heading(message.role, raw_role, &message_text(message))
+                        };
+                        push_message_block(
+                            &mut document,
+                            message,
+                            &title,
+                            collapsed,
+                            occurrence.evidence,
+                            occurrence.line,
+                        );
+                    } else {
+                        document.push_section(&format!("Input · {}", occurrence.role), true, None);
+                        document.metrics(
+                            format!(
+                                "{} · {:?} · line {}",
+                                occurrence.role, occurrence.evidence, occurrence.line
+                            ),
+                            None,
+                        );
+                        document.append(content(session, &view));
+                    }
+                }
+            }
+        }
+    }
+
+    for reasoning in &model.reasoning {
+        document.push_section("Visible reasoning", false, None);
+        document.metrics(
+            format!(
+                "Evidence · {:?} · line {}",
+                reasoning.evidence, reasoning.line
+            ),
+            None,
+        );
+        let reveal = Some(RevealSpec {
+            record: reasoning.line,
+            unit: RevealUnit::Text,
+        });
+        if let Some(parts) = &reasoning.parts {
+            if parts.iter().all(|part| part.is_empty()) {
+                document.text("(empty)", reveal);
+            } else {
+                for part in parts {
+                    if !part.is_empty() {
+                        document.text(part, reveal);
+                    }
+                }
+            }
+        } else {
+            document.text("Reasoning text unavailable from the source", None);
+        }
+    }
+
+    for member in group
+        .members
+        .iter()
+        .filter(|m| m.relation == MemberRelation::Output)
+    {
+        push_member(&mut document, session, member);
+    }
+
+    for message in &model.outputs {
+        let absorbed = group
+            .members
+            .iter()
+            .filter(|m| m.relation == MemberRelation::Output)
+            .filter_map(|m| session.resolve(&m.id))
+            .filter_map(|a| a.details.last())
+            .any(|occurrence| {
+                occurrence.line == message.body.line
+                    && (message.body.content_id.is_none()
+                        || occurrence.content_id.as_deref() == message.body.content_id)
+            });
+        if absorbed {
+            continue;
+        }
+        push_message_block(
+            &mut document,
+            message,
+            output_heading(message.role),
+            false,
+            message.body.evidence,
+            message.body.line,
+        );
+    }
+
+    if !group.related.is_empty() {
+        let all_tools = group.related.iter().all(|r| r.kind == Kind::Tool);
+        document.section(
+            if all_tools {
+                "Tool calls"
+            } else {
+                "Related activities"
+            },
+            None,
+        );
+        for related in &group.related {
+            let label = match related.kind {
+                Kind::Tool => "Tool call",
+                Kind::Retrieval => "Retrieval",
+                _ => "Related activity",
+            };
+            document.field(
+                label,
+                &format!(
+                    "{} · {:?} · #{}",
+                    related.label,
+                    related.status,
+                    related.slot + 1
+                ),
+                None,
+            );
+        }
+    }
+
+    document
 }
 
 fn command_key(key: &str) -> bool {

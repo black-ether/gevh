@@ -1494,6 +1494,7 @@ fn draw_execution_tile(
         Status::Failed | Status::Cancelled | Status::Incomplete => {
             app.status_glyph(view.size, status, 0).into()
         }
+        _ if kind == crate::data::Kind::Answer && app.glyphs == Glyphs::Text => "A".into(),
         _ => app.kind_glyph(view.size, kind, kind.glyph()),
     };
     let width = (glyph.width() as u16).min(rect.width);
@@ -2512,11 +2513,21 @@ fn draw_detail_tab(
     };
     let input = app.detail_input(pane);
     let detail_record = detail_session.and_then(|session| app.ws.get(session));
+    let target_activity = app.detail_id(pane).and_then(|target| match target.id {
+        crate::app::DetailId::Imported(id) => Some(id),
+        _ => None,
+    });
     let imported = detail_record.and_then(|record| {
         let s = record.snapshot()?;
         let view = match input {
             Some(i) => s.semantic_input(i.model, i.item),
-            None => s.semantic_activity(record.projection().wall_ids.get(index)?)?,
+            None => {
+                let id = target_activity
+                    .as_deref()
+                    .filter(|id| s.resolve(id).is_some())
+                    .or_else(|| record.projection().wall_ids.get(index).map(String::as_str))?;
+                s.semantic_activity(id)?
+            }
         };
         Some((s, view))
     });
@@ -2738,18 +2749,33 @@ fn draw_detail_tab(
         let mut pending = false;
         let mut progress_row = 0;
         let playback_for_detail = detail_record.and_then(|record| record.playback());
+        let group = detail_record.and_then(|record| record.projection().group(view.id));
         let mut lines = if let Some(i) = input {
             crate::execution::input_detail(s, i, &view, &palette, expanded, playback_for_detail)
         } else if expanded {
-            crate::execution::metadata(s, s.resolve(view.id).unwrap())
+            let activity = s.resolve(view.id).unwrap();
+            match group {
+                Some(group) => crate::execution::grouped_metadata(s, activity, group),
+                None => crate::execution::metadata(s, activity),
+            }
         } else {
-            let (mut lines, unfinished) = crate::execution::playback_detail(
-                s,
-                &view,
-                &palette,
-                playback_for_detail,
-                app.win.reveal_rate,
-            );
+            let (mut lines, unfinished) = match group {
+                Some(group) => crate::execution::grouped_playback_detail(
+                    s,
+                    &view,
+                    group,
+                    &palette,
+                    playback_for_detail,
+                    app.win.reveal_rate,
+                ),
+                None => crate::execution::playback_detail(
+                    s,
+                    &view,
+                    &palette,
+                    playback_for_detail,
+                    app.win.reveal_rate,
+                ),
+            };
             pending = unfinished;
             if in_context {
                 if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
@@ -3676,6 +3702,7 @@ mod tests {
                 .unwrap();
         let mut app = App::from_session(session);
         app.view_mut().sel = None;
+        let expected_wall = app.wall_ids().len();
         let mut render = |width, scroll| {
             app.view_mut().scroll = scroll;
             let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
@@ -3688,9 +3715,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let all = render(108, 0);
-        assert_eq!(all.len(), 169);
-        assert_eq!(all.iter().filter(|(_, c)| c.symbol() == "●").count(), 42);
-        for top in [0, 2, 6, 10] {
+        assert_eq!(all.len(), expected_wall);
+        assert_eq!(all.len(), 147);
+        assert_eq!(all.iter().filter(|(_, c)| c.symbol() == "●").count(), 41);
+        for top in [0, 2, 6, 8] {
             let visible = render(40, top);
             assert_eq!(visible[0].0, top * 12);
             for (i, cell) in visible {
@@ -3759,31 +3787,35 @@ mod tests {
         let mut app = App::from_session(reader.finish());
         app.set_kind(crate::PaneKind::Detail);
         let mut terminal = Terminal::new(TestBackend::new(84, 22)).unwrap();
+        assert_eq!(app.view().slots, 4);
         for (i, title, body) in [
-            (0, "#1 Model inference  Response recorded", "Progress · #2"),
-            (1, "#2 Progress  done", "checking"),
+            (0, "#1 Model inference  Response recorded", "checking"),
+            (
+                1,
+                "#2 Model inference  Response recorded",
+                "response items unavailable",
+            ),
             (
                 2,
-                "#3 Model inference  Response recorded",
+                "#3 Model inference  failed",
                 "response items unavailable",
             ),
-            (
-                3,
-                "#4 Model inference  failed",
-                "response items unavailable",
-            ),
-            (4, "#5 Model inference  done", "response items unavailable"),
+            (3, "#4 Model inference  done", "response items unavailable"),
         ] {
             app.view_mut().sel = Some(i);
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             let screen = terminal.backend().to_string();
             assert!(screen.contains(title) && screen.contains(body), "{screen}");
+            if i == 0 {
+                assert!(screen.contains("Progress"), "{screen}");
+            }
             assert!(!screen.contains(" read") && !screen.contains(" write"));
         }
     }
 
     #[test]
     fn imported_response_timing_keeps_observations_separate_from_item_bounds() {
+        use crate::app::DetailId;
         use crate::session::Ingestor;
         use serde_json::json;
         let mut reader =
@@ -3827,7 +3859,35 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let model = draw(&mut app, 1);
+            let snapshot = app.snapshot().unwrap();
+            let model_slot = (0..app.view().slots)
+                .find(|&slot| {
+                    let target = app.slot_id(app.view().id(), slot);
+                    let id = match &target.id {
+                        DetailId::Imported(id) => id,
+                        _ => return false,
+                    };
+                    snapshot.semantic_activity(id).is_some_and(|view| {
+                        matches!(
+                            view.content,
+                            crate::session::semantic::Content::Model(ref model)
+                                if model.response_timing.is_some()
+                        )
+                    })
+                })
+                .unwrap();
+            let usage_slot = (0..app.view().slots)
+                .find(|&slot| slot != model_slot)
+                .unwrap();
+            let answer_id = snapshot
+                .execution()
+                .find(|a| a.kind == crate::session::Kind::Assistant)
+                .unwrap()
+                .id
+                .clone();
+            app.detail_view_mut(0).pinned = None;
+            app.detail_view_mut(0).viewport.metadata = false;
+            let model = draw(&mut app, model_slot);
             for token in [
                 "Response · ≈31.929 s",
                 "First output observed · ≈1.425 s",
@@ -3839,7 +3899,7 @@ mod tests {
             assert!(!model.contains("400 ms"));
             assert!(!model.contains("Duration · Unavailable") && !model.contains("accounting"));
             app.detail_view_mut(0).viewport.metadata = true;
-            let meta = draw(&mut app, 1);
+            let meta = draw(&mut app, model_slot);
             assert!(meta.contains("Duration · Unavailable"));
             assert!(meta.contains("Observed · 01:00:01.525 – 01:00:32.029 UTC"));
             assert!(meta.contains("Sampled through history sequence 1"));
@@ -3848,21 +3908,25 @@ mod tests {
                 meta.contains("Accounting · line 4")
                     && meta.contains("First projected output · line 3")
             );
-            let answer = draw(&mut app, 2);
+            app.detail_view_mut(0).viewport.metadata = false;
+            app.detail_view_mut(0).pinned = Some(app.current_target(DetailId::Imported(answer_id)));
+            let answer = draw(&mut app, model_slot);
             assert!(answer.contains("Duration · 400 ms"));
             assert!(!answer.contains("From timestamps"));
             assert!(!answer.contains("Response interval"));
             app.detail_view_mut(0).viewport.metadata = true;
-            let bounds = draw(&mut app, 2);
+            let bounds = draw(&mut app, model_slot);
             assert!(
                 bounds.contains("Started 2026-01-01 01:00:01.100 UTC")
                     && bounds.contains("Completed 2026-01-01 01:00:01.500 UTC")
             );
-            let only_usage = draw(&mut app, 3);
+            app.detail_view_mut(0).pinned = None;
+            app.detail_view_mut(0).viewport.metadata = false;
+            let only_usage = draw(&mut app, usage_slot);
             assert!(only_usage.contains("Duration · Unavailable"));
             assert!(!only_usage.contains("no sampled history"));
             app.detail_view_mut(0).viewport.metadata = true;
-            assert!(draw(&mut app, 3).contains("Unavailable · no sampled history"));
+            assert!(draw(&mut app, usage_slot).contains("Unavailable · no sampled history"));
             assert!(!only_usage.contains('≈'));
         }
     }
@@ -4008,7 +4072,10 @@ mod tests {
             assert!(!row.contains("Ollama") && !row.contains("p1"));
             if width >= 40 {
                 assert_eq!(app.hits.bottom_buttons.len(), 3);
-                assert!(row.contains("1/169"), "{row}");
+                assert!(
+                    row.contains(&format!("1/{}", app.wall_ids().len())),
+                    "{row}"
+                );
             }
             if width >= 60 {
                 for name in ["Provider", "Model", "Profile"] {

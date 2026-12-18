@@ -1,0 +1,860 @@
+//! Derived Execution-wall ownership for inference rounds.
+//!
+//! Grouping is a read-only presentation projection over the shared session
+//! model. It never mutates activities, rounds, occurrences or relationships.
+
+use super::semantic::{self, Status};
+use super::{Activity, Evidence, Kind, Link, Occurrence, Session};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// How an absorbed activity belongs to its inference brick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemberRelation {
+    Input,
+    Output,
+}
+
+/// One activity absorbed into an inference brick.
+#[derive(Clone, Debug)]
+pub(crate) struct GroupMember {
+    pub id: String,
+    pub relation: MemberRelation,
+    pub evidence: Evidence,
+    pub line: usize,
+}
+
+/// A directly linked activity that remains a standalone brick.
+#[derive(Clone, Debug)]
+pub(crate) struct RelatedActivity {
+    pub id: String,
+    pub kind: Kind,
+    pub label: String,
+    pub status: Status,
+    pub slot: usize,
+}
+
+/// One model round's grouped presentation.
+#[derive(Clone, Debug)]
+pub(crate) struct InferenceGroup {
+    pub model: String,
+    pub members: Vec<GroupMember>,
+    pub related: Vec<RelatedActivity>,
+}
+
+/// Derived Execution-wall projection. `slots` resolves every original activity
+/// identity to its owning brick slot, including absorbed activities.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WallProjection {
+    pub bricks: Vec<String>,
+    pub groups: BTreeMap<String, InferenceGroup>,
+    pub slots: BTreeMap<String, usize>,
+}
+
+impl WallProjection {
+    pub(crate) fn group(&self, id: &str) -> Option<&InferenceGroup> {
+        self.groups.get(id)
+    }
+
+    pub(crate) fn slot_of(&self, id: &str) -> Option<usize> {
+        self.slots.get(id).copied()
+    }
+
+    pub(crate) fn brick_id(&self, id: &str) -> Option<&str> {
+        let slot = self.slot_of(id)?;
+        self.bricks.get(slot).map(String::as_str)
+    }
+}
+
+/// Shared occurrence matching, including folded base instructions. Only sampled
+/// native history has a cross-round identity.
+pub(crate) fn owns_input(a: &Activity, item: &Occurrence) -> bool {
+    // A command's parent link does not make the command the owner of a tool result.
+    item.reference.is_some()
+        && matches!(
+            a.kind,
+            Kind::Instruction | Kind::User | Kind::Assistant | Kind::Tool
+        )
+        && (a.details.iter().any(|o| {
+            o.line == item.line && o.role == item.role && o.reference == item.reference
+        })
+            // Codex can fold a repeated developer message into base instructions.
+            || (a.kind == Kind::Instruction
+                && a.records.iter().any(|r| r.line == item.line && r.event == "message")))
+}
+
+fn output_owner(session: &Session, activity: &Activity) -> Option<(String, Evidence, usize)> {
+    if activity.kind != Kind::Assistant {
+        return None;
+    }
+    let parents: BTreeSet<&str> = activity
+        .links
+        .iter()
+        .filter_map(|link| match link {
+            Link::Parent { parent, .. }
+                if session.resolve(parent).is_some_and(|a| a.round.is_some()) =>
+            {
+                Some(parent.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if parents.len() != 1 {
+        return None;
+    }
+    let parent = parents.into_iter().next()?.to_owned();
+    let evidence = activity
+        .links
+        .iter()
+        .find_map(|link| match link {
+            Link::Parent {
+                parent: id,
+                evidence,
+            } if id == &parent => Some(*evidence),
+            _ => None,
+        })
+        .unwrap_or(Evidence::Unavailable);
+    let line = activity
+        .details
+        .last()
+        .map(|o| o.line)
+        .or_else(|| activity.first_observation())
+        .unwrap_or_default();
+    Some((parent, evidence, line))
+}
+
+pub(crate) fn wall_projection(session: &Session) -> WallProjection {
+    let order = session.execution_order();
+    // activity id -> (owning model id, relation, membership evidence, line)
+    let mut owners: BTreeMap<String, (String, MemberRelation, Evidence, usize)> = BTreeMap::new();
+
+    // Producing relationships take precedence. A previous response sampled as a
+    // later input stays owned by the inference that produced it.
+    for activity in &order {
+        if let Some((model, evidence, line)) = output_owner(session, activity) {
+            owners.insert(
+                activity.id.clone(),
+                (model, MemberRelation::Output, evidence, line),
+            );
+        }
+    }
+
+    // Instructions and user messages belong to the earliest reliably matching
+    // inference input occurrence. Unmatched or ambiguous ones remain standalone.
+    let candidates: Vec<&Activity> = order
+        .iter()
+        .copied()
+        .filter(|a| matches!(a.kind, Kind::Instruction | Kind::User))
+        .collect();
+    let mut ambiguous: BTreeSet<String> = BTreeSet::new();
+    for model in order.iter().filter(|a| a.round.is_some()) {
+        let round = model.round.as_ref().expect("model round");
+        for occurrence in &round.inputs {
+            let mut matches = candidates.iter().copied().filter(|activity| {
+                !owners.contains_key(&activity.id)
+                    && !ambiguous.contains(&activity.id)
+                    && owns_input(activity, occurrence)
+            });
+            let Some(activity) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_some() {
+                // Two independent activities claim the same recorded input.
+                // Neither may be folded into the brick without guessing.
+                for candidate in candidates
+                    .iter()
+                    .copied()
+                    .filter(|a| !owners.contains_key(&a.id) && owns_input(a, occurrence))
+                {
+                    ambiguous.insert(candidate.id.clone());
+                }
+                continue;
+            }
+            if ambiguous.contains(&activity.id) {
+                continue;
+            }
+            owners.insert(
+                activity.id.clone(),
+                (
+                    model.id.clone(),
+                    MemberRelation::Input,
+                    occurrence.evidence,
+                    occurrence.line,
+                ),
+            );
+        }
+    }
+
+    let mut bricks = Vec::new();
+    for activity in &order {
+        if let Some((owner, ..)) = owners.get(&activity.id) {
+            if owner != &activity.id {
+                continue;
+            }
+        }
+        bricks.push(activity.id.clone());
+    }
+
+    let mut slots = BTreeMap::new();
+    for (slot, brick) in bricks.iter().enumerate() {
+        slots.insert(brick.clone(), slot);
+        for (activity_id, (owner, ..)) in &owners {
+            if owner == brick && activity_id != brick {
+                slots.insert(activity_id.clone(), slot);
+            }
+        }
+    }
+
+    let mut groups = BTreeMap::new();
+    for brick in bricks.iter() {
+        let Some(model) = session.resolve(brick) else {
+            continue;
+        };
+        if model.round.is_none() {
+            continue;
+        }
+        let mut members = Vec::new();
+        for activity in &order {
+            if activity.id == model.id {
+                continue;
+            }
+            let Some((owner, relation, evidence, line)) = owners.get(&activity.id) else {
+                continue;
+            };
+            if owner != &model.id {
+                continue;
+            }
+            members.push(GroupMember {
+                id: activity.id.clone(),
+                relation: *relation,
+                evidence: *evidence,
+                line: *line,
+            });
+        }
+        let related = order
+            .iter()
+            .filter_map(|activity| {
+                if activity.id == model.id
+                    || owners
+                        .get(&activity.id)
+                        .is_some_and(|(owner, ..)| owner == &model.id)
+                {
+                    return None;
+                }
+                let linked = activity.links.iter().any(|link| match link {
+                    Link::Parent { parent, .. } | Link::RequestedBy(parent) => parent == &model.id,
+                    _ => false,
+                });
+                if !linked {
+                    return None;
+                }
+                let view = session.semantic_activity(&activity.id)?;
+                Some(RelatedActivity {
+                    id: activity.id.clone(),
+                    kind: activity.kind.clone(),
+                    label: view.label.to_owned(),
+                    status: semantic::status(activity),
+                    slot: *slots.get(&activity.id)?,
+                })
+            })
+            .collect();
+        groups.insert(
+            model.id.clone(),
+            InferenceGroup {
+                model: model.id.clone(),
+                members,
+                related,
+            },
+        );
+    }
+
+    WallProjection {
+        bricks,
+        groups,
+        slots,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::document::{self, BlockKind};
+    use crate::session::{grouped_activity, grouped_content, import, Ingestor, Observation};
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    fn load(adapter: &str, file: &str) -> Session {
+        import(adapter, &Path::new("tests/fixtures").join(file)).unwrap()
+    }
+
+    fn codex_rows(rows: &[Value]) -> Session {
+        let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        let mut bytes = String::new();
+        for row in rows {
+            bytes.push_str(&row.to_string());
+            bytes.push('\n');
+        }
+        reader.push(bytes.as_bytes());
+        reader.finish()
+    }
+
+    fn all_brick_and_member_ids(wall: &WallProjection) -> BTreeSet<&str> {
+        let mut ids: BTreeSet<&str> = wall.bricks.iter().map(String::as_str).collect();
+        for group in wall.groups.values() {
+            for member in &group.members {
+                ids.insert(&member.id);
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn greeting_fixtures_collapse_to_one_brick_without_mutating_activities() {
+        let codex = load("codex", "greeting-codex.jsonl");
+        assert_eq!(codex.activities.len(), 8, "underlying Codex activities");
+        assert_eq!(
+            codex
+                .activities
+                .iter()
+                .filter(|a| a.kind == Kind::Instruction)
+                .count(),
+            4,
+            "the folded base instruction stays one activity"
+        );
+        let before = serde_json::to_value(&codex).unwrap();
+        let wall = wall_projection(&codex);
+        assert_eq!(serde_json::to_value(&codex).unwrap(), before);
+        assert_eq!(wall.bricks.len(), 1);
+        assert_eq!(wall.groups.len(), 1);
+        let model = &wall.bricks[0];
+        assert_eq!(codex.resolve(model).unwrap().kind, Kind::Model);
+        let group = wall.group(model).unwrap();
+        assert_eq!(group.members.len(), 7);
+        assert_eq!(
+            group
+                .members
+                .iter()
+                .filter(|m| m.relation == MemberRelation::Input)
+                .count(),
+            6
+        );
+        assert_eq!(
+            group
+                .members
+                .iter()
+                .filter(|m| m.relation == MemberRelation::Output)
+                .count(),
+            1
+        );
+        assert!(group
+            .members
+            .iter()
+            .all(|member| wall.slot_of(&member.id) == Some(0)));
+
+        // Grouped detail collapses instruction/config sections and expands the
+        // question and final answer. Ordinary Copy uses the same document.
+        let doc = document::inference(&codex, group);
+        let headings: Vec<(&str, bool)> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Section(title) => Some((title.as_str(), block.collapsed)),
+                _ => None,
+            })
+            .collect();
+        assert!(headings.contains(&("Base instructions", true)));
+        assert!(headings
+            .iter()
+            .any(|(title, collapsed)| title.starts_with("Harness configuration") && *collapsed));
+        assert!(headings.contains(&("Injected instructions · user", true)));
+        assert!(headings.contains(&("User message", false)));
+        assert!(headings.contains(&("Final answer", false)));
+
+        let ordinary = grouped_content(&codex, group).unwrap();
+        assert!(ordinary.contains("Hello! What would you like to work on?"));
+        assert!(ordinary.contains("hi"));
+        assert!(ordinary.contains("## User message"));
+        assert!(ordinary.contains("## Final answer"));
+        assert!(!ordinary.contains("Base greeting rules"));
+        assert!(!ordinary.contains("Use fixture skills"));
+        assert!(!ordinary.contains("Follow fixture rules"));
+        assert!(!ordinary.contains("\"role\""));
+        assert!(!ordinary.contains("Raw record"));
+
+        let full = grouped_activity(&codex, group).unwrap();
+        assert!(full.contains("Base greeting rules"));
+        assert!(full.contains("Use fixture skills"));
+        assert!(full.contains("Follow fixture rules"));
+        assert!(full.contains("Membership: Output"));
+        assert!(full.contains("Membership: Input"));
+        assert!(full.contains("- Activity ID:"));
+        assert!(full.contains("Content unavailable"));
+        assert!(!full.contains("Raw record"));
+
+        let gev = load("gev", "gev/direct/events.jsonl");
+        assert_eq!(gev.activities.len(), 1);
+        let wall = wall_projection(&gev);
+        assert_eq!(wall.bricks.len(), 1);
+        assert_eq!(wall.groups.len(), 1);
+        assert_eq!(wall.bricks[0], gev.activities[0].id);
+        assert!(wall.group(&wall.bricks[0]).unwrap().members.is_empty());
+    }
+
+    #[test]
+    fn codex_fixture_preserves_every_activity_and_round_projection() {
+        let session = load("codex", "codex.jsonl");
+        let wall = wall_projection(&session);
+        assert_eq!(session.activities.len(), 169);
+        assert_eq!(wall.bricks.len(), 147);
+        assert_eq!(wall.groups.len(), 42);
+        assert_eq!(all_brick_and_member_ids(&wall).len(), 169);
+        for activity in &session.activities {
+            assert!(wall.slot_of(&activity.id).is_some(), "{}", activity.id);
+        }
+        let rounds: Vec<_> = session
+            .execution()
+            .filter(|activity| activity.round.is_some())
+            .collect();
+        assert_eq!(rounds.len(), 42);
+        for model in rounds {
+            assert!(wall.bricks.contains(&model.id));
+            assert_eq!(wall.group(&model.id).unwrap().model, model.id);
+        }
+        // Tools, commands and file changes stay independently addressable.
+        for activity in session.execution() {
+            if matches!(
+                activity.kind,
+                Kind::Tool
+                    | Kind::Command
+                    | Kind::FileChange
+                    | Kind::Retrieval
+                    | Kind::Compaction
+                    | Kind::Child
+            ) {
+                assert!(wall.bricks.contains(&activity.id));
+                assert!(wall
+                    .groups
+                    .values()
+                    .all(|group| group.members.iter().all(|m| m.id != activity.id)));
+            }
+        }
+        let first_model = &rounds_first(&session);
+        let group = wall.group(first_model).unwrap();
+        assert_eq!(group.related.len(), 1);
+        assert_eq!(group.related[0].kind, Kind::Tool);
+        assert!(wall.bricks[group.related[0].slot] == group.related[0].id);
+        assert!(group.related[0].slot < wall.bricks.len());
+
+        // Intermediate commentary is owned by its producing round and appears
+        // as Progress rather than as a separate brick.
+        let commentary = wall
+            .groups
+            .values()
+            .find(|group| {
+                session.semantic_activity(&group.model).is_some_and(|view| {
+                    matches!(
+                        &view.content,
+                        crate::session::semantic::Content::Model(model)
+                            if model.outputs.iter().any(|message| {
+                                message.role == crate::session::semantic::Role::Commentary
+                            })
+                    )
+                })
+            })
+            .expect("a commentary round");
+        let content = grouped_content(&session, commentary).unwrap();
+        assert!(content.contains("## Progress"), "{content}");
+        assert!(content.contains("Evidence · Inferred"), "{content}");
+
+        // A tool-call-only round keeps its brick and references its standalone
+        // tool activity without inventing a final answer.
+        let tool_only = wall
+            .groups
+            .values()
+            .find(|group| {
+                session.semantic_activity(&group.model).is_some_and(|view| {
+                    matches!(
+                        &view.content,
+                        crate::session::semantic::Content::Model(model)
+                            if model.outputs.is_empty()
+                    )
+                }) && !group.related.is_empty()
+            })
+            .expect("a tool-call-only round");
+        let content = grouped_content(&session, tool_only).unwrap();
+        assert!(content.contains("## Tool calls"), "{content}");
+        assert!(!content.contains("## Final answer"), "{content}");
+        assert!(!content.contains("No content recorded"), "{content}");
+    }
+
+    fn rounds_first(session: &Session) -> String {
+        session
+            .execution()
+            .find(|activity| activity.round.is_some())
+            .unwrap()
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn multi_turn_previous_response_keeps_its_producing_owner() {
+        let session = codex_rows(&[
+            json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"question one"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","content":"answer one"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":4,"output_tokens":2}}}),
+            json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"message","role":"user","content":"question two"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","phase":"final_answer","content":"answer two"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"r2","usage":{"input_tokens":7,"output_tokens":3}}}),
+        ]);
+        assert_eq!(session.activities.len(), 6);
+        let wall = wall_projection(&session);
+        assert_eq!(wall.bricks.len(), 2);
+        assert_eq!(wall.groups.len(), 2);
+        let rounds: Vec<_> = session.execution().filter(|a| a.round.is_some()).collect();
+        assert_eq!(rounds.len(), 2);
+        let first_answer = session
+            .execution()
+            .find(|a| a.kind == Kind::Assistant && a.details.first().is_some_and(|o| o.line == 2))
+            .unwrap();
+        assert_eq!(wall.slot_of(&first_answer.id), Some(0));
+        assert_eq!(wall.brick_id(&first_answer.id), Some(rounds[0].id.as_str()));
+        let first = wall.group(&rounds[0].id).unwrap();
+        assert!(first.members.iter().any(
+            |member| member.id == first_answer.id && member.relation == MemberRelation::Output
+        ));
+        let second = wall.group(&rounds[1].id).unwrap();
+        assert!(second
+            .members
+            .iter()
+            .all(|member| member.id != first_answer.id));
+        let doc = document::inference(&session, second);
+        let headings: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Section(title) => Some((title.as_str(), block.collapsed)),
+                _ => None,
+            })
+            .collect();
+        assert!(headings.contains(&("Retained input · assistant", true)));
+        assert!(headings.contains(&("User message", false)));
+        let full = grouped_activity(&session, second).unwrap();
+        assert!(full.contains("answer one"));
+        assert!(full.contains("question one"));
+        assert!(full.contains("question two"));
+        assert!(full.contains("answer two"));
+        // Both new messages are absorbed once, and the retained answer is not a
+        // second member of the second round.
+        assert_eq!(
+            second
+                .members
+                .iter()
+                .filter(|m| m.relation == MemberRelation::Input)
+                .count(),
+            1
+        );
+        assert_eq!(
+            second
+                .members
+                .iter()
+                .filter(|m| m.relation == MemberRelation::Output)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn parallel_tools_remain_individual_bricks_in_order() {
+        let session = codex_rows(&[
+            json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"run both"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"function_call","response_id":"parallel","call_id":"x","name":"alpha","arguments":"{}"}}),
+            json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":1},"payload":{"type":"function_call","response_id":"parallel","call_id":"y","name":"beta","arguments":"{}"}}),
+            json!({"type":"token_usage_record","payload":{"response_id":"parallel","usage":{"input_tokens":3,"output_tokens":4}}}),
+        ]);
+        let wall = wall_projection(&session);
+        let model = session.execution().find(|a| a.kind == Kind::Model).unwrap();
+        assert_eq!(wall.bricks[0], model.id);
+        let group = wall.group(&model.id).unwrap();
+        assert_eq!(
+            group
+                .members
+                .iter()
+                .filter(|m| m.relation == MemberRelation::Input)
+                .count(),
+            1
+        );
+        let mut tools: Vec<_> = session
+            .execution()
+            .filter(|a| a.kind == Kind::Tool)
+            .collect();
+        tools.sort_by_key(|a| a.details[0].line);
+        assert_eq!(tools.len(), 2);
+        for (index, tool) in tools.iter().enumerate() {
+            let slot = wall.slot_of(&tool.id).unwrap();
+            assert_eq!(wall.bricks[slot], tool.id);
+            assert!(slot > 0);
+            assert_eq!(group.related[index].id, tool.id);
+            assert_eq!(group.related[index].slot, slot);
+            assert_eq!(group.related[index].kind, Kind::Tool);
+        }
+        assert_ne!(
+            wall.slot_of(&tools[0].id),
+            wall.slot_of(&tools[1].id),
+            "parallel tools stay independently inspectable"
+        );
+    }
+
+    #[test]
+    fn failed_incomplete_and_unassociated_rounds_do_not_fabricate_membership() {
+        let broken = load("gev", "broken.jsonl");
+        assert_eq!(broken.activities.len(), 3);
+        let wall = wall_projection(&broken);
+        assert_eq!(wall.bricks.len(), 3);
+        assert_eq!(wall.groups.len(), 2);
+        assert!(wall.groups.values().all(|group| group.members.is_empty()));
+        assert!(wall.bricks.contains(
+            &broken
+                .execution()
+                .find(|a| a.kind == Kind::Retrieval)
+                .unwrap()
+                .id
+        ));
+
+        let window = load("codex", "window.jsonl");
+        assert_eq!(window.activities.len(), 8);
+        let wall = wall_projection(&window);
+        assert_eq!(wall.bricks.len(), 7);
+        assert_eq!(wall.groups.len(), 2);
+        assert_eq!(all_brick_and_member_ids(&wall).len(), 8);
+        for kind in [Kind::Compaction, Kind::Child, Kind::Tool] {
+            let ids: Vec<_> = window
+                .execution()
+                .filter(|a| a.kind == kind)
+                .map(|a| &a.id)
+                .collect();
+            assert!(!ids.is_empty());
+            for id in ids {
+                assert!(wall.bricks.contains(id));
+                assert!(wall
+                    .groups
+                    .values()
+                    .all(|group| group.members.iter().all(|m| &m.id != id)));
+            }
+        }
+        let round = window
+            .execution()
+            .find(|activity| activity.round.is_some())
+            .unwrap();
+        let full = grouped_activity(&window, wall.group(&round.id).unwrap()).unwrap();
+        assert!(full.contains("summary"), "{full}");
+
+        // An unassociated user message stays standalone without any model round.
+        let orphan = codex_rows(&[json!({
+            "type":"response_item",
+            "metadata":{"history_sequence":1},
+            "payload":{"type":"message","role":"user","content":"never sampled"}
+        })]);
+        let wall = wall_projection(&orphan);
+        assert_eq!(orphan.activities.len(), 1);
+        assert_eq!(wall.bricks, vec![orphan.activities[0].id.clone()]);
+        assert!(wall.groups.is_empty());
+    }
+
+    #[test]
+    fn failed_cancelled_and_incomplete_rounds_keep_their_bricks_and_members() {
+        let mut session = Session::default();
+        let observation = |line, event: &str, outcome: Option<&str>| {
+            let mut native = BTreeMap::new();
+            if let Some(outcome) = outcome {
+                native.insert("outcome".into(), json!(outcome));
+            }
+            Observation {
+                line,
+                ordinal: None,
+                event: event.into(),
+                observed_at: None,
+                duration_ms: None,
+                native,
+            }
+        };
+        let message = session.item(2, "assistant", json!("partial answer"));
+        let failed = session.activity(
+            Kind::Model,
+            None,
+            "failed".into(),
+            observation(1, "request_end", Some("failed")),
+        );
+        failed.round.as_mut().unwrap().outputs.push(message);
+        let failed_model = failed.id.clone();
+        let answer = Activity {
+            id: "answer".into(),
+            turn: None,
+            kind: Kind::Assistant,
+            records: vec![observation(2, "message", None)],
+            message_completion: None,
+            links: vec![Link::Parent {
+                parent: failed_model.clone(),
+                evidence: Evidence::Recorded,
+            }],
+            details: vec![session.item(2, "assistant", json!("partial answer"))],
+            gaps: vec![],
+            round: None,
+        };
+        let answer_id = answer.id.clone();
+        session.activities.push(answer);
+        let cancelled = session.activity(
+            Kind::Model,
+            None,
+            "cancelled".into(),
+            observation(3, "request_end", Some("cancelled")),
+        );
+        let cancelled_id = cancelled.id.clone();
+        let incomplete = session.activity(
+            Kind::Model,
+            None,
+            "incomplete".into(),
+            observation(4, "request_start", None),
+        );
+        incomplete
+            .round
+            .as_mut()
+            .unwrap()
+            .gaps
+            .push("missing request_end".into());
+        let incomplete_id = incomplete.id.clone();
+        let wall = wall_projection(&session);
+        assert!(wall.bricks.contains(&failed_model));
+        assert!(wall.bricks.contains(&cancelled_id));
+        assert!(wall.bricks.contains(&incomplete_id));
+        let failed_group = wall.group(&failed_model).unwrap();
+        assert!(failed_group
+            .members
+            .iter()
+            .any(|member| { member.id == answer_id && member.relation == MemberRelation::Output }));
+        assert_eq!(
+            semantic::status(session.resolve(&failed_model).unwrap()),
+            Status::Failed
+        );
+        assert_eq!(
+            semantic::status(session.resolve(&cancelled_id).unwrap()),
+            Status::Cancelled
+        );
+        assert_eq!(
+            semantic::status(session.resolve(&incomplete_id).unwrap()),
+            Status::Incomplete
+        );
+        assert!(wall.group(&cancelled_id).unwrap().members.is_empty());
+        assert!(wall.group(&incomplete_id).unwrap().members.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_input_activities_stay_standalone() {
+        let mut session = Session::default();
+        let observation = |line| Observation {
+            line,
+            ordinal: None,
+            event: "message".into(),
+            observed_at: None,
+            duration_ms: None,
+            native: BTreeMap::new(),
+        };
+        let occurrence = session.item(1, "user", json!("duplicate"));
+        let mut occurrence = occurrence;
+        occurrence.reference = Some("history:1".into());
+        for key in ["a", "b"] {
+            session
+                .activity(Kind::User, None, key.into(), observation(1))
+                .details
+                .push(occurrence.clone());
+        }
+        let model = session.activity(Kind::Model, None, "round".into(), observation(2));
+        model.round.as_mut().unwrap().inputs.push(occurrence);
+        let wall = wall_projection(&session);
+        assert_eq!(wall.bricks.len(), 3);
+        assert_eq!(wall.groups.len(), 1);
+        assert!(wall.groups.values().all(|group| group.members.is_empty()));
+    }
+
+    #[test]
+    fn incremental_ingestion_matches_offline_and_absorbs_on_round_arrival() {
+        let path = Path::new("tests/fixtures/greeting-codex.jsonl");
+        let bytes = std::fs::read(path).unwrap();
+        let expected = import("codex", path).unwrap();
+        let expected_wall = wall_projection(&expected);
+        let mut reader = Ingestor::new("codex", path).unwrap();
+        let chunks: Vec<&[u8]> = bytes.chunks(41).collect();
+        for chunk in chunks {
+            reader.push(chunk);
+        }
+        let live = reader.finish();
+        assert_eq!(
+            format!("{:?}", wall_projection(&live)),
+            format!("{expected_wall:?}")
+        );
+
+        let mut prefixes = Ingestor::new("codex", path).unwrap();
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
+        // Lines 1-9 are the six standalone input message activities before the
+        // first assistant output creates the model round.
+        for line in &lines[..9] {
+            prefixes.push(line);
+        }
+        let before = prefixes.snapshot();
+        let before_wall = wall_projection(before);
+        assert_eq!(before_wall.groups.len(), 0);
+        assert_eq!(before_wall.bricks.len(), 6);
+        assert!(before
+            .execution()
+            .all(|activity| activity.kind != Kind::Model));
+
+        prefixes.push(lines[9]);
+        let after_answer = prefixes.snapshot();
+        let after_wall = wall_projection(after_answer);
+        assert_eq!(after_wall.bricks.len(), 1);
+        assert_eq!(after_wall.groups.len(), 1);
+        assert_eq!(all_brick_and_member_ids(&after_wall).len(), 8);
+
+        prefixes.push(lines[10]);
+        let finished = prefixes.finish();
+        assert_eq!(
+            format!("{:?}", wall_projection(&finished)),
+            format!("{expected_wall:?}")
+        );
+    }
+
+    #[test]
+    fn context_projection_is_independent_of_wall_grouping() {
+        let session = load("codex", "codex.jsonl");
+        let before = session.projection(None);
+        let context = crate::context::Context::new(&session);
+        let rounds: Vec<_> = session
+            .activities
+            .iter()
+            .filter(|a| a.round.is_some())
+            .collect();
+        assert_eq!(context.rows.len(), rounds.len());
+        assert_eq!(
+            context.count,
+            rounds
+                .iter()
+                .map(|a| 1 + a.round.as_ref().unwrap().inputs.len())
+                .sum::<usize>()
+        );
+        for (row, round) in context.rows.iter().zip(rounds) {
+            assert_eq!(row.id, round.id);
+        }
+        let _wall = wall_projection(&session);
+        assert_eq!(session.projection(None), before);
+        let after = crate::context::Context::new(&session);
+        assert_eq!(after.rows.len(), context.rows.len());
+        assert_eq!(after.count, context.count);
+        assert!(after.rows.iter().zip(context.rows.iter()).all(|(a, b)| (
+            a.id.as_str(),
+            a.start,
+            a.dot
+        ) == (
+            b.id.as_str(),
+            b.start,
+            b.dot
+        )));
+    }
+}

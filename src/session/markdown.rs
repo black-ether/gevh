@@ -6,7 +6,8 @@
 use super::access::{
     ActivityResource, ContextDirection, ContextOccurrence, Diagnostic, RoundResource, SessionAccess,
 };
-use super::document::{self, BlockKind};
+use super::document::{self, BlockKind, Document};
+use super::group::{InferenceGroup, MemberRelation};
 use super::semantic::{self, Content, ResponseTiming, SemanticActivity};
 use super::{
     Evidence, Link, Occurrence, Session, SessionMetadata, SessionRepository, SessionTitle,
@@ -403,12 +404,11 @@ fn write_activity(
     );
 }
 
-fn write_activity_body(
+fn write_activity_metadata(
     out: &mut String,
     access: &SessionAccess<'_>,
     activity: ActivityResource<'_>,
     view: &SemanticActivity<'_>,
-    level: usize,
     include_session_diagnostics: bool,
 ) {
     push_line(
@@ -522,6 +522,17 @@ fn write_activity_body(
         }
     }
     out.push('\n');
+}
+
+fn write_activity_body(
+    out: &mut String,
+    access: &SessionAccess<'_>,
+    activity: ActivityResource<'_>,
+    view: &SemanticActivity<'_>,
+    level: usize,
+    include_session_diagnostics: bool,
+) {
+    write_activity_metadata(out, access, activity, view, include_session_diagnostics);
 
     let content = write_semantic_content(out, access.session(), view, level + 1);
     if !content {
@@ -734,38 +745,108 @@ fn write_semantic_content(
     level: usize,
 ) -> bool {
     let document = document::content(session, view);
-    for block in document.blocks {
-        match block.kind {
-            BlockKind::Section(title) => heading(out, level, &title),
-            BlockKind::Metrics(text) => push_line(out, &format!("- {}", one_line(&text))),
+    write_document(out, &document, level, true);
+    true
+}
+
+fn write_document(out: &mut String, document: &Document, level: usize, include_collapsed: bool) {
+    let mut collapsed = false;
+    for block in &document.blocks {
+        if let BlockKind::Section(title) = &block.kind {
+            collapsed = block.collapsed;
+            if collapsed && !include_collapsed {
+                continue;
+            }
+            heading(out, level, title);
+            continue;
+        }
+        if collapsed && !include_collapsed {
+            continue;
+        }
+        match &block.kind {
+            BlockKind::Section(_) => unreachable!(),
+            BlockKind::Metrics(text) => push_line(out, &format!("- {}", one_line(text))),
             BlockKind::Field { key, value, code } => {
                 if let Some(language) = code {
-                    push_line(out, &format!("- {}:", inline_code(&key)));
+                    push_line(out, &format!("- {}:", inline_code(key)));
                     out.push('\n');
-                    write_fenced(out, &value, language);
+                    write_fenced(out, value, language);
                 } else if value.contains('\n') {
-                    push_line(out, &format!("- {}:", inline_code(&key)));
+                    push_line(out, &format!("- {}:", inline_code(key)));
                     out.push('\n');
-                    write_text_block(out, &value);
+                    write_text_block(out, value);
                 } else {
-                    push_line(out, &format!("- {}: {}", inline_code(&key), value));
+                    push_line(out, &format!("- {}: {}", inline_code(key), value));
                 }
             }
             BlockKind::Text(text) => {
                 if !text.is_empty() {
-                    write_text_block(out, &text);
+                    write_text_block(out, text);
                 }
             }
             BlockKind::Message { parts, .. } => {
                 let text = parts.join("\n");
                 write_text_block(out, &text);
             }
-            BlockKind::Command { language, script } => write_fenced(out, &script, language),
-            BlockKind::Code { language, text } => write_fenced(out, &text, language),
-            BlockKind::Diff(diff) => write_fenced(out, &diff, "diff"),
+            BlockKind::Command { language, script } => write_fenced(out, script, language),
+            BlockKind::Code { language, text } => write_fenced(out, text, language),
+            BlockKind::Diff(diff) => write_fenced(out, diff, "diff"),
         }
     }
-    true
+}
+
+/// Markdown for the expanded semantic sections of an inference group. Collapsed
+/// instruction and configuration sections stay exclusively available through
+/// the metadata-expanded serialization and the Detail metadata view.
+pub(crate) fn grouped_content(session: &Session, group: &InferenceGroup) -> Option<String> {
+    session.resolve(&group.model)?;
+    let document = document::inference(session, group);
+    let mut out = String::new();
+    write_document(&mut out, &document, 2, false);
+    Some(out)
+}
+
+/// Complete Markdown document for a grouped inference brick.
+pub(crate) fn grouped_activity(session: &Session, group: &InferenceGroup) -> Option<String> {
+    let access = SessionAccess::new(session);
+    let activity = access.activity(&group.model)?;
+    let view = activity.semantic();
+    let mut out = String::new();
+    heading(&mut out, 1, view.label);
+    write_activity_metadata(&mut out, &access, activity, &view, true);
+    heading(&mut out, 2, "Content");
+    let document = document::inference(session, group);
+    write_document(&mut out, &document, 3, true);
+    heading(&mut out, 2, "Evidence");
+    for occurrence in activity.details().iter().chain(
+        activity
+            .round()
+            .into_iter()
+            .flat_map(|round| &round.outputs),
+    ) {
+        write_occurrence_fields(&mut out, occurrence);
+        out.push('\n');
+    }
+    for member in &group.members {
+        push_line(
+            &mut out,
+            &format!(
+                "- Membership: {} · {} · {} · line {}",
+                match member.relation {
+                    MemberRelation::Input => "Input",
+                    MemberRelation::Output => "Output",
+                },
+                inline_code(&member.id),
+                member.evidence.as_str(),
+                member.line
+            ),
+        );
+    }
+    if !group.members.is_empty() {
+        out.push('\n');
+    }
+    write_relationships(&mut out, &access, activity);
+    Some(out)
 }
 
 fn write_round(

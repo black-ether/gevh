@@ -91,11 +91,25 @@ fn two_views_of_one_session_share_its_authoritative_projection() {
 #[test]
 fn matching_activity_ids_in_two_records_never_resolve_across_sessions() {
     let full = codex_session();
-    let shared = full.activities[0].id.clone();
+    let probe = App::from_session(full.clone());
+    let shared = probe
+        .wall_ids()
+        .iter()
+        .find(|id| {
+            full.resolve(id)
+                .is_some_and(|activity| activity.round.is_none())
+        })
+        .cloned()
+        .expect("a standalone projected brick");
     let mut second = full.clone();
     // Same activity identities, different display order: the shared id lands on
-    // a different slot in the second record.
-    let moved = second.activities.remove(0);
+    // a different projected slot in the second record.
+    let moved = second
+        .activities
+        .iter()
+        .position(|activity| activity.id == shared)
+        .map(|index| second.activities.remove(index))
+        .unwrap();
     second.activities.push(moved);
     let mut app = App::from_session(full);
     let first_session = app.current_session_id();

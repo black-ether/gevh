@@ -33,7 +33,13 @@ pub(crate) fn title(view: &SemanticActivity<'_>) -> String {
 pub(crate) fn brick(content: &Content<'_>) -> Option<(Brick, Tone)> {
     Some(match content {
         Content::Message(m) => message_brick(m.role),
-        Content::Model(_) => return None,
+        Content::Model(m) => {
+            return m
+                .outputs
+                .iter()
+                .any(|output| output.role == Role::FinalAnswer)
+                .then_some((Brick::Answer, Tone::Output));
+        }
         Content::Tool(_) => (Brick::Exec, Tone::Medium),
         Content::Shell(_) => (Brick::Shell, Tone::Medium),
         Content::Files(_) => (Brick::WriteFile, Tone::Medium),
@@ -85,10 +91,15 @@ fn parent(link: &Link) -> Option<(&str, Evidence)> {
     }
 }
 
-/// The reducer observes the item before creating its model on the same row.
-/// Only break that tie. A late link never moves an earlier observation.
+/// Execution-wall brick order derived from the current snapshot.
+#[cfg(test)]
 pub(crate) fn wall_order(s: &Session) -> Vec<&Activity> {
-    s.execution_order()
+    let projection = crate::session::wall_projection(s);
+    projection
+        .bricks
+        .iter()
+        .filter_map(|id| s.resolve(id))
+        .collect()
 }
 
 fn text(lines: &mut Vec<String>, value: &str) {
@@ -118,6 +129,16 @@ impl Body<'_> {
         }
         self.lines.push(Line::styled(
             format!("──── {} ────", clean(title)),
+            Style::new().fg(self.palette.accent).bold(),
+        ));
+    }
+
+    fn section_collapsed(&mut self, title: &str) {
+        if !self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+        self.lines.push(Line::styled(
+            format!("──── {} · collapsed ────", clean(title)),
             Style::new().fg(self.palette.accent).bold(),
         ));
     }
@@ -203,14 +224,32 @@ impl Body<'_> {
 
     fn document(&mut self, document: document::Document) {
         let mut index = 0usize;
+        let mut collapsed = false;
         while index < document.blocks.len() {
+            if let document::BlockKind::Section(title) = &document.blocks[index].kind {
+                collapsed = document.blocks[index].collapsed;
+                if collapsed {
+                    self.section_collapsed(title);
+                } else {
+                    self.section(title);
+                }
+                index += 1;
+                continue;
+            }
+            if collapsed {
+                index += 1;
+                continue;
+            }
             let Some(spec) = document.blocks[index].reveal else {
                 self.block(&document.blocks[index].kind);
                 index += 1;
                 continue;
             };
             let start = self.lines.len();
-            while index < document.blocks.len() && document.blocks[index].reveal == Some(spec) {
+            while index < document.blocks.len()
+                && !matches!(document.blocks[index].kind, document::BlockKind::Section(_))
+                && document.blocks[index].reveal == Some(spec)
+            {
                 self.block(&document.blocks[index].kind);
                 index += 1;
             }
@@ -559,6 +598,56 @@ pub(crate) fn playback_detail(
     (body.lines, body.reveal.is_some_and(|r| r.pending))
 }
 
+pub(crate) fn grouped_playback_detail(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    group: &crate::session::InferenceGroup,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+) -> (Vec<Line<'static>>, bool) {
+    let mut body = Body {
+        lines: vec![],
+        palette,
+        reveal: player.map(|player| Reveal {
+            player,
+            rate,
+            pending: false,
+            activity: s.resolve(view.id).expect("activity from current snapshot"),
+        }),
+    };
+    body.document(document::inference(s, group));
+    (body.lines, body.reveal.is_some_and(|r| r.pending))
+}
+
+pub(crate) fn grouped_metadata(
+    s: &Session,
+    a: &Activity,
+    group: &crate::session::InferenceGroup,
+) -> Vec<Line<'static>> {
+    let mut lines = metadata(s, a);
+    for related in &group.related {
+        lines.push(Line::raw(format!(
+            "Related {:?} · {} · #{}",
+            related.kind,
+            related.id,
+            related.slot + 1
+        )));
+    }
+    for member in &group.members {
+        let Some(activity) = s.resolve(&member.id) else {
+            continue;
+        };
+        lines.push(Line::default());
+        lines.push(Line::raw(format!(
+            "Member {:?} · {} · line {}",
+            activity.kind, activity.id, member.line
+        )));
+        lines.extend(metadata(s, activity));
+    }
+    lines
+}
+
 fn playback_clock(time: Option<(Duration, bool)>) -> String {
     let Some((time, adjusted)) = time else {
         return "—".into();
@@ -735,7 +824,7 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
         occurrence_metadata(&mut lines, o);
     }
     let mut related = Some(a);
-    let order = wall_order(s);
+    let order = s.execution_order();
     let reference = |id: &str| {
         order
             .iter()
@@ -1067,7 +1156,10 @@ mod tests {
         }
         let answer = s
             .execution()
-            .find(|a| brick(&view(&s, a).content) == Some((Brick::Answer, Tone::Output)))
+            .find(|a| {
+                a.kind == Kind::Assistant
+                    && brick(&view(&s, a).content) == Some((Brick::Answer, Tone::Output))
+            })
             .unwrap();
         assert_eq!(answer.details[0].evidence, Evidence::Recorded);
         assert!(matches!(

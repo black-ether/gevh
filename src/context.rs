@@ -190,18 +190,7 @@ impl Context {
     }
 }
 
-fn owns_input(a: &Activity, item: &Occurrence) -> bool {
-    // Only sampled native history has a cross-round identity. A command's
-    // parent link does not make the command the owner of a tool result.
-    item.reference.is_some()
-        && matches!(
-            a.kind,
-            Kind::Instruction | Kind::User | Kind::Assistant | Kind::Tool
-        )
-        && (a.details.iter().any(|o| o.line == item.line && o.role == item.role && o.reference == item.reference)
-            // Codex can fold a repeated developer message into base instructions.
-            || (a.kind == Kind::Instruction && a.records.iter().any(|r| r.line == item.line && r.event == "message")))
-}
+use crate::session::owns_input;
 
 impl Row {
     pub fn source(&self, slot: usize) -> Source {
