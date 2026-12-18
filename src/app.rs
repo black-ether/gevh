@@ -236,6 +236,8 @@ pub struct HitRects {
     pub(crate) changes_tiles: Vec<(crate::bsp::PaneId, usize, Rect)>,
     /// (owning pane, step, rect) for the Changes grid +/− header buttons.
     pub(crate) changes_grid_buttons: Vec<(crate::bsp::PaneId, i8, Rect)>,
+    /// (owning pane, rect) for the Changes grid/tree switch button.
+    pub(crate) changes_view_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     /// The open diff popup's rect, for click-outside-to-close and wheel.
     pub(crate) diff_popup: Option<Rect>,
     /// (single-view?, rect) for the diff window's view-mode buttons.

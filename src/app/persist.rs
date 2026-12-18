@@ -577,7 +577,7 @@ impl App {
             None => (Size::default(), Size::default()),
         };
         format!(
-            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\nchanges_grid={}\nchanges_diff_single={}\n",
+            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\nchanges_grid={}\nchanges_diff_single={}\nchanges_tree={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
             self.show_repository_bar, self.theme.label(), self.brick_weight.label(),
             colors.background.label(), colors.input.label(), colors.output.label(),
@@ -585,7 +585,7 @@ impl App {
             execution.label(), context.label(), colors.profile, colors.thresholds.0,
             self.monitor_gev, self.monitor_codex,
             self.record_terminal_input, self.record_terminal_output,
-            self.changes.grid_level, self.changes.diff_single,
+            self.changes.grid_level, self.changes.diff_single, self.changes.tree_mode,
         )
     }
 
@@ -667,6 +667,10 @@ impl App {
                 }
                 "changes_diff_single" => {
                     self.changes.diff_single = value.parse().unwrap_or(self.changes.diff_single);
+                    continue;
+                }
+                "changes_tree" => {
+                    self.changes.tree_mode = value.parse().unwrap_or(self.changes.tree_mode);
                     continue;
                 }
                 "theme" => {

@@ -238,6 +238,7 @@ impl Shortcuts {
             (Local, "Changes grid larger", Char('+'), N),
             (Local, "Changes grid smaller", Char('-'), N),
             (Local, "Toggle diff single view", Char('v'), N),
+            (Local, "Toggle changes tree view", Char('g'), N),
             (Local, "Scroll up a page", PageUp, N),
             (Local, "Scroll down a page", PageDown, N),
             (Local, "Move down / Scroll down", Char('j'), N),

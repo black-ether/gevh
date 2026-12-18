@@ -2958,6 +2958,14 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
         Kind::Changes => {
             hints.push((hint(Enter, none), "Diff"));
             hints.push((
+                hint(Char('g'), none),
+                if app.changes.tree_mode {
+                    "Grid view"
+                } else {
+                    "Tree view"
+                },
+            ));
+            hints.push((
                 format!("{}/{}", hint(Char('+'), none), hint(Char('-'), none)),
                 "Grid size",
             ));
@@ -3483,9 +3491,11 @@ fn draw_changes(
         " {FILE_GLYPH} Changes  ·  {count} modified  ·  {branch}  ·  {}",
         snapshot.root.display()
     );
-    // Grid size controls at the header's right end: grid [−] ●●○○ [+]
+    // Header controls at the right end: [⇄ tree] switch, plus grid size
+    // [−] ●●○○ [+] while the tile grid is showing.
     let level = app.changes.grid_level.min(3);
-    let controls_w = 17u16;
+    let tree_mode = app.changes.tree_mode;
+    let controls_w = if tree_mode { 9u16 } else { 27u16 };
     let header_w = body.width.saturating_sub(controls_w + 1);
     f.buffer_mut().set_stringn(
         body.x,
@@ -3495,7 +3505,23 @@ fn draw_changes(
         Style::new().fg(CHANGES_ORANGE).bg(bg).bold(),
     );
     if body.width > controls_w + 8 {
-        let cx = body.right() - controls_w;
+        let switch_label = if tree_mode {
+            " ⇄ grid "
+        } else {
+            " ⇄ tree "
+        };
+        let switch_rect = Rect::new(body.right() - controls_w, body.y, 8, 1);
+        f.buffer_mut().set_stringn(
+            switch_rect.x,
+            body.y,
+            switch_label,
+            8,
+            Style::new().fg(CHANGES_ORANGE).bg(palette.raised).bold(),
+        );
+        hits.changes_view_buttons.push((pane, switch_rect));
+    }
+    if !tree_mode && body.width > controls_w + 8 {
+        let cx = body.right() - 17;
         let button = |f: &mut Frame, x: u16, label: &str, enabled: bool| {
             f.buffer_mut().set_stringn(
                 x,
@@ -3593,6 +3619,11 @@ fn draw_changes(
                 Style::new().bg(bg),
             );
         }
+        return;
+    }
+
+    if tree_mode {
+        draw_changes_tree(f, app, pane, area, bg, hits);
         return;
     }
 
@@ -3767,6 +3798,317 @@ fn draw_changes(
             Style::new().fg(palette.muted).bg(bg),
         );
     }
+}
+
+/// The dsa `-c` style tree: root/, ├──/╰── branches, dirs first,
+/// single-child chains flattened, files packed in columns with line
+/// counts. Only extensions present among modified files are in the tree;
+/// modified files are green with +/− counts, same-extension neighbours
+/// gray.
+fn draw_changes_tree(
+    f: &mut Frame,
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    area: Rect,
+    bg: Color,
+    hits: &mut HitRects,
+) {
+    use crate::changes::{TreeFile, TreeNode};
+    let palette = app.theme.palette();
+    let green = Color::Rgb(126, 211, 141);
+    let red = Color::Rgb(248, 130, 130);
+    let count_gray = Color::Rgb(110, 116, 130);
+    let guide = Style::new().fg(palette.muted).bg(bg);
+    let selected_path = app.changes.selected.clone();
+
+    // One display line: spans plus clickable modified entries on it
+    // (x offset, width, snapshot index).
+    type TreeLine = (Vec<Span<'static>>, Vec<(u16, u16, usize)>);
+    type EntryFn<'a> = &'a dyn Fn(&TreeFile, &str) -> (Vec<Span<'static>>, u16);
+    let mut lines: Vec<TreeLine> = Vec::new();
+
+    let entry = |file: &TreeFile, display: &str| -> (Vec<Span<'static>>, u16) {
+        let is_selected = selected_path.as_deref() == Some(file.path.as_str());
+        let pop = app
+            .changes
+            .popped
+            .get(&file.path)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(900));
+        let entry_bg = if pop {
+            Color::Rgb(58, 38, 18)
+        } else if is_selected {
+            palette.raised
+        } else {
+            bg
+        };
+        let mut spans = Vec::new();
+        match file.modified {
+            Some(index) => {
+                spans.push(Span::styled(
+                    display.to_owned(),
+                    Style::new().fg(green).bg(entry_bg).bold(),
+                ));
+                if let Some(changed) = app.changes.snapshot.files.get(index) {
+                    if changed.binary {
+                        spans.push(Span::styled(
+                            " binary",
+                            Style::new().fg(count_gray).bg(entry_bg),
+                        ));
+                    } else if let (Some(added), Some(deleted)) =
+                        (changed.additions, changed.deletions)
+                    {
+                        spans.push(Span::styled(
+                            format!(" +{added}"),
+                            Style::new().fg(green).bg(entry_bg),
+                        ));
+                        spans.push(Span::styled(
+                            format!(" −{deleted}"),
+                            Style::new().fg(red).bg(entry_bg),
+                        ));
+                    }
+                }
+            }
+            None => spans.push(Span::styled(
+                display.to_owned(),
+                Style::new().fg(palette.muted).bg(entry_bg),
+            )),
+        }
+        if let Some(count) = file.lines {
+            spans.push(Span::styled(
+                format!(" {count}L"),
+                Style::new().fg(count_gray).bg(entry_bg),
+            ));
+        }
+        let width = spans.iter().map(|span| span.content.width() as u16).sum();
+        (spans, width)
+    };
+
+    fn flatten(node: &TreeNode) -> (String, &TreeNode) {
+        let mut name = node.name.clone();
+        let mut end = node;
+        while end.files.is_empty() && end.dirs.len() == 1 {
+            end = &end.dirs[0];
+            name = format!("{name}/{}", end.name);
+        }
+        (name, end)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect(
+        node: &TreeNode,
+        prefix: &str,
+        avail: u16,
+        entry: EntryFn,
+        guide: Style,
+        dir_style: Style,
+        lines: &mut Vec<TreeLine>,
+    ) {
+        // Children: flattened dirs first, then this node's files as one
+        // column-packed group. A flattened dir holding a single file
+        // renders as that file, dsa style (`src/app.rs`).
+        enum Child<'a> {
+            Dir(String, &'a TreeNode),
+            Files(Vec<(String, &'a TreeFile)>),
+        }
+        let mut children: Vec<Child> = Vec::new();
+        let mut loose: Vec<(String, &TreeFile)> = Vec::new();
+        for dir in &node.dirs {
+            let (name, end) = flatten(dir);
+            if end.dirs.is_empty() && end.files.len() == 1 {
+                let file = &end.files[0];
+                let display = format!(
+                    "{name}/{}",
+                    file.path.rsplit('/').next().unwrap_or(&file.path)
+                );
+                loose.push((display, file));
+            } else {
+                children.push(Child::Dir(name, end));
+            }
+        }
+        loose.extend(
+            node.files
+                .iter()
+                .map(|file| {
+                    (
+                        file.path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&file.path)
+                            .to_owned(),
+                        file,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        if !loose.is_empty() {
+            children.push(Child::Files(loose));
+        }
+        let last = children.len().saturating_sub(1);
+        for (index, child) in children.into_iter().enumerate() {
+            let branch = if index == last {
+                "╰── "
+            } else {
+                "├── "
+            };
+            let cont = if index == last { "    " } else { "│   " };
+            match child {
+                Child::Dir(name, end) => {
+                    lines.push((
+                        vec![
+                            Span::styled(format!("{prefix}{branch}"), guide),
+                            Span::styled(format!("{name}/"), dir_style),
+                        ],
+                        Vec::new(),
+                    ));
+                    collect(
+                        end,
+                        &format!("{prefix}{cont}"),
+                        avail,
+                        entry,
+                        guide,
+                        dir_style,
+                        lines,
+                    );
+                }
+                Child::Files(files) => {
+                    let entries: Vec<(Vec<Span<'static>>, u16, Option<usize>)> = files
+                        .iter()
+                        .map(|(display, file)| {
+                            let (spans, width) = entry(file, display);
+                            (spans, width, file.modified)
+                        })
+                        .collect();
+                    let cell_w = entries
+                        .iter()
+                        .map(|(_, width, _)| *width)
+                        .max()
+                        .unwrap_or(0)
+                        + 2;
+                    let room = avail
+                        .saturating_sub((prefix.width() + 4) as u16)
+                        .max(cell_w);
+                    let cols = usize::from((room / cell_w).max(1));
+                    let rows = entries.len().div_ceil(cols);
+                    for row in 0..rows {
+                        let head = if row == 0 {
+                            format!("{prefix}{branch}")
+                        } else {
+                            format!("{prefix}{cont}")
+                        };
+                        let mut spans = vec![Span::styled(head.clone(), guide)];
+                        let mut clicks = Vec::new();
+                        let mut x = head.width() as u16;
+                        for col in 0..cols {
+                            let at = col * rows + row;
+                            if at >= entries.len() {
+                                break;
+                            }
+                            let (entry_spans, width, modified) = &entries[at];
+                            if let Some(index) = modified {
+                                clicks.push((x, *width, *index));
+                            }
+                            spans.extend(entry_spans.iter().cloned());
+                            let pad = cell_w.saturating_sub(*width);
+                            if col + 1 < cols && at + rows < entries.len() {
+                                spans.push(Span::raw(" ".repeat(usize::from(pad))));
+                            }
+                            x += cell_w;
+                        }
+                        lines.push((spans, clicks));
+                    }
+                }
+            }
+        }
+    }
+
+    let root_name = app
+        .changes
+        .snapshot
+        .root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    lines.push((
+        vec![Span::styled(
+            format!("{root_name}/"),
+            Style::new().fg(CHANGES_ORANGE).bg(bg).bold(),
+        )],
+        Vec::new(),
+    ));
+    let dir_style = Style::new().fg(Color::Rgb(220, 223, 228)).bg(bg).bold();
+    // Clone the tree so the entry closure can borrow the app.
+    let tree = app.changes.tree.clone();
+    collect(&tree, "", area.width, &entry, guide, dir_style, &mut lines);
+
+    let footer = {
+        let exts: Vec<String> = app
+            .changes
+            .tree_extensions
+            .iter()
+            .map(|ext| {
+                if ext.is_empty() {
+                    "(no ext)".to_owned()
+                } else {
+                    format!(".{ext}")
+                }
+            })
+            .collect();
+        format!(
+            "tree · showing {} · {} of {} files · g grid",
+            exts.join(" "),
+            app.changes.tree_shown,
+            app.changes.tree_total
+        )
+    };
+    let view_h = usize::from(area.height.saturating_sub(1)).max(1);
+    // Keep the selected modified file in view.
+    if let Some(selected) = &selected_path {
+        if let Some(at) = lines.iter().position(|(_, clicks)| {
+            clicks.iter().any(|(_, _, index)| {
+                app.changes
+                    .snapshot
+                    .files
+                    .get(*index)
+                    .is_some_and(|file| &file.path == selected)
+            })
+        }) {
+            if at < app.changes.tree_scroll {
+                app.changes.tree_scroll = at;
+            } else if at >= app.changes.tree_scroll + view_h {
+                app.changes.tree_scroll = at + 1 - view_h;
+            }
+        }
+    }
+    app.changes.tree_scroll = app
+        .changes
+        .tree_scroll
+        .min(lines.len().saturating_sub(view_h));
+    let scroll = app.changes.tree_scroll;
+    for (offset, (spans, clicks)) in lines.iter().skip(scroll).take(view_h).enumerate() {
+        let y = area.y + offset as u16;
+        let mut x = area.x;
+        for span in spans {
+            let width = span.content.width() as u16;
+            if x >= area.right() {
+                break;
+            }
+            let room = usize::from(area.right() - x);
+            f.buffer_mut()
+                .set_stringn(x, y, &span.content, room, span.style);
+            x += width;
+        }
+        for (click_x, click_w, index) in clicks {
+            hits.changes_tiles
+                .push((pane, *index, Rect::new(area.x + click_x, y, *click_w, 1)));
+        }
+    }
+    f.buffer_mut().set_stringn(
+        area.x + 1,
+        area.bottom() - 1,
+        trunc(&footer, usize::from(area.width.saturating_sub(2))),
+        usize::from(area.width.saturating_sub(2)),
+        Style::new().fg(palette.muted).bg(bg),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -943,6 +943,16 @@ impl App {
                 }
 
                 let position = (m.column, m.row).into();
+                // The Changes header switch flips grid <-> tree view.
+                if let Some(&(pane, _)) =
+                    self.hits.changes_view_buttons.iter().find(|(pane, rect)| {
+                        rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                    })
+                {
+                    self.win.layout.set_focus(pane);
+                    self.toggle_changes_tree();
+                    return;
+                }
                 // The Changes header +/− buttons step the tile grid size.
                 if let Some(&(pane, step, _)) =
                     self.hits
@@ -1094,8 +1104,15 @@ impl App {
                     }
                     pane::Kind::System => {}
                     pane::Kind::Changes => {
-                        let cols = self.changes.cols.max(1) as isize;
-                        self.move_changes_selection(if rows > 0 { cols } else { -cols });
+                        if self.changes.tree_mode {
+                            self.changes.tree_scroll = self
+                                .changes
+                                .tree_scroll
+                                .saturating_add_signed(rows as isize * 3);
+                        } else {
+                            let cols = self.changes.cols.max(1) as isize;
+                            self.move_changes_selection(if rows > 0 { cols } else { -cols });
+                        }
                     }
                     pane::Kind::Wall | pane::Kind::SessionTab(_) => {
                         if let Some(view) = self.session_view(id) {

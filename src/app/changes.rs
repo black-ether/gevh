@@ -3,7 +3,10 @@
 //! `crate::changes`.
 
 use super::*;
-use crate::changes::{load_diff, snapshot_repo, DiffDocument, RepoSnapshot};
+use crate::changes::{
+    build_tree, count_lines, extension_of, load_diff, repo_files, snapshot_repo, DiffDocument,
+    RepoSnapshot, TreeFile, TreeNode,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -41,6 +44,20 @@ pub(crate) struct ChangesState {
     pub(crate) grid_level: u8,
     /// Diff window shows one unified column instead of side-by-side.
     pub(crate) diff_single: bool,
+    /// Panel shows the dsa-style repo tree instead of the tile grid.
+    pub(crate) tree_mode: bool,
+    /// Filtered tree (modified extensions only), rebuilt on snapshot change
+    /// while tree mode is on.
+    pub(crate) tree: TreeNode,
+    /// Extensions currently shown in the tree, sorted, for the footer.
+    pub(crate) tree_extensions: Vec<String>,
+    /// Files shown in the tree / files in the repo, for the footer.
+    pub(crate) tree_shown: usize,
+    pub(crate) tree_total: usize,
+    /// First visible tree line; adjusted by the draw pass.
+    pub(crate) tree_scroll: usize,
+    /// Line-count cache: path -> (size, mtime, count).
+    line_cache: HashMap<String, (u64, Option<std::time::SystemTime>, Option<u32>)>,
     /// When each path was first seen modified, for the pop highlight.
     pub(crate) popped: HashMap<String, Instant>,
     watch: Option<Watch>,
@@ -59,6 +76,13 @@ impl Default for ChangesState {
             diff: None,
             grid_level: 1,
             diff_single: false,
+            tree_mode: false,
+            tree: TreeNode::default(),
+            tree_extensions: Vec::new(),
+            tree_shown: 0,
+            tree_total: 0,
+            tree_scroll: 0,
+            line_cache: HashMap::new(),
             popped: HashMap::new(),
             watch: None,
             root_sent: None,
@@ -223,7 +247,99 @@ impl App {
                 }
             }
         }
+        if self.changes.tree_mode {
+            self.refresh_changes_tree();
+        }
         true
+    }
+
+    /// Switch the panel between tile grid and dsa-style tree.
+    pub(crate) fn toggle_changes_tree(&mut self) {
+        self.changes.tree_mode = !self.changes.tree_mode;
+        self.changes.tree_scroll = 0;
+        if self.changes.tree_mode {
+            self.refresh_changes_tree();
+        }
+    }
+
+    /// Rebuild the tree: every repo file whose extension appears among the
+    /// modified files, modified ones marked. Other extensions are filtered
+    /// out entirely.
+    pub(crate) fn refresh_changes_tree(&mut self) {
+        let snapshot = &self.changes.snapshot;
+        if snapshot.error.is_some() || snapshot.root.as_os_str().is_empty() {
+            self.changes.tree = TreeNode::default();
+            self.changes.tree_extensions = Vec::new();
+            self.changes.tree_shown = 0;
+            self.changes.tree_total = 0;
+            return;
+        }
+        let root = snapshot.root.clone();
+        let mut extensions: Vec<String> = snapshot
+            .files
+            .iter()
+            .map(|file| extension_of(&file.path))
+            .collect();
+        extensions.sort();
+        extensions.dedup();
+        let modified: HashMap<String, usize> = snapshot
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (file.path.clone(), index))
+            .collect();
+        let modified_paths: Vec<String> = snapshot
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        let mut paths = repo_files(&root);
+        let total = paths.len();
+        // Modified files always appear, even when git no longer lists them
+        // (staged deletions) or the cap cut them off.
+        for path in &modified_paths {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        let mut shown: Vec<TreeFile> = Vec::new();
+        for path in paths {
+            if !extensions.contains(&extension_of(&path)) {
+                continue;
+            }
+            let lines = self.cached_line_count(&root, &path);
+            shown.push(TreeFile {
+                modified: modified.get(path.as_str()).copied(),
+                path,
+                lines,
+            });
+            if shown.len() >= 3000 {
+                break;
+            }
+        }
+        self.changes.tree_shown = shown.len();
+        self.changes.tree_total = total;
+        self.changes.tree_extensions = extensions;
+        self.changes.tree = build_tree(&shown);
+    }
+
+    fn cached_line_count(&mut self, root: &std::path::Path, path: &str) -> Option<u32> {
+        let full = root.join(path);
+        let meta = std::fs::metadata(&full).ok();
+        let key = (
+            meta.as_ref().map_or(0, |meta| meta.len()),
+            meta.and_then(|meta| meta.modified().ok()),
+        );
+        if let Some(&(size, mtime, count)) = self.changes.line_cache.get(path) {
+            if (size, mtime) == key {
+                return count;
+            }
+        }
+        let count = count_lines(&full);
+        self.changes
+            .line_cache
+            .insert(path.to_owned(), (key.0, key.1, count));
+        count
     }
 
     pub(crate) fn selected_changes_index(&self) -> Option<usize> {
@@ -236,6 +352,22 @@ impl App {
     }
 
     pub(crate) fn move_changes_selection(&mut self, delta: isize) {
+        if self.changes.tree_mode {
+            let mut order = Vec::new();
+            self.changes.tree.modified_order(&mut order);
+            if order.is_empty() {
+                return;
+            }
+            let current = self
+                .changes
+                .selected
+                .as_ref()
+                .and_then(|path| order.iter().position(|entry| entry == path))
+                .unwrap_or(0) as isize;
+            let next = (current + delta).clamp(0, order.len() as isize - 1) as usize;
+            self.changes.selected = Some(order[next].clone());
+            return;
+        }
         let files = &self.changes.snapshot.files;
         if files.is_empty() {
             return;
@@ -313,7 +445,15 @@ impl App {
 
     /// Keys while the Changes panel itself is focused.
     pub(crate) fn handle_changes_key(&mut self, key: KeyEvent) -> bool {
-        let cols = self.changes.cols.max(1) as isize;
+        if key.code == KeyCode::Char('g') {
+            self.toggle_changes_tree();
+            return true;
+        }
+        let cols = if self.changes.tree_mode {
+            1
+        } else {
+            self.changes.cols.max(1) as isize
+        };
         match key.code {
             KeyCode::Right | KeyCode::Char('l') => self.move_changes_selection(1),
             KeyCode::Left | KeyCode::Char('h') => self.move_changes_selection(-1),
@@ -566,6 +706,60 @@ mod tests {
         let row = text.lines().find(|l| l.contains("old line")).unwrap();
         assert!(!row.contains("new line"), "single-view row: {row}");
         assert!(text.contains("new line"), "{text}");
+    }
+
+    #[test]
+    fn tree_view_filters_extensions_and_colours_modified_green() {
+        let root = std::env::temp_dir().join(format!("gevh-tree-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("src/app.rs"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("src/ui.rs"), "a\nb\nc\n").unwrap();
+        std::fs::write(root.join("src/style.css"), "x {}\n").unwrap();
+        std::fs::write(root.join("notes.md"), "hi\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(root.join("src/app.rs"), "one\ntwo\nthree\n").unwrap();
+
+        let mut app = App::new();
+        app.apply_changes_snapshot(crate::changes::snapshot_repo(&root));
+        app.set_kind(pane::Kind::Changes);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 20);
+        assert!(app.changes.tree_mode);
+        let buffer = frame(&mut app, 120, 36);
+        let text = frame_text(&buffer);
+        assert!(text.contains("⇄ grid"), "{text}");
+        assert!(text.contains("app.rs +1 −0 3L"), "{text}");
+        assert!(text.contains("ui.rs 3L"), "{text}");
+        assert!(!text.contains("style.css"), "css filtered out: {text}");
+        assert!(!text.contains("notes.md"), "md filtered out: {text}");
+        assert!(text.contains("showing .rs"), "{text}");
+        assert_eq!(app.hits.changes_view_buttons.len(), 1);
+        // Modified entry is green, the same-extension neighbour gray.
+        let green = ratatui::style::Color::Rgb(126, 211, 141);
+        assert!(buffer.content.iter().any(|cell| cell.fg == green));
+        // Mode persists.
+        let prefs = app.appearance_preferences();
+        assert!(prefs.contains("changes_tree=true\n"), "{prefs}");
+        let mut reopened = App::new();
+        reopened.restore_appearance(&prefs);
+        assert!(reopened.changes.tree_mode);
+        assert_eq!(reopened.appearance_preferences(), prefs);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

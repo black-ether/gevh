@@ -246,6 +246,126 @@ pub(crate) fn parse_numstat_z(out: &[u8]) -> HashMap<String, (Option<u32>, Optio
     counts
 }
 
+/// Extension used by the tree view filter, lowercased, without the dot.
+/// Extensionless files and dotfiles map to the empty string.
+pub(crate) fn extension_of(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(at) if at > 0 => name[at + 1..].to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Every file git knows about (tracked plus untracked, ignored excluded),
+/// repo-relative. Capped so a huge repo cannot flood the panel.
+pub(crate) fn repo_files(root: &Path) -> Vec<String> {
+    let Ok(out) = git(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    out.split(|&byte| byte == 0)
+        .filter(|field| !field.is_empty())
+        .take(20_000)
+        .map(|field| String::from_utf8_lossy(field).into_owned())
+        .collect()
+}
+
+/// Count lines the way `dsa --lines` reports them. None for binary or
+/// oversized files, where a count would be meaningless or expensive.
+pub(crate) fn count_lines(path: &Path) -> Option<u32> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_DIFF_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.iter().take(8192).any(|&byte| byte == 0) {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&byte| byte == b'\n').count();
+    Some((newlines + usize::from(!bytes.ends_with(b"\n"))) as u32)
+}
+
+/// One file in the tree view: a modified file (index into the snapshot) or
+/// an unmodified same-extension neighbour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TreeFile {
+    pub(crate) path: String,
+    pub(crate) modified: Option<usize>,
+    pub(crate) lines: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TreeNode {
+    pub(crate) name: String,
+    pub(crate) dirs: Vec<TreeNode>,
+    pub(crate) files: Vec<TreeFile>,
+}
+
+impl TreeNode {
+    fn insert(&mut self, parts: &[&str], file: TreeFile) {
+        if parts.len() == 1 {
+            self.files.push(file);
+            return;
+        }
+        let dir = parts[0];
+        let at = match self.dirs.iter().position(|node| node.name == dir) {
+            Some(at) => at,
+            None => {
+                self.dirs.push(TreeNode {
+                    name: dir.to_owned(),
+                    ..TreeNode::default()
+                });
+                self.dirs.len() - 1
+            }
+        };
+        self.dirs[at].insert(&parts[1..], file);
+    }
+
+    fn sort(&mut self) {
+        self.dirs.sort_by(|a, b| a.name.cmp(&b.name));
+        self.files.sort_by(|a, b| a.path.cmp(&b.path));
+        for dir in &mut self.dirs {
+            dir.sort();
+        }
+    }
+
+    /// Modified paths in display order (dirs first, then files), for
+    /// keyboard selection movement in the tree.
+    pub(crate) fn modified_order(&self, out: &mut Vec<String>) {
+        for dir in &self.dirs {
+            dir.modified_order(out);
+        }
+        for file in &self.files {
+            if file.modified.is_some() {
+                out.push(file.path.clone());
+            }
+        }
+    }
+}
+
+/// Build the display tree from filtered files. Rendering flattens
+/// single-child chains, `dsa -c` style.
+pub(crate) fn build_tree(files: &[TreeFile]) -> TreeNode {
+    let mut root = TreeNode::default();
+    for file in files {
+        let parts: Vec<&str> = file.path.split('/').collect();
+        root.insert(&parts, file.clone());
+    }
+    root.sort();
+    root
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowKind {
     Context,
