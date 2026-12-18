@@ -566,8 +566,32 @@ fn gev_metadata(path: &Path) -> Option<GevMetadata> {
 
 /// Supported gev logging locations without an unrestricted filesystem search:
 /// active shell roots, retained recording roots, `GEV_AI_LOG_DIR`, the
-/// configured `ai.toml` `log_dir`, and gevh's own temporary launch roots.
+/// configured `ai.toml` `log_dir`, standalone and managed recordings under
+/// `<home>/.gev/sessions`, and legacy gevh temporary launch roots.
 pub(crate) fn known_gev_roots(ws: &Workspace) -> Vec<PathBuf> {
+    #[cfg(not(test))]
+    let home = crate::pty::resolve_home(|key| std::env::var_os(key));
+    #[cfg(test)]
+    let home =
+        Some(std::env::temp_dir().join(format!("gevh-test-discovery-home-{}", std::process::id())));
+    let env_log_dir = non_empty_env("GEV_AI_LOG_DIR").map(PathBuf::from);
+    let config_dir = non_empty_env("GEV_CONFIG_DIR").map(PathBuf::from);
+    known_gev_roots_with(
+        ws,
+        home.as_deref(),
+        env_log_dir.as_deref(),
+        config_dir.as_deref(),
+        &std::env::temp_dir(),
+    )
+}
+
+pub(crate) fn known_gev_roots_with(
+    ws: &Workspace,
+    home: Option<&Path>,
+    env_log_dir: Option<&Path>,
+    config_dir_override: Option<&Path>,
+    temp: &Path,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for tab in ws.shells.values() {
         if let Some(root) = &tab.recording_root {
@@ -575,13 +599,25 @@ pub(crate) fn known_gev_roots(ws: &Workspace) -> Vec<PathBuf> {
         }
     }
     roots.extend(ws.recording_roots());
-    if let Some(root) = std::env::var_os("GEV_AI_LOG_DIR").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(root));
+    if let Some(root) = env_log_dir.filter(|path| !path.as_os_str().is_empty()) {
+        roots.push(root.to_path_buf());
     }
-    if let Some(root) = gev_config_log_dir() {
+    let config_dir = config_dir_override
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| home.and_then(|home| crate::pty::config_dir_for_home(home).ok()));
+    if let Some(root) = gev_config_log_dir_in(config_dir.as_deref()) {
         roots.push(root);
     }
-    roots.extend(temp_launch_roots(&std::env::temp_dir(), MAX_GEV_ROOTS));
+    if let Some(home) = home {
+        if let Ok(sessions) = crate::pty::sessions_root_for_home(home) {
+            let managed = sessions.join("managed");
+            roots.push(sessions);
+            roots.push(managed.clone());
+            roots.extend(managed_launch_roots(&managed, MAX_GEV_ROOTS));
+        }
+    }
+    roots.extend(temp_launch_roots(temp, MAX_GEV_ROOTS));
     dedup_roots(roots)
 }
 
@@ -621,19 +657,36 @@ fn temp_launch_roots(temp: &Path, limit: usize) -> Vec<PathBuf> {
     roots
 }
 
+fn managed_launch_roots(managed: &Path, limit: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(managed) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for entry in entries.take(limit.saturating_mul(16)) {
+        let Ok(entry) = entry else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_str().is_none() {
+            continue;
+        }
+        roots.push(entry.path());
+    }
+    roots.sort();
+    roots.truncate(limit);
+    roots
+}
+
 fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-fn gev_config_dir() -> Option<PathBuf> {
-    if let Some(dir) = non_empty_env("GEV_CONFIG_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    codex_watch::platform_home().map(|home| home.join(".config").join("gev"))
-}
-
-fn gev_config_log_dir() -> Option<PathBuf> {
-    let dir = gev_config_dir()?;
+fn gev_config_log_dir_in(config_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = config_dir?;
     let text = std::fs::read_to_string(dir.join("ai.toml")).ok()?;
     parse_log_dir(&text)
 }
@@ -693,6 +746,163 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("gevh-"))));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn write_recording(root: &Path, dir: &str, session_id: &str, ts: &str) -> PathBuf {
+        let folder = root.join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("events.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"kind\":\"session_start\",\"session_id\":\"{session_id}\",\"ts\":\"{ts}\"}}\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn managed_launch_roots_include_every_launch_directory_and_respect_bounds() {
+        let base = std::env::temp_dir().join(format!(
+            "gevh-catalog-managed-roots-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let managed = base.join("managed");
+        std::fs::create_dir_all(managed.join("launch-b")).unwrap();
+        std::fs::create_dir_all(managed.join("launch-a")).unwrap();
+        std::fs::write(managed.join("not-a-launch"), "x").unwrap();
+        let roots = managed_launch_roots(&managed, 1);
+        assert_eq!(roots.len(), 1);
+        assert!(roots[0].ends_with("launch-a"));
+        let roots = managed_launch_roots(&managed, 8);
+        assert_eq!(roots.len(), 2);
+        assert!(roots
+            .iter()
+            .all(|root| root.parent() == Some(managed.as_path())));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn persistent_managed_legacy_and_configured_roots_discover_without_duplicates() {
+        let base = std::env::temp_dir().join(format!(
+            "gevh-catalog-persistent-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let sessions = home.join(".gev").join("sessions");
+        let managed = sessions.join("managed");
+        let launch = managed.join("gevh-launch-1");
+        let standalone = write_recording(
+            &sessions,
+            "20261218-100000-standalone",
+            "standalone1111",
+            "2026-12-18T10:00:00.000Z",
+        );
+        let managed_path = write_recording(
+            &launch,
+            "20261218-110000-managed",
+            "managed2222",
+            "2026-12-18T11:00:00.000Z",
+        );
+        // Same native identity in another directory deduplicates.
+        write_recording(
+            &sessions,
+            "20261218-120000-duplicate",
+            "standalone1111",
+            "2026-12-18T12:00:00.000Z",
+        );
+        // Empty recordings stay filtered.
+        let empty = sessions.join("20261218-130000-empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join("events.jsonl"), "").unwrap();
+        let temp = base.join("temp");
+        let legacy = write_recording(
+            &temp.join("gevh-legacy-1"),
+            "20261218-140000-legacy",
+            "legacy3333",
+            "2026-12-18T14:00:00.000Z",
+        );
+        let configured_root = base.join("configured-logs");
+        let configured = write_recording(
+            &configured_root,
+            "20261218-150000-configured",
+            "configured4444",
+            "2026-12-18T15:00:00.000Z",
+        );
+        let config_dir = base.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("ai.toml"),
+            format!("log_dir = \"{}\"\n", configured_root.display()),
+        )
+        .unwrap();
+
+        let mut ws = Workspace::new();
+        let roots = known_gev_roots_with(&ws, Some(&home), Some(&launch), Some(&config_dir), &temp);
+        let launch_key = canonical_recording_path(&launch);
+        assert_eq!(
+            roots
+                .iter()
+                .filter(|root| canonical_recording_path(root) == launch_key)
+                .count(),
+            1,
+            "an active/environment launch root is deduplicated against managed enumeration"
+        );
+        assert!(roots.iter().any(|root| root == &sessions));
+        assert!(roots.iter().any(|root| root == &managed));
+        assert!(roots.iter().any(|root| root == &launch));
+        ws.configure_gev_recordings(roots);
+        let (entries, error) = load(&ws, Harness::Gev);
+        assert_eq!(error, None);
+        let ids: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .map(|entry| entry.native_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            std::collections::BTreeSet::from([
+                "standalone1111",
+                "managed2222",
+                "legacy3333",
+                "configured4444",
+            ])
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.native_id == "standalone1111")
+                .count(),
+            1
+        );
+        let standalone_key = canonical_recording_path(&standalone);
+        let managed_key = canonical_recording_path(&managed_path);
+        let legacy_key = canonical_recording_path(&legacy);
+        let configured_key = canonical_recording_path(&configured);
+        for expected in [&standalone_key, &managed_key, &legacy_key, &configured_key] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.path.as_deref() == Some(expected.as_path())),
+                "missing discovered recording {}",
+                expected.display()
+            );
+        }
+        assert!(!entries.iter().any(|entry| {
+            entry
+                .path
+                .as_deref()
+                .is_some_and(|path| path.starts_with(&empty))
+        }));
         let _ = std::fs::remove_dir_all(base);
     }
 

@@ -18,7 +18,10 @@ pub(crate) use recording::{
 use emulator::Emulator;
 pub use emulator::ScreenSnapshot;
 
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -27,10 +30,12 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 
 use std::{
     io,
-    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Test-only temporary fixture root. Managed recording roots are persistent
+/// and allocated by [`allocate_managed_launch_root`].
+#[cfg(test)]
 pub(crate) fn launch_root() -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -45,24 +50,60 @@ pub(crate) fn launch_root() -> io::Result<PathBuf> {
     Ok(root)
 }
 
+/// Resolve the home directory with gev's convention: `HOME`, then
+/// `USERPROFILE`, then `HOMEDRIVE` + `HOMEPATH`. Empty values are unset.
+pub(crate) fn resolve_home(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let get_non_empty = |key: &str| get(key).filter(|value| !value.is_empty());
+    if let Some(home) = get_non_empty("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(home) = get_non_empty("USERPROFILE") {
+        return Some(PathBuf::from(home));
+    }
+    let drive = get_non_empty("HOMEDRIVE")?;
+    let path = get_non_empty("HOMEPATH")?;
+    let mut home = PathBuf::from(drive);
+    home.push(path);
+    Some(home)
+}
+
+/// Canonical default gev recording root: `<home>/.gev/sessions`.
+pub(crate) fn sessions_root_for_home(home: &Path) -> io::Result<PathBuf> {
+    Ok(std::path::absolute(home)?.join(".gev").join("sessions"))
+}
+
+/// Managed launch roots live under `<home>/.gev/sessions/managed`.
+pub(crate) fn managed_root_for_home(home: &Path) -> io::Result<PathBuf> {
+    Ok(sessions_root_for_home(home)?.join("managed"))
+}
+
+/// Gev configuration directory: `GEV_CONFIG_DIR` or `<home>/.config/gev`.
+pub(crate) fn config_dir_for_home(home: &Path) -> io::Result<PathBuf> {
+    Ok(std::path::absolute(home)?.join(".config").join("gev"))
+}
+
+#[cfg(test)]
+pub(crate) fn test_home() -> PathBuf {
+    std::env::temp_dir().join(format!("gevh-test-home-{}", std::process::id()))
+}
+
+fn command_env(cmd: &CommandBuilder, key: &str) -> Option<OsString> {
+    cmd.get_env(key).map(OsStr::to_os_string)
+}
+
 // Mirror gev-ai paths::config_dir_with. Avoid injecting an environment
 // override when ai.toml may already specify a destination.
-fn configured(cmd: &CommandBuilder) -> bool {
-    let get = |key: &str| cmd.get_env(key).filter(|v| !v.is_empty());
-    if get("GEV_AI_LOG_DIR").is_some() {
+fn configured(cmd: &CommandBuilder, home: Option<&Path>) -> bool {
+    if command_env(cmd, "GEV_AI_LOG_DIR").is_some_and(|value| !value.is_empty()) {
         return true;
     }
-    let dir = get("GEV_CONFIG_DIR").map(PathBuf::from).or_else(|| {
-        get("HOME")
-            .or_else(|| get("USERPROFILE"))
-            .map(PathBuf::from)
-            .or_else(|| {
-                let mut home = get("HOMEDRIVE")?.to_owned();
-                home.push(get("HOMEPATH")?);
-                Some(home.into())
-            })
-            .map(|h| h.join(".config/gev"))
-    });
+    let default_home = home
+        .map(Path::to_path_buf)
+        .or_else(|| resolve_home(|key| command_env(cmd, key)));
+    let dir = command_env(cmd, "GEV_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| default_home.and_then(|home| config_dir_for_home(&home).ok()));
     let Some(dir) = dir else { return false };
     match std::fs::read_to_string(dir.join("ai.toml")) {
         Ok(text) => text.lines().any(|line| {
@@ -74,14 +115,78 @@ fn configured(cmd: &CommandBuilder) -> bool {
     }
 }
 
-pub(crate) fn pane_environment(cmd: &mut CommandBuilder) -> io::Result<Option<PathBuf>> {
-    let root = launch_root()?;
-    cmd.env("GEVH_PANE_ID", root.file_name().unwrap());
-    if configured(cmd) {
+static NEXT_LAUNCH: AtomicU64 = AtomicU64::new(0);
+
+fn next_launch_id() -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = NEXT_LAUNCH.fetch_add(1, Ordering::Relaxed);
+    format!("gevh-{}-{stamp}-{counter}", std::process::id())
+}
+
+/// Allocate one unique launch directory under the managed root. Creation is
+/// exclusive and absolute, and failures are reported instead of falling back
+/// to temporary storage.
+pub(crate) fn allocate_managed_launch_root(base: &Path) -> io::Result<PathBuf> {
+    let base = std::path::absolute(base)?;
+    std::fs::create_dir_all(&base)?;
+    for _ in 0..64 {
+        let root = base.join(next_launch_id());
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+        match builder.create(&root) {
+            Ok(()) => return Ok(root),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot create managed recording directory {}: {error}",
+                        root.display()
+                    ),
+                ))
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot allocate a unique managed recording directory",
+    ))
+}
+
+fn pane_environment_with_home(
+    cmd: &mut CommandBuilder,
+    home: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
+    if configured(cmd, home) {
+        cmd.env("GEVH_PANE_ID", next_launch_id());
         return Ok(None);
     }
+    let home = home.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot resolve a home directory for managed gev recordings",
+        )
+    })?;
+    let base = managed_root_for_home(home)?;
+    let root = allocate_managed_launch_root(&base)?;
+    let id = root
+        .file_name()
+        .ok_or_else(|| io::Error::other("managed recording directory has no name"))?;
+    cmd.env("GEVH_PANE_ID", id);
     cmd.env("GEV_AI_LOG_DIR", &root);
     Ok(Some(root))
+}
+
+pub(crate) fn pane_environment(cmd: &mut CommandBuilder) -> io::Result<Option<PathBuf>> {
+    #[cfg(test)]
+    let home = Some(test_home());
+    #[cfg(not(test))]
+    let home = resolve_home(|key| command_env(cmd, key));
+    pane_environment_with_home(cmd, home.as_deref())
 }
 
 pub struct PtyTab {
@@ -992,23 +1097,182 @@ mod recording_transport_tests {
 #[cfg(test)]
 mod environment_tests {
     use super::*;
-    #[test]
-    fn isolated_and_preserves_destinations() {
-        let home = launch_root().unwrap();
+    use std::sync::{Barrier, Mutex};
+
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_base(label: &str) -> PathBuf {
+        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "gevh-managed-paths-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn unconfigured_command() -> CommandBuilder {
         let mut command = CommandBuilder::new("shell");
         command.env_remove("GEV_AI_LOG_DIR");
-        command.env("GEV_CONFIG_DIR", &home);
-        let mut other = command.clone();
-        let a = pane_environment(&mut command).unwrap().unwrap();
-        let b = pane_environment(&mut other).unwrap().unwrap();
-        assert_ne!(a, b);
-        assert_eq!(command.get_env("GEVH_PANE_ID"), a.file_name());
-        assert_eq!(command.get_env("GEV_AI_LOG_DIR"), Some(a.as_os_str()));
-        assert!(pane_environment(&mut command).unwrap().is_none());
-        assert_eq!(command.get_env("GEV_AI_LOG_DIR"), Some(a.as_os_str()));
-        other.env_remove("GEV_AI_LOG_DIR");
-        std::fs::write(home.join("ai.toml"), "log_dir = 'custom'").unwrap();
-        assert!(pane_environment(&mut other).unwrap().is_none());
-        assert!(other.get_env("GEV_AI_LOG_DIR").is_none());
+        command.env_remove("GEV_CONFIG_DIR");
+        command
+    }
+
+    #[test]
+    fn home_resolution_matches_gev_priority() {
+        let os = |value: &str| Some(OsString::from(value));
+        assert_eq!(
+            resolve_home(|key| match key {
+                "HOME" => os("/home"),
+                "USERPROFILE" => os("/profile"),
+                "HOMEDRIVE" => os("C:"),
+                "HOMEPATH" => os("\\Users\\gev"),
+                _ => None,
+            }),
+            Some(PathBuf::from("/home"))
+        );
+        assert_eq!(
+            resolve_home(|key| match key {
+                "HOME" => os(""),
+                "USERPROFILE" => os("/profile"),
+                "HOMEDRIVE" => os("C:"),
+                "HOMEPATH" => os("\\Users\\gev"),
+                _ => None,
+            }),
+            Some(PathBuf::from("/profile"))
+        );
+        let drive_home = resolve_home(|key| match key {
+            "HOME" => None,
+            "USERPROFILE" => os(""),
+            "HOMEDRIVE" => os("C:"),
+            "HOMEPATH" => os("\\Users\\gev"),
+            _ => None,
+        });
+        assert_eq!(drive_home, Some(PathBuf::from("C:").join("\\Users\\gev")));
+        assert_eq!(resolve_home(|_| None), None);
+    }
+
+    #[test]
+    fn managed_root_resolution_is_persistent_and_absolute() {
+        let base = temp_base("root");
+        let home = base.join("home");
+        let mut command = unconfigured_command();
+        let root = pane_environment_with_home(&mut command, Some(&home))
+            .unwrap()
+            .unwrap();
+        let expected = std::path::absolute(&home)
+            .unwrap()
+            .join(".gev")
+            .join("sessions")
+            .join("managed");
+        assert_eq!(root.parent(), Some(expected.as_path()));
+        assert!(root.is_absolute());
+        assert!(root.is_dir());
+        assert!(root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("gevh-")));
+        assert_eq!(command.get_env("GEVH_PANE_ID"), root.file_name());
+        assert_eq!(command.get_env("GEV_AI_LOG_DIR"), Some(root.as_os_str()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn concurrent_managed_allocations_are_isolated() {
+        let base = temp_base("concurrent");
+        let managed = base.join("managed");
+        let barrier = Barrier::new(8);
+        let roots = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let root = allocate_managed_launch_root(&managed).unwrap();
+                    assert!(root.is_absolute());
+                    assert_eq!(root.parent(), Some(managed.as_path()));
+                    assert!(root.is_dir());
+                    roots.lock().unwrap().push(root);
+                });
+            }
+        });
+        let mut roots = roots.into_inner().unwrap();
+        roots.sort();
+        roots.dedup();
+        assert_eq!(roots.len(), 8);
+        assert!(roots
+            .iter()
+            .all(|root| root.parent() == Some(managed.as_path())));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn explicit_overrides_are_preserved_without_managed_allocation() {
+        let base = temp_base("overrides");
+        let home = base.join("home");
+
+        let explicit = base.join("explicit-logs");
+        std::fs::create_dir_all(&explicit).unwrap();
+        let mut command = CommandBuilder::new("shell");
+        command.env("GEV_AI_LOG_DIR", &explicit);
+        assert!(pane_environment_with_home(&mut command, Some(&home))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            command.get_env("GEV_AI_LOG_DIR"),
+            Some(explicit.as_os_str())
+        );
+        assert!(command.get_env("GEVH_PANE_ID").is_some());
+        assert!(!home.join(".gev").exists());
+
+        // An empty GEV_AI_LOG_DIR is unset and receives a managed root.
+        let mut empty = unconfigured_command();
+        empty.env("GEV_AI_LOG_DIR", "");
+        let root = pane_environment_with_home(&mut empty, Some(&home))
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty.get_env("GEV_AI_LOG_DIR"), Some(root.as_os_str()));
+
+        // A configured ai.toml destination is preserved through GEV_CONFIG_DIR.
+        let config = base.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("ai.toml"), "log_dir = 'custom'").unwrap();
+        let mut configured = unconfigured_command();
+        configured.env("GEV_CONFIG_DIR", &config);
+        assert!(pane_environment_with_home(&mut configured, Some(&home))
+            .unwrap()
+            .is_none());
+        assert!(configured.get_env("GEV_AI_LOG_DIR").is_none());
+
+        // Config under the resolved home follows HOME, not GEV_CONFIG_DIR.
+        let second_home = base.join("second-home");
+        let default_config = second_home.join(".config/gev");
+        std::fs::create_dir_all(&default_config).unwrap();
+        std::fs::write(default_config.join("ai.toml"), "log_dir = 'custom'").unwrap();
+        let mut home_configured = unconfigured_command();
+        assert!(
+            pane_environment_with_home(&mut home_configured, Some(&second_home))
+                .unwrap()
+                .is_none()
+        );
+        assert!(home_configured.get_env("GEV_AI_LOG_DIR").is_none());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn allocation_failure_is_reported_without_managed_or_temp_fallback() {
+        let base = temp_base("failure");
+        let home_file = base.join("home-file");
+        std::fs::write(&home_file, b"not a directory").unwrap();
+        let mut command = unconfigured_command();
+        let error = pane_environment_with_home(&mut command, Some(&home_file)).unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert!(command.get_env("GEV_AI_LOG_DIR").is_none());
+
+        let mut missing_home = unconfigured_command();
+        assert!(pane_environment_with_home(&mut missing_home, None).is_err());
+        assert!(missing_home.get_env("GEV_AI_LOG_DIR").is_none());
+        let _ = std::fs::remove_dir_all(base);
     }
 }

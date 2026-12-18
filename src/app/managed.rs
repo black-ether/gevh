@@ -22,6 +22,14 @@ use std::{
 
 impl App {
     pub fn launch_gev(&mut self, path: &Path) -> io::Result<()> {
+        self.launch_gev_with(path, crate::pty::pane_environment)
+    }
+
+    fn launch_gev_with(
+        &mut self,
+        path: &Path,
+        environment: impl FnOnce(&mut CommandBuilder) -> io::Result<Option<PathBuf>>,
+    ) -> io::Result<()> {
         if !path.is_file() {
             return Err(io::Error::other("expected an existing file for gev open"));
         }
@@ -29,7 +37,7 @@ impl App {
         let mut command = CommandBuilder::new(if cfg!(windows) { "gev.exe" } else { "gev" });
         command.arg("open");
         command.arg(std::path::absolute(path)?);
-        let root = crate::pty::pane_environment(&mut command)?.ok_or_else(|| {
+        let root = environment(&mut command)?.ok_or_else(|| {
             io::Error::other("existing gev logging configuration prevents private attachment")
         })?;
         self.attach_gev(command, root)
@@ -290,8 +298,7 @@ mod tests {
             .unwrap();
     }
 
-    fn managed_launch(app: &mut App) -> (SessionId, ShellId, PathBuf) {
-        let root = crate::pty::launch_root().unwrap();
+    fn managed_launch_at(app: &mut App, root: PathBuf) -> (SessionId, ShellId) {
         #[cfg(windows)]
         let cmd = {
             let mut c = CommandBuilder::new("cmd.exe");
@@ -300,7 +307,7 @@ mod tests {
         };
         #[cfg(unix)]
         let cmd = CommandBuilder::new("/bin/sh");
-        app.attach_gev(cmd, root.clone()).unwrap();
+        app.attach_gev(cmd, root).unwrap();
         let id = app.ws.default_id();
         let shell = app
             .ws
@@ -310,6 +317,12 @@ mod tests {
             .unwrap()
             .shell
             .expect("managed launch shell");
+        (id, shell)
+    }
+
+    fn managed_launch(app: &mut App) -> (SessionId, ShellId, PathBuf) {
+        let root = crate::pty::launch_root().unwrap();
+        let (id, shell) = managed_launch_at(app, root.clone());
         (id, shell, root)
     }
 
@@ -421,6 +434,102 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(r1);
         let _ = std::fs::remove_dir_all(r2);
+    }
+
+    #[test]
+    fn persistent_managed_launches_stay_isolated_and_survive_terminal_exit() {
+        let fixture = crate::pty::launch_root().unwrap();
+        let managed = fixture
+            .join("home")
+            .join(".gev")
+            .join("sessions")
+            .join("managed");
+        let r1 = crate::pty::allocate_managed_launch_root(&managed).unwrap();
+        let r2 = crate::pty::allocate_managed_launch_root(&managed).unwrap();
+        assert_ne!(r1, r2);
+        assert_eq!(r1.parent(), Some(managed.as_path()));
+        assert_eq!(r2.parent(), Some(managed.as_path()));
+
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let (w1, s1) = managed_launch_at(&mut app, r1.clone());
+        let (w2, s2) = managed_launch_at(&mut app, r2.clone());
+        assert_ne!(w1, w2);
+        assert_ne!(s1, s2);
+
+        let p1 = recording(&r1, "first");
+        let p2 = recording(&r2, "second");
+        until(&mut app, |a| {
+            [(w1, "first"), (w2, "second")].iter().all(|(id, name)| {
+                a.ws.get(*id).is_some_and(|record| {
+                    record.live().is_some_and(|live| live.reader.is_some())
+                        && record
+                            .snapshot()
+                            .is_some_and(|snapshot| snapshot.session_id.as_deref() == Some(*name))
+                })
+            })
+        });
+        assert_eq!(app.live_reader_count(), 2);
+
+        append(&p1, &turn_line());
+        until(&mut app, |a| {
+            a.ws.get(w1)
+                .and_then(|record| record.snapshot())
+                .is_some_and(|snapshot| snapshot.turns.len() == 1)
+        });
+        append(&p2, "{\"kind\":\"session_end\"}\n");
+        until(&mut app, |a| {
+            a.ws.get(w2).is_some_and(|record| {
+                record
+                    .live()
+                    .is_some_and(|live| live.state == Lifecycle::Ended && live.reader.is_none())
+            })
+        });
+
+        app.terminate_terminal(s1);
+        until(&mut app, |a| {
+            a.ws.get(w1).is_some_and(|record| {
+                record.live().is_some_and(|live| {
+                    live.state == Lifecycle::Disconnected && live.reader.is_none()
+                })
+            })
+        });
+        assert!(app
+            .ws
+            .get(w2)
+            .is_some_and(|record| record.snapshot().is_some()));
+        drop(app);
+
+        assert!(r1.is_dir(), "terminal exit removed the managed launch root");
+        assert!(r2.is_dir(), "managed launch root was not persistent");
+        assert!(p1.is_file() && p2.is_file());
+        let first = std::fs::read_to_string(&p1).unwrap();
+        let second = std::fs::read_to_string(&p2).unwrap();
+        assert!(first.contains("\"question\":\"q\""), "{first}");
+        assert!(second.contains("session_end"), "{second}");
+        let _ = std::fs::remove_dir_all(fixture);
+    }
+
+    #[test]
+    fn launch_allocation_failure_leaves_no_waiting_session_or_terminal() {
+        let mut app = App::new();
+        app.open_prompt_workspace();
+        let before = app.session_count();
+        let error = app
+            .launch_gev_with(Path::new("Cargo.toml"), |_| {
+                Err(io::Error::other("managed recording storage unavailable"))
+            })
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("managed recording storage unavailable"));
+        assert_eq!(app.session_count(), before);
+        assert!(app.ws.shells.is_empty());
+        assert!(app.ws.session_entries().iter().all(|entry| app
+            .ws
+            .get(entry.id)
+            .and_then(|record| record.live())
+            .is_none_or(|live| live.state != Lifecycle::Waiting)));
     }
 
     #[test]
