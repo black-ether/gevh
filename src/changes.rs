@@ -32,6 +32,10 @@ pub(crate) struct ChangedFile {
     pub(crate) additions: Option<u32>,
     pub(crate) deletions: Option<u32>,
     pub(crate) binary: bool,
+    /// Working-tree size, for the larger tile sizes. None when deleted.
+    pub(crate) size_bytes: Option<u64>,
+    /// Working-tree modification time, for tile info and pop ordering.
+    pub(crate) modified: Option<std::time::SystemTime>,
 }
 
 impl ChangedFile {
@@ -160,14 +164,19 @@ pub(crate) fn snapshot_repo(start: &Path) -> RepoSnapshot {
             }
         }
     }
+    for file in &mut files {
+        if let Ok(meta) = std::fs::metadata(root.join(&file.path)) {
+            file.size_bytes = Some(meta.len());
+            file.modified = meta.modified().ok();
+        }
+    }
     // Most recently touched first, so a fresh edit pops to the front of the
     // panel. Deleted files have no mtime and sink below existing ones.
-    let mtime = |file: &ChangedFile| {
-        std::fs::metadata(root.join(&file.path))
-            .and_then(|meta| meta.modified())
-            .ok()
-    };
-    files.sort_by(|a, b| mtime(b).cmp(&mtime(a)).then_with(|| a.path.cmp(&b.path)));
+    files.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let truncated = files.len().saturating_sub(MAX_FILES);
     files.truncate(MAX_FILES);
     RepoSnapshot {

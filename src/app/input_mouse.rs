@@ -386,13 +386,21 @@ impl App {
                         popup.scroll = popup.scroll.saturating_sub(3);
                     }
                 }
-                MouseEventKind::Down(MouseButton::Left)
-                    if !self
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(single, _)) = self
+                        .hits
+                        .diff_view_buttons
+                        .iter()
+                        .find(|(_, rect)| rect.contains(point))
+                    {
+                        self.changes.diff_single = single;
+                    } else if !self
                         .hits
                         .diff_popup
-                        .is_some_and(|rect| rect.contains(point)) =>
-                {
-                    self.changes.diff = None;
+                        .is_some_and(|rect| rect.contains(point))
+                    {
+                        self.changes.diff = None;
+                    }
                 }
                 _ => {}
             }
@@ -935,6 +943,19 @@ impl App {
                 }
 
                 let position = (m.column, m.row).into();
+                // The Changes header +/− buttons step the tile grid size.
+                if let Some(&(pane, step, _)) =
+                    self.hits
+                        .changes_grid_buttons
+                        .iter()
+                        .find(|(pane, _, rect)| {
+                            rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                        })
+                {
+                    self.win.layout.set_focus(pane);
+                    self.adjust_changes_grid(step);
+                    return;
+                }
                 // A Changes tile pops its diff window.
                 if let Some(&(pane, index, _)) =
                     self.hits.changes_tiles.iter().find(|(pane, _, rect)| {

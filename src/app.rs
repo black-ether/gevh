@@ -234,8 +234,12 @@ pub struct HitRects {
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
     /// (owning pane, file index, rect) for each Changes tile drawn last frame.
     pub(crate) changes_tiles: Vec<(crate::bsp::PaneId, usize, Rect)>,
+    /// (owning pane, step, rect) for the Changes grid +/− header buttons.
+    pub(crate) changes_grid_buttons: Vec<(crate::bsp::PaneId, i8, Rect)>,
     /// The open diff popup's rect, for click-outside-to-close and wheel.
     pub(crate) diff_popup: Option<Rect>,
+    /// (single-view?, rect) for the diff window's view-mode buttons.
+    pub(crate) diff_view_buttons: Vec<(bool, Rect)>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
     /// Which pane is at a given cell, so clicks and the wheel land in the pane under the pointer.

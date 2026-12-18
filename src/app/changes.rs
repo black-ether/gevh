@@ -27,7 +27,6 @@ struct Watch {
     snap_rx: Receiver<RepoSnapshot>,
 }
 
-#[derive(Default)]
 pub(crate) struct ChangesState {
     pub(crate) snapshot: RepoSnapshot,
     /// Selected tile, named by repo-relative path so reordering keeps it.
@@ -37,12 +36,36 @@ pub(crate) struct ChangesState {
     /// Grid columns at the last draw, for Up/Down selection movement.
     pub(crate) cols: usize,
     pub(crate) diff: Option<DiffPopup>,
+    /// Tile grid size step, 0 (compact) to 3 (extra large); info per tile
+    /// grows with the step. Adjusted by the header +/− buttons or +/- keys.
+    pub(crate) grid_level: u8,
+    /// Diff window shows one unified column instead of side-by-side.
+    pub(crate) diff_single: bool,
     /// When each path was first seen modified, for the pop highlight.
     pub(crate) popped: HashMap<String, Instant>,
     watch: Option<Watch>,
     root_sent: Option<PathBuf>,
     applied_once: bool,
     last_sync_poll: Option<Instant>,
+}
+
+impl Default for ChangesState {
+    fn default() -> Self {
+        Self {
+            snapshot: RepoSnapshot::default(),
+            selected: None,
+            scroll_rows: 0,
+            cols: 0,
+            diff: None,
+            grid_level: 1,
+            diff_single: false,
+            popped: HashMap::new(),
+            watch: None,
+            root_sent: None,
+            applied_once: false,
+            last_sync_poll: None,
+        }
+    }
 }
 
 impl App {
@@ -243,6 +266,12 @@ impl App {
         }
     }
 
+    /// Step the tile grid size (and with it the info per tile) up or down.
+    pub(crate) fn adjust_changes_grid(&mut self, delta: i8) {
+        self.changes.grid_level =
+            (i16::from(self.changes.grid_level) + i16::from(delta)).clamp(0, 3) as u8;
+    }
+
     pub(crate) fn refresh_changes_now(&mut self) {
         if let Some(watch) = &self.changes.watch {
             // The poller re-runs git on every root message, same root or not.
@@ -259,6 +288,10 @@ impl App {
     /// Keys while the diff window is open. Returns true when consumed;
     /// anything else (quit, splits, ...) keeps its global meaning.
     pub(crate) fn handle_diff_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Char('v') {
+            self.changes.diff_single = !self.changes.diff_single;
+            return true;
+        }
         let Some(popup) = &mut self.changes.diff else {
             return false;
         };
@@ -288,6 +321,8 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_changes_selection(-cols),
             KeyCode::Enter | KeyCode::Char(' ') => self.open_selected_changes_diff(),
             KeyCode::Char('r') => self.refresh_changes_now(),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_changes_grid(1),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_changes_grid(-1),
             KeyCode::Home => self.move_changes_selection(isize::MIN / 2),
             KeyCode::End => self.move_changes_selection(isize::MAX / 2),
             _ => return false,
@@ -447,6 +482,90 @@ mod tests {
         reopened.restore_layout(&saved).unwrap();
         assert_eq!(reopened.kind(), pane::Kind::Changes);
         assert_eq!(reopened.layout_preferences(), saved);
+    }
+
+    #[test]
+    fn grid_level_steps_clamp_and_persist() {
+        let mut app = App::new();
+        assert_eq!(app.changes.grid_level, 1);
+        app.adjust_changes_grid(1);
+        app.adjust_changes_grid(1);
+        app.adjust_changes_grid(1);
+        assert_eq!(app.changes.grid_level, 3);
+        app.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE), 20);
+        // Panel not focused: the key is not ours. Direct adjust still works.
+        app.adjust_changes_grid(-1);
+        assert_eq!(app.changes.grid_level, 2);
+        app.changes.diff_single = true;
+        let prefs = app.appearance_preferences();
+        assert!(prefs.contains("changes_grid=2\n"), "{prefs}");
+        assert!(prefs.contains("changes_diff_single=true\n"), "{prefs}");
+        let mut reopened = App::new();
+        reopened.restore_appearance(&prefs);
+        assert_eq!(reopened.changes.grid_level, 2);
+        assert!(reopened.changes.diff_single);
+        assert_eq!(reopened.appearance_preferences(), prefs);
+    }
+
+    #[test]
+    fn grid_levels_change_tile_info_and_buttons_render() {
+        let mut snap = snapshot(&["src/app.rs"]);
+        snap.files[0].additions = Some(5);
+        snap.files[0].deletions = Some(4);
+        snap.files[0].size_bytes = Some(2048);
+        snap.files[0].modified = Some(std::time::SystemTime::now());
+        let mut app = App::new();
+        app.apply_changes_snapshot(snap);
+        app.set_kind(pane::Kind::Changes);
+
+        app.changes.grid_level = 0;
+        let text = frame_text(&frame(&mut app, 120, 36));
+        assert!(text.contains("app.rs"), "{text}");
+        assert!(text.contains("grid"), "{text}");
+        assert!(text.contains('−') && text.contains('+'), "{text}");
+        assert!(
+            !text.contains("modified  +5"),
+            "compact hides status: {text}"
+        );
+
+        app.changes.grid_level = 3;
+        let text = frame_text(&frame(&mut app, 120, 36));
+        assert!(text.contains("src/app.rs"), "{text}");
+        assert!(text.contains("modified  +5 −4"), "{text}");
+        assert!(text.contains("2.0 KiB"), "{text}");
+        assert!(text.contains("just now"), "{text}");
+        assert!(text.contains("unstaged: modified"), "{text}");
+        // Header buttons are hit-testable.
+        assert_eq!(app.hits.changes_grid_buttons.len(), 2);
+    }
+
+    #[test]
+    fn single_view_stacks_old_and_new_and_toggles_with_v() {
+        let mut app = App::new();
+        app.apply_changes_snapshot(snapshot(&["a.txt"]));
+        app.set_kind(pane::Kind::Changes);
+        app.changes.diff = Some(DiffPopup {
+            path: "a.txt".to_owned(),
+            status: "modified",
+            doc: crate::changes::build_diff(b"one\nold line\nthree\n", b"one\nnew line\nthree\n"),
+            scroll: 0,
+            h_scroll: 0,
+        });
+        let text = frame_text(&frame(&mut app, 120, 36));
+        assert!(
+            text.contains("side-by-side") && text.contains("single"),
+            "{text}"
+        );
+        let row = text.lines().find(|l| l.contains("old line")).unwrap();
+        assert!(row.contains("new line"), "side-by-side row: {row}");
+        assert_eq!(app.hits.diff_view_buttons.len(), 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), 20);
+        assert!(app.changes.diff_single);
+        let text = frame_text(&frame(&mut app, 120, 36));
+        let row = text.lines().find(|l| l.contains("old line")).unwrap();
+        assert!(!row.contains("new line"), "single-view row: {row}");
+        assert!(text.contains("new line"), "{text}");
     }
 
     #[test]
