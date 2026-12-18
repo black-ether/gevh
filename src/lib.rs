@@ -15,6 +15,7 @@ mod selection;
 mod session_view;
 mod shell;
 mod shortcuts;
+pub mod temp;
 mod ui;
 
 pub use app::{codex_sessions_dir, pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage, TabId};
@@ -23,7 +24,7 @@ pub use app_data::{
 };
 pub use appearance::{preferences_path, save_preferences};
 pub use bsp::Dir;
-pub use data::seed_workspace;
+pub use data::{seed_workspace, seed_workspace_guarded, DemoWorkspace};
 pub use layout::Size;
 pub use metrics::start as start_metrics;
 pub use ui::draw;

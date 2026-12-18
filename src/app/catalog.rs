@@ -573,7 +573,7 @@ pub(crate) fn known_gev_roots(ws: &Workspace) -> Vec<PathBuf> {
     let home = crate::pty::resolve_home(|key| std::env::var_os(key));
     #[cfg(test)]
     let home =
-        Some(std::env::temp_dir().join(format!("gevh-test-discovery-home-{}", std::process::id())));
+        Some(crate::temp::tests_root().join(format!("discovery-home-{}", std::process::id())));
     let env_log_dir = non_empty_env("GEV_AI_LOG_DIR").map(PathBuf::from);
     let config_dir = non_empty_env("GEV_CONFIG_DIR").map(PathBuf::from);
     known_gev_roots_with(
@@ -725,14 +725,7 @@ mod tests {
 
     #[test]
     fn temp_launch_roots_use_only_gevh_prefix_and_bound_the_list() {
-        let base = std::env::temp_dir().join(format!(
-            "gevh-catalog-roots-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let base = crate::temp::TestDir::new("catalog-roots");
         std::fs::create_dir_all(base.join("gevh-one")).unwrap();
         std::fs::create_dir_all(base.join("gevh-two")).unwrap();
         std::fs::create_dir_all(base.join("other")).unwrap();
@@ -765,14 +758,7 @@ mod tests {
 
     #[test]
     fn managed_launch_roots_include_every_launch_directory_and_respect_bounds() {
-        let base = std::env::temp_dir().join(format!(
-            "gevh-catalog-managed-roots-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let base = crate::temp::TestDir::new("catalog-managed-roots");
         let managed = base.join("managed");
         std::fs::create_dir_all(managed.join("launch-b")).unwrap();
         std::fs::create_dir_all(managed.join("launch-a")).unwrap();
@@ -790,14 +776,7 @@ mod tests {
 
     #[test]
     fn persistent_managed_legacy_and_configured_roots_discover_without_duplicates() {
-        let base = std::env::temp_dir().join(format!(
-            "gevh-catalog-persistent-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let base = crate::temp::TestDir::new("catalog-persistent");
         let home = base.join("home");
         let sessions = home.join(".gev").join("sessions");
         let managed = sessions.join("managed");

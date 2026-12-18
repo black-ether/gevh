@@ -864,7 +864,8 @@ fn layout_preferences_restore_splits_focus_and_panel_tabs() {
     original.add_session_tab(focused);
     let saved = original.layout_preferences();
 
-    let path = std::env::temp_dir().join(format!("gevh-layout-test-{}.conf", std::process::id()));
+    let dir = crate::temp::TestDir::new("layout");
+    let path = dir.join("layout.conf");
     crate::appearance::save_preferences(&path, &saved).unwrap();
     let mut reopened = App::new();
     reopened

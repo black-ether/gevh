@@ -33,21 +33,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Test-only temporary fixture root. Managed recording roots are persistent
-/// and allocated by [`allocate_managed_launch_root`].
+/// Test-only temporary fixture root under the gevh-owned test purpose.
+/// Managed recording roots are persistent and allocated by
+/// [`allocate_managed_launch_root`].
 #[cfg(test)]
-pub(crate) fn launch_root() -> io::Result<PathBuf> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let root = std::path::absolute(std::env::temp_dir())?
-        .join(format!("gevh-{}-{stamp}", std::process::id()));
-    let builder = &mut std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    builder.create(&root)?;
-    Ok(root)
+pub(crate) fn launch_root() -> io::Result<crate::temp::TestDir> {
+    crate::temp::TestDir::try_new("launch")
 }
 
 pub(crate) use crate::app_data::resolve_home;
@@ -69,7 +60,10 @@ pub(crate) fn config_dir_for_home(home: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 pub(crate) fn test_home() -> PathBuf {
-    std::env::temp_dir().join(format!("gevh-test-home-{}", std::process::id()))
+    std::thread_local! {
+        static TEST_HOME: crate::temp::TestDir = crate::temp::TestDir::new("test-home");
+    }
+    TEST_HOME.with(|home| home.path().to_path_buf())
 }
 
 fn command_env(cmd: &CommandBuilder, key: &str) -> Option<OsString> {
@@ -669,20 +663,10 @@ mod recording_transport_tests {
     use crate::pty::recording::RecordingState;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use serde_json::Value;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "gevh-pty-recording-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(label: &str) -> crate::temp::TestDir {
+        crate::temp::TestDir::new(label)
     }
 
     fn start_info() -> StartInfo {
@@ -823,7 +807,7 @@ mod recording_transport_tests {
     fn write_boundary_records_only_successful_bytes_and_handles_partial_failures() {
         let dir = temp_dir("write-boundary");
         let recorder =
-            TerminalRecorder::start(Some(dir.clone()), start_info(), RecorderOptions::default());
+            TerminalRecorder::start(Some(dir.to_path_buf()), start_info(), RecorderOptions::default());
         let handle = recorder.handle();
         let path = recorder.path().unwrap().to_path_buf();
 
@@ -923,7 +907,7 @@ mod recording_transport_tests {
             24,
             &shell_name,
             command,
-            Some(dir.clone()),
+            Some(dir.to_path_buf()),
             RecorderOptions::default(),
         )
         .unwrap();
@@ -1084,17 +1068,8 @@ mod environment_tests {
     use super::*;
     use std::sync::{Barrier, Mutex};
 
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_base(label: &str) -> PathBuf {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!(
-            "gevh-managed-paths-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        base
+    fn temp_base(label: &str) -> crate::temp::TestDir {
+        crate::temp::TestDir::new(label)
     }
 
     fn unconfigured_command() -> CommandBuilder {

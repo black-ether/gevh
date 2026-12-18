@@ -570,13 +570,7 @@ fn tab_menu_mouse_paths_attach_and_dismiss_detached_terminals() {
 
 #[test]
 fn application_exit_terminates_detached_processes() {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("gevh-detached-exit-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::temp::TestDir::new("detached-exit");
     let marker_name = "alive.txt";
     let marker = dir.join(marker_name);
     let mut command = if cfg!(windows) {

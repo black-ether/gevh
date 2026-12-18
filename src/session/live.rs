@@ -202,21 +202,14 @@ impl Drop for Reader {
 mod tests {
     use super::*;
     use std::{fs, io::Write};
-    fn fixture(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "gevh-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        dir.join("events.jsonl")
+    fn fixture(name: &str) -> (crate::temp::TestDir, PathBuf) {
+        let dir = crate::temp::TestDir::new(name);
+        let path = dir.join("events.jsonl");
+        (dir, path)
     }
     #[test]
     fn growing() {
-        let path = fixture("growth");
+        let (_fixture, path) = fixture("growth");
         let base = std::path::Path::new("tests/fixtures/gev/direct");
         let text = fs::read_to_string(base.join("events.jsonl"))
             .unwrap()
@@ -249,7 +242,7 @@ mod tests {
     }
     #[test]
     fn cancel_and_read_failure() {
-        let path = fixture("failure");
+        let (_fixture, path) = fixture("failure");
         std::fs::write(&path, b"{}\n").unwrap();
         let start = || {
             let file = path.clone();
@@ -290,7 +283,7 @@ mod tests {
     #[test]
     fn changed_file() {
         for replace in [true, false] {
-            let path = fixture("change");
+            let (_fixture, path) = fixture("change");
             fs::write(&path, b"{}\n").unwrap();
             let mut s = Stream::open("gev", path.clone()).unwrap();
             s.batch(false).unwrap();

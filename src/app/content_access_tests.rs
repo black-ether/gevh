@@ -4,8 +4,7 @@ use super::*;
 use crate::session::semantic::{Content, Part};
 use crate::session::{import, Session};
 use ratatui::{backend::TestBackend, Terminal};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 fn load(adapter: &str, file: &str) -> Session {
     import(adapter, &Path::new("tests/fixtures").join(file)).unwrap()
@@ -1019,17 +1018,8 @@ fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
     assert!(!collapsed.contains("- Activity ID:"));
 }
 
-fn temp_export_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gevh-q22-{label}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_export_dir(label: &str) -> crate::temp::TestDir {
+    crate::temp::TestDir::new(label)
 }
 
 fn live_snapshot(snapshot: Session) -> SessionSource {

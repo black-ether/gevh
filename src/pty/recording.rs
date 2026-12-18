@@ -1638,17 +1638,8 @@ mod tests {
     use serde_json::Value;
     use std::sync::Barrier;
 
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "gevh-terminal-recording-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(label: &str) -> crate::temp::TestDir {
+        crate::temp::TestDir::new(label)
     }
 
     fn start_info() -> StartInfo {
@@ -1778,7 +1769,7 @@ mod tests {
         let mut ids = std::collections::BTreeSet::new();
         for _ in 0..32 {
             let recorder = TerminalRecorder::start(
-                Some(dir.clone()),
+                Some(dir.to_path_buf()),
                 start_info(),
                 RecorderOptions::default(),
             );
@@ -2677,7 +2668,7 @@ mod tests {
         let dir = terminal_recordings_dir().unwrap();
         assert!(dir.ends_with(Path::new(".gev").join("gevh").join("terminal-recordings")));
         assert!(
-            dir.starts_with(std::env::temp_dir()),
+            dir.starts_with(crate::temp::tests_root()),
             "unit tests must not use the developer's real home: {}",
             dir.display()
         );

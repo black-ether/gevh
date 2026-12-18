@@ -763,15 +763,7 @@ fn gev_metadata_incremental_ingestion_matches_offline_import() {
         .map(|row| format!("{row}\n"))
         .collect::<Vec<_>>()
         .join("");
-    let dir = std::env::temp_dir().join(format!(
-        "gevh-metadata-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = crate::temp::TestDir::new("metadata");
     let path = dir.join("events.jsonl");
     std::fs::write(&path, &text).unwrap();
 
@@ -1253,15 +1245,7 @@ fn gev_repository_incremental_ingestion_matches_offline_import() {
         .map(|row| format!("{row}\n"))
         .collect::<Vec<_>>()
         .join("");
-    let dir = std::env::temp_dir().join(format!(
-        "gevh-repository-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = crate::temp::TestDir::new("repository");
     let path = dir.join("events.jsonl");
     std::fs::write(&path, &text).unwrap();
 
@@ -1436,15 +1420,7 @@ fn codex_metadata_incremental_ingestion_matches_offline_import() {
         json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}}),
     ];
     let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
-    let dir = std::env::temp_dir().join(format!(
-        "gevh-codex-metadata-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = crate::temp::TestDir::new("codex-metadata");
     let path = dir.join("rollout-metadata.jsonl");
     std::fs::write(&path, &text).unwrap();
 

@@ -101,8 +101,8 @@ fn escape_returns_to_session_from_every_auxiliary_panel() {
 
 #[test]
 fn appearance_preferences_survive_a_new_app() {
-    let path =
-        std::env::temp_dir().join(format!("gevh-appearance-test-{}.conf", std::process::id()));
+    let dir = crate::temp::TestDir::new("appearance");
+    let path = dir.join("appearance.conf");
     let mut original = App::new();
     crate::appearance::save_preferences(&path, &original.appearance_preferences()).unwrap();
     original.show_top_bar = false;
@@ -152,8 +152,8 @@ fn settings_rebinds_a_shortcut_and_rejects_duplicates() {
         "F6"
     );
 
-    let path =
-        std::env::temp_dir().join(format!("gevh-shortcuts-test-{}.conf", std::process::id()));
+    let dir = crate::temp::TestDir::new("shortcuts");
+    let path = dir.join("shortcuts.conf");
     crate::appearance::save_preferences(&path, &app.shortcuts.preferences()).unwrap();
     let mut reopened = App::new();
     reopened

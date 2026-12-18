@@ -176,7 +176,7 @@ fn session_identity_is_independent_of_view_and_shell_identity() {
 }
 
 /// Write a recording under a fresh launch root and return its directory.
-fn recording(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+fn recording(name: &str, body: &str) -> (crate::temp::TestDir, std::path::PathBuf) {
     let root = crate::pty::launch_root().unwrap();
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();

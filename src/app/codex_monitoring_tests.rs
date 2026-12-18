@@ -12,17 +12,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn temp_root(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gevh-codex-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_root(name: &str) -> crate::temp::TestDir {
+    crate::temp::TestDir::new(name)
 }
 
 fn cleanup(root: &Path) {
@@ -239,7 +230,7 @@ fn discovery_scope_ignores_unrelated_empty_compressed_and_linked_recordings() {
     let link_ok = link_file(&outside_target, &linked).is_ok();
 
     let mut app = App::new();
-    app.watch_codex(root.clone());
+    app.watch_codex(root.to_path_buf());
     app.tick();
     assert!(app.ws.codex_watch_error().is_none());
     assert!(
@@ -331,7 +322,7 @@ fn startup_baseline_defers_resumed_recordings_until_growth() {
     .unwrap();
 
     let mut app = App::new();
-    app.watch_codex(root.clone());
+    app.watch_codex(root.to_path_buf());
     app.tick();
     std::thread::sleep(Duration::from_millis(1100));
     app.tick();
@@ -398,7 +389,7 @@ fn startup_baseline_defers_resumed_recordings_until_growth() {
 fn new_recording_discovery_registers_without_a_shell_and_presents_thread_id() {
     let root = temp_root("new");
     let mut app = App::new();
-    app.watch_codex(root.clone());
+    app.watch_codex(root.to_path_buf());
     app.tick();
     let thread = "thread-1111-aaaa2222";
     let path = rollout_path(&root, "2026", "12", "17", "rollout-new.jsonl");
@@ -469,7 +460,7 @@ fn concurrent_threads_sharing_a_session_id_stay_distinct() {
     let a = rollout_path(&root, "2026", "12", "17", "rollout-a.jsonl");
     let b = rollout_path(&root, "2026", "12", "17", "rollout-b.jsonl");
     let mut app = App::new();
-    app.watch_codex(root.clone());
+    app.watch_codex(root.to_path_buf());
     app.tick();
     std::fs::write(&a, codex_recording("thread-a-1111", Some(shared))).unwrap();
     std::fs::write(&b, codex_recording("thread-b-2222", Some(shared))).unwrap();
@@ -805,7 +796,7 @@ fn recording_replacement_and_truncation_disconnect_without_ending() {
 fn stop_following_retains_history_and_removal_suppresses_rediscovery() {
     let root = temp_root("stop");
     let mut app = App::new();
-    app.watch_codex(root.clone());
+    app.watch_codex(root.to_path_buf());
     app.tick();
     let path = rollout_path(&root, "2026", "12", "17", "rollout-stop.jsonl");
     std::fs::write(&path, codex_recording("thread-stop", Some("session-stop"))).unwrap();
@@ -916,7 +907,7 @@ fn spawn_rooted_shell(app: &mut App) -> (ShellId, PathBuf) {
     cmd.env("GEV_CONFIG_DIR", crate::pty::launch_root().unwrap());
     let root = crate::pty::pane_environment(&mut cmd).unwrap().unwrap();
     let mut tab = PtyTab::spawn_command(80, 24, Path::new("shell"), cmd).unwrap();
-    tab.recording_root = Some(root.clone());
+    tab.recording_root = Some(root.to_path_buf());
     let id = app.insert_shell(tab, pane);
     app.set_kind_in(pane, pane::Kind::Shell(id));
     app.win.layout.set_focus(pane);
@@ -945,7 +936,7 @@ fn gev_turn(session: &str, turn: u64) -> String {
 fn concurrent_gev_and_codex_recordings_remain_independently_monitored() {
     let codex_root = temp_root("mixed-codex");
     let mut app = App::new();
-    app.watch_codex(codex_root.clone());
+    app.watch_codex(codex_root.to_path_buf());
     app.tick();
     let (shell, gev_root) = spawn_rooted_shell(&mut app);
     let gev_path = gev_recording(&gev_root, "gev-mixed");
@@ -1064,7 +1055,7 @@ fn codex_discovery_cost() {
             }
         }
     }
-    let mut watch = super::codex_watch::Watch::new(root.clone());
+    let mut watch = super::codex_watch::Watch::new(root.to_path_buf());
     let start = Instant::now();
     watch.scan(Instant::now());
     let baseline = start.elapsed();
@@ -1116,7 +1107,7 @@ fn codex_recorded_metadata_reaches_summary_presentation_and_index_title() {
     write_title_index(&root, &[json!({"id": uuid, "thread_name": "Indexed talk"})]);
 
     let mut app = App::new();
-    app.watch_codex(root.clone());
+    app.watch_codex(root.to_path_buf());
     app.tick();
     let path = rollout_path(
         &root,
@@ -1313,7 +1304,7 @@ fn codex_startup_monitoring_defaults_enabled_and_watch_flag_overrides_without_sa
     .unwrap();
 
     let mut default_app = App::new();
-    default_app.configure_codex_startup(root.clone(), false);
+    default_app.configure_codex_startup(root.to_path_buf(), false);
     assert!(default_app.monitor_codex);
     assert!(default_app.codex_monitoring_enabled());
     assert!(default_app.ws.has_codex_watch());
@@ -1321,7 +1312,7 @@ fn codex_startup_monitoring_defaults_enabled_and_watch_flag_overrides_without_sa
     // Saved preference disabled: normal startup configures the catalog only.
     let mut disabled = App::new();
     disabled.restore_appearance("monitor_codex=false\n");
-    disabled.configure_codex_startup(root.clone(), false);
+    disabled.configure_codex_startup(root.to_path_buf(), false);
     assert!(!disabled.monitor_codex);
     assert!(!disabled.codex_monitoring_enabled());
     assert!(!disabled.ws.has_codex_watch());
@@ -1345,7 +1336,7 @@ fn codex_startup_monitoring_defaults_enabled_and_watch_flag_overrides_without_sa
     // --watch-codex forces monitoring for this run without rewriting the preference.
     let mut app = App::new();
     app.restore_appearance("monitor_codex=false\n");
-    app.configure_codex_startup(root.clone(), true);
+    app.configure_codex_startup(root.to_path_buf(), true);
     assert!(!app.monitor_codex, "saved preference is unchanged");
     assert!(app.codex_monitoring_enabled());
     assert!(app.ws.has_codex_watch());
@@ -1381,7 +1372,7 @@ fn codex_startup_monitoring_defaults_enabled_and_watch_flag_overrides_without_sa
 fn disabling_codex_monitoring_stops_new_discovery_and_keeps_existing_readers() {
     let root = temp_root("toggle");
     let mut app = App::new();
-    app.watch_codex(root.clone());
+    app.watch_codex(root.to_path_buf());
     app.tick();
     let first_thread = "thread-first-toggle";
     let first = rollout_path(&root, "2026", "12", "17", "rollout-first.jsonl");

@@ -446,15 +446,7 @@ fn recorded_playback_and_seeking_update_repository_bar() {
         serde_json::json!({"kind":"session_end","session_id":"repo-ui","ts":"2026-12-17T00:00:06.000Z"}),
     ];
     let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
-    let dir = std::env::temp_dir().join(format!(
-        "gevh-repo-ui-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = crate::temp::TestDir::new("repo-ui");
     let path = dir.join("events.jsonl");
     std::fs::write(&path, &text).unwrap();
 

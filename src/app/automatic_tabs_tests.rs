@@ -22,7 +22,7 @@ fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
     }
 }
 
-fn root_dir() -> PathBuf {
+fn root_dir() -> crate::temp::TestDir {
     crate::pty::launch_root().unwrap()
 }
 

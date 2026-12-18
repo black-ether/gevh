@@ -14,7 +14,7 @@ use crossterm::execute;
 use ratatui::Terminal;
 
 use gevh::{
-    application_data_paths, draw, preference_candidates, save_preferences, seed_workspace,
+    application_data_paths, draw, preference_candidates, save_preferences, seed_workspace_guarded,
     start_metrics, App, Mode, PreferenceKind, SettingsPage,
 };
 
@@ -146,11 +146,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste,)?;
     let mut terminal = ratatui::init();
 
-    // Only the demo creates example files for clickable links.
+    // Only the demo creates example files for clickable links. The guard
+    // removes the runtime workspace when the process exits.
+    let _demo_workspace = if session.is_none() {
+        Some(seed_workspace_guarded()?)
+    } else {
+        None
+    };
     let mut app = if let Some(s) = session {
         s
     } else {
-        seed_workspace();
         App::new()
     };
     let data_paths = match application_data_paths() {
@@ -390,8 +395,7 @@ fn restore_workspace_from(
 #[cfg(test)]
 #[test]
 fn legacy_layout_only_seeds_a_missing_shared_workspace() -> io::Result<()> {
-    let dir = std::env::temp_dir().join(format!("gevh-layout-upgrade-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = gevh::temp::TestDir::new("layout-upgrade");
     let path = dir.join("layout.conf");
     let legacy = dir.join("execution-layout.conf");
     let mut app = App::from_session(gevh::session::Session::default());
@@ -416,7 +420,7 @@ fn legacy_layout_only_seeds_a_missing_shared_workspace() -> io::Result<()> {
 #[cfg(test)]
 #[test]
 fn first_launch_creates_the_shortcut_file_and_later_launches_preserve_it() -> io::Result<()> {
-    let directory = std::env::temp_dir().join(format!("gevh-first-launch-{}", std::process::id()));
+    let directory = gevh::temp::TestDir::new("first-launch");
     let path = directory.join("shortcuts.conf");
     let defaults = App::new().shortcuts.preferences();
     assert!(defaults.contains("Ctrl+c = Ctrl+c\n"));
@@ -437,20 +441,10 @@ fn first_launch_creates_the_shortcut_file_and_later_launches_preserve_it() -> io
 #[cfg(test)]
 mod preference_fallback_tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::Path;
 
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_base(label: &str) -> PathBuf {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "gevh-preference-fallback-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_base(label: &str) -> gevh::temp::TestDir {
+        gevh::temp::TestDir::new(label)
     }
 
     #[test]
@@ -666,19 +660,11 @@ fn wheel_bursts_preserve_coordinates_order_and_frame_boundaries() {
 
 #[test]
 fn watch_codex_flag_overrides_saved_preference_without_rewriting_it() {
-    let root = std::env::temp_dir().join(format!(
-        "gevh-watch-flag-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = gevh::temp::TestDir::new("watch-flag");
     let mut app = gevh::App::new();
     app.restore_appearance("monitor_codex=false\n");
     assert!(!app.monitor_codex);
-    app.configure_codex_startup(root.clone(), true);
+    app.configure_codex_startup(root.to_path_buf(), true);
     assert!(
         !app.monitor_codex,
         "--watch-codex does not change the saved preference"
@@ -690,14 +676,14 @@ fn watch_codex_flag_overrides_saved_preference_without_rewriting_it() {
 
     let mut disabled = gevh::App::new();
     disabled.restore_appearance("monitor_codex=false\n");
-    disabled.configure_codex_startup(root.clone(), false);
+    disabled.configure_codex_startup(root.to_path_buf(), false);
     assert!(
         disabled.next_wakeup().is_none(),
         "disabled startup starts no watcher"
     );
 
     let mut default = gevh::App::new();
-    default.configure_codex_startup(root.clone(), false);
+    default.configure_codex_startup(root.to_path_buf(), false);
     assert!(default.monitor_codex);
     assert_eq!(default.next_wakeup(), Some(Duration::from_millis(250)));
     let _ = std::fs::remove_dir_all(root);

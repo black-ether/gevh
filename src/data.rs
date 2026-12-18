@@ -226,14 +226,21 @@ const FILES: &[&str] = &[
     "tests/wall.rs",
 ];
 
-fn workspace_dir() -> PathBuf {
-    std::env::temp_dir().join("gevh-demo")
+fn workspace_slot() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static WORKSPACE_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+        std::sync::OnceLock::new();
+    WORKSPACE_DIR.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Creates a throwaway workspace of real files so the detail pane's `file://` links resolve to
-/// something a terminal can actually open. Small on purpose (a few hundred bytes each).
-pub fn seed_workspace() -> PathBuf {
-    let dir = workspace_dir();
+fn workspace_dir() -> PathBuf {
+    let mut slot = workspace_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.get_or_insert_with(|| crate::temp::runtime_path("demo-workspace"))
+        .clone()
+}
+
+fn seed_files(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir.join("src"));
     let _ = std::fs::create_dir_all(dir.join("tests"));
     for f in FILES {
@@ -245,6 +252,52 @@ pub fn seed_workspace() -> PathBuf {
             let _ = std::fs::write(&path, body);
         }
     }
+}
+
+/// A runtime demo workspace removed when dropped.
+pub struct DemoWorkspace {
+    dir: crate::temp::RuntimeDir,
+}
+
+impl DemoWorkspace {
+    pub fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for DemoWorkspace {
+    fn drop(&mut self) {
+        let mut slot = workspace_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_deref() == Some(self.dir.path()) {
+            *slot = None;
+        }
+    }
+}
+
+/// Creates a unique runtime demo workspace and removes it on drop.
+pub fn seed_workspace_guarded() -> std::io::Result<DemoWorkspace> {
+    let dir = crate::temp::RuntimeDir::try_new("demo-workspace")?;
+    {
+        let mut slot = workspace_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(dir.path().to_path_buf());
+    }
+    seed_files(dir.path());
+    Ok(DemoWorkspace { dir })
+}
+
+/// Creates a throwaway workspace of real files so the detail pane's `file://` links resolve to
+/// something a terminal can actually open. Small on purpose (a few hundred bytes each).
+///
+/// This unguarded helper retains the workspace for callers that need it beyond
+/// the call; the interactive demo uses [`seed_workspace_guarded`] so its
+/// runtime workspace is cleaned up on exit.
+pub fn seed_workspace() -> PathBuf {
+    let dir = workspace_dir();
+    seed_files(&dir);
     dir
 }
 
@@ -639,4 +692,24 @@ pub fn demo_question(seed: u64) -> (&'static str, Answer) {
 
 pub fn prototype_answer() -> Answer {
     Answer::Markdown("## Prompt received\n\nYour question is now a **brick in the Session**. A connected model's response will appear here.\n\n> Open D to inspect the context that accompanied the prompt.".into())
+}
+
+#[cfg(test)]
+mod demo_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_demo_workspace_uses_runtime_root_and_cleans_up_on_drop() {
+        let workspace = seed_workspace_guarded().unwrap();
+        let path = workspace.path().to_path_buf();
+        assert!(
+            path.starts_with(crate::temp::runtime_root()),
+            "{path:?} not under runtime root"
+        );
+        assert!(path.join("src").join("app.rs").is_file());
+        assert!(path.join("tests").join("wall.rs").is_file());
+        assert!(workspace_dir().starts_with(crate::temp::runtime_root()));
+        drop(workspace);
+        assert!(!path.exists(), "guarded demo workspace is removed on drop");
+    }
 }

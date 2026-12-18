@@ -270,7 +270,7 @@ mod tests {
         cmd.env("GEV_CONFIG_DIR", crate::pty::launch_root().unwrap());
         let root = crate::pty::pane_environment(&mut cmd).unwrap().unwrap();
         let mut tab = PtyTab::spawn_command(90, 30, Path::new("shell"), cmd).unwrap();
-        tab.recording_root = Some(root.clone());
+        tab.recording_root = Some(root.to_path_buf());
         let id = app.insert_shell(tab, pane);
         app.set_kind(pane::Kind::Shell(id));
         (id, root)
@@ -307,7 +307,7 @@ mod tests {
         };
         #[cfg(unix)]
         let cmd = CommandBuilder::new("/bin/sh");
-        app.attach_gev(cmd, root).unwrap();
+        app.attach_gev(cmd, root.to_path_buf()).unwrap();
         let id = app.ws.default_id();
         let shell = app
             .ws
@@ -320,9 +320,9 @@ mod tests {
         (id, shell)
     }
 
-    fn managed_launch(app: &mut App) -> (SessionId, ShellId, PathBuf) {
+    fn managed_launch(app: &mut App) -> (SessionId, ShellId, crate::temp::TestDir) {
         let root = crate::pty::launch_root().unwrap();
-        let (id, shell) = managed_launch_at(app, root.clone());
+        let (id, shell) = managed_launch_at(app, root.to_path_buf());
         (id, shell, root)
     }
 
@@ -870,7 +870,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
         ]);
         cmd.arg(&path);
         let mut tab = PtyTab::spawn_command(100, 30, Path::new("python"), cmd).unwrap();
-        tab.recording_root = Some(root.clone());
+        tab.recording_root = Some(root.to_path_buf());
         let id = app.insert_shell(tab, pane);
         app.set_kind_in(pane, pane::Kind::Shell(id));
         app.win.layout.set_focus(pane);
@@ -1179,7 +1179,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             };
             #[cfg(unix)]
             let cmd = CommandBuilder::new("/bin/sh");
-            app.attach_gev(cmd, root).unwrap();
+            app.attach_gev(cmd, root.to_path_buf()).unwrap();
             let waiting = app.ws.default_id();
             for view in app.win.views.ids().collect::<Vec<_>>() {
                 app.bind_session_view(view, waiting);

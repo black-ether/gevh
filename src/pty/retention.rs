@@ -502,19 +502,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "gevh-retention-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(label: &str) -> crate::temp::TestDir {
+        crate::temp::TestDir::new(label)
     }
 
     fn id(index: u64) -> String {
@@ -633,7 +623,7 @@ mod tests {
         let dir = temp_dir("active");
         let now = now();
         let recorder = super::super::recording::TerminalRecorder::start(
-            Some(dir.clone()),
+            Some(dir.to_path_buf()),
             super::super::recording::StartInfo {
                 shell_path: "/bin/sh".into(),
                 shell_title: "sh".into(),

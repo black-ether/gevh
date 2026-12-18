@@ -107,11 +107,8 @@ fn terminals_in_two_panes_keep_working_directory_and_environment_separate() {
     let (b, shell_b) = split_with_terminal(&mut app, crate::bsp::Dir::Horizontal);
     assert_ne!(shell_a, shell_b);
 
-    let dir_a = std::env::temp_dir().join(format!("gevh-own-a-{}", std::process::id()));
-    let dir_b = std::env::temp_dir().join(format!("gevh-own-b-{}", std::process::id()));
-    for dir in [&dir_a, &dir_b] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
+    let dir_a = crate::temp::TestDir::new("own-a");
+    let dir_b = crate::temp::TestDir::new("own-b");
     let posix_a = flavor(&app, shell_a) == "posix";
     let path_a = dir_a.to_string_lossy().replace('\\', "/");
     let path_b = dir_b.to_string_lossy().replace('\\', "/");
@@ -142,21 +139,19 @@ fn terminals_in_two_panes_keep_working_directory_and_environment_separate() {
     // Working directory: each pane reports its own and never the other's.
     let name_a = dir_a.file_name().unwrap().to_string_lossy().to_string();
     let name_b = dir_b.file_name().unwrap().to_string_lossy().to_string();
-    let pwd_a = text_a
-        .lines()
-        .find(|line| line.trim_start().starts_with("PWD_A:"))
-        .unwrap_or_default();
-    let pwd_b = text_b
-        .lines()
-        .find(|line| line.trim_start().starts_with("PWD_B:"))
-        .unwrap_or_default();
+    let compact_a: String = text_a.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_b: String = text_b.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        pwd_a.contains(&name_a) && !pwd_a.contains(&name_b),
-        "pane A working directory: {pwd_a:?}\n{text_a}"
+        compact_a.contains(&format!("PWD_A:"))
+            && compact_a.contains(&name_a)
+            && !compact_a.contains(&name_b),
+        "pane A working directory:\n{text_a}"
     );
     assert!(
-        pwd_b.contains(&name_b) && !pwd_b.contains(&name_a),
-        "pane B working directory: {pwd_b:?}\n{text_b}"
+        compact_b.contains(&format!("PWD_B:"))
+            && compact_b.contains(&name_b)
+            && !compact_b.contains(&name_a),
+        "pane B working directory:\n{text_b}"
     );
     assert!(
         !text_a.contains("PWD_B:"),
@@ -177,6 +172,7 @@ fn terminals_in_two_panes_keep_working_directory_and_environment_separate() {
     // Scrollback: B never saw A's output.
     assert!(!text_b.contains("ENV_A:"));
 
+    drop(app);
     for dir in [dir_a, dir_b] {
         let _ = std::fs::remove_dir_all(dir);
     }

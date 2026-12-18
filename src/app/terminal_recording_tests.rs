@@ -3,20 +3,10 @@
 use super::*;
 use crate::pty::recording::RecordingState;
 use crate::pty::PtyTab;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> std::path::PathBuf {
-    let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "gevh-app-terminal-recording-{label}-{}-{id}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(label: &str) -> crate::temp::TestDir {
+    crate::temp::TestDir::new(label)
 }
 
 fn spawn_recorded_shell(app: &mut App, dir: &std::path::Path) -> (crate::bsp::PaneId, ShellId) {
@@ -278,7 +268,7 @@ fn newly_spawned_terminal_gets_a_new_recording_identity() {
         24,
         &shell,
         portable_pty::CommandBuilder::new(&shell),
-        Some(dir.clone()),
+        Some(dir.to_path_buf()),
         crate::pty::RecorderOptions::default(),
     )
     .unwrap();
@@ -289,7 +279,7 @@ fn newly_spawned_terminal_gets_a_new_recording_identity() {
         24,
         &shell,
         portable_pty::CommandBuilder::new(&shell),
-        Some(dir.clone()),
+        Some(dir.to_path_buf()),
         crate::pty::RecorderOptions::default(),
     )
     .unwrap();
@@ -565,7 +555,7 @@ fn default_terminal_recording_uses_isolated_unified_directory() {
             .join("terminal-recordings")
     ));
     assert!(
-        expected.starts_with(std::env::temp_dir()),
+        expected.starts_with(crate::temp::tests_root()),
         "unit tests must not write to the developer's real home: {}",
         expected.display()
     );
@@ -581,7 +571,7 @@ fn default_terminal_recording_uses_isolated_unified_directory() {
 fn quit_confirmation_runs_retention_once_and_cancel_keeps_terminals_running() {
     let dir = temp_dir("quit-retention");
     let mut app = App::new();
-    app.set_recording_directory_override(dir.clone());
+    app.set_recording_directory_override(dir.to_path_buf());
     let (_pane, shell) = spawn_recorded_shell(&mut app, &dir);
     wait_for_output(&mut app, shell);
     let active_path = app.ws.shells[&shell].recording_path().unwrap();
@@ -650,7 +640,7 @@ fn quit_confirmation_runs_retention_once_and_cancel_keeps_terminals_running() {
 fn retention_preserves_active_recording_from_another_app_instance() {
     let dir = temp_dir("other-instance");
     let mut first = App::new();
-    first.set_recording_directory_override(dir.clone());
+    first.set_recording_directory_override(dir.to_path_buf());
     let mut second = App::new();
     let (_pane, shell) = spawn_recorded_shell(&mut second, &dir);
     wait_for_output(&mut second, shell);
@@ -734,7 +724,7 @@ fn recorder_failure_does_not_affect_terminal_and_feedback_is_not_repeated() {
         fail_once_after_records: Some(2),
         ..Default::default()
     };
-    let (_pane, shell) = spawn_recorded_shell_with(&mut app, Some(dir.clone()), options);
+    let (_pane, shell) = spawn_recorded_shell_with(&mut app, Some(dir.to_path_buf()), options);
     wait_for_output(&mut app, shell);
     wait_status(&mut app, shell, RecordingState::Incomplete);
     let path = app.ws.shells[&shell].recording_path().unwrap();
@@ -831,7 +821,7 @@ fn restoring_recording_preferences_updates_existing_terminals_without_restart() 
 fn newly_spawned_terminals_use_current_recording_settings() {
     let dir = temp_dir("new-settings");
     let mut app = App::new();
-    app.set_recording_directory_override(dir.clone());
+    app.set_recording_directory_override(dir.to_path_buf());
     app.set_terminal_input_recording(false);
     app.try_open_shell(&crate::shell::executable()).unwrap();
     let shell = app.focused_shell_id();
@@ -862,7 +852,7 @@ fn retention_limitation_is_preserved_and_reported_once() {
     // establish safely.
     std::fs::create_dir(&lock_path).unwrap();
     let mut app = App::new();
-    app.set_recording_directory_override(dir.clone());
+    app.set_recording_directory_override(dir.to_path_buf());
     app.confirm_quit = true;
     let _ = render_rows(&mut app, 100, 24);
     wait_for(&mut app, "retention did not finish", |app| {

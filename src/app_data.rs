@@ -13,6 +13,15 @@ use std::path::{Path, PathBuf};
 const GEV_DIR: &str = ".gev";
 const GEVH_DIR: &str = "gevh";
 
+/// Environment override for the shared temporary-artifact root.
+pub(crate) const TMP_DIR_ENV: &str = "GEV_TMP_DIR";
+/// Owner component under the shared temporary-artifact root.
+pub(crate) const TMP_OWNER: &str = "gevh";
+/// Test-fixture purpose component under the gevh owner.
+pub(crate) const TMP_TESTS: &str = "tests";
+/// Short-lived runtime purpose component under the gevh owner.
+pub(crate) const TMP_RUNTIME: &str = "runtime";
+
 /// Resolved canonical paths for gevh's persistent application data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicationDataPaths {
@@ -21,6 +30,16 @@ pub struct ApplicationDataPaths {
     pub shortcuts: PathBuf,
     pub layout: PathBuf,
     pub terminal_recordings: PathBuf,
+}
+
+/// Resolved gevh-owned temporary artifact roots following the shared
+/// `<GEV_TMP_DIR or ~/.gev/tmp>/<owner>/<purpose>/<artifact>` convention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemporaryArtifactPaths {
+    pub root: PathBuf,
+    pub owner_root: PathBuf,
+    pub tests: PathBuf,
+    pub runtime: PathBuf,
 }
 
 /// Preference files with a legacy read fallback.
@@ -98,6 +117,35 @@ pub(crate) fn application_data_paths_with(
     app_data_paths_for_home(&home)
 }
 
+/// Resolve gevh's temporary-artifact roots from an environment lookup.
+/// `GEV_TMP_DIR`, when set and non-empty, replaces `<home>/.gev/tmp` while
+/// the `gevh/tests` and `gevh/runtime` ownership layout stays intact.
+/// Resolution creates nothing.
+pub(crate) fn temporary_paths_with(
+    get: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<TemporaryArtifactPaths> {
+    let root = match get_non_empty(&get, TMP_DIR_ENV) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let data = application_data_paths_with(&get)?;
+            let gev_root = data.root.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "cannot resolve the shared .gev temporary root",
+                )
+            })?;
+            gev_root.join("tmp")
+        }
+    };
+    let owner_root = root.join(TMP_OWNER);
+    Ok(TemporaryArtifactPaths {
+        tests: owner_root.join(TMP_TESTS),
+        runtime: owner_root.join(TMP_RUNTIME),
+        owner_root,
+        root,
+    })
+}
+
 fn env_get(key: &str) -> Option<OsString> {
     std::env::var_os(key)
 }
@@ -169,17 +217,9 @@ pub fn preference_candidates(paths: &ApplicationDataPaths, kind: PreferenceKind)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_base(label: &str) -> PathBuf {
-        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let base =
-            std::env::temp_dir().join(format!("gevh-app-data-{label}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        base
+    fn temp_base(label: &str) -> crate::temp::TestDir {
+        crate::temp::TestDir::new(label)
     }
 
     fn os(value: &str) -> Option<OsString> {
@@ -362,6 +402,54 @@ mod tests {
         assert_eq!(
             preference_candidates_for(&paths, None, PreferenceKind::Appearance),
             vec![paths.appearance.clone()]
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn temporary_roots_follow_gev_owner_purpose_layout_and_override() {
+        let base = temp_base("tmp");
+        let home = base.join("home");
+        let resolved = temporary_paths_with(|key| match key {
+            "HOME" => Some(home.clone().into_os_string()),
+            "GEV_TMP_DIR" => None,
+            _ => None,
+        })
+        .unwrap();
+        let expected_root = std::path::absolute(&home).unwrap().join(".gev").join("tmp");
+        assert_eq!(resolved.root, expected_root);
+        assert_eq!(resolved.owner_root, expected_root.join("gevh"));
+        assert_eq!(resolved.tests, expected_root.join("gevh").join("tests"));
+        assert_eq!(resolved.runtime, expected_root.join("gevh").join("runtime"));
+        assert!(!resolved.root.exists());
+        let persistent = app_data_paths_for_home(&home).unwrap();
+        assert!(!persistent.root.starts_with(&resolved.root));
+        assert!(!persistent.terminal_recordings.starts_with(&resolved.root));
+        assert!(!resolved.tests.starts_with(&persistent.root));
+        assert!(!resolved.runtime.starts_with(&persistent.root));
+
+        let scratch = base.join("scratch");
+        let overridden = temporary_paths_with(|key| match key {
+            "HOME" => Some(home.clone().into_os_string()),
+            "GEV_TMP_DIR" => Some(scratch.clone().into_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(overridden.root, scratch);
+        assert_eq!(overridden.tests, scratch.join("gevh").join("tests"));
+        assert_eq!(overridden.runtime, scratch.join("gevh").join("runtime"));
+        assert!(!overridden.root.exists());
+
+        let blank = temporary_paths_with(|key| match key {
+            "HOME" => Some(home.clone().into_os_string()),
+            "GEV_TMP_DIR" => Some(OsString::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(blank, resolved);
+        assert_eq!(
+            temporary_paths_with(|_| None).unwrap_err().kind(),
+            io::ErrorKind::NotFound
         );
         let _ = std::fs::remove_dir_all(base);
     }
