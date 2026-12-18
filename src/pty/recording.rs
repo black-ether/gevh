@@ -5,12 +5,21 @@
 //! thread. The format is JSONL with one versioned event per line; arbitrary
 //! input/output bytes use standard base64 so invalid UTF-8, split Unicode and
 //! escape sequences round-trip unchanged.
+//!
+//! Queue limits are bounded: an individual event larger than `queue_bytes`
+//! cannot fit and is dropped into the explicit `recording_gap` accounting
+//! (which also makes the recording incomplete). Flushing a `BufWriter` makes
+//! records visible to other processes at ordinary filesystem level; it is not
+//! `fsync` and does not promise power-loss durability. On a shutdown timeout,
+//! the recorder detaches from the writer but the writer keeps ownership of the
+//! recording file and companion lock until it finishes draining accepted events
+//! and writes an incomplete `recording_end`.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -21,9 +30,11 @@ pub(crate) const FORMAT_NAME: &str = "gevh-terminal-recording";
 pub(crate) const FORMAT_VERSION: u32 = 1;
 const BYTE_ENCODING: &str = "base64";
 const WRITER_BUFFER_BYTES: usize = 64 * 1024;
+const WRITER_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_QUEUE_EVENTS: usize = 256;
 pub(crate) const DEFAULT_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_TIMEOUT_REASON: &str = "recorder writer did not finish before the shutdown deadline";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +85,14 @@ pub(crate) struct RecorderOptions {
     pub(crate) paused_writer: bool,
     #[cfg(test)]
     pub(crate) fail_once_after_records: Option<u64>,
+    #[cfg(test)]
+    pub(crate) gate_after_records: Option<u64>,
+    #[cfg(test)]
+    pub(crate) gate_after_end_write: bool,
+    #[cfg(test)]
+    pub(crate) writer_delay: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) flush_interval: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +128,59 @@ struct Shared {
     state: Mutex<WriterState>,
     wake: Condvar,
     status: Mutex<RecordingStatus>,
+    #[cfg(test)]
+    gate: Option<Arc<TestWriterGate>>,
+}
+
+#[cfg(test)]
+struct TestWriterGate {
+    state: Mutex<TestGateState>,
+    wake: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestGateState {
+    entered: bool,
+    released: bool,
+}
+
+#[cfg(test)]
+impl TestWriterGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TestGateState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn block(&self) {
+        let mut state = lock(&self.state);
+        state.entered = true;
+        self.wake.notify_all();
+        while !state.released {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn wait_until_entered(&self) {
+        let mut state = lock(&self.state);
+        while !state.entered {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let mut state = lock(&self.state);
+        state.released = true;
+        self.wake.notify_all();
+    }
 }
 
 struct WriterState {
@@ -119,6 +191,7 @@ struct WriterState {
     closing: Option<CloseRequest>,
     writer_finished: bool,
     loss_reason: Option<String>,
+    abandoned_reason: Option<String>,
     #[cfg(test)]
     paused: bool,
 }
@@ -324,6 +397,41 @@ impl TerminalRecorderHandle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_until_gate_entered(&self) {
+        if let Some(gate) = &self.shared.gate {
+            gate.wait_until_entered();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_gate(&self) {
+        if let Some(gate) = &self.shared.gate {
+            gate.release();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_until_writer_finished(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.shared.state);
+        loop {
+            if state.writer_finished {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .shared
+                .wake
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+
     fn set_status(&self, state: RecordingState, reason: Option<String>) {
         let mut status = lock(&self.shared.status);
         status.state = state;
@@ -337,6 +445,18 @@ impl TerminalRecorderHandle {
         state.queued_bytes = 0;
         state.pending_gap = None;
         self.shared.wake.notify_one();
+    }
+}
+
+fn combined_loss_reason(state: &WriterState) -> Option<String> {
+    match (
+        state.loss_reason.as_deref(),
+        state.abandoned_reason.as_deref(),
+    ) {
+        (Some(loss), Some(abandoned)) if loss != abandoned => Some(format!("{loss}; {abandoned}")),
+        (Some(loss), _) => Some(loss.to_owned()),
+        (None, Some(abandoned)) => Some(abandoned.to_owned()),
+        (None, None) => None,
     }
 }
 
@@ -370,6 +490,9 @@ impl TerminalRecorder {
                 reason: Some("cannot resolve application data directory".into()),
             }
         };
+        #[cfg(test)]
+        let gate = (options.gate_after_records.is_some() || options.gate_after_end_write)
+            .then(|| Arc::new(TestWriterGate::new()));
         let handle = TerminalRecorderHandle {
             shared: Arc::new(Shared {
                 recording_id,
@@ -383,11 +506,14 @@ impl TerminalRecorder {
                     closing: None,
                     writer_finished: directory.is_none(),
                     loss_reason: None,
+                    abandoned_reason: None,
                     #[cfg(test)]
                     paused: options.paused_writer,
                 }),
                 wake: Condvar::new(),
                 status: Mutex::new(initial_status),
+                #[cfg(test)]
+                gate,
             }),
         };
         let Some(directory) = directory else {
@@ -455,6 +581,8 @@ impl TerminalRecorder {
         };
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let mut finished = false;
+        let mut timed_out = false;
+        let mut timeout_status_reason = None;
         {
             let mut state = lock(&self.handle.shared.state);
             loop {
@@ -467,6 +595,15 @@ impl TerminalRecorder {
                 }
                 let now = Instant::now();
                 if now >= deadline {
+                    // Linearize the shutdown deadline under the same lock the
+                    // writer uses to commit its final status. Keep queued
+                    // events and pending gaps intact for the detached writer to
+                    // drain; they are accepted data, not discarded data.
+                    if state.abandoned_reason.is_none() {
+                        state.abandoned_reason = Some(SHUTDOWN_TIMEOUT_REASON.into());
+                    }
+                    timeout_status_reason = combined_loss_reason(&state);
+                    timed_out = true;
                     break;
                 }
                 let (next, _) = self
@@ -486,14 +623,13 @@ impl TerminalRecorder {
                 );
                 self.handle.mark_writer_finished();
             }
-        } else {
-            // A wedged writer must not block application exit indefinitely.
+        } else if timed_out {
+            // A wedged writer must not block application exit indefinitely. The
+            // detached writer retains the file and lock until it can finish and
+            // must write an incomplete end record because of abandoned_reason.
             drop(thread);
-            self.handle.set_status(
-                RecordingState::Incomplete,
-                Some("recorder writer did not finish before the shutdown deadline".into()),
-            );
-            self.handle.mark_writer_finished();
+            self.handle
+                .set_status(RecordingState::Incomplete, timeout_status_reason);
         }
     }
 }
@@ -539,7 +675,12 @@ fn writer_main(
             return;
         }
     };
-    let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
         Ok(file) => file,
         Err(error) => {
             handle.set_status(
@@ -551,6 +692,16 @@ fn writer_main(
         }
     };
     let mut writer = BufWriter::with_capacity(WRITER_BUFFER_BYTES, file);
+    let flush_interval = {
+        #[cfg(test)]
+        {
+            options.flush_interval.unwrap_or(WRITER_FLUSH_INTERVAL)
+        }
+        #[cfg(not(test))]
+        {
+            WRITER_FLUSH_INTERVAL
+        }
+    };
     let mut seq = 1u64;
     let mut records_written = 0u64;
 
@@ -575,23 +726,48 @@ fn writer_main(
         },
     };
     if let Err(error) = write_envelope(&mut writer, &start_record).and_then(|()| writer.flush()) {
-        let reason = write_failure_marker(
-            &mut writer,
+        fail_recording(
+            &handle,
+            writer,
             &mut seq,
             &mut records_written,
             "start",
             &error.to_string(),
             false,
         );
-        handle.set_status(RecordingState::Incomplete, Some(reason));
-        handle.mark_writer_finished();
         return;
     }
     seq += 1;
     records_written += 1;
+    maybe_wait_gate_after_records(&handle, &options, records_written);
+    let mut last_flush = Instant::now();
+    let mut dirty = false;
 
     loop {
-        let item = {
+        // Enforce the maximum ordinary buffering interval even under sustained
+        // output, where the queue may never become empty.
+        if dirty && last_flush.elapsed() >= flush_interval {
+            if let Err(error) = writer.flush() {
+                fail_recording(
+                    &handle,
+                    writer,
+                    &mut seq,
+                    &mut records_written,
+                    "flush",
+                    &error.to_string(),
+                    false,
+                );
+                return;
+            }
+            dirty = false;
+            last_flush = Instant::now();
+        }
+
+        enum Next {
+            Item(WriterItem),
+            Flush,
+        }
+        let next = {
             let mut state = lock(&handle.shared.state);
             loop {
                 #[cfg(test)]
@@ -604,39 +780,72 @@ fn writer_main(
                 }
                 if let Some(item) = state.queue.pop_front() {
                     state.queued_bytes = state.queued_bytes.saturating_sub(item.data_len());
-                    break WriterItem::from(item);
+                    break Next::Item(WriterItem::from(item));
                 }
                 if let Some(gap) = state.pending_gap.take() {
-                    break WriterItem::Gap(gap);
+                    break Next::Item(WriterItem::Gap(gap));
                 }
                 if let Some(close) = state.closing.take() {
-                    break WriterItem::Close(close);
+                    break Next::Item(WriterItem::Close(close));
                 }
-                state = handle
-                    .shared
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if dirty {
+                    let elapsed = last_flush.elapsed();
+                    if elapsed >= flush_interval {
+                        break Next::Flush;
+                    }
+                    let (waiting, _) = handle
+                        .shared
+                        .wake
+                        .wait_timeout(state, flush_interval.saturating_sub(elapsed))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = waiting;
+                } else {
+                    state = handle
+                        .shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
             }
+        };
+        let item = match next {
+            Next::Flush => {
+                if let Err(error) = writer.flush() {
+                    fail_recording(
+                        &handle,
+                        writer,
+                        &mut seq,
+                        &mut records_written,
+                        "flush",
+                        &error.to_string(),
+                        false,
+                    );
+                    return;
+                }
+                dirty = false;
+                last_flush = Instant::now();
+                continue;
+            }
+            Next::Item(item) => item,
         };
 
         if let Some(failure) = injected_write_failure(&mut options, records_written) {
-            let reason = write_failure_marker(
-                &mut writer,
+            fail_recording(
+                &handle,
+                writer,
                 &mut seq,
                 &mut records_written,
                 "write",
                 &failure.to_string(),
                 false,
             );
-            handle.set_status(RecordingState::Incomplete, Some(reason));
-            handle.mark_writer_finished();
             return;
         }
 
         match item {
             WriterItem::Event(event) => {
                 let timestamp_unix_ms = event.timestamp_unix_ms;
+                let is_capture_state = matches!(event.body, EventBody::CaptureState { .. });
                 let body = match event.body {
                     EventBody::Input { origin, bytes } => Body::Input {
                         origin,
@@ -658,38 +867,45 @@ fn writer_main(
                     body,
                 };
                 if let Err(error) = write_envelope(&mut writer, &record) {
-                    let reason = write_failure_marker(
-                        &mut writer,
+                    fail_recording(
+                        &handle,
+                        writer,
                         &mut seq,
                         &mut records_written,
                         "write",
                         &error.to_string(),
                         false,
                     );
-                    handle.set_status(RecordingState::Incomplete, Some(reason));
-                    handle.mark_writer_finished();
                     return;
                 }
                 seq += 1;
                 records_written += 1;
-                let flush_now = {
+                maybe_wait_gate_after_records(&handle, &options, records_written);
+                #[cfg(test)]
+                if let Some(delay) = options.writer_delay {
+                    thread::sleep(delay);
+                }
+                let flush_now = is_capture_state || {
                     let state = lock(&handle.shared.state);
-                    state.queue.is_empty() && state.pending_gap.is_none()
+                    state.queue.is_empty()
                 };
                 if flush_now {
                     if let Err(error) = writer.flush() {
-                        let reason = write_failure_marker(
-                            &mut writer,
+                        fail_recording(
+                            &handle,
+                            writer,
                             &mut seq,
                             &mut records_written,
                             "flush",
                             &error.to_string(),
                             false,
                         );
-                        handle.set_status(RecordingState::Incomplete, Some(reason));
-                        handle.mark_writer_finished();
                         return;
                     }
+                    dirty = false;
+                    last_flush = Instant::now();
+                } else {
+                    dirty = true;
                 }
             }
             WriterItem::Gap(gap) => {
@@ -707,91 +923,267 @@ fn writer_main(
                     },
                 };
                 if let Err(error) = write_envelope(&mut writer, &record) {
-                    let reason = write_failure_marker(
-                        &mut writer,
+                    fail_recording(
+                        &handle,
+                        writer,
                         &mut seq,
                         &mut records_written,
                         "gap",
                         &error.to_string(),
                         false,
                     );
-                    handle.set_status(RecordingState::Incomplete, Some(reason));
-                    handle.mark_writer_finished();
                     return;
                 }
                 seq += 1;
                 records_written += 1;
-            }
-            WriterItem::Close(close) => {
-                let loss_reason = lock(&handle.shared.state).loss_reason.clone();
-                let mut terminal_end_confirmed = false;
-                if let Some(status) = close.process_status.as_deref() {
-                    let record = Envelope {
-                        format: FORMAT_NAME,
-                        version: FORMAT_VERSION,
-                        seq,
-                        timestamp_unix_ms: now_unix_ms(),
-                        body: Body::TerminalEnd {
-                            confirmed: true,
-                            status,
-                        },
-                    };
-                    if let Err(error) = write_envelope(&mut writer, &record) {
-                        let reason = write_failure_marker(
-                            &mut writer,
-                            &mut seq,
-                            &mut records_written,
-                            "terminal_end",
-                            &error.to_string(),
-                            false,
-                        );
-                        handle.set_status(RecordingState::Incomplete, Some(reason));
-                        handle.mark_writer_finished();
-                        return;
-                    }
-                    seq += 1;
-                    records_written += 1;
-                    terminal_end_confirmed = true;
-                }
-                let complete = loss_reason.is_none();
-                let event_count = seq - 1;
-                let record = Envelope {
-                    format: FORMAT_NAME,
-                    version: FORMAT_VERSION,
-                    seq,
-                    timestamp_unix_ms: now_unix_ms(),
-                    body: Body::RecordingEnd {
-                        complete,
-                        event_count,
-                        terminal_end_confirmed,
-                        reason: loss_reason.as_deref(),
-                    },
-                };
-                if let Err(error) =
-                    write_envelope(&mut writer, &record).and_then(|()| writer.flush())
-                {
-                    let reason = write_failure_marker(
-                        &mut writer,
+                maybe_wait_gate_after_records(&handle, &options, records_written);
+                // Gaps report loss and must become visible without waiting for
+                // another event to drain the queue or for the timer.
+                if let Err(error) = writer.flush() {
+                    fail_recording(
+                        &handle,
+                        writer,
                         &mut seq,
                         &mut records_written,
-                        "recording_end",
+                        "flush",
                         &error.to_string(),
-                        terminal_end_confirmed,
+                        false,
                     );
-                    handle.set_status(RecordingState::Incomplete, Some(reason));
-                    handle.mark_writer_finished();
                     return;
                 }
-                if complete {
-                    handle.set_status(RecordingState::Complete, None);
-                } else {
-                    handle.set_status(RecordingState::Incomplete, loss_reason);
-                }
-                handle.mark_writer_finished();
+                dirty = false;
+                last_flush = Instant::now();
+            }
+            WriterItem::Close(close) => {
+                terminal_end_cleanup(
+                    &handle,
+                    writer,
+                    &mut seq,
+                    &mut records_written,
+                    close,
+                    &options,
+                );
                 return;
             }
         }
     }
+}
+
+fn terminal_end_cleanup(
+    handle: &TerminalRecorderHandle,
+    mut writer: BufWriter<File>,
+    seq: &mut u64,
+    records_written: &mut u64,
+    close: CloseRequest,
+    options: &RecorderOptions,
+) {
+    let mut terminal_end_confirmed = false;
+    if let Some(status) = close.process_status.as_deref() {
+        let record = Envelope {
+            format: FORMAT_NAME,
+            version: FORMAT_VERSION,
+            seq: *seq,
+            timestamp_unix_ms: now_unix_ms(),
+            body: Body::TerminalEnd {
+                confirmed: true,
+                status,
+            },
+        };
+        if let Err(error) = write_envelope(&mut writer, &record) {
+            fail_recording(
+                handle,
+                writer,
+                seq,
+                records_written,
+                "terminal_end",
+                &error.to_string(),
+                false,
+            );
+            return;
+        }
+        *seq += 1;
+        *records_written += 1;
+        terminal_end_confirmed = true;
+        maybe_wait_gate_after_records(handle, options, *records_written);
+    }
+    // Flush all accepted events and terminal_end before recording_end so the
+    // end record starts at a known, complete line boundary.
+    if let Err(error) = writer.flush() {
+        fail_recording(
+            handle,
+            writer,
+            seq,
+            records_written,
+            "flush",
+            &error.to_string(),
+            terminal_end_confirmed,
+        );
+        return;
+    }
+    let end_offset = match writer.get_ref().metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            fail_recording(
+                handle,
+                writer,
+                seq,
+                records_written,
+                "recording_end",
+                &error.to_string(),
+                terminal_end_confirmed,
+            );
+            return;
+        }
+    };
+
+    let mut written_reason = {
+        let state = lock(&handle.shared.state);
+        combined_loss_reason(&state)
+    };
+    let mut written_complete = written_reason.is_none();
+    if let Err(error) = write_recording_end(
+        &mut writer,
+        *seq,
+        written_complete,
+        terminal_end_confirmed,
+        written_reason.as_deref(),
+    ) {
+        fail_recording(
+            handle,
+            writer,
+            seq,
+            records_written,
+            "recording_end",
+            &error.to_string(),
+            terminal_end_confirmed,
+        );
+        return;
+    }
+    #[cfg(test)]
+    if options.gate_after_end_write {
+        if let Some(gate) = &handle.shared.gate {
+            gate.block();
+        }
+    }
+
+    loop {
+        let mut state = lock(&handle.shared.state);
+        let latest_reason = combined_loss_reason(&state);
+        let latest_complete = latest_reason.is_none();
+        if latest_complete == written_complete
+            && (latest_complete || latest_reason == written_reason)
+        {
+            {
+                let mut status = lock(&handle.shared.status);
+                if latest_complete {
+                    status.state = RecordingState::Complete;
+                    status.reason = None;
+                } else {
+                    status.state = RecordingState::Incomplete;
+                    status.reason = latest_reason;
+                }
+            }
+            state.writer_finished = true;
+            state.queue.clear();
+            state.queued_bytes = 0;
+            state.pending_gap = None;
+            handle.shared.wake.notify_all();
+            return;
+        }
+        drop(state);
+        // The shutdown deadline established an abandoned/incomplete state while
+        // the complete end record was being written. Rewrite the tail from the
+        // known record boundary so no valid complete marker remains.
+        let rewritten = truncate_writer_to(&mut writer, end_offset).and_then(|()| {
+            write_recording_end(
+                &mut writer,
+                *seq,
+                latest_complete,
+                terminal_end_confirmed,
+                latest_reason.as_deref(),
+            )
+        });
+        if let Err(error) = rewritten {
+            let reason = format!("cannot rewrite recording end after shutdown timeout: {error}");
+            handle.set_status(RecordingState::Incomplete, Some(reason));
+            handle.mark_writer_finished();
+            return;
+        }
+        written_complete = latest_complete;
+        written_reason = latest_reason;
+    }
+}
+
+#[cfg(test)]
+fn maybe_wait_gate_after_records(
+    handle: &TerminalRecorderHandle,
+    options: &RecorderOptions,
+    records_written: u64,
+) {
+    if options.gate_after_records == Some(records_written) {
+        if let Some(gate) = &handle.shared.gate {
+            gate.block();
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn maybe_wait_gate_after_records(
+    _handle: &TerminalRecorderHandle,
+    _options: &RecorderOptions,
+    _records_written: u64,
+) {
+}
+
+fn write_recording_end(
+    writer: &mut BufWriter<File>,
+    seq: u64,
+    complete: bool,
+    terminal_end_confirmed: bool,
+    reason: Option<&str>,
+) -> io::Result<()> {
+    let record = Envelope {
+        format: FORMAT_NAME,
+        version: FORMAT_VERSION,
+        seq,
+        timestamp_unix_ms: now_unix_ms(),
+        body: Body::RecordingEnd {
+            complete,
+            event_count: seq - 1,
+            terminal_end_confirmed,
+            reason,
+        },
+    };
+    write_envelope(writer, &record).and_then(|()| writer.flush())
+}
+
+fn truncate_writer_to(writer: &mut BufWriter<File>, len: u64) -> io::Result<()> {
+    writer.flush()?;
+    let file = writer.get_mut();
+    file.set_len(len)?;
+    file.seek(SeekFrom::Start(len))?;
+    Ok(())
+}
+
+fn fail_recording(
+    handle: &TerminalRecorderHandle,
+    writer: BufWriter<File>,
+    seq: &mut u64,
+    records_written: &mut u64,
+    operation: &str,
+    message: &str,
+    terminal_end_confirmed: bool,
+) {
+    let reason = write_failure_marker(
+        writer,
+        seq,
+        records_written,
+        operation,
+        message,
+        terminal_end_confirmed,
+    );
+    handle.set_status(RecordingState::Incomplete, Some(reason));
+    handle.mark_writer_finished();
 }
 
 impl From<Queued> for WriterItem {
@@ -831,6 +1223,136 @@ pub(crate) fn recording_lock_path(path: &Path) -> PathBuf {
     path.with_extension("jsonl.lock")
 }
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) identity: FileIdentity,
+    pub(crate) modified: SystemTime,
+}
+
+pub(crate) fn file_identity(file: &File) -> io::Result<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok(FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        let success =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut information) };
+        if success == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(FileIdentity {
+            volume_serial: information.dwVolumeSerialNumber,
+            file_index: (u64::from(information.nFileIndexHigh) << 32)
+                | u64::from(information.nFileIndexLow),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "filesystem identity is unavailable on this platform",
+        ))
+    }
+}
+
+pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
+    let metadata = file.metadata()?;
+    Ok(FileStamp {
+        identity: file_identity(file)?,
+        modified: metadata.modified()?,
+    })
+}
+
+pub(crate) fn plain_path_stamp(path: &Path) -> io::Result<FileStamp> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || is_link_metadata(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a plain file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileStamp {
+            identity: FileIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+            modified: metadata.modified()?,
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let handle_metadata = file.metadata()?;
+        if !handle_metadata.is_file() || is_link_metadata(&handle_metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a plain file",
+            ));
+        }
+        Ok(FileStamp {
+            identity: file_identity(&file)?,
+            modified: handle_metadata.modified()?,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "filesystem identity is unavailable on this platform",
+        ))
+    }
+}
+
+fn is_link_metadata(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 struct RecordingLock {
     file: Option<File>,
     path: PathBuf,
@@ -860,21 +1382,38 @@ impl RecordingLock {
 
 impl Drop for RecordingLock {
     fn drop(&mut self) {
-        // Release the lock before unlinking; retention cleanup uses the same
-        // companion lock to distinguish active recordings from abandoned ones.
-        self.file.take();
-        let _ = fs::remove_file(&self.path);
+        let Some(file) = self.file.take() else {
+            return;
+        };
+        // Keep the lock held while unlinking and only remove the path if it
+        // still names this lock object; a replaced lock path belongs to a newer
+        // owner and must be preserved.
+        let same_object = file_identity(&file).ok().is_some_and(|expected| {
+            plain_path_stamp(&self.path)
+                .map(|stamp| stamp.identity == expected)
+                .unwrap_or(false)
+        });
+        if same_object {
+            let _ = fs::remove_file(&self.path);
+        }
+        drop(file);
     }
 }
 
 fn write_failure_marker(
-    writer: &mut BufWriter<File>,
+    mut writer: BufWriter<File>,
     seq: &mut u64,
     records_written: &mut u64,
     operation: &str,
     message: &str,
     terminal_end_confirmed: bool,
 ) -> String {
+    // Preserve already-buffered complete records before recovery discards the
+    // buffer. For a failed recording_end, never retry flushing it: it could
+    // complete a misleading complete marker.
+    if operation != "recording_end" {
+        let _ = writer.flush();
+    }
     let failure = Envelope {
         format: FORMAT_NAME,
         version: FORMAT_VERSION,
@@ -882,10 +1421,23 @@ fn write_failure_marker(
         timestamp_unix_ms: now_unix_ms(),
         body: Body::RecordingFailure { operation, message },
     };
-    if write_envelope(writer, &failure).is_ok() {
-        *seq += 1;
-        *records_written += 1;
+    let failure_line = serialize_envelope(&failure).ok();
+    let (file, _) = writer.into_parts();
+    let Ok(file) = recover_file_after_write_failure(file) else {
+        // Do not append to a potentially torn line when the boundary cannot be
+        // re-established: the missing/invalid end record already leaves the
+        // file recognizably incomplete.
+        return message.to_owned();
+    };
+    let mut writer = BufWriter::with_capacity(WRITER_BUFFER_BYTES, file);
+    let Some(failure_line) = failure_line else {
+        return message.to_owned();
+    };
+    if writer.write_all(&failure_line).is_err() {
+        return message.to_owned();
     }
+    *seq += 1;
+    *records_written += 1;
     let event_count = *seq - 1;
     let end = Envelope {
         format: FORMAT_NAME,
@@ -899,8 +1451,32 @@ fn write_failure_marker(
             reason: Some(message),
         },
     };
-    let _ = write_envelope(writer, &end).and_then(|()| writer.flush());
+    let Ok(end_line) = serialize_envelope(&end) else {
+        return message.to_owned();
+    };
+    let _ = writer.write_all(&end_line).and_then(|()| writer.flush());
     message.to_owned()
+}
+
+fn recover_file_after_write_failure(mut file: File) -> io::Result<File> {
+    let len = file.metadata()?.len();
+    let mut boundary = 0u64;
+    let mut end = len;
+    let mut buffer = [0u8; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let count = usize::try_from(end - start).unwrap_or(buffer.len());
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer[..count])?;
+        if let Some(position) = buffer[..count].iter().rposition(|&byte| byte == b'\n') {
+            boundary = start + u64::try_from(position + 1).unwrap_or(0);
+            break;
+        }
+        end = start;
+    }
+    file.set_len(boundary)?;
+    file.seek(SeekFrom::Start(boundary))?;
+    Ok(file)
 }
 
 #[derive(Serialize)]
@@ -972,9 +1548,15 @@ enum Body<'a> {
     },
 }
 
+fn serialize_envelope(record: &Envelope<'_>) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 fn write_envelope(writer: &mut impl Write, record: &Envelope<'_>) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, record).map_err(io::Error::other)?;
-    writer.write_all(b"\n")
+    let line = serialize_envelope(record)?;
+    writer.write_all(&line)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1675,6 +2257,434 @@ mod tests {
         assert_eq!(end["kind"], "recording_end");
         assert_eq!(end["complete"], false);
         assert!(end["reason"].as_str().unwrap().contains("injected"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shutdown_timeout_preserves_queued_event_and_never_commits_complete() {
+        let dir = temp_dir("shutdown-timeout");
+        let options = RecorderOptions {
+            gate_after_records: Some(1),
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        let lock_path = recording_lock_path(&path);
+        handle.wait_until_gate_entered();
+        handle.record_output(b"accepted-behind-gate");
+        let start = Instant::now();
+        let status = recorder.finalize(Some("exited: 0".into()));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= SHUTDOWN_TIMEOUT && elapsed < SHUTDOWN_TIMEOUT + Duration::from_secs(1),
+            "unexpected bounded shutdown duration: {elapsed:?}"
+        );
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        assert!(status
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("shutdown deadline"));
+
+        // The detached writer still owns the recording and its companion lock.
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(TryLockError::WouldBlock)),
+            "detached writer must keep the companion lock until it finishes"
+        );
+        drop(probe);
+
+        handle.release_gate();
+        assert!(handle.wait_until_writer_finished(Duration::from_secs(5)));
+        let final_status = handle.status();
+        assert_eq!(
+            final_status.state,
+            RecordingState::Incomplete,
+            "{final_status:?}"
+        );
+        assert!(final_status
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("shutdown deadline"));
+        let records = read_records(&path);
+        assert_sequences(&records);
+        let mut output = Vec::new();
+        for record in &records {
+            match record["kind"].as_str().unwrap() {
+                "output" => output.extend(event_bytes(record)),
+                "terminal_end" => {
+                    assert_eq!(record["confirmed"], true);
+                    assert_eq!(record["status"], "exited: 0");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(output, b"accepted-behind-gate");
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["terminal_end_confirmed"], true);
+        assert!(end["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shutdown deadline"));
+        assert!(!records
+            .iter()
+            .any(|record| record["kind"] == "recording_end" && record["complete"] == true));
+        assert!(
+            !lock_path.exists(),
+            "writer releases companion lock on exit"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shutdown_timeout_without_confirmed_terminal_status_keeps_end_unconfirmed() {
+        let dir = temp_dir("shutdown-timeout-no-status");
+        let options = RecorderOptions {
+            gate_after_records: Some(1),
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        handle.wait_until_gate_entered();
+        handle.record_output(b"queued-without-status");
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        handle.release_gate();
+        assert!(handle.wait_until_writer_finished(Duration::from_secs(5)));
+        let records = read_records(&path);
+        assert_sequences(&records);
+        assert!(!records
+            .iter()
+            .any(|record| record["kind"] == "terminal_end"));
+        assert!(records.iter().any(|record| record["kind"] == "output"));
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["terminal_end_confirmed"], false);
+        assert!(end["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shutdown deadline"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shutdown_timeout_races_with_normal_finalization_paths() {
+        let dir = temp_dir("shutdown-timeout-race");
+        let options = RecorderOptions {
+            gate_after_records: Some(3),
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        handle.record_output(b"event-before-terminal-end");
+        let start = Instant::now();
+        // Writer processes output (record 2) and terminal_end (record 3), then
+        // blocks inside close finalization before recording_end.
+        let status = recorder.finalize(Some("exited: 0".into()));
+        assert!(start.elapsed() >= SHUTDOWN_TIMEOUT);
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        handle.release_gate();
+        assert!(handle.wait_until_writer_finished(Duration::from_secs(5)));
+        let records = read_records(&path);
+        assert_sequences(&records);
+        assert!(records
+            .iter()
+            .any(|record| record["kind"] == "terminal_end"));
+        assert!(records.iter().any(|record| record["kind"] == "output"));
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["terminal_end_confirmed"], true);
+        assert!(end["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shutdown deadline"));
+        drop(handle);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shutdown_timeout_rewrites_already_flushed_complete_end() {
+        let dir = temp_dir("shutdown-timeout-end-rewrite");
+        let options = RecorderOptions {
+            gate_after_end_write: true,
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        let status = recorder.finalize(Some("exited: 0".into()));
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        handle.release_gate();
+        assert!(handle.wait_until_writer_finished(Duration::from_secs(5)));
+        let final_status = handle.status();
+        assert_eq!(
+            final_status.state,
+            RecordingState::Incomplete,
+            "{final_status:?}"
+        );
+        let records = read_records(&path);
+        assert_sequences(&records);
+        let ends: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["kind"] == "recording_end")
+            .collect();
+        assert_eq!(ends.len(), 1, "{records:#?}");
+        assert_eq!(ends[0]["complete"], false);
+        assert_eq!(ends[0]["terminal_end_confirmed"], true);
+        assert!(ends[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shutdown deadline"));
+        assert!(!records
+            .iter()
+            .any(|record| record["kind"] == "recording_end" && record["complete"] == true));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saturating_queue_exposes_retained_events_and_gap_while_active() {
+        let dir = temp_dir("live-saturation");
+        let options = RecorderOptions {
+            limits: RecordingLimits {
+                queue_events: 2,
+                queue_bytes: 1024,
+            },
+            paused_writer: true,
+            // Keep the timer out of the way so visibility depends on the
+            // drain/gap flush policy rather than the one-second bound.
+            flush_interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains("terminal_start")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "writer did not flush start record"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle.record_output(b"one");
+        handle.record_output(b"two");
+        handle.record_output(b"three");
+        handle.record_output(b"four");
+        recorder.set_paused(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let records = loop {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(records) = text
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                let outputs: Vec<u8> = records
+                    .iter()
+                    .filter(|record| record["kind"] == "output")
+                    .flat_map(event_bytes)
+                    .collect();
+                let gaps = records
+                    .iter()
+                    .filter(|record| record["kind"] == "recording_gap")
+                    .count();
+                if outputs == b"onetwo" && gaps == 1 {
+                    break records;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "kept events/gap were not flushed while active; file: {text:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(handle.status().state, RecordingState::Active);
+        assert!(!records
+            .iter()
+            .any(|record| record["kind"] == "recording_end"));
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        let records = read_records(&path);
+        assert_sequences(&records);
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn small_interactive_output_is_visible_before_finalize() {
+        let dir = temp_dir("interactive-visible");
+        let recorder = start_recorder(&dir, RecorderOptions::default());
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        handle.record_output(b"small-interactive-prompt");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(records) = text
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                let output: Vec<u8> = records
+                    .iter()
+                    .filter(|record| record["kind"] == "output")
+                    .flat_map(event_bytes)
+                    .collect();
+                if output == b"small-interactive-prompt" {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "interactive output was not visible while active; file: {text:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(handle.status().state, RecordingState::Active);
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Complete, "{status:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sustained_output_flushes_while_queue_stays_busy() {
+        let dir = temp_dir("sustained-visible");
+        let options = RecorderOptions {
+            limits: RecordingLimits {
+                queue_events: 32,
+                queue_bytes: 4096,
+            },
+            // Simulate a slow writer while the queue remains non-empty; the
+            // timer must make records visible before the queue drains.
+            writer_delay: Some(Duration::from_millis(60)),
+            flush_interval: Some(Duration::from_millis(80)),
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains("terminal_start")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "writer did not flush start record"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        for index in 0..10u8 {
+            handle.record_output(&[b'a' + index; 8]);
+        }
+        let deadline = Instant::now() + Duration::from_millis(400);
+        loop {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(records) = text
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                let outputs = records
+                    .iter()
+                    .filter(|record| record["kind"] == "output")
+                    .count();
+                if outputs >= 1 {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sustained output exceeded the buffering interval; file: {text:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(handle.status().state, RecordingState::Active);
+        let status = recorder.finalize(None);
+        assert_eq!(status.state, RecordingState::Complete, "{status:?}");
+        let records = read_records(&path);
+        assert_sequences(&records);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["kind"] == "output")
+                .count(),
+            10
+        );
+        assert_eq!(records.last().unwrap()["complete"], true);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn torn_partial_record_is_truncated_before_failure_marker() {
+        let dir = temp_dir("torn-failure");
+        let path = dir.join("recording.jsonl");
+        fs::write(
+            &path,
+            "{\"seq\":1,\"kind\":\"terminal_start\"}\n{\"seq\":2,\"kind\":\"recording_end\",\"complete\":true",
+        )
+        .unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        let writer = BufWriter::new(file);
+        let mut seq = 2u64;
+        let mut records_written = 1u64;
+        let reason = write_failure_marker(
+            writer,
+            &mut seq,
+            &mut records_written,
+            "write",
+            "disk full mid-record",
+            false,
+        );
+        assert_eq!(reason, "disk full mid-record");
+        let records = read_records(&path);
+        assert_eq!(records.len(), 3, "{records:#?}");
+        assert!(records.iter().all(|record| record["complete"] != true));
+        assert_eq!(records[1]["kind"], "recording_failure");
+        assert_eq!(records[2]["kind"], "recording_end");
+        assert_eq!(records[2]["complete"], false);
+        assert!(records[2]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("disk full mid-record"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn companion_lock_unlink_preserves_replacement_path() {
+        let dir = temp_dir("lock-replacement");
+        let lock_path = dir.join("recording.jsonl.lock");
+        let lock = RecordingLock::acquire(lock_path.clone()).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+        fs::write(&lock_path, b"replacement-lock").unwrap();
+        drop(lock);
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            "replacement-lock",
+            "a replaced lock path must not be unlinked by the old owner"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
