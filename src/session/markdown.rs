@@ -13,6 +13,7 @@ use super::{
     Evidence, Link, Occurrence, Session, SessionMetadata, SessionRepository, SessionTitle,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Markdown formatter over one authoritative session snapshot.
@@ -798,9 +799,21 @@ fn write_document(out: &mut String, document: &Document, level: usize, include_c
 /// Markdown for the expanded semantic sections of an inference group. Collapsed
 /// instruction and configuration sections stay exclusively available through
 /// the metadata-expanded serialization and the Detail metadata view.
+#[allow(dead_code)]
 pub(crate) fn grouped_content(session: &Session, group: &InferenceGroup) -> Option<String> {
+    grouped_content_with_expansion(session, group, &BTreeMap::new())
+}
+
+/// Markdown for the expanded semantic sections of an inference group using the
+/// caller's per-view disclosure state.
+pub(crate) fn grouped_content_with_expansion(
+    session: &Session,
+    group: &InferenceGroup,
+    expansion: &BTreeMap<String, bool>,
+) -> Option<String> {
     session.resolve(&group.model)?;
-    let document = document::inference(session, group);
+    let mut document = document::inference(session, group);
+    document.apply_section_expansion(expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);
     Some(out)

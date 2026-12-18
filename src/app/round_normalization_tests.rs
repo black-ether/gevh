@@ -250,3 +250,232 @@ fn forward_and_backward_playback_seeking_rebuilds_the_same_projection() {
     assert_eq!(app.wall_ids(), full);
     assert_eq!(app.context().rows.len(), 42);
 }
+
+fn section_header(app: &App, pane: crate::bsp::PaneId, title: &str) -> Rect {
+    app.hits
+        .detail_section_buttons
+        .iter()
+        .find(|(owner, _, key)| {
+            *owner == pane
+                && key
+                    .split('\u{1f}')
+                    .next()
+                    .is_some_and(|section| section == title)
+        })
+        .map(|(_, rect, _)| *rect)
+        .unwrap_or_else(|| panic!("Detail pane {pane} drew no {title:?} section header"))
+}
+
+fn click_section(app: &mut App, pane: crate::bsp::PaneId, title: &str) {
+    let rect = section_header(app, pane, title);
+    click(app, rect);
+}
+
+fn detail_copy(app: &mut App, pane: crate::bsp::PaneId) -> String {
+    let copy = app
+        .hits
+        .detail_copy_buttons
+        .iter()
+        .find(|(owner, _)| *owner == pane)
+        .expect("Detail Copy control")
+        .1;
+    click(app, copy);
+    app.take_markdown_copy().expect("copied Markdown")
+}
+
+#[test]
+fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content() {
+    let mut app = App::from_session(greeting_session());
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(200, 80)).unwrap();
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Base instructions · collapsed"), "{screen}");
+    assert!(
+        screen.contains("Injected instructions · user · collapsed"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Base greeting rules"), "{screen}");
+    assert!(!screen.contains("Follow fixture rules"), "{screen}");
+
+    // Expand only the base instructions; neighbouring collapsed sections stay closed.
+    click_section(&mut app, detail, "Base instructions");
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Base greeting rules"), "{screen}");
+    assert!(
+        !screen.contains("Base instructions · collapsed"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Injected instructions · user · collapsed"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Follow fixture rules"), "{screen}");
+
+    // A second section expands independently.
+    click_section(&mut app, detail, "Injected instructions · user");
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Base greeting rules"), "{screen}");
+    assert!(screen.contains("Follow fixture rules"), "{screen}");
+    assert!(
+        !screen.contains("Injected instructions · user · collapsed"),
+        "{screen}"
+    );
+
+    // Collapsing the first section leaves the second expanded.
+    click_section(&mut app, detail, "Base instructions");
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(!screen.contains("Base greeting rules"), "{screen}");
+    assert!(screen.contains("Follow fixture rules"), "{screen}");
+    assert!(screen.contains("Base instructions · collapsed"), "{screen}");
+
+    // A default-expanded section collapses and restores independently as well.
+    click_section(&mut app, detail, "User message");
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(!screen.contains("\nhi\n"), "{screen}");
+    assert!(
+        screen.contains("Hello! What would you like to work on?"),
+        "{screen}"
+    );
+    let markdown = detail_copy(&mut app, detail);
+    assert!(markdown.contains("Follow fixture rules"));
+    assert!(markdown.contains("Hello! What would you like to work on?"));
+    assert!(!markdown.contains("Base greeting rules"));
+    assert!(!markdown.contains("## User message"));
+    click_section(&mut app, detail, "User message");
+    frame(&mut app, &mut terminal);
+
+    // Expanded content stays in Copy even when the viewport is far away.
+    app.set_detail_scroll(detail, 900);
+    frame(&mut app, &mut terminal);
+    let markdown = detail_copy(&mut app, detail);
+    assert!(markdown.contains("Follow fixture rules"));
+    assert!(markdown.contains("## User message"));
+    assert!(markdown.contains("hi"));
+    assert!(!markdown.contains("Base greeting rules"));
+    assert!(!markdown.contains("Activity ID"));
+
+    // Metadata visibility is independent and preserves section state.
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    let metadata = detail_copy(&mut app, detail);
+    assert!(metadata.contains("Base greeting rules"));
+    assert!(metadata.contains("Follow fixture rules"));
+    assert!(metadata.contains("- Activity ID:"));
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    let markdown = detail_copy(&mut app, detail);
+    assert!(markdown.contains("Follow fixture rules"));
+    assert!(markdown.contains("hi"));
+    assert!(!markdown.contains("Base greeting rules"));
+}
+
+#[test]
+fn grouped_detail_sections_are_keyboard_accessible_and_per_view() {
+    let mut app = App::from_session(greeting_session());
+    let (left, right) = two_panes(&mut app, PaneKind::Detail);
+    let mut terminal = Terminal::new(TestBackend::new(200, 80)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.win.layout.set_focus(left);
+
+    // Tab focuses the first disclosure header, Space toggles it.
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(
+        app.detail_view(left)
+            .unwrap()
+            .viewport
+            .focused_section()
+            .map(|key| key.split('\u{1f}').next().unwrap()),
+        Some("Base instructions")
+    );
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
+    assert!(!body_text(&app, &terminal, right).contains("Base greeting rules"));
+
+    // Shift+Tab/BackTab moves backward, and Right/Left expand/collapse directly.
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 2);
+    assert!(app
+        .detail_view(left)
+        .unwrap()
+        .viewport
+        .focused_section()
+        .is_some());
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Left);
+    frame(&mut app, &mut terminal);
+    assert!(!body_text(&app, &terminal, left).contains("Base greeting rules"));
+    key(&mut app, KeyCode::Right);
+    frame(&mut app, &mut terminal);
+    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
+
+    // Enter still toggles Metadata, and returning restores the same expansion.
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    assert!(body_text(&app, &terminal, left).contains("Activity ID"));
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
+
+    // Each Detail view keeps its own expansion state.
+    app.win.layout.set_focus(right);
+    frame(&mut app, &mut terminal);
+    assert!(!body_text(&app, &terminal, right).contains("Base greeting rules"));
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(body_text(&app, &terminal, right).contains("Base greeting rules"));
+    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
+
+    // Pinning does not disturb the Detail's independent section state.
+    app.win.layout.set_focus(right);
+    key(&mut app, KeyCode::Char('p'));
+    frame(&mut app, &mut terminal);
+    assert!(app.detail_view(right).unwrap().pinned.is_some());
+    assert!(body_text(&app, &terminal, right).contains("Base greeting rules"));
+}
+
+#[test]
+fn wrapped_and_scrolled_grouped_detail_section_headers_are_hittable() {
+    let mut app = App::from_session(greeting_session());
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(92, 20)).unwrap();
+    let mut found = None;
+    for scroll in 0..80u16 {
+        app.set_detail_scroll(detail, scroll);
+        frame(&mut app, &mut terminal);
+        if let Some((rect, key)) = app
+            .hits
+            .detail_section_buttons
+            .iter()
+            .find(|(pane, _, key)| *pane == detail && key.contains("Injected instructions"))
+            .map(|(_, rect, key)| (*rect, key.clone()))
+        {
+            found = Some((rect, key));
+            break;
+        }
+    }
+    let (rect, key) = found.expect("injected instructions header is visible after scrolling");
+    assert!(rect.height >= 1);
+    // Clicking the header's last wrapped row still toggles that section.
+    click(
+        &mut app,
+        Rect::new(rect.x, rect.bottom() - 1, rect.width, 1),
+    );
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.detail_view(detail)
+            .unwrap()
+            .viewport
+            .section_expansion()
+            .get(&key),
+        Some(&true)
+    );
+    let copy = app.detail_copy_markdown(detail).unwrap();
+    assert!(copy.contains("Follow fixture rules"));
+}

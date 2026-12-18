@@ -2750,6 +2750,16 @@ fn draw_detail_tab(
         let mut progress_row = 0;
         let playback_for_detail = detail_record.and_then(|record| record.playback());
         let group = detail_record.and_then(|record| record.projection().group(view.id));
+        let (section_expansion, focused_section) = app
+            .detail_view(pane)
+            .map(|view| {
+                (
+                    view.viewport.section_expansion().clone(),
+                    view.viewport.focused_section().map(str::to_owned),
+                )
+            })
+            .unwrap_or_default();
+        let mut detail_sections = Vec::new();
         let mut lines = if let Some(i) = input {
             crate::execution::input_detail(s, i, &view, &palette, expanded, playback_for_detail)
         } else if expanded {
@@ -2760,14 +2770,19 @@ fn draw_detail_tab(
             }
         } else {
             let (mut lines, unfinished) = match group {
-                Some(group) => crate::execution::grouped_playback_detail(
-                    s,
-                    &view,
-                    group,
-                    &palette,
-                    playback_for_detail,
-                    app.win.reveal_rate,
-                ),
+                Some(group) => {
+                    let rendered = crate::execution::grouped_playback_detail_interactive(
+                        s,
+                        &view,
+                        group,
+                        &palette,
+                        playback_for_detail,
+                        app.win.reveal_rate,
+                        (&section_expansion, focused_section.as_deref()),
+                    );
+                    detail_sections = rendered.sections;
+                    (rendered.lines, rendered.pending)
+                }
                 None => crate::execution::playback_detail(
                     s,
                     &view,
@@ -2776,6 +2791,7 @@ fn draw_detail_tab(
                     app.win.reveal_rate,
                 ),
             };
+            let doc_len = lines.len();
             pending = unfinished;
             if in_context {
                 if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
@@ -2813,6 +2829,10 @@ fn draw_detail_tab(
                     )
                 });
                 lines.splice(0..0, timing);
+            }
+            let prefix = lines.len().saturating_sub(doc_len);
+            for section in &mut detail_sections {
+                section.line += prefix;
             }
             lines
         };
@@ -2854,7 +2874,7 @@ fn draw_detail_tab(
             out,
             bg,
             hits,
-            lines,
+            (lines, &detail_sections),
         );
         return;
     }
@@ -2885,7 +2905,7 @@ fn draw_detail_tab(
         out,
         bg,
         hits,
-        lines,
+        (lines, &[]),
     );
 }
 
@@ -2896,8 +2916,13 @@ fn draw_detail_text(
     mut out: Rect,
     bg: Color,
     hits: &mut HitRects,
-    lines: Vec<Line>,
+    (lines, sections): (Vec<Line>, &[crate::execution::DetailSection]),
 ) {
+    let height_lines = if sections.is_empty() {
+        Vec::new()
+    } else {
+        lines.clone()
+    };
     let p = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .style(Style::new().bg(bg));
@@ -2910,6 +2935,35 @@ fn draw_detail_text(
     }
     let max_scroll = content_height.saturating_sub(viewport);
     let scroll = viewport_state.fit(out.height, max_scroll);
+    if !sections.is_empty() && out.width > 0 && out.height > 0 {
+        let heights: Vec<usize> = height_lines
+            .iter()
+            .map(|line| Paragraph::new(line.clone()).line_count(out.width))
+            .collect();
+        let scroll = usize::from(scroll);
+        let visible_end = scroll + usize::from(out.height);
+        for section in sections {
+            let Some(height) = heights.get(section.line).copied() else {
+                continue;
+            };
+            if height == 0 {
+                continue;
+            }
+            let start = heights[..section.line].iter().sum::<usize>();
+            let end = start + height;
+            let visible_start = start.max(scroll);
+            let visible_end = end.min(visible_end);
+            if visible_start < visible_end {
+                let y = out.y + (visible_start - scroll) as u16;
+                let height = (visible_end - visible_start) as u16;
+                hits.detail_section_buttons.push((
+                    pane,
+                    Rect::new(out.x, y, out.width, height),
+                    section.key.clone(),
+                ));
+            }
+        }
+    }
     if show_bar && max_scroll > 0 {
         let track = Rect::new(out.right(), out.y, 1, out.height);
         let max_scroll = max_scroll.min(usize::from(u16::MAX)) as u16;

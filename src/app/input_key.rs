@@ -561,6 +561,23 @@ impl App {
             }
             return;
         }
+        if self.kind() == pane::Kind::Detail
+            && (matches!(key.code, KeyCode::BackTab | KeyCode::Tab)
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                || key.code == KeyCode::Char(' ') && key.modifiers.is_empty())
+        {
+            let pane = self.win.layout.focus();
+            match key.code {
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let backward =
+                        key.code == KeyCode::BackTab || key.modifiers == KeyModifiers::SHIFT;
+                    self.cycle_detail_section(pane, backward);
+                }
+                KeyCode::Char(' ') => self.toggle_focused_detail_section(pane),
+                _ => {}
+            }
+            return;
+        }
         let Some(key) = self.shortcuts.resolve(key, Scope::Local) else {
             return;
         };
@@ -603,6 +620,23 @@ impl App {
                 if key.code == KeyCode::Char('p') {
                     self.toggle_detail_pin(pane);
                     return;
+                }
+                if self
+                    .detail_view(pane)
+                    .and_then(|view| view.viewport.focused_section())
+                    .is_some()
+                {
+                    match key.code {
+                        KeyCode::Left => {
+                            self.set_focused_detail_section(pane, false);
+                            return;
+                        }
+                        KeyCode::Right => {
+                            self.set_focused_detail_section(pane, true);
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if self
                     .prepare_detail(pane)

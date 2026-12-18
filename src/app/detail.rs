@@ -11,6 +11,7 @@
 //! placeholder clears only pins qualified to the retired placeholder.
 
 use super::*;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DetailId {
@@ -43,6 +44,8 @@ impl DetailTarget {
 pub(crate) struct TextViewport {
     pub(crate) metadata: bool,
     content_scroll: u16,
+    section_expansion: BTreeMap<String, bool>,
+    focused_section: Option<String>,
     pub(super) event: Option<DetailTarget>,
     pub(super) scroll: u16,
     pub(super) page: u16,
@@ -82,6 +85,29 @@ impl TextViewport {
         }
         .min(self.max_scroll);
         true
+    }
+
+    pub(crate) fn section_expansion(&self) -> &BTreeMap<String, bool> {
+        &self.section_expansion
+    }
+
+    pub(crate) fn focused_section(&self) -> Option<&str> {
+        self.focused_section.as_deref()
+    }
+
+    fn section_expanded(&self, key: &str, default_collapsed: bool) -> bool {
+        self.section_expansion
+            .get(key)
+            .copied()
+            .unwrap_or(!default_collapsed)
+    }
+
+    fn set_section_expanded(&mut self, key: &str, default_collapsed: bool, expanded: bool) {
+        if expanded == !default_collapsed {
+            self.section_expansion.remove(key);
+        } else {
+            self.section_expansion.insert(key.to_owned(), expanded);
+        }
     }
 }
 
@@ -374,6 +400,121 @@ impl App {
         self.detail_scroll_drag = None;
     }
 
+    /// The interactive disclosure sections of the grouped Detail currently shown
+    /// in this pane, with their default collapsed state.
+    fn detail_sections(&self, pane: crate::bsp::PaneId) -> Vec<(String, bool)> {
+        if self
+            .detail_view(pane)
+            .is_none_or(|view| view.viewport.metadata)
+        {
+            return Vec::new();
+        }
+        let Some(target) = self.detail_id(pane) else {
+            return Vec::new();
+        };
+        let DetailId::Imported(id) = &target.id else {
+            return Vec::new();
+        };
+        let Some(record) = self.ws.get(target.session) else {
+            return Vec::new();
+        };
+        let Some(snapshot) = record.snapshot() else {
+            return Vec::new();
+        };
+        if snapshot.resolve(id).is_none() {
+            return Vec::new();
+        }
+        let Some(group) = record.projection().group(id) else {
+            return Vec::new();
+        };
+        let document = crate::session::document::inference(snapshot, group);
+        document
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                crate::session::document::BlockKind::Section(_) => {
+                    Some((block.section_key.clone(), block.collapsed))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn cycle_detail_section(&mut self, pane: crate::bsp::PaneId, backward: bool) {
+        let sections = self.detail_sections(pane);
+        if sections.is_empty() {
+            return;
+        }
+        let current = self
+            .detail_view(pane)
+            .and_then(|view| view.viewport.focused_section())
+            .and_then(|key| sections.iter().position(|(section, _)| section == key));
+        let next = match (current, backward) {
+            (Some(index), false) => (index + 1) % sections.len(),
+            (Some(index), true) => (index + sections.len() - 1) % sections.len(),
+            (None, false) => 0,
+            (None, true) => sections.len() - 1,
+        };
+        let key = sections[next].0.clone();
+        self.detail_view_mut(pane).viewport.focused_section = Some(key);
+    }
+
+    pub(super) fn toggle_focused_detail_section(&mut self, pane: crate::bsp::PaneId) {
+        let sections = self.detail_sections(pane);
+        if sections.is_empty() {
+            return;
+        }
+        let focused = self
+            .detail_view(pane)
+            .and_then(|view| view.viewport.focused_section())
+            .map(str::to_owned)
+            .filter(|key| sections.iter().any(|(section, _)| section == key))
+            .unwrap_or_else(|| sections[0].0.clone());
+        let default_collapsed = sections
+            .iter()
+            .find(|(key, _)| *key == focused)
+            .is_none_or(|(_, collapsed)| *collapsed);
+        let viewport = &mut self.detail_view_mut(pane).viewport;
+        let expanded = viewport.section_expanded(&focused, default_collapsed);
+        viewport.set_section_expanded(&focused, default_collapsed, !expanded);
+        viewport.focused_section = Some(focused);
+    }
+
+    pub(super) fn set_focused_detail_section(&mut self, pane: crate::bsp::PaneId, expanded: bool) {
+        let sections = self.detail_sections(pane);
+        let Some(focused) = self
+            .detail_view(pane)
+            .and_then(|view| view.viewport.focused_section())
+            .map(str::to_owned)
+            .filter(|key| sections.iter().any(|(section, _)| section == key))
+        else {
+            return;
+        };
+        let default_collapsed = sections
+            .iter()
+            .find(|(key, _)| *key == focused)
+            .is_none_or(|(_, collapsed)| *collapsed);
+        let viewport = &mut self.detail_view_mut(pane).viewport;
+        if viewport.section_expanded(&focused, default_collapsed) != expanded {
+            viewport.set_section_expanded(&focused, default_collapsed, expanded);
+        }
+    }
+
+    pub(super) fn toggle_detail_section(&mut self, pane: crate::bsp::PaneId, key: &str) {
+        let Some(default_collapsed) = self
+            .detail_sections(pane)
+            .into_iter()
+            .find(|(section, _)| section == key)
+            .map(|(_, collapsed)| collapsed)
+        else {
+            return;
+        };
+        let viewport = &mut self.prepare_detail(pane).viewport;
+        let expanded = viewport.section_expanded(key, default_collapsed);
+        viewport.set_section_expanded(key, default_collapsed, !expanded);
+        viewport.focused_section = Some(key.to_owned());
+    }
+
     pub(super) fn open_imported_file(&mut self, pane: crate::bsp::PaneId) {
         let Some(target) = self.detail_id(pane) else {
             return;
@@ -444,6 +585,10 @@ impl App {
         let include_metadata = self
             .detail_view(pane)
             .is_some_and(|view| view.viewport.metadata);
+        let section_expansion = self
+            .detail_view(pane)
+            .map(|view| view.viewport.section_expansion().clone())
+            .unwrap_or_default();
         let target = self
             .detail_id(pane)
             .ok_or_else(|| "no selected resource".to_owned())?;
@@ -506,7 +651,11 @@ impl App {
                 if include_metadata {
                     crate::session::grouped_activity(snapshot, group)
                 } else {
-                    crate::session::grouped_content(snapshot, group)
+                    crate::session::grouped_content_with_expansion(
+                        snapshot,
+                        group,
+                        &section_expansion,
+                    )
                 }
             } else if include_metadata {
                 access.markdown_activity(id)

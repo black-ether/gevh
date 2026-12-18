@@ -7,9 +7,10 @@ use crate::session::{
     Activity, Evidence, Link, Occurrence, Session,
 };
 use ratatui::{
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 mod reveal;
@@ -110,10 +111,23 @@ fn text(lines: &mut Vec<String>, value: &str) {
     );
 }
 
+pub(crate) struct DetailSection {
+    pub key: String,
+    pub line: usize,
+}
+
+pub(crate) struct GroupedDetail {
+    pub lines: Vec<Line<'static>>,
+    pub pending: bool,
+    pub sections: Vec<DetailSection>,
+}
+
 struct Body<'a> {
     lines: Vec<Line<'static>>,
     palette: &'a Palette,
     reveal: Option<Reveal<'a>>,
+    focused_section: Option<String>,
+    sections: Vec<DetailSection>,
 }
 
 impl Body<'_> {
@@ -123,23 +137,29 @@ impl Body<'_> {
         }
     }
 
-    fn section(&mut self, title: &str) {
+    fn section(&mut self, title: &str, focused: bool) {
         if !self.lines.is_empty() {
             self.lines.push(Line::default());
         }
-        self.lines.push(Line::styled(
-            format!("──── {} ────", clean(title)),
-            Style::new().fg(self.palette.accent).bold(),
-        ));
+        let mut style = Style::new().fg(self.palette.accent).bold();
+        if focused {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        self.lines
+            .push(Line::styled(format!("──── {} ────", clean(title)), style));
     }
 
-    fn section_collapsed(&mut self, title: &str) {
+    fn section_collapsed(&mut self, title: &str, focused: bool) {
         if !self.lines.is_empty() {
             self.lines.push(Line::default());
+        }
+        let mut style = Style::new().fg(self.palette.accent).bold();
+        if focused {
+            style = style.add_modifier(Modifier::REVERSED);
         }
         self.lines.push(Line::styled(
             format!("──── {} · collapsed ────", clean(title)),
-            Style::new().fg(self.palette.accent).bold(),
+            style,
         ));
     }
     fn plain(&mut self, t: &str) {
@@ -200,7 +220,7 @@ impl Body<'_> {
 
     fn block(&mut self, kind: &document::BlockKind) {
         match kind {
-            document::BlockKind::Section(title) => self.section(title),
+            document::BlockKind::Section(title) => self.section(title, false),
             document::BlockKind::Metrics(text) => self.metrics(text.clone()),
             document::BlockKind::Field { key, value, .. } => self.field(key, value),
             document::BlockKind::Text(text) => self.plain(text),
@@ -227,11 +247,21 @@ impl Body<'_> {
         let mut collapsed = false;
         while index < document.blocks.len() {
             if let document::BlockKind::Section(title) = &document.blocks[index].kind {
+                let title = title.clone();
+                let key = document.blocks[index].section_key.clone();
                 collapsed = document.blocks[index].collapsed;
+                let focused =
+                    !key.is_empty() && self.focused_section.as_deref() == Some(key.as_str());
                 if collapsed {
-                    self.section_collapsed(title);
+                    self.section_collapsed(&title, focused);
                 } else {
-                    self.section(title);
+                    self.section(&title, focused);
+                }
+                if !key.is_empty() {
+                    self.sections.push(DetailSection {
+                        key,
+                        line: self.lines.len() - 1,
+                    });
                 }
                 index += 1;
                 continue;
@@ -593,11 +623,14 @@ pub(crate) fn playback_detail(
             pending: false,
             activity: s.resolve(view.id).expect("activity from current snapshot"),
         }),
+        focused_section: None,
+        sections: Vec::new(),
     };
     body.document(document::content(s, view));
     (body.lines, body.reveal.is_some_and(|r| r.pending))
 }
 
+#[allow(dead_code)]
 pub(crate) fn grouped_playback_detail(
     s: &Session,
     view: &SemanticActivity<'_>,
@@ -606,6 +639,28 @@ pub(crate) fn grouped_playback_detail(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
 ) -> (Vec<Line<'static>>, bool) {
+    let expansion = BTreeMap::new();
+    let detail = grouped_playback_detail_interactive(
+        s,
+        view,
+        group,
+        palette,
+        player,
+        rate,
+        (&expansion, None),
+    );
+    (detail.lines, detail.pending)
+}
+
+pub(crate) fn grouped_playback_detail_interactive(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    group: &crate::session::InferenceGroup,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
         palette,
@@ -615,9 +670,18 @@ pub(crate) fn grouped_playback_detail(
             pending: false,
             activity: s.resolve(view.id).expect("activity from current snapshot"),
         }),
+        focused_section: sections.1.map(str::to_owned),
+        sections: Vec::new(),
     };
-    body.document(document::inference(s, group));
-    (body.lines, body.reveal.is_some_and(|r| r.pending))
+    let mut document = document::inference(s, group);
+    document.apply_section_expansion(sections.0);
+    body.document(document);
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    GroupedDetail {
+        lines: body.lines,
+        pending,
+        sections: body.sections,
+    }
 }
 
 pub(crate) fn grouped_metadata(
@@ -703,6 +767,8 @@ pub(crate) fn input_detail(
         lines: vec![],
         palette,
         reveal: None,
+        focused_section: None,
+        sections: Vec::new(),
     };
     body.metrics(format!(
         "Round {:02} · input {} · {} · line {}",

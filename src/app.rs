@@ -214,6 +214,7 @@ pub struct HitRects {
     /// Clickable file links in visible detail panes.
     pub file_links: Vec<FileLink>,
     pub detail_scrollbars: Vec<Scrollbar>,
+    pub(crate) detail_section_buttons: Vec<(crate::bsp::PaneId, Rect, String)>,
     pub metadata_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub detail_pin_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) detail_copy_buttons: Vec<(crate::bsp::PaneId, Rect)>,

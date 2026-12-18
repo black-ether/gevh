@@ -10,6 +10,7 @@ use super::semantic::{
     Tool,
 };
 use super::{Evidence, Kind, Occurrence, Session};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub(crate) struct Block {
     pub kind: BlockKind,
     pub reveal: Option<RevealSpec>,
     pub collapsed: bool,
+    pub section_key: String,
 }
 
 pub(crate) struct Document {
@@ -69,6 +71,7 @@ impl Document {
             kind,
             reveal,
             collapsed: false,
+            section_key: String::new(),
         });
     }
 
@@ -77,6 +80,7 @@ impl Document {
             kind: BlockKind::Section(title.to_owned()),
             reveal,
             collapsed,
+            section_key: String::new(),
         });
     }
 
@@ -86,7 +90,31 @@ impl Document {
                 kind: block.kind,
                 reveal: block.reveal,
                 collapsed: false,
+                section_key: block.section_key,
             });
+        }
+    }
+
+    fn assign_section_keys(&mut self) {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for block in &mut self.blocks {
+            if let BlockKind::Section(title) = &block.kind {
+                let count = counts.entry(title.clone()).or_default();
+                *count += 1;
+                block.section_key = format!("{title}\u{1f}{count}");
+            }
+        }
+    }
+
+    pub(crate) fn apply_section_expansion(&mut self, expansion: &BTreeMap<String, bool>) {
+        for block in &mut self.blocks {
+            if matches!(block.kind, BlockKind::Section(_)) {
+                let expanded = expansion
+                    .get(&block.section_key)
+                    .copied()
+                    .unwrap_or(!block.collapsed);
+                block.collapsed = !expanded;
+            }
         }
     }
 }
@@ -970,6 +998,7 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
         }
     }
 
+    document.assign_section_keys();
     document
 }
 

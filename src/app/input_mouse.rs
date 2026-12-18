@@ -880,6 +880,19 @@ impl App {
                     self.copy_detail_markdown(pane);
                     return;
                 }
+                let section_click = self
+                    .hits
+                    .detail_section_buttons
+                    .iter()
+                    .find(|(pane, rect, _)| {
+                        rect.contains(point) && self.kind_in(*pane) == pane::Kind::Detail
+                    })
+                    .map(|(pane, _, key)| (*pane, key.clone()));
+                if let Some((pane, key)) = section_click {
+                    self.win.layout.set_focus(pane);
+                    self.toggle_detail_section(pane, &key);
+                    return;
+                }
                 if let Some(&(pane, _)) = self
                     .hits
                     .metadata_buttons
