@@ -2990,7 +2990,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
         }
         Kind::Changes => {
             hints.push((hint(Enter, none), "Open file"));
-            hints.push(("Space".to_owned(), "Diff"));
+            hints.push(("Space".to_owned(), "Open file"));
             hints.push((
                 hint(Char('g'), none),
                 if app.changes.tree_mode {

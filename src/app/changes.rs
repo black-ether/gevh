@@ -60,8 +60,6 @@ pub(crate) struct ChangesState {
     line_cache: HashMap<String, (u64, Option<std::time::SystemTime>, Option<u32>)>,
     /// When each path was first seen modified, for the pop highlight.
     pub(crate) popped: HashMap<String, Instant>,
-    /// Last file click (path, when), for double-click-to-open.
-    last_click: Option<(String, Instant)>,
     watch: Option<Watch>,
     root_sent: Option<PathBuf>,
     applied_once: bool,
@@ -86,7 +84,6 @@ impl Default for ChangesState {
             tree_scroll: 0,
             line_cache: HashMap::new(),
             popped: HashMap::new(),
-            last_click: None,
             watch: None,
             root_sent: None,
             applied_once: false,
@@ -472,26 +469,6 @@ impl App {
         }
     }
 
-    /// A click on a file in the grid or tree: single click selects a
-    /// modified file, a second click on the same file within 400 ms opens
-    /// it directly in the editor. Unmodified tree neighbours (`index`
-    /// None) only open, on double-click.
-    pub(crate) fn click_changes_file(&mut self, index: Option<usize>, path: &str) {
-        if index.is_some() {
-            self.changes.selected = Some(path.to_owned());
-        }
-        let now = Instant::now();
-        let double = self.changes.last_click.as_ref().is_some_and(|(last, at)| {
-            last == path && now.duration_since(*at) <= Duration::from_millis(400)
-        });
-        if double {
-            self.changes.last_click = None;
-            self.open_file_in_editor(path);
-        } else {
-            self.changes.last_click = Some((path.to_owned(), now));
-        }
-    }
-
     /// Keys while the diff window is open. Returns true when consumed;
     /// anything else (quit, splits, ...) keeps its global meaning.
     pub(crate) fn handle_diff_key(&mut self, key: KeyEvent) -> bool {
@@ -538,13 +515,12 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => self.move_changes_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_changes_selection(cols),
             KeyCode::Up | KeyCode::Char('k') => self.move_changes_selection(-cols),
-            // Enter opens the file directly; Space pops its diff.
-            KeyCode::Enter => {
+            // Enter and Space open the file directly; click pops its diff.
+            KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(path) = self.changes.selected.clone() {
                     self.open_file_in_editor(&path);
                 }
             }
-            KeyCode::Char(' ') => self.open_selected_changes_diff(),
             KeyCode::Char('r') => self.refresh_changes_now(),
             KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_changes_grid(1),
             KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_changes_grid(-1),
@@ -705,10 +681,10 @@ mod tests {
             .count();
         assert!(glyph_cells >= 3, "orange glyph cells: {glyph_cells}");
 
-        // Space pops the side-by-side diff for the selected file
-        // (Enter opens the file itself; covered by its own test).
+        // Click pops the side-by-side diff for the selected file
+        // (Enter/Space open the file itself; covered by their own test).
         app.changes.selected = Some("src/app.rs".to_owned());
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 20);
+        app.open_selected_changes_diff();
         assert!(app.changes.diff.is_some());
         let buffer = frame(&mut app, 120, 36);
         let text = frame_text(&buffer);
@@ -1032,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn double_click_and_enter_open_file_directly() {
+    fn click_pops_diff_and_space_or_enter_open_file_directly() {
         let root = std::env::temp_dir().join(format!("gevh-open-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -1090,17 +1066,17 @@ mod tests {
             );
         };
 
-        // Grid: single click selects only, second click opens.
+        // Grid: single click pops the diff.
         frame(&mut app, 120, 36);
         let (_, _, tile) = app.hits.changes_tiles[0];
         click(&mut app, tile.x + 1, tile.y + 1);
         assert_eq!(app.changes.selected.as_deref(), Some("src/app.rs"));
-        assert!(
-            app.changes.diff.is_none(),
-            "single click no longer pops diff"
-        );
-        assert!(app.feedback.is_none(), "{:?}", app.feedback);
-        click(&mut app, tile.x + 1, tile.y + 1);
+        assert!(app.changes.diff.is_some(), "single click pops diff");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20);
+        assert!(app.changes.diff.is_none());
+
+        // Space opens the selected file directly; Enter does too.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 20);
         assert!(
             app.feedback
                 .as_deref()
@@ -1108,8 +1084,6 @@ mod tests {
             "{:?}",
             app.feedback
         );
-
-        // Enter opens the selected file directly too.
         app.feedback = None;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
         assert!(
@@ -1121,7 +1095,8 @@ mod tests {
         );
         assert!(app.changes.diff.is_none());
 
-        // Tree: the gray same-extension neighbour opens on double-click.
+        // Tree: the gray same-extension neighbour opens on click
+        // (it has no diff to pop).
         app.changes.tree_mode = true;
         app.refresh_changes_tree();
         frame(&mut app, 120, 36);
@@ -1134,12 +1109,6 @@ mod tests {
             .expect("gray neighbour is hit-testable");
         assert_eq!(path, "src/ui.rs");
         app.feedback = None;
-        click(&mut app, rect.x + 1, rect.y);
-        assert!(
-            app.feedback.is_none(),
-            "first click only arms: {:?}",
-            app.feedback
-        );
         click(&mut app, rect.x + 1, rect.y);
         assert!(
             app.feedback
