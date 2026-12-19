@@ -1270,6 +1270,7 @@ fn monitoring_preferences_default_enabled_persist_and_apply_from_settings() {
     assert!(app.settings_open);
     app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24);
     app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24);
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24);
     assert_eq!(app.settings_page, SettingsPage::Monitoring);
     let text = buffer_rows(&mut app, 100, 24).join("\n");
     assert!(text.contains("Settings / Monitoring"), "{text}");

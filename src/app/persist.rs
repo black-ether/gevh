@@ -577,7 +577,7 @@ impl App {
             None => (Size::default(), Size::default()),
         };
         format!(
-            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\nchanges_grid={}\nchanges_diff_single={}\nchanges_tree={}\n",
+            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\nchanges_grid={}\nchanges_diff_single={}\nchanges_tree={}\neditor_mode={}\neditor_path={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
             self.show_repository_bar, self.theme.label(), self.brick_weight.label(),
             colors.background.label(), colors.input.label(), colors.output.label(),
@@ -586,6 +586,8 @@ impl App {
             self.monitor_gev, self.monitor_codex,
             self.record_terminal_input, self.record_terminal_output,
             self.changes.grid_level, self.changes.diff_single, self.changes.tree_mode,
+            match self.editor_mode { EditorMode::Default => "default", EditorMode::Custom => "custom" },
+            self.editor_path,
         )
     }
 
@@ -671,6 +673,19 @@ impl App {
                 }
                 "changes_tree" => {
                     self.changes.tree_mode = value.parse().unwrap_or(self.changes.tree_mode);
+                    continue;
+                }
+                "editor_mode" => {
+                    self.editor_mode = match value.trim() {
+                        "custom" => EditorMode::Custom,
+                        _ => EditorMode::Default,
+                    };
+                    continue;
+                }
+                "editor_path" => {
+                    // The rest of the line is the path verbatim (spaces and
+                    // '=' included); only the line ending is stripped.
+                    self.editor_path = value.trim_end().to_owned();
                     continue;
                 }
                 "theme" => {

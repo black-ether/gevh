@@ -387,7 +387,13 @@ impl App {
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some(&(single, _)) = self
+                    if self
+                        .hits
+                        .diff_edit_button
+                        .is_some_and(|r| r.contains(point))
+                    {
+                        self.open_diff_in_editor();
+                    } else if let Some(&(single, _)) = self
                         .hits
                         .diff_view_buttons
                         .iter()

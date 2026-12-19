@@ -10,6 +10,26 @@ impl App {
             self.settings_open = self.shortcuts.edit(key);
             return;
         }
+        // Editor-path text entry swallows keys (Tab included) until saved
+        // or cancelled, like the shortcut capture above.
+        if self.settings_page == Editor {
+            if let Some(mut input) = self.editor_path_edit.take() {
+                match key.code {
+                    KeyCode::Enter => {
+                        self.editor_path = input.text.iter().collect::<String>().trim().to_owned();
+                        if !self.editor_path.is_empty() {
+                            self.editor_mode = EditorMode::Custom;
+                        }
+                    }
+                    KeyCode::Esc => {}
+                    _ => {
+                        input.edit(key);
+                        self.editor_path_edit = Some(input);
+                    }
+                }
+                return;
+            }
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Tab, KeyModifiers::NONE) => {
                 self.settings_page = self.settings_page.adjacent(false);
@@ -78,6 +98,18 @@ impl App {
             }
             (Recording, KeyCode::Char('2')) => {
                 self.set_terminal_output_recording(!self.record_terminal_output);
+            }
+            (Editor, KeyCode::Char('1')) => {
+                self.editor_mode = match self.editor_mode {
+                    EditorMode::Default => EditorMode::Custom,
+                    EditorMode::Custom => EditorMode::Default,
+                };
+            }
+            (Editor, KeyCode::Char('2')) => {
+                self.editor_path_edit = Some(PromptInput {
+                    text: self.editor_path.chars().collect(),
+                    cursor: self.editor_path.chars().count(),
+                });
             }
             _ => {}
         }

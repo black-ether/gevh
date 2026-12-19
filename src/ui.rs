@@ -734,6 +734,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         SettingsPage::Recording => 8,
         SettingsPage::Session => 15,
         SettingsPage::Monitoring => 8,
+        SettingsPage::Editor => 9,
     });
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
@@ -876,6 +877,37 @@ fn draw_settings(frame: &mut Frame, app: &App) {
             .chain(settings_navigation())
             .collect();
             (" Settings / Monitoring ".into(), lines)
+        }
+        SettingsPage::Editor => {
+            let path_line = match &app.editor_path_edit {
+                Some(input) => {
+                    let text: String = input.text.iter().collect();
+                    let (before, after) = text.split_at(
+                        text.char_indices()
+                            .nth(input.cursor)
+                            .map_or(text.len(), |(index, _)| index),
+                    );
+                    Line::from(format!(" 2 Editor path  {before}▏{after}"))
+                }
+                None if app.editor_path.is_empty() => {
+                    Line::from(" 2 Editor path  (not set)".to_owned())
+                }
+                None => Line::from(format!(" 2 Editor path  {}", app.editor_path)),
+            };
+            let hint = if app.editor_path_edit.is_some() {
+                " Type the editor program path · Enter save · Esc cancel"
+            } else {
+                " Edit button in the diff window opens the file with this"
+            };
+            let lines = [
+                Line::from(format!(" 1 Open files with  {}", app.editor_mode.label())),
+                path_line,
+                Line::from(hint.to_owned()),
+            ]
+            .into_iter()
+            .chain(settings_navigation())
+            .collect();
+            (" Settings / Editor ".into(), lines)
         }
     };
     frame.render_widget(Clear, area);
@@ -2932,6 +2964,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
                 "Scroll",
             ));
             hints.push((hint(Char('v'), none), "Single/side view"));
+            hints.push((hint(Char('e'), none), "Edit file"));
         } else if !matches!(kind, Kind::Wall | Kind::SessionTab(_)) {
             hints.push((hint(Esc, none), "Return to Session"));
         }
@@ -4199,7 +4232,8 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
         .style(Style::new().bg(palette.background))
         .title(title)
         .title_bottom(
-            Line::from(" Esc close · j/k scroll · h/l pan · v view · wheel ").right_aligned(),
+            Line::from(" Esc close · j/k scroll · h/l pan · v view · e edit · wheel ")
+                .right_aligned(),
         );
     let inner = block.inner(popup);
     f.render_widget(Clear, popup);
@@ -4220,9 +4254,9 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
         " {}  ·  HEAD → working tree  ·  +{added} −{removed}",
         app.changes.snapshot.root.display()
     );
-    // View-mode buttons at the header's right end: [side-by-side] [single]
+    // Header buttons at the right end: [✎ edit] [side-by-side] [single]
     let single = app.changes.diff_single;
-    let buttons_w = 24u16;
+    let buttons_w = 33u16;
     let header_w = inner.width.saturating_sub(buttons_w + 1);
     f.buffer_mut().set_stringn(
         inner.x,
@@ -4233,7 +4267,16 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
     );
     if inner.width > buttons_w + 16 {
         let bx = inner.right() - buttons_w;
-        for (offset, label, is_single) in [(0u16, " side-by-side ", false), (15, " single ", true)]
+        let edit_rect = Rect::new(bx, inner.y, 8, 1);
+        f.buffer_mut().set_stringn(
+            edit_rect.x,
+            edit_rect.y,
+            " ✎ edit ",
+            8,
+            Style::new().fg(palette.link).bg(palette.raised).bold(),
+        );
+        hits.diff_edit_button = Some(edit_rect);
+        for (offset, label, is_single) in [(9u16, " side-by-side ", false), (24, " single ", true)]
         {
             let active = single == is_single;
             let rect = Rect::new(bx + offset, inner.y, label.len() as u16, 1);
@@ -5319,8 +5362,8 @@ mod tests {
         app.view_mut().sel = Some(0);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
-        // Settings pages are Shortcuts, Display, Theme, Session, Monitoring, Recording.
-        for _ in 0..3 {
+        // Settings pages are Shortcuts, Display, Theme, Session, Monitoring, Recording, Editor.
+        for _ in 0..4 {
             app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);
         }
         for _ in 0..7 {

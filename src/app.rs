@@ -242,6 +242,8 @@ pub struct HitRects {
     pub(crate) diff_popup: Option<Rect>,
     /// (single-view?, rect) for the diff window's view-mode buttons.
     pub(crate) diff_view_buttons: Vec<(bool, Rect)>,
+    /// The diff window's edit button rect.
+    pub(crate) diff_edit_button: Option<Rect>,
     /// Divider lines between panes, for dragging.
     pub dividers: Vec<crate::bsp::Divider>,
     /// Which pane is at a given cell, so clicks and the wheel land in the pane under the pointer.
@@ -347,6 +349,25 @@ impl PromptInput {
     }
 }
 
+/// Which program the diff window's edit button opens a file with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorMode {
+    /// Whatever app the system has configured for the file type.
+    #[default]
+    Default,
+    /// The editor program at the user-configured path.
+    Custom,
+}
+
+impl EditorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            EditorMode::Default => "Default (system app)",
+            EditorMode::Custom => "Custom",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsPage {
     #[default]
@@ -356,17 +377,19 @@ pub enum SettingsPage {
     Session,
     Monitoring,
     Recording,
+    Editor,
 }
 
 impl SettingsPage {
     fn adjacent(self, reverse: bool) -> Self {
-        const PAGES: [SettingsPage; 6] = [
+        const PAGES: [SettingsPage; 7] = [
             SettingsPage::Shortcuts,
             SettingsPage::Display,
             SettingsPage::Theme,
             SettingsPage::Session,
             SettingsPage::Monitoring,
             SettingsPage::Recording,
+            SettingsPage::Editor,
         ];
         PAGES[(self as usize + if reverse { PAGES.len() - 1 } else { 1 }) % PAGES.len()]
     }
@@ -447,6 +470,12 @@ pub struct App {
     pub custom_shell: Option<CustomShell>,
     pub(crate) export_prompt: Option<ExportPrompt>,
     pub settings_page: SettingsPage,
+    /// Editor the diff window's edit button opens files with.
+    pub editor_mode: EditorMode,
+    /// Custom editor program path (mode `Custom`); may contain spaces.
+    pub editor_path: String,
+    /// In-progress editor-path text entry on the Editor settings page.
+    pub(crate) editor_path_edit: Option<PromptInput>,
     pub(crate) recording_directory_override: Option<std::path::PathBuf>,
     retention_rx: Option<std::sync::mpsc::Receiver<crate::pty::retention::RetentionReport>>,
     quit_retention_triggered: bool,
@@ -844,6 +873,9 @@ impl App {
             custom_shell: None,
             export_prompt: None,
             settings_page: SettingsPage::default(),
+            editor_mode: EditorMode::default(),
+            editor_path: String::new(),
+            editor_path_edit: None,
             recording_directory_override: None,
             retention_rx: None,
             quit_retention_triggered: false,

@@ -419,7 +419,58 @@ impl App {
 
     /// Keys while the diff window is open. Returns true when consumed;
     /// anything else (quit, splits, ...) keeps its global meaning.
+    /// Open the diffed file in the configured editor (Settings / Editor):
+    /// the system default app for the file, or the custom editor path.
+    pub(crate) fn open_diff_in_editor(&mut self) {
+        let Some(popup) = &self.changes.diff else {
+            return;
+        };
+        let file = self.changes.snapshot.root.join(&popup.path);
+        if !file.exists() {
+            self.feedback = Some(format!(
+                "Cannot edit {}: file does not exist (deleted?)",
+                popup.path
+            ));
+            return;
+        }
+        let (program, args) = match editor_command(
+            self.editor_mode,
+            &self.editor_path,
+            &file,
+            std::env::consts::OS,
+        ) {
+            Ok(command) => command,
+            Err(error) => {
+                self.feedback = Some(format!("Cannot edit: {error}"));
+                return;
+            }
+        };
+        // Detached: the editor outlives the popup and gevh itself, and its
+        // stdio must not fight the TUI for the terminal.
+        match std::process::Command::new(&program)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                self.feedback = Some(match self.editor_mode {
+                    EditorMode::Default => format!("Opened {} in the default app", popup.path),
+                    EditorMode::Custom => format!("Opened {} in {}", popup.path, self.editor_path),
+                });
+            }
+            Err(error) => {
+                self.feedback = Some(format!("Cannot open editor {program}: {error}"));
+            }
+        }
+    }
+
     pub(crate) fn handle_diff_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Char('e') {
+            self.open_diff_in_editor();
+            return true;
+        }
         if key.code == KeyCode::Char('v') {
             self.changes.diff_single = !self.changes.diff_single;
             return true;
@@ -468,6 +519,39 @@ impl App {
             _ => return false,
         }
         true
+    }
+}
+
+/// The program + arguments that open `file` for editing. Pure so every
+/// platform's default-opener spelling is testable anywhere. `os` is
+/// `std::env::consts::OS` ("windows" / "macos" / "linux" / ...).
+pub(crate) fn editor_command(
+    mode: EditorMode,
+    editor_path: &str,
+    file: &std::path::Path,
+    os: &str,
+) -> Result<(String, Vec<String>), String> {
+    let file = file.to_string_lossy().into_owned();
+    match mode {
+        EditorMode::Custom => {
+            let program = editor_path.trim();
+            if program.is_empty() {
+                return Err("custom editor path is empty — set it in Settings / Editor".to_owned());
+            }
+            // The whole string is the program path (spaces allowed); the
+            // file travels as one argument.
+            Ok((program.to_owned(), vec![file]))
+        }
+        EditorMode::Default => Ok(match os {
+            // `start` resolves the file association; the empty title keeps a
+            // quoted path from being taken as the window title.
+            "windows" => (
+                "cmd".to_owned(),
+                vec!["/C".to_owned(), "start".to_owned(), String::new(), file],
+            ),
+            "macos" => ("open".to_owned(), vec![file]),
+            _ => ("xdg-open".to_owned(), vec![file]),
+        }),
     }
 }
 
@@ -758,6 +842,156 @@ mod tests {
         reopened.restore_appearance(&prefs);
         assert!(reopened.changes.tree_mode);
         assert_eq!(reopened.appearance_preferences(), prefs);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn editor_command_spells_each_platform_default() {
+        let file = std::path::Path::new("C:\\repo\\a b.rs");
+        let (program, args) = editor_command(EditorMode::Default, "", file, "windows").unwrap();
+        assert_eq!(program, "cmd");
+        assert_eq!(args, ["/C", "start", "", "C:\\repo\\a b.rs"]);
+        let (program, args) = editor_command(EditorMode::Default, "", file, "macos").unwrap();
+        assert_eq!((program.as_str(), args.len()), ("open", 1));
+        let (program, _) = editor_command(EditorMode::Default, "", file, "linux").unwrap();
+        assert_eq!(program, "xdg-open");
+        // Custom: whole string is the program (spaces kept), file is one arg.
+        let (program, args) = editor_command(
+            EditorMode::Custom,
+            "  C:\\Program Files\\Editor\\edit.exe ",
+            file,
+            "windows",
+        )
+        .unwrap();
+        assert_eq!(program, "C:\\Program Files\\Editor\\edit.exe");
+        assert_eq!(args, ["C:\\repo\\a b.rs"]);
+        assert!(editor_command(EditorMode::Custom, "  ", file, "linux").is_err());
+    }
+
+    #[test]
+    fn editor_settings_page_edits_path_and_persists() {
+        let mut app = App::new();
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
+        };
+        press(&mut app, KeyCode::F(12));
+        app.settings_page = SettingsPage::Editor;
+        let text = frame_text(&frame(&mut app, 100, 30));
+        assert!(text.contains("Settings / Editor"), "{text}");
+        assert!(text.contains("Default (system app)"), "{text}");
+        assert!(text.contains("(not set)"), "{text}");
+
+        // Type a path with a space and '='; saving switches to Custom.
+        press(&mut app, KeyCode::Char('2'));
+        for c in "/opt/my editor/edit=v2".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.editor_path, "/opt/my editor/edit=v2");
+        assert_eq!(app.editor_mode, EditorMode::Custom);
+
+        // Esc cancels a re-edit without touching the saved path.
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.editor_path, "/opt/my editor/edit=v2");
+        assert!(app.settings_open, "Esc cancelled the edit, not settings");
+
+        // 1 toggles back to Default; both fields round-trip.
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.editor_mode, EditorMode::Default);
+        let prefs = app.appearance_preferences();
+        assert!(prefs.contains("editor_mode=default\n"), "{prefs}");
+        assert!(
+            prefs.contains("editor_path=/opt/my editor/edit=v2\n"),
+            "{prefs}"
+        );
+        let mut reopened = App::new();
+        reopened.restore_appearance(&prefs);
+        assert_eq!(reopened.editor_mode, EditorMode::Default);
+        assert_eq!(reopened.editor_path, "/opt/my editor/edit=v2");
+        assert_eq!(reopened.appearance_preferences(), prefs);
+    }
+
+    #[test]
+    fn diff_edit_button_opens_file_and_deleted_file_reports() {
+        let root = std::env::temp_dir().join(format!("gevh-edit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+
+        let mut app = App::new();
+        let mut snap = snapshot(&["a.txt", "gone.txt"]);
+        snap.root = root.clone();
+        app.apply_changes_snapshot(snap);
+        app.set_kind(pane::Kind::Changes);
+        app.changes.diff = Some(DiffPopup {
+            path: "a.txt".to_owned(),
+            status: "modified",
+            doc: crate::changes::build_diff(b"hi\n", b"hello\n"),
+            scroll: 0,
+            h_scroll: 0,
+        });
+        let text = frame_text(&frame(&mut app, 120, 36));
+        assert!(text.contains("✎ edit"), "{text}");
+        let button = app.hits.diff_edit_button.expect("edit button drawn");
+
+        // Custom editor = a script that records its argument.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let marker = root.join("opened.txt");
+            let script = root.join("fake-editor.sh");
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf %s \"$1\" > {}\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            app.editor_mode = EditorMode::Custom;
+            app.editor_path = script.to_string_lossy().into_owned();
+            app.handle_mouse(
+                crossterm::event::MouseEvent {
+                    kind: crossterm::event::MouseEventKind::Down(
+                        crossterm::event::MouseButton::Left,
+                    ),
+                    column: button.x + 1,
+                    row: button.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                36,
+            );
+            assert!(
+                app.feedback
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("Opened a.txt")),
+                "{:?}",
+                app.feedback
+            );
+            for _ in 0..50 {
+                if marker.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                root.join("a.txt").to_string_lossy()
+            );
+        }
+
+        // Deleted file: feedback, no spawn, popup stays.
+        app.changes.diff.as_mut().unwrap().path = "gone.txt".to_owned();
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), 20);
+        assert!(
+            app.feedback
+                .as_deref()
+                .is_some_and(|f| f.contains("does not exist")),
+            "{:?}",
+            app.feedback
+        );
+        assert!(app.changes.diff.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
