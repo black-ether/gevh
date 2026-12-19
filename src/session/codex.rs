@@ -273,10 +273,10 @@ fn argument_command_matches(v: &Value, script: &str) -> bool {
         .any(|key| v.get(key).is_some_and(|value| same(value)))
 }
 
-fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn decode_js_string(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     if !raw.contains('\\') {
-        return Cow::Borrowed(raw);
+        return Some(Cow::Borrowed(raw));
     }
     let mut decoded = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -285,10 +285,7 @@ fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
             decoded.push(ch);
             continue;
         }
-        let Some(escape) = chars.next() else {
-            decoded.push('\\');
-            break;
-        };
+        let escape = chars.next()?;
         match escape {
             'n' => decoded.push('\n'),
             'r' => decoded.push('\r'),
@@ -296,7 +293,13 @@ fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
             'b' => decoded.push('\u{0008}'),
             'f' => decoded.push('\u{000c}'),
             'v' => decoded.push('\u{000b}'),
-            '0' => decoded.push('\0'),
+            '0' => {
+                if chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                decoded.push('\0');
+            }
+            '1'..='9' => return None,
             '\\' => decoded.push('\\'),
             '\'' => decoded.push('\''),
             '"' => decoded.push('"'),
@@ -311,70 +314,71 @@ fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
             'x' => {
                 let mut digits = String::new();
                 for _ in 0..2 {
-                    if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                        digits.push(chars.next().unwrap());
-                    } else {
-                        break;
+                    let digit = chars.next()?;
+                    if !digit.is_ascii_hexdigit() {
+                        return None;
                     }
-                }
-                if digits.len() == 2 {
-                    if let Ok(value) = u32::from_str_radix(&digits, 16) {
-                        if let Some(ch) = char::from_u32(value) {
-                            decoded.push(ch);
-                            continue;
-                        }
-                    }
-                }
-                decoded.push('\\');
-                decoded.push('x');
-                decoded.push_str(&digits);
-            }
-            'u' => {
-                let mut digits = String::new();
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    while chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                        digits.push(chars.next().unwrap());
-                    }
-                    if chars.next() != Some('}') || digits.is_empty() || digits.len() > 6 {
-                        decoded.push('\\');
-                        decoded.push('u');
-                        decoded.push('{');
-                        decoded.push_str(&digits);
-                        continue;
-                    }
-                } else {
-                    for _ in 0..4 {
-                        if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                            digits.push(chars.next().unwrap());
-                        } else {
-                            break;
-                        }
-                    }
-                    if digits.len() != 4 {
-                        decoded.push('\\');
-                        decoded.push('u');
-                        decoded.push_str(&digits);
-                        continue;
-                    }
+                    digits.push(digit);
                 }
                 if let Ok(value) = u32::from_str_radix(&digits, 16) {
-                    if let Some(ch) = char::from_u32(value) {
-                        decoded.push(ch);
-                        continue;
+                    decoded.push(char::from_u32(value)?);
+                }
+            }
+            'u' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    let mut digits = String::new();
+                    while let Some(&ch) = chars.peek() {
+                        if ch == '}' {
+                            break;
+                        }
+                        if !ch.is_ascii_hexdigit() || digits.len() >= 6 {
+                            return None;
+                        }
+                        digits.push(chars.next().unwrap());
+                    }
+                    if chars.next() != Some('}') || digits.is_empty() {
+                        return None;
+                    }
+                    let value = u32::from_str_radix(&digits, 16).ok()?;
+                    decoded.push(char::from_u32(value)?);
+                } else {
+                    let mut digits = String::new();
+                    for _ in 0..4 {
+                        let digit = chars.next()?;
+                        if !digit.is_ascii_hexdigit() {
+                            return None;
+                        }
+                        digits.push(digit);
+                    }
+                    let value = u32::from_str_radix(&digits, 16).ok()?;
+                    if (0xD800..=0xDBFF).contains(&value) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let mut low = String::new();
+                        for _ in 0..4 {
+                            let digit = chars.next()?;
+                            if !digit.is_ascii_hexdigit() {
+                                return None;
+                            }
+                            low.push(digit);
+                        }
+                        let low = u32::from_str_radix(&low, 16).ok()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        let scalar = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+                        decoded.push(char::from_u32(scalar)?);
+                    } else {
+                        decoded.push(char::from_u32(value)?);
                     }
                 }
-                decoded.push('\\');
-                decoded.push('u');
-                decoded.push_str(&digits);
             }
-            other => {
-                decoded.push('\\');
-                decoded.push(other);
-            }
+            _ => return None,
         }
     }
-    Cow::Owned(decoded)
+    Some(Cow::Owned(decoded))
 }
 
 fn quoted_literals(input: &str) -> Vec<std::borrow::Cow<'_, str>> {
@@ -405,7 +409,9 @@ fn quoted_literals(input: &str) -> Vec<std::borrow::Cow<'_, str>> {
         }
         if let Some(end) = closed {
             if let Ok(literal) = std::str::from_utf8(&bytes[start..end]) {
-                literals.push(decode_js_string(literal));
+                if let Some(decoded) = decode_js_string(literal) {
+                    literals.push(decoded);
+                }
             }
             index = end + 1;
         } else {

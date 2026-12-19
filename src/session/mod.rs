@@ -9,6 +9,7 @@ pub(crate) mod hierarchy;
 pub(crate) mod live;
 mod markdown;
 mod model;
+mod operations;
 pub(crate) mod playback;
 pub mod semantic;
 #[cfg(test)]
@@ -25,6 +26,12 @@ pub(crate) use markdown::{
     grouped_activity, grouped_content, grouped_content_with_expansion,
 };
 pub use model::*;
+pub use operations::{
+    ApprovalOperation, ApprovalState, CommandOperation, ExecutionOperation, ExecutionWrapper,
+    GenericOperation, OperationArguments, OperationDetail, OperationKind, OperationResult,
+    PollKind, PollOperation, Question, QuestionOperation, QuestionOption, QuestionState,
+    SleepOperation, UnsupportedOperation, WriteOperation,
+};
 use serde_json::Value;
 use std::{
     fs::File,

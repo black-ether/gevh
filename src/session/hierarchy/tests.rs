@@ -1,6 +1,6 @@
 use super::super::playback::Playback;
 use super::*;
-use crate::session::{import, Ingestor, Session};
+use crate::session::{import, ApprovalState, Ingestor, OperationKind, QuestionState, Session};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
@@ -136,6 +136,7 @@ fn fingerprint(session: &Session) -> String {
                     .map(|(command, evidence)| (command.id().to_owned(), evidence))
                     .collect::<Vec<_>>(),
                 execution.status(),
+                operation_fingerprint(&execution),
             )
         })
         .collect();
@@ -148,6 +149,147 @@ fn fingerprint(session: &Session) -> String {
         .map(|activity| activity.id().to_owned())
         .collect();
     format!("{turns:?}|{rounds:?}|{executions:?}|{unassociated:?}|{ambiguous:?}")
+}
+
+fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
+    let mut out = format!(
+        "wrapper={:?};",
+        execution.wrapper().map(|wrapper| (
+            wrapper.status(),
+            wrapper.duration(),
+            wrapper.evidence(),
+            wrapper.text().map(str::to_owned),
+        ))
+    );
+    for operation in execution.operations() {
+        out.push_str(&format!("{}:{:?};", operation.index(), operation.kind()));
+        if let Some(command) = operation.command() {
+            out.push_str(&format!(
+                "command script={:?} recorded={:?} cwd={:?} status={:?} exit={:?} duration={:?} yielded={} session={:?} process={:?} native={:?} args={:?} approval={:?} result={:?};",
+                command.script(),
+                command.recorded_script(),
+                command.cwd(),
+                command.status(),
+                command.exit_code(),
+                command
+                    .duration()
+                    .map(|(duration, source)| (duration.as_nanos(), source)),
+                command.yielded(),
+                command.session_id(),
+                command.process_id(),
+                command.native().map(|activity| activity.id().to_owned()),
+                command.arguments().raw(),
+                command.approval().map(|approval| (
+                    approval.permissions().map(str::to_owned),
+                    approval.justification().map(str::to_owned),
+                    approval.state(),
+                    approval.granted(),
+                    approval.evidence(),
+                    approval.decision_evidence(),
+                )),
+                command.result().map(|result| (
+                    result.text(),
+                    result.exit_code(),
+                    result.session_id(),
+                    result.output(),
+                    result.wall_time_seconds(),
+                    result.evidence(),
+                )),
+            ));
+        }
+        if let Some(poll) = operation.poll() {
+            out.push_str(&format!(
+                "poll kind={:?} session={:?} cell={:?} chars={:?} terminate={:?} referenced={:?} process={:?} args={:?} result={:?};",
+                poll.kind(),
+                poll.session_id(),
+                poll.cell_id(),
+                poll.chars(),
+                poll.terminate(),
+                poll.referenced_command().map(|activity| activity.id().to_owned()),
+                poll.referenced_process_id(),
+                poll.arguments().raw(),
+                poll.result().map(|result| (
+                    result.text(),
+                    result.exit_code(),
+                    result.session_id(),
+                    result.output(),
+                    result.wall_time_seconds(),
+                    result.evidence(),
+                )),
+            ));
+        }
+        if let Some(question) = operation.question() {
+            out.push_str(&format!(
+                "question questions={:?} state={:?} accepted={:?} answer={:?} args={:?} result={:?};",
+                question.questions(),
+                question.state(),
+                question.accepted(),
+                question.answer(),
+                question.arguments().raw(),
+                question
+                    .result()
+                    .map(|result| (result.text(), result.value(), result.evidence())),
+            ));
+        }
+        if let Some(approval) = operation.approval() {
+            out.push_str(&format!(
+                "approval permissions={:?} justification={:?} state={:?} requested={} granted={:?} evidence={:?} decision={:?};",
+                approval.permissions(),
+                approval.justification(),
+                approval.state(),
+                approval.requested(),
+                approval.granted(),
+                approval.evidence(),
+                approval.decision_evidence(),
+            ));
+        }
+        if let Some(sleep) = operation.sleep() {
+            out.push_str(&format!(
+                "sleep duration_ms={:?} completed={:?} args={:?} result={:?};",
+                sleep.duration_ms(),
+                sleep.completed(),
+                sleep.arguments().raw(),
+                sleep.result().map(|result| (
+                    result.text(),
+                    result.wall_time_seconds(),
+                    result.evidence()
+                )),
+            ));
+        }
+        if let Some(write) = operation.write() {
+            out.push_str(&format!(
+                "write label={:?} path={:?} body={:?} args={:?} result={:?};",
+                write.label(),
+                write.path(),
+                write.body(),
+                write.arguments().raw(),
+                write
+                    .result()
+                    .map(|result| (result.text(), result.evidence())),
+            ));
+        }
+        if let Some(generic) = operation.generic() {
+            out.push_str(&format!(
+                "generic name={:?} args={:?} value={:?} results={:?};",
+                generic.name(),
+                generic.raw_arguments(),
+                generic.arguments().value(),
+                generic
+                    .results()
+                    .iter()
+                    .map(|result| (result.text(), result.value(), result.evidence(),))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        if let Some(unsupported) = operation.unsupported() {
+            out.push_str(&format!(
+                "unsupported raw={:?} reason={:?};",
+                unsupported.raw(),
+                unsupported.reason(),
+            ));
+        }
+    }
+    out
 }
 
 #[test]
@@ -875,6 +1017,546 @@ fn playback_positions(bytes: &[u8], due: usize) -> Vec<usize> {
         .collect()
 }
 
+fn custom_call_row(offset: u64, call_id: &str, input: &str) -> Value {
+    json!({
+        "timestamp": format!("2026-01-01T00:00:{offset:02}.000Z"),
+        "type": "response_item",
+        "payload": {
+            "type": "custom_tool_call",
+            "turn_id": "t1",
+            "name": "exec",
+            "call_id": call_id,
+            "input": input
+        }
+    })
+}
+
+fn custom_output_row(offset: u64, call_id: &str, output: Value) -> Value {
+    json!({
+        "timestamp": format!("2026-01-01T00:00:{offset:02}.000Z"),
+        "type": "response_item",
+        "payload": {
+            "type": "custom_tool_call_output",
+            "turn_id": "t1",
+            "call_id": call_id,
+            "output": output
+        }
+    })
+}
+
+fn function_call_row(offset: u64, call_id: &str, name: &str, arguments: Value) -> Value {
+    json!({
+        "timestamp": format!("2026-01-01T00:00:{offset:02}.000Z"),
+        "type": "response_item",
+        "payload": {
+            "type": "function_call",
+            "turn_id": "t1",
+            "response_id": format!("response-{call_id}"),
+            "name": name,
+            "call_id": call_id,
+            "arguments": arguments.to_string()
+        }
+    })
+}
+
+fn function_output_row(offset: u64, call_id: &str, output: Value) -> Value {
+    json!({
+        "timestamp": format!("2026-01-01T00:00:{offset:02}.000Z"),
+        "type": "response_item",
+        "payload": {
+            "type": "function_call_output",
+            "turn_id": "t1",
+            "call_id": call_id,
+            "output": output
+        }
+    })
+}
+
+fn direct_tool_session(name: &str, arguments: Value, output: Value) -> Session {
+    let rows = vec![
+        user(1, "exercise tool"),
+        function_call_row(2, "direct-call", name, arguments),
+        function_output_row(3, "direct-call", output),
+        usage("response-direct-call", 1, 1),
+    ];
+    codex_rows(&rows)
+}
+
+#[test]
+fn operations_extract_literals_helpers_and_preserve_unsupported_expressions() {
+    let input = r#"store('', 'async (cmd) => tools.exec_command({cmd})');
+store('cmd', 'echo one');
+await eval(load(''))(`run ${load('cmd')}`);
+store('cmd', 'echo two');
+await eval(load(''))(`ask ${load('cmd')}`);
+store('', 'async (cmd) => tools.write_stdin({session_id: 7, chars: cmd})');
+await eval(load(''))(`echo should-not-be-a-command`);
+text(await tools.exec_command({cmd:"echo \x41"}));
+text(await tools.exec_command({cmd: dynamicValue}));
+text(await tools.exec_command({cmd:`echo ${load('missing')}`}));
+"#;
+    let rows = vec![
+        user(1, "run commands"),
+        custom_call_row(2, "call-operations", input),
+        custom_output_row(3, "call-operations", json!("done")),
+        usage("response-call-operations", 1, 1),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-operations"))
+        .expect("execution attached to round");
+    let operations: Vec<_> = execution.operations().collect();
+    let scripts: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| operation.command())
+        .filter_map(|command| command.parsed_script())
+        .collect();
+    assert_eq!(scripts, ["run echo one", "ask echo two", "echo A"]);
+    let unsupported: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| operation.unsupported())
+        .collect();
+    assert_eq!(unsupported.len(), 3);
+    assert!(unsupported[0].raw().contains("should-not-be-a-command"));
+    assert_eq!(
+        unsupported[0].reason(),
+        "redefined helper is not a recognized literal pattern"
+    );
+    assert!(unsupported[1].raw().contains("dynamicValue"));
+    assert!(unsupported[2].raw().contains("missing"));
+    assert_eq!(
+        execution
+            .invocation()
+            .and_then(|invocation| invocation.get("input"))
+            .and_then(Value::as_str),
+        Some(input)
+    );
+    assert_eq!(execution.invocation_evidence(), Evidence::Recorded);
+}
+
+#[test]
+fn operations_extract_write_helper_and_nested_generic_arguments() {
+    let input = "await eval(load('write'))('src/a.rs', `one\\ntwo`);\ntext(await tools.custom_tool({value:42,label:\"x\"}));\ntext((await tools.exec_command({cmd:\"echo C\"})).output);";
+    let rows = vec![
+        user(1, "write and call"),
+        custom_call_row(2, "call-write-generic", input),
+        custom_output_row(3, "call-write-generic", json!("done")),
+        usage("response-call-write-generic", 1, 1),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-write-generic"))
+        .expect("write execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 3);
+    let write = operations[0].write().expect("write helper operation");
+    assert_eq!(write.label(), Some("src/a.rs"));
+    assert_eq!(write.path(), Some("src/a.rs"));
+    assert_eq!(write.body(), "one\ntwo");
+    let generic = operations[1].generic().expect("nested generic operation");
+    assert_eq!(generic.name(), Some("custom_tool"));
+    assert_eq!(generic.arguments().u64("value"), Some(42));
+    assert_eq!(generic.arguments().string("label"), Some("x"));
+    assert!(generic.raw_arguments().unwrap().contains("value:42"));
+    let command = operations[2].command().expect("output wrapper command");
+    assert_eq!(command.parsed_script(), Some("echo C"));
+    assert_eq!(execution.invocation_evidence(), Evidence::Recorded);
+}
+
+#[test]
+fn operations_distinguish_question_acceptance_from_answers_and_keep_sleep_and_generic_details() {
+    let arguments = json!({
+        "questions": [{
+            "title": "Apply the change?",
+            "options": [
+                "Yes",
+                {"label": "No", "description": "Keep the current edits"}
+            ]
+        }]
+    });
+    let accepted = direct_tool_session(
+        "request_user_input_async",
+        arguments.clone(),
+        json!("{\"accepted\":true}"),
+    );
+    let access = accepted.access();
+    let execution = access.executions().next().expect("question execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    let question = operations[0].question().expect("question operation");
+    assert_eq!(question.questions().len(), 1);
+    assert_eq!(question.questions()[0].title, "Apply the change?");
+    assert_eq!(question.questions()[0].options.len(), 2);
+    assert_eq!(question.questions()[0].options[0].label, "Yes");
+    assert_eq!(question.questions()[0].options[1].label, "No");
+    assert_eq!(
+        question.questions()[0].options[1].description.as_deref(),
+        Some("Keep the current edits")
+    );
+    assert_eq!(question.state(), QuestionState::Accepted);
+    assert_eq!(question.accepted(), Some(true));
+    assert!(!question.answered());
+    assert!(question.answer().is_none());
+    assert_eq!(execution.status(), Status::Completed);
+
+    let answered = direct_tool_session(
+        "request_user_input",
+        arguments,
+        json!("{\"answer\":\"Yes\"}"),
+    );
+    let access = answered.access();
+    let execution = access.executions().next().expect("answered execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let question = operations[0].question().expect("answered question");
+    assert_eq!(question.state(), QuestionState::Answered);
+    assert_eq!(question.accepted(), None);
+    assert!(question.answered());
+    assert_eq!(question.answer(), Some(&json!("Yes")));
+
+    let sleep = direct_tool_session(
+        "sleep",
+        json!({"duration_ms": 20000}),
+        json!("Wall time: 20.0159 seconds\nSleep completed."),
+    );
+    let access = sleep.access();
+    let execution = access.executions().next().expect("sleep execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let sleep_op = operations[0].sleep().expect("sleep operation");
+    assert_eq!(sleep_op.duration_ms(), Some(20_000));
+    assert_eq!(sleep_op.completed(), Some(true));
+    assert!(sleep_op
+        .result()
+        .unwrap()
+        .text()
+        .unwrap()
+        .contains("Sleep completed."));
+    assert_eq!(
+        sleep_op.elapsed(),
+        Some(Duration::try_from_secs_f64(20.0159).unwrap())
+    );
+    assert_eq!(
+        sleep_op.result().unwrap().wall_time_seconds(),
+        Some(20.0159)
+    );
+    assert_eq!(execution.status(), Status::Completed);
+
+    let generic = direct_tool_session(
+        "lookup",
+        json!({"path": "a", "limit": 2}),
+        json!("{\"items\":[1,2]}"),
+    );
+    let access = generic.access();
+    let execution = access.executions().next().expect("generic execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let generic_op = operations[0].generic().expect("generic operation");
+    assert_eq!(generic_op.name(), Some("lookup"));
+    assert_eq!(generic_op.arguments().string("path"), Some("a"));
+    assert_eq!(generic_op.arguments().u64("limit"), Some(2));
+    assert!(generic_op.raw_arguments().unwrap().contains("\"path\""));
+    assert_eq!(generic_op.results().len(), 1);
+    assert_eq!(generic_op.results()[0].value().unwrap()["items"][1], 2);
+    assert_eq!(execution.status(), Status::Unknown);
+}
+
+#[test]
+fn operations_keep_approval_requests_distinct_from_grants_and_decode_justifications() {
+    let input = r#"text(await tools.exec_command({cmd:"git commit",sandbox_permissions:"require_escalated",justification:"Allow \"commit\" now"}));"#;
+    let output = json!([
+        {"type": "input_text", "text": "Script completed\nWall time 0.500 seconds\nOutput:\n"},
+        {"type": "input_text", "text": json!({
+            "chunk_id": "c1",
+            "wall_time_seconds": 0.4,
+            "exit_code": 0,
+            "output": "ok"
+        }).to_string()}
+    ]);
+    let rows = vec![
+        user(1, "commit"),
+        custom_call_row(2, "call-approval", input),
+        custom_output_row(3, "call-approval", output),
+        usage("response-call-approval", 1, 1),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-approval"))
+        .expect("approval execution");
+    assert_eq!(execution.approval_operations().count(), 1);
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    let approval = operations[0]
+        .approval()
+        .expect("approval request operation");
+    assert_eq!(approval.permissions(), Some("require_escalated"));
+    assert_eq!(approval.justification(), Some("Allow \"commit\" now"));
+    assert_eq!(approval.state(), ApprovalState::Requested);
+    assert_eq!(approval.granted(), None);
+    assert!(approval.requested());
+    let command = operations[1].command().expect("command under approval");
+    assert_eq!(command.justification(), Some("Allow \"commit\" now"));
+    assert_eq!(command.sandbox_permissions(), Some("require_escalated"));
+    assert_eq!(command.result().unwrap().exit_code(), Some(0));
+    assert_eq!(execution.wrapper_status(), Some(Status::Completed));
+    assert_eq!(
+        execution.wrapper_duration(),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(execution.status(), Status::Completed);
+}
+
+#[test]
+fn operations_preserve_yielded_processes_until_poll_or_native_completion_arrives() {
+    let rows = vec![
+        user(1, "long task"),
+        custom_call_row(
+            2,
+            "call-long",
+            "text(await tools.exec_command({cmd:\"long task\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            3,
+            "call-long",
+            json!([
+                {"type": "input_text", "text": "Script completed\nWall time 1.250 seconds\nOutput:\n"},
+                {"type": "input_text", "text": json!({
+                    "chunk_id": "c1",
+                    "wall_time_seconds": 1.0,
+                    "session_id": 42,
+                    "original_token_count": 2,
+                    "output": "partial"
+                }).to_string()}
+            ]),
+        ),
+        custom_call_row(
+            4,
+            "call-poll",
+            "text(await tools.write_stdin({session_id:42,chars:\"\",max_output_tokens:100}));",
+        ),
+        custom_output_row(
+            5,
+            "call-poll",
+            json!([
+                {"type": "input_text", "text": "Script completed\nWall time 0.250 seconds\nOutput:\n"},
+                {"type": "input_text", "text": json!({
+                    "chunk_id": "p1",
+                    "wall_time_seconds": 0.2,
+                    "exit_code": 0,
+                    "output": "poll done"
+                }).to_string()}
+            ]),
+        ),
+        json!({
+            "timestamp": "2026-01-01T00:00:06.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "started_at_ms": 1_767_225_602_000u64,
+                "completed_at_ms": 1_767_225_607_000u64,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "exec-long",
+                    "process_id": 42,
+                    "command": ["pwsh", "-Command", "long task"],
+                    "cwd": "C:/repo",
+                    "source": "unified_exec",
+                    "status": "completed",
+                    "exit_code": 0,
+                    "aggregated_output": "done",
+                    "durationMs": 5000
+                }
+            }
+        }),
+    ];
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in &rows[..3] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let running = reader.snapshot();
+    let access = running.access();
+    assert_eq!(access.executions().count(), 1);
+    let execution = access.executions().next().unwrap();
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    let command = operations[0].command().expect("yielded command");
+    assert!(command.yielded());
+    assert_eq!(command.session_id(), Some(42));
+    assert_eq!(command.process_id().as_deref(), Some("42"));
+    assert_eq!(command.status(), Status::Running);
+    assert_eq!(command.exit_code(), None);
+    assert!(command.native().is_none());
+    assert_eq!(command.result().unwrap().output(), Some("partial"));
+    assert_eq!(execution.wrapper_status(), Some(Status::Completed));
+    assert_eq!(execution.status(), Status::Running);
+
+    reader.push(format!("{}\n", rows[3]).as_bytes());
+    reader.push(format!("{}\n", rows[4]).as_bytes());
+    let polled = reader.snapshot();
+    let access = polled.access();
+    assert_eq!(access.executions().count(), 2);
+    let executions: Vec<_> = access.executions().collect();
+    let original = executions
+        .iter()
+        .find(|execution| execution.call_id().as_deref() == Some("call-long"))
+        .unwrap();
+    let poll_execution = executions
+        .iter()
+        .find(|execution| execution.call_id().as_deref() == Some("call-poll"))
+        .unwrap();
+    let original_ops: Vec<_> = original.operations().collect();
+    let original_command = original_ops[0].command().unwrap();
+    assert!(original_command.yielded());
+    assert_eq!(original_command.status(), Status::Completed);
+    assert_eq!(original_command.exit_code(), Some(0));
+    assert_eq!(original_command.session_id(), Some(42));
+    assert!(original_command.native().is_none());
+    assert_eq!(original.status(), Status::Completed);
+    let poll_ops: Vec<_> = poll_execution.operations().collect();
+    assert_eq!(poll_ops.len(), 1);
+    let poll = poll_ops[0].poll().expect("poll operation");
+    assert_eq!(poll.session_id(), Some(42));
+    assert!(poll.referenced_command().is_none());
+    assert_eq!(poll.referenced_process_id().as_deref(), Some("42"));
+    assert_eq!(poll.result().unwrap().exit_code(), Some(0));
+    assert_eq!(poll_execution.command_count(), 0);
+    assert_eq!(poll_execution.status(), Status::Completed);
+
+    reader.push(format!("{}\n", rows[5]).as_bytes());
+    let completed = reader.finish();
+    let access = completed.access();
+    assert_eq!(access.executions().count(), 2);
+    assert_eq!(
+        access
+            .activities()
+            .filter(|activity| activity.kind() == &Kind::Command)
+            .count(),
+        1
+    );
+    let original = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-long"))
+        .unwrap();
+    assert_eq!(original.commands().count(), 1);
+    let native_id = original.commands().next().unwrap().id().to_owned();
+    assert_eq!(original.status(), Status::Completed);
+    let operations: Vec<_> = original.operations().collect();
+    let command = operations[0].command().unwrap();
+    assert!(command.yielded());
+    assert_eq!(command.session_id(), Some(42));
+    assert_eq!(command.status(), Status::Completed);
+    assert_eq!(command.exit_code(), Some(0));
+    assert_eq!(command.native_id(), Some("exec-long"));
+    assert_eq!(command.native().unwrap().id(), native_id);
+    assert_eq!(
+        command.duration(),
+        Some((Duration::from_millis(5000), DurationSource::Recorded))
+    );
+    let poll_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-poll"))
+        .unwrap();
+    let poll_ops: Vec<_> = poll_execution.operations().collect();
+    assert_eq!(poll_ops.len(), 1);
+    let poll = poll_ops[0].poll().unwrap();
+    assert_eq!(
+        poll.referenced_command()
+            .map(|command| command.id().to_owned()),
+        Some(native_id)
+    );
+    assert_eq!(fingerprint(&completed), fingerprint(&codex_rows(&rows)));
+}
+
+#[test]
+fn operations_match_across_offline_incremental_and_backward_playback() {
+    let rows = vec![
+        custom_call_row(
+            2,
+            "call-equivalence",
+            "text(await tools.exec_command({cmd:\"echo \\x41\",yield_time_ms:1000,sandbox_permissions:\"require_escalated\",justification:\"Allow \\\"check\\\"\"})); text(await tools.write_stdin({session_id:77,chars:\"\"}));",
+        ),
+        custom_output_row(
+            3,
+            "call-equivalence",
+            json!([
+                {"type": "input_text", "text": "Script completed\nWall time 1.0 seconds\nOutput:\n"},
+                {"type": "input_text", "text": json!({"chunk_id":"c1","wall_time_seconds":1.0,"session_id":77,"output":"partial"}).to_string()},
+                {"type": "input_text", "text": json!({"chunk_id":"p1","wall_time_seconds":0.1,"exit_code":0,"output":"done"}).to_string()}
+            ]),
+        ),
+        function_call_row(
+            4,
+            "call-question",
+            "request_user_input_async",
+            json!({"questions":[{"title":"Proceed?","options":["Yes","No"]}]}),
+        ),
+        function_output_row(5, "call-question", json!("{\"accepted\":true}")),
+        function_call_row(6, "call-sleep", "sleep", json!({"duration_ms":10})),
+        function_output_row(7, "call-sleep", json!("Wall time: 0.010 seconds\nSleep completed.")),
+        function_call_row(8, "call-generic", "lookup", json!({"path":"a"})),
+        function_output_row(9, "call-generic", json!("{\"ok\":true}")),
+        custom_call_row(
+            10,
+            "call-unsupported",
+            "text(await tools.exec_command({cmd: dynamicValue}));",
+        ),
+        custom_output_row(11, "call-unsupported", json!("done")),
+    ];
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    let dir = crate::temp::TestDir::new("operations-equivalence");
+    let path = dir.join("rollout-operations.jsonl");
+    std::fs::write(&path, &text).unwrap();
+
+    let offline = import("codex", &path).unwrap();
+    let offline_fingerprint = fingerprint(&offline);
+    let mut incremental = Ingestor::new("codex", &path).unwrap();
+    for chunk in text.as_bytes().chunks(53) {
+        incremental.push(chunk);
+    }
+    let live = incremental.finish();
+    assert_eq!(fingerprint(&live), offline_fingerprint);
+
+    let (mut playback, finished) = Playback::load("codex", &path).unwrap();
+    let mut finalized = Some(finished);
+    let lines: Vec<&[u8]> = text
+        .as_bytes()
+        .split_inclusive(|byte| *byte == b'\n')
+        .collect();
+    let total = lines.len();
+    let positions: Vec<Option<Duration>> = (1..=total)
+        .map(|line| playback.position(line).map(|(at, _)| at))
+        .collect();
+    for line in [total, total / 3, 1, total * 2 / 3, total / 2, total] {
+        let at = positions[line - 1].unwrap_or(Duration::ZERO);
+        playback.seek(at, &mut finalized);
+        let due = positions
+            .iter()
+            .filter(|position| position.is_some_and(|position| position <= at))
+            .count();
+        let mut prefix = Ingestor::new("codex", &path).unwrap();
+        let mut start = 0usize;
+        for row in playback_positions(text.as_bytes(), due) {
+            prefix.push(&text.as_bytes()[start..row]);
+            start = row;
+        }
+        let expected = if due == total {
+            prefix.finish()
+        } else {
+            prefix.snapshot().clone()
+        };
+        let actual = playback.open().or(finalized.as_ref()).unwrap();
+        assert_eq!(
+            fingerprint(actual),
+            fingerprint(&expected),
+            "seek line {line}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires GEVH_REFERENCE pointing at the private rollout"]
 fn private_reference_hierarchy_coverage() {
@@ -955,4 +1637,109 @@ fn private_reference_hierarchy_coverage() {
         assert_eq!(tool.kind, Kind::Tool);
         assert_eq!(tool.records[0].line, invocation_line);
     }
+
+    let mut command_operations = 0usize;
+    let mut multi_command_invocations = 0usize;
+    let mut poll_operations = 0usize;
+    let mut poll_invocations = 0usize;
+    let mut yielded_commands = 0usize;
+    let mut approval_requests = 0usize;
+    let mut justified_approvals = 0usize;
+    let mut questions = 0usize;
+    let mut sleep_operations = 0usize;
+    let mut failed_commands = 0usize;
+    let mut unsupported_operations = 0usize;
+    for execution in &executions {
+        let operations: Vec<_> = execution.operations().collect();
+        let commands: Vec<_> = operations
+            .iter()
+            .filter_map(|operation| operation.command())
+            .collect();
+        let polls: Vec<_> = operations
+            .iter()
+            .filter_map(|operation| operation.poll())
+            .collect();
+        command_operations += commands.len();
+        poll_operations += polls.len();
+        if commands.len() > 1 {
+            multi_command_invocations += 1;
+        }
+        if !polls.is_empty() {
+            poll_invocations += 1;
+        }
+        for poll in &polls {
+            assert!(poll.session_id().is_some());
+            assert!(poll.referenced_process_id().is_some());
+        }
+        for command in &commands {
+            assert!(command.native().is_some());
+            assert!(command.script().is_some());
+            if command.yielded() {
+                yielded_commands += 1;
+                assert_eq!(
+                    command.session_id(),
+                    command.process_id().and_then(|pid| pid.parse().ok())
+                );
+                assert!(matches!(
+                    command.status(),
+                    Status::Completed | Status::Failed
+                ));
+            }
+            if command.status() == Status::Failed {
+                failed_commands += 1;
+                assert!(command.exit_code().is_some_and(|code| code != 0));
+            } else {
+                assert_eq!(command.exit_code(), Some(0));
+            }
+        }
+        for operation in &operations {
+            match operation.kind() {
+                OperationKind::Approval => {
+                    approval_requests += 1;
+                    let approval = operation.approval().unwrap();
+                    assert_eq!(approval.state(), ApprovalState::Requested);
+                    assert_eq!(approval.granted(), None);
+                    assert_eq!(approval.permissions(), Some("require_escalated"));
+                    if approval
+                        .justification()
+                        .is_some_and(|justification| !justification.trim().is_empty())
+                    {
+                        justified_approvals += 1;
+                    }
+                }
+                OperationKind::Question => {
+                    questions += 1;
+                    let question = operation.question().unwrap();
+                    assert_eq!(question.questions().len(), 1);
+                    assert!(!question.questions()[0].title.is_empty());
+                    assert_eq!(question.questions()[0].options.len(), 2);
+                    assert_eq!(question.state(), QuestionState::Accepted);
+                    assert_eq!(question.accepted(), Some(true));
+                    assert!(!question.answered());
+                    assert!(question.answer().is_none());
+                    assert_eq!(execution.status(), Status::Completed);
+                }
+                OperationKind::Sleep => {
+                    sleep_operations += 1;
+                    let sleep = operation.sleep().unwrap();
+                    assert_eq!(sleep.duration_ms(), Some(20_000));
+                    assert_eq!(sleep.completed(), Some(true));
+                    assert_eq!(execution.status(), Status::Completed);
+                }
+                OperationKind::Unsupported => unsupported_operations += 1,
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(command_operations, 41);
+    assert_eq!(multi_command_invocations, 4);
+    assert_eq!(poll_operations, 5);
+    assert_eq!(poll_invocations, 4);
+    assert_eq!(yielded_commands, 5);
+    assert_eq!(approval_requests, 7);
+    assert_eq!(justified_approvals, 7);
+    assert_eq!(questions, 1);
+    assert_eq!(sleep_operations, 1);
+    assert_eq!(failed_commands, 1);
+    assert_eq!(unsupported_operations, 0);
 }

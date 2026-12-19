@@ -790,10 +790,55 @@ impl<'a> ExecutionResource<'a> {
         self.session.content.get(occurrence.content_id.as_deref()?)
     }
     pub fn status(&self) -> Status {
-        semantic::status(self.activity)
+        super::operations::execution_status(self.session, self.activity)
     }
     pub fn outcome(&self) -> Status {
         self.status()
+    }
+    pub fn operations(
+        &self,
+    ) -> impl Iterator<Item = super::operations::ExecutionOperation<'a>> + 'a {
+        super::operations::execution_operations(self.session, self.activity).into_iter()
+    }
+    pub fn operation_count(&self) -> usize {
+        self.operations().count()
+    }
+    pub fn wrapper(&self) -> Option<super::operations::ExecutionWrapper<'a>> {
+        super::operations::execution_wrapper(self.session, self.activity)
+    }
+    pub fn wrapper_status(&self) -> Option<Status> {
+        self.wrapper().and_then(|wrapper| wrapper.status())
+    }
+    pub fn wrapper_duration(&self) -> Option<Duration> {
+        self.wrapper().and_then(|wrapper| wrapper.duration())
+    }
+    pub fn approval_operations(
+        &self,
+    ) -> impl Iterator<Item = super::operations::ExecutionOperation<'a>> + 'a {
+        self.operations()
+            .filter(|operation| operation.kind() == super::operations::OperationKind::Approval)
+    }
+    pub fn approval_requests(
+        &self,
+    ) -> impl Iterator<Item = super::operations::ExecutionOperation<'a>> + 'a {
+        self.approval_operations()
+    }
+    pub fn approvals(
+        &self,
+    ) -> impl Iterator<Item = super::operations::ExecutionOperation<'a>> + 'a {
+        self.approval_operations()
+    }
+    pub fn poll_operations(
+        &self,
+    ) -> impl Iterator<Item = super::operations::ExecutionOperation<'a>> + 'a {
+        self.operations()
+            .filter(|operation| operation.kind() == super::operations::OperationKind::Poll)
+    }
+    pub fn question_operations(
+        &self,
+    ) -> impl Iterator<Item = super::operations::ExecutionOperation<'a>> + 'a {
+        self.operations()
+            .filter(|operation| operation.kind() == super::operations::OperationKind::Question)
     }
     pub fn timing(&self) -> Timing<'a> {
         semantic::timing(self.activity)
@@ -870,19 +915,16 @@ impl<'a> ExecutionResource<'a> {
         self.activity().content()
     }
     fn command_rows(&self) -> Vec<(ActivityResource<'a>, Evidence)> {
-        self.session
-            .execution_order()
+        execution_command_activities(self.session, self.activity)
             .into_iter()
-            .filter(|activity| activity.kind == Kind::Command)
-            .filter_map(|activity| {
-                let (parent, evidence, ambiguous) = command_parent(self.session, activity);
-                (!ambiguous && parent == Some(self.activity.id.as_str())).then_some((
+            .map(|(activity, evidence)| {
+                (
                     ActivityResource {
                         session: self.session,
                         activity,
                     },
                     evidence,
-                ))
+                )
             })
             .collect()
     }
@@ -905,6 +947,21 @@ impl<'a> ExecutionResource<'a> {
     pub fn markdown(&self) -> String {
         self.activity().markdown()
     }
+}
+
+pub(super) fn execution_command_activities<'a>(
+    session: &'a Session,
+    parent: &'a Activity,
+) -> Vec<(&'a Activity, Evidence)> {
+    session
+        .execution_order()
+        .into_iter()
+        .filter(|activity| activity.kind == Kind::Command)
+        .filter_map(|activity| {
+            let (owner, evidence, ambiguous) = command_parent(session, activity);
+            (!ambiguous && owner == Some(parent.id.as_str())).then_some((activity, evidence))
+        })
+        .collect()
 }
 
 impl<'a> RoundResource<'a> {

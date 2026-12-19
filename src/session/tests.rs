@@ -1450,6 +1450,108 @@ fn codex_metadata_incremental_ingestion_matches_offline_import() {
 }
 
 #[test]
+fn malformed_or_unsupported_code_mode_escapes_do_not_supply_correlation_evidence() {
+    const T0: u64 = 1_767_225_600_000;
+    let cases = [
+        (
+            "call-unknown-escape",
+            "text(await tools.exec_command({cmd:\"echo \\q\"}));",
+            "echo q",
+        ),
+        (
+            "call-invalid-hex",
+            "text(await tools.exec_command({cmd:\"echo \\xZZ\"}));",
+            "echo xZZ",
+        ),
+        (
+            "call-malformed-template",
+            "text(await tools.exec_command({cmd:`echo \\q`}));",
+            "echo q",
+        ),
+    ];
+    let mut reader = stream();
+    for (index, (call_id, input, _)) in cases.iter().enumerate() {
+        let offset = index + 1;
+        send(
+            &mut reader,
+            json!({
+                "timestamp": format!("2026-01-01T00:00:{offset:02}.000Z"),
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "turn_id": "t1",
+                    "name": "exec",
+                    "call_id": call_id,
+                    "input": input
+                }
+            }),
+        );
+    }
+    for (index, (_, _, script)) in cases.iter().enumerate() {
+        let offset = index + 10;
+        send(
+            &mut reader,
+            json!({
+                "timestamp": format!("2026-01-01T00:00:{offset:02}.000Z"),
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t1",
+                    "started_at_ms": T0 + 1000 + index as u64 * 200,
+                    "completed_at_ms": T0 + 1100 + index as u64 * 200,
+                    "item": {
+                        "type": "CommandExecution",
+                        "id": format!("exec-malformed-{index}"),
+                        "command": ["pwsh", "-Command", script],
+                        "cwd": "C:/repo",
+                        "source": "unified_exec",
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "ok",
+                        "durationMs": 100
+                    }
+                }
+            }),
+        );
+    }
+    let session = reader.finish();
+    let commands: Vec<_> = session
+        .activities
+        .iter()
+        .filter(|activity| activity.kind == Kind::Command)
+        .collect();
+    assert_eq!(commands.len(), cases.len());
+    assert!(commands.iter().all(|command| {
+        !command
+            .links
+            .iter()
+            .any(|link| matches!(link, Link::Parent { .. }))
+    }));
+    let access = session.access();
+    for (call_id, input, _) in cases {
+        let execution = access
+            .executions()
+            .find(|execution| execution.call_id().as_deref() == Some(call_id))
+            .expect("execution for malformed tool call");
+        assert_eq!(
+            execution
+                .invocation()
+                .and_then(|invocation| invocation.get("input"))
+                .and_then(Value::as_str),
+            Some(input)
+        );
+        assert_eq!(execution.commands().count(), 0);
+        let operations: Vec<_> = execution.operations().collect();
+        assert!(operations
+            .iter()
+            .any(|operation| operation.kind() == crate::session::OperationKind::Unsupported));
+        assert!(operations
+            .iter()
+            .all(|operation| operation.command().is_none()));
+    }
+}
+
+#[test]
 fn escaped_code_mode_command_string_matches_exact_decoded_script() {
     const T0: u64 = 1_767_225_600_000;
     let script = "@'\nprint(\"one\")\nprint('two')\n'@ | python -";
