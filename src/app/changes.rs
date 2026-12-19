@@ -392,12 +392,6 @@ impl App {
         });
     }
 
-    pub(crate) fn open_selected_changes_diff(&mut self) {
-        if let Some(index) = self.selected_changes_index() {
-            self.open_changes_diff_at(index);
-        }
-    }
-
     /// Step the tile grid size (and with it the info per tile) up or down.
     pub(crate) fn adjust_changes_grid(&mut self, delta: i8) {
         self.changes.grid_level =
@@ -693,7 +687,8 @@ mod tests {
         // Click pops the side-by-side diff for the selected file
         // (Enter/Space open the file itself; covered by their own test).
         app.changes.selected = Some("src/app.rs".to_owned());
-        app.open_selected_changes_diff();
+        let index = app.selected_changes_index().unwrap();
+        app.open_changes_diff_at(index);
         assert!(app.changes.diff.is_some());
         let buffer = frame(&mut app, 120, 36);
         let text = frame_text(&buffer);
@@ -791,7 +786,11 @@ mod tests {
         app.changes.diff = Some(DiffPopup {
             path: "a.txt".to_owned(),
             status: "modified",
-            doc: crate::changes::build_diff(b"one\nold line\nthree\n", b"one\nnew line\nthree\n"),
+            doc: crate::changes::build_diff(
+                "a.txt",
+                b"one\nold line\nthree\n",
+                b"one\nnew line\nthree\n",
+            ),
             scroll: 0,
             h_scroll: 0,
         });
@@ -954,7 +953,7 @@ mod tests {
         app.changes.diff = Some(DiffPopup {
             path: "a.txt".to_owned(),
             status: "modified",
-            doc: crate::changes::build_diff(b"hi\n", b"hello\n"),
+            doc: crate::changes::build_diff("a.txt", b"hi\n", b"hello\n"),
             scroll: 0,
             h_scroll: 0,
         });

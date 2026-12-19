@@ -416,6 +416,10 @@ impl DiffRow {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DiffDocument {
     pub(crate) rows: Vec<DiffRow>,
+    /// Syntax spans per old/new line (index = line number - 1),
+    /// computed once over the whole file at load.
+    pub(crate) old_hl: Vec<Vec<crate::highlight::HlSpan>>,
+    pub(crate) new_hl: Vec<Vec<crate::highlight::HlSpan>>,
     pub(crate) binary: bool,
     /// A side exceeded the byte cap and was not loaded.
     pub(crate) too_large: bool,
@@ -459,10 +463,10 @@ pub(crate) fn load_diff(root: &Path, file: &ChangedFile) -> DiffDocument {
             Err(_) => Vec::new(),
         }
     };
-    build_diff(&old_bytes, &new_bytes)
+    build_diff(&file.path, &old_bytes, &new_bytes)
 }
 
-pub(crate) fn build_diff(old: &[u8], new: &[u8]) -> DiffDocument {
+pub(crate) fn build_diff(path: &str, old: &[u8], new: &[u8]) -> DiffDocument {
     let binary = [old, new]
         .iter()
         .any(|side| side.iter().take(8192).any(|&byte| byte == 0));
@@ -474,8 +478,12 @@ pub(crate) fn build_diff(old: &[u8], new: &[u8]) -> DiffDocument {
     }
     let old_text = String::from_utf8_lossy(old);
     let new_text = String::from_utf8_lossy(new);
+    let old_lines: Vec<String> = old_text.lines().map(expand_tabs).collect();
+    let new_lines: Vec<String> = new_text.lines().map(expand_tabs).collect();
     DiffDocument {
         rows: side_by_side(&old_text, &new_text),
+        old_hl: crate::highlight::highlight(path, &old_lines),
+        new_hl: crate::highlight::highlight(path, &new_lines),
         ..DiffDocument::default()
     }
 }
@@ -777,8 +785,8 @@ mod tests {
             .collect();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].old, "b");
-        assert!(build_diff(b"a\0b", b"a\0c").binary);
-        assert!(!build_diff(b"a\n", b"b\n").binary);
+        assert!(build_diff("a.txt", b"a\0b", b"a\0c").binary);
+        assert!(!build_diff("a.txt", b"a\n", b"b\n").binary);
     }
 
     #[test]

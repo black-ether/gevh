@@ -8,6 +8,7 @@ mod changes;
 mod context;
 mod data;
 mod execution;
+mod highlight;
 mod layout;
 mod metrics;
 mod pty;

@@ -4167,6 +4167,20 @@ fn draw_changes_tree(
     );
 }
 
+/// Muted syntax palette, chosen to sit on the red/green row tints
+/// without fighting the diff signal; emphasis still overrides it.
+fn token_style(token: crate::highlight::Token, base: Style) -> Style {
+    use crate::highlight::Token;
+    match token {
+        Token::Keyword => base.fg(Color::Rgb(147, 165, 235)),
+        Token::String => base.fg(Color::Rgb(196, 205, 140)),
+        Token::Comment => base.fg(Color::Rgb(130, 138, 150)).italic(),
+        Token::Number => base.fg(Color::Rgb(232, 176, 120)),
+        Token::Type => base.fg(Color::Rgb(196, 170, 230)),
+        Token::Function => base.fg(Color::Rgb(150, 205, 220)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_diff_side(
     buf: &mut Buffer,
@@ -4177,6 +4191,7 @@ fn draw_diff_side(
     sign: char,
     text: &str,
     emph: Option<(usize, usize)>,
+    hl: &[crate::highlight::HlSpan],
     style: Style,
     emph_style: Style,
     h_scroll: usize,
@@ -4196,31 +4211,33 @@ fn draw_diff_side(
     if text_w == 0 {
         return;
     }
-    // Char-slice by h_scroll, then draw plain/emphasised/plain segments.
+    // Per-char styles: base, syntax color over it, intra-line emphasis
+    // over everything. Then draw run-length segments after h_scroll.
     let chars: Vec<char> = text.chars().collect();
-    let visible: Vec<char> = chars.iter().skip(h_scroll).copied().collect();
-    let (emph_start, emph_end) = match emph {
-        Some((start, end)) => (start.saturating_sub(h_scroll), end.saturating_sub(h_scroll)),
-        None => (usize::MAX, usize::MAX),
-    };
-    let segments: [(usize, usize, Style); 3] = [
-        (0, emph_start.min(visible.len()), style),
-        (
-            emph_start.min(visible.len()),
-            emph_end.min(visible.len()),
-            emph_style,
-        ),
-        (emph_end.min(visible.len()), visible.len(), style),
-    ];
-    let mut cursor = text_x;
-    for (start, end, segment_style) in segments {
-        if start >= end || cursor >= text_x + text_w {
-            continue;
+    let mut styles = vec![style; chars.len()];
+    for &(start, end, token) in hl {
+        for slot in styles.iter_mut().take(end.min(chars.len())).skip(start) {
+            *slot = token_style(token, style);
         }
-        let segment: String = visible[start..end].iter().collect();
+    }
+    if let Some((start, end)) = emph {
+        for slot in styles.iter_mut().take(end.min(chars.len())).skip(start) {
+            *slot = emph_style;
+        }
+    }
+    let mut cursor = text_x;
+    let mut at = h_scroll;
+    while at < chars.len() && cursor < text_x + text_w {
+        let run_style = styles[at];
+        let mut end = at + 1;
+        while end < chars.len() && styles[end] == run_style {
+            end += 1;
+        }
+        let segment: String = chars[at..end].iter().collect();
         let room = usize::from(text_x + text_w - cursor);
-        let (next, _) = buf.set_stringn(cursor, y, &segment, room, segment_style);
+        let (next, _) = buf.set_stringn(cursor, y, &segment, room, run_style);
         cursor = next;
+        at = end;
     }
 }
 
@@ -4370,7 +4387,15 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
         .diff
         .as_ref()
         .map_or((0, 0), |state| (state.scroll, state.h_scroll));
-    let rows = &app.changes.diff.as_ref().unwrap().doc.rows;
+    let doc = &app.changes.diff.as_ref().unwrap().doc;
+    let rows = &doc.rows;
+    fn hl_of(
+        spans: &[Vec<crate::highlight::HlSpan>],
+        no: Option<usize>,
+    ) -> &[crate::highlight::HlSpan] {
+        no.and_then(|no| spans.get(no - 1))
+            .map_or(&[], |line| &line[..])
+    }
 
     let show_bar = display.len() > view_h && body.width > 2;
     let content_w = if show_bar { body.width - 1 } else { body.width };
@@ -4445,6 +4470,7 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
                         old_sign,
                         &row.old,
                         row.old_emph,
+                        hl_of(&doc.old_hl, row.old_no),
                         old_style,
                         old_emph,
                         h_scroll,
@@ -4465,6 +4491,7 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
                         new_sign,
                         &row.new,
                         row.new_emph,
+                        hl_of(&doc.new_hl, row.new_no),
                         new_style,
                         new_emph,
                         h_scroll,
@@ -4479,6 +4506,7 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
                         old_sign,
                         &row.old,
                         row.old_emph,
+                        hl_of(&doc.old_hl, row.old_no),
                         old_style,
                         old_emph,
                         h_scroll,
@@ -4493,6 +4521,7 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
                         new_sign,
                         &row.new,
                         row.new_emph,
+                        hl_of(&doc.new_hl, row.new_no),
                         new_style,
                         new_emph,
                         h_scroll,
