@@ -215,7 +215,7 @@ pub struct Timing<'a> {
     pub first_token: Option<Duration>,
 }
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Clone, Copy, Debug, Serialize, Default, PartialEq, Eq)]
 pub struct Tokens {
     pub input: Option<u64>,
     pub output: Option<u64>,

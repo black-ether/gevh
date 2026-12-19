@@ -18,6 +18,8 @@ pub struct SessionInfo<'a> {
     pub metadata: &'a super::SessionMetadata,
     pub activity_count: usize,
     pub round_count: usize,
+    pub turn_count: usize,
+    pub execution_count: usize,
     pub diagnostic_count: usize,
 }
 
@@ -79,8 +81,8 @@ impl<'a> OccurrenceResource<'a> {
 /// Borrowed access to one activity's structured fields and full content.
 #[derive(Clone, Copy)]
 pub struct ActivityResource<'a> {
-    session: &'a Session,
-    activity: &'a Activity,
+    pub(super) session: &'a Session,
+    pub(super) activity: &'a Activity,
 }
 
 impl<'a> ActivityResource<'a> {
@@ -207,13 +209,26 @@ impl<'a> ActivityResource<'a> {
 /// Borrowed access to one model round and its ordered occurrences.
 #[derive(Clone, Copy)]
 pub struct RoundResource<'a> {
-    session: &'a Session,
-    model: &'a Activity,
-    number: usize,
-    round: &'a Round,
+    pub(super) session: &'a Session,
+    pub(super) model: &'a Activity,
+    pub(super) number: usize,
+    pub(super) round: &'a Round,
 }
 
 impl<'a> RoundResource<'a> {
+    pub(super) fn new(
+        session: &'a Session,
+        model: &'a Activity,
+        number: usize,
+        round: &'a Round,
+    ) -> Self {
+        Self {
+            session,
+            model,
+            number,
+            round,
+        }
+    }
     pub fn id(&self) -> &'a str {
         &self.model.id
     }
@@ -436,7 +451,7 @@ impl<'a> ContextOccurrence<'a> {
 /// A borrowed, presentation-independent view of one session snapshot.
 #[derive(Clone, Copy)]
 pub struct SessionAccess<'a> {
-    session: &'a Session,
+    pub(super) session: &'a Session,
 }
 
 impl<'a> SessionAccess<'a> {
@@ -459,6 +474,8 @@ impl<'a> SessionAccess<'a> {
                 .iter()
                 .filter(|a| a.round.is_some())
                 .count(),
+            turn_count: super::hierarchy::turn_count(self.session),
+            execution_count: super::hierarchy::execution_count(self.session),
             diagnostic_count: self.session.diagnostics.len(),
         }
     }

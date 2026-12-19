@@ -5,6 +5,7 @@ mod content_tests;
 pub(crate) mod document;
 pub(crate) mod gev;
 pub(crate) mod group;
+pub(crate) mod hierarchy;
 pub(crate) mod live;
 mod markdown;
 mod model;
@@ -14,6 +15,9 @@ pub mod semantic;
 mod tests;
 pub use access::*;
 pub(crate) use group::{owns_input, wall_projection, ActionGroup, InferenceGroup, WallProjection};
+pub use hierarchy::{
+    ExecutionResource, TurnMessage, TurnOutcome, TurnResource, TurnState, UsageSummary,
+};
 pub use markdown::*;
 #[allow(unused_imports)]
 pub(crate) use markdown::{

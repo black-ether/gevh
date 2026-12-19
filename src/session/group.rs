@@ -78,6 +78,21 @@ impl WallProjection {
     }
 }
 
+/// Ownership record used by both the shared hierarchy and the wall projection.
+#[derive(Clone, Debug)]
+pub(crate) struct ActivityOwner {
+    pub model: String,
+    pub relation: MemberRelation,
+    pub evidence: Evidence,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ActivityOwnership {
+    pub owners: BTreeMap<String, ActivityOwner>,
+    pub ambiguous: BTreeSet<String>,
+}
+
 /// Shared occurrence matching, including folded base instructions. Only sampled
 /// native history has a cross-round identity.
 pub(crate) fn owns_input(a: &Activity, item: &Occurrence) -> bool {
@@ -135,18 +150,22 @@ fn output_owner(session: &Session, activity: &Activity) -> Option<(String, Evide
     Some((parent, evidence, line))
 }
 
-pub(crate) fn wall_projection(session: &Session) -> WallProjection {
-    let order = session.execution_order();
-    // activity id -> (owning model id, relation, membership evidence, line)
-    let mut owners: BTreeMap<String, (String, MemberRelation, Evidence, usize)> = BTreeMap::new();
+pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> ActivityOwnership {
+    // activity id -> owning model, relation, membership evidence and line
+    let mut owners: BTreeMap<String, ActivityOwner> = BTreeMap::new();
 
     // Producing relationships take precedence. A previous response sampled as a
     // later input stays owned by the inference that produced it.
-    for activity in &order {
+    for activity in order {
         if let Some((model, evidence, line)) = output_owner(session, activity) {
             owners.insert(
                 activity.id.clone(),
-                (model, MemberRelation::Output, evidence, line),
+                ActivityOwner {
+                    model,
+                    relation: MemberRelation::Output,
+                    evidence,
+                    line,
+                },
             );
         }
     }
@@ -187,15 +206,22 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
             }
             owners.insert(
                 activity.id.clone(),
-                (
-                    model.id.clone(),
-                    MemberRelation::Input,
-                    occurrence.evidence,
-                    occurrence.line,
-                ),
+                ActivityOwner {
+                    model: model.id.clone(),
+                    relation: MemberRelation::Input,
+                    evidence: occurrence.evidence,
+                    line: occurrence.line,
+                },
             );
         }
     }
+    ActivityOwnership { owners, ambiguous }
+}
+
+pub(crate) fn wall_projection(session: &Session) -> WallProjection {
+    let order = session.execution_order();
+    let ownership = activity_ownership(session, &order);
+    let owners = ownership.owners;
 
     // A tool invocation and its observed shell execution are one Action brick
     // only when both sides have exactly one reliable partner and the recorded
@@ -255,8 +281,8 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
 
     let mut bricks = Vec::new();
     for activity in &order {
-        if let Some((owner, ..)) = owners.get(&activity.id) {
-            if owner != &activity.id {
+        if let Some(owner) = owners.get(&activity.id) {
+            if owner.model != activity.id {
                 continue;
             }
         }
@@ -271,8 +297,8 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
     let mut slots = BTreeMap::new();
     for (slot, brick) in bricks.iter().enumerate() {
         slots.insert(brick.clone(), slot);
-        for (activity_id, (owner, ..)) in &owners {
-            if owner == brick && activity_id != brick {
+        for (activity_id, owner) in &owners {
+            if &owner.model == brick && activity_id != brick {
                 slots.insert(activity_id.clone(), slot);
             }
         }
@@ -313,17 +339,17 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
             if activity.id == model.id {
                 continue;
             }
-            let Some((owner, relation, evidence, line)) = owners.get(&activity.id) else {
+            let Some(owner) = owners.get(&activity.id) else {
                 continue;
             };
-            if owner != &model.id {
+            if owner.model != model.id {
                 continue;
             }
             members.push(GroupMember {
                 id: activity.id.clone(),
-                relation: *relation,
-                evidence: *evidence,
-                line: *line,
+                relation: owner.relation,
+                evidence: owner.evidence,
+                line: owner.line,
             });
         }
         let related = order
@@ -332,7 +358,7 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
                 if activity.id == model.id
                     || owners
                         .get(&activity.id)
-                        .is_some_and(|(owner, ..)| owner == &model.id)
+                        .is_some_and(|owner| owner.model == model.id)
                 {
                     return None;
                 }
