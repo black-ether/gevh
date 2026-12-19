@@ -143,26 +143,6 @@ impl<'a> OperationResult<'a> {
             || value.get("session_id").is_some()
             || value.get("wall_time_seconds").is_some()
     }
-    fn from_text(text: &'a str, evidence: Evidence) -> Self {
-        let trimmed = text.trim();
-        let parsed = (trimmed.starts_with('{') || trimmed.starts_with('['))
-            .then(|| serde_json::from_str::<Value>(trimmed).ok())
-            .flatten();
-        Self {
-            text: Some(text),
-            raw_value: None,
-            parsed,
-            evidence,
-        }
-    }
-    fn from_borrowed(value: &'a Value, evidence: Evidence) -> Self {
-        Self {
-            text: value.as_str(),
-            raw_value: Some(value),
-            parsed: None,
-            evidence,
-        }
-    }
 }
 
 /// Tool wrapper completion/timing, kept separate from subprocess completion.
@@ -239,7 +219,6 @@ impl ApprovalOperation {
 pub struct CommandOperation<'a> {
     session: &'a Session,
     invocation: &'a Activity,
-    operation_index: usize,
     parsed_from_script: bool,
     native: Option<&'a Activity>,
     recorded_script: Option<String>,
@@ -250,20 +229,18 @@ pub struct CommandOperation<'a> {
     result: Option<OperationResult<'a>>,
     yielded_session_id: Option<u64>,
     invocation_evidence: Evidence,
+    projected_lifecycle: Option<CommandLifecycleState>,
+    projected_status: Option<Status>,
+    projected_exit_code: Option<i64>,
 }
 
 impl<'a> CommandOperation<'a> {
     pub fn invocation(&self) -> ActivityResource<'a> {
-        ActivityResource {
-            session: self.session,
-            activity: self.invocation,
-        }
+        ActivityResource::from_ref(self.session, self.invocation)
     }
     pub fn native(&self) -> Option<ActivityResource<'a>> {
-        self.native.map(|activity| ActivityResource {
-            session: self.session,
-            activity,
-        })
+        self.native
+            .map(|activity| ActivityResource::from_ref(self.session, activity))
     }
     pub fn command(&self) -> Option<ActivityResource<'a>> {
         self.native()
@@ -340,34 +317,24 @@ impl<'a> CommandOperation<'a> {
         !self.has_execution_evidence()
     }
     fn command_lifecycle(&self) -> Option<CommandLifecycleState> {
-        lifecycle_correlation(self.session)
-            .command_states
-            .get(&(self.invocation.id.clone(), self.operation_index))
-            .cloned()
+        match &self.projected_lifecycle {
+            Some(CommandLifecycleState::Absent) | None => None,
+            Some(state) => Some(state.clone()),
+        }
     }
     pub fn process_id(&self) -> Option<String> {
         self.native_process_id()
             .or_else(|| self.yielded_session_id.map(|id| id.to_string()))
     }
     pub fn status(&self) -> Status {
-        command_status(
-            self.session,
-            self.native,
-            self.result.as_ref(),
-            self.parsed_from_script,
-            self.invocation,
-            self.operation_index,
-        )
+        self.projected_status.unwrap_or(Status::Unknown)
     }
     pub fn exit_code(&self) -> Option<i64> {
+        if self.projected_status.is_some() {
+            return self.projected_exit_code;
+        }
         self.native_exit_code()
             .or_else(|| self.result.as_ref().and_then(OperationResult::exit_code))
-            .or_else(|| {
-                self.command_lifecycle().and_then(|state| match state {
-                    CommandLifecycleState::Completed(completion) => completion.exit_code,
-                    _ => None,
-                })
-            })
     }
     pub fn native_exit_code(&self) -> Option<i64> {
         self.native
@@ -376,10 +343,7 @@ impl<'a> CommandOperation<'a> {
     }
     pub fn duration(&self) -> Option<(Duration, DurationSource)> {
         if let Some(native) = self.native {
-            let activity = ActivityResource {
-                session: self.session,
-                activity: native,
-            };
+            let activity = ActivityResource::from_ref(self.session, native);
             if let Some(timing) = activity.duration() {
                 return Some(timing);
             }
@@ -392,11 +356,7 @@ impl<'a> CommandOperation<'a> {
     }
     pub fn native_duration(&self) -> Option<(Duration, DurationSource)> {
         let native = self.native?;
-        ActivityResource {
-            session: self.session,
-            activity: native,
-        }
-        .duration()
+        ActivityResource::from_ref(self.session, native).duration()
     }
     pub fn result_evidence(&self) -> Option<Evidence> {
         self.result.as_ref().map(OperationResult::evidence)
@@ -427,7 +387,6 @@ pub enum PollKind {
 pub struct PollOperation<'a> {
     session: &'a Session,
     invocation: &'a Activity,
-    operation_index: usize,
     parsed_from_script: bool,
     kind: PollKind,
     session_id: Option<u64>,
@@ -437,6 +396,8 @@ pub struct PollOperation<'a> {
     arguments: OperationArguments,
     result: Option<OperationResult<'a>>,
     invocation_evidence: Evidence,
+    projected_link: Option<PollLinkState>,
+    projected_status: Option<Status>,
 }
 
 impl<'a> PollOperation<'a> {
@@ -462,38 +423,53 @@ impl<'a> PollOperation<'a> {
         self.result.as_ref()
     }
     fn poll_link(&self) -> PollLinkState {
-        lifecycle_correlation(self.session)
-            .poll_links
-            .get(&(self.invocation.id.clone(), self.operation_index))
-            .cloned()
+        self.projected_link
+            .clone()
             .unwrap_or(PollLinkState::Unresolved)
     }
     pub fn referenced_command(&self) -> Option<ActivityResource<'a>> {
         let PollLinkState::Resolved(link) = self.poll_link() else {
             return None;
         };
+        if let Some(index) = link.native_index {
+            return self
+                .session
+                .activities
+                .get(index)
+                .map(|_| ActivityResource::at(self.session, index));
+        }
         let id = link.native_id?;
-        self.session.resolve(&id).map(|activity| ActivityResource {
-            session: self.session,
-            activity,
-        })
+        self.session
+            .resolve(&id)
+            .map(|activity| ActivityResource::from_ref(self.session, activity))
     }
     /// The invocation that originated the command this poll references.
     pub fn referenced_execution(&self) -> Option<ActivityResource<'a>> {
         let PollLinkState::Resolved(link) = self.poll_link() else {
             return None;
         };
+        if let Some(index) = link.invocation_index {
+            return self
+                .session
+                .activities
+                .get(index)
+                .map(|_| ActivityResource::at(self.session, index));
+        }
         self.session
             .resolve(&link.invocation_id)
-            .map(|activity| ActivityResource {
-                session: self.session,
-                activity,
-            })
+            .map(|activity| ActivityResource::from_ref(self.session, activity))
     }
     pub fn referenced_execution_id(&self) -> Option<String> {
         let PollLinkState::Resolved(link) = self.poll_link() else {
             return None;
         };
+        if let Some(index) = link.invocation_index {
+            return self
+                .session
+                .activities
+                .get(index)
+                .map(|activity| activity.id.clone());
+        }
         Some(link.invocation_id)
     }
     pub fn originating_execution(&self) -> Option<ActivityResource<'a>> {
@@ -536,7 +512,8 @@ impl<'a> PollOperation<'a> {
         self.result.is_some() || !self.parsed_from_script
     }
     pub fn status(&self) -> Status {
-        poll_status(self, self.parsed_from_script)
+        self.projected_status
+            .unwrap_or_else(|| poll_status(self, self.parsed_from_script))
     }
     pub fn invocation_evidence(&self) -> Evidence {
         self.invocation_evidence
@@ -548,10 +525,7 @@ impl<'a> PollOperation<'a> {
             .unwrap_or(self.invocation_evidence)
     }
     pub fn invocation(&self) -> ActivityResource<'a> {
-        ActivityResource {
-            session: self.session,
-            activity: self.invocation,
-        }
+        ActivityResource::from_ref(self.session, self.invocation)
     }
 }
 
@@ -941,7 +915,9 @@ enum CommandLifecycleState {
 #[derive(Clone, Debug)]
 struct PollReference {
     invocation_id: String,
+    invocation_index: Option<usize>,
     native_id: Option<String>,
+    native_index: Option<usize>,
     process_id: Option<String>,
 }
 
@@ -950,38 +926,6 @@ enum PollLinkState {
     Resolved(PollReference),
     Ambiguous,
     Unresolved,
-}
-
-#[derive(Default)]
-struct LifecycleCorrelation {
-    command_states: BTreeMap<(String, usize), CommandLifecycleState>,
-    poll_links: BTreeMap<(String, usize), PollLinkState>,
-}
-
-struct RuntimeLifecycle {
-    keys: Vec<String>,
-    invocation_id: String,
-    native_id: Option<String>,
-    process_id: Option<String>,
-    completion: Option<LifecycleCompletion>,
-    completion_native: bool,
-}
-
-enum LifecycleEvent {
-    Start {
-        id: usize,
-    },
-    Poll {
-        invocation_id: String,
-        op_index: usize,
-        session_id: Option<u64>,
-        cell_id: Option<String>,
-        completion: Option<LifecycleCompletion>,
-    },
-    Native {
-        id: usize,
-        completion: LifecycleCompletion,
-    },
 }
 
 fn running_cell_ids(text: &str) -> Vec<String> {
@@ -1029,258 +973,6 @@ fn native_terminal_completion(native: &Activity) -> Option<LifecycleCompletion> 
     Some(LifecycleCompletion { exit_code, status })
 }
 
-fn poll_terminal_completion(poll: &PollOperation<'_>) -> Option<LifecycleCompletion> {
-    let result = poll.result.as_ref()?;
-    if let Some(exit_code) = result.exit_code() {
-        return Some(LifecycleCompletion {
-            exit_code: Some(exit_code),
-            status: Some(exit_status(exit_code)),
-        });
-    }
-    let text = result.text()?;
-    let wrapper = parse_wrapper(text, result.evidence())?;
-    match wrapper.status() {
-        Some(status @ (Status::Completed | Status::Failed | Status::Cancelled)) => {
-            Some(LifecycleCompletion {
-                exit_code: None,
-                status: Some(status),
-            })
-        }
-        _ => None,
-    }
-}
-
-fn lifecycle_correlation(session: &Session) -> LifecycleCorrelation {
-    let order = session.execution_order();
-    let mut lifecycles: Vec<RuntimeLifecycle> = Vec::new();
-    let mut lifecycle_by_command: BTreeMap<(String, usize), usize> = BTreeMap::new();
-    type EventKey = (usize, u8, usize, usize, usize);
-    let mut events: Vec<(EventKey, LifecycleEvent)> = Vec::new();
-    let mut sequence = 0usize;
-    for (order_index, activity) in order.iter().enumerate() {
-        if activity.kind != Kind::Tool {
-            continue;
-        }
-        let operations = execution_operations(session, activity);
-        let cells = invocation_cell_ids(session, activity);
-        let command_count = operations
-            .iter()
-            .filter(|operation| matches!(operation.detail(), OperationDetail::Command(_)))
-            .count();
-        let line = activity
-            .first_observation()
-            .or_else(|| call_line(activity))
-            .unwrap_or(usize::MAX);
-        for operation in operations {
-            match operation.detail() {
-                OperationDetail::Command(command) => {
-                    let mut keys = std::collections::BTreeSet::new();
-                    if let Some(session_id) = command.yielded_session_id.or_else(|| {
-                        command
-                            .result
-                            .as_ref()
-                            .and_then(OperationResult::session_id)
-                    }) {
-                        keys.insert(format!("s:{session_id}"));
-                    }
-                    if command_count == 1 {
-                        for cell in cells.keys() {
-                            keys.insert(format!("c:{cell}"));
-                        }
-                    }
-                    if keys.is_empty() {
-                        continue;
-                    }
-                    let id = lifecycles.len();
-                    let process_id = command
-                        .native
-                        .and_then(|native| native_value(native, "process_id"))
-                        .and_then(id_string)
-                        .or_else(|| {
-                            command
-                                .yielded_session_id
-                                .map(|session_id| session_id.to_string())
-                        })
-                        .or_else(|| {
-                            command
-                                .result
-                                .as_ref()
-                                .and_then(OperationResult::session_id)
-                                .map(|session_id| session_id.to_string())
-                        });
-                    let native_id = command.native.map(|native| native.id.clone());
-                    lifecycles.push(RuntimeLifecycle {
-                        keys: keys.into_iter().collect(),
-                        invocation_id: activity.id.clone(),
-                        native_id,
-                        process_id,
-                        completion: None,
-                        completion_native: false,
-                    });
-                    lifecycle_by_command.insert((activity.id.clone(), command.operation_index), id);
-                    events.push((
-                        (line, 0, order_index, command.operation_index, sequence),
-                        LifecycleEvent::Start { id },
-                    ));
-                    sequence += 1;
-                    if let Some(native) = command.native {
-                        if let Some(completion) = native_terminal_completion(native) {
-                            let native_line = native.first_observation().unwrap_or(line);
-                            events.push((
-                                (native_line, 1, order_index, usize::MAX, sequence),
-                                LifecycleEvent::Native { id, completion },
-                            ));
-                            sequence += 1;
-                        }
-                    }
-                }
-                OperationDetail::Poll(poll) => {
-                    events.push((
-                        (line, 0, order_index, poll.operation_index, sequence),
-                        LifecycleEvent::Poll {
-                            invocation_id: activity.id.clone(),
-                            op_index: poll.operation_index,
-                            session_id: poll.session_id,
-                            cell_id: poll.cell_id.clone(),
-                            completion: poll_terminal_completion(poll),
-                        },
-                    ));
-                    sequence += 1;
-                }
-                _ => (),
-            }
-        }
-    }
-    events.sort_by_key(|(key, _)| *key);
-
-    let mut started_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut poll_links: BTreeMap<(String, usize), PollLinkState> = BTreeMap::new();
-    for (_, event) in events {
-        match event {
-            LifecycleEvent::Start { id } => {
-                for key in &lifecycles[id].keys {
-                    started_by_key.entry(key.clone()).or_default().push(id);
-                }
-            }
-            LifecycleEvent::Native { id, completion } => {
-                lifecycles[id].completion = Some(completion);
-                lifecycles[id].completion_native = true;
-            }
-            LifecycleEvent::Poll {
-                invocation_id,
-                op_index,
-                session_id,
-                cell_id,
-                completion,
-            } => {
-                let mut provided: Vec<Vec<usize>> = Vec::new();
-                if let Some(session_id) = session_id {
-                    provided.push(
-                        started_by_key
-                            .get(&format!("s:{session_id}"))
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                }
-                if let Some(cell_id) = cell_id {
-                    provided.push(
-                        started_by_key
-                            .get(&format!("c:{cell_id}"))
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                }
-                let mut ambiguous = false;
-                let mut candidates: Vec<usize> = if provided.is_empty() {
-                    Vec::new()
-                } else if provided.len() == 1 {
-                    provided[0].clone()
-                } else if !provided[0].is_empty() && !provided[1].is_empty() {
-                    let intersection: Vec<usize> = provided[0]
-                        .iter()
-                        .copied()
-                        .filter(|id| provided[1].contains(id))
-                        .collect();
-                    if intersection.is_empty() {
-                        ambiguous = true;
-                    }
-                    intersection
-                } else if !provided[0].is_empty() {
-                    provided[0].clone()
-                } else {
-                    provided[1].clone()
-                };
-                candidates.sort_unstable();
-                candidates.dedup();
-                let active: Vec<usize> = candidates
-                    .iter()
-                    .copied()
-                    .filter(|id| lifecycles[*id].completion.is_none())
-                    .collect();
-                let (state, target) = if ambiguous {
-                    (PollLinkState::Ambiguous, None)
-                } else if active.len() == 1 {
-                    let id = active[0];
-                    (
-                        PollLinkState::Resolved(PollReference {
-                            invocation_id: lifecycles[id].invocation_id.clone(),
-                            native_id: lifecycles[id].native_id.clone(),
-                            process_id: lifecycles[id].process_id.clone(),
-                        }),
-                        Some((id, true)),
-                    )
-                } else if active.len() > 1 {
-                    (PollLinkState::Ambiguous, None)
-                } else {
-                    let completed: Vec<usize> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|id| lifecycles[*id].completion.is_some())
-                        .collect();
-                    if completed.len() == 1 {
-                        let id = completed[0];
-                        (
-                            PollLinkState::Resolved(PollReference {
-                                invocation_id: lifecycles[id].invocation_id.clone(),
-                                native_id: lifecycles[id].native_id.clone(),
-                                process_id: lifecycles[id].process_id.clone(),
-                            }),
-                            Some((id, false)),
-                        )
-                    } else if completed.len() > 1 {
-                        (PollLinkState::Ambiguous, None)
-                    } else {
-                        (PollLinkState::Unresolved, None)
-                    }
-                };
-                poll_links.insert((invocation_id, op_index), state);
-                if let Some((id, active_target)) = target {
-                    if active_target && !lifecycles[id].completion_native {
-                        if let Some(completion) = completion {
-                            if lifecycles[id].completion.is_none() {
-                                lifecycles[id].completion = Some(completion);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut command_states = BTreeMap::new();
-    for ((invocation_id, op_index), id) in lifecycle_by_command {
-        let state = match &lifecycles[id].completion {
-            Some(completion) => CommandLifecycleState::Completed(completion.clone()),
-            None => CommandLifecycleState::Running,
-        };
-        command_states.insert((invocation_id, op_index), state);
-    }
-    LifecycleCorrelation {
-        command_states,
-        poll_links,
-    }
-}
-
 fn exit_status(code: i64) -> Status {
     if code == 0 {
         Status::Completed
@@ -1296,57 +988,6 @@ fn completion_status(completion: &LifecycleCompletion) -> Status {
             .map(exit_status)
             .unwrap_or(Status::Unknown)
     })
-}
-
-fn command_status(
-    session: &Session,
-    native: Option<&Activity>,
-    result: Option<&OperationResult<'_>>,
-    parsed_from_script: bool,
-    invocation: &Activity,
-    operation_index: usize,
-) -> Status {
-    if let Some(native) = native {
-        let status = super::semantic::status(native);
-        if status != Status::Unknown {
-            return status;
-        }
-    }
-    if let Some(result) = result {
-        if let Some(code) = result.exit_code() {
-            return exit_status(code);
-        }
-        if result.session_id().is_some() {
-            let state = lifecycle_correlation(session)
-                .command_states
-                .get(&(invocation.id.clone(), operation_index))
-                .cloned()
-                .unwrap_or(CommandLifecycleState::Absent);
-            return match state {
-                CommandLifecycleState::Completed(completion) => completion_status(&completion),
-                CommandLifecycleState::Running | CommandLifecycleState::Absent => Status::Running,
-            };
-        }
-    }
-    if native.is_none() && result.is_none() {
-        let state = lifecycle_correlation(session)
-            .command_states
-            .get(&(invocation.id.clone(), operation_index))
-            .cloned()
-            .unwrap_or(CommandLifecycleState::Absent);
-        return match state {
-            CommandLifecycleState::Completed(completion) => completion_status(&completion),
-            CommandLifecycleState::Running => Status::Running,
-            CommandLifecycleState::Absent => {
-                if parsed_from_script {
-                    Status::Unknown
-                } else {
-                    Status::Running
-                }
-            }
-        };
-    }
-    Status::Unknown
 }
 
 fn poll_status(poll: &PollOperation<'_>, parsed_from_script: bool) -> Status {
@@ -1475,72 +1116,6 @@ fn parse_wrapper<'a>(text: &'a str, evidence: Evidence) -> Option<ExecutionWrapp
     })
 }
 
-fn is_chunk_value(value: &Value) -> bool {
-    value.get("chunk_id").is_some()
-        || value.get("exit_code").is_some()
-        || value.get("session_id").is_some()
-        || value.get("wall_time_seconds").is_some()
-}
-
-struct EmittedOutput<'a> {
-    result: OperationResult<'a>,
-}
-
-struct ParsedOutput<'a> {
-    wrapper: Option<ExecutionWrapper<'a>>,
-    outputs: Vec<EmittedOutput<'a>>,
-}
-
-fn parse_output<'a>(
-    session: &'a Session,
-    activity: &'a Activity,
-    exec_mode: bool,
-) -> ParsedOutput<'a> {
-    let mut wrapper = None;
-    let mut outputs = Vec::new();
-    for (content, evidence) in output_content_values(session, activity) {
-        let mut parts = Vec::new();
-        extract_text_parts(content, &mut parts);
-        if parts.is_empty() {
-            if content.is_object() || content.is_array() {
-                outputs.push(EmittedOutput {
-                    result: OperationResult::from_borrowed(content, evidence),
-                });
-            }
-            continue;
-        }
-        for (text, _) in parts {
-            if exec_mode {
-                if let Some(parsed_wrapper) = parse_wrapper(text, evidence) {
-                    if wrapper.is_none() {
-                        wrapper = Some(parsed_wrapper);
-                    }
-                    continue;
-                }
-                let trimmed = text.trim_start();
-                if trimmed.starts_with('{') {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                        if is_chunk_value(&parsed) {
-                            let mut result = OperationResult::from_text(text, evidence);
-                            result.parsed = Some(parsed);
-                            outputs.push(EmittedOutput { result });
-                            continue;
-                        }
-                    }
-                }
-                outputs.push(EmittedOutput {
-                    result: OperationResult::from_text(text, evidence),
-                });
-            } else {
-                outputs.push(EmittedOutput {
-                    result: OperationResult::from_text(text, evidence),
-                });
-            }
-        }
-    }
-    ParsedOutput { wrapper, outputs }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum HelperValue {
     Fixed(Value),
@@ -1569,6 +1144,7 @@ enum HelperKind {
     Unsupported,
 }
 
+#[derive(Clone)]
 struct Store {
     values: BTreeMap<String, String>,
     helpers: BTreeMap<String, HelperKind>,
@@ -3756,18 +3332,6 @@ fn parse_js_operations<'a>(input: &'a str, store: &mut Store) -> Vec<ParsedOp<'a
     ops
 }
 
-fn call_occurrence<'a>(
-    session: &'a Session,
-    activity: &'a Activity,
-) -> Option<(&'a Value, Evidence)> {
-    let occurrence = activity
-        .details
-        .iter()
-        .find(|occurrence| occurrence.role.ends_with("_call"))?;
-    let value = session.content.get(occurrence.content_id.as_deref()?)?;
-    Some((value, occurrence.evidence))
-}
-
 fn call_line(activity: &Activity) -> Option<usize> {
     activity
         .details
@@ -3775,49 +3339,6 @@ fn call_line(activity: &Activity) -> Option<usize> {
         .find(|occurrence| occurrence.role.ends_with("_call"))
         .map(|occurrence| occurrence.line)
         .or_else(|| activity.first_observation())
-}
-
-fn tool_name<'a>(session: &'a Session, activity: &'a Activity) -> Option<&'a str> {
-    call_occurrence(session, activity)
-        .and_then(|(value, _)| value.get("name"))
-        .and_then(Value::as_str)
-}
-
-fn prior_store<'a>(session: &'a Session, current: &'a Activity) -> Store {
-    let mut store = Store::new();
-    let current_line = current.first_observation().unwrap_or(usize::MAX);
-    let mut prior: Vec<&'a Activity> = session
-        .activities
-        .iter()
-        .filter(|activity| {
-            activity.id != current.id
-                && activity.kind == Kind::Tool
-                && activity
-                    .first_observation()
-                    .is_some_and(|line| line < current_line)
-        })
-        .collect();
-    prior.sort_by_key(|activity| activity.first_observation());
-    for activity in prior {
-        if tool_name(session, activity) != Some("exec") {
-            continue;
-        }
-        let Some((call, _)) = call_occurrence(session, activity) else {
-            continue;
-        };
-        let Some(input) = call.get("input").and_then(Value::as_str) else {
-            continue;
-        };
-        if parse_output(session, activity, true)
-            .wrapper
-            .and_then(|wrapper| wrapper.status())
-            != Some(Status::Completed)
-        {
-            continue;
-        }
-        let _ = parse_js_operations(input, &mut store);
-    }
-    store
 }
 
 fn direct_arguments(call: &Value) -> OperationArguments {
@@ -3946,196 +3467,12 @@ fn approval_operation(raw: RawApproval, evidence: Evidence) -> ApprovalOperation
     }
 }
 
-fn details_consume_result(detail: &OperationDetail<'_>) -> bool {
-    matches!(
-        detail,
-        OperationDetail::Command(_)
-            | OperationDetail::Poll(_)
-            | OperationDetail::Question(_)
-            | OperationDetail::Sleep(_)
-            | OperationDetail::Write(_)
-            | OperationDetail::Generic(_)
-    )
-}
-
-fn pending_to_detail<'a>(
-    pending: PendingOp<'a>,
-    session: &'a Session,
-    activity: &'a Activity,
-    invocation_evidence: Evidence,
-    parsed_from_script: bool,
-) -> OperationDetail<'a> {
-    match pending {
-        PendingOp::Command {
-            parsed_script,
-            cwd,
-            arguments,
-            approval,
-        } => {
-            let approval =
-                approval.map(|approval| approval_operation(approval, invocation_evidence));
-            OperationDetail::Command(CommandOperation {
-                session,
-                invocation: activity,
-                operation_index: 0,
-                parsed_from_script,
-                native: None,
-                recorded_script: None,
-                parsed_script: Some(parsed_script),
-                cwd,
-                arguments,
-                approval,
-                result: None,
-                yielded_session_id: None,
-                invocation_evidence,
-            })
-        }
-        PendingOp::Poll {
-            kind,
-            session_id,
-            cell_id,
-            chars,
-            terminate,
-            arguments,
-        } => OperationDetail::Poll(PollOperation {
-            session,
-            invocation: activity,
-            operation_index: 0,
-            parsed_from_script,
-            kind,
-            session_id,
-            cell_id,
-            chars,
-            terminate,
-            arguments,
-            result: None,
-            invocation_evidence,
-        }),
-        PendingOp::Question {
-            questions,
-            arguments,
-        } => OperationDetail::Question(QuestionOperation {
-            questions,
-            state: QuestionState::Asked,
-            accepted: None,
-            answer: None,
-            arguments,
-            result: None,
-            invocation_evidence,
-        }),
-        PendingOp::Approval(approval) => {
-            OperationDetail::Approval(approval_operation(approval, invocation_evidence))
-        }
-        PendingOp::Sleep {
-            duration_ms,
-            arguments,
-        } => OperationDetail::Sleep(SleepOperation {
-            duration_ms,
-            elapsed: None,
-            arguments,
-            result: None,
-            completed: None,
-            invocation_evidence,
-        }),
-        PendingOp::Write {
-            label,
-            body,
-            arguments,
-        } => OperationDetail::Write(WriteOperation {
-            label,
-            body,
-            arguments,
-            result: None,
-            invocation_evidence,
-        }),
-        PendingOp::Generic { name, arguments } => OperationDetail::Generic(GenericOperation {
-            invocation: activity,
-            name,
-            arguments,
-            results: Vec::new(),
-            invocation_evidence,
-        }),
-        PendingOp::Unsupported { raw, reason } => {
-            OperationDetail::Unsupported(UnsupportedOperation {
-                raw,
-                reason,
-                invocation_evidence,
-            })
-        }
-    }
-}
-
-fn assign_result_to_detail<'a>(detail: &mut OperationDetail<'a>, result: OperationResult<'a>) {
-    match detail {
-        OperationDetail::Command(command) => {
-            command.yielded_session_id = result.session_id();
-            command.result = Some(result);
-        }
-        OperationDetail::Poll(poll) => poll.result = Some(result),
-        OperationDetail::Question(question) => question.result = Some(result),
-        OperationDetail::Sleep(sleep) => {
-            let completed = sleep_result_completed(&result);
-            sleep.elapsed = result
-                .wall_time_seconds()
-                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
-            sleep.completed = completed;
-            sleep.result = Some(result);
-        }
-        OperationDetail::Write(write) => write.result = Some(result),
-        OperationDetail::Generic(generic) => generic.results.push(result),
-        OperationDetail::Approval(_) | OperationDetail::Unsupported(_) => (),
-    }
-}
-
-fn sleep_result_completed(result: &OperationResult<'_>) -> Option<bool> {
-    let text = result.text()?;
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("sleep completed") {
-        Some(true)
-    } else if lower.contains("sleep failed") || lower.contains("sleep cancelled") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn question_result_state(
-    result: Option<&OperationResult<'_>>,
-) -> (QuestionState, Option<bool>, Option<Value>) {
-    let Some(value) = result.and_then(OperationResult::value) else {
-        return (QuestionState::Asked, None, None);
-    };
-    let accepted = value.get("accepted").and_then(Value::as_bool);
-    let answer = value
-        .get("answer")
-        .or_else(|| value.get("answers"))
-        .filter(|answer| !answer.is_null())
-        .cloned();
-    let state = if answer.is_some() {
-        QuestionState::Answered
-    } else if accepted == Some(true) {
-        QuestionState::Accepted
-    } else {
-        QuestionState::Asked
-    };
-    (state, accepted, answer)
-}
-
 fn response_process_id(activity: &Activity) -> Option<String> {
     activity
         .records
         .iter()
         .rev()
         .find_map(|record| record.native.get("process_id").and_then(id_string))
-}
-
-fn normalize_pending(detail: &mut OperationDetail<'_>) {
-    if let OperationDetail::Question(question) = detail {
-        let (state, accepted, answer) = question_result_state(question.result.as_ref());
-        question.state = state;
-        question.accepted = accepted;
-        question.answer = answer;
-    }
 }
 
 fn recorded_command_value<'a>(session: &'a Session, activity: &'a Activity) -> Option<&'a Value> {
@@ -4172,10 +3509,690 @@ fn normalized_path(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_owned()
 }
 
-fn native_matches_command(
+// ---------------------------------------------------------------------------
+// Owned per-snapshot operation projection. Views below borrow this data.
+
+#[derive(Clone, Copy, Debug)]
+enum RawField {
+    Input,
+    Arguments,
+}
+
+#[derive(Clone, Debug)]
+enum RawSource {
+    Empty,
+    Content {
+        content_id: String,
+        field: RawField,
+        start: usize,
+        end: usize,
+    },
+    Owned(String),
+}
+
+impl RawSource {
+    fn resolve<'a>(&'a self, session: &'a Session) -> &'a str {
+        match self {
+            Self::Empty => "",
+            Self::Owned(text) => text.as_str(),
+            Self::Content {
+                content_id,
+                field,
+                start,
+                end,
+            } => {
+                let value = session.content.get(content_id).unwrap_or(&Value::Null);
+                let base = match field {
+                    RawField::Input => value.get("input").and_then(Value::as_str),
+                    RawField::Arguments => value.get("arguments").and_then(Value::as_str),
+                }
+                .unwrap_or("");
+                base.get(*start..*end).unwrap_or("")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RawOrigin<'a> {
+    content_id: Option<&'a str>,
+    field: RawField,
+    base: &'a str,
+}
+
+fn raw_source_from(origin: &RawOrigin<'_>, raw: &str) -> RawSource {
+    if raw.is_empty() {
+        return RawSource::Empty;
+    }
+    let Some(content_id) = origin.content_id else {
+        return RawSource::Owned(raw.to_owned());
+    };
+    let base_start = origin.base.as_ptr() as usize;
+    let ptr = raw.as_ptr() as usize;
+    let limit = base_start.saturating_add(origin.base.len());
+    if ptr >= base_start && ptr.saturating_add(raw.len()) <= limit {
+        RawSource::Content {
+            content_id: content_id.to_owned(),
+            field: origin.field,
+            start: ptr - base_start,
+            end: ptr - base_start + raw.len(),
+        }
+    } else {
+        RawSource::Owned(raw.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResultSource {
+    Whole {
+        activity_index: usize,
+        detail_index: usize,
+    },
+    Text {
+        activity_index: usize,
+        detail_index: usize,
+        part_index: usize,
+    },
+}
+
+fn result_content(session: &Session, activity_index: usize, detail_index: usize) -> Option<&Value> {
+    let activity = session.activities.get(activity_index)?;
+    let occurrence = activity.details.get(detail_index)?;
+    session.content.get(occurrence.content_id.as_deref()?)
+}
+
+fn result_source_value<'a>(session: &'a Session, source: &ResultSource) -> Option<&'a Value> {
+    match source {
+        ResultSource::Whole {
+            activity_index,
+            detail_index,
+        } => result_content(session, *activity_index, *detail_index),
+        ResultSource::Text { .. } => None,
+    }
+}
+
+fn result_source_text<'a>(session: &'a Session, source: &ResultSource) -> Option<&'a str> {
+    match source {
+        ResultSource::Whole {
+            activity_index,
+            detail_index,
+        } => result_content(session, *activity_index, *detail_index).and_then(Value::as_str),
+        ResultSource::Text {
+            activity_index,
+            detail_index,
+            part_index,
+        } => {
+            let content = result_content(session, *activity_index, *detail_index)?;
+            let mut parts = Vec::new();
+            extract_text_parts(content, &mut parts);
+            parts.get(*part_index).map(|(text, _)| *text)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedResult {
+    source: ResultSource,
+    parsed: Option<Value>,
+    evidence: Evidence,
+}
+
+impl ProjectedResult {
+    fn source_value<'a>(&self, session: &'a Session) -> Option<&'a Value> {
+        result_source_value(session, &self.source)
+    }
+    fn value<'a>(&'a self, session: &'a Session) -> Option<&'a Value> {
+        self.parsed.as_ref().or_else(|| self.source_value(session))
+    }
+    fn text<'a>(&'a self, session: &'a Session) -> Option<&'a str> {
+        result_source_text(session, &self.source)
+    }
+    fn session_id(&self, session: &Session) -> Option<u64> {
+        let value = self
+            .parsed
+            .as_ref()
+            .or_else(|| self.source_value(session))?;
+        id_u64(value.get("session_id")?)
+    }
+    fn exit_code(&self, session: &Session) -> Option<i64> {
+        let value = self
+            .parsed
+            .as_ref()
+            .or_else(|| self.source_value(session))?;
+        value.get("exit_code")?.as_i64()
+    }
+    fn wall_time_seconds(&self, session: &Session) -> Option<f64> {
+        if let Some(value) = self
+            .parsed
+            .as_ref()
+            .or_else(|| self.source_value(session))
+            .and_then(|value| value.get("wall_time_seconds"))
+        {
+            return value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()));
+        }
+        self.text(session).and_then(parse_wall_time_seconds)
+    }
+}
+
+fn materialize_result<'a>(
+    session: &'a Session,
+    result: &'a ProjectedResult,
+) -> OperationResult<'a> {
+    let raw_value = match &result.source {
+        ResultSource::Whole { .. } => result.source_value(session),
+        ResultSource::Text { .. } => None,
+    };
+    OperationResult {
+        text: result.text(session),
+        raw_value,
+        parsed: result.parsed.clone(),
+        evidence: result.evidence,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedWrapper {
+    status: Option<Status>,
+    duration: Option<Duration>,
+    source: ResultSource,
+    evidence: Evidence,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedCommand {
+    parsed_from_script: bool,
+    native_index: Option<usize>,
+    recorded_script: Option<String>,
+    parsed_script: Option<String>,
+    cwd: Option<String>,
+    arguments: OperationArguments,
+    approval: Option<ApprovalOperation>,
+    result: Option<ProjectedResult>,
+    yielded_session_id: Option<u64>,
+    invocation_evidence: Evidence,
+    lifecycle: CommandLifecycleState,
+    status: Status,
+    exit_code: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedPoll {
+    parsed_from_script: bool,
+    kind: PollKind,
+    session_id: Option<u64>,
+    cell_id: Option<String>,
+    chars: Option<String>,
+    terminate: Option<bool>,
+    arguments: OperationArguments,
+    result: Option<ProjectedResult>,
+    invocation_evidence: Evidence,
+    link: PollLinkState,
+    status: Status,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedQuestion {
+    questions: Vec<Question>,
+    state: QuestionState,
+    accepted: Option<bool>,
+    answer: Option<Value>,
+    arguments: OperationArguments,
+    result: Option<ProjectedResult>,
+    invocation_evidence: Evidence,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedSleep {
+    duration_ms: Option<u64>,
+    elapsed: Option<Duration>,
+    arguments: OperationArguments,
+    result: Option<ProjectedResult>,
+    completed: Option<bool>,
+    invocation_evidence: Evidence,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedWrite {
+    label: Option<String>,
+    body: String,
+    arguments: OperationArguments,
+    result: Option<ProjectedResult>,
+    invocation_evidence: Evidence,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedGeneric {
+    name: Option<String>,
+    arguments: OperationArguments,
+    results: Vec<ProjectedResult>,
+    invocation_evidence: Evidence,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedUnsupported {
+    raw: RawSource,
+    reason: &'static str,
+    invocation_evidence: Evidence,
+}
+
+#[derive(Clone, Debug)]
+enum ProjectedOperation {
+    Command(ProjectedCommand),
+    Poll(ProjectedPoll),
+    Question(ProjectedQuestion),
+    Approval(ApprovalOperation),
+    Sleep(ProjectedSleep),
+    Write(ProjectedWrite),
+    Generic(ProjectedGeneric),
+    Unsupported(ProjectedUnsupported),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectedExecution {
+    pub(crate) activity_index: usize,
+    source_line: Option<usize>,
+    parsed_from_script: bool,
+    operations: Vec<ProjectedOperation>,
+    unresolved_results: Vec<ProjectedResult>,
+    wrapper: Option<ProjectedWrapper>,
+    status: Status,
+}
+
+impl ProjectedExecution {
+    pub(crate) fn status(&self) -> Status {
+        self.status
+    }
+}
+
+struct ProjectedParsedOutput {
+    wrapper: Option<ProjectedWrapper>,
+    outputs: Vec<ProjectedResult>,
+}
+
+fn parse_output_projected(
+    session: &Session,
+    activity_index: usize,
+    exec_mode: bool,
+) -> ProjectedParsedOutput {
+    let activity = &session.activities[activity_index];
+    let mut wrapper = None;
+    let mut outputs = Vec::new();
+    for (detail_index, occurrence) in activity.details.iter().enumerate() {
+        if !(occurrence.role.ends_with("_output") || activity.kind == Kind::Retrieval) {
+            continue;
+        }
+        let Some(content) = occurrence
+            .content_id
+            .as_deref()
+            .and_then(|id| session.content.get(id))
+        else {
+            continue;
+        };
+        let evidence = occurrence.evidence;
+        let mut parts = Vec::new();
+        extract_text_parts(content, &mut parts);
+        if parts.is_empty() {
+            if content.is_object() || content.is_array() {
+                outputs.push(ProjectedResult {
+                    source: ResultSource::Whole {
+                        activity_index,
+                        detail_index,
+                    },
+                    parsed: None,
+                    evidence,
+                });
+            }
+            continue;
+        }
+        for (part_index, (text, _)) in parts.iter().enumerate() {
+            if exec_mode {
+                if let Some(parsed_wrapper) = parse_wrapper(text, evidence) {
+                    if wrapper.is_none() {
+                        wrapper = Some(ProjectedWrapper {
+                            status: parsed_wrapper.status(),
+                            duration: parsed_wrapper.duration(),
+                            source: ResultSource::Text {
+                                activity_index,
+                                detail_index,
+                                part_index,
+                            },
+                            evidence,
+                        });
+                    }
+                    continue;
+                }
+            }
+            let trimmed = text.trim();
+            let parsed = (trimmed.starts_with('{') || trimmed.starts_with('['))
+                .then(|| serde_json::from_str::<Value>(trimmed).ok())
+                .flatten();
+            outputs.push(ProjectedResult {
+                source: ResultSource::Text {
+                    activity_index,
+                    detail_index,
+                    part_index,
+                },
+                parsed,
+                evidence,
+            });
+        }
+    }
+    ProjectedParsedOutput { wrapper, outputs }
+}
+
+fn direct_wrapper_projected(session: &Session, activity_index: usize) -> Option<ProjectedWrapper> {
+    let activity = &session.activities[activity_index];
+    for (detail_index, occurrence) in activity.details.iter().enumerate() {
+        if !(occurrence.role.ends_with("_output") || activity.kind == Kind::Retrieval) {
+            continue;
+        }
+        let Some(content) = occurrence
+            .content_id
+            .as_deref()
+            .and_then(|id| session.content.get(id))
+        else {
+            continue;
+        };
+        let evidence = occurrence.evidence;
+        let mut parts = Vec::new();
+        extract_text_parts(content, &mut parts);
+        for (part_index, (text, _)) in parts.iter().enumerate() {
+            if let Some(parsed_wrapper) = parse_wrapper(text, evidence) {
+                return Some(ProjectedWrapper {
+                    status: parsed_wrapper.status(),
+                    duration: parsed_wrapper.duration(),
+                    source: ResultSource::Text {
+                        activity_index,
+                        detail_index,
+                        part_index,
+                    },
+                    evidence,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn call_occurrence_with_id<'a>(
+    session: &'a Session,
+    activity: &'a Activity,
+) -> Option<(&'a Value, Evidence, &'a str)> {
+    let occurrence = activity
+        .details
+        .iter()
+        .find(|occurrence| occurrence.role.ends_with("_call"))?;
+    let content_id = occurrence.content_id.as_deref()?;
+    let value = session.content.get(content_id)?;
+    Some((value, occurrence.evidence, content_id))
+}
+
+fn direct_origin<'a>(call: &'a Value, content_id: Option<&'a str>) -> RawOrigin<'a> {
+    if let Some(arguments) = call.get("arguments").and_then(Value::as_str) {
+        RawOrigin {
+            content_id,
+            field: RawField::Arguments,
+            base: arguments,
+        }
+    } else if let Some(input) = call.get("input").and_then(Value::as_str) {
+        RawOrigin {
+            content_id,
+            field: RawField::Input,
+            base: input,
+        }
+    } else {
+        RawOrigin {
+            content_id,
+            field: RawField::Input,
+            base: "",
+        }
+    }
+}
+
+fn pending_to_projected(
+    pending: PendingOp<'_>,
+    activity_index: usize,
+    parsed_from_script: bool,
+    invocation_evidence: Evidence,
+    origin: &RawOrigin<'_>,
+) -> ProjectedOperation {
+    let _ = activity_index;
+    match pending {
+        PendingOp::Command {
+            parsed_script,
+            cwd,
+            arguments,
+            approval,
+        } => {
+            let approval =
+                approval.map(|approval| approval_operation(approval, invocation_evidence));
+            ProjectedOperation::Command(ProjectedCommand {
+                parsed_from_script,
+                native_index: None,
+                recorded_script: None,
+                parsed_script: Some(parsed_script),
+                cwd,
+                arguments,
+                approval,
+                result: None,
+                yielded_session_id: None,
+                invocation_evidence,
+                lifecycle: CommandLifecycleState::Absent,
+                status: Status::Unknown,
+                exit_code: None,
+            })
+        }
+        PendingOp::Poll {
+            kind,
+            session_id,
+            cell_id,
+            chars,
+            terminate,
+            arguments,
+        } => ProjectedOperation::Poll(ProjectedPoll {
+            parsed_from_script,
+            kind,
+            session_id,
+            cell_id,
+            chars,
+            terminate,
+            arguments,
+            result: None,
+            invocation_evidence,
+            link: PollLinkState::Unresolved,
+            status: Status::Unknown,
+        }),
+        PendingOp::Question {
+            questions,
+            arguments,
+        } => ProjectedOperation::Question(ProjectedQuestion {
+            questions,
+            state: QuestionState::Asked,
+            accepted: None,
+            answer: None,
+            arguments,
+            result: None,
+            invocation_evidence,
+        }),
+        PendingOp::Approval(approval) => {
+            ProjectedOperation::Approval(approval_operation(approval, invocation_evidence))
+        }
+        PendingOp::Sleep {
+            duration_ms,
+            arguments,
+        } => ProjectedOperation::Sleep(ProjectedSleep {
+            duration_ms,
+            elapsed: None,
+            arguments,
+            result: None,
+            completed: None,
+            invocation_evidence,
+        }),
+        PendingOp::Write {
+            label,
+            body,
+            arguments,
+        } => ProjectedOperation::Write(ProjectedWrite {
+            label,
+            body,
+            arguments,
+            result: None,
+            invocation_evidence,
+        }),
+        PendingOp::Generic { name, arguments } => ProjectedOperation::Generic(ProjectedGeneric {
+            name,
+            arguments,
+            results: Vec::new(),
+            invocation_evidence,
+        }),
+        PendingOp::Unsupported { raw, reason } => {
+            ProjectedOperation::Unsupported(ProjectedUnsupported {
+                raw: raw_source_from(origin, raw),
+                reason,
+                invocation_evidence,
+            })
+        }
+    }
+}
+
+fn sleep_result_completed_projected(result: &ProjectedResult, session: &Session) -> Option<bool> {
+    let text = result.text(session)?;
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("sleep completed") {
+        Some(true)
+    } else if lower.contains("sleep failed") || lower.contains("sleep cancelled") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn question_result_state_projected(
+    result: Option<&ProjectedResult>,
+    session: &Session,
+) -> (QuestionState, Option<bool>, Option<Value>) {
+    let Some(value) = result.and_then(|result| result.value(session)) else {
+        return (QuestionState::Asked, None, None);
+    };
+    let accepted = value.get("accepted").and_then(Value::as_bool);
+    let answer = value
+        .get("answer")
+        .or_else(|| value.get("answers"))
+        .filter(|answer| !answer.is_null())
+        .cloned();
+    let state = if answer.is_some() {
+        QuestionState::Answered
+    } else if accepted == Some(true) {
+        QuestionState::Accepted
+    } else {
+        QuestionState::Asked
+    };
+    (state, accepted, answer)
+}
+
+fn normalize_projected_question(session: &Session, question: &mut ProjectedQuestion) {
+    let (state, accepted, answer) =
+        question_result_state_projected(question.result.as_ref(), session);
+    question.state = state;
+    question.accepted = accepted;
+    question.answer = answer;
+}
+
+fn assign_result_to_projected(
+    session: &Session,
+    detail: &mut ProjectedOperation,
+    result: ProjectedResult,
+) {
+    match detail {
+        ProjectedOperation::Command(command) => {
+            command.yielded_session_id = result.session_id(session);
+            command.result = Some(result);
+        }
+        ProjectedOperation::Poll(poll) => poll.result = Some(result),
+        ProjectedOperation::Question(question) => question.result = Some(result),
+        ProjectedOperation::Sleep(sleep) => {
+            let completed = sleep_result_completed_projected(&result, session);
+            sleep.elapsed = result
+                .wall_time_seconds(session)
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+            sleep.completed = completed;
+            sleep.result = Some(result);
+        }
+        ProjectedOperation::Write(write) => write.result = Some(result),
+        ProjectedOperation::Generic(generic) => generic.results.push(result),
+        ProjectedOperation::Approval(_) | ProjectedOperation::Unsupported(_) => (),
+    }
+}
+
+fn projected_details_consume_result(detail: &ProjectedOperation) -> bool {
+    !matches!(
+        detail,
+        ProjectedOperation::Approval(_) | ProjectedOperation::Unsupported(_)
+    )
+}
+
+fn assign_projected_exec_outputs(
+    session: &Session,
+    details: &mut [ProjectedOperation],
+    emissions: &[Emission],
+    outputs: Vec<ProjectedResult>,
+) -> Vec<ProjectedResult> {
+    let mut out_index = 0usize;
+    let mut blocked = false;
+    for (detail, emission) in details.iter_mut().zip(emissions.iter().copied()) {
+        match emission {
+            Emission::None => (),
+            Emission::Supported => {
+                if blocked {
+                    continue;
+                }
+                if let Some(output) = outputs.get(out_index) {
+                    assign_result_to_projected(session, detail, output.clone());
+                    out_index += 1;
+                }
+            }
+            Emission::Unsupported => {
+                blocked = true;
+            }
+        }
+    }
+    outputs.into_iter().skip(out_index).collect()
+}
+
+fn assign_projected_direct_outputs(
+    session: &Session,
+    details: &mut [ProjectedOperation],
+    outputs: Vec<ProjectedResult>,
+) -> Vec<ProjectedResult> {
+    if outputs.is_empty() {
+        return outputs;
+    }
+    if let Some(generic) = details.iter_mut().find_map(|detail| match detail {
+        ProjectedOperation::Generic(generic) => Some(generic),
+        _ => None,
+    }) {
+        generic.results.extend(outputs);
+        return Vec::new();
+    }
+    if let Some(detail) = details
+        .iter_mut()
+        .find(|detail| projected_details_consume_result(detail))
+    {
+        if let Some(result) = outputs.last().cloned() {
+            assign_result_to_projected(session, detail, result);
+        }
+        let keep = outputs.len().saturating_sub(1);
+        return outputs.into_iter().take(keep).collect();
+    }
+    outputs
+}
+
+fn projected_native_matches_command(
     session: &Session,
     native: &Activity,
-    command: &CommandOperation<'_>,
+    command: &ProjectedCommand,
 ) -> bool {
     let mut positive = false;
     if let Some(parsed) = command.parsed_script.as_deref() {
@@ -4199,10 +4216,7 @@ fn native_matches_command(
         }
         positive = true;
     }
-    let result_session = command
-        .result
-        .as_ref()
-        .and_then(OperationResult::session_id);
+    let result_session = command.result.as_ref().and_then(|r| r.session_id(session));
     if let (Some(session_id), Some(process_id)) = (result_session, response_process_id(native)) {
         if process_id != session_id.to_string() {
             return false;
@@ -4212,12 +4226,9 @@ fn native_matches_command(
     positive
 }
 
-fn attach_native_command<'a>(
-    session: &'a Session,
-    command: &mut CommandOperation<'a>,
-    native: &'a Activity,
-) {
-    command.native = Some(native);
+fn attach_projected_native(session: &Session, command: &mut ProjectedCommand, native_index: usize) {
+    let native = &session.activities[native_index];
+    command.native_index = Some(native_index);
     if let Some(script) = recorded_command_script(session, native) {
         command.recorded_script = Some(script.to_owned());
     }
@@ -4228,148 +4239,158 @@ fn attach_native_command<'a>(
     }
 }
 
-fn assign_exec_outputs<'a>(
-    details: &mut [OperationDetail<'a>],
-    emissions: &[Emission],
-    outputs: Vec<EmittedOutput<'a>>,
-) -> Vec<OperationResult<'a>> {
-    let mut out_index = 0usize;
-    let mut blocked = false;
-    for (detail, emission) in details.iter_mut().zip(emissions.iter().copied()) {
-        match emission {
-            Emission::None => (),
-            Emission::Supported => {
-                if blocked {
-                    continue;
-                }
-                if let Some(output) = outputs.get(out_index) {
-                    assign_result_to_detail(detail, output.result.clone());
-                    out_index += 1;
-                }
-            }
-            Emission::Unsupported => {
-                blocked = true;
-            }
-        }
-    }
-    outputs
-        .into_iter()
-        .skip(out_index)
-        .map(|output| output.result)
-        .collect()
+struct PreparedActivity<'a> {
+    activity_index: usize,
+    exec_input: Option<(&'a str, RawOrigin<'a>)>,
+    call: Option<&'a Value>,
+    call_content_id: Option<&'a str>,
+    call_evidence: Evidence,
+    source_line: Option<usize>,
+    parsed_outputs: Vec<ProjectedResult>,
+    wrapper: Option<ProjectedWrapper>,
+    wrap_completed: bool,
 }
 
-fn assign_direct_outputs<'a>(
-    details: &mut [OperationDetail<'a>],
-    outputs: Vec<OperationResult<'a>>,
-) -> Vec<OperationResult<'a>> {
-    if outputs.is_empty() {
-        return outputs;
-    }
-    if let Some(generic) = details.iter_mut().find_map(|detail| match detail {
-        OperationDetail::Generic(generic) => Some(generic),
-        _ => None,
-    }) {
-        generic.results.extend(outputs);
-        return Vec::new();
-    }
-    if let Some(detail) = details
-        .iter_mut()
-        .find(|detail| details_consume_result(detail))
-    {
-        if let Some(result) = outputs.last().cloned() {
-            assign_result_to_detail(detail, result);
-        }
-        let keep = outputs.len().saturating_sub(1);
-        return outputs.into_iter().take(keep).collect();
-    }
-    outputs
-}
-
-struct AnalyzedOperations<'a> {
-    operations: Vec<ExecutionOperation<'a>>,
-    unresolved_results: Vec<OperationResult<'a>>,
-}
-
-fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> AnalyzedOperations<'a> {
-    if activity.kind == Kind::Retrieval {
-        return AnalyzedOperations {
-            operations: Vec::new(),
-            unresolved_results: Vec::new(),
-        };
-    }
-    let Some((call, invocation_evidence)) = call_occurrence(session, activity) else {
-        return AnalyzedOperations {
-            operations: Vec::new(),
-            unresolved_results: Vec::new(),
-        };
+fn prepare_activity<'a>(session: &'a Session, activity_index: usize) -> PreparedActivity<'a> {
+    let activity = &session.activities[activity_index];
+    let call_info = call_occurrence_with_id(session, activity);
+    let name = call_info.and_then(|(value, _, _)| value.get("name").and_then(Value::as_str));
+    let exec_input = if name == Some("exec") {
+        call_info.and_then(|(call, _, content_id)| {
+            call.get("input").and_then(Value::as_str).map(|input| {
+                (
+                    input,
+                    RawOrigin {
+                        content_id: Some(content_id),
+                        field: RawField::Input,
+                        base: input,
+                    },
+                )
+            })
+        })
+    } else {
+        None
     };
-    let name = call.get("name").and_then(Value::as_str);
-    let exec_input = (name == Some("exec"))
-        .then(|| call.get("input").and_then(Value::as_str))
-        .flatten();
     let exec_mode = exec_input.is_some();
-    let parsed_output = parse_output(session, activity, exec_mode);
-    let (pending, emissions) = match exec_input {
-        Some(input) => {
-            let mut store = prior_store(session, activity);
-            let parsed = parse_js_operations(input, &mut store);
-            let emissions = parsed.iter().map(|op| op.emission).collect();
-            let pending = parsed.into_iter().map(|op| op.pending).collect();
-            (pending, emissions)
+    let analysis = parse_output_projected(session, activity_index, exec_mode);
+    let wrap_completed = exec_input.is_some()
+        && analysis.wrapper.as_ref().and_then(|wrapper| wrapper.status) == Some(Status::Completed);
+    let wrapper = if name == Some("exec") {
+        if exec_mode {
+            analysis.wrapper.clone()
+        } else {
+            parse_output_projected(session, activity_index, true).wrapper
         }
-        None => {
-            let pending = direct_pending(call);
-            let emissions = vec![Emission::None; pending.len()];
-            (pending, emissions)
-        }
+    } else {
+        direct_wrapper_projected(session, activity_index)
     };
-    let parsed_from_script = exec_mode;
-    let mut details: Vec<OperationDetail<'a>> = pending
+    let (call, call_content_id, call_evidence) = match call_info {
+        Some((value, evidence, content_id)) => (Some(value), Some(content_id), evidence),
+        None => (None, None, Evidence::Unavailable),
+    };
+    PreparedActivity {
+        activity_index,
+        exec_input,
+        call,
+        call_content_id,
+        call_evidence,
+        source_line: call_line(activity),
+        parsed_outputs: analysis.outputs,
+        wrapper,
+        wrap_completed,
+    }
+}
+
+fn analyze_projected_one(
+    session: &Session,
+    prepared: PreparedActivity<'_>,
+    base_store: &Store,
+    commands_by_execution: &BTreeMap<usize, Vec<(usize, Evidence)>>,
+) -> (ProjectedExecution, Option<Store>) {
+    let PreparedActivity {
+        activity_index,
+        exec_input,
+        call,
+        call_content_id,
+        call_evidence,
+        source_line,
+        parsed_outputs,
+        wrapper,
+        wrap_completed,
+    } = prepared;
+    let activity = &session.activities[activity_index];
+    if activity.kind == Kind::Retrieval || call.is_none() {
+        return (
+            ProjectedExecution {
+                activity_index,
+                source_line,
+                parsed_from_script: exec_input.is_some(),
+                operations: Vec::new(),
+                unresolved_results: Vec::new(),
+                wrapper,
+                status: Status::Unknown,
+            },
+            None,
+        );
+    }
+    let call = call.expect("call is present");
+    let exec_mode = exec_input.is_some();
+    let (pending, emissions, post_store) = if let Some((input, _)) = exec_input {
+        let mut store = base_store.clone();
+        let parsed = parse_js_operations(input, &mut store);
+        let emissions = parsed.iter().map(|op| op.emission).collect();
+        let pending = parsed.into_iter().map(|op| op.pending).collect();
+        let post_store = if wrap_completed { Some(store) } else { None };
+        (pending, emissions, post_store)
+    } else {
+        let pending = direct_pending(call);
+        let emissions = vec![Emission::None; pending.len()];
+        (pending, emissions, None)
+    };
+    let origin = if let Some((_, origin)) = exec_input {
+        origin
+    } else {
+        direct_origin(call, call_content_id)
+    };
+    let mut details: Vec<ProjectedOperation> = pending
         .into_iter()
         .map(|pending| {
-            pending_to_detail(
-                pending,
-                session,
-                activity,
-                invocation_evidence,
-                parsed_from_script,
-            )
+            pending_to_projected(pending, activity_index, exec_mode, call_evidence, &origin)
         })
         .collect();
     let unresolved_results = if exec_mode {
-        assign_exec_outputs(&mut details, &emissions, parsed_output.outputs)
+        assign_projected_exec_outputs(session, &mut details, &emissions, parsed_outputs)
     } else {
-        let outputs = parsed_output
-            .outputs
-            .into_iter()
-            .map(|output| output.result)
-            .collect();
-        assign_direct_outputs(&mut details, outputs)
+        assign_projected_direct_outputs(session, &mut details, parsed_outputs)
     };
 
-    // Map recorded native CommandExecution activities onto parsed command
-    // operations only when available evidence is compatible. Ambiguous or
-    // contradictory natives stay as independent operations in chronology.
-    let native_rows = super::hierarchy::execution_command_activities(session, activity);
+    let native_rows: &[(usize, Evidence)] = commands_by_execution
+        .get(&activity_index)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let command_indices: Vec<usize> = details
         .iter()
         .enumerate()
         .filter_map(|(index, detail)| {
-            matches!(detail, OperationDetail::Command(_)).then_some(index)
+            matches!(detail, ProjectedOperation::Command(_)).then_some(index)
         })
         .collect();
     let candidate_sets: Vec<Vec<usize>> = command_indices
         .iter()
         .map(|&index| {
-            let OperationDetail::Command(command) = &details[index] else {
+            let ProjectedOperation::Command(command) = &details[index] else {
                 return Vec::new();
             };
             native_rows
                 .iter()
                 .enumerate()
-                .filter_map(|(row_index, (native, _))| {
-                    native_matches_command(session, native, command).then_some(row_index)
+                .filter_map(|(row_index, (native_index, _))| {
+                    projected_native_matches_command(
+                        session,
+                        &session.activities[*native_index],
+                        command,
+                    )
+                    .then_some(row_index)
                 })
                 .collect()
         })
@@ -4402,9 +4423,9 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
             if referencing != 1 {
                 continue;
             }
-            let (native, _) = native_rows[row];
-            if let OperationDetail::Command(command) = &mut details[index] {
-                attach_native_command(session, command, native);
+            let (native_index, _) = native_rows[row];
+            if let ProjectedOperation::Command(command) = &mut details[index] {
+                attach_projected_native(session, command, native_index);
             }
             native_positions[index] = Some(row);
             used_commands[position] = true;
@@ -4416,22 +4437,20 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
         }
     }
 
-    let mut unmatched: Vec<(usize, OperationDetail<'a>)> = Vec::new();
-    for (row_index, (native, parent_evidence)) in native_rows.iter().enumerate() {
+    let mut unmatched: Vec<(usize, ProjectedOperation)> = Vec::new();
+    for (row_index, (native_index, parent_evidence)) in native_rows.iter().enumerate() {
         if used_native[row_index] {
             continue;
         }
+        let native = &session.activities[*native_index];
         let script = recorded_command_script(session, native).map(str::to_owned);
         let cwd = recorded_command_cwd(session, native).map(str::to_owned);
         let process_session = response_process_id(native).and_then(|pid| pid.parse().ok());
         unmatched.push((
             row_index,
-            OperationDetail::Command(CommandOperation {
-                session,
-                invocation: activity,
-                operation_index: 0,
+            ProjectedOperation::Command(ProjectedCommand {
                 parsed_from_script: false,
-                native: Some(*native),
+                native_index: Some(*native_index),
                 recorded_script: script,
                 parsed_script: None,
                 cwd,
@@ -4440,6 +4459,9 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
                 result: None,
                 yielded_session_id: process_session,
                 invocation_evidence: *parent_evidence,
+                lifecycle: CommandLifecycleState::Absent,
+                status: Status::Unknown,
+                exit_code: None,
             }),
         ));
     }
@@ -4464,162 +4486,727 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
         details = merged;
     }
 
-    let source_line = call_line(activity);
-    for (index, detail) in details.iter_mut().enumerate() {
-        match detail {
-            OperationDetail::Command(command) => command.operation_index = index,
-            OperationDetail::Poll(poll) => poll.operation_index = index,
-            _ => (),
+    for detail in &mut details {
+        if let ProjectedOperation::Question(question) = detail {
+            normalize_projected_question(session, question);
         }
-        normalize_pending(detail);
     }
+    (
+        ProjectedExecution {
+            activity_index,
+            source_line,
+            parsed_from_script: exec_mode,
+            operations: details,
+            unresolved_results,
+            wrapper,
+            status: Status::Unknown,
+        },
+        post_store,
+    )
+}
 
-    AnalyzedOperations {
-        operations: details
-            .into_iter()
-            .enumerate()
-            .map(|(index, detail)| ExecutionOperation {
-                index,
-                invocation_id: activity.id.as_str(),
-                source_line,
-                parsed_from_script,
-                detail,
+struct ProjectedRuntimeLifecycle {
+    keys: Vec<String>,
+    invocation_index: usize,
+    native_index: Option<usize>,
+    process_id: Option<String>,
+    completion: Option<LifecycleCompletion>,
+    completion_native: bool,
+}
+
+enum ProjectedLifecycleEvent {
+    Start {
+        id: usize,
+    },
+    Poll {
+        invocation_index: usize,
+        op_index: usize,
+        session_id: Option<u64>,
+        cell_id: Option<String>,
+        completion: Option<LifecycleCompletion>,
+    },
+    Native {
+        id: usize,
+        completion: LifecycleCompletion,
+    },
+}
+
+fn poll_terminal_completion_projected(
+    session: &Session,
+    poll: &ProjectedPoll,
+) -> Option<LifecycleCompletion> {
+    let result = poll.result.as_ref()?;
+    if let Some(exit_code) = result.exit_code(session) {
+        return Some(LifecycleCompletion {
+            exit_code: Some(exit_code),
+            status: Some(exit_status(exit_code)),
+        });
+    }
+    let text = result.text(session)?;
+    let wrapper = parse_wrapper(text, result.evidence)?;
+    match wrapper.status() {
+        Some(status @ (Status::Completed | Status::Failed | Status::Cancelled)) => {
+            Some(LifecycleCompletion {
+                exit_code: None,
+                status: Some(status),
             })
-            .collect(),
-        unresolved_results,
+        }
+        _ => None,
     }
 }
 
-pub(crate) fn execution_operations<'a>(
-    session: &'a Session,
-    activity: &'a Activity,
-) -> Vec<ExecutionOperation<'a>> {
-    analyze_execution(session, activity).operations
-}
-
-pub(crate) fn execution_unresolved_results<'a>(
-    session: &'a Session,
-    activity: &'a Activity,
-) -> Vec<OperationResult<'a>> {
-    analyze_execution(session, activity).unresolved_results
-}
-
-fn direct_wrapper<'a>(
-    session: &'a Session,
-    activity: &'a Activity,
-) -> Option<ExecutionWrapper<'a>> {
-    let mut wrapper = None;
-    for (content, evidence) in output_content_values(session, activity) {
-        let mut parts = Vec::new();
-        extract_text_parts(content, &mut parts);
-        for (text, _) in parts {
-            if let Some(parsed) = parse_wrapper(text, evidence) {
-                if wrapper.is_none() {
-                    wrapper = Some(parsed);
-                }
-            }
+fn projected_command_status(session: &Session, command: &ProjectedCommand) -> Status {
+    if let Some(native) = command
+        .native_index
+        .and_then(|index| session.activities.get(index))
+    {
+        let status = super::semantic::status(native);
+        if status != Status::Unknown {
+            return status;
         }
     }
-    wrapper
-}
-
-pub(crate) fn execution_wrapper<'a>(
-    session: &'a Session,
-    activity: &'a Activity,
-) -> Option<ExecutionWrapper<'a>> {
-    if tool_name(session, activity) == Some("exec") {
-        parse_output(session, activity, true).wrapper
-    } else {
-        direct_wrapper(session, activity)
-    }
-}
-
-pub(crate) fn execution_status(session: &Session, activity: &Activity) -> Status {
-    if activity.kind == Kind::Retrieval {
-        return super::semantic::status(activity);
-    }
-    let operations = execution_operations(session, activity);
-    if operations.is_empty() {
-        return super::semantic::status(activity);
-    }
-    let wrapper_status = execution_wrapper(session, activity).and_then(|wrapper| wrapper.status());
-    let mut running = false;
-    let mut failed = false;
-    let mut cancelled = false;
-    let mut incomplete = false;
-    let mut completed = false;
-    let mut unknown = false;
-    let mut considered = 0usize;
-    for operation in &operations {
-        let status = match operation.detail() {
-            OperationDetail::Command(command) => Some(command.status()),
-            OperationDetail::Poll(poll) => Some(poll.status()),
-            OperationDetail::Question(question) => {
-                if question.result().is_some() {
-                    Some(Status::Completed)
-                } else if operation.parsed_from_script {
-                    Some(Status::Unknown)
-                } else {
-                    Some(Status::Running)
-                }
-            }
-            OperationDetail::Sleep(sleep) => {
-                if let Some(done) = sleep.completed() {
-                    Some(if done {
-                        Status::Completed
-                    } else {
-                        Status::Failed
-                    })
-                } else if sleep.result().is_some() {
-                    Some(Status::Completed)
-                } else if operation.parsed_from_script {
-                    Some(Status::Unknown)
-                } else {
-                    Some(Status::Running)
-                }
-            }
-            OperationDetail::Write(write) => {
-                if write.result().is_some() || wrapper_status == Some(Status::Completed) {
-                    Some(Status::Completed)
-                } else if operation.parsed_from_script {
-                    Some(Status::Unknown)
-                } else {
-                    Some(Status::Running)
-                }
-            }
-            OperationDetail::Generic(_) => Some(Status::Unknown),
-            OperationDetail::Approval(_) | OperationDetail::Unsupported(_) => None,
-        };
-        let Some(status) = status else {
-            continue;
-        };
-        considered += 1;
-        match status {
-            Status::Running => running = true,
-            Status::Failed => failed = true,
-            Status::Cancelled => cancelled = true,
-            Status::Incomplete => incomplete = true,
-            Status::Completed => completed = true,
-            Status::Unknown => unknown = true,
+    if let Some(result) = command.result.as_ref() {
+        if let Some(code) = result.exit_code(session) {
+            return exit_status(code);
+        }
+        if result.session_id(session).is_some() {
+            return match &command.lifecycle {
+                CommandLifecycleState::Completed(completion) => completion_status(completion),
+                CommandLifecycleState::Running | CommandLifecycleState::Absent => Status::Running,
+            };
         }
     }
-    if considered == 0 {
-        return super::semantic::status(activity);
-    }
-    if running || wrapper_status == Some(Status::Running) {
-        return Status::Running;
-    }
-    if failed || wrapper_status == Some(Status::Failed) {
-        return Status::Failed;
-    }
-    if cancelled || wrapper_status == Some(Status::Cancelled) {
-        return Status::Cancelled;
-    }
-    if incomplete {
-        return Status::Incomplete;
-    }
-    if completed && !unknown {
-        return Status::Completed;
+    if command.native_index.is_none() && command.result.is_none() {
+        return match &command.lifecycle {
+            CommandLifecycleState::Completed(completion) => completion_status(completion),
+            CommandLifecycleState::Running => Status::Running,
+            CommandLifecycleState::Absent => {
+                if command.parsed_from_script {
+                    Status::Unknown
+                } else {
+                    Status::Running
+                }
+            }
+        };
     }
     Status::Unknown
+}
+
+fn projected_command_exit_code(session: &Session, command: &ProjectedCommand) -> Option<i64> {
+    let native_exit = command
+        .native_index
+        .and_then(|index| session.activities.get(index))
+        .and_then(|native| native_value(native, "exit_code"))
+        .and_then(Value::as_i64);
+    native_exit
+        .or_else(|| command.result.as_ref().and_then(|r| r.exit_code(session)))
+        .or(match &command.lifecycle {
+            CommandLifecycleState::Completed(completion) => completion.exit_code,
+            _ => None,
+        })
+}
+
+fn projected_poll_status(session: &Session, poll: &ProjectedPoll) -> Status {
+    if let Some(result) = poll.result.as_ref() {
+        if let Some(text) = result.text(session) {
+            if let Some(wrapper) = parse_wrapper(text, result.evidence) {
+                if let Some(status) = wrapper.status() {
+                    return status;
+                }
+            }
+        }
+        if let Some(code) = result.exit_code(session) {
+            return exit_status(code);
+        }
+        if result.session_id(session).is_some() {
+            return Status::Running;
+        }
+        return Status::Completed;
+    }
+    if poll.parsed_from_script {
+        Status::Unknown
+    } else {
+        Status::Running
+    }
+}
+
+fn apply_projected_lifecycle(
+    session: &Session,
+    execution_order: &[usize],
+    projections: &mut BTreeMap<usize, ProjectedExecution>,
+) {
+    let mut lifecycles: Vec<ProjectedRuntimeLifecycle> = Vec::new();
+    let mut lifecycle_by_command: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    type EventKey = (usize, u8, usize, usize, usize);
+    let mut events: Vec<(EventKey, ProjectedLifecycleEvent)> = Vec::new();
+    let mut sequence = 0usize;
+    for (order_index, &activity_index) in execution_order.iter().enumerate() {
+        let activity = &session.activities[activity_index];
+        if activity.kind != Kind::Tool {
+            continue;
+        }
+        let Some(execution) = projections.get(&activity_index) else {
+            continue;
+        };
+        let cells = invocation_cell_ids(session, activity);
+        let command_count = execution
+            .operations
+            .iter()
+            .filter(|operation| matches!(operation, ProjectedOperation::Command(_)))
+            .count();
+        let line = activity
+            .first_observation()
+            .or_else(|| call_line(activity))
+            .unwrap_or(usize::MAX);
+        for (op_index, operation) in execution.operations.iter().enumerate() {
+            match operation {
+                ProjectedOperation::Command(command) => {
+                    let mut keys = std::collections::BTreeSet::new();
+                    if let Some(session_id) = command
+                        .yielded_session_id
+                        .or_else(|| command.result.as_ref().and_then(|r| r.session_id(session)))
+                    {
+                        keys.insert(format!("s:{session_id}"));
+                    }
+                    if command_count == 1 {
+                        for cell in cells.keys() {
+                            keys.insert(format!("c:{cell}"));
+                        }
+                    }
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let id = lifecycles.len();
+                    let process_id = command
+                        .native_index
+                        .and_then(|index| session.activities.get(index))
+                        .and_then(|native| native_value(native, "process_id"))
+                        .and_then(id_string)
+                        .or_else(|| {
+                            command
+                                .yielded_session_id
+                                .map(|session_id| session_id.to_string())
+                        })
+                        .or_else(|| {
+                            command
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.session_id(session))
+                                .map(|session_id| session_id.to_string())
+                        });
+                    lifecycles.push(ProjectedRuntimeLifecycle {
+                        keys: keys.into_iter().collect(),
+                        invocation_index: activity_index,
+                        native_index: command.native_index,
+                        process_id,
+                        completion: None,
+                        completion_native: false,
+                    });
+                    lifecycle_by_command.insert((activity_index, op_index), id);
+                    events.push((
+                        (line, 0, order_index, op_index, sequence),
+                        ProjectedLifecycleEvent::Start { id },
+                    ));
+                    sequence += 1;
+                    if let Some(native_index) = command.native_index {
+                        let native = &session.activities[native_index];
+                        if let Some(completion) = native_terminal_completion(native) {
+                            let native_line = native.first_observation().unwrap_or(line);
+                            events.push((
+                                (native_line, 1, order_index, usize::MAX, sequence),
+                                ProjectedLifecycleEvent::Native { id, completion },
+                            ));
+                            sequence += 1;
+                        }
+                    }
+                }
+                ProjectedOperation::Poll(poll) => {
+                    events.push((
+                        (line, 0, order_index, op_index, sequence),
+                        ProjectedLifecycleEvent::Poll {
+                            invocation_index: activity_index,
+                            op_index,
+                            session_id: poll.session_id,
+                            cell_id: poll.cell_id.clone(),
+                            completion: poll_terminal_completion_projected(session, poll),
+                        },
+                    ));
+                    sequence += 1;
+                }
+                _ => (),
+            }
+        }
+    }
+    events.sort_by_key(|(key, _)| *key);
+
+    let mut started_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut poll_links: BTreeMap<(usize, usize), PollLinkState> = BTreeMap::new();
+    for (_, event) in events {
+        match event {
+            ProjectedLifecycleEvent::Start { id } => {
+                for key in &lifecycles[id].keys {
+                    started_by_key.entry(key.clone()).or_default().push(id);
+                }
+            }
+            ProjectedLifecycleEvent::Native { id, completion } => {
+                lifecycles[id].completion = Some(completion);
+                lifecycles[id].completion_native = true;
+            }
+            ProjectedLifecycleEvent::Poll {
+                invocation_index,
+                op_index,
+                session_id,
+                cell_id,
+                completion,
+            } => {
+                let mut provided: Vec<Vec<usize>> = Vec::new();
+                if let Some(session_id) = session_id {
+                    provided.push(
+                        started_by_key
+                            .get(&format!("s:{session_id}"))
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                if let Some(cell_id) = cell_id {
+                    provided.push(
+                        started_by_key
+                            .get(&format!("c:{cell_id}"))
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                let mut ambiguous = false;
+                let mut candidates: Vec<usize> = if provided.is_empty() {
+                    Vec::new()
+                } else if provided.len() == 1 {
+                    provided[0].clone()
+                } else if !provided[0].is_empty() && !provided[1].is_empty() {
+                    let intersection: Vec<usize> = provided[0]
+                        .iter()
+                        .copied()
+                        .filter(|id| provided[1].contains(id))
+                        .collect();
+                    if intersection.is_empty() {
+                        ambiguous = true;
+                    }
+                    intersection
+                } else if !provided[0].is_empty() {
+                    provided[0].clone()
+                } else {
+                    provided[1].clone()
+                };
+                candidates.sort_unstable();
+                candidates.dedup();
+                let active: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|id| lifecycles[*id].completion.is_none())
+                    .collect();
+                let reference = |id: usize| {
+                    let invocation_index = lifecycles[id].invocation_index;
+                    PollReference {
+                        invocation_id: session.activities[invocation_index].id.clone(),
+                        invocation_index: Some(invocation_index),
+                        native_id: lifecycles[id]
+                            .native_index
+                            .map(|index| session.activities[index].id.clone()),
+                        native_index: lifecycles[id].native_index,
+                        process_id: lifecycles[id].process_id.clone(),
+                    }
+                };
+                let (state, target) = if ambiguous {
+                    (PollLinkState::Ambiguous, None)
+                } else if active.len() == 1 {
+                    let id = active[0];
+                    (PollLinkState::Resolved(reference(id)), Some((id, true)))
+                } else if active.len() > 1 {
+                    (PollLinkState::Ambiguous, None)
+                } else {
+                    let completed: Vec<usize> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|id| lifecycles[*id].completion.is_some())
+                        .collect();
+                    if completed.len() == 1 {
+                        let id = completed[0];
+                        (PollLinkState::Resolved(reference(id)), Some((id, false)))
+                    } else if completed.len() > 1 {
+                        (PollLinkState::Ambiguous, None)
+                    } else {
+                        (PollLinkState::Unresolved, None)
+                    }
+                };
+                poll_links.insert((invocation_index, op_index), state);
+                if let Some((id, active_target)) = target {
+                    if active_target && !lifecycles[id].completion_native {
+                        if let Some(completion) = completion {
+                            if lifecycles[id].completion.is_none() {
+                                lifecycles[id].completion = Some(completion);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut command_states: BTreeMap<(usize, usize), CommandLifecycleState> = BTreeMap::new();
+    for ((invocation_index, op_index), id) in lifecycle_by_command {
+        let state = match &lifecycles[id].completion {
+            Some(completion) => CommandLifecycleState::Completed(completion.clone()),
+            None => CommandLifecycleState::Running,
+        };
+        command_states.insert((invocation_index, op_index), state);
+    }
+    for (&activity_index, execution) in projections.iter_mut() {
+        for (op_index, operation) in execution.operations.iter_mut().enumerate() {
+            match operation {
+                ProjectedOperation::Command(command) => {
+                    command.lifecycle = command_states
+                        .get(&(activity_index, op_index))
+                        .cloned()
+                        .unwrap_or(CommandLifecycleState::Absent);
+                    command.status = projected_command_status(session, command);
+                    command.exit_code = projected_command_exit_code(session, command);
+                }
+                ProjectedOperation::Poll(poll) => {
+                    poll.link = poll_links
+                        .get(&(activity_index, op_index))
+                        .cloned()
+                        .unwrap_or(PollLinkState::Unresolved);
+                    poll.status = projected_poll_status(session, poll);
+                }
+                _ => (),
+            }
+        }
+    }
+    for (&activity_index, execution) in projections.iter_mut() {
+        let activity = &session.activities[activity_index];
+        if activity.kind == Kind::Retrieval || execution.operations.is_empty() {
+            execution.status = super::semantic::status(activity);
+            continue;
+        }
+        let wrapper_status = execution
+            .wrapper
+            .as_ref()
+            .and_then(|wrapper| wrapper.status);
+        let mut running = false;
+        let mut failed = false;
+        let mut cancelled = false;
+        let mut incomplete = false;
+        let mut completed = false;
+        let mut unknown = false;
+        let mut considered = 0usize;
+        for operation in &execution.operations {
+            let status = match operation {
+                ProjectedOperation::Command(command) => Some(command.status),
+                ProjectedOperation::Poll(poll) => Some(poll.status),
+                ProjectedOperation::Question(question) => {
+                    if question.result.is_some() {
+                        Some(Status::Completed)
+                    } else if execution.parsed_from_script {
+                        Some(Status::Unknown)
+                    } else {
+                        Some(Status::Running)
+                    }
+                }
+                ProjectedOperation::Sleep(sleep) => {
+                    if let Some(done) = sleep.completed {
+                        Some(if done {
+                            Status::Completed
+                        } else {
+                            Status::Failed
+                        })
+                    } else if sleep.result.is_some() {
+                        Some(Status::Completed)
+                    } else if execution.parsed_from_script {
+                        Some(Status::Unknown)
+                    } else {
+                        Some(Status::Running)
+                    }
+                }
+                ProjectedOperation::Write(write) => {
+                    if write.result.is_some() || wrapper_status == Some(Status::Completed) {
+                        Some(Status::Completed)
+                    } else if execution.parsed_from_script {
+                        Some(Status::Unknown)
+                    } else {
+                        Some(Status::Running)
+                    }
+                }
+                ProjectedOperation::Generic(_) => Some(Status::Unknown),
+                ProjectedOperation::Approval(_) | ProjectedOperation::Unsupported(_) => None,
+            };
+            let Some(status) = status else {
+                continue;
+            };
+            considered += 1;
+            match status {
+                Status::Running => running = true,
+                Status::Failed => failed = true,
+                Status::Cancelled => cancelled = true,
+                Status::Incomplete => incomplete = true,
+                Status::Completed => completed = true,
+                Status::Unknown => unknown = true,
+            }
+        }
+        execution.status = if considered == 0 {
+            super::semantic::status(activity)
+        } else if running || wrapper_status == Some(Status::Running) {
+            Status::Running
+        } else if failed || wrapper_status == Some(Status::Failed) {
+            Status::Failed
+        } else if cancelled || wrapper_status == Some(Status::Cancelled) {
+            Status::Cancelled
+        } else if incomplete {
+            Status::Incomplete
+        } else if completed && !unknown {
+            Status::Completed
+        } else {
+            Status::Unknown
+        };
+    }
+}
+
+pub(crate) fn analyze_all_executions(
+    session: &Session,
+    execution_order: &[usize],
+    commands_by_execution: &BTreeMap<usize, Vec<(usize, Evidence)>>,
+) -> BTreeMap<usize, ProjectedExecution> {
+    let mut prepared: BTreeMap<usize, PreparedActivity<'_>> = BTreeMap::new();
+    for (index, activity) in session.activities.iter().enumerate() {
+        if matches!(activity.kind, Kind::Tool | Kind::Retrieval) {
+            prepared.insert(index, prepare_activity(session, index));
+        }
+    }
+    let mut tool_indices: Vec<usize> = prepared
+        .keys()
+        .copied()
+        .filter(|&index| session.activities[index].kind == Kind::Tool)
+        .collect();
+    tool_indices.sort_by_key(|&index| {
+        (
+            session.activities[index]
+                .first_observation()
+                .unwrap_or(usize::MAX),
+            index,
+        )
+    });
+    let mut forward_store = Store::new();
+    let mut projections: BTreeMap<usize, ProjectedExecution> = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos < tool_indices.len() {
+        let line = session.activities[tool_indices[pos]]
+            .first_observation()
+            .unwrap_or(usize::MAX);
+        let mut end = pos + 1;
+        while end < tool_indices.len()
+            && session.activities[tool_indices[end]]
+                .first_observation()
+                .unwrap_or(usize::MAX)
+                == line
+        {
+            end += 1;
+        }
+        let group: Vec<usize> = tool_indices[pos..end].to_vec();
+        let base_store = forward_store.clone();
+        let mut completed: Vec<(&str, Store)> = Vec::new();
+        for index in group {
+            let prep = prepared.remove(&index).expect("tool was prepared");
+            let exec_input = prep.exec_input.map(|(input, _)| input);
+            let wrap_completed = prep.wrap_completed;
+            let (projected, post_store) =
+                analyze_projected_one(session, prep, &base_store, commands_by_execution);
+            projections.insert(index, projected);
+            if let (Some(input), Some(store)) = (exec_input, post_store) {
+                if wrap_completed {
+                    completed.push((input, store));
+                }
+            }
+        }
+        if completed.len() == 1 {
+            let (_, store) = completed.remove(0);
+            forward_store = store;
+        } else if completed.len() > 1 {
+            for (input, _) in completed {
+                let _ = parse_js_operations(input, &mut forward_store);
+            }
+        }
+        pos = end;
+    }
+    let empty_store = Store::new();
+    for (index, prep) in prepared {
+        let (projected, _) =
+            analyze_projected_one(session, prep, &empty_store, commands_by_execution);
+        projections.insert(index, projected);
+    }
+    apply_projected_lifecycle(session, execution_order, &mut projections);
+    projections
+}
+
+fn materialize_detail<'a>(
+    session: &'a Session,
+    execution: &'a ProjectedExecution,
+    operation: &'a ProjectedOperation,
+) -> OperationDetail<'a> {
+    let invocation = &session.activities[execution.activity_index];
+    match operation {
+        ProjectedOperation::Command(command) => {
+            let native = command
+                .native_index
+                .and_then(|native_index| session.activities.get(native_index));
+            let result = command
+                .result
+                .as_ref()
+                .map(|result| materialize_result(session, result));
+            OperationDetail::Command(CommandOperation {
+                session,
+                invocation,
+                parsed_from_script: command.parsed_from_script,
+                native,
+                recorded_script: command.recorded_script.clone(),
+                parsed_script: command.parsed_script.clone(),
+                cwd: command.cwd.clone(),
+                arguments: command.arguments.clone(),
+                approval: command.approval.clone(),
+                result,
+                yielded_session_id: command.yielded_session_id,
+                invocation_evidence: command.invocation_evidence,
+                projected_lifecycle: Some(command.lifecycle.clone()),
+                projected_status: Some(command.status),
+                projected_exit_code: command.exit_code,
+            })
+        }
+        ProjectedOperation::Poll(poll) => {
+            let result = poll
+                .result
+                .as_ref()
+                .map(|result| materialize_result(session, result));
+            OperationDetail::Poll(PollOperation {
+                session,
+                invocation,
+                parsed_from_script: poll.parsed_from_script,
+                kind: poll.kind,
+                session_id: poll.session_id,
+                cell_id: poll.cell_id.clone(),
+                chars: poll.chars.clone(),
+                terminate: poll.terminate,
+                arguments: poll.arguments.clone(),
+                result,
+                invocation_evidence: poll.invocation_evidence,
+                projected_link: Some(poll.link.clone()),
+                projected_status: Some(poll.status),
+            })
+        }
+        ProjectedOperation::Question(question) => {
+            let result = question
+                .result
+                .as_ref()
+                .map(|result| materialize_result(session, result));
+            OperationDetail::Question(QuestionOperation {
+                questions: question.questions.clone(),
+                state: question.state,
+                accepted: question.accepted,
+                answer: question.answer.clone(),
+                arguments: question.arguments.clone(),
+                result,
+                invocation_evidence: question.invocation_evidence,
+            })
+        }
+        ProjectedOperation::Approval(approval) => OperationDetail::Approval(approval.clone()),
+        ProjectedOperation::Sleep(sleep) => {
+            let result = sleep
+                .result
+                .as_ref()
+                .map(|result| materialize_result(session, result));
+            OperationDetail::Sleep(SleepOperation {
+                duration_ms: sleep.duration_ms,
+                elapsed: sleep.elapsed,
+                arguments: sleep.arguments.clone(),
+                result,
+                completed: sleep.completed,
+                invocation_evidence: sleep.invocation_evidence,
+            })
+        }
+        ProjectedOperation::Write(write) => {
+            let result = write
+                .result
+                .as_ref()
+                .map(|result| materialize_result(session, result));
+            OperationDetail::Write(WriteOperation {
+                label: write.label.clone(),
+                body: write.body.clone(),
+                arguments: write.arguments.clone(),
+                result,
+                invocation_evidence: write.invocation_evidence,
+            })
+        }
+        ProjectedOperation::Generic(generic) => {
+            let results = generic
+                .results
+                .iter()
+                .map(|result| materialize_result(session, result))
+                .collect();
+            OperationDetail::Generic(GenericOperation {
+                invocation,
+                name: generic.name.clone(),
+                arguments: generic.arguments.clone(),
+                results,
+                invocation_evidence: generic.invocation_evidence,
+            })
+        }
+        ProjectedOperation::Unsupported(unsupported) => {
+            OperationDetail::Unsupported(UnsupportedOperation {
+                raw: unsupported.raw.resolve(session),
+                reason: unsupported.reason,
+                invocation_evidence: unsupported.invocation_evidence,
+            })
+        }
+    }
+}
+
+pub(crate) fn materialize_operations<'a>(
+    session: &'a Session,
+    execution: &'a ProjectedExecution,
+) -> Vec<ExecutionOperation<'a>> {
+    let invocation_id = session.activities[execution.activity_index].id.as_str();
+    execution
+        .operations
+        .iter()
+        .enumerate()
+        .map(|(index, operation)| ExecutionOperation {
+            index,
+            invocation_id,
+            source_line: execution.source_line,
+            parsed_from_script: execution.parsed_from_script,
+            detail: materialize_detail(session, execution, operation),
+        })
+        .collect()
+}
+
+pub(crate) fn materialize_unresolved_results<'a>(
+    session: &'a Session,
+    execution: &'a ProjectedExecution,
+) -> Vec<OperationResult<'a>> {
+    execution
+        .unresolved_results
+        .iter()
+        .map(|result| materialize_result(session, result))
+        .collect()
+}
+
+pub(crate) fn materialize_wrapper<'a>(
+    session: &'a Session,
+    execution: &'a ProjectedExecution,
+) -> Option<ExecutionWrapper<'a>> {
+    execution.wrapper.as_ref().map(|wrapper| ExecutionWrapper {
+        status: wrapper.status,
+        duration: wrapper.duration,
+        text: Some(
+            result_source_text(session, &wrapper.source)
+                .expect("wrapper text source belongs to this session"),
+        ),
+        evidence: wrapper.evidence,
+    })
 }

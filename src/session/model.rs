@@ -2,6 +2,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -291,7 +292,27 @@ pub fn short_session_id(id: &str) -> String {
     }
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Default)]
+pub(crate) struct ProjectionCell {
+    inner: OnceLock<super::projection::SemanticProjection>,
+}
+
+impl Clone for ProjectionCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ProjectionCell {
+    fn get_or_init(
+        &self,
+        build: impl FnOnce() -> super::projection::SemanticProjection,
+    ) -> &super::projection::SemanticProjection {
+        self.inner.get_or_init(build)
+    }
+}
+
+#[derive(Default, Serialize)]
 pub struct Session {
     pub source: String,
     pub session_id: Option<String>,
@@ -305,9 +326,44 @@ pub struct Session {
     pub content: BTreeMap<String, Value>,
     #[serde(skip)]
     pub raw_records: BTreeMap<usize, Value>,
+    #[serde(skip)]
+    pub(crate) semantic_projection: ProjectionCell,
+}
+
+impl Clone for Session {
+    fn clone(&self) -> Self {
+        // A new snapshot revision never inherits a projection built from
+        // another revision's relationships.
+        Self {
+            source: self.source.clone(),
+            session_id: self.session_id.clone(),
+            thread_id: self.thread_id.clone(),
+            metadata: self.metadata.clone(),
+            records: self.records.clone(),
+            turns: self.turns.clone(),
+            diagnostics: self.diagnostics.clone(),
+            activities: self.activities.clone(),
+            content: self.content.clone(),
+            raw_records: self.raw_records.clone(),
+            semantic_projection: ProjectionCell::default(),
+        }
+    }
 }
 
 impl Session {
+    /// Shared semantic projection for this installed snapshot revision.
+    /// Built once, lazily, when semantic access is first needed.
+    pub(crate) fn semantic_projection(&self) -> &super::projection::SemanticProjection {
+        self.semantic_projection
+            .get_or_init(|| super::projection::build(self))
+    }
+
+    /// Called by the ingestor before/after mutating a reusable session. The
+    /// cached projection belongs to the prior revision only.
+    pub(crate) fn invalidate_semantic_projection(&mut self) {
+        self.semantic_projection = ProjectionCell::default();
+    }
+
     /// The recorded harness-native identity used for presentation and
     /// enumeration. Codex records a thread id separately from its session id;
     /// older recordings without one fall back to the recorded session id. No

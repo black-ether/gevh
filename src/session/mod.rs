@@ -11,6 +11,7 @@ mod markdown;
 mod model;
 mod operations;
 pub(crate) mod playback;
+pub(crate) mod projection;
 pub mod semantic;
 #[cfg(test)]
 mod tests;
@@ -175,6 +176,7 @@ impl Ingestor {
         }
         self.tail.clear();
         self.line = n;
+        self.session.invalidate_semantic_projection();
         true
     }
 
@@ -191,6 +193,7 @@ impl Ingestor {
         } else {
             gev::finish(&mut self.session)
         }
+        self.session.invalidate_semantic_projection();
         self.session
     }
 }

@@ -291,6 +291,10 @@ impl Session {
         self.resolve(id).map(|a| self.project(a))
     }
 
+    pub(crate) fn project_activity<'a>(&'a self, activity: &'a Activity) -> SemanticActivity<'a> {
+        self.project(activity)
+    }
+
     fn value<'a>(&'a self, o: &Occurrence) -> Option<&'a Value> {
         self.content.get(o.content_id.as_ref()?)
     }

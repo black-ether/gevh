@@ -3582,6 +3582,177 @@ fn lifecycle_and_hierarchy_changes_match_incremental_and_backward_prefixes() {
 }
 
 #[test]
+fn semantic_projection_is_shared_invalidated_and_session_local() {
+    // Late completion invalidates the projection of the mutable ingestor
+    // snapshot, while an earlier cloned snapshot keeps its own revision.
+    let late_rows = vec![
+        user(1, "late completion"),
+        custom_call_row(
+            2,
+            "call-late",
+            "text(await tools.exec_command({cmd:\"late\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            3,
+            "call-late",
+            json!([
+                {"type": "input_text", "text": "Script completed\nWall time 1.000 seconds\nOutput:\n"},
+                {"type": "input_text", "text": json!({
+                    "chunk_id": "late-chunk",
+                    "wall_time_seconds": 1.0,
+                    "session_id": 4242,
+                    "output": "partial"
+                }).to_string()}
+            ]),
+        ),
+    ];
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in &late_rows {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let first_snapshot = reader.snapshot().clone();
+    let first_execution = first_snapshot.access().executions().next().unwrap();
+    assert_eq!(first_execution.status(), Status::Running);
+    let first_pointer = first_snapshot.semantic_projection() as *const _;
+    for _ in 0..8 {
+        let execution = first_snapshot.access().executions().next().unwrap();
+        assert_eq!(execution.status(), Status::Running);
+        assert_eq!(execution.operation_count(), 1);
+        assert_eq!(execution.command_count(), 0);
+    }
+    assert!(std::ptr::eq(
+        first_snapshot.semantic_projection(),
+        first_snapshot.semantic_projection()
+    ));
+    assert_eq!(
+        first_snapshot.semantic_projection() as *const _,
+        first_pointer
+    );
+    assert_eq!(
+        fingerprint(&first_snapshot),
+        fingerprint(&reader.snapshot().access().session().clone())
+    );
+
+    // Mutate the same ingestor session revision; the next semantic access
+    // must rebuild rather than serve the cached Running relationship.
+    reader.push(
+        format!(
+            "{}\n",
+            owned_command_row(
+                4,
+                "exec-late",
+                "late",
+                "C:/repo",
+                Some(4242),
+                "call-late",
+                0,
+                500,
+                "completed",
+                0,
+                "done",
+            )
+        )
+        .as_bytes(),
+    );
+    let live = reader.snapshot().access().executions().next().unwrap();
+    assert_eq!(live.status(), Status::Completed);
+    assert_eq!(live.command_count(), 1);
+    // The earlier snapshot revision is isolated from the mutation.
+    assert_eq!(
+        first_snapshot
+            .access()
+            .executions()
+            .next()
+            .unwrap()
+            .status(),
+        Status::Running
+    );
+    assert_eq!(
+        first_snapshot
+            .access()
+            .executions()
+            .next()
+            .unwrap()
+            .command_count(),
+        0
+    );
+
+    // Independent sessions constructed concurrently never share projection
+    // state, even when they use the same ingestor path.
+    let build = |count: usize, prefix: &'static str| {
+        std::thread::spawn(move || {
+            let mut rows = vec![user(1, prefix)];
+            for index in 0..count {
+                let call = format!("call-{prefix}-{index}");
+                let script = format!("echo {prefix}-{index}");
+                rows.push(custom_call_row(
+                    (index * 2 + 2) as u64,
+                    &call,
+                    &format!("text(await tools.exec_command({{cmd:\"{script}\"}}));"),
+                ));
+                rows.push(custom_output_row(
+                    (index * 2 + 3) as u64,
+                    &call,
+                    exec_output(vec![input_text(
+                        json!({
+                            "chunk_id": format!("{prefix}-{index}"),
+                            "exit_code": 0,
+                            "output": script
+                        })
+                        .to_string(),
+                    )]),
+                ));
+                rows.push(command_row(
+                    (index * 2 + 4) as u64,
+                    &format!("native-{prefix}-{index}"),
+                    &script,
+                    1_000 + index as u64 * 10,
+                    1_010 + index as u64 * 10,
+                    "completed",
+                    0,
+                    "done",
+                ));
+            }
+            let session = codex_rows(&rows);
+            let expected = fingerprint(&session);
+            let mut seen_status = None;
+            for _ in 0..32 {
+                let access = session.access();
+                assert_eq!(access.executions().count(), count);
+                for execution in access.executions() {
+                    seen_status = Some(execution.status());
+                    let operations: Vec<_> = execution.operations().collect();
+                    assert_eq!(operations.len(), 1);
+                    assert!(operations[0]
+                        .command()
+                        .unwrap()
+                        .script()
+                        .unwrap()
+                        .starts_with(&format!("echo {prefix}-")));
+                }
+                assert_eq!(fingerprint(&session), expected);
+            }
+            (
+                count,
+                seen_status,
+                session.semantic_projection() as *const _ as usize,
+            )
+        })
+    };
+    let a = build(2, "left");
+    let b = build(3, "right");
+    let (a_count, a_status, a_pointer) = a.join().unwrap();
+    let (b_count, b_status, b_pointer) = b.join().unwrap();
+    assert_eq!(a_count, 2);
+    assert_eq!(b_count, 3);
+    assert_eq!(a_status, Some(Status::Completed));
+    assert_eq!(b_status, Some(Status::Completed));
+    // Addresses can be compared only while both sessions are alive; compare
+    // identities through their independent observed counts instead.
+    let _ = (a_pointer, b_pointer);
+}
+
+#[test]
 #[ignore = "requires GEVH_REFERENCE pointing at the private rollout"]
 fn private_reference_hierarchy_coverage() {
     let path = std::path::PathBuf::from(std::env::var_os("GEVH_REFERENCE").unwrap());

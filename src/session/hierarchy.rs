@@ -6,11 +6,11 @@
 //! the unassociated and ambiguous collections.
 
 use super::access::{ActivityResource, ContextOccurrence, RoundResource, SessionAccess};
-use super::group::{self, MemberRelation};
-use super::semantic::{self, Category, Content, DurationSource, Role, Status, Timing, Tokens};
+use super::semantic::{self, Content, DurationSource, Role, Status, Timing, Tokens};
 use super::{Activity, Evidence, Kind, Link, Observation, Occurrence, Round, Session};
 use serde::Serialize;
 use serde_json::Value;
+#[allow(unused_imports)]
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -147,300 +147,78 @@ pub(crate) fn summarize_round_usage(round: &Round) -> UsageSummary {
     summarize_usage(std::iter::once(round))
 }
 
-fn time_ms(raw: &str) -> Option<u64> {
-    if let Ok(ms) = raw.parse::<i64>() {
-        return u64::try_from(ms).ok();
-    }
-    let ts =
-        time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()?;
-    u64::try_from(ts.unix_timestamp_nanos() / 1_000_000).ok()
-}
+use super::projection::{
+    AssociationProjection, FinalAnswerProjection, OccurrenceLoc, RoundLinkProjection,
+    TurnMessageProjection,
+};
 
-fn observation_ms(observation: &Observation) -> Option<u64> {
-    observation.observed_at.as_deref().and_then(time_ms)
-}
-
-fn observation_duration(observation: &Observation) -> Option<Duration> {
-    if let Some(ms) = observation.duration_ms {
-        return Some(Duration::from_millis(ms));
-    }
-    let duration = observation.native.get("duration")?;
-    let nanos = duration["nanos"].as_u64()?;
-    if nanos >= 1_000_000_000 {
-        return None;
-    }
-    Some(Duration::new(duration["secs"].as_u64()?, nanos as u32))
-}
-
-fn activity_first_ms(activity: &Activity) -> Option<u64> {
-    activity
-        .records
-        .iter()
-        .filter_map(observation_ms)
-        .min()
-        .or_else(|| {
-            activity
-                .records
-                .iter()
-                .find_map(|r| r.native.get("started_at_ms")?.as_u64())
-        })
-}
-
-fn activity_last_ms(activity: &Activity) -> Option<u64> {
-    activity
-        .records
-        .iter()
-        .filter_map(observation_ms)
-        .max()
-        .or_else(|| {
-            activity
-                .records
-                .iter()
-                .find_map(|r| r.native.get("completed_at_ms")?.as_u64())
-        })
-}
-
-fn is_execution(activity: &Activity) -> bool {
-    matches!(activity.kind, Kind::Tool | Kind::Retrieval)
-}
-
-struct RoundLink<'a> {
-    round: Option<&'a Activity>,
-    evidence: Evidence,
-    ambiguous: bool,
-}
-
-fn round_link<'a>(session: &'a Session, activity: &'a Activity) -> RoundLink<'a> {
-    let mut parents: BTreeSet<&str> = BTreeSet::new();
-    let mut resolved = None;
-    let mut evidence = Evidence::Unavailable;
-    let mut contradiction = false;
-    for link in &activity.links {
-        let (parent, link_evidence) = match link {
-            Link::Parent { parent, evidence } => (parent.as_str(), *evidence),
-            Link::RequestedBy(parent) => (parent.as_str(), Evidence::Recorded),
-            _ => continue,
-        };
-        if !parents.insert(parent) {
-            continue;
-        }
-        if let Some(candidate) = session.resolve(parent) {
-            if candidate.round.is_some() {
-                if group::turn_conflict(activity.turn.as_deref(), candidate.turn.as_deref()) {
-                    contradiction = true;
-                } else if resolved.is_none() {
-                    resolved = Some(candidate);
-                    evidence = link_evidence;
-                }
-            }
-        }
-    }
-    if parents.len() > 1 || contradiction {
-        RoundLink {
-            round: None,
-            evidence: Evidence::Unavailable,
-            ambiguous: true,
-        }
-    } else {
-        RoundLink {
-            round: resolved,
-            evidence,
-            ambiguous: false,
-        }
+fn execution_resource_at<'a>(session: &'a Session, index: usize) -> ExecutionResource<'a> {
+    ExecutionResource {
+        session,
+        activity: &session.activities[index],
+        index,
     }
 }
 
-fn command_parent<'a>(
+fn round_resource_at<'a>(session: &'a Session, round_index: usize) -> RoundResource<'a> {
+    let projection = session.semantic_projection();
+    let round = &projection.rounds[round_index];
+    let model = &session.activities[round.activity_index];
+    let round_data = model
+        .round
+        .as_ref()
+        .expect("round projection references a round");
+    RoundResource {
+        session,
+        model,
+        model_index: round.activity_index,
+        number: round.number,
+        round: round_data,
+    }
+}
+
+fn round_resource_for_activity<'a>(
     session: &'a Session,
-    activity: &'a Activity,
-) -> (Option<&'a str>, Evidence, bool) {
-    let mut parents: Vec<(&str, Evidence)> = Vec::new();
-    for link in &activity.links {
-        if let Link::Parent { parent, evidence } = link {
-            if !parents.iter().any(|(id, _)| *id == parent.as_str()) {
-                parents.push((parent.as_str(), *evidence));
-            }
-        }
-    }
-    match parents.as_slice() {
-        [] => (None, Evidence::Unavailable, false),
-        [(parent, evidence)] => match session.resolve(parent) {
-            Some(target) if is_execution(target) => {
-                if group::turn_conflict(activity.turn.as_deref(), target.turn.as_deref()) {
-                    (None, Evidence::Unavailable, true)
-                } else {
-                    (Some(*parent), *evidence, false)
-                }
-            }
-            Some(target)
-                if group::turn_conflict(activity.turn.as_deref(), target.turn.as_deref()) =>
-            {
-                (None, Evidence::Unavailable, true)
-            }
-            _ => (None, Evidence::Unavailable, false),
-        },
-        _ => (None, Evidence::Unavailable, true),
-    }
-}
-
-struct Association<'a> {
-    turn: Option<&'a str>,
-    round: Option<&'a Activity>,
-    ambiguous: bool,
-}
-
-fn link_turn_conflict(session: &Session, activity: &Activity) -> bool {
-    let turn = activity.turn.as_deref();
-    activity.links.iter().any(|link| match link {
-        Link::Parent { parent, .. } | Link::RequestedBy(parent) => session
-            .resolve(parent)
-            .is_some_and(|target| group::turn_conflict(turn, target.turn.as_deref())),
-        _ => false,
-    })
-}
-
-fn association<'a>(
-    session: &'a Session,
-    ownership: &group::ActivityOwnership,
-    activity: &'a Activity,
-) -> Association<'a> {
-    let mut ambiguous =
-        ownership.ambiguous.contains(&activity.id) || link_turn_conflict(session, activity);
-    let mut round_candidates: Vec<&'a Activity> = Vec::new();
-    if let Some(owner) = ownership.owners.get(&activity.id) {
-        if owner.model != activity.id {
-            if let Some(model) = session.resolve(&owner.model) {
-                if model.round.is_some() {
-                    if group::turn_conflict(activity.turn.as_deref(), model.turn.as_deref()) {
-                        ambiguous = true;
-                    } else {
-                        round_candidates.push(model);
-                    }
-                }
-            }
-        }
-    }
-    let link = round_link(session, activity);
-    if link.ambiguous {
-        ambiguous = true;
-    }
-    if let Some(round) = link.round {
-        if group::turn_conflict(activity.turn.as_deref(), round.turn.as_deref()) {
-            ambiguous = true;
-        } else {
-            round_candidates.push(round);
-        }
-    }
-    if activity.kind == Kind::Command {
-        let (parent, _, parent_ambiguous) = command_parent(session, activity);
-        if parent_ambiguous {
-            ambiguous = true;
-        }
-        if let Some(parent) = parent {
-            if let Some(execution) = session.resolve(parent) {
-                let execution_link = round_link(session, execution);
-                if execution_link.ambiguous {
-                    ambiguous = true;
-                }
-                if let Some(round) = execution_link.round {
-                    if group::turn_conflict(activity.turn.as_deref(), round.turn.as_deref()) {
-                        ambiguous = true;
-                    } else {
-                        round_candidates.push(round);
-                    }
-                }
-            }
-        }
-    }
-    let mut round: Option<&'a Activity> = None;
-    for candidate in round_candidates {
-        match round {
-            None => round = Some(candidate),
-            Some(existing) if existing.id != candidate.id => ambiguous = true,
-            _ => (),
-        }
-    }
-    let explicit_turn = activity.turn.as_deref();
-    if let (Some(turn), Some(round)) = (explicit_turn, round) {
-        if group::turn_conflict(Some(turn), round.turn.as_deref()) {
-            ambiguous = true;
-        }
-    }
-    if ambiguous {
-        return Association {
-            turn: None,
-            round: None,
-            ambiguous: true,
-        };
-    }
-    let turn = explicit_turn.or_else(|| round.and_then(|model| model.turn.as_deref()));
-    Association {
-        turn,
-        round,
-        ambiguous: false,
-    }
-}
-
-fn round_number(session: &Session, model: &Activity) -> usize {
-    session
-        .activities
-        .iter()
-        .take_while(|activity| activity.id != model.id)
-        .filter(|activity| activity.round.is_some())
-        .count()
-        + 1
+    activity_index: usize,
+) -> Option<RoundResource<'a>> {
+    let projection = session.semantic_projection();
+    let round_index = projection
+        .round_by_activity
+        .get(activity_index)
+        .copied()
+        .flatten()?;
+    Some(round_resource_at(session, round_index))
 }
 
 pub(crate) fn round_resource<'a>(
     session: &'a Session,
     model: &'a Activity,
 ) -> Option<RoundResource<'a>> {
-    let round = model.round.as_ref()?;
-    Some(RoundResource {
-        session,
-        model,
-        number: round_number(session, model),
-        round,
-    })
+    let projection = session.semantic_projection();
+    let index = projection.activity_index(&model.id)?;
+    round_resource_for_activity(session, index)
 }
 
-fn turn_ids(session: &Session) -> Vec<(&str, Option<usize>)> {
-    let mut ids: BTreeSet<&str> = session.turns.keys().map(String::as_str).collect();
-    for activity in &session.activities {
-        if let Some(turn) = activity.turn.as_deref() {
-            ids.insert(turn);
-        }
+fn turn_resource_at<'a>(session: &'a Session, turn_index: usize) -> TurnResource<'a> {
+    let projection = session.semantic_projection();
+    let turn = &projection.turns[turn_index];
+    TurnResource {
+        session,
+        index: turn_index,
+        id: turn.id.as_str(),
+        number: turn.number,
+        observations: session
+            .turns
+            .get(&turn.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
     }
-    let mut rows: Vec<(&str, Option<usize>)> = ids
-        .into_iter()
-        .map(|id| {
-            let observations = session.turns.get(id);
-            let observation_line =
-                observations.and_then(|records| records.iter().map(|r| r.line).min());
-            let activity_line = session
-                .activities
-                .iter()
-                .filter(|activity| activity.turn.as_deref() == Some(id))
-                .map(|activity| {
-                    activity
-                        .records
-                        .iter()
-                        .map(|r| r.line)
-                        .min()
-                        .unwrap_or(usize::MAX)
-                })
-                .min();
-            let line = observation_line.into_iter().chain(activity_line).min();
-            (id, line)
-        })
-        .collect();
-    rows.sort_by(|(a_id, a_line), (b_id, b_line)| {
-        a_line
-            .unwrap_or(usize::MAX)
-            .cmp(&b_line.unwrap_or(usize::MAX))
-            .then_with(|| a_id.cmp(b_id))
-    });
-    rows
+}
+
+fn turn_resource_for_id<'a>(session: &'a Session, id: &str) -> Option<TurnResource<'a>> {
+    let projection = session.semantic_projection();
+    let index = projection.turn_by_id.get(id).copied()?;
+    Some(turn_resource_at(session, index))
 }
 
 /// Aggregate child counts for one turn. Commands are the native commands
@@ -490,9 +268,12 @@ impl<'a> FinalAnswer<'a> {
         round_resource(self.session, self.model).expect("final answer model is a round")
     }
     pub fn activity(&self) -> Option<ActivityResource<'a>> {
-        self.activity.map(|activity| ActivityResource {
-            session: self.session,
-            activity,
+        self.activity.map(|activity| {
+            let projection = self.session.semantic_projection();
+            let index = projection
+                .activity_index(&activity.id)
+                .expect("final answer activity belongs to this session");
+            ActivityResource::at(self.session, index)
         })
     }
     pub fn activity_id(&self) -> Option<&'a str> {
@@ -500,12 +281,28 @@ impl<'a> FinalAnswer<'a> {
     }
     pub fn semantic(&self) -> semantic::SemanticActivity<'a> {
         if let Some(activity) = self.activity {
-            return self
-                .session
-                .semantic_activity(&activity.id)
-                .expect("final answer activity belongs to this session");
+            return self.session.project_activity(activity);
         }
         self.session.semantic_input(self.model, self.occurrence)
+    }
+}
+
+fn final_answer_at<'a>(
+    session: &'a Session,
+    round_index: usize,
+    answer: FinalAnswerProjection,
+) -> FinalAnswer<'a> {
+    let projection = session.semantic_projection();
+    let round = &projection.rounds[round_index];
+    let model = &session.activities[round.activity_index];
+    let occurrence = &model.round.as_ref().expect("round activity").outputs[answer.output_index];
+    FinalAnswer {
+        session,
+        model,
+        occurrence,
+        activity: answer
+            .activity_index
+            .map(|index| &session.activities[index]),
     }
 }
 
@@ -551,9 +348,12 @@ impl<'a> TurnMessage<'a> {
             .and_then(|id| self.session.content.get(id))
     }
     pub fn activity(&self) -> Option<ActivityResource<'a>> {
-        self.activity.map(|activity| ActivityResource {
-            session: self.session,
-            activity,
+        self.activity.map(|activity| {
+            let projection = self.session.semantic_projection();
+            let index = projection
+                .activity_index(&activity.id)
+                .expect("turn message activity belongs to this session");
+            ActivityResource::at(self.session, index)
         })
     }
     pub fn activity_id(&self) -> Option<&'a str> {
@@ -571,10 +371,7 @@ impl<'a> TurnMessage<'a> {
     }
     pub fn semantic(&self) -> semantic::SemanticActivity<'a> {
         if let Some(activity) = self.activity {
-            return self
-                .session
-                .semantic_activity(&activity.id)
-                .expect("turn message activity belongs to this session");
+            return self.session.project_activity(activity);
         }
         let model = self
             .round
@@ -583,211 +380,51 @@ impl<'a> TurnMessage<'a> {
     }
 }
 
-fn activity_is_user_request(
-    session: &Session,
-    activity: &Activity,
-    occurrence: &Occurrence,
-) -> bool {
-    if occurrence.role != "user" {
-        return false;
-    }
-    let Some(view) = session.semantic_activity(&activity.id) else {
-        return false;
+fn turn_message_at<'a>(session: &'a Session, message: &TurnMessageProjection) -> TurnMessage<'a> {
+    let (occurrence, activity) = match message.occurrence {
+        OccurrenceLoc::ActivityDetail {
+            activity_index,
+            detail_index,
+        } => (
+            &session.activities[activity_index].details[detail_index],
+            message
+                .activity_index
+                .map(|index| &session.activities[index]),
+        ),
+        OccurrenceLoc::RoundInput {
+            round_activity_index,
+            input_index,
+        } => {
+            let model = &session.activities[round_activity_index];
+            let round = model.round.as_ref().expect("round input has a model round");
+            (&round.inputs[input_index], None)
+        }
     };
-    let Content::Message(message) = view.content else {
-        return false;
-    };
-    semantic::message_category(message.role, &semantic::message_text(&message))
-        == Category::UserInput
-}
-
-fn input_is_user_request(session: &Session, model: &Activity, occurrence: &Occurrence) -> bool {
-    if occurrence.role != "user" {
-        return false;
+    TurnMessage {
+        session,
+        occurrence,
+        activity,
+        round: message
+            .round_activity_index
+            .map(|index| &session.activities[index]),
+        round_evidence: message.round_evidence,
     }
-    let view = session.semantic_input(model, occurrence);
-    let Content::Message(message) = view.content else {
-        return false;
-    };
-    semantic::message_category(message.role, &semantic::message_text(&message))
-        == Category::UserInput
 }
 
-fn turn_user_messages<'a>(session: &'a Session, turn_id: &'a str) -> Vec<TurnMessage<'a>> {
-    let order = session.execution_order();
-    let ownership = group::activity_ownership(session, &order);
-    let mut activities: Vec<&Activity> = session
-        .activities
+fn turn_messages_at<'a>(session: &'a Session, turn_index: usize) -> Vec<TurnMessage<'a>> {
+    let projection = session.semantic_projection();
+    projection.turns[turn_index]
+        .messages
         .iter()
-        .filter(|activity| activity.kind == Kind::User && activity.turn.as_deref() == Some(turn_id))
-        .collect();
-    activities.sort_by_key(|activity| {
-        activity
-            .details
-            .iter()
-            .map(|occurrence| occurrence.line)
-            .min()
-            .or_else(|| activity.first_observation())
-            .unwrap_or(usize::MAX)
-    });
-    let mut messages = Vec::new();
-    for activity in activities {
-        let Some(occurrence) = activity
-            .details
-            .iter()
-            .find(|occurrence| occurrence.role == "user")
-            .or_else(|| activity.details.last())
-        else {
-            continue;
-        };
-        if !activity_is_user_request(session, activity, occurrence) {
-            continue;
-        }
-        let (round, round_evidence) = ownership
-            .owners
-            .get(&activity.id)
-            .filter(|owner| owner.relation == MemberRelation::Input)
-            .and_then(|owner| {
-                let model = session.resolve(&owner.model)?;
-                (model.round.is_some()
-                    && (model.turn.as_deref() == Some(turn_id) || model.turn.is_none()))
-                .then_some((Some(model), owner.evidence))
-            })
-            .unwrap_or((None, Evidence::Unavailable));
-        messages.push(TurnMessage {
-            session,
-            occurrence,
-            activity: Some(activity),
-            round,
-            round_evidence,
-        });
-    }
-    if !messages.is_empty() {
-        return messages;
-    }
-    // gev recordings keep the user question inside request inputs rather than
-    // as a standalone activity. Only the first inference supplies the initial
-    // request; repeated inputs and fetched tool results are not new steering.
-    // An occurrence carried by a user activity of another turn is borrowed
-    // context, never this turn's request.
-    for model in session.activities.iter() {
-        let Some(round) = model.round.as_ref() else {
-            continue;
-        };
-        if model.turn.as_deref() != Some(turn_id) {
-            continue;
-        }
-        if let Some(occurrence) = round.inputs.iter().find(|occurrence| {
-            input_is_user_request(session, model, occurrence)
-                && !occurrence_belongs_to_other_turn(session, occurrence, turn_id)
-        }) {
-            messages.push(TurnMessage {
-                session,
-                occurrence,
-                activity: None,
-                round: Some(model),
-                round_evidence: occurrence.evidence,
-            });
-            break;
-        }
-    }
-    messages
-}
-
-fn occurrence_belongs_to_other_turn(
-    session: &Session,
-    occurrence: &Occurrence,
-    turn_id: &str,
-) -> bool {
-    session.activities.iter().any(|activity| {
-        activity.kind == Kind::User
-            && activity.turn.as_deref().is_some_and(|turn| turn != turn_id)
-            && activity.details.iter().any(|detail| {
-                detail.line == occurrence.line
-                    && detail.role == occurrence.role
-                    && (detail.content_id == occurrence.content_id
-                        || detail.reference == occurrence.reference)
-            })
-    })
-}
-
-fn turn_explicit_state(observation: &Observation) -> Option<TurnState> {
-    ["outcome", "status", "reason"].into_iter().find_map(|key| {
-        observation
-            .native
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(parse_turn_state)
-    })
-}
-
-fn is_turn_terminal_event(event: &str) -> bool {
-    matches!(
-        event,
-        "task_complete" | "turn_aborted" | "task_aborted" | "interrupted" | "turn_end" | "task_end"
-    )
-}
-
-fn terminal_turn_state(observation: &Observation) -> TurnState {
-    let explicit = turn_explicit_state(observation).filter(|state| *state != TurnState::Open);
-    match observation.event.as_str() {
-        "turn_aborted" | "task_aborted" | "interrupted" => match explicit {
-            Some(TurnState::Failed) => TurnState::Failed,
-            Some(TurnState::Completed) => TurnState::Interrupted,
-            _ => TurnState::Interrupted,
-        },
-        _ => explicit.unwrap_or(TurnState::Completed),
-    }
-}
-
-fn turn_terminal_observation(observations: &[Observation]) -> Option<&Observation> {
-    observations
-        .iter()
-        .rev()
-        .find(|observation| is_turn_terminal_event(&observation.event))
-}
-
-fn turn_state(observations: &[Observation]) -> TurnState {
-    let terminal: Vec<TurnState> = observations
-        .iter()
-        .filter(|observation| is_turn_terminal_event(&observation.event))
-        .map(terminal_turn_state)
-        .collect();
-    if !terminal.is_empty() {
-        if terminal.contains(&TurnState::Failed) {
-            return TurnState::Failed;
-        }
-        if terminal.contains(&TurnState::Interrupted) {
-            return TurnState::Interrupted;
-        }
-        return TurnState::Completed;
-    }
-    for observation in observations.iter().rev() {
-        if let Some(state) = turn_explicit_state(observation) {
-            if state != TurnState::Open {
-                return state;
-            }
-        }
-    }
-    TurnState::Open
-}
-
-fn parse_turn_state(value: &str) -> Option<TurnState> {
-    Some(match value {
-        "completed" | "complete" | "success" | "succeeded" | "answered" | "ok" => {
-            TurnState::Completed
-        }
-        "failed" | "failure" | "error" | "timeout" | "timed_out" => TurnState::Failed,
-        "cancelled" | "canceled" | "aborted" | "interrupted" => TurnState::Interrupted,
-        "running" | "in_progress" | "open" | "started" => TurnState::Open,
-        _ => return None,
-    })
+        .map(|message| turn_message_at(session, message))
+        .collect()
 }
 
 /// Borrowed access to one delegated turn.
 #[derive(Clone, Copy)]
 pub struct TurnResource<'a> {
     session: &'a Session,
+    index: usize,
     id: &'a str,
     number: usize,
     observations: &'a [Observation],
@@ -809,8 +446,11 @@ impl<'a> TurnResource<'a> {
     pub fn records(&self) -> &'a [Observation] {
         self.observations
     }
+    fn projected(&self) -> &'a super::projection::TurnProjection {
+        &self.session.semantic_projection().turns[self.index]
+    }
     pub fn state(&self) -> TurnState {
-        turn_state(self.observations)
+        self.projected().state
     }
     pub fn outcome(&self) -> TurnState {
         self.state()
@@ -832,42 +472,41 @@ impl<'a> TurnResource<'a> {
     }
     pub fn rounds(&self) -> impl Iterator<Item = RoundResource<'a>> + 'a {
         let session = self.session;
-        let turn = self.id;
-        let mut number = 0usize;
-        session.activities.iter().filter_map(move |model| {
-            let round = model.round.as_ref()?;
-            number += 1;
-            (model.turn.as_deref() == Some(turn))
-                .then(|| RoundResource::new(session, model, number, round))
-        })
+        let projection = session.semantic_projection();
+        projection.turns[self.index]
+            .rounds
+            .iter()
+            .copied()
+            .map(move |round_index| round_resource_at(session, round_index))
     }
     pub fn round_ids(&self) -> impl Iterator<Item = &'a str> + 'a {
         self.rounds().map(|round| round.id())
     }
     pub fn executions(&self) -> impl Iterator<Item = ExecutionResource<'a>> + 'a {
-        self.rounds().flat_map(|round| round.executions())
+        let session = self.session;
+        let projection = session.semantic_projection();
+        projection.turns[self.index]
+            .executions
+            .iter()
+            .copied()
+            .map(move |index| execution_resource_at(session, index))
     }
     /// Turn-owned standalone activities in chronological order. Rounds are
     /// exposed separately by [`Self::rounds`].
     pub fn activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        turn_owned_activities(self.session, self.id).into_iter()
+        let session = self.session;
+        let projection = session.semantic_projection();
+        projection.turns[self.index]
+            .activities
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
     }
     pub fn standalone_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
         self.activities()
     }
     pub fn counts(&self) -> TurnCounts {
-        let rounds: Vec<_> = self.rounds().collect();
-        let executions = rounds.iter().map(|round| round.executions().count()).sum();
-        let commands = rounds
-            .iter()
-            .flat_map(|round| round.executions())
-            .map(|execution| execution.command_count())
-            .sum();
-        TurnCounts {
-            rounds: rounds.len(),
-            executions,
-            commands,
-        }
+        self.projected().counts
     }
     pub fn round_count(&self) -> usize {
         self.counts().rounds
@@ -879,8 +518,13 @@ impl<'a> TurnResource<'a> {
         self.counts().commands
     }
     pub fn final_answers(&self) -> impl Iterator<Item = FinalAnswer<'a>> + 'a {
-        self.rounds()
-            .flat_map(|round| round.final_answers().collect::<Vec<_>>())
+        let session = self.session;
+        let projection = session.semantic_projection();
+        projection.turns[self.index]
+            .final_answers
+            .iter()
+            .copied()
+            .map(move |(round_index, answer)| final_answer_at(session, round_index, answer))
             .collect::<Vec<_>>()
             .into_iter()
     }
@@ -888,81 +532,39 @@ impl<'a> TurnResource<'a> {
         self.final_answers().last()
     }
     pub fn requests(&self) -> impl Iterator<Item = TurnMessage<'a>> + 'a {
-        turn_user_messages(self.session, self.id).into_iter()
+        turn_messages_at(self.session, self.index).into_iter()
     }
     pub fn initial_request(&self) -> Option<TurnMessage<'a>> {
-        turn_user_messages(self.session, self.id).into_iter().next()
+        turn_messages_at(self.session, self.index)
+            .into_iter()
+            .next()
     }
     pub fn request(&self) -> Option<TurnMessage<'a>> {
         self.initial_request()
     }
     pub fn steering(&self) -> impl Iterator<Item = TurnMessage<'a>> + 'a {
-        turn_user_messages(self.session, self.id)
+        turn_messages_at(self.session, self.index)
             .into_iter()
             .skip(1)
     }
     pub fn usage_summary(&self) -> UsageSummary {
-        summarize_usage(self.rounds().map(|round| round.round()))
+        self.projected().usage
     }
     pub fn usage(&self) -> Option<UsageSummary> {
         let summary = self.usage_summary();
         summary.is_available().then_some(summary)
     }
-    fn associated_activities(&self) -> Vec<&'a Activity> {
-        self.session
-            .activities
-            .iter()
-            .filter(|activity| {
-                activity.turn.as_deref() == Some(self.id) && activity.round.is_some()
-            })
-            .collect()
-    }
     pub fn started_at_ms(&self) -> Option<u64> {
-        self.observations
-            .iter()
-            .filter_map(observation_ms)
-            .min()
-            .or_else(|| {
-                self.associated_activities()
-                    .into_iter()
-                    .filter_map(activity_first_ms)
-                    .min()
-            })
+        self.projected().started_at_ms
     }
     pub fn completed_at_ms(&self) -> Option<u64> {
-        if self.state() == TurnState::Open {
-            return None;
-        }
-        turn_terminal_observation(self.observations)
-            .and_then(observation_ms)
-            .or_else(|| self.observations.iter().filter_map(observation_ms).max())
-            .or_else(|| {
-                self.associated_activities()
-                    .into_iter()
-                    .filter_map(activity_last_ms)
-                    .max()
-            })
+        self.projected().completed_at_ms
     }
     pub fn duration(&self) -> Option<(Duration, DurationSource)> {
-        if let Some(duration) = turn_terminal_observation(self.observations)
-            .and_then(observation_duration)
-            .or_else(|| {
-                self.observations
-                    .iter()
-                    .rev()
-                    .find_map(observation_duration)
-            })
-        {
-            return Some((duration, DurationSource::Recorded));
-        }
-        let started = self.started_at_ms()?;
-        let completed = self.completed_at_ms()?;
-        Some((
-            Duration::from_millis(completed.saturating_sub(started)),
-            DurationSource::Timestamps,
-        ))
+        self.projected().duration
     }
     pub fn timing(&self) -> Timing<'a> {
+        let projected = self.projected();
         let first = self
             .observations
             .first()
@@ -974,9 +576,9 @@ impl<'a> TurnResource<'a> {
         Timing {
             first_observed: first,
             last_observed: last,
-            started_at_ms: self.started_at_ms(),
-            completed_at_ms: self.completed_at_ms(),
-            duration: self.duration().map(|(duration, _)| duration),
+            started_at_ms: projected.started_at_ms,
+            completed_at_ms: projected.completed_at_ms,
+            duration: projected.duration.map(|(duration, _)| duration),
             first_token: None,
         }
     }
@@ -987,6 +589,7 @@ impl<'a> TurnResource<'a> {
 pub struct ExecutionResource<'a> {
     session: &'a Session,
     activity: &'a Activity,
+    index: usize,
 }
 
 impl<'a> ExecutionResource<'a> {
@@ -997,10 +600,7 @@ impl<'a> ExecutionResource<'a> {
         &self.activity.id
     }
     pub fn activity(&self) -> ActivityResource<'a> {
-        ActivityResource {
-            session: self.session,
-            activity: self.activity,
-        }
+        ActivityResource::at(self.session, self.index)
     }
     pub fn kind(&self) -> &'a Kind {
         &self.activity.kind
@@ -1049,8 +649,13 @@ impl<'a> ExecutionResource<'a> {
         })?;
         self.session.content.get(occurrence.content_id.as_deref()?)
     }
+    fn projected(&self) -> Option<&'a super::operations::ProjectedExecution> {
+        self.session.semantic_projection().execution(self.index)
+    }
     pub fn status(&self) -> Status {
-        super::operations::execution_status(self.session, self.activity)
+        self.projected()
+            .map(|execution| execution.status())
+            .unwrap_or_else(|| semantic::status(self.activity))
     }
     pub fn outcome(&self) -> Status {
         self.status()
@@ -1058,17 +663,26 @@ impl<'a> ExecutionResource<'a> {
     pub fn operations(
         &self,
     ) -> impl Iterator<Item = super::operations::ExecutionOperation<'a>> + 'a {
-        super::operations::execution_operations(self.session, self.activity).into_iter()
+        let operations = self
+            .projected()
+            .map(|execution| super::operations::materialize_operations(self.session, execution))
+            .unwrap_or_default();
+        operations.into_iter()
     }
     pub fn operation_count(&self) -> usize {
         self.operations().count()
     }
     /// Recorded results whose operation ownership could not be established.
     pub fn unresolved_results(&self) -> Vec<super::operations::OperationResult<'a>> {
-        super::operations::execution_unresolved_results(self.session, self.activity)
+        self.projected()
+            .map(|execution| {
+                super::operations::materialize_unresolved_results(self.session, execution)
+            })
+            .unwrap_or_default()
     }
     pub fn wrapper(&self) -> Option<super::operations::ExecutionWrapper<'a>> {
-        super::operations::execution_wrapper(self.session, self.activity)
+        self.projected()
+            .and_then(|execution| super::operations::materialize_wrapper(self.session, execution))
     }
     pub fn wrapper_status(&self) -> Option<Status> {
         self.wrapper().and_then(|wrapper| wrapper.status())
@@ -1110,21 +724,23 @@ impl<'a> ExecutionResource<'a> {
     pub fn duration(&self) -> Option<(Duration, DurationSource)> {
         self.activity().duration()
     }
+    fn round_link(&self) -> &'a RoundLinkProjection {
+        self.session.semantic_projection().round_link(self.index)
+    }
     pub fn round_id(&self) -> Option<&'a str> {
-        round_link(self.session, self.activity)
-            .round
-            .map(|model| model.id.as_str())
+        self.round_link()
+            .round_activity_index
+            .map(|index| self.session.activities[index].id.as_str())
     }
     pub fn round(&self) -> Option<RoundResource<'a>> {
-        let link = round_link(self.session, self.activity);
-        link.round
-            .and_then(|model| round_resource(self.session, model))
+        let round_activity_index = self.round_link().round_activity_index?;
+        round_resource_for_activity(self.session, round_activity_index)
     }
     pub fn parent_round(&self) -> Option<RoundResource<'a>> {
         self.round()
     }
     pub fn association_evidence(&self) -> Evidence {
-        round_link(self.session, self.activity).evidence
+        self.round_link().evidence
     }
     pub fn round_evidence(&self) -> Evidence {
         self.association_evidence()
@@ -1178,32 +794,32 @@ impl<'a> ExecutionResource<'a> {
     pub fn content(&self) -> Content<'a> {
         self.activity().content()
     }
-    fn command_rows(&self) -> Vec<(ActivityResource<'a>, Evidence)> {
-        execution_command_activities(self.session, self.activity)
-            .into_iter()
-            .map(|(activity, evidence)| {
-                (
-                    ActivityResource {
-                        session: self.session,
-                        activity,
-                    },
-                    evidence,
-                )
-            })
-            .collect()
+    fn command_rows(&self) -> &'a [(usize, Evidence)] {
+        self.session
+            .semantic_projection()
+            .commands_by_execution
+            .get(&self.index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
     pub fn commands(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        self.command_rows().into_iter().map(|(command, _)| command)
+        let session = self.session;
+        self.command_rows()
+            .iter()
+            .map(move |&(index, _)| ActivityResource::at(session, index))
     }
     pub fn commands_with_evidence(
         &self,
     ) -> impl Iterator<Item = (ActivityResource<'a>, Evidence)> + 'a {
-        self.command_rows().into_iter()
+        let session = self.session;
+        self.command_rows()
+            .iter()
+            .map(move |&(index, evidence)| (ActivityResource::at(session, index), evidence))
     }
     pub fn command_ids(&self) -> impl Iterator<Item = &'a str> + 'a {
         self.command_rows()
-            .into_iter()
-            .map(|(command, _)| command.id())
+            .iter()
+            .map(|&(index, _)| self.session.activities[index].id.as_str())
     }
     pub fn command_count(&self) -> usize {
         self.command_rows().len()
@@ -1211,21 +827,6 @@ impl<'a> ExecutionResource<'a> {
     pub fn markdown(&self) -> String {
         self.activity().markdown()
     }
-}
-
-pub(super) fn execution_command_activities<'a>(
-    session: &'a Session,
-    parent: &'a Activity,
-) -> Vec<(&'a Activity, Evidence)> {
-    session
-        .execution_order()
-        .into_iter()
-        .filter(|activity| activity.kind == Kind::Command)
-        .filter_map(|activity| {
-            let (owner, evidence, ambiguous) = command_parent(session, activity);
-            (!ambiguous && owner == Some(parent.id.as_str())).then_some((activity, evidence))
-        })
-        .collect()
 }
 
 /// One chronological child of a round: a recorded context occurrence, a
@@ -1259,6 +860,16 @@ impl<'a> RoundChild<'a> {
 }
 
 impl<'a> RoundResource<'a> {
+    fn projected(&self) -> &'a super::projection::RoundProjection {
+        let projection = self.session.semantic_projection();
+        let round_index = projection
+            .round_by_activity
+            .get(self.model_index)
+            .copied()
+            .flatten()
+            .expect("round resource has a round projection");
+        &projection.rounds[round_index]
+    }
     pub fn turn_id(&self) -> Option<&'a str> {
         self.model.turn.as_deref()
     }
@@ -1280,7 +891,7 @@ impl<'a> RoundResource<'a> {
         self.round().usage.is_some()
     }
     pub fn usage_summary(&self) -> UsageSummary {
-        summarize_round_usage(self.round())
+        self.projected().usage
     }
     pub fn has_outputs(&self) -> bool {
         !self.round().outputs.is_empty()
@@ -1290,42 +901,88 @@ impl<'a> RoundResource<'a> {
     }
     pub fn executions(&self) -> impl Iterator<Item = ExecutionResource<'a>> + 'a {
         let session = self.session;
-        let model = self.model;
-        session
-            .execution_order()
-            .into_iter()
-            .filter(|activity| is_execution(activity))
-            .filter_map(move |activity| {
-                let link = round_link(session, activity);
-                (!link.ambiguous && link.round.is_some_and(|round| round.id == model.id))
-                    .then_some(ExecutionResource { session, activity })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
+        let projection = session.semantic_projection();
+        let round_index = projection
+            .round_by_activity
+            .get(self.model_index)
+            .copied()
+            .flatten()
+            .expect("round resource has a round projection");
+        projection.rounds[round_index]
+            .executions
+            .iter()
+            .copied()
+            .map(move |index| execution_resource_at(session, index))
     }
     pub fn parent_turn(&self) -> Option<TurnResource<'a>> {
-        turn_for_id(self.session, self.model.turn.as_deref()?)
+        turn_resource_for_id(self.session, self.model.turn.as_deref()?)
     }
     pub fn turn_resource(&self) -> Option<TurnResource<'a>> {
         self.parent_turn()
     }
     pub fn owned_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        owned_activities(self.session, &self.model.id, None).into_iter()
+        let session = self.session;
+        let projected = self.projected();
+        projected
+            .owned_all
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
     pub fn input_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        owned_activities(self.session, &self.model.id, Some(MemberRelation::Input)).into_iter()
+        let session = self.session;
+        let projected = self.projected();
+        projected
+            .owned_input
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
     pub fn output_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        owned_activities(self.session, &self.model.id, Some(MemberRelation::Output)).into_iter()
+        let session = self.session;
+        let projected = self.projected();
+        projected
+            .owned_output
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
     /// Standalone activities definitively owned by this round but not absorbed
     /// as input/output members and not executions (exposed by `executions`).
     pub fn standalone_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        round_standalone_activities(self.session, self.model).into_iter()
+        let session = self.session;
+        let projected = self.projected();
+        projected
+            .standalone
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
     /// Explicit final-answer occurrences produced by this round.
     pub fn final_answers(&self) -> impl Iterator<Item = FinalAnswer<'a>> + 'a {
-        round_final_answers(self.session, self.model, self.round).into_iter()
+        let session = self.session;
+        let projection = session.semantic_projection();
+        let round_index = projection
+            .round_by_activity
+            .get(self.model_index)
+            .copied()
+            .flatten()
+            .expect("round resource has a round projection");
+        projection.rounds[round_index]
+            .final_answers
+            .iter()
+            .copied()
+            .map(move |answer| final_answer_at(session, round_index, answer))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
     pub fn final_answer(&self) -> Option<FinalAnswer<'a>> {
         self.final_answers().last()
@@ -1371,221 +1028,70 @@ impl<'a> RoundResource<'a> {
     }
 }
 
-fn round_standalone_activities<'a>(
-    session: &'a Session,
-    model: &'a Activity,
-) -> Vec<ActivityResource<'a>> {
-    let order = session.execution_order();
-    let ownership = group::activity_ownership(session, &order);
-    order
-        .into_iter()
-        .filter_map(|activity| {
-            if activity.id == model.id || is_execution(activity) {
-                return None;
-            }
-            if ownership
-                .owners
-                .get(&activity.id)
-                .is_some_and(|owner| owner.model == model.id)
-            {
-                return None;
-            }
-            let state = association(session, &ownership, activity);
-            (!state.ambiguous && state.round.is_some_and(|round| round.id == model.id))
-                .then_some(ActivityResource { session, activity })
-        })
-        .collect()
-}
-
-fn round_final_answers<'a>(
-    session: &'a Session,
-    model: &'a Activity,
-    round: &'a Round,
-) -> Vec<FinalAnswer<'a>> {
-    let order = session.execution_order();
-    let ownership = group::activity_ownership(session, &order);
-    let mut answers = Vec::new();
-    for occurrence in &round.outputs {
-        if Session::role(occurrence) != Role::FinalAnswer {
-            continue;
-        }
-        let activity = order.iter().copied().find(|activity| {
-            activity.kind == Kind::Assistant
-                && ownership.owners.get(&activity.id).is_some_and(|owner| {
-                    owner.model == model.id && owner.relation == MemberRelation::Output
-                })
-                && activity.details.iter().any(|detail| {
-                    detail.line == occurrence.line
-                        && (detail.content_id == occurrence.content_id
-                            || detail.reference == occurrence.reference)
-                })
-        });
-        answers.push(FinalAnswer {
-            session,
-            model,
-            occurrence,
-            activity,
-        });
-    }
-    answers
-}
-
-fn owned_activities<'a>(
-    session: &'a Session,
-    model_id: &str,
-    relation: Option<MemberRelation>,
-) -> Vec<ActivityResource<'a>> {
-    let order = session.execution_order();
-    let ownership = group::activity_ownership(session, &order);
-    order
-        .into_iter()
-        .filter_map(|activity| {
-            let owner = ownership.owners.get(&activity.id)?;
-            (owner.model == model_id && relation.is_none_or(|relation| owner.relation == relation))
-                .then_some(ActivityResource { session, activity })
-        })
-        .collect()
-}
-
-fn turn_owned_activities<'a>(session: &'a Session, turn_id: &str) -> Vec<ActivityResource<'a>> {
-    let order = session.execution_order();
-    let ownership = group::activity_ownership(session, &order);
-    order
-        .into_iter()
-        .filter_map(|activity| {
-            if activity.kind == Kind::Model {
-                return None;
-            }
-            let state = association(session, &ownership, activity);
-            (!state.ambiguous && state.turn == Some(turn_id))
-                .then_some(ActivityResource { session, activity })
-        })
-        .collect()
-}
-
-fn turn_for_id<'a>(session: &'a Session, id: &str) -> Option<TurnResource<'a>> {
-    let rows = turn_ids(session);
-    let index = rows.iter().position(|(turn, _)| *turn == id)?;
-    let observations = session.turns.get(id).map(Vec::as_slice).unwrap_or(&[]);
-    Some(TurnResource {
-        session,
-        id: rows[index].0,
-        number: index + 1,
-        observations,
-    })
-}
-
-fn turn_resources(session: &Session) -> Vec<TurnResource<'_>> {
-    turn_ids(session)
-        .into_iter()
-        .enumerate()
-        .map(|(index, (id, _))| TurnResource {
-            session,
-            id,
-            number: index + 1,
-            observations: session.turns.get(id).map(Vec::as_slice).unwrap_or(&[]),
-        })
-        .collect()
-}
-
-fn execution_resource<'a>(
-    session: &'a Session,
-    activity: &'a Activity,
-) -> Option<ExecutionResource<'a>> {
-    is_execution(activity).then_some(ExecutionResource { session, activity })
-}
-
-fn unassociated_and_ambiguous<'a>(
-    session: &'a Session,
-) -> (Vec<ActivityResource<'a>>, Vec<ActivityResource<'a>>) {
-    let order = session.execution_order();
-    let ownership = group::activity_ownership(session, &order);
-    let mut unassociated = Vec::new();
-    let mut ambiguous = Vec::new();
-    for activity in order {
-        let mut state = association(session, &ownership, activity);
-        let round_parents: BTreeSet<&str> = activity
-            .links
-            .iter()
-            .filter_map(|link| match link {
-                Link::Parent { parent, .. } | Link::RequestedBy(parent) => Some(parent.as_str()),
-                _ => None,
-            })
-            .collect();
-        if round_parents.len() > 1 {
-            state.ambiguous = true;
-            state.turn = None;
-            state.round = None;
-        }
-        if state.ambiguous {
-            ambiguous.push(ActivityResource { session, activity });
-            continue;
-        }
-        let round_model = activity.round.is_some() && activity.kind == Kind::Model;
-        if state.turn.is_some() || state.round.is_some() || round_model {
-            continue;
-        }
-        unassociated.push(ActivityResource { session, activity });
-    }
-    (unassociated, ambiguous)
-}
-
-pub(crate) fn turn_count(session: &Session) -> usize {
-    turn_ids(session).len()
-}
-
-pub(crate) fn execution_count(session: &Session) -> usize {
-    session
-        .activities
-        .iter()
-        .filter(|activity| is_execution(activity))
-        .count()
-}
-
 impl<'a> SessionAccess<'a> {
     /// Turns in chronological order.
     pub fn turns(&self) -> impl Iterator<Item = TurnResource<'a>> + 'a {
-        turn_resources(self.session).into_iter()
+        let session = self.session;
+        let projection = session.semantic_projection();
+        (0..projection.turns.len()).map(move |index| turn_resource_at(session, index))
     }
     pub fn turn_ids(&self) -> impl Iterator<Item = &'a str> + 'a {
-        turn_resources(self.session)
-            .into_iter()
-            .map(|turn| turn.id())
+        self.turns().map(|turn| turn.id())
     }
     pub fn turn(&self, id: &str) -> Option<TurnResource<'a>> {
-        turn_for_id(self.session, id)
+        turn_resource_for_id(self.session, id)
     }
     /// Model-issued executions (tool invocations and gev retrieval) in order.
     pub fn executions(&self) -> impl Iterator<Item = ExecutionResource<'a>> + 'a {
         let session = self.session;
-        session
-            .execution_order()
-            .into_iter()
-            .filter_map(move |activity| execution_resource(session, activity))
+        let projection = session.semantic_projection();
+        projection
+            .executions
+            .iter()
+            .map(|execution| execution.activity_index)
             .collect::<Vec<_>>()
             .into_iter()
+            .map(move |index| execution_resource_at(session, index))
     }
     pub fn execution(&self, id: &str) -> Option<ExecutionResource<'a>> {
-        let activity = self.session.resolve(id)?;
-        execution_resource(self.session, activity)
+        let projection = self.session.semantic_projection();
+        let index = projection.activity_index(id)?;
+        projection.execution(index)?;
+        Some(execution_resource_at(self.session, index))
     }
     pub fn execution_at(&self, index: usize) -> Option<ExecutionResource<'a>> {
-        self.executions().nth(index)
+        let projection = self.session.semantic_projection();
+        projection
+            .executions
+            .get(index)
+            .map(|execution| execution_resource_at(self.session, execution.activity_index))
     }
     pub fn unassociated_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        unassociated_and_ambiguous(self.session).0.into_iter()
+        let session = self.session;
+        let projection = session.semantic_projection();
+        projection
+            .unassociated
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
     }
     pub fn unassociated(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
         self.unassociated_activities()
     }
     pub fn ambiguous_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
-        unassociated_and_ambiguous(self.session).1.into_iter()
+        let session = self.session;
+        let projection = session.semantic_projection();
+        projection
+            .ambiguous
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
     }
     pub fn ambiguous(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
         self.ambiguous_activities()
     }
     pub fn usage_summary(&self) -> UsageSummary {
-        summarize_usage(self.rounds().map(|round| round.round()))
+        self.session.semantic_projection().usage
     }
     pub fn usage(&self) -> Option<UsageSummary> {
         let summary = self.usage_summary();
@@ -1594,33 +1100,47 @@ impl<'a> SessionAccess<'a> {
 }
 
 impl<'a> ActivityResource<'a> {
+    fn association(&self) -> &'a AssociationProjection {
+        self.session.semantic_projection().association(self.index)
+    }
     pub fn owner_round_id(&self) -> Option<&'a str> {
         let activity = self.activity();
         if activity.round.is_some() && activity.kind == Kind::Model {
             return Some(&activity.id);
         }
-        let order = self.session.execution_order();
-        let ownership = group::activity_ownership(self.session, &order);
-        let state = association(self.session, &ownership, activity);
+        let state = self.association();
         if state.ambiguous {
             return None;
         }
-        state.round.map(|model| model.id.as_str())
+        state
+            .round_activity_index
+            .map(|index| self.session.activities[index].id.as_str())
     }
     pub fn owner_round(&self) -> Option<RoundResource<'a>> {
-        let id = self.owner_round_id()?;
-        let model = self.session.resolve(id)?;
-        round_resource(self.session, model)
+        if self.activity().round.is_some() && self.activity().kind == Kind::Model {
+            return round_resource_for_activity(self.session, self.index);
+        }
+        let state = self.association();
+        if state.ambiguous {
+            return None;
+        }
+        round_resource_for_activity(self.session, state.round_activity_index?)
     }
     pub fn owner_turn_id(&self) -> Option<&'a str> {
-        let activity = self.activity();
-        let order = self.session.execution_order();
-        let ownership = group::activity_ownership(self.session, &order);
-        let state = association(self.session, &ownership, activity);
-        (!state.ambiguous).then_some(state.turn).flatten()
+        let state = self.association();
+        if state.ambiguous {
+            return None;
+        }
+        state
+            .turn_index
+            .map(|index| self.session.semantic_projection().turns[index].id.as_str())
     }
     pub fn owner_turn(&self) -> Option<TurnResource<'a>> {
-        turn_for_id(self.session, self.owner_turn_id()?)
+        let index = self.association().turn_index?;
+        if self.association().ambiguous {
+            return None;
+        }
+        Some(turn_resource_at(self.session, index))
     }
 }
 

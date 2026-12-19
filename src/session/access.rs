@@ -83,9 +83,34 @@ impl<'a> OccurrenceResource<'a> {
 pub struct ActivityResource<'a> {
     pub(super) session: &'a Session,
     pub(super) activity: &'a Activity,
+    pub(super) index: usize,
 }
 
 impl<'a> ActivityResource<'a> {
+    pub(super) fn at(session: &'a Session, index: usize) -> Self {
+        Self {
+            session,
+            activity: &session.activities[index],
+            index,
+        }
+    }
+    pub(super) fn from_ref(session: &'a Session, activity: &'a Activity) -> Self {
+        let index = session
+            .semantic_projection()
+            .activity_index(&activity.id)
+            .or_else(|| {
+                session
+                    .activities
+                    .iter()
+                    .position(|a| std::ptr::eq(a, activity))
+            })
+            .unwrap_or(0);
+        Self {
+            session,
+            activity,
+            index,
+        }
+    }
     pub fn activity(&self) -> &'a Activity {
         self.activity
     }
@@ -181,9 +206,7 @@ impl<'a> ActivityResource<'a> {
     }
     /// The complete typed semantic view of this activity.
     pub fn semantic(&self) -> SemanticActivity<'a> {
-        self.session
-            .semantic_activity(&self.activity.id)
-            .expect("activity belongs to this session")
+        self.session.project_activity(self.activity)
     }
     /// The complete typed content of this activity.
     pub fn content(&self) -> Content<'a> {
@@ -211,24 +234,12 @@ impl<'a> ActivityResource<'a> {
 pub struct RoundResource<'a> {
     pub(super) session: &'a Session,
     pub(super) model: &'a Activity,
+    pub(super) model_index: usize,
     pub(super) number: usize,
     pub(super) round: &'a Round,
 }
 
 impl<'a> RoundResource<'a> {
-    pub(super) fn new(
-        session: &'a Session,
-        model: &'a Activity,
-        number: usize,
-        round: &'a Round,
-    ) -> Self {
-        Self {
-            session,
-            model,
-            number,
-            round,
-        }
-    }
     pub fn id(&self) -> &'a str {
         &self.model.id
     }
@@ -236,10 +247,7 @@ impl<'a> RoundResource<'a> {
         self.number
     }
     pub fn model(&self) -> ActivityResource<'a> {
-        ActivityResource {
-            session: self.session,
-            activity: self.model,
-        }
+        ActivityResource::at(self.session, self.model_index)
     }
     pub fn turn(&self) -> Option<&'a str> {
         self.model.turn.as_deref()
@@ -462,20 +470,16 @@ impl<'a> SessionAccess<'a> {
         self.session
     }
     pub fn info(&self) -> SessionInfo<'a> {
+        let projection = self.session.semantic_projection();
         SessionInfo {
             source: &self.session.source,
             session_id: self.session.session_id.as_deref(),
             thread_id: self.session.thread_id.as_deref(),
             metadata: &self.session.metadata,
             activity_count: self.session.activities.len(),
-            round_count: self
-                .session
-                .activities
-                .iter()
-                .filter(|a| a.round.is_some())
-                .count(),
-            turn_count: super::hierarchy::turn_count(self.session),
-            execution_count: super::hierarchy::execution_count(self.session),
+            round_count: projection.rounds.len(),
+            turn_count: projection.turns.len(),
+            execution_count: projection.executions.len(),
             diagnostic_count: self.session.diagnostics.len(),
         }
     }
@@ -491,65 +495,59 @@ impl<'a> SessionAccess<'a> {
     /// Activities in chronological Execution order, borrowing each activity.
     pub fn activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
         let session: &'a Session = self.session;
-        session
-            .execution_order()
-            .into_iter()
-            .map(move |activity| ActivityResource { session, activity })
+        let projection = session.semantic_projection();
+        projection
+            .execution_order
+            .iter()
+            .copied()
+            .map(move |index| ActivityResource::at(session, index))
     }
     pub fn activity_ids(&self) -> impl Iterator<Item = &'a str> + 'a {
-        let session: &'a Session = self.session;
-        session
-            .execution_order()
-            .into_iter()
-            .map(|activity| activity.id.as_str())
+        self.activities().map(|activity| activity.id())
     }
     pub fn activity(&self, id: &str) -> Option<ActivityResource<'a>> {
-        self.session.resolve(id).map(|activity| ActivityResource {
-            session: self.session,
-            activity,
-        })
+        let projection = self.session.semantic_projection();
+        let index = projection.activity_index(id)?;
+        Some(ActivityResource::at(self.session, index))
     }
     /// Activity at a zero-based slot in chronological Execution order.
     pub fn activity_at(&self, index: usize) -> Option<ActivityResource<'a>> {
-        self.session
-            .execution_order()
-            .get(index)
-            .map(|&activity| ActivityResource {
-                session: self.session,
-                activity,
-            })
+        let projection = self.session.semantic_projection();
+        let activity_index = *projection.execution_order.get(index)?;
+        Some(ActivityResource::at(self.session, activity_index))
     }
     /// Model activities in authoritative round order, one-based numbered.
     pub fn rounds(&self) -> impl Iterator<Item = RoundResource<'a>> + 'a {
         let session = self.session;
-        let mut number = 0usize;
-        self.session.activities.iter().filter_map(move |model| {
-            let round = model.round.as_ref()?;
-            number += 1;
-            Some(RoundResource {
-                session,
-                model,
-                number,
-                round,
+        let projection = session.semantic_projection();
+        projection
+            .rounds
+            .iter()
+            .map(|round| {
+                let model = &session.activities[round.activity_index];
+                RoundResource {
+                    session,
+                    model,
+                    model_index: round.activity_index,
+                    number: round.number,
+                    round: model.round.as_ref().expect("round activity"),
+                }
             })
-        })
+            .collect::<Vec<_>>()
+            .into_iter()
     }
     pub fn round(&self, model_activity_id: &str) -> Option<RoundResource<'a>> {
-        let model = self.session.resolve(model_activity_id)?;
-        let round = model.round.as_ref()?;
-        let number = self
-            .session
-            .activities
-            .iter()
-            .take_while(|activity| activity.id != model.id)
-            .filter(|activity| activity.round.is_some())
-            .count()
-            + 1;
+        let projection = self.session.semantic_projection();
+        let index = projection.activity_index(model_activity_id)?;
+        let round_index = projection.round_by_activity.get(index).copied().flatten()?;
+        let round = &projection.rounds[round_index];
+        let model = &self.session.activities[round.activity_index];
         Some(RoundResource {
             session: self.session,
             model,
-            number,
-            round,
+            model_index: round.activity_index,
+            number: round.number,
+            round: model.round.as_ref()?,
         })
     }
     pub fn context_occurrence(
