@@ -234,6 +234,8 @@ pub struct HitRects {
     pub add_session_tabs: Vec<(crate::bsp::PaneId, Rect)>,
     /// (owning pane, file index, rect) for each Changes tile drawn last frame.
     pub(crate) changes_tiles: Vec<(crate::bsp::PaneId, usize, Rect)>,
+    /// (owning pane, repo-relative path, rect) for unmodified tree entries.
+    pub(crate) changes_tree_files: Vec<(crate::bsp::PaneId, String, Rect)>,
     /// (owning pane, step, rect) for the Changes grid +/− header buttons.
     pub(crate) changes_grid_buttons: Vec<(crate::bsp::PaneId, i8, Rect)>,
     /// (owning pane, rect) for the Changes grid/tree switch button.

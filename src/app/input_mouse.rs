@@ -972,14 +972,35 @@ impl App {
                     self.adjust_changes_grid(step);
                     return;
                 }
-                // A Changes tile pops its diff window.
+                // A Changes file: click selects, double-click opens it.
                 if let Some(&(pane, index, _)) =
                     self.hits.changes_tiles.iter().find(|(pane, _, rect)| {
                         rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
                     })
                 {
                     self.win.layout.set_focus(pane);
-                    self.open_changes_diff_at(index);
+                    if let Some(path) = self
+                        .changes
+                        .snapshot
+                        .files
+                        .get(index)
+                        .map(|file| file.path.clone())
+                    {
+                        self.click_changes_file(Some(index), &path);
+                    }
+                    return;
+                }
+                if let Some((pane, path, _)) = self
+                    .hits
+                    .changes_tree_files
+                    .iter()
+                    .find(|(pane, _, rect)| {
+                        rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                    })
+                    .cloned()
+                {
+                    self.win.layout.set_focus(pane);
+                    self.click_changes_file(None, &path);
                     return;
                 }
                 // The file link in the detail pane is a real link: try to open it.

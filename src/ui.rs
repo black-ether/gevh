@@ -2989,7 +2989,8 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
             hints.push((hint(Enter, none), "Details"));
         }
         Kind::Changes => {
-            hints.push((hint(Enter, none), "Diff"));
+            hints.push((hint(Enter, none), "Open file"));
+            hints.push(("Space".to_owned(), "Diff"));
             hints.push((
                 hint(Char('g'), none),
                 if app.changes.tree_mode {
@@ -3854,9 +3855,9 @@ fn draw_changes_tree(
     let guide = Style::new().fg(palette.muted).bg(bg);
     let selected_path = app.changes.selected.clone();
 
-    // One display line: spans plus clickable modified entries on it
-    // (x offset, width, snapshot index).
-    type TreeLine = (Vec<Span<'static>>, Vec<(u16, u16, usize)>);
+    // One display line: spans plus clickable entries on it
+    // (x offset, width, snapshot index if modified, repo-relative path).
+    type TreeLine = (Vec<Span<'static>>, Vec<(u16, u16, Option<usize>, String)>);
     type EntryFn<'a> = &'a dyn Fn(&TreeFile, &str) -> (Vec<Span<'static>>, u16);
     let mut lines: Vec<TreeLine> = Vec::new();
 
@@ -4004,16 +4005,16 @@ fn draw_changes_tree(
                     );
                 }
                 Child::Files(files) => {
-                    let entries: Vec<(Vec<Span<'static>>, u16, Option<usize>)> = files
+                    let entries: Vec<(Vec<Span<'static>>, u16, Option<usize>, String)> = files
                         .iter()
                         .map(|(display, file)| {
                             let (spans, width) = entry(file, display);
-                            (spans, width, file.modified)
+                            (spans, width, file.modified, file.path.clone())
                         })
                         .collect();
                     let cell_w = entries
                         .iter()
-                        .map(|(_, width, _)| *width)
+                        .map(|(_, width, _, _)| *width)
                         .max()
                         .unwrap_or(0)
                         + 2;
@@ -4036,10 +4037,8 @@ fn draw_changes_tree(
                             if at >= entries.len() {
                                 break;
                             }
-                            let (entry_spans, width, modified) = &entries[at];
-                            if let Some(index) = modified {
-                                clicks.push((x, *width, *index));
-                            }
+                            let (entry_spans, width, modified, path) = &entries[at];
+                            clicks.push((x, *width, *modified, path.clone()));
                             spans.extend(entry_spans.iter().cloned());
                             let pad = cell_w.saturating_sub(*width);
                             if col + 1 < cols && at + rows < entries.len() {
@@ -4097,12 +4096,14 @@ fn draw_changes_tree(
     // Keep the selected modified file in view.
     if let Some(selected) = &selected_path {
         if let Some(at) = lines.iter().position(|(_, clicks)| {
-            clicks.iter().any(|(_, _, index)| {
-                app.changes
-                    .snapshot
-                    .files
-                    .get(*index)
-                    .is_some_and(|file| &file.path == selected)
+            clicks.iter().any(|(_, _, index, _)| {
+                index.is_some_and(|index| {
+                    app.changes
+                        .snapshot
+                        .files
+                        .get(index)
+                        .is_some_and(|file| &file.path == selected)
+                })
             })
         }) {
             if at < app.changes.tree_scroll {
@@ -4130,9 +4131,12 @@ fn draw_changes_tree(
                 .set_stringn(x, y, &span.content, room, span.style);
             x += width;
         }
-        for (click_x, click_w, index) in clicks {
-            hits.changes_tiles
-                .push((pane, *index, Rect::new(area.x + click_x, y, *click_w, 1)));
+        for (click_x, click_w, index, path) in clicks {
+            let rect = Rect::new(area.x + click_x, y, *click_w, 1);
+            match index {
+                Some(index) => hits.changes_tiles.push((pane, *index, rect)),
+                None => hits.changes_tree_files.push((pane, path.clone(), rect)),
+            }
         }
     }
     f.buffer_mut().set_stringn(

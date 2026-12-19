@@ -60,6 +60,8 @@ pub(crate) struct ChangesState {
     line_cache: HashMap<String, (u64, Option<std::time::SystemTime>, Option<u32>)>,
     /// When each path was first seen modified, for the pop highlight.
     pub(crate) popped: HashMap<String, Instant>,
+    /// Last file click (path, when), for double-click-to-open.
+    last_click: Option<(String, Instant)>,
     watch: Option<Watch>,
     root_sent: Option<PathBuf>,
     applied_once: bool,
@@ -84,6 +86,7 @@ impl Default for ChangesState {
             tree_scroll: 0,
             line_cache: HashMap::new(),
             popped: HashMap::new(),
+            last_click: None,
             watch: None,
             root_sent: None,
             applied_once: false,
@@ -417,19 +420,22 @@ impl App {
         }
     }
 
-    /// Keys while the diff window is open. Returns true when consumed;
-    /// anything else (quit, splits, ...) keeps its global meaning.
-    /// Open the diffed file in the configured editor (Settings / Editor):
-    /// the system default app for the file, or the custom editor path.
+    /// Open the diffed file in the configured editor (Settings / Editor).
     pub(crate) fn open_diff_in_editor(&mut self) {
-        let Some(popup) = &self.changes.diff else {
-            return;
-        };
-        let file = self.changes.snapshot.root.join(&popup.path);
+        if let Some(popup) = &self.changes.diff {
+            let path = popup.path.clone();
+            self.open_file_in_editor(&path);
+        }
+    }
+
+    /// Open a repo-relative file directly in the configured editor
+    /// (Settings / Editor): the system default app for the file, or the
+    /// custom editor path.
+    pub(crate) fn open_file_in_editor(&mut self, path: &str) {
+        let file = self.changes.snapshot.root.join(path);
         if !file.exists() {
             self.feedback = Some(format!(
-                "Cannot edit {}: file does not exist (deleted?)",
-                popup.path
+                "Cannot edit {path}: file does not exist (deleted?)"
             ));
             return;
         }
@@ -456,8 +462,8 @@ impl App {
         {
             Ok(_) => {
                 self.feedback = Some(match self.editor_mode {
-                    EditorMode::Default => format!("Opened {} in the default app", popup.path),
-                    EditorMode::Custom => format!("Opened {} in {}", popup.path, self.editor_path),
+                    EditorMode::Default => format!("Opened {path} in the default app"),
+                    EditorMode::Custom => format!("Opened {path} in {}", self.editor_path),
                 });
             }
             Err(error) => {
@@ -466,6 +472,28 @@ impl App {
         }
     }
 
+    /// A click on a file in the grid or tree: single click selects a
+    /// modified file, a second click on the same file within 400 ms opens
+    /// it directly in the editor. Unmodified tree neighbours (`index`
+    /// None) only open, on double-click.
+    pub(crate) fn click_changes_file(&mut self, index: Option<usize>, path: &str) {
+        if index.is_some() {
+            self.changes.selected = Some(path.to_owned());
+        }
+        let now = Instant::now();
+        let double = self.changes.last_click.as_ref().is_some_and(|(last, at)| {
+            last == path && now.duration_since(*at) <= Duration::from_millis(400)
+        });
+        if double {
+            self.changes.last_click = None;
+            self.open_file_in_editor(path);
+        } else {
+            self.changes.last_click = Some((path.to_owned(), now));
+        }
+    }
+
+    /// Keys while the diff window is open. Returns true when consumed;
+    /// anything else (quit, splits, ...) keeps its global meaning.
     pub(crate) fn handle_diff_key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('e') {
             self.open_diff_in_editor();
@@ -510,7 +538,13 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => self.move_changes_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_changes_selection(cols),
             KeyCode::Up | KeyCode::Char('k') => self.move_changes_selection(-cols),
-            KeyCode::Enter | KeyCode::Char(' ') => self.open_selected_changes_diff(),
+            // Enter opens the file directly; Space pops its diff.
+            KeyCode::Enter => {
+                if let Some(path) = self.changes.selected.clone() {
+                    self.open_file_in_editor(&path);
+                }
+            }
+            KeyCode::Char(' ') => self.open_selected_changes_diff(),
             KeyCode::Char('r') => self.refresh_changes_now(),
             KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_changes_grid(1),
             KeyCode::Char('-') | KeyCode::Char('_') => self.adjust_changes_grid(-1),
@@ -671,9 +705,10 @@ mod tests {
             .count();
         assert!(glyph_cells >= 3, "orange glyph cells: {glyph_cells}");
 
-        // Enter pops the side-by-side diff for the selected file.
+        // Space pops the side-by-side diff for the selected file
+        // (Enter opens the file itself; covered by its own test).
         app.changes.selected = Some("src/app.rs".to_owned());
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 20);
         assert!(app.changes.diff.is_some());
         let buffer = frame(&mut app, 120, 36);
         let text = frame_text(&buffer);
@@ -992,6 +1027,146 @@ mod tests {
             app.feedback
         );
         assert!(app.changes.diff.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn double_click_and_enter_open_file_directly() {
+        let root = std::env::temp_dir().join(format!("gevh-open-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "one\n").unwrap();
+        std::fs::write(root.join("src/ui.rs"), "two\n").unwrap();
+        // The tree lists repo files via git, so make it a repo.
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+
+        // Fake editor records every file it is asked to open.
+        #[cfg(unix)]
+        let marker = root.join("opened.log");
+        #[cfg(unix)]
+        let script = root.join("fake-editor.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho \"$1\" >> {}\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut app = App::new();
+        let mut snap = snapshot(&["src/app.rs"]);
+        snap.root = root.clone();
+        app.apply_changes_snapshot(snap);
+        app.set_kind(pane::Kind::Changes);
+        #[cfg(unix)]
+        {
+            app.editor_mode = EditorMode::Custom;
+            app.editor_path = script.to_string_lossy().into_owned();
+        }
+        let click = |app: &mut App, x: u16, y: u16| {
+            app.handle_mouse(
+                crossterm::event::MouseEvent {
+                    kind: crossterm::event::MouseEventKind::Down(
+                        crossterm::event::MouseButton::Left,
+                    ),
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                36,
+            );
+        };
+
+        // Grid: single click selects only, second click opens.
+        frame(&mut app, 120, 36);
+        let (_, _, tile) = app.hits.changes_tiles[0];
+        click(&mut app, tile.x + 1, tile.y + 1);
+        assert_eq!(app.changes.selected.as_deref(), Some("src/app.rs"));
+        assert!(
+            app.changes.diff.is_none(),
+            "single click no longer pops diff"
+        );
+        assert!(app.feedback.is_none(), "{:?}", app.feedback);
+        click(&mut app, tile.x + 1, tile.y + 1);
+        assert!(
+            app.feedback
+                .as_deref()
+                .is_some_and(|f| f.starts_with("Opened src/app.rs")),
+            "{:?}",
+            app.feedback
+        );
+
+        // Enter opens the selected file directly too.
+        app.feedback = None;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+        assert!(
+            app.feedback
+                .as_deref()
+                .is_some_and(|f| f.starts_with("Opened src/app.rs")),
+            "{:?}",
+            app.feedback
+        );
+        assert!(app.changes.diff.is_none());
+
+        // Tree: the gray same-extension neighbour opens on double-click.
+        app.changes.tree_mode = true;
+        app.refresh_changes_tree();
+        frame(&mut app, 120, 36);
+        let (_, path, rect) = app
+            .hits
+            .changes_tree_files
+            .iter()
+            .find(|(_, path, _)| path == "src/ui.rs")
+            .cloned()
+            .expect("gray neighbour is hit-testable");
+        assert_eq!(path, "src/ui.rs");
+        app.feedback = None;
+        click(&mut app, rect.x + 1, rect.y);
+        assert!(
+            app.feedback.is_none(),
+            "first click only arms: {:?}",
+            app.feedback
+        );
+        click(&mut app, rect.x + 1, rect.y);
+        assert!(
+            app.feedback
+                .as_deref()
+                .is_some_and(|f| f.starts_with("Opened src/ui.rs")),
+            "{:?}",
+            app.feedback
+        );
+
+        #[cfg(unix)]
+        {
+            for _ in 0..50 {
+                if std::fs::read_to_string(&marker).is_ok_and(|log| log.lines().count() >= 3) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let log = std::fs::read_to_string(&marker).unwrap();
+            assert_eq!(
+                log.lines().collect::<Vec<_>>(),
+                [
+                    root.join("src/app.rs").to_string_lossy().as_ref(),
+                    root.join("src/app.rs").to_string_lossy().as_ref(),
+                    root.join("src/ui.rs").to_string_lossy().as_ref(),
+                ]
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
