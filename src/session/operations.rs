@@ -1093,6 +1093,11 @@ impl Store {
             _ => (),
         }
     }
+    fn invalidate_all(&mut self) {
+        // A store whose key cannot be determined may have redefined any entry.
+        self.helpers.clear();
+        self.values.clear();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2133,6 +2138,7 @@ fn parse_store_call<'a>(
     let bytes = input.as_bytes();
     let mut pos = skip_trivia(input, store_start + "store".len());
     if bytes.get(pos) != Some(&b'(') {
+        store.invalidate_all();
         let end = skip_unsupported_expression(input, store_start, b";\n");
         return (
             vec![PendingOp::Unsupported {
@@ -2143,6 +2149,7 @@ fn parse_store_call<'a>(
         );
     }
     let Some(close) = scan_balanced(input, pos) else {
+        store.invalidate_all();
         return (
             vec![PendingOp::Unsupported {
                 raw: &input[store_start..],
@@ -2155,6 +2162,7 @@ fn parse_store_call<'a>(
     let inner_end = close - 1;
     pos = skip_trivia(input, inner_start);
     let Some((key, key_end, _)) = parse_string_or_template(input, pos, store) else {
+        store.invalidate_all();
         return (
             vec![PendingOp::Unsupported {
                 raw: &input[store_start..close],
@@ -2165,6 +2173,7 @@ fn parse_store_call<'a>(
     };
     pos = skip_trivia(input, key_end);
     if bytes.get(pos) != Some(&b',') {
+        store.redefine(&key, None, None);
         return (
             vec![PendingOp::Unsupported {
                 raw: &input[store_start..close],
@@ -3052,6 +3061,23 @@ fn unsupported_statement_end(input: &str, start: usize) -> (usize, usize) {
                 stack.pop();
                 if stack.is_empty() && byte == b'}' {
                     saw_top_level_block_close = true;
+                    let next = skip_trivia(input, pos + 1);
+                    if next < bytes.len() && starts_recognizable_statement(input, next) {
+                        let keyword = leading_keyword(input[start..].trim_start(), 0);
+                        if matches!(
+                            keyword,
+                            "if" | "for"
+                                | "while"
+                                | "do"
+                                | "switch"
+                                | "try"
+                                | "with"
+                                | "function"
+                                | "class"
+                        ) {
+                            return (pos + 1, next);
+                        }
+                    }
                 }
             }
             b';' if stack.is_empty() => {

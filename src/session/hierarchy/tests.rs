@@ -1998,6 +1998,30 @@ await eval(load('x'))('echo two');"#;
     assert_eq!(operations.len(), 2);
     assert!(operations[1].unsupported().is_some());
 
+    let input = r#"store('x', 'async (cmd) => tools.exec_command({cmd})');
+await eval(load('x'))('echo before');
+store(dynamicKey, 'plain string');
+await eval(load('x'))('echo after dynamic key');"#;
+    let session = exec_session(input, json!([]));
+    assert_eq!(executed_commands(&session), ["echo before"]);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 3);
+    assert!(operations[1].unsupported().is_some());
+    assert!(operations[2].unsupported().is_some());
+
+    let input = r#"store('x', 'async (cmd) => tools.exec_command({cmd})');
+store('x');
+await eval(load('x'))('echo after malformed store');"#;
+    let session = exec_session(input, json!([]));
+    assert!(executed_commands(&session).is_empty());
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[1].unsupported().is_some());
+
     let input = r#"store('note', 'exec_command is documented here');
 await eval(load('note'))('echo hi');"#;
     let session = exec_session(input, json!([]));
@@ -2254,6 +2278,26 @@ text(await tools.exec_command({cmd:"after"}));"#;
     assert!(operations
         .iter()
         .all(|operation| operation.command().is_none()));
+
+    let input = r#"if (flag) { doWork(); } text(await tools.exec_command({cmd:"same line"}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "same-line",
+        "wall_time_seconds": 0.1,
+        "exit_code": 0,
+        "output": "ok"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    let command = operations[1].command().expect("same-line command");
+    assert_eq!(command.parsed_script(), Some("same line"));
+    assert_eq!(
+        command.result().and_then(|result| result.exit_code()),
+        Some(0)
+    );
 }
 
 #[test]
