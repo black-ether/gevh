@@ -17,7 +17,8 @@ mod tests;
 pub use access::*;
 pub(crate) use group::{owns_input, wall_projection, ActionGroup, InferenceGroup, WallProjection};
 pub use hierarchy::{
-    ExecutionResource, TurnMessage, TurnOutcome, TurnResource, TurnState, UsageSummary,
+    ExecutionResource, FinalAnswer, RoundChild, TurnCounts, TurnMessage, TurnOutcome, TurnResource,
+    TurnState, UsageSummary,
 };
 pub use markdown::*;
 #[allow(unused_imports)]
@@ -28,9 +29,9 @@ pub(crate) use markdown::{
 pub use model::*;
 pub use operations::{
     ApprovalOperation, ApprovalState, CommandOperation, ExecutionOperation, ExecutionWrapper,
-    GenericOperation, OperationArguments, OperationDetail, OperationKind, OperationResult,
-    PollKind, PollOperation, Question, QuestionOperation, QuestionOption, QuestionState,
-    SleepOperation, UnsupportedOperation, WriteOperation,
+    GenericOperation, OperationArguments, OperationDetail, OperationIdentity, OperationKind,
+    OperationResult, PollKind, PollOperation, Question, QuestionOperation, QuestionOption,
+    QuestionState, SleepOperation, UnsupportedOperation, WriteOperation,
 };
 use serde_json::Value;
 use std::{

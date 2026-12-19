@@ -1,7 +1,8 @@
 use super::super::playback::Playback;
 use super::*;
 use crate::session::{
-    import, ApprovalState, Ingestor, OperationArguments, OperationKind, QuestionState, Session,
+    import, ApprovalState, Ingestor, OperationArguments, OperationIdentity, OperationKind,
+    QuestionState, Session,
 };
 use serde_json::json;
 use std::path::Path;
@@ -706,10 +707,21 @@ fn multiple_commands_within_one_invocation_remain_subordinate() {
         .filter(|activity| activity.kind() == &Kind::Command)
         .find(|activity| activity.id() != commands[0].0.id() && activity.id() != commands[1].0.id())
         .unwrap();
-    assert!(access
+    assert!(!access
         .unassociated_activities()
         .any(|activity| activity.id() == unlinked.id()));
+    assert!(access
+        .turn("t1")
+        .unwrap()
+        .activities()
+        .any(|activity| activity.id() == unlinked.id()));
+    assert!(unlinked.owner_round_id().is_none());
+    assert!(unlinked.owner_turn_id() == Some("t1"));
     assert!(access.ambiguous_activities().next().is_none());
+    let turn = access.turn("t1").unwrap();
+    assert_eq!(turn.round_count(), 1);
+    assert_eq!(turn.execution_count(), 1);
+    assert_eq!(turn.command_count(), 2);
 }
 
 #[test]
@@ -852,8 +864,18 @@ fn consumed_tool_results_missing_responses_and_ambiguous_ownership() {
         .find(|execution| execution.kind() == &Kind::Retrieval)
         .expect("unresolved retrieval remains an execution");
     assert!(retrieval.round_id().is_none());
-    assert!(broken_access
+    assert!(!broken_access
         .unassociated_activities()
+        .any(|activity| activity.id() == retrieval.id()));
+    let broken_retrieval = broken_access
+        .activity(retrieval.id())
+        .expect("retrieval activity");
+    assert_eq!(broken_retrieval.owner_turn_id(), Some("1"));
+    assert!(broken_retrieval.owner_round_id().is_none());
+    assert!(broken_access
+        .turn("1")
+        .unwrap()
+        .activities()
         .any(|activity| activity.id() == retrieval.id()));
     assert_eq!(retrieval.evidence(), Evidence::Unavailable);
 
@@ -880,7 +902,7 @@ fn consumed_tool_results_missing_responses_and_ambiguous_ownership() {
     model.round.as_mut().unwrap().inputs.push(occurrence);
     let ambiguous_access = ambiguous.access();
     assert_eq!(ambiguous_access.ambiguous_activities().count(), 2);
-    assert_eq!(ambiguous_access.unassociated_activities().count(), 3);
+    assert_eq!(ambiguous_access.unassociated_activities().count(), 0);
     assert_eq!(
         ambiguous_access
             .rounds()
@@ -1826,6 +1848,8 @@ fn operations_match_native_commands_using_compatible_evidence() {
     assert!(ran.approval().is_none());
     assert_eq!(ran.status(), Status::Completed);
     assert_eq!(ran.native_exit_code(), Some(0));
+    assert_eq!(ran.yielded_session_id(), None);
+    assert!(!ran.yielded());
 }
 
 #[test]
@@ -2445,6 +2469,1119 @@ await eval(load('x'))('echo two');"#,
 }
 
 #[test]
+fn process_lifecycles_handle_reused_ids_successive_polls_and_native_evidence() {
+    let rows = vec![
+        user(1, "two lifecycles"),
+        custom_call_row(
+            2,
+            "call-1",
+            "text(await tools.exec_command({cmd:\"first lifetime\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            3,
+            "call-1",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "c1",
+                "wall_time_seconds": 0.1,
+                "session_id": 42,
+                "output": "one"
+            }))]),
+        ),
+        custom_call_row(
+            4,
+            "poll-1",
+            "text(await tools.write_stdin({session_id:42,chars:\"\"}));",
+        ),
+        custom_output_row(
+            5,
+            "poll-1",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p1",
+                "wall_time_seconds": 0.1,
+                "exit_code": 1,
+                "output": "failed one"
+            }))]),
+        ),
+        owned_command_row(
+            6,
+            "native-1",
+            "first lifetime",
+            "C:/repo",
+            Some(42),
+            "call-1",
+            2050,
+            2150,
+            "failed",
+            1,
+            "failed one",
+        ),
+        custom_call_row(
+            7,
+            "call-2",
+            "text(await tools.exec_command({cmd:\"second lifetime\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            8,
+            "call-2",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "c2",
+                "wall_time_seconds": 0.1,
+                "session_id": 42,
+                "output": "two"
+            }))]),
+        ),
+        custom_call_row(
+            9,
+            "poll-2",
+            "text(await tools.write_stdin({session_id:42,chars:\"\"}));",
+        ),
+        custom_output_row(
+            10,
+            "poll-2",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p2",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "done two"
+            }))]),
+        ),
+        owned_command_row(
+            11,
+            "native-2",
+            "second lifetime",
+            "C:/repo",
+            Some(42),
+            "call-2",
+            4050,
+            4150,
+            "completed",
+            0,
+            "done two",
+        ),
+    ];
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in &rows[..8] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let second_running = reader.snapshot();
+    let access = second_running.access();
+    let second = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-2"))
+        .expect("second lifecycle");
+    let second_command = second
+        .operations()
+        .next()
+        .and_then(|operation| operation.command().cloned())
+        .expect("second yielded command");
+    assert_eq!(second_command.yielded_session_id(), Some(42));
+    assert_eq!(second_command.status(), Status::Running);
+    assert_eq!(second_command.exit_code(), None);
+    assert_eq!(second.status(), Status::Running);
+
+    for row in &rows[8..10] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let second_polled = reader.snapshot();
+    let access = second_polled.access();
+    let first = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-1"))
+        .unwrap();
+    let second = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-2"))
+        .unwrap();
+    let second_command = second
+        .operations()
+        .next()
+        .and_then(|operation| operation.command().cloned())
+        .unwrap();
+    assert_eq!(second_command.status(), Status::Completed);
+    assert_eq!(second_command.exit_code(), Some(0));
+    let second_poll_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-2"))
+        .unwrap();
+    let second_poll = second_poll_execution
+        .operations()
+        .find_map(|operation| operation.poll().cloned())
+        .unwrap();
+    assert_eq!(
+        second_poll
+            .referenced_execution()
+            .map(|activity| activity.id().to_owned()),
+        Some(second.id().to_owned())
+    );
+    assert!(second_poll.referenced_command().is_none());
+    let first_poll_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-1"))
+        .unwrap();
+    let first_poll = first_poll_execution
+        .operations()
+        .find_map(|operation| operation.poll().cloned())
+        .unwrap();
+    assert_eq!(
+        first_poll
+            .referenced_command()
+            .map(|activity| activity.id().to_owned()),
+        first
+            .commands()
+            .next()
+            .map(|command| command.id().to_owned())
+    );
+    assert_eq!(
+        first_poll
+            .referenced_execution()
+            .map(|activity| activity.id().to_owned()),
+        Some(first.id().to_owned())
+    );
+
+    reader.push(format!("{}\n", rows[10]).as_bytes());
+    let finished = reader.finish();
+    let access = finished.access();
+    let first = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-1"))
+        .unwrap();
+    let second = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-2"))
+        .unwrap();
+    let first_command = first
+        .operations()
+        .next()
+        .and_then(|operation| operation.command().cloned())
+        .unwrap();
+    let second_command = second
+        .operations()
+        .next()
+        .and_then(|operation| operation.command().cloned())
+        .unwrap();
+    assert_eq!(first_command.native_id(), Some("native-1"));
+    assert_eq!(first_command.exit_code(), Some(1));
+    assert_eq!(first_command.status(), Status::Failed);
+    assert_eq!(second_command.native_id(), Some("native-2"));
+    assert_eq!(second_command.exit_code(), Some(0));
+    assert_eq!(second_command.status(), Status::Completed);
+    assert_eq!(
+        first_command.duration(),
+        Some((Duration::from_millis(100), DurationSource::Recorded))
+    );
+    assert_eq!(
+        second_command.duration(),
+        Some((Duration::from_millis(100), DurationSource::Recorded))
+    );
+    let second_poll_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-2"))
+        .unwrap();
+    let second_poll = second_poll_execution
+        .operations()
+        .find_map(|operation| operation.poll().cloned())
+        .unwrap();
+    assert_eq!(
+        second_poll
+            .referenced_command()
+            .map(|activity| activity.id().to_owned()),
+        second
+            .commands()
+            .next()
+            .map(|command| command.id().to_owned())
+    );
+}
+
+#[test]
+fn duplicate_late_and_ambiguous_polls_preserve_completed_and_unresolved_state() {
+    let rows = vec![
+        user(1, "duplicate polls"),
+        custom_call_row(
+            2,
+            "call-dup",
+            "text(await tools.exec_command({cmd:\"dup task\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            3,
+            "call-dup",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "c",
+                "wall_time_seconds": 0.1,
+                "session_id": 42,
+                "output": "partial"
+            }))]),
+        ),
+        custom_call_row(
+            4,
+            "poll-first",
+            "text(await tools.write_stdin({session_id:42,chars:\"\"}));",
+        ),
+        custom_output_row(
+            5,
+            "poll-first",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p1",
+                "wall_time_seconds": 0.1,
+                "exit_code": 1,
+                "output": "failed"
+            }))]),
+        ),
+        custom_call_row(
+            6,
+            "poll-duplicate",
+            "text(await tools.write_stdin({session_id:42,chars:\"\"}));",
+        ),
+        custom_output_row(
+            7,
+            "poll-duplicate",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p2",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "rewritten"
+            }))]),
+        ),
+        custom_call_row(
+            8,
+            "poll-unknown",
+            "text(await tools.write_stdin({session_id:77,chars:\"\"}));",
+        ),
+        custom_output_row(
+            9,
+            "poll-unknown",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p3",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "nothing"
+            }))]),
+        ),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let original = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-dup"))
+        .unwrap();
+    let command = original
+        .operations()
+        .next()
+        .and_then(|operation| operation.command().cloned())
+        .unwrap();
+    assert_eq!(command.status(), Status::Failed);
+    assert_eq!(command.exit_code(), Some(1));
+    let duplicate = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-duplicate"))
+        .unwrap();
+    let duplicate_poll = duplicate
+        .operations()
+        .next()
+        .and_then(|operation| operation.poll().cloned())
+        .unwrap();
+    assert_eq!(
+        duplicate_poll
+            .referenced_execution()
+            .map(|activity| activity.id().to_owned()),
+        Some(original.id().to_owned())
+    );
+    let unknown = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-unknown"))
+        .unwrap();
+    let unknown_poll = unknown
+        .operations()
+        .next()
+        .and_then(|operation| operation.poll().cloned())
+        .unwrap();
+    assert!(unknown_poll.referenced_execution().is_none());
+    assert!(unknown_poll.referenced_command().is_none());
+    assert!(!unknown_poll.reference_ambiguous());
+    assert_eq!(unknown_poll.referenced_process_id().as_deref(), Some("77"));
+
+    let ambiguous_rows = vec![
+        user(1, "ambiguous poll"),
+        custom_call_row(
+            2,
+            "call-a",
+            "text(await tools.exec_command({cmd:\"alpha\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            3,
+            "call-a",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "ca",
+                "wall_time_seconds": 0.1,
+                "session_id": 99,
+                "output": "a"
+            }))]),
+        ),
+        custom_call_row(
+            4,
+            "call-b",
+            "text(await tools.exec_command({cmd:\"beta\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            5,
+            "call-b",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "cb",
+                "wall_time_seconds": 0.1,
+                "session_id": 99,
+                "output": "b"
+            }))]),
+        ),
+        custom_call_row(
+            6,
+            "poll-ambiguous",
+            "text(await tools.write_stdin({session_id:99,chars:\"\"}));",
+        ),
+        custom_output_row(
+            7,
+            "poll-ambiguous",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "pa",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "guess"
+            }))]),
+        ),
+    ];
+    let session = codex_rows(&ambiguous_rows);
+    let access = session.access();
+    let poll_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-ambiguous"))
+        .unwrap();
+    let poll = poll_execution
+        .operations()
+        .next()
+        .and_then(|operation| operation.poll().cloned())
+        .unwrap();
+    assert!(poll.reference_ambiguous());
+    assert!(poll.referenced_execution().is_none());
+    assert!(poll.referenced_command().is_none());
+    for call in ["call-a", "call-b"] {
+        let execution = access
+            .executions()
+            .find(|execution| execution.call_id().as_deref() == Some(call))
+            .unwrap();
+        let command = execution
+            .operations()
+            .next()
+            .and_then(|operation| operation.command().cloned())
+            .unwrap();
+        assert_eq!(command.status(), Status::Running);
+        assert_eq!(command.exit_code(), None);
+    }
+}
+
+#[test]
+fn wait_cell_poll_references_the_originating_command_and_execution() {
+    let rows = [
+        user(1, "cell task"),
+        custom_call_row(
+            2,
+            "cell-call",
+            "text(await tools.exec_command({cmd:\"cell lifetime\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            3,
+            "cell-call",
+            json!("Script running with cell ID g1:2\nWall time 0.0 seconds\nOutput:\n"),
+        ),
+        function_call_row(4, "cell-wait", "wait", json!({"cell_id":"g1:2"})),
+        function_output_row(
+            5,
+            "cell-wait",
+            json!(json!({
+                "chunk_id": "w",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "cell done"
+            })
+            .to_string()),
+        ),
+        owned_command_row(
+            6,
+            "native-cell",
+            "cell lifetime",
+            "C:/repo",
+            Some(42),
+            "cell-call",
+            2050,
+            2250,
+            "completed",
+            0,
+            "cell done",
+        ),
+    ];
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in &rows[..3] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let running = reader.snapshot();
+    let access = running.access();
+    let execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("cell-call"))
+        .expect("cell execution");
+    let command = execution
+        .operations()
+        .next()
+        .and_then(|operation| operation.command().cloned())
+        .unwrap();
+    assert_eq!(command.status(), Status::Running);
+    assert_eq!(command.yielded_session_id(), None);
+
+    for row in &rows[3..5] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let waited = reader.snapshot();
+    let access = waited.access();
+    let execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("cell-call"))
+        .unwrap();
+    let command = execution
+        .operations()
+        .next()
+        .and_then(|operation| operation.command().cloned())
+        .unwrap();
+    assert_eq!(command.status(), Status::Completed);
+    assert_eq!(command.exit_code(), Some(0));
+    let wait_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("cell-wait"))
+        .unwrap();
+    let poll = wait_execution
+        .operations()
+        .next()
+        .and_then(|operation| operation.poll().cloned())
+        .unwrap();
+    assert_eq!(poll.cell_id(), Some("g1:2"));
+    assert_eq!(
+        poll.referenced_execution()
+            .map(|activity| activity.id().to_owned()),
+        Some(execution.id().to_owned())
+    );
+    assert!(poll.referenced_command().is_none());
+
+    reader.push(format!("{}\n", rows[5]).as_bytes());
+    let finished = reader.finish();
+    let access = finished.access();
+    let wait_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("cell-wait"))
+        .unwrap();
+    let poll = wait_execution
+        .operations()
+        .next()
+        .and_then(|operation| operation.poll().cloned())
+        .unwrap();
+    assert_eq!(
+        poll.referenced_command()
+            .map(|activity| activity.id().to_owned()),
+        access
+            .executions()
+            .find(|execution| execution.call_id().as_deref() == Some("cell-call"))
+            .unwrap()
+            .commands()
+            .next()
+            .map(|command| command.id().to_owned())
+    );
+    assert_eq!(poll.referenced_process_id().as_deref(), Some("42"));
+}
+
+#[test]
+fn turn_and_round_expose_standalone_activities_children_counts_and_final_answers() {
+    let rows = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}),
+        user(1, "request"),
+        assistant(2, 1, "r1", "first answer"),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-a","item":{"type":"FileChange","status":"completed","id":"file-1"}}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-a","item":{"type":"Agent","agent_thread_id":"child-1"}}}),
+        json!({"type":"compacted","payload":{"previous_window_id":"old","window_id":"new","replacement_history":[]}}),
+        user(3, "unsampled steer"),
+        json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-a"}}),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let turn = access.turn("turn-a").unwrap();
+    assert_eq!(turn.state(), TurnState::Interrupted);
+    assert_eq!(turn.steering().count(), 1);
+    assert!(turn
+        .steering()
+        .next()
+        .unwrap()
+        .content()
+        .map(|value| value.to_string())
+        .unwrap_or_default()
+        .contains("unsampled steer"));
+    let kinds: Vec<Kind> = turn
+        .activities()
+        .map(|activity| activity.kind().clone())
+        .collect();
+    assert!(kinds.contains(&Kind::FileChange));
+    assert!(kinds.contains(&Kind::Child));
+    assert!(kinds.contains(&Kind::Compaction));
+    assert!(kinds.contains(&Kind::User));
+    assert!(access.unassociated_activities().next().is_none());
+    for activity in turn.activities() {
+        if matches!(
+            activity.kind(),
+            Kind::FileChange | Kind::Child | Kind::Compaction
+        ) {
+            assert_eq!(activity.owner_turn_id(), Some("turn-a"));
+            assert!(activity.owner_round_id().is_none());
+        }
+    }
+    let round = turn.rounds().next().unwrap();
+    assert!(round.standalone_activities().next().is_none());
+    let answer = round.final_answer().expect("round final answer");
+    assert_eq!(round.final_answers().count(), 1);
+    assert!(answer.activity().is_some());
+    assert!(answer
+        .content()
+        .map(|value| value.to_string())
+        .unwrap_or_default()
+        .contains("first answer"));
+    assert_eq!(turn.final_answer().unwrap().round_id(), round.id());
+    assert_eq!(
+        turn.counts(),
+        TurnCounts {
+            rounds: 1,
+            executions: 0,
+            commands: 0,
+        }
+    );
+    let children: Vec<_> = round.children().collect();
+    let lines: Vec<_> = children.iter().map(|child| child.line().unwrap()).collect();
+    assert!(lines.windows(2).all(|window| window[0] <= window[1]));
+    assert!(children
+        .iter()
+        .any(|child| matches!(child, RoundChild::Input(_))));
+    assert!(children
+        .iter()
+        .any(|child| matches!(child, RoundChild::Output(_))));
+
+    let mut synthesis = Session::default();
+    let observation = |line| Observation {
+        line,
+        ordinal: None,
+        event: "message".into(),
+        observed_at: None,
+        duration_ms: None,
+        native: Default::default(),
+    };
+    let model = synthesis.activity(
+        Kind::Model,
+        Some("turn-a".into()),
+        "round".into(),
+        observation(1),
+    );
+    let model_id = model.id.clone();
+    let linked = Activity {
+        id: "linked-file".into(),
+        turn: Some("turn-a".into()),
+        kind: Kind::FileChange,
+        records: vec![observation(2)],
+        message_completion: None,
+        links: vec![Link::Parent {
+            parent: model_id.clone(),
+            evidence: Evidence::Recorded,
+        }],
+        details: vec![],
+        gaps: vec![],
+        round: None,
+    };
+    let unlinked = Activity {
+        id: "turn-only-file".into(),
+        turn: Some("turn-a".into()),
+        kind: Kind::FileChange,
+        records: vec![observation(3)],
+        message_completion: None,
+        links: vec![],
+        details: vec![],
+        gaps: vec![],
+        round: None,
+    };
+    synthesis.activities.push(linked);
+    synthesis.activities.push(unlinked);
+    let access = synthesis.access();
+    let round = access.round(&model_id).unwrap();
+    let standalone: Vec<_> = round
+        .standalone_activities()
+        .map(|activity| activity.id().to_owned())
+        .collect();
+    assert_eq!(standalone, vec!["linked-file".to_owned()]);
+    let activity = access.activity("turn-only-file").unwrap();
+    assert_eq!(activity.owner_turn_id(), Some("turn-a"));
+    assert!(activity.owner_round_id().is_none());
+    assert!(access
+        .turn("turn-a")
+        .unwrap()
+        .activities()
+        .any(|activity| activity.id() == "turn-only-file"));
+}
+
+#[test]
+fn contradictory_cross_turn_links_are_ambiguous_and_never_definitive() {
+    let mut session = Session::default();
+    let observation = |line| Observation {
+        line,
+        ordinal: None,
+        event: "message".into(),
+        observed_at: None,
+        duration_ms: None,
+        native: Default::default(),
+    };
+    let model_a = session
+        .activity(
+            Kind::Model,
+            Some("turn-a".into()),
+            "round-a".into(),
+            observation(1),
+        )
+        .id
+        .clone();
+    let model_b = session
+        .activity(
+            Kind::Model,
+            Some("turn-b".into()),
+            "round-b".into(),
+            observation(2),
+        )
+        .id
+        .clone();
+    let bad_assistant = Activity {
+        id: "bad-assistant".into(),
+        turn: Some("turn-a".into()),
+        kind: Kind::Assistant,
+        records: vec![observation(3)],
+        message_completion: None,
+        links: vec![Link::Parent {
+            parent: model_b.clone(),
+            evidence: Evidence::Recorded,
+        }],
+        details: vec![],
+        gaps: vec![],
+        round: None,
+    };
+    let bad_tool = Activity {
+        id: "bad-tool".into(),
+        turn: Some("turn-a".into()),
+        kind: Kind::Tool,
+        records: vec![observation(4)],
+        message_completion: None,
+        links: vec![Link::Parent {
+            parent: model_b.clone(),
+            evidence: Evidence::Recorded,
+        }],
+        details: vec![],
+        gaps: vec![],
+        round: None,
+    };
+    let good_tool = Activity {
+        id: "good-tool".into(),
+        turn: Some("turn-b".into()),
+        kind: Kind::Tool,
+        records: vec![observation(5)],
+        message_completion: None,
+        links: vec![Link::Parent {
+            parent: model_b.clone(),
+            evidence: Evidence::Recorded,
+        }],
+        details: vec![],
+        gaps: vec![],
+        round: None,
+    };
+    let bad_command = Activity {
+        id: "bad-command".into(),
+        turn: Some("turn-a".into()),
+        kind: Kind::Command,
+        records: vec![observation(6)],
+        message_completion: None,
+        links: vec![Link::Parent {
+            parent: "good-tool".into(),
+            evidence: Evidence::Recorded,
+        }],
+        details: vec![],
+        gaps: vec![],
+        round: None,
+    };
+    session.activities.push(bad_assistant);
+    session.activities.push(bad_tool);
+    session.activities.push(good_tool);
+    session.activities.push(bad_command);
+    let access = session.access();
+    let ambiguous: BTreeSet<_> = access
+        .ambiguous_activities()
+        .map(|activity| activity.id().to_owned())
+        .collect();
+    assert!(ambiguous.contains("bad-assistant"));
+    assert!(ambiguous.contains("bad-tool"));
+    assert!(ambiguous.contains("bad-command"));
+    let unassociated: BTreeSet<_> = access
+        .unassociated_activities()
+        .map(|activity| activity.id().to_owned())
+        .collect();
+    assert!(!unassociated.contains("bad-assistant"));
+    assert!(!unassociated.contains("bad-tool"));
+    assert!(!unassociated.contains("bad-command"));
+    let turn_a: BTreeSet<_> = access
+        .turn("turn-a")
+        .unwrap()
+        .activities()
+        .map(|activity| activity.id().to_owned())
+        .collect();
+    assert!(!turn_a.contains("bad-assistant"));
+    assert!(!turn_a.contains("bad-tool"));
+    assert!(!turn_a.contains("bad-command"));
+    let turn_b: BTreeSet<_> = access
+        .turn("turn-b")
+        .unwrap()
+        .activities()
+        .map(|activity| activity.id().to_owned())
+        .collect();
+    assert!(turn_b.contains("good-tool"));
+    assert!(!turn_b.contains("bad-tool"));
+    assert!(!turn_b.contains("bad-assistant"));
+    let round_b = access.round(&model_b).unwrap();
+    let executions: Vec<_> = round_b
+        .executions()
+        .map(|execution| execution.id().to_owned())
+        .collect();
+    assert_eq!(executions, vec!["good-tool".to_owned()]);
+    assert!(round_b
+        .output_activities()
+        .all(|activity| activity.id() != "bad-assistant"));
+    assert!(round_b
+        .standalone_activities()
+        .all(|activity| activity.id() != "bad-command"));
+    for id in ["bad-assistant", "bad-tool", "bad-command"] {
+        let activity = access.activity(id).unwrap();
+        assert!(activity.owner_round_id().is_none());
+        assert!(activity.owner_turn_id().is_none());
+    }
+    let round_a = access.round(&model_a).unwrap();
+    assert!(round_a.executions().next().is_none());
+}
+
+#[test]
+fn cross_turn_initial_request_fallback_never_borrows_another_turns_user_input() {
+    let rows = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}),
+        user(1, "turn A request"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"function_call","turn_id":"turn-b","response_id":"rb","call_id":"call-b","name":"alpha","arguments":"{}"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"turn-b","response_id":"rb","usage":{"input_tokens":3,"output_tokens":1}}}),
+        json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-a"}}),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let turn_a = access.turn("turn-a").unwrap();
+    assert!(turn_a.initial_request().is_some());
+    let turn_b = access.turn("turn-b").unwrap();
+    assert!(
+        turn_b.initial_request().is_none(),
+        "turn B must not borrow turn A's user message"
+    );
+    let input_activities: Vec<_> = turn_b
+        .rounds()
+        .next()
+        .unwrap()
+        .input_activities()
+        .map(|activity| activity.id().to_owned())
+        .collect();
+    assert!(input_activities.is_empty());
+}
+
+#[test]
+fn late_context_and_contradictory_turn_status_do_not_reopen_completed_turns() {
+    let late = codex_rows(&[
+        json!({"type":"event_msg","timestamp":"2026-01-01T00:00:00.000Z","payload":{"type":"task_started","turn_id":"turn-a"}}),
+        user(1, "done"),
+        assistant(2, 1, "r1", "answer"),
+        json!({"type":"event_msg","timestamp":"2026-01-01T00:00:04.000Z","payload":{"type":"task_complete","turn_id":"turn-a","duration_ms":500}}),
+        json!({"type":"turn_context","timestamp":"2026-01-01T00:00:10.000Z","payload":{"turn_id":"turn-a"}}),
+    ]);
+    let access = late.access();
+    let turn = access.turn("turn-a").unwrap();
+    assert_eq!(turn.state(), TurnState::Completed);
+    assert_eq!(turn.completed_at_ms(), Some(1_767_225_604_000));
+    assert_eq!(
+        turn.duration(),
+        Some((Duration::from_millis(500), DurationSource::Recorded))
+    );
+
+    let contradictory = codex_rows(&[
+        json!({"type":"event_msg","timestamp":"2026-01-01T00:00:00.000Z","payload":{"type":"task_started","turn_id":"turn-r"}}),
+        user(1, "contradiction"),
+        assistant(2, 1, "r2", "answer"),
+        json!({"type":"event_msg","timestamp":"2026-01-01T00:00:04.000Z","payload":{"type":"task_complete","turn_id":"turn-r","status":"running"}}),
+    ]);
+    let access = contradictory.access();
+    let turn = access.turn("turn-r").unwrap();
+    assert_eq!(turn.state(), TurnState::Completed);
+    assert!(!turn.is_open());
+    assert!(turn.completed_at_ms().is_some());
+
+    let conflicting = codex_rows(&[
+        json!({"type":"event_msg","timestamp":"2026-01-01T00:00:00.000Z","payload":{"type":"task_started","turn_id":"turn-x"}}),
+        user(1, "conflict"),
+        assistant(2, 1, "rx", "answer"),
+        json!({"type":"event_msg","timestamp":"2026-01-01T00:00:04.000Z","payload":{"type":"task_complete","turn_id":"turn-x"}}),
+        json!({"type":"event_msg","timestamp":"2026-01-01T00:00:05.000Z","payload":{"type":"turn_aborted","turn_id":"turn-x"}}),
+    ]);
+    let access = conflicting.access();
+    assert_eq!(
+        access.turn("turn-x").unwrap().state(),
+        TurnState::Interrupted
+    );
+}
+
+#[test]
+fn execution_status_distinguishes_unreached_commands_and_aggregates_all_operations() {
+    let unreached = exec_session(
+        r#"text(await tools.exec_command({cmd:"reached"})); text(await tools.exec_command({cmd:"unreached"}));"#,
+        exec_output(vec![chunk_text(json!({
+            "chunk_id": "one",
+            "wall_time_seconds": 0.1,
+            "exit_code": 0,
+            "output": "ok"
+        }))]),
+    );
+    let access = unreached.access();
+    let execution = access.executions().next().unwrap();
+    let operations: Vec<_> = execution.operations().collect();
+    let first = operations[0].command().unwrap();
+    let second = operations[1].command().unwrap();
+    assert!(first.has_execution_evidence());
+    assert!(!first.is_parsed_only());
+    assert!(!second.has_execution_evidence());
+    assert!(second.is_parsed_only());
+    assert_eq!(second.status(), Status::Unknown);
+    assert_ne!(second.status(), Status::Running);
+    assert!(!operations[1].has_execution_evidence());
+    assert!(operations[1].is_parsed_only());
+
+    let mixed_sleep = exec_session(
+        r#"text(await tools.sleep({duration_ms:10})); text(await tools.sleep({duration_ms:10}));"#,
+        exec_output(vec![
+            input_text("Wall time: 0.010 seconds\nSleep completed."),
+            input_text("Wall time: 0.010 seconds\nSleep failed."),
+        ]),
+    );
+    let access = mixed_sleep.access();
+    let execution = access.executions().next().unwrap();
+    assert_eq!(execution.status(), Status::Failed);
+
+    let mixed_command_poll = exec_session(
+        r#"text(await tools.exec_command({cmd:"cmd"})); text(await tools.write_stdin({session_id:5,chars:""}));"#,
+        exec_output(vec![
+            chunk_text(json!({
+                "chunk_id": "cmd",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "ok"
+            })),
+            chunk_text(json!({
+                "chunk_id": "poll",
+                "wall_time_seconds": 0.1,
+                "exit_code": 2,
+                "output": "failed poll"
+            })),
+        ]),
+    );
+    let access = mixed_command_poll.access();
+    let execution = access.executions().next().unwrap();
+    assert_eq!(execution.status(), Status::Failed);
+}
+
+#[test]
+fn operations_expose_evidence_based_identity_and_source_lines() {
+    let rows = vec![
+        user(1, "identity"),
+        custom_call_row(
+            2,
+            "call-id",
+            "text(await tools.exec_command({cmd:\"echo identity\"}));",
+        ),
+        custom_output_row(
+            3,
+            "call-id",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "id",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "ok"
+            }))]),
+        ),
+        owned_command_row(
+            4,
+            "native-id",
+            "echo identity",
+            "C:/repo",
+            None,
+            "call-id",
+            2050,
+            2150,
+            "completed",
+            0,
+            "ok",
+        ),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-id"))
+        .unwrap();
+    let operation = execution.operations().next().unwrap();
+    assert_eq!(operation.source_line(), Some(2));
+    assert_eq!(operation.invocation_id(), execution.id());
+    let native_id = operation.native_activity_id().expect("native identity");
+    assert_eq!(
+        operation.identity(),
+        OperationIdentity::NativeActivity {
+            activity_id: native_id
+        }
+    );
+    assert!(operation.has_execution_evidence());
+
+    let parsed = exec_session(
+        r#"text(await tools.exec_command({cmd:"echo parsed"}));"#,
+        json!([]),
+    );
+    let access = parsed.access();
+    let execution = access.executions().next().unwrap();
+    let operation = execution.operations().next().unwrap();
+    assert_eq!(operation.source_line(), Some(2));
+    assert!(operation.native_activity_id().is_none());
+    assert_eq!(
+        operation.identity(),
+        OperationIdentity::InvocationOperation {
+            invocation_id: execution.id(),
+            index: 0
+        }
+    );
+    assert!(operation.native_activity_id().is_none());
+}
+
+#[test]
+fn lifecycle_and_hierarchy_changes_match_incremental_and_backward_prefixes() {
+    let rows = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "combined lifecycle"),
+        custom_call_row(
+            2,
+            "call-a",
+            "text(await tools.exec_command({cmd:\"first\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            3,
+            "call-a",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "a",
+                "wall_time_seconds": 0.1,
+                "session_id": 42,
+                "output": "one"
+            }))]),
+        ),
+        custom_call_row(
+            4,
+            "poll-a",
+            "text(await tools.write_stdin({session_id:42,chars:\"\"}));",
+        ),
+        custom_output_row(
+            5,
+            "poll-a",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "pa",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "done"
+            }))]),
+        ),
+        custom_call_row(
+            6,
+            "call-b",
+            "text(await tools.exec_command({cmd:\"second\",yield_time_ms:1000}));",
+        ),
+        custom_output_row(
+            7,
+            "call-b",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "b",
+                "wall_time_seconds": 0.1,
+                "session_id": 42,
+                "output": "two"
+            }))]),
+        ),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"FileChange","status":"completed","id":"file"}}}),
+        assistant(8, 7, "r1", "final"),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+    ];
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut row)| {
+            row["timestamp"] = json!(format!("2026-01-01T00:00:{index:02}.000Z"));
+            row
+        })
+        .collect();
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    let dir = crate::temp::TestDir::new("lifecycle-hierarchy-equivalence");
+    let path = dir.join("rollout-lifecycle.jsonl");
+    std::fs::write(&path, &text).unwrap();
+
+    let offline = import("codex", &path).unwrap();
+    let offline_fingerprint = fingerprint(&offline);
+    let mut incremental = Ingestor::new("codex", &path).unwrap();
+    for chunk in text.as_bytes().chunks(53) {
+        incremental.push(chunk);
+    }
+    let live = incremental.finish();
+    assert_eq!(fingerprint(&live), offline_fingerprint);
+
+    let (mut playback, finished) = Playback::load("codex", &path).unwrap();
+    let mut finalized = Some(finished);
+    let lines: Vec<&[u8]> = text
+        .as_bytes()
+        .split_inclusive(|byte| *byte == b'\n')
+        .collect();
+    let total = lines.len();
+    let positions: Vec<Option<Duration>> = (1..=total)
+        .map(|line| playback.position(line).map(|(at, _)| at))
+        .collect();
+    for line in [total, total / 2, 1, total * 2 / 3, total] {
+        let at = positions[line - 1].unwrap_or(Duration::ZERO);
+        playback.seek(at, &mut finalized);
+        let due = positions
+            .iter()
+            .filter(|position| position.is_some_and(|position| position <= at))
+            .count();
+        let mut prefix = Ingestor::new("codex", &path).unwrap();
+        let mut start = 0usize;
+        for row in playback_positions(text.as_bytes(), due) {
+            prefix.push(&text.as_bytes()[start..row]);
+            start = row;
+        }
+        let expected = if due == total {
+            prefix.finish()
+        } else {
+            prefix.snapshot().clone()
+        };
+        let actual = playback.open().or(finalized.as_ref()).unwrap();
+        assert_eq!(
+            fingerprint(actual),
+            fingerprint(&expected),
+            "seek line {line}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires GEVH_REFERENCE pointing at the private rollout"]
 fn private_reference_hierarchy_coverage() {
     let path = std::path::PathBuf::from(std::env::var_os("GEVH_REFERENCE").unwrap());
@@ -2536,6 +3673,25 @@ fn private_reference_hierarchy_coverage() {
     let mut sleep_operations = 0usize;
     let mut failed_commands = 0usize;
     let mut unsupported_operations = 0usize;
+    let mut final_answers = 0usize;
+    let mut yielded_session_evidence = 0usize;
+    let mut referenced_poll_executions = 0usize;
+    for turn in &turns {
+        assert!(turn.final_answer().is_some(), "turn final answer");
+        assert_eq!(turn.counts().rounds, turn.rounds().count());
+        assert_eq!(turn.counts().executions, turn.executions().count());
+        assert_eq!(
+            turn.counts().commands,
+            turn.executions()
+                .map(|execution| execution.command_count())
+                .sum::<usize>()
+        );
+        final_answers += turn.final_answers().count();
+    }
+    for round in &rounds {
+        let lines: Vec<usize> = round.children().filter_map(|child| child.line()).collect();
+        assert!(lines.windows(2).all(|window| window[0] <= window[1]));
+    }
     for execution in &executions {
         let operations: Vec<_> = execution.operations().collect();
         let commands: Vec<_> = operations
@@ -2557,12 +3713,17 @@ fn private_reference_hierarchy_coverage() {
         for poll in &polls {
             assert!(poll.session_id().is_some());
             assert!(poll.referenced_process_id().is_some());
+            assert!(poll.referenced_execution().is_some());
+            assert!(!poll.reference_ambiguous());
+            referenced_poll_executions += 1;
         }
         for command in &commands {
             assert!(command.native().is_some());
             assert!(command.script().is_some());
             if command.yielded() {
                 yielded_commands += 1;
+                assert!(command.yielded_session_id().is_some());
+                yielded_session_evidence += 1;
                 assert_eq!(
                     command.session_id(),
                     command.process_id().and_then(|pid| pid.parse().ok())
@@ -2571,6 +3732,8 @@ fn private_reference_hierarchy_coverage() {
                     command.status(),
                     Status::Completed | Status::Failed
                 ));
+            } else {
+                assert_eq!(command.yielded_session_id(), None);
             }
             if command.status() == Status::Failed {
                 failed_commands += 1;
@@ -2629,4 +3792,7 @@ fn private_reference_hierarchy_coverage() {
     assert_eq!(sleep_operations, 1);
     assert_eq!(failed_commands, 1);
     assert_eq!(unsupported_operations, 0);
+    assert_eq!(final_answers, 4);
+    assert_eq!(yielded_session_evidence, 5);
+    assert_eq!(referenced_poll_executions, 5);
 }

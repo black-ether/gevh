@@ -214,6 +214,7 @@ fn round_link<'a>(session: &'a Session, activity: &'a Activity) -> RoundLink<'a>
     let mut parents: BTreeSet<&str> = BTreeSet::new();
     let mut resolved = None;
     let mut evidence = Evidence::Unavailable;
+    let mut contradiction = false;
     for link in &activity.links {
         let (parent, link_evidence) = match link {
             Link::Parent { parent, evidence } => (parent.as_str(), *evidence),
@@ -224,13 +225,17 @@ fn round_link<'a>(session: &'a Session, activity: &'a Activity) -> RoundLink<'a>
             continue;
         }
         if let Some(candidate) = session.resolve(parent) {
-            if candidate.round.is_some() && resolved.is_none() {
-                resolved = Some(candidate);
-                evidence = link_evidence;
+            if candidate.round.is_some() {
+                if group::turn_conflict(activity.turn.as_deref(), candidate.turn.as_deref()) {
+                    contradiction = true;
+                } else if resolved.is_none() {
+                    resolved = Some(candidate);
+                    evidence = link_evidence;
+                }
             }
         }
     }
-    if parents.len() > 1 {
+    if parents.len() > 1 || contradiction {
         RoundLink {
             round: None,
             evidence: Evidence::Unavailable,
@@ -259,14 +264,120 @@ fn command_parent<'a>(
     }
     match parents.as_slice() {
         [] => (None, Evidence::Unavailable, false),
-        [(parent, evidence)] => {
-            if session.resolve(parent).is_some_and(is_execution) {
-                (Some(*parent), *evidence, false)
-            } else {
-                (None, Evidence::Unavailable, false)
+        [(parent, evidence)] => match session.resolve(parent) {
+            Some(target) if is_execution(target) => {
+                if group::turn_conflict(activity.turn.as_deref(), target.turn.as_deref()) {
+                    (None, Evidence::Unavailable, true)
+                } else {
+                    (Some(*parent), *evidence, false)
+                }
+            }
+            Some(target)
+                if group::turn_conflict(activity.turn.as_deref(), target.turn.as_deref()) =>
+            {
+                (None, Evidence::Unavailable, true)
+            }
+            _ => (None, Evidence::Unavailable, false),
+        },
+        _ => (None, Evidence::Unavailable, true),
+    }
+}
+
+struct Association<'a> {
+    turn: Option<&'a str>,
+    round: Option<&'a Activity>,
+    ambiguous: bool,
+}
+
+fn link_turn_conflict(session: &Session, activity: &Activity) -> bool {
+    let turn = activity.turn.as_deref();
+    activity.links.iter().any(|link| match link {
+        Link::Parent { parent, .. } | Link::RequestedBy(parent) => session
+            .resolve(parent)
+            .is_some_and(|target| group::turn_conflict(turn, target.turn.as_deref())),
+        _ => false,
+    })
+}
+
+fn association<'a>(
+    session: &'a Session,
+    ownership: &group::ActivityOwnership,
+    activity: &'a Activity,
+) -> Association<'a> {
+    let mut ambiguous =
+        ownership.ambiguous.contains(&activity.id) || link_turn_conflict(session, activity);
+    let mut round_candidates: Vec<&'a Activity> = Vec::new();
+    if let Some(owner) = ownership.owners.get(&activity.id) {
+        if owner.model != activity.id {
+            if let Some(model) = session.resolve(&owner.model) {
+                if model.round.is_some() {
+                    if group::turn_conflict(activity.turn.as_deref(), model.turn.as_deref()) {
+                        ambiguous = true;
+                    } else {
+                        round_candidates.push(model);
+                    }
+                }
             }
         }
-        _ => (None, Evidence::Unavailable, true),
+    }
+    let link = round_link(session, activity);
+    if link.ambiguous {
+        ambiguous = true;
+    }
+    if let Some(round) = link.round {
+        if group::turn_conflict(activity.turn.as_deref(), round.turn.as_deref()) {
+            ambiguous = true;
+        } else {
+            round_candidates.push(round);
+        }
+    }
+    if activity.kind == Kind::Command {
+        let (parent, _, parent_ambiguous) = command_parent(session, activity);
+        if parent_ambiguous {
+            ambiguous = true;
+        }
+        if let Some(parent) = parent {
+            if let Some(execution) = session.resolve(parent) {
+                let execution_link = round_link(session, execution);
+                if execution_link.ambiguous {
+                    ambiguous = true;
+                }
+                if let Some(round) = execution_link.round {
+                    if group::turn_conflict(activity.turn.as_deref(), round.turn.as_deref()) {
+                        ambiguous = true;
+                    } else {
+                        round_candidates.push(round);
+                    }
+                }
+            }
+        }
+    }
+    let mut round: Option<&'a Activity> = None;
+    for candidate in round_candidates {
+        match round {
+            None => round = Some(candidate),
+            Some(existing) if existing.id != candidate.id => ambiguous = true,
+            _ => (),
+        }
+    }
+    let explicit_turn = activity.turn.as_deref();
+    if let (Some(turn), Some(round)) = (explicit_turn, round) {
+        if group::turn_conflict(Some(turn), round.turn.as_deref()) {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        return Association {
+            turn: None,
+            round: None,
+            ambiguous: true,
+        };
+    }
+    let turn = explicit_turn.or_else(|| round.and_then(|model| model.turn.as_deref()));
+    Association {
+        turn,
+        round,
+        ambiguous: false,
     }
 }
 
@@ -330,6 +441,72 @@ fn turn_ids(session: &Session) -> Vec<(&str, Option<usize>)> {
             .then_with(|| a_id.cmp(b_id))
     });
     rows
+}
+
+/// Aggregate child counts for one turn. Commands are the native commands
+/// associated with the turn's executions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TurnCounts {
+    pub rounds: usize,
+    pub executions: usize,
+    pub commands: usize,
+}
+
+/// One explicit final-answer message produced by a round.
+#[derive(Clone, Copy)]
+pub struct FinalAnswer<'a> {
+    session: &'a Session,
+    model: &'a Activity,
+    occurrence: &'a Occurrence,
+    activity: Option<&'a Activity>,
+}
+
+impl<'a> FinalAnswer<'a> {
+    pub fn occurrence(&self) -> &'a Occurrence {
+        self.occurrence
+    }
+    pub fn line(&self) -> usize {
+        self.occurrence.line
+    }
+    pub fn content_id(&self) -> Option<&'a str> {
+        self.occurrence.content_id.as_deref()
+    }
+    pub fn content(&self) -> Option<&'a Value> {
+        self.occurrence
+            .content_id
+            .as_deref()
+            .and_then(|id| self.session.content.get(id))
+    }
+    pub fn evidence(&self) -> Evidence {
+        self.occurrence.evidence
+    }
+    pub fn phase(&self) -> Option<&'a str> {
+        self.occurrence.phase.as_deref()
+    }
+    pub fn round_id(&self) -> &'a str {
+        &self.model.id
+    }
+    pub fn round(&self) -> RoundResource<'a> {
+        round_resource(self.session, self.model).expect("final answer model is a round")
+    }
+    pub fn activity(&self) -> Option<ActivityResource<'a>> {
+        self.activity.map(|activity| ActivityResource {
+            session: self.session,
+            activity,
+        })
+    }
+    pub fn activity_id(&self) -> Option<&'a str> {
+        self.activity.map(|activity| activity.id.as_str())
+    }
+    pub fn semantic(&self) -> semantic::SemanticActivity<'a> {
+        if let Some(activity) = self.activity {
+            return self
+                .session
+                .semantic_activity(&activity.id)
+                .expect("final answer activity belongs to this session");
+        }
+        self.session.semantic_input(self.model, self.occurrence)
+    }
 }
 
 /// One user request or steering message associated with a turn.
@@ -491,6 +668,8 @@ fn turn_user_messages<'a>(session: &'a Session, turn_id: &'a str) -> Vec<TurnMes
     // gev recordings keep the user question inside request inputs rather than
     // as a standalone activity. Only the first inference supplies the initial
     // request; repeated inputs and fetched tool results are not new steering.
+    // An occurrence carried by a user activity of another turn is borrowed
+    // context, never this turn's request.
     for model in session.activities.iter() {
         let Some(round) = model.round.as_ref() else {
             continue;
@@ -498,11 +677,10 @@ fn turn_user_messages<'a>(session: &'a Session, turn_id: &'a str) -> Vec<TurnMes
         if model.turn.as_deref() != Some(turn_id) {
             continue;
         }
-        if let Some(occurrence) = round
-            .inputs
-            .iter()
-            .find(|occurrence| input_is_user_request(session, model, occurrence))
-        {
+        if let Some(occurrence) = round.inputs.iter().find(|occurrence| {
+            input_is_user_request(session, model, occurrence)
+                && !occurrence_belongs_to_other_turn(session, occurrence, turn_id)
+        }) {
             messages.push(TurnMessage {
                 session,
                 occurrence,
@@ -516,38 +694,78 @@ fn turn_user_messages<'a>(session: &'a Session, turn_id: &'a str) -> Vec<TurnMes
     messages
 }
 
+fn occurrence_belongs_to_other_turn(
+    session: &Session,
+    occurrence: &Occurrence,
+    turn_id: &str,
+) -> bool {
+    session.activities.iter().any(|activity| {
+        activity.kind == Kind::User
+            && activity.turn.as_deref().is_some_and(|turn| turn != turn_id)
+            && activity.details.iter().any(|detail| {
+                detail.line == occurrence.line
+                    && detail.role == occurrence.role
+                    && (detail.content_id == occurrence.content_id
+                        || detail.reference == occurrence.reference)
+            })
+    })
+}
+
+fn turn_explicit_state(observation: &Observation) -> Option<TurnState> {
+    ["outcome", "status", "reason"].into_iter().find_map(|key| {
+        observation
+            .native
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(parse_turn_state)
+    })
+}
+
+fn is_turn_terminal_event(event: &str) -> bool {
+    matches!(
+        event,
+        "task_complete" | "turn_aborted" | "task_aborted" | "interrupted" | "turn_end" | "task_end"
+    )
+}
+
+fn terminal_turn_state(observation: &Observation) -> TurnState {
+    let explicit = turn_explicit_state(observation).filter(|state| *state != TurnState::Open);
+    match observation.event.as_str() {
+        "turn_aborted" | "task_aborted" | "interrupted" => match explicit {
+            Some(TurnState::Failed) => TurnState::Failed,
+            Some(TurnState::Completed) => TurnState::Interrupted,
+            _ => TurnState::Interrupted,
+        },
+        _ => explicit.unwrap_or(TurnState::Completed),
+    }
+}
+
+fn turn_terminal_observation(observations: &[Observation]) -> Option<&Observation> {
+    observations
+        .iter()
+        .rev()
+        .find(|observation| is_turn_terminal_event(&observation.event))
+}
+
 fn turn_state(observations: &[Observation]) -> TurnState {
+    let terminal: Vec<TurnState> = observations
+        .iter()
+        .filter(|observation| is_turn_terminal_event(&observation.event))
+        .map(terminal_turn_state)
+        .collect();
+    if !terminal.is_empty() {
+        if terminal.contains(&TurnState::Failed) {
+            return TurnState::Failed;
+        }
+        if terminal.contains(&TurnState::Interrupted) {
+            return TurnState::Interrupted;
+        }
+        return TurnState::Completed;
+    }
     for observation in observations.iter().rev() {
-        let explicit = ["outcome", "status", "reason"].into_iter().find_map(|key| {
-            observation
-                .native
-                .get(key)
-                .and_then(Value::as_str)
-                .and_then(parse_turn_state)
-        });
-        match observation.event.as_str() {
-            "task_complete" => return explicit.unwrap_or(TurnState::Completed),
-            "turn_aborted" | "task_aborted" | "interrupted" => {
-                return match explicit {
-                    Some(TurnState::Failed) => TurnState::Failed,
-                    _ => TurnState::Interrupted,
-                }
-            }
-            "turn_end" | "task_end" => return explicit.unwrap_or(TurnState::Completed),
-            "task_started" | "turn_start" | "turn_context" => {
-                if let Some(state) = explicit {
-                    if state != TurnState::Open {
-                        return state;
-                    }
-                }
-                break;
-            }
-            _ => {
-                if let Some(state) = explicit {
-                    if state != TurnState::Open {
-                        return state;
-                    }
-                }
+        if let Some(state) = turn_explicit_state(observation) {
+            if state != TurnState::Open {
+                return state;
             }
         }
     }
@@ -629,6 +847,46 @@ impl<'a> TurnResource<'a> {
     pub fn executions(&self) -> impl Iterator<Item = ExecutionResource<'a>> + 'a {
         self.rounds().flat_map(|round| round.executions())
     }
+    /// Turn-owned standalone activities in chronological order. Rounds are
+    /// exposed separately by [`Self::rounds`].
+    pub fn activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
+        turn_owned_activities(self.session, self.id).into_iter()
+    }
+    pub fn standalone_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
+        self.activities()
+    }
+    pub fn counts(&self) -> TurnCounts {
+        let rounds: Vec<_> = self.rounds().collect();
+        let executions = rounds.iter().map(|round| round.executions().count()).sum();
+        let commands = rounds
+            .iter()
+            .flat_map(|round| round.executions())
+            .map(|execution| execution.command_count())
+            .sum();
+        TurnCounts {
+            rounds: rounds.len(),
+            executions,
+            commands,
+        }
+    }
+    pub fn round_count(&self) -> usize {
+        self.counts().rounds
+    }
+    pub fn execution_count(&self) -> usize {
+        self.counts().executions
+    }
+    pub fn command_count(&self) -> usize {
+        self.counts().commands
+    }
+    pub fn final_answers(&self) -> impl Iterator<Item = FinalAnswer<'a>> + 'a {
+        self.rounds()
+            .flat_map(|round| round.final_answers().collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+    pub fn final_answer(&self) -> Option<FinalAnswer<'a>> {
+        self.final_answers().last()
+    }
     pub fn requests(&self) -> impl Iterator<Item = TurnMessage<'a>> + 'a {
         turn_user_messages(self.session, self.id).into_iter()
     }
@@ -675,10 +933,9 @@ impl<'a> TurnResource<'a> {
         if self.state() == TurnState::Open {
             return None;
         }
-        self.observations
-            .iter()
-            .filter_map(observation_ms)
-            .max()
+        turn_terminal_observation(self.observations)
+            .and_then(observation_ms)
+            .or_else(|| self.observations.iter().filter_map(observation_ms).max())
             .or_else(|| {
                 self.associated_activities()
                     .into_iter()
@@ -687,11 +944,14 @@ impl<'a> TurnResource<'a> {
             })
     }
     pub fn duration(&self) -> Option<(Duration, DurationSource)> {
-        if let Some(duration) = self
-            .observations
-            .iter()
-            .rev()
-            .find_map(observation_duration)
+        if let Some(duration) = turn_terminal_observation(self.observations)
+            .and_then(observation_duration)
+            .or_else(|| {
+                self.observations
+                    .iter()
+                    .rev()
+                    .find_map(observation_duration)
+            })
         {
             return Some((duration, DurationSource::Recorded));
         }
@@ -968,6 +1228,36 @@ pub(super) fn execution_command_activities<'a>(
         .collect()
 }
 
+/// One chronological child of a round: a recorded context occurrence, a
+/// standalone round-owned activity, or an execution.
+#[derive(Clone, Copy)]
+pub enum RoundChild<'a> {
+    Input(ContextOccurrence<'a>),
+    Output(ContextOccurrence<'a>),
+    Activity(ActivityResource<'a>),
+    Execution(ExecutionResource<'a>),
+}
+
+impl<'a> RoundChild<'a> {
+    pub fn line(&self) -> Option<usize> {
+        match self {
+            Self::Input(occurrence) | Self::Output(occurrence) => Some(occurrence.line()),
+            Self::Activity(activity) => activity
+                .details()
+                .iter()
+                .map(|occurrence| occurrence.line)
+                .min()
+                .or_else(|| activity.activity().first_observation()),
+            Self::Execution(execution) => execution
+                .details()
+                .iter()
+                .map(|occurrence| occurrence.line)
+                .min()
+                .or_else(|| execution.records().first().map(|record| record.line)),
+        }
+    }
+}
+
 impl<'a> RoundResource<'a> {
     pub fn turn_id(&self) -> Option<&'a str> {
         self.model.turn.as_deref()
@@ -1028,6 +1318,116 @@ impl<'a> RoundResource<'a> {
     pub fn output_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
         owned_activities(self.session, &self.model.id, Some(MemberRelation::Output)).into_iter()
     }
+    /// Standalone activities definitively owned by this round but not absorbed
+    /// as input/output members and not executions (exposed by `executions`).
+    pub fn standalone_activities(&self) -> impl Iterator<Item = ActivityResource<'a>> + 'a {
+        round_standalone_activities(self.session, self.model).into_iter()
+    }
+    /// Explicit final-answer occurrences produced by this round.
+    pub fn final_answers(&self) -> impl Iterator<Item = FinalAnswer<'a>> + 'a {
+        round_final_answers(self.session, self.model, self.round).into_iter()
+    }
+    pub fn final_answer(&self) -> Option<FinalAnswer<'a>> {
+        self.final_answers().last()
+    }
+    /// Chronologically interleaved round children: context occurrences,
+    /// standalone round-owned activities and executions.
+    pub fn children(&self) -> impl Iterator<Item = RoundChild<'a>> + 'a {
+        let mut rows: Vec<((usize, u8, usize), RoundChild<'a>)> = Vec::new();
+        for (index, occurrence) in self.inputs().enumerate() {
+            rows.push(((occurrence.line(), 0, index), RoundChild::Input(occurrence)));
+        }
+        for (index, activity) in self.standalone_activities().enumerate() {
+            let line = activity
+                .details()
+                .iter()
+                .map(|occurrence| occurrence.line)
+                .min()
+                .or_else(|| activity.activity().first_observation())
+                .unwrap_or(usize::MAX);
+            rows.push(((line, 1, index), RoundChild::Activity(activity)));
+        }
+        for (index, occurrence) in self.outputs().enumerate() {
+            rows.push((
+                (occurrence.line(), 2, index),
+                RoundChild::Output(occurrence),
+            ));
+        }
+        for (index, execution) in self.executions().enumerate() {
+            let line = execution
+                .details()
+                .iter()
+                .map(|occurrence| occurrence.line)
+                .min()
+                .or_else(|| execution.records().first().map(|record| record.line))
+                .unwrap_or(usize::MAX);
+            rows.push(((line, 3, index), RoundChild::Execution(execution)));
+        }
+        rows.sort_by_key(|(key, _)| *key);
+        rows.into_iter()
+            .map(|(_, child)| child)
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
+
+fn round_standalone_activities<'a>(
+    session: &'a Session,
+    model: &'a Activity,
+) -> Vec<ActivityResource<'a>> {
+    let order = session.execution_order();
+    let ownership = group::activity_ownership(session, &order);
+    order
+        .into_iter()
+        .filter_map(|activity| {
+            if activity.id == model.id || is_execution(activity) {
+                return None;
+            }
+            if ownership
+                .owners
+                .get(&activity.id)
+                .is_some_and(|owner| owner.model == model.id)
+            {
+                return None;
+            }
+            let state = association(session, &ownership, activity);
+            (!state.ambiguous && state.round.is_some_and(|round| round.id == model.id))
+                .then_some(ActivityResource { session, activity })
+        })
+        .collect()
+}
+
+fn round_final_answers<'a>(
+    session: &'a Session,
+    model: &'a Activity,
+    round: &'a Round,
+) -> Vec<FinalAnswer<'a>> {
+    let order = session.execution_order();
+    let ownership = group::activity_ownership(session, &order);
+    let mut answers = Vec::new();
+    for occurrence in &round.outputs {
+        if Session::role(occurrence) != Role::FinalAnswer {
+            continue;
+        }
+        let activity = order.iter().copied().find(|activity| {
+            activity.kind == Kind::Assistant
+                && ownership.owners.get(&activity.id).is_some_and(|owner| {
+                    owner.model == model.id && owner.relation == MemberRelation::Output
+                })
+                && activity.details.iter().any(|detail| {
+                    detail.line == occurrence.line
+                        && (detail.content_id == occurrence.content_id
+                            || detail.reference == occurrence.reference)
+                })
+        });
+        answers.push(FinalAnswer {
+            session,
+            model,
+            occurrence,
+            activity,
+        });
+    }
+    answers
 }
 
 fn owned_activities<'a>(
@@ -1042,6 +1442,22 @@ fn owned_activities<'a>(
         .filter_map(|activity| {
             let owner = ownership.owners.get(&activity.id)?;
             (owner.model == model_id && relation.is_none_or(|relation| owner.relation == relation))
+                .then_some(ActivityResource { session, activity })
+        })
+        .collect()
+}
+
+fn turn_owned_activities<'a>(session: &'a Session, turn_id: &str) -> Vec<ActivityResource<'a>> {
+    let order = session.execution_order();
+    let ownership = group::activity_ownership(session, &order);
+    order
+        .into_iter()
+        .filter_map(|activity| {
+            if activity.kind == Kind::Model {
+                return None;
+            }
+            let state = association(session, &ownership, activity);
+            (!state.ambiguous && state.turn == Some(turn_id))
                 .then_some(ActivityResource { session, activity })
         })
         .collect()
@@ -1084,33 +1500,10 @@ fn unassociated_and_ambiguous<'a>(
 ) -> (Vec<ActivityResource<'a>>, Vec<ActivityResource<'a>>) {
     let order = session.execution_order();
     let ownership = group::activity_ownership(session, &order);
-    let mut associated: BTreeSet<&str> = BTreeSet::new();
-    let mut ambiguous_ids: BTreeSet<&str> =
-        ownership.ambiguous.iter().map(String::as_str).collect();
-
-    for activity in &order {
-        if ownership.owners.contains_key(&activity.id) {
-            associated.insert(&activity.id);
-        }
-        if activity.round.is_some() && activity.turn.is_some() {
-            associated.insert(&activity.id);
-        }
-        if is_execution(activity) {
-            let link = round_link(session, activity);
-            if link.ambiguous {
-                ambiguous_ids.insert(&activity.id);
-            } else if link.round.is_some() {
-                associated.insert(&activity.id);
-            }
-        }
-        if activity.kind == Kind::Command {
-            let (parent, _, ambiguous) = command_parent(session, activity);
-            if ambiguous {
-                ambiguous_ids.insert(&activity.id);
-            } else if parent.is_some() {
-                associated.insert(&activity.id);
-            }
-        }
+    let mut unassociated = Vec::new();
+    let mut ambiguous = Vec::new();
+    for activity in order {
+        let mut state = association(session, &ownership, activity);
         let round_parents: BTreeSet<&str> = activity
             .links
             .iter()
@@ -1120,19 +1513,19 @@ fn unassociated_and_ambiguous<'a>(
             })
             .collect();
         if round_parents.len() > 1 {
-            ambiguous_ids.insert(&activity.id);
+            state.ambiguous = true;
+            state.turn = None;
+            state.round = None;
         }
-    }
-
-    let mut unassociated = Vec::new();
-    let mut ambiguous = Vec::new();
-    for activity in order {
-        if ambiguous_ids.contains(activity.id.as_str()) {
+        if state.ambiguous {
             ambiguous.push(ActivityResource { session, activity });
+            continue;
         }
-        if !associated.contains(activity.id.as_str()) {
-            unassociated.push(ActivityResource { session, activity });
+        let round_model = activity.round.is_some() && activity.kind == Kind::Model;
+        if state.turn.is_some() || state.round.is_some() || round_model {
+            continue;
         }
+        unassociated.push(ActivityResource { session, activity });
     }
     (unassociated, ambiguous)
 }
@@ -1203,38 +1596,31 @@ impl<'a> SessionAccess<'a> {
 impl<'a> ActivityResource<'a> {
     pub fn owner_round_id(&self) -> Option<&'a str> {
         let activity = self.activity();
-        if activity.round.is_some() {
+        if activity.round.is_some() && activity.kind == Kind::Model {
             return Some(&activity.id);
-        }
-        if is_execution(activity) {
-            if let Some(round) = round_link(self.session, activity).round {
-                return Some(round.id.as_str());
-            }
-        }
-        if activity.kind == Kind::Command {
-            let (parent, _, ambiguous) = command_parent(self.session, activity);
-            if !ambiguous {
-                if let Some(parent) = parent {
-                    if let Some(tool) = self.session.resolve(parent) {
-                        return round_link(self.session, tool)
-                            .round
-                            .map(|round| round.id.as_str());
-                    }
-                }
-            }
         }
         let order = self.session.execution_order();
         let ownership = group::activity_ownership(self.session, &order);
-        ownership
-            .owners
-            .get(&activity.id)
-            .and_then(|owner| self.session.resolve(&owner.model))
-            .map(|model| model.id.as_str())
+        let state = association(self.session, &ownership, activity);
+        if state.ambiguous {
+            return None;
+        }
+        state.round.map(|model| model.id.as_str())
     }
     pub fn owner_round(&self) -> Option<RoundResource<'a>> {
         let id = self.owner_round_id()?;
         let model = self.session.resolve(id)?;
         round_resource(self.session, model)
+    }
+    pub fn owner_turn_id(&self) -> Option<&'a str> {
+        let activity = self.activity();
+        let order = self.session.execution_order();
+        let ownership = group::activity_ownership(self.session, &order);
+        let state = association(self.session, &ownership, activity);
+        (!state.ambiguous).then_some(state.turn).flatten()
+    }
+    pub fn owner_turn(&self) -> Option<TurnResource<'a>> {
+        turn_for_id(self.session, self.owner_turn_id()?)
     }
 }
 

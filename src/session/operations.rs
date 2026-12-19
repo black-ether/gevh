@@ -239,6 +239,8 @@ impl ApprovalOperation {
 pub struct CommandOperation<'a> {
     session: &'a Session,
     invocation: &'a Activity,
+    operation_index: usize,
+    parsed_from_script: bool,
     native: Option<&'a Activity>,
     recorded_script: Option<String>,
     parsed_script: Option<String>,
@@ -321,22 +323,50 @@ impl<'a> CommandOperation<'a> {
                 .and_then(|pid| pid.parse::<u64>().ok())
         })
     }
+    /// Actual yielded-session evidence from this command's result. Native
+    /// process IDs are not promoted into yielded-session evidence.
     pub fn yielded_session_id(&self) -> Option<u64> {
-        self.session_id()
+        self.yielded_session_id
+    }
+    pub fn has_execution_evidence(&self) -> bool {
+        self.native.is_some()
+            || self.result.is_some()
+            || !self.parsed_from_script
+            || self
+                .command_lifecycle()
+                .is_some_and(|state| !matches!(state, CommandLifecycleState::Absent))
+    }
+    pub fn is_parsed_only(&self) -> bool {
+        !self.has_execution_evidence()
+    }
+    fn command_lifecycle(&self) -> Option<CommandLifecycleState> {
+        lifecycle_correlation(self.session)
+            .command_states
+            .get(&(self.invocation.id.clone(), self.operation_index))
+            .cloned()
     }
     pub fn process_id(&self) -> Option<String> {
         self.native_process_id()
             .or_else(|| self.yielded_session_id.map(|id| id.to_string()))
     }
     pub fn status(&self) -> Status {
-        command_status(self.session, self.native, self.result.as_ref())
+        command_status(
+            self.session,
+            self.native,
+            self.result.as_ref(),
+            self.parsed_from_script,
+            self.invocation,
+            self.operation_index,
+        )
     }
     pub fn exit_code(&self) -> Option<i64> {
         self.native_exit_code()
             .or_else(|| self.result.as_ref().and_then(OperationResult::exit_code))
             .or_else(|| {
-                self.yielded_session_id
-                    .and_then(|session_id| poll_completion_for_session(self.session, session_id))
+                self.command_lifecycle().and_then(|state| match state {
+                    CommandLifecycleState::Completed(completion) => completion.exit_code,
+                    _ => None,
+                })
             })
     }
     pub fn native_exit_code(&self) -> Option<i64> {
@@ -397,6 +427,8 @@ pub enum PollKind {
 pub struct PollOperation<'a> {
     session: &'a Session,
     invocation: &'a Activity,
+    operation_index: usize,
+    parsed_from_script: bool,
     kind: PollKind,
     session_id: Option<u64>,
     cell_id: Option<String>,
@@ -429,21 +461,64 @@ impl<'a> PollOperation<'a> {
     pub fn result(&self) -> Option<&OperationResult<'a>> {
         self.result.as_ref()
     }
+    fn poll_link(&self) -> PollLinkState {
+        lifecycle_correlation(self.session)
+            .poll_links
+            .get(&(self.invocation.id.clone(), self.operation_index))
+            .cloned()
+            .unwrap_or(PollLinkState::Unresolved)
+    }
     pub fn referenced_command(&self) -> Option<ActivityResource<'a>> {
-        let session_id = self.session_id?;
-        command_with_process_id(self.session, &session_id.to_string())
+        let PollLinkState::Resolved(link) = self.poll_link() else {
+            return None;
+        };
+        let id = link.native_id?;
+        self.session.resolve(&id).map(|activity| ActivityResource {
+            session: self.session,
+            activity,
+        })
+    }
+    /// The invocation that originated the command this poll references.
+    pub fn referenced_execution(&self) -> Option<ActivityResource<'a>> {
+        let PollLinkState::Resolved(link) = self.poll_link() else {
+            return None;
+        };
+        self.session
+            .resolve(&link.invocation_id)
+            .map(|activity| ActivityResource {
+                session: self.session,
+                activity,
+            })
+    }
+    pub fn referenced_execution_id(&self) -> Option<String> {
+        let PollLinkState::Resolved(link) = self.poll_link() else {
+            return None;
+        };
+        Some(link.invocation_id)
+    }
+    pub fn originating_execution(&self) -> Option<ActivityResource<'a>> {
+        self.referenced_execution()
     }
     pub fn referenced_process_id(&self) -> Option<String> {
-        self.referenced_command()
-            .and_then(|command| {
-                command
-                    .activity
-                    .records
-                    .iter()
-                    .rev()
-                    .find_map(|r| r.native.get("process_id").and_then(id_string))
-            })
-            .or_else(|| self.session_id.map(|id| id.to_string()))
+        match self.poll_link() {
+            PollLinkState::Resolved(link) => link
+                .process_id
+                .or_else(|| self.referenced_command_process_id())
+                .or_else(|| self.session_id.map(|id| id.to_string())),
+            _ => self
+                .referenced_command_process_id()
+                .or_else(|| self.session_id.map(|id| id.to_string())),
+        }
+    }
+    fn referenced_command_process_id(&self) -> Option<String> {
+        self.referenced_command().and_then(|command| {
+            command
+                .activity
+                .records
+                .iter()
+                .rev()
+                .find_map(|r| r.native.get("process_id").and_then(id_string))
+        })
     }
     pub fn process_id(&self) -> Option<String> {
         self.referenced_process_id()
@@ -453,6 +528,15 @@ impl<'a> PollOperation<'a> {
     }
     pub fn referenced_cell_id(&self) -> Option<&str> {
         self.cell_id.as_deref()
+    }
+    pub fn reference_ambiguous(&self) -> bool {
+        matches!(self.poll_link(), PollLinkState::Ambiguous)
+    }
+    pub fn has_execution_evidence(&self) -> bool {
+        self.result.is_some() || !self.parsed_from_script
+    }
+    pub fn status(&self) -> Status {
+        poll_status(self, self.parsed_from_script)
     }
     pub fn invocation_evidence(&self) -> Evidence {
         self.invocation_evidence
@@ -667,10 +751,27 @@ pub enum OperationDetail<'a> {
     Unsupported(UnsupportedOperation<'a>),
 }
 
+/// Evidence-based operation identity. Native-backed commands use their native
+/// activity identity; parsed operations without one remain explicitly
+/// invocation-indexed rather than inventing a native source identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OperationIdentity<'a> {
+    NativeActivity {
+        activity_id: &'a str,
+    },
+    InvocationOperation {
+        invocation_id: &'a str,
+        index: usize,
+    },
+}
+
 /// One ordered operation within an execution.
 #[derive(Clone)]
 pub struct ExecutionOperation<'a> {
     index: usize,
+    invocation_id: &'a str,
+    source_line: Option<usize>,
+    parsed_from_script: bool,
     detail: OperationDetail<'a>,
 }
 
@@ -680,6 +781,45 @@ impl<'a> ExecutionOperation<'a> {
     }
     pub fn detail(&self) -> &OperationDetail<'a> {
         &self.detail
+    }
+    pub fn invocation_id(&self) -> &'a str {
+        self.invocation_id
+    }
+    pub fn source_line(&self) -> Option<usize> {
+        self.source_line
+    }
+    pub fn native_activity_id(&self) -> Option<&'a str> {
+        match &self.detail {
+            OperationDetail::Command(command) => command.native.map(|native| native.id.as_str()),
+            _ => None,
+        }
+    }
+    pub fn identity(&self) -> OperationIdentity<'a> {
+        if let Some(activity_id) = self.native_activity_id() {
+            return OperationIdentity::NativeActivity { activity_id };
+        }
+        OperationIdentity::InvocationOperation {
+            invocation_id: self.invocation_id,
+            index: self.index,
+        }
+    }
+    pub fn has_execution_evidence(&self) -> bool {
+        match &self.detail {
+            OperationDetail::Command(command) => command.has_execution_evidence(),
+            OperationDetail::Poll(poll) => poll.has_execution_evidence(),
+            OperationDetail::Question(question) => {
+                question.result.is_some() || !self.parsed_from_script
+            }
+            OperationDetail::Sleep(sleep) => sleep.result.is_some() || !self.parsed_from_script,
+            OperationDetail::Write(write) => write.result.is_some() || !self.parsed_from_script,
+            OperationDetail::Generic(generic) => {
+                !generic.results.is_empty() || !self.parsed_from_script
+            }
+            OperationDetail::Approval(_) | OperationDetail::Unsupported(_) => false,
+        }
+    }
+    pub fn is_parsed_only(&self) -> bool {
+        !self.has_execution_evidence()
     }
     pub fn kind(&self) -> OperationKind {
         match &self.detail {
@@ -785,45 +925,360 @@ fn native_value<'a>(activity: &'a Activity, key: &str) -> Option<&'a Value> {
         })
 }
 
-fn command_with_process_id<'a>(
-    session: &'a Session,
-    process_id: &str,
-) -> Option<ActivityResource<'a>> {
-    session
-        .execution_order()
-        .into_iter()
-        .filter(|activity| activity.kind == Kind::Command)
-        .find_map(|activity| {
-            let matches = activity.records.iter().rev().any(|record| {
-                record
-                    .native
-                    .get("process_id")
-                    .and_then(id_string)
-                    .is_some_and(|pid| pid == process_id)
-            });
-            matches.then_some(ActivityResource { session, activity })
-        })
+#[derive(Clone, Debug)]
+struct LifecycleCompletion {
+    exit_code: Option<i64>,
+    status: Option<Status>,
 }
 
-fn poll_completion_for_session(session: &Session, session_id: u64) -> Option<i64> {
-    let mut completion = None;
-    for activity in session.execution_order() {
-        if activity.kind != Kind::Tool {
-            continue;
+#[derive(Clone, Debug)]
+enum CommandLifecycleState {
+    Absent,
+    Running,
+    Completed(LifecycleCompletion),
+}
+
+#[derive(Clone, Debug)]
+struct PollReference {
+    invocation_id: String,
+    native_id: Option<String>,
+    process_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum PollLinkState {
+    Resolved(PollReference),
+    Ambiguous,
+    Unresolved,
+}
+
+#[derive(Default)]
+struct LifecycleCorrelation {
+    command_states: BTreeMap<(String, usize), CommandLifecycleState>,
+    poll_links: BTreeMap<(String, usize), PollLinkState>,
+}
+
+struct RuntimeLifecycle {
+    keys: Vec<String>,
+    invocation_id: String,
+    native_id: Option<String>,
+    process_id: Option<String>,
+    completion: Option<LifecycleCompletion>,
+    completion_native: bool,
+}
+
+enum LifecycleEvent {
+    Start {
+        id: usize,
+    },
+    Poll {
+        invocation_id: String,
+        op_index: usize,
+        session_id: Option<u64>,
+        cell_id: Option<String>,
+        completion: Option<LifecycleCompletion>,
+    },
+    Native {
+        id: usize,
+        completion: LifecycleCompletion,
+    },
+}
+
+fn running_cell_ids(text: &str) -> Vec<String> {
+    const MARKER: &str = "Script running with cell ID ";
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(index) = rest.find(MARKER) {
+        rest = &rest[index + MARKER.len()..];
+        let end = rest
+            .find(|ch: char| ch.is_whitespace())
+            .unwrap_or(rest.len());
+        if end > 0 {
+            found.push(rest[..end].to_owned());
         }
-        for operation in execution_operations(session, activity) {
-            let Some(poll) = operation.poll() else {
-                continue;
-            };
-            if poll.session_id() != Some(session_id) {
-                continue;
-            }
-            if let Some(code) = poll.result().and_then(OperationResult::exit_code) {
-                completion = Some(code);
+        rest = &rest[end..];
+    }
+    found
+}
+
+fn invocation_cell_ids(session: &Session, activity: &Activity) -> BTreeMap<String, ()> {
+    let mut cells = BTreeMap::new();
+    for (content, _) in output_content_values(session, activity) {
+        let mut parts = Vec::new();
+        extract_text_parts(content, &mut parts);
+        for (text, _) in parts {
+            for cell in running_cell_ids(text) {
+                cells.insert(cell, ());
             }
         }
     }
-    completion
+    cells
+}
+
+fn native_terminal_completion(native: &Activity) -> Option<LifecycleCompletion> {
+    let exit_code = native_value(native, "exit_code").and_then(Value::as_i64);
+    let status = match super::semantic::status(native) {
+        status @ (Status::Completed | Status::Failed | Status::Cancelled | Status::Incomplete) => {
+            Some(status)
+        }
+        _ => exit_code.map(exit_status),
+    };
+    if status.is_none() && exit_code.is_none() {
+        return None;
+    }
+    Some(LifecycleCompletion { exit_code, status })
+}
+
+fn poll_terminal_completion(poll: &PollOperation<'_>) -> Option<LifecycleCompletion> {
+    let result = poll.result.as_ref()?;
+    if let Some(exit_code) = result.exit_code() {
+        return Some(LifecycleCompletion {
+            exit_code: Some(exit_code),
+            status: Some(exit_status(exit_code)),
+        });
+    }
+    let text = result.text()?;
+    let wrapper = parse_wrapper(text, result.evidence())?;
+    match wrapper.status() {
+        Some(status @ (Status::Completed | Status::Failed | Status::Cancelled)) => {
+            Some(LifecycleCompletion {
+                exit_code: None,
+                status: Some(status),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn lifecycle_correlation(session: &Session) -> LifecycleCorrelation {
+    let order = session.execution_order();
+    let mut lifecycles: Vec<RuntimeLifecycle> = Vec::new();
+    let mut lifecycle_by_command: BTreeMap<(String, usize), usize> = BTreeMap::new();
+    type EventKey = (usize, u8, usize, usize, usize);
+    let mut events: Vec<(EventKey, LifecycleEvent)> = Vec::new();
+    let mut sequence = 0usize;
+    for (order_index, activity) in order.iter().enumerate() {
+        if activity.kind != Kind::Tool {
+            continue;
+        }
+        let operations = execution_operations(session, activity);
+        let cells = invocation_cell_ids(session, activity);
+        let command_count = operations
+            .iter()
+            .filter(|operation| matches!(operation.detail(), OperationDetail::Command(_)))
+            .count();
+        let line = activity
+            .first_observation()
+            .or_else(|| call_line(activity))
+            .unwrap_or(usize::MAX);
+        for operation in operations {
+            match operation.detail() {
+                OperationDetail::Command(command) => {
+                    let mut keys = std::collections::BTreeSet::new();
+                    if let Some(session_id) = command.yielded_session_id.or_else(|| {
+                        command
+                            .result
+                            .as_ref()
+                            .and_then(OperationResult::session_id)
+                    }) {
+                        keys.insert(format!("s:{session_id}"));
+                    }
+                    if command_count == 1 {
+                        for cell in cells.keys() {
+                            keys.insert(format!("c:{cell}"));
+                        }
+                    }
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let id = lifecycles.len();
+                    let process_id = command
+                        .native
+                        .and_then(|native| native_value(native, "process_id"))
+                        .and_then(id_string)
+                        .or_else(|| {
+                            command
+                                .yielded_session_id
+                                .map(|session_id| session_id.to_string())
+                        })
+                        .or_else(|| {
+                            command
+                                .result
+                                .as_ref()
+                                .and_then(OperationResult::session_id)
+                                .map(|session_id| session_id.to_string())
+                        });
+                    let native_id = command.native.map(|native| native.id.clone());
+                    lifecycles.push(RuntimeLifecycle {
+                        keys: keys.into_iter().collect(),
+                        invocation_id: activity.id.clone(),
+                        native_id,
+                        process_id,
+                        completion: None,
+                        completion_native: false,
+                    });
+                    lifecycle_by_command.insert((activity.id.clone(), command.operation_index), id);
+                    events.push((
+                        (line, 0, order_index, command.operation_index, sequence),
+                        LifecycleEvent::Start { id },
+                    ));
+                    sequence += 1;
+                    if let Some(native) = command.native {
+                        if let Some(completion) = native_terminal_completion(native) {
+                            let native_line = native.first_observation().unwrap_or(line);
+                            events.push((
+                                (native_line, 1, order_index, usize::MAX, sequence),
+                                LifecycleEvent::Native { id, completion },
+                            ));
+                            sequence += 1;
+                        }
+                    }
+                }
+                OperationDetail::Poll(poll) => {
+                    events.push((
+                        (line, 0, order_index, poll.operation_index, sequence),
+                        LifecycleEvent::Poll {
+                            invocation_id: activity.id.clone(),
+                            op_index: poll.operation_index,
+                            session_id: poll.session_id,
+                            cell_id: poll.cell_id.clone(),
+                            completion: poll_terminal_completion(poll),
+                        },
+                    ));
+                    sequence += 1;
+                }
+                _ => (),
+            }
+        }
+    }
+    events.sort_by_key(|(key, _)| *key);
+
+    let mut started_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut poll_links: BTreeMap<(String, usize), PollLinkState> = BTreeMap::new();
+    for (_, event) in events {
+        match event {
+            LifecycleEvent::Start { id } => {
+                for key in &lifecycles[id].keys {
+                    started_by_key.entry(key.clone()).or_default().push(id);
+                }
+            }
+            LifecycleEvent::Native { id, completion } => {
+                lifecycles[id].completion = Some(completion);
+                lifecycles[id].completion_native = true;
+            }
+            LifecycleEvent::Poll {
+                invocation_id,
+                op_index,
+                session_id,
+                cell_id,
+                completion,
+            } => {
+                let mut provided: Vec<Vec<usize>> = Vec::new();
+                if let Some(session_id) = session_id {
+                    provided.push(
+                        started_by_key
+                            .get(&format!("s:{session_id}"))
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                if let Some(cell_id) = cell_id {
+                    provided.push(
+                        started_by_key
+                            .get(&format!("c:{cell_id}"))
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                let mut ambiguous = false;
+                let mut candidates: Vec<usize> = if provided.is_empty() {
+                    Vec::new()
+                } else if provided.len() == 1 {
+                    provided[0].clone()
+                } else if !provided[0].is_empty() && !provided[1].is_empty() {
+                    let intersection: Vec<usize> = provided[0]
+                        .iter()
+                        .copied()
+                        .filter(|id| provided[1].contains(id))
+                        .collect();
+                    if intersection.is_empty() {
+                        ambiguous = true;
+                    }
+                    intersection
+                } else if !provided[0].is_empty() {
+                    provided[0].clone()
+                } else {
+                    provided[1].clone()
+                };
+                candidates.sort_unstable();
+                candidates.dedup();
+                let active: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|id| lifecycles[*id].completion.is_none())
+                    .collect();
+                let (state, target) = if ambiguous {
+                    (PollLinkState::Ambiguous, None)
+                } else if active.len() == 1 {
+                    let id = active[0];
+                    (
+                        PollLinkState::Resolved(PollReference {
+                            invocation_id: lifecycles[id].invocation_id.clone(),
+                            native_id: lifecycles[id].native_id.clone(),
+                            process_id: lifecycles[id].process_id.clone(),
+                        }),
+                        Some((id, true)),
+                    )
+                } else if active.len() > 1 {
+                    (PollLinkState::Ambiguous, None)
+                } else {
+                    let completed: Vec<usize> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|id| lifecycles[*id].completion.is_some())
+                        .collect();
+                    if completed.len() == 1 {
+                        let id = completed[0];
+                        (
+                            PollLinkState::Resolved(PollReference {
+                                invocation_id: lifecycles[id].invocation_id.clone(),
+                                native_id: lifecycles[id].native_id.clone(),
+                                process_id: lifecycles[id].process_id.clone(),
+                            }),
+                            Some((id, false)),
+                        )
+                    } else if completed.len() > 1 {
+                        (PollLinkState::Ambiguous, None)
+                    } else {
+                        (PollLinkState::Unresolved, None)
+                    }
+                };
+                poll_links.insert((invocation_id, op_index), state);
+                if let Some((id, active_target)) = target {
+                    if active_target && !lifecycles[id].completion_native {
+                        if let Some(completion) = completion {
+                            if lifecycles[id].completion.is_none() {
+                                lifecycles[id].completion = Some(completion);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut command_states = BTreeMap::new();
+    for ((invocation_id, op_index), id) in lifecycle_by_command {
+        let state = match &lifecycles[id].completion {
+            Some(completion) => CommandLifecycleState::Completed(completion.clone()),
+            None => CommandLifecycleState::Running,
+        };
+        command_states.insert((invocation_id, op_index), state);
+    }
+    LifecycleCorrelation {
+        command_states,
+        poll_links,
+    }
 }
 
 fn exit_status(code: i64) -> Status {
@@ -834,10 +1289,22 @@ fn exit_status(code: i64) -> Status {
     }
 }
 
+fn completion_status(completion: &LifecycleCompletion) -> Status {
+    completion.status.unwrap_or_else(|| {
+        completion
+            .exit_code
+            .map(exit_status)
+            .unwrap_or(Status::Unknown)
+    })
+}
+
 fn command_status(
     session: &Session,
     native: Option<&Activity>,
     result: Option<&OperationResult<'_>>,
+    parsed_from_script: bool,
+    invocation: &Activity,
+    operation_index: usize,
 ) -> Status {
     if let Some(native) = native {
         let status = super::semantic::status(native);
@@ -849,14 +1316,57 @@ fn command_status(
         if let Some(code) = result.exit_code() {
             return exit_status(code);
         }
-        if let Some(session_id) = result.session_id() {
-            if let Some(code) = poll_completion_for_session(session, session_id) {
-                return exit_status(code);
-            }
-            return Status::Running;
+        if result.session_id().is_some() {
+            let state = lifecycle_correlation(session)
+                .command_states
+                .get(&(invocation.id.clone(), operation_index))
+                .cloned()
+                .unwrap_or(CommandLifecycleState::Absent);
+            return match state {
+                CommandLifecycleState::Completed(completion) => completion_status(&completion),
+                CommandLifecycleState::Running | CommandLifecycleState::Absent => Status::Running,
+            };
         }
     }
-    if native.is_some() || result.is_some() {
+    if native.is_none() && result.is_none() {
+        let state = lifecycle_correlation(session)
+            .command_states
+            .get(&(invocation.id.clone(), operation_index))
+            .cloned()
+            .unwrap_or(CommandLifecycleState::Absent);
+        return match state {
+            CommandLifecycleState::Completed(completion) => completion_status(&completion),
+            CommandLifecycleState::Running => Status::Running,
+            CommandLifecycleState::Absent => {
+                if parsed_from_script {
+                    Status::Unknown
+                } else {
+                    Status::Running
+                }
+            }
+        };
+    }
+    Status::Unknown
+}
+
+fn poll_status(poll: &PollOperation<'_>, parsed_from_script: bool) -> Status {
+    if let Some(result) = poll.result.as_ref() {
+        if let Some(text) = result.text() {
+            if let Some(wrapper) = parse_wrapper(text, result.evidence()) {
+                if let Some(status) = wrapper.status() {
+                    return status;
+                }
+            }
+        }
+        if let Some(code) = result.exit_code() {
+            return exit_status(code);
+        }
+        if result.session_id().is_some() {
+            return Status::Running;
+        }
+        return Status::Completed;
+    }
+    if parsed_from_script {
         Status::Unknown
     } else {
         Status::Running
@@ -3258,6 +3768,15 @@ fn call_occurrence<'a>(
     Some((value, occurrence.evidence))
 }
 
+fn call_line(activity: &Activity) -> Option<usize> {
+    activity
+        .details
+        .iter()
+        .find(|occurrence| occurrence.role.ends_with("_call"))
+        .map(|occurrence| occurrence.line)
+        .or_else(|| activity.first_observation())
+}
+
 fn tool_name<'a>(session: &'a Session, activity: &'a Activity) -> Option<&'a str> {
     call_occurrence(session, activity)
         .and_then(|(value, _)| value.get("name"))
@@ -3444,6 +3963,7 @@ fn pending_to_detail<'a>(
     session: &'a Session,
     activity: &'a Activity,
     invocation_evidence: Evidence,
+    parsed_from_script: bool,
 ) -> OperationDetail<'a> {
     match pending {
         PendingOp::Command {
@@ -3457,6 +3977,8 @@ fn pending_to_detail<'a>(
             OperationDetail::Command(CommandOperation {
                 session,
                 invocation: activity,
+                operation_index: 0,
+                parsed_from_script,
                 native: None,
                 recorded_script: None,
                 parsed_script: Some(parsed_script),
@@ -3478,6 +4000,8 @@ fn pending_to_detail<'a>(
         } => OperationDetail::Poll(PollOperation {
             session,
             invocation: activity,
+            operation_index: 0,
+            parsed_from_script,
             kind,
             session_id,
             cell_id,
@@ -3800,9 +4324,18 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
             (pending, emissions)
         }
     };
+    let parsed_from_script = exec_mode;
     let mut details: Vec<OperationDetail<'a>> = pending
         .into_iter()
-        .map(|pending| pending_to_detail(pending, session, activity, invocation_evidence))
+        .map(|pending| {
+            pending_to_detail(
+                pending,
+                session,
+                activity,
+                invocation_evidence,
+                parsed_from_script,
+            )
+        })
         .collect();
     let unresolved_results = if exec_mode {
         assign_exec_outputs(&mut details, &emissions, parsed_output.outputs)
@@ -3896,6 +4429,8 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
             OperationDetail::Command(CommandOperation {
                 session,
                 invocation: activity,
+                operation_index: 0,
+                parsed_from_script: false,
                 native: Some(*native),
                 recorded_script: script,
                 parsed_script: None,
@@ -3929,7 +4464,13 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
         details = merged;
     }
 
-    for detail in &mut details {
+    let source_line = call_line(activity);
+    for (index, detail) in details.iter_mut().enumerate() {
+        match detail {
+            OperationDetail::Command(command) => command.operation_index = index,
+            OperationDetail::Poll(poll) => poll.operation_index = index,
+            _ => (),
+        }
         normalize_pending(detail);
     }
 
@@ -3937,7 +4478,13 @@ fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> Analyz
         operations: details
             .into_iter()
             .enumerate()
-            .map(|(index, detail)| ExecutionOperation { index, detail })
+            .map(|(index, detail)| ExecutionOperation {
+                index,
+                invocation_id: activity.id.as_str(),
+                source_line,
+                parsed_from_script,
+                detail,
+            })
             .collect(),
         unresolved_results,
     }
@@ -3996,107 +4543,83 @@ pub(crate) fn execution_status(session: &Session, activity: &Activity) -> Status
         return super::semantic::status(activity);
     }
     let wrapper_status = execution_wrapper(session, activity).and_then(|wrapper| wrapper.status());
-    let has_command = operations
-        .iter()
-        .any(|operation| operation.kind() == OperationKind::Command);
-    if has_command {
-        let mut running = false;
-        let mut failed = false;
-        let mut cancelled = false;
-        let mut incomplete = false;
-        let mut completed = false;
-        let mut unknown = false;
-        for operation in &operations {
-            let Some(command) = operation.command() else {
-                continue;
-            };
-            match command.status() {
-                Status::Running => running = true,
-                Status::Failed => failed = true,
-                Status::Cancelled => cancelled = true,
-                Status::Incomplete => incomplete = true,
-                Status::Completed => completed = true,
-                Status::Unknown => unknown = true,
-            }
-        }
-        if running || wrapper_status == Some(Status::Running) {
-            return Status::Running;
-        }
-        if failed || wrapper_status == Some(Status::Failed) {
-            return Status::Failed;
-        }
-        if cancelled {
-            return Status::Cancelled;
-        }
-        if incomplete {
-            return Status::Incomplete;
-        }
-        if completed && !unknown {
-            return Status::Completed;
-        }
-        return Status::Unknown;
-    }
+    let mut running = false;
+    let mut failed = false;
+    let mut cancelled = false;
+    let mut incomplete = false;
+    let mut completed = false;
+    let mut unknown = false;
+    let mut considered = 0usize;
     for operation in &operations {
-        match operation.detail() {
+        let status = match operation.detail() {
+            OperationDetail::Command(command) => Some(command.status()),
+            OperationDetail::Poll(poll) => Some(poll.status()),
             OperationDetail::Question(question) => {
                 if question.result().is_some() {
-                    return Status::Completed;
+                    Some(Status::Completed)
+                } else if operation.parsed_from_script {
+                    Some(Status::Unknown)
+                } else {
+                    Some(Status::Running)
                 }
-                return Status::Running;
             }
             OperationDetail::Sleep(sleep) => {
-                if let Some(completed) = sleep.completed() {
-                    return if completed {
+                if let Some(done) = sleep.completed() {
+                    Some(if done {
                         Status::Completed
                     } else {
                         Status::Failed
-                    };
-                }
-                return if sleep.result().is_some() {
-                    Status::Completed
+                    })
+                } else if sleep.result().is_some() {
+                    Some(Status::Completed)
+                } else if operation.parsed_from_script {
+                    Some(Status::Unknown)
                 } else {
-                    Status::Running
-                };
-            }
-            OperationDetail::Poll(poll) => {
-                if let Some(result) = poll.result() {
-                    if let Some(text) = result.text() {
-                        if let Some(wrapper) = parse_wrapper(text, result.evidence()) {
-                            if let Some(status) = wrapper.status() {
-                                return status;
-                            }
-                        }
-                    }
-                    if let Some(code) = result.exit_code() {
-                        return if code == 0 {
-                            Status::Completed
-                        } else {
-                            Status::Failed
-                        };
-                    }
-                    if result.session_id().is_some() {
-                        return Status::Running;
-                    }
-                    return Status::Completed;
+                    Some(Status::Running)
                 }
-                return Status::Running;
             }
             OperationDetail::Write(write) => {
                 if write.result().is_some() || wrapper_status == Some(Status::Completed) {
-                    return Status::Completed;
+                    Some(Status::Completed)
+                } else if operation.parsed_from_script {
+                    Some(Status::Unknown)
+                } else {
+                    Some(Status::Running)
                 }
-                return Status::Running;
             }
-            OperationDetail::Generic(_) | OperationDetail::Unsupported(_) => {
-                return super::semantic::status(activity);
-            }
-            OperationDetail::Command(_) | OperationDetail::Approval(_) => (),
+            OperationDetail::Generic(_) => Some(Status::Unknown),
+            OperationDetail::Approval(_) | OperationDetail::Unsupported(_) => None,
+        };
+        let Some(status) = status else {
+            continue;
+        };
+        considered += 1;
+        match status {
+            Status::Running => running = true,
+            Status::Failed => failed = true,
+            Status::Cancelled => cancelled = true,
+            Status::Incomplete => incomplete = true,
+            Status::Completed => completed = true,
+            Status::Unknown => unknown = true,
         }
     }
-    if let Some(status) = wrapper_status {
-        if status != Status::Unknown {
-            return status;
-        }
+    if considered == 0 {
+        return super::semantic::status(activity);
     }
-    super::semantic::status(activity)
+    if running || wrapper_status == Some(Status::Running) {
+        return Status::Running;
+    }
+    if failed || wrapper_status == Some(Status::Failed) {
+        return Status::Failed;
+    }
+    if cancelled || wrapper_status == Some(Status::Cancelled) {
+        return Status::Cancelled;
+    }
+    if incomplete {
+        return Status::Incomplete;
+    }
+    if completed && !unknown {
+        return Status::Completed;
+    }
+    Status::Unknown
 }

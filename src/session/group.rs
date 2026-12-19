@@ -93,6 +93,12 @@ pub(crate) struct ActivityOwnership {
     pub ambiguous: BTreeSet<String>,
 }
 
+/// Missing turn identity is a wildcard only when the other side is known;
+/// two explicit native turns must agree.
+pub(crate) fn turn_conflict(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a != b)
+}
+
 /// Shared occurrence matching, including folded base instructions. Only sampled
 /// native history has a cross-round identity.
 pub(crate) fn owns_input(a: &Activity, item: &Occurrence) -> bool {
@@ -110,9 +116,12 @@ pub(crate) fn owns_input(a: &Activity, item: &Occurrence) -> bool {
                 && a.records.iter().any(|r| r.line == item.line && r.event == "message")))
 }
 
-fn output_owner(session: &Session, activity: &Activity) -> Option<(String, Evidence, usize)> {
+fn output_owner(
+    session: &Session,
+    activity: &Activity,
+) -> (Option<(String, Evidence, usize)>, bool) {
     if activity.kind != Kind::Assistant {
-        return None;
+        return (None, false);
     }
     let parents: BTreeSet<&str> = activity
         .links
@@ -126,10 +135,21 @@ fn output_owner(session: &Session, activity: &Activity) -> Option<(String, Evide
             _ => None,
         })
         .collect();
-    if parents.len() != 1 {
-        return None;
+    if parents.is_empty() {
+        return (None, false);
     }
-    let parent = parents.into_iter().next()?.to_owned();
+    if parents.len() != 1 {
+        return (None, true);
+    }
+    let Some(parent) = parents.into_iter().next().map(str::to_owned) else {
+        return (None, false);
+    };
+    let Some(model) = session.resolve(&parent) else {
+        return (None, false);
+    };
+    if turn_conflict(activity.turn.as_deref(), model.turn.as_deref()) {
+        return (None, true);
+    }
     let evidence = activity
         .links
         .iter()
@@ -147,17 +167,22 @@ fn output_owner(session: &Session, activity: &Activity) -> Option<(String, Evide
         .map(|o| o.line)
         .or_else(|| activity.first_observation())
         .unwrap_or_default();
-    Some((parent, evidence, line))
+    (Some((parent, evidence, line)), false)
 }
 
 pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> ActivityOwnership {
     // activity id -> owning model, relation, membership evidence and line
     let mut owners: BTreeMap<String, ActivityOwner> = BTreeMap::new();
 
+    let mut ambiguous: BTreeSet<String> = BTreeSet::new();
     // Producing relationships take precedence. A previous response sampled as a
     // later input stays owned by the inference that produced it.
     for activity in order {
-        if let Some((model, evidence, line)) = output_owner(session, activity) {
+        let (owner, contradiction) = output_owner(session, activity);
+        if contradiction {
+            ambiguous.insert(activity.id.clone());
+        }
+        if let Some((model, evidence, line)) = owner {
             owners.insert(
                 activity.id.clone(),
                 ActivityOwner {
@@ -171,19 +196,20 @@ pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> Acti
     }
 
     // Instructions and user messages belong to the earliest reliably matching
-    // inference input occurrence. Unmatched or ambiguous ones remain standalone.
+    // inference input occurrence in the same turn. Unmatched or ambiguous ones
+    // remain standalone; cross-turn sampling never transfers ownership.
     let candidates: Vec<&Activity> = order
         .iter()
         .copied()
         .filter(|a| matches!(a.kind, Kind::Instruction | Kind::User))
         .collect();
-    let mut ambiguous: BTreeSet<String> = BTreeSet::new();
     for model in order.iter().filter(|a| a.round.is_some()) {
         let round = model.round.as_ref().expect("model round");
         for occurrence in &round.inputs {
             let mut matches = candidates.iter().copied().filter(|activity| {
                 !owners.contains_key(&activity.id)
                     && !ambiguous.contains(&activity.id)
+                    && !turn_conflict(activity.turn.as_deref(), model.turn.as_deref())
                     && owns_input(activity, occurrence)
             });
             let Some(activity) = matches.next() else {
@@ -192,11 +218,11 @@ pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> Acti
             if matches.next().is_some() {
                 // Two independent activities claim the same recorded input.
                 // Neither may be folded into the brick without guessing.
-                for candidate in candidates
-                    .iter()
-                    .copied()
-                    .filter(|a| !owners.contains_key(&a.id) && owns_input(a, occurrence))
-                {
+                for candidate in candidates.iter().copied().filter(|a| {
+                    !owners.contains_key(&a.id)
+                        && !turn_conflict(a.turn.as_deref(), model.turn.as_deref())
+                        && owns_input(a, occurrence)
+                }) {
                     ambiguous.insert(candidate.id.clone());
                 }
                 continue;
@@ -241,12 +267,13 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
         let mut parents: Vec<(String, Evidence)> = Vec::new();
         for link in &activity.links {
             if let Link::Parent { parent, evidence } = link {
-                if session
-                    .resolve(parent)
-                    .is_some_and(|tool| tool.kind == Kind::Tool)
-                    && !parents.iter().any(|(id, _)| id == parent)
-                {
-                    parents.push((parent.clone(), *evidence));
+                if let Some(tool) = session.resolve(parent) {
+                    if tool.kind == Kind::Tool
+                        && !turn_conflict(activity.turn.as_deref(), tool.turn.as_deref())
+                        && !parents.iter().any(|(id, _)| id == parent)
+                    {
+                        parents.push((parent.clone(), *evidence));
+                    }
                 }
             }
         }
