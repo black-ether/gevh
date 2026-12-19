@@ -3459,6 +3459,8 @@ fn trunc(s: &str, max: usize) -> String {
 // ---- Changes tab: modified-file tiles and the side-by-side diff window ----
 
 const CHANGES_ORANGE: Color = Color::Rgb(255, 149, 0);
+/// Newly created files, in grid and tree alike; modified stays orange.
+const CHANGES_GREEN: Color = Color::Rgb(126, 211, 141);
 const FILE_GLYPH: &str = "\u{f044}";
 
 fn centered(f: &mut Frame, area: Rect, line: Line, style: Style) {
@@ -3723,6 +3725,11 @@ fn draw_changes(
         if inner.is_empty() {
             continue;
         }
+        let glyph_color = if file.is_new() {
+            CHANGES_GREEN
+        } else {
+            CHANGES_ORANGE
+        };
         let name_style = if is_selected {
             Style::new().fg(Color::White).bold()
         } else {
@@ -3760,14 +3767,14 @@ fn draw_changes(
         // Info shown grows with the grid level.
         let lines: Vec<Line> = match level {
             0 => vec![
-                Line::styled(FILE_GLYPH, Style::new().fg(CHANGES_ORANGE).bold()),
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
                 Line::styled(
                     trunc(file.file_name(), usize::from(inner.width)),
                     name_style,
                 ),
             ],
             1 => vec![
-                Line::styled(FILE_GLYPH, Style::new().fg(CHANGES_ORANGE).bold()),
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
                 Line::styled(
                     trunc(file.file_name(), usize::from(inner.width)),
                     name_style,
@@ -3776,7 +3783,7 @@ fn draw_changes(
                 Line::from(status_spans),
             ],
             2 => vec![
-                Line::styled(FILE_GLYPH, Style::new().fg(CHANGES_ORANGE).bold()),
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
                 Line::styled(
                     trunc(file.file_name(), usize::from(inner.width)),
                     name_style,
@@ -3787,7 +3794,7 @@ fn draw_changes(
                 Line::styled(trunc(&meta, usize::from(inner.width)), muted),
             ],
             _ => vec![
-                Line::styled(FILE_GLYPH, Style::new().fg(CHANGES_ORANGE).bold()),
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
                 Line::raw(""),
                 Line::styled(
                     trunc(file.file_name(), usize::from(inner.width)),
@@ -3819,7 +3826,7 @@ fn draw_changes(
             format!("…and {} more modified files", snapshot.truncated)
         } else {
             format!(
-                "rows {}–{} of {total_rows}  ·  arrows select, Enter diff",
+                "rows {}–{} of {total_rows}  ·  arrows select, Space open, click diff",
                 first_row + 1,
                 (first_row + rows_visible).min(total_rows)
             )
@@ -3837,7 +3844,8 @@ fn draw_changes(
 /// The dsa `-c` style tree: root/, ├──/╰── branches, dirs first,
 /// single-child chains flattened, files packed in columns with line
 /// counts. Only extensions present among modified files are in the tree;
-/// modified files are green with +/− counts, same-extension neighbours
+/// new files are green, modified orange (as in the grid), both with
+/// +/− counts; same-extension neighbours
 /// gray.
 fn draw_changes_tree(
     f: &mut Frame,
@@ -3849,7 +3857,7 @@ fn draw_changes_tree(
 ) {
     use crate::changes::{TreeFile, TreeNode};
     let palette = app.theme.palette();
-    let green = Color::Rgb(126, 211, 141);
+    let green = CHANGES_GREEN;
     let red = Color::Rgb(248, 130, 130);
     let count_gray = Color::Rgb(110, 116, 130);
     let guide = Style::new().fg(palette.muted).bg(bg);
@@ -3878,9 +3886,20 @@ fn draw_changes_tree(
         let mut spans = Vec::new();
         match file.modified {
             Some(index) => {
+                let name_color = if app
+                    .changes
+                    .snapshot
+                    .files
+                    .get(index)
+                    .is_some_and(|file| file.is_new())
+                {
+                    green
+                } else {
+                    CHANGES_ORANGE
+                };
                 spans.push(Span::styled(
                     display.to_owned(),
-                    Style::new().fg(green).bg(entry_bg).bold(),
+                    Style::new().fg(name_color).bg(entry_bg).bold(),
                 ));
                 if let Some(changed) = app.changes.snapshot.files.get(index) {
                     if changed.binary {

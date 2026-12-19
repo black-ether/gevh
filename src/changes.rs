@@ -43,6 +43,11 @@ impl ChangedFile {
         self.index == '?'
     }
 
+    /// Newly created: untracked, or staged as an addition.
+    pub(crate) fn is_new(&self) -> bool {
+        self.untracked() || self.index == 'A'
+    }
+
     pub(crate) fn deleted(&self) -> bool {
         self.index == 'D' || self.worktree == 'D'
     }

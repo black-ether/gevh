@@ -680,6 +680,15 @@ mod tests {
             .filter(|cell| cell.symbol() == "\u{f044}" && cell.fg == orange)
             .count();
         assert!(glyph_cells >= 3, "orange glyph cells: {glyph_cells}");
+        // The untracked fresh.txt tile glyph is green (new file).
+        let green = ratatui::style::Color::Rgb(126, 211, 141);
+        assert!(
+            buffer
+                .content
+                .iter()
+                .any(|cell| cell.symbol() == "\u{f044}" && cell.fg == green),
+            "new-file glyph is green"
+        );
 
         // Click pops the side-by-side diff for the selected file
         // (Enter/Space open the file itself; covered by their own test).
@@ -828,6 +837,7 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-qm", "init"]);
         std::fs::write(root.join("src/app.rs"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(root.join("src/fresh.rs"), "new\n").unwrap();
 
         let mut app = App::new();
         app.apply_changes_snapshot(crate::changes::snapshot_repo(&root));
@@ -843,9 +853,13 @@ mod tests {
         assert!(!text.contains("notes.md"), "md filtered out: {text}");
         assert!(text.contains("showing .rs"), "{text}");
         assert_eq!(app.hits.changes_view_buttons.len(), 1);
-        // Modified entry is green, the same-extension neighbour gray.
+        // Modified entry is orange (as in the grid), the new file green,
+        // the same-extension neighbour gray.
+        assert!(text.contains("fresh.rs"), "{text}");
         let green = ratatui::style::Color::Rgb(126, 211, 141);
+        let orange = ratatui::style::Color::Rgb(255, 149, 0);
         assert!(buffer.content.iter().any(|cell| cell.fg == green));
+        assert!(buffer.content.iter().any(|cell| cell.fg == orange));
         // Mode persists.
         let prefs = app.appearance_preferences();
         assert!(prefs.contains("changes_tree=true\n"), "{prefs}");
