@@ -803,6 +803,10 @@ impl<'a> ExecutionResource<'a> {
     pub fn operation_count(&self) -> usize {
         self.operations().count()
     }
+    /// Recorded results whose operation ownership could not be established.
+    pub fn unresolved_results(&self) -> Vec<super::operations::OperationResult<'a>> {
+        super::operations::execution_unresolved_results(self.session, self.activity)
+    }
     pub fn wrapper(&self) -> Option<super::operations::ExecutionWrapper<'a>> {
         super::operations::execution_wrapper(self.session, self.activity)
     }

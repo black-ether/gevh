@@ -305,6 +305,7 @@ pub(crate) fn decode_js_string(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
             '"' => decoded.push('"'),
             '`' => decoded.push('`'),
             '/' => decoded.push('/'),
+            '$' => decoded.push('$'),
             '\n' => (),
             '\r' => {
                 if chars.peek() == Some(&'\n') {
@@ -401,6 +402,8 @@ fn quoted_literals(input: &str) -> Vec<std::borrow::Cow<'_, str>> {
                 escaped = false;
             } else if byte == b'\\' {
                 escaped = true;
+            } else if matches!(byte, b'\n' | b'\r') && quote != b'`' {
+                break;
             } else if byte == quote {
                 closed = Some(end);
                 break;

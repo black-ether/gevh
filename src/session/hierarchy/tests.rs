@@ -1,6 +1,8 @@
 use super::super::playback::Playback;
 use super::*;
-use crate::session::{import, ApprovalState, Ingestor, OperationKind, QuestionState, Session};
+use crate::session::{
+    import, ApprovalState, Ingestor, OperationArguments, OperationKind, QuestionState, Session,
+};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
@@ -151,6 +153,12 @@ fn fingerprint(session: &Session) -> String {
     format!("{turns:?}|{rounds:?}|{executions:?}|{unassociated:?}|{ambiguous:?}")
 }
 
+fn unsupported_fields(args: &OperationArguments) -> Vec<(String, String)> {
+    args.unsupported_fields()
+        .map(|(key, raw)| (key.to_owned(), raw.to_owned()))
+        .collect()
+}
+
 fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
     let mut out = format!(
         "wrapper={:?};",
@@ -165,7 +173,7 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
         out.push_str(&format!("{}:{:?};", operation.index(), operation.kind()));
         if let Some(command) = operation.command() {
             out.push_str(&format!(
-                "command script={:?} recorded={:?} cwd={:?} status={:?} exit={:?} duration={:?} yielded={} session={:?} process={:?} native={:?} args={:?} approval={:?} result={:?};",
+                "command script={:?} recorded={:?} cwd={:?} status={:?} exit={:?} duration={:?} yielded={} session={:?} process={:?} native={:?} args={:?} unsupported={:?} approval={:?} result={:?};",
                 command.script(),
                 command.recorded_script(),
                 command.cwd(),
@@ -179,6 +187,7 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
                 command.process_id(),
                 command.native().map(|activity| activity.id().to_owned()),
                 command.arguments().raw(),
+                unsupported_fields(command.arguments()),
                 command.approval().map(|approval| (
                     approval.permissions().map(str::to_owned),
                     approval.justification().map(str::to_owned),
@@ -199,7 +208,7 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
         }
         if let Some(poll) = operation.poll() {
             out.push_str(&format!(
-                "poll kind={:?} session={:?} cell={:?} chars={:?} terminate={:?} referenced={:?} process={:?} args={:?} result={:?};",
+                "poll kind={:?} session={:?} cell={:?} chars={:?} terminate={:?} referenced={:?} process={:?} args={:?} unsupported={:?} result={:?};",
                 poll.kind(),
                 poll.session_id(),
                 poll.cell_id(),
@@ -208,6 +217,7 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
                 poll.referenced_command().map(|activity| activity.id().to_owned()),
                 poll.referenced_process_id(),
                 poll.arguments().raw(),
+                unsupported_fields(poll.arguments()),
                 poll.result().map(|result| (
                     result.text(),
                     result.exit_code(),
@@ -220,12 +230,13 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
         }
         if let Some(question) = operation.question() {
             out.push_str(&format!(
-                "question questions={:?} state={:?} accepted={:?} answer={:?} args={:?} result={:?};",
+                "question questions={:?} state={:?} accepted={:?} answer={:?} args={:?} unsupported={:?} result={:?};",
                 question.questions(),
                 question.state(),
                 question.accepted(),
                 question.answer(),
                 question.arguments().raw(),
+                unsupported_fields(question.arguments()),
                 question
                     .result()
                     .map(|result| (result.text(), result.value(), result.evidence())),
@@ -245,10 +256,11 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
         }
         if let Some(sleep) = operation.sleep() {
             out.push_str(&format!(
-                "sleep duration_ms={:?} completed={:?} args={:?} result={:?};",
+                "sleep duration_ms={:?} completed={:?} args={:?} unsupported={:?} result={:?};",
                 sleep.duration_ms(),
                 sleep.completed(),
                 sleep.arguments().raw(),
+                unsupported_fields(sleep.arguments()),
                 sleep.result().map(|result| (
                     result.text(),
                     result.wall_time_seconds(),
@@ -258,11 +270,12 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
         }
         if let Some(write) = operation.write() {
             out.push_str(&format!(
-                "write label={:?} path={:?} body={:?} args={:?} result={:?};",
+                "write label={:?} path={:?} body={:?} args={:?} unsupported={:?} result={:?};",
                 write.label(),
                 write.path(),
                 write.body(),
                 write.arguments().raw(),
+                unsupported_fields(write.arguments()),
                 write
                     .result()
                     .map(|result| (result.text(), result.evidence())),
@@ -270,10 +283,11 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
         }
         if let Some(generic) = operation.generic() {
             out.push_str(&format!(
-                "generic name={:?} args={:?} value={:?} results={:?};",
+                "generic name={:?} args={:?} value={:?} unsupported={:?} results={:?};",
                 generic.name(),
                 generic.raw_arguments(),
                 generic.arguments().value(),
+                unsupported_fields(generic.arguments()),
                 generic
                     .results()
                     .iter()
@@ -289,6 +303,21 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
             ));
         }
     }
+    out.push_str(&format!(
+        "unresolved={:?};",
+        execution
+            .unresolved_results()
+            .iter()
+            .map(|result| (
+                result.text(),
+                result.exit_code(),
+                result.session_id(),
+                result.output(),
+                result.wall_time_seconds(),
+                result.evidence(),
+            ))
+            .collect::<Vec<_>>()
+    ));
     out
 }
 
@@ -1531,6 +1560,820 @@ fn operations_match_across_offline_incremental_and_backward_playback() {
         .map(|line| playback.position(line).map(|(at, _)| at))
         .collect();
     for line in [total, total / 3, 1, total * 2 / 3, total / 2, total] {
+        let at = positions[line - 1].unwrap_or(Duration::ZERO);
+        playback.seek(at, &mut finalized);
+        let due = positions
+            .iter()
+            .filter(|position| position.is_some_and(|position| position <= at))
+            .count();
+        let mut prefix = Ingestor::new("codex", &path).unwrap();
+        let mut start = 0usize;
+        for row in playback_positions(text.as_bytes(), due) {
+            prefix.push(&text.as_bytes()[start..row]);
+            start = row;
+        }
+        let expected = if due == total {
+            prefix.finish()
+        } else {
+            prefix.snapshot().clone()
+        };
+        let actual = playback.open().or(finalized.as_ref()).unwrap();
+        assert_eq!(
+            fingerprint(actual),
+            fingerprint(&expected),
+            "seek line {line}"
+        );
+    }
+}
+
+fn exec_output(parts: Vec<Value>) -> Value {
+    let mut output = vec![json!({
+        "type": "input_text",
+        "text": "Script completed\nWall time 0.5 seconds\nOutput:\n"
+    })];
+    output.extend(parts);
+    Value::Array(output)
+}
+
+fn input_text(text: impl Into<String>) -> Value {
+    json!({"type": "input_text", "text": text.into()})
+}
+
+fn chunk_text(value: Value) -> Value {
+    input_text(value.to_string())
+}
+
+fn exec_session(input: &str, output: Value) -> Session {
+    let rows = vec![
+        user(1, "run script"),
+        custom_call_row(2, "call", input),
+        custom_output_row(3, "call", output),
+        usage("response-call", 1, 1),
+    ];
+    codex_rows(&rows)
+}
+
+fn executed_commands(session: &Session) -> Vec<String> {
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    execution
+        .operations()
+        .filter_map(|operation| operation.command().cloned())
+        .filter_map(|command| command.parsed_script().map(str::to_owned))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn owned_command_row(
+    offset: u64,
+    id: &str,
+    script: &str,
+    cwd: &str,
+    process_id: Option<u64>,
+    parent_call_id: &str,
+    started: u64,
+    completed: u64,
+    status: &str,
+    exit: i64,
+    output: &str,
+) -> Value {
+    const T0: u64 = 1_767_225_600_000;
+    let mut item = json!({
+        "type": "CommandExecution",
+        "id": id,
+        "command": ["pwsh", "-Command", script],
+        "cwd": cwd,
+        "source": "unified_exec",
+        "status": status,
+        "exit_code": exit,
+        "aggregated_output": output,
+        "durationMs": completed.saturating_sub(started),
+        "parent_call_id": parent_call_id
+    });
+    if let Some(process_id) = process_id {
+        item["process_id"] = json!(process_id);
+    }
+    json!({
+        "timestamp": format!("2026-01-01T00:00:{offset:02}.000Z"),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "turn_id": "t1",
+            "started_at_ms": T0 + started,
+            "completed_at_ms": T0 + completed,
+            "item": item
+        }
+    })
+}
+
+fn exec_native_session(input: &str, output: Value, commands: Vec<Value>) -> Session {
+    let mut rows = vec![
+        user(1, "run commands"),
+        custom_call_row(2, "call", input),
+        custom_output_row(3, "call", output),
+    ];
+    rows.extend(commands);
+    rows.push(usage("response-native", 1, 1));
+    codex_rows(&rows)
+}
+
+#[test]
+fn operations_assign_results_only_to_emitting_operations() {
+    let input = r#"await tools.exec_command({cmd:"first"}); text(await tools.exec_command({cmd:"second"}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "c2",
+        "wall_time_seconds": 0.2,
+        "exit_code": 7,
+        "output": "boom"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    let first = operations[0].command().expect("first command");
+    let second = operations[1].command().expect("second command");
+    assert_eq!(first.parsed_script(), Some("first"));
+    assert!(first.result().is_none());
+    assert_eq!(first.exit_code(), None);
+    assert_ne!(first.status(), Status::Failed);
+    assert_eq!(second.parsed_script(), Some("second"));
+    assert_eq!(
+        second.result().and_then(|result| result.exit_code()),
+        Some(7)
+    );
+    assert_eq!(
+        second.result().and_then(|result| result.output()),
+        Some("boom")
+    );
+    assert_eq!(second.status(), Status::Failed);
+    assert!(execution.unresolved_results().is_empty());
+
+    let input = r#"text(await tools.exec_command({cmd: dynamicValue})); text(await tools.exec_command({cmd:"second"}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "c-dynamic",
+        "wall_time_seconds": 0.3,
+        "exit_code": 3,
+        "output": "dynamic"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    let second = operations[1].command().expect("supported command");
+    assert_eq!(second.parsed_script(), Some("second"));
+    assert!(second.result().is_none());
+    assert_eq!(second.exit_code(), None);
+    let unresolved = execution.unresolved_results();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].exit_code(), Some(3));
+    assert_eq!(unresolved[0].output(), Some("dynamic"));
+}
+
+#[test]
+fn operations_preserve_non_chunk_exec_results_for_question_sleep_write_and_generic() {
+    let input = r#"text(await tools.request_user_input_async({questions:[{title:"Proceed?",options:["Yes","No"]}]}));
+text(await tools.sleep({duration_ms:20000}));
+text(await eval(load('write'))('src/a.rs', 'body'));
+text(await tools.custom_tool({value:42}));"#;
+    let output = exec_output(vec![
+        input_text(r#"{"accepted":true}"#),
+        input_text("Wall time: 20.0159 seconds\nSleep completed."),
+        input_text("written"),
+        input_text(r#"{"ok":true}"#),
+    ]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 4);
+    let question = operations[0].question().expect("question");
+    assert_eq!(question.state(), QuestionState::Accepted);
+    assert_eq!(question.accepted(), Some(true));
+    assert!(question.result().is_some());
+    let sleep = operations[1].sleep().expect("sleep");
+    assert_eq!(sleep.completed(), Some(true));
+    assert_eq!(
+        sleep.elapsed(),
+        Some(Duration::try_from_secs_f64(20.0159).unwrap())
+    );
+    assert!(sleep.result().is_some());
+    let write = operations[2].write().expect("write");
+    assert_eq!(write.label(), Some("src/a.rs"));
+    assert_eq!(write.body(), "body");
+    assert_eq!(
+        write.result().and_then(|result| result.text()),
+        Some("written")
+    );
+    let generic = operations[3].generic().expect("generic");
+    assert_eq!(generic.name(), Some("custom_tool"));
+    assert_eq!(generic.results().len(), 1);
+    assert_eq!(
+        generic.results()[0]
+            .value()
+            .and_then(|value| value.get("ok")),
+        Some(&json!(true))
+    );
+    assert!(execution.unresolved_results().is_empty());
+}
+
+#[test]
+fn operations_match_native_commands_using_compatible_evidence() {
+    let input = r#"text(await tools.exec_command({cmd:"denied command",sandbox_permissions:"require_escalated",justification:"Need access"})); text(await tools.exec_command({cmd:"actually ran"}));"#;
+    let native = owned_command_row(
+        4,
+        "native-second",
+        "actually ran",
+        "C:/repo",
+        Some(77),
+        "call",
+        2050,
+        2150,
+        "completed",
+        0,
+        "ok",
+    );
+    let session = exec_native_session(input, json!([]), vec![native]);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let commands: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| operation.command())
+        .collect();
+    assert_eq!(commands.len(), 2);
+    let denied = commands
+        .iter()
+        .find(|command| command.parsed_script() == Some("denied command"))
+        .unwrap();
+    let ran = commands
+        .iter()
+        .find(|command| command.parsed_script() == Some("actually ran"))
+        .unwrap();
+    assert!(denied.native().is_none());
+    assert_eq!(denied.script(), Some("denied command"));
+    assert_eq!(
+        denied
+            .approval()
+            .and_then(|approval| approval.justification()),
+        Some("Need access")
+    );
+    assert_eq!(ran.native_id(), Some("native-second"));
+    assert_eq!(ran.recorded_script(), Some("actually ran"));
+    assert_eq!(ran.script(), Some("actually ran"));
+    assert!(ran.approval().is_none());
+    assert_eq!(ran.status(), Status::Completed);
+    assert_eq!(ran.native_exit_code(), Some(0));
+}
+
+#[test]
+fn operations_reject_contradictory_native_commands_and_preserve_ambiguity_chronology() {
+    let input = r#"text(await tools.exec_command({cmd:"echo same",workdir:"C:/repo"}));"#;
+    let conflicting = owned_command_row(
+        4,
+        "native-conflict",
+        "echo same",
+        "C:/other",
+        None,
+        "call",
+        2050,
+        2150,
+        "completed",
+        0,
+        "wrong dir",
+    );
+    let session = exec_native_session(input, json!([]), vec![conflicting]);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let commands: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| operation.command())
+        .collect();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[0].native().is_none());
+    assert_eq!(commands[0].parsed_script(), Some("echo same"));
+    assert_eq!(commands[0].cwd(), Some("C:/repo"));
+    assert_eq!(commands[1].parsed_script(), None);
+    assert_eq!(commands[1].recorded_script(), Some("echo same"));
+    assert_eq!(commands[1].cwd(), Some("C:/other"));
+    assert_eq!(commands[1].native_id(), Some("native-conflict"));
+
+    // Process identity contradiction rejects an otherwise script-matching row.
+    let input = r#"text(await tools.exec_command({cmd:"echo proc"}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "proc",
+        "wall_time_seconds": 0.2,
+        "session_id": 5,
+        "output": "partial"
+    }))]);
+    let native = owned_command_row(
+        4,
+        "native-pid",
+        "echo proc",
+        "C:/repo",
+        Some(9),
+        "call",
+        2050,
+        2150,
+        "completed",
+        0,
+        "done",
+    );
+    let session = exec_native_session(input, output, vec![native]);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let commands: Vec<_> = execution
+        .operations()
+        .filter_map(|operation| operation.command().cloned())
+        .collect();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[0].native().is_none());
+    assert_eq!(commands[0].session_id(), Some(5));
+    assert_eq!(commands[1].parsed_script(), None);
+    assert_eq!(commands[1].native_id(), Some("native-pid"));
+
+    // Two identical candidates remain ambiguous; unmatched natives keep chronology.
+    let input = r#"text(await tools.exec_command({cmd:"echo same"}));"#;
+    let rows = vec![
+        owned_command_row(
+            4,
+            "native-a",
+            "echo same",
+            "C:/repo",
+            None,
+            "call",
+            2050,
+            2150,
+            "completed",
+            0,
+            "a",
+        ),
+        owned_command_row(
+            5,
+            "native-b",
+            "echo same",
+            "C:/repo",
+            None,
+            "call",
+            2060,
+            2160,
+            "completed",
+            0,
+            "b",
+        ),
+    ];
+    let session = exec_native_session(input, json!([]), rows);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let commands: Vec<_> = execution
+        .operations()
+        .filter_map(|operation| operation.command().cloned())
+        .collect();
+    assert_eq!(commands.len(), 3);
+    assert!(commands[0].native().is_none());
+    assert_eq!(commands[0].parsed_script(), Some("echo same"));
+    assert_eq!(commands[1].native_id(), Some("native-a"));
+    assert_eq!(commands[2].native_id(), Some("native-b"));
+
+    let input = r#"text(await tools.exec_command({cmd:"first parsed"})); text(await tools.exec_command({cmd:"second parsed"}));"#;
+    let rows = vec![
+        owned_command_row(
+            4,
+            "native-extra",
+            "extra native",
+            "C:/repo",
+            Some(123),
+            "call",
+            2040,
+            2050,
+            "completed",
+            0,
+            "extra",
+        ),
+        owned_command_row(
+            5,
+            "native-second",
+            "second parsed",
+            "C:/repo",
+            None,
+            "call",
+            2060,
+            2160,
+            "completed",
+            0,
+            "second",
+        ),
+    ];
+    let session = exec_native_session(input, json!([]), rows);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let commands: Vec<_> = execution
+        .operations()
+        .filter_map(|operation| operation.command().cloned())
+        .collect();
+    assert_eq!(commands.len(), 3);
+    assert!(commands[0].native().is_none());
+    assert_eq!(commands[0].parsed_script(), Some("first parsed"));
+    assert_eq!(commands[1].native_id(), Some("native-extra"));
+    assert!(commands[1].yielded());
+    assert_eq!(commands[1].process_id().as_deref(), Some("123"));
+    assert_eq!(commands[2].native_id(), Some("native-second"));
+    assert_eq!(commands[2].parsed_script(), Some("second parsed"));
+}
+
+#[test]
+fn operations_recognize_helpers_structurally_and_invalidate_redefinitions() {
+    let input = r#"store('x', 'async (cmd) => tools.exec_command({cmd})');
+await eval(load('x'))('echo one');
+store('x', 'plain string');
+await eval(load('x'))('echo two');"#;
+    let session = exec_session(input, json!([]));
+    assert_eq!(executed_commands(&session), ["echo one"]);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[1].unsupported().is_some());
+
+    let input = r#"store('note', 'exec_command is documented here');
+await eval(load('note'))('echo hi');"#;
+    let session = exec_session(input, json!([]));
+    assert!(executed_commands(&session).is_empty());
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    assert!(operations[0].unsupported().is_some());
+
+    let input = r#"store('fixed', 'async () => tools.exec_command({cmd:"fixed command"})');
+await eval(load('fixed'))('echo displayed');
+store('esc', 'async () => tools.exec_command({cmd:"fixed escalate",sandbox_permissions:"require_escalated",justification:"Fixed reason"})');
+await eval(load('esc'))('echo other');
+store('param', 'async (cmd, reason) => tools.exec_command({cmd: cmd, sandbox_permissions:"require_escalated", justification: reason, workdir:"C:/fixed"})');
+await eval(load('param'))('echo param', 'Because');"#;
+    let session = exec_session(input, json!([]));
+    assert_eq!(
+        executed_commands(&session),
+        ["fixed command", "fixed escalate", "echo param"]
+    );
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let commands: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| operation.command())
+        .collect();
+    assert_eq!(commands[2].cwd(), Some("C:/fixed"));
+    let approvals: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| operation.approval())
+        .collect();
+    assert_eq!(approvals.len(), 2);
+    assert_eq!(approvals[0].permissions(), Some("require_escalated"));
+    assert_eq!(approvals[0].justification(), Some("Fixed reason"));
+    assert_eq!(approvals[1].permissions(), Some("require_escalated"));
+    assert_eq!(approvals[1].justification(), Some("Because"));
+    assert_eq!(approvals[0].state(), ApprovalState::Requested);
+
+    let input = r#"store('opts', 'async (cmd, opts) => tools.exec_command({cmd, ...opts})');
+await eval(load('opts'))('echo opts', {sandbox_permissions:"require_escalated", justification:"Opt reason"});"#;
+    let session = exec_session(input, json!([]));
+    assert_eq!(executed_commands(&session), ["echo opts"]);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let approval = operations[0].approval().expect("forwarded approval");
+    assert_eq!(approval.permissions(), Some("require_escalated"));
+    assert_eq!(approval.justification(), Some("Opt reason"));
+    let command = operations[1].command().expect("forwarded command");
+    assert_eq!(command.sandbox_permissions(), Some("require_escalated"));
+
+    let input = r#"store('transform', 'async (cmd) => tools.exec_command({cmd: cmd.trim()})');
+await eval(load('transform'))('echo x');
+store('conditional', 'async (cmd) => flag ? tools.exec_command({cmd}) : tools.exec_command({cmd:"other"})');
+await eval(load('conditional'))('echo y');"#;
+    let session = exec_session(input, json!([]));
+    assert!(executed_commands(&session).is_empty());
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations
+        .iter()
+        .all(|operation| operation.unsupported().is_some()));
+
+    let done = exec_output(vec![]);
+    let rows = vec![
+        user(1, "store helper"),
+        custom_call_row(
+            2,
+            "call-store",
+            "store('x', 'async (cmd) => tools.exec_command({cmd})');",
+        ),
+        custom_output_row(
+            3,
+            "call-store",
+            json!([
+                {"type": "input_text", "text": "Script failed\nWall time 0.2 seconds\nOutput:\n"}
+            ]),
+        ),
+        custom_call_row(4, "call-use", "await eval(load('x'))('echo nope');"),
+        custom_output_row(5, "call-use", done),
+        usage("response-helper", 1, 1),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-use"))
+        .expect("second execution");
+    assert_eq!(execution.command_count(), 0);
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    assert!(operations[0].unsupported().is_some());
+}
+
+#[test]
+fn operations_preserve_unsupported_argument_fields() {
+    let input = r#"text(await tools.exec_command({cmd:"echo ok",sandbox_permissions: permissionsExpr, justification: reasonExpr, workdir: dirExpr, yield_time_ms: delayExpr}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "ok",
+        "wall_time_seconds": 0.1,
+        "exit_code": 0,
+        "output": "ok"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    let command = operations[0].command().expect("command");
+    assert_eq!(command.parsed_script(), Some("echo ok"));
+    assert_eq!(command.cwd(), None);
+    assert_eq!(command.yield_time_ms(), None);
+    assert_eq!(command.max_output_tokens(), None);
+    assert!(command.approval().is_none());
+    let arguments = command.arguments();
+    assert_eq!(
+        arguments.unsupported_field("sandbox_permissions"),
+        Some("permissionsExpr")
+    );
+    assert_eq!(
+        arguments.unsupported_field("justification"),
+        Some("reasonExpr")
+    );
+    assert_eq!(arguments.unsupported_field("workdir"), Some("dirExpr"));
+    assert_eq!(
+        arguments.unsupported_field("yield_time_ms"),
+        Some("delayExpr")
+    );
+    assert_eq!(arguments.unsupported_field("max_output_tokens"), None);
+    assert!(arguments.field("sandbox_permissions").is_none());
+    assert!(arguments.contains("sandbox_permissions"));
+    assert!(!arguments.contains("max_output_tokens"));
+    assert!(arguments.has_unsupported_fields());
+
+    let input = r#"text(await tools.exec_command({cmd:"echo esc", sandbox_permissions:"require_escalated", justification: reasonExpr}));"#;
+    let session = exec_session(input, json!([]));
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    let approval = operations[0].approval().expect("approval");
+    assert_eq!(approval.permissions(), Some("require_escalated"));
+    assert_eq!(approval.justification(), None);
+    let command = operations[1].command().expect("command");
+    assert_eq!(
+        command.arguments().unsupported_field("justification"),
+        Some("reasonExpr")
+    );
+
+    let input = r#"text(await tools.custom_tool({value: dynValue}));"#;
+    let session = exec_session(input, json!([]));
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let generic = execution
+        .operations()
+        .next()
+        .and_then(|operation| operation.generic().cloned())
+        .expect("generic");
+    assert_eq!(
+        generic.arguments().unsupported_field("value"),
+        Some("dynValue")
+    );
+    assert!(generic.arguments().value().is_some());
+}
+
+#[test]
+fn operations_recover_statements_after_unsupported_syntax_when_boundaries_are_reliable() {
+    let input = r#"const value = compute();
+text(await tools.exec_command({cmd:"echo later"}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "later",
+        "wall_time_seconds": 0.1,
+        "exit_code": 0,
+        "output": "later"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    assert!(operations[0]
+        .unsupported()
+        .unwrap()
+        .raw()
+        .contains("const value"));
+    let command = operations[1].command().expect("recovered command");
+    assert_eq!(command.parsed_script(), Some("echo later"));
+    assert_eq!(
+        command.result().and_then(|result| result.exit_code()),
+        Some(0)
+    );
+    assert!(execution.unresolved_results().is_empty());
+
+    let input = r#"Promise.all([tools.wait({session_id:1})])
+text(await tools.exec_command({cmd:"echo later"}))"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "later",
+        "wall_time_seconds": 0.1,
+        "exit_code": 0,
+        "output": "later"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    assert_eq!(
+        operations[1]
+            .command()
+            .and_then(|command| command.parsed_script()),
+        Some("echo later")
+    );
+    assert_eq!(
+        operations[1]
+            .command()
+            .and_then(|command| command.result())
+            .and_then(|result| result.exit_code()),
+        Some(0)
+    );
+
+    let input = r#"if (flag) {
+  text(await tools.exec_command({cmd:"conditional"}));
+}
+text(await tools.exec_command({cmd:"after"}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "maybe",
+        "wall_time_seconds": 0.1,
+        "exit_code": 0,
+        "output": "maybe conditional"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    let after = operations[1].command().expect("after command");
+    assert_eq!(after.parsed_script(), Some("after"));
+    assert!(after.result().is_none());
+    assert_eq!(execution.unresolved_results().len(), 1);
+
+    let input = "const broken = \"unterminated\ntext(await tools.exec_command({cmd:\"later\"}));";
+    let session = exec_session(input, json!([]));
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    assert!(operations[0].unsupported().is_some());
+    assert!(operations
+        .iter()
+        .all(|operation| operation.command().is_none()));
+}
+
+#[test]
+fn operations_reject_malformed_strings_and_bound_deep_literals() {
+    let input = "text(await tools.exec_command({cmd:\"echo one\ntwo\"}));";
+    let session = exec_session(input, json!([]));
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    assert!(operations[0].unsupported().is_some());
+    assert!(executed_commands(&session).is_empty());
+
+    let input = r#"text(await tools.exec_command({cmd:"echo \xZZ"}));"#;
+    let session = exec_session(input, json!([]));
+    assert!(executed_commands(&session).is_empty());
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    assert!(operations[0].unsupported().is_some());
+
+    let input = r#"text(await tools.exec_command({cmd:`echo \$`}));"#;
+    let session = exec_session(input, json!([]));
+    assert_eq!(executed_commands(&session), ["echo $"]);
+
+    let depth = 5_000usize;
+    let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let input = format!("text(await tools.custom_tool({{value: {nested}}}));");
+    let session = exec_session(&input, json!([]));
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 1);
+    let generic = operations[0].generic().expect("generic");
+    assert!(generic
+        .arguments()
+        .unsupported_field("value")
+        .is_some_and(|raw| raw.starts_with("[[[")));
+}
+
+#[test]
+fn operations_adversarial_cases_match_across_prefixes() {
+    let rows = [
+        custom_call_row(
+            2,
+            "call-a",
+            r#"await tools.exec_command({cmd:"first"}); text(await tools.exec_command({cmd:"second"}));"#,
+        ),
+        custom_output_row(
+            3,
+            "call-a",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "c2",
+                "wall_time_seconds": 0.2,
+                "exit_code": 7,
+                "output": "boom"
+            }))]),
+        ),
+        custom_call_row(
+            4,
+            "call-b",
+            r#"text(await tools.exec_command({cmd: dynamicValue})); text(await tools.exec_command({cmd:"second"}));"#,
+        ),
+        custom_output_row(
+            5,
+            "call-b",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "c3",
+                "wall_time_seconds": 0.3,
+                "exit_code": 3,
+                "output": "dynamic"
+            }))]),
+        ),
+        custom_call_row(
+            6,
+            "call-c",
+            r#"const value = compute();
+text(await tools.exec_command({cmd:"later", workdir: dirExpr}));"#,
+        ),
+        custom_output_row(
+            7,
+            "call-c",
+            exec_output(vec![input_text(r#"{"accepted":true}"#)]),
+        ),
+        custom_call_row(
+            8,
+            "call-d",
+            r#"store('x', 'async (cmd) => tools.exec_command({cmd})');
+await eval(load('x'))('echo one');
+store('x', 'plain string');
+await eval(load('x'))('echo two');"#,
+        ),
+        custom_output_row(9, "call-d", exec_output(vec![input_text("done")])),
+    ];
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    let dir = crate::temp::TestDir::new("operations-adversarial");
+    let path = dir.join("rollout-adversarial.jsonl");
+    std::fs::write(&path, &text).unwrap();
+
+    let offline = import("codex", &path).unwrap();
+    let offline_fingerprint = fingerprint(&offline);
+    let mut incremental = Ingestor::new("codex", &path).unwrap();
+    for chunk in text.as_bytes().chunks(53) {
+        incremental.push(chunk);
+    }
+    let live = incremental.finish();
+    assert_eq!(fingerprint(&live), offline_fingerprint);
+
+    let (mut playback, finished) = Playback::load("codex", &path).unwrap();
+    let mut finalized = Some(finished);
+    let lines: Vec<&[u8]> = text
+        .as_bytes()
+        .split_inclusive(|byte| *byte == b'\n')
+        .collect();
+    let total = lines.len();
+    let positions: Vec<Option<Duration>> = (1..=total)
+        .map(|line| playback.position(line).map(|(at, _)| at))
+        .collect();
+    for line in [total, total / 2, 1, total / 3, total] {
         let at = positions[line - 1].unwrap_or(Duration::ZERO);
         playback.seek(at, &mut finalized);
         let due = positions

@@ -13,6 +13,8 @@ use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+const MAX_LITERAL_DEPTH: usize = 64;
+
 /// The kind of one ordered operation inside an execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {
@@ -27,10 +29,16 @@ pub enum OperationKind {
 }
 
 /// Parsed invocation arguments plus the original raw argument expression.
+///
+/// Supported literal fields are exposed through [`Self::value`]. Fields whose
+/// values were present but not structurally supported remain in `raw` and are
+/// listed by [`Self::unsupported_fields`] so callers can distinguish absence
+/// from unsupported evidence.
 #[derive(Clone, Debug, Default)]
 pub struct OperationArguments {
     raw: Option<String>,
     value: Option<Value>,
+    unsupported: BTreeMap<String, String>,
 }
 
 impl OperationArguments {
@@ -51,6 +59,22 @@ impl OperationArguments {
     }
     pub fn bool(&self, key: &str) -> Option<bool> {
         self.field(key).and_then(Value::as_bool)
+    }
+    /// Whether a field was present in the recorded arguments at all, either
+    /// with a supported literal value or as preserved unsupported evidence.
+    pub fn contains(&self, key: &str) -> bool {
+        self.field(key).is_some() || self.unsupported.contains_key(key)
+    }
+    pub fn unsupported_field(&self, key: &str) -> Option<&str> {
+        self.unsupported.get(key).map(String::as_str)
+    }
+    pub fn unsupported_fields(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.unsupported
+            .iter()
+            .map(|(key, raw)| (key.as_str(), raw.as_str()))
+    }
+    pub fn has_unsupported_fields(&self) -> bool {
+        !self.unsupported.is_empty()
     }
 }
 
@@ -948,10 +972,13 @@ fn is_chunk_value(value: &Value) -> bool {
         || value.get("wall_time_seconds").is_some()
 }
 
+struct EmittedOutput<'a> {
+    result: OperationResult<'a>,
+}
+
 struct ParsedOutput<'a> {
     wrapper: Option<ExecutionWrapper<'a>>,
-    chunks: Vec<OperationResult<'a>>,
-    results: Vec<OperationResult<'a>>,
+    outputs: Vec<EmittedOutput<'a>>,
 }
 
 fn parse_output<'a>(
@@ -960,14 +987,15 @@ fn parse_output<'a>(
     exec_mode: bool,
 ) -> ParsedOutput<'a> {
     let mut wrapper = None;
-    let mut chunks = Vec::new();
-    let mut results = Vec::new();
+    let mut outputs = Vec::new();
     for (content, evidence) in output_content_values(session, activity) {
         let mut parts = Vec::new();
         extract_text_parts(content, &mut parts);
         if parts.is_empty() {
             if content.is_object() || content.is_array() {
-                results.push(OperationResult::from_borrowed(content, evidence));
+                outputs.push(EmittedOutput {
+                    result: OperationResult::from_borrowed(content, evidence),
+                });
             }
             continue;
         }
@@ -985,28 +1013,49 @@ fn parse_output<'a>(
                         if is_chunk_value(&parsed) {
                             let mut result = OperationResult::from_text(text, evidence);
                             result.parsed = Some(parsed);
-                            chunks.push(result);
+                            outputs.push(EmittedOutput { result });
                             continue;
                         }
                     }
                 }
-                results.push(OperationResult::from_text(text, evidence));
+                outputs.push(EmittedOutput {
+                    result: OperationResult::from_text(text, evidence),
+                });
             } else {
-                results.push(OperationResult::from_text(text, evidence));
+                outputs.push(EmittedOutput {
+                    result: OperationResult::from_text(text, evidence),
+                });
             }
         }
     }
-    ParsedOutput {
-        wrapper,
-        chunks,
-        results,
-    }
+    ParsedOutput { wrapper, outputs }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+enum HelperValue {
+    Fixed(Value),
+    Param(String),
+}
+
+#[derive(Clone, Debug)]
+enum HelperArgument {
+    Property(String, HelperValue),
+    Spread(String),
+}
+
+#[derive(Clone, Debug)]
+struct CommandHelper {
+    params: Vec<String>,
+    arguments: Vec<HelperArgument>,
+}
+
+#[derive(Clone, Debug)]
 enum HelperKind {
-    Command,
-    Write,
+    /// Built-in command helper before any `store` redefinition.
+    DefaultCommand,
+    /// Built-in write helper before any `store` redefinition.
+    DefaultWrite,
+    Command(CommandHelper),
     Unsupported,
 }
 
@@ -1018,8 +1067,8 @@ struct Store {
 impl Store {
     fn new() -> Self {
         let mut helpers = BTreeMap::new();
-        helpers.insert(String::new(), HelperKind::Command);
-        helpers.insert("write".into(), HelperKind::Write);
+        helpers.insert(String::new(), HelperKind::DefaultCommand);
+        helpers.insert("write".into(), HelperKind::DefaultWrite);
         Self {
             values: BTreeMap::new(),
             helpers,
@@ -1028,11 +1077,21 @@ impl Store {
     fn helper(&self, key: &str) -> HelperKind {
         self.helpers
             .get(key)
-            .copied()
+            .cloned()
             .unwrap_or(HelperKind::Unsupported)
     }
-    fn set_helper(&mut self, key: &str, helper: HelperKind) {
-        self.helpers.insert(key.to_owned(), helper);
+    fn redefine(&mut self, key: &str, helper: Option<HelperKind>, value: Option<String>) {
+        self.helpers.remove(key);
+        self.values.remove(key);
+        match (helper, value) {
+            (Some(helper), None) => {
+                self.helpers.insert(key.to_owned(), helper);
+            }
+            (None, Some(value)) => {
+                self.values.insert(key.to_owned(), value);
+            }
+            _ => (),
+        }
     }
 }
 
@@ -1150,6 +1209,7 @@ fn scan_quoted(input: &str, start: usize) -> Option<(&str, usize, char)> {
                 let ch = input[pos..].chars().next()?;
                 pos += ch.len_utf8();
             }
+            b'\n' | b'\r' if quote != '`' => return None,
             byte if byte == quote_byte => {
                 return Some((&input[start + 1..pos], pos + 1, quote));
             }
@@ -1359,6 +1419,11 @@ enum JsValue {
     Unsupported,
 }
 
+struct ParsedObject {
+    map: Map<String, Value>,
+    unsupported: BTreeMap<String, String>,
+}
+
 fn skip_unsupported_expression(input: &str, start: usize, stop: &[u8]) -> usize {
     let bytes = input.as_bytes();
     let mut pos = start;
@@ -1433,7 +1498,12 @@ fn parse_number(input: &str, start: usize) -> Option<(Value, usize)> {
     }
 }
 
-fn parse_js_value(input: &str, start: usize, store: &Store) -> Option<(JsValue, usize)> {
+fn parse_js_value(
+    input: &str,
+    start: usize,
+    store: &Store,
+    depth: usize,
+) -> Option<(JsValue, usize)> {
     let pos = skip_trivia(input, start);
     let bytes = input.as_bytes();
     let byte = *bytes.get(pos)?;
@@ -1441,9 +1511,16 @@ fn parse_js_value(input: &str, start: usize, store: &Store) -> Option<(JsValue, 
         let (value, end, _) = parse_string_or_template(input, pos, store)?;
         return Some((JsValue::Supported(Value::String(value)), end));
     }
+    if depth >= MAX_LITERAL_DEPTH && matches!(byte, b'{' | b'[') {
+        let end = scan_balanced(input, pos)?;
+        return Some((JsValue::Unsupported, end));
+    }
     if byte == b'{' {
-        let (object, end) = parse_js_object(input, pos, store)?;
-        return Some((JsValue::Supported(Value::Object(object)), end));
+        let (object, end) = parse_js_object(input, pos, store, depth + 1)?;
+        if !object.unsupported.is_empty() {
+            return Some((JsValue::Unsupported, end));
+        }
+        return Some((JsValue::Supported(Value::Object(object.map)), end));
     }
     if byte == b'[' {
         let end = scan_balanced(input, pos)?;
@@ -1451,7 +1528,7 @@ fn parse_js_value(input: &str, start: usize, store: &Store) -> Option<(JsValue, 
         let mut items = Vec::new();
         let mut cursor = skip_trivia(inner, 0);
         while cursor < inner.len() {
-            let (value, next) = parse_js_value(inner, cursor, store)?;
+            let (value, next) = parse_js_value(inner, cursor, store, depth + 1)?;
             let next = skip_trivia(inner, next);
             match value {
                 JsValue::Supported(value) => items.push(value),
@@ -1490,6 +1567,9 @@ fn parse_js_value(input: &str, start: usize, store: &Store) -> Option<(JsValue, 
         }
     }
     let end = skip_unsupported_expression(input, pos, b",}]");
+    if end == pos {
+        return None;
+    }
     Some((JsValue::Unsupported, end))
 }
 
@@ -1497,10 +1577,15 @@ fn parse_js_object(
     input: &str,
     start: usize,
     store: &Store,
-) -> Option<(Map<String, Value>, usize)> {
+    depth: usize,
+) -> Option<(ParsedObject, usize)> {
+    if depth > MAX_LITERAL_DEPTH {
+        return None;
+    }
     let end = scan_balanced(input, start)?;
     let inner = &input[start + 1..end - 1];
     let mut map = Map::new();
+    let mut unsupported = BTreeMap::new();
     let mut pos = skip_trivia(inner, 0);
     while pos < inner.len() {
         let bytes = inner.as_bytes();
@@ -1523,9 +1608,15 @@ fn parse_js_object(
         if inner.as_bytes().get(pos) != Some(&b':') {
             return None;
         }
-        let (value, next) = parse_js_value(inner, pos + 1, store)?;
-        if let JsValue::Supported(value) = value {
-            map.insert(key, value);
+        let value_start = skip_trivia(inner, pos + 1);
+        let (value, next) = parse_js_value(inner, value_start, store, depth)?;
+        match value {
+            JsValue::Supported(value) => {
+                map.insert(key, value);
+            }
+            JsValue::Unsupported => {
+                unsupported.insert(key, inner[value_start..next].trim().to_owned());
+            }
         }
         pos = skip_trivia(inner, next);
         if pos >= inner.len() {
@@ -1539,13 +1630,14 @@ fn parse_js_object(
             break;
         }
     }
-    Some((map, end))
+    Some((ParsedObject { map, unsupported }, end))
 }
 
-fn arguments_from_map(map: Map<String, Value>, raw: &str) -> OperationArguments {
+fn arguments_from_object(object: ParsedObject, raw: &str) -> OperationArguments {
     OperationArguments {
         raw: Some(raw.to_owned()),
-        value: Some(Value::Object(map)),
+        value: Some(Value::Object(object.map)),
+        unsupported: object.unsupported,
     }
 }
 
@@ -1555,15 +1647,23 @@ fn parse_literal_arguments(input: &str, start: usize, store: &Store) -> Operatio
     let mut arguments = OperationArguments {
         raw: (!raw.is_empty()).then(|| raw.to_owned()),
         value: None,
+        unsupported: BTreeMap::new(),
     };
     if start >= input.len() {
         return arguments;
     }
-    if let Some((value, end)) = parse_js_value(input, start, store) {
-        if input[end..].trim().is_empty() {
-            if let JsValue::Supported(value) = value {
-                arguments.value = Some(value);
+    if input.as_bytes().get(start) == Some(&b'{') {
+        if let Some((object, end)) = parse_js_object(input, start, store, 0) {
+            if input[end..].trim().is_empty() {
+                arguments.value = Some(Value::Object(object.map));
+                arguments.unsupported = object.unsupported;
             }
+        }
+        return arguments;
+    }
+    if let Some((JsValue::Supported(value), end)) = parse_js_value(input, start, store, 0) {
+        if input[end..].trim().is_empty() {
+            arguments.value = Some(value);
         }
     }
     arguments
@@ -1670,27 +1770,365 @@ fn parse_load_key(input: &str) -> Option<String> {
     Some(key)
 }
 
-fn helper_from_definition(key: &str, value: &str) -> Option<HelperKind> {
-    if value.contains("exec_command") {
-        return Some(HelperKind::Command);
+enum HelperDefinition {
+    NotFunction,
+    Helper(HelperKind),
+}
+
+fn parse_simple_params(inner: &str) -> Option<Vec<String>> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
     }
-    let function_like = value.contains("=>") || value.contains("function");
-    if function_like && value.contains("write_stdin") {
-        return Some(HelperKind::Unsupported);
+    let mut params = Vec::new();
+    let mut saw_trailing_comma = false;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            saw_trailing_comma = true;
+            continue;
+        }
+        if saw_trailing_comma
+            || !part.as_bytes().iter().all(|byte| is_ident_byte(*byte))
+            || part
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        if params.iter().any(|existing| existing == part) {
+            return None;
+        }
+        params.push(part.to_owned());
     }
-    if function_like && (value.contains("write") || value.contains("apply_patch")) {
-        return Some(HelperKind::Write);
+    Some(params)
+}
+
+enum FunctionHeader {
+    NotFunction,
+    Unsupported,
+    Parsed {
+        params: Vec<String>,
+        body_start: usize,
+    },
+}
+
+fn parse_function_header(value: &str) -> FunctionHeader {
+    let bytes = value.as_bytes();
+    let mut pos = skip_trivia(value, 0);
+    let mut had_async = false;
+    if keyword_at(value, pos, "async") {
+        had_async = true;
+        pos = skip_trivia(value, pos + "async".len());
     }
-    if key.is_empty() || key == "write" {
-        return Some(HelperKind::Unsupported);
+    if keyword_at(value, pos, "function") {
+        pos = skip_trivia(value, pos + "function".len());
+        let name_start = pos;
+        while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+            pos += 1;
+        }
+        if pos == name_start && bytes.get(pos) != Some(&b'(') {
+            return FunctionHeader::NotFunction;
+        }
+        pos = skip_trivia(value, pos);
+        if bytes.get(pos) != Some(&b'(') {
+            return FunctionHeader::Unsupported;
+        }
+    } else if bytes.get(pos) == Some(&b'(') {
+        // A plain parenthesized expression is only a function when followed by `=>`.
+    } else if pos < bytes.len() && is_ident_byte(bytes[pos]) && !bytes[pos].is_ascii_digit() {
+        let start = pos;
+        while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+            pos += 1;
+        }
+        let param = &value[start..pos];
+        let after = skip_trivia(value, pos);
+        if !value[after..].starts_with("=>") {
+            return FunctionHeader::NotFunction;
+        }
+        let body_start = skip_trivia(value, after + 2);
+        return FunctionHeader::Parsed {
+            params: vec![param.to_owned()],
+            body_start,
+        };
+    } else {
+        return FunctionHeader::NotFunction;
+    }
+    let Some(close) = scan_balanced(value, pos) else {
+        return if had_async {
+            FunctionHeader::Unsupported
+        } else {
+            FunctionHeader::NotFunction
+        };
+    };
+    let Some(params) = parse_simple_params(&value[pos + 1..close - 1]) else {
+        return FunctionHeader::Unsupported;
+    };
+    let after = skip_trivia(value, close);
+    if !value[after..].starts_with("=>") {
+        return if had_async {
+            FunctionHeader::Unsupported
+        } else {
+            FunctionHeader::NotFunction
+        };
+    }
+    FunctionHeader::Parsed {
+        params,
+        body_start: skip_trivia(value, after + 2),
+    }
+}
+
+fn parse_template_value_exact(raw: &str, params: &[String]) -> Option<HelperValue> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if matches!(bytes[0], b'\'' | b'"' | b'`') {
+        let (inner, end, quote) = scan_quoted(raw, 0)?;
+        if skip_trivia(raw, end) != raw.len() {
+            return None;
+        }
+        if quote == '`' && inner.contains("${") {
+            let inner = inner.trim();
+            let rest = inner.strip_prefix("${")?.strip_suffix('}')?.trim();
+            if rest.is_empty()
+                || !rest.as_bytes().iter().all(|byte| is_ident_byte(*byte))
+                || !params.iter().any(|param| param == rest)
+            {
+                return None;
+            }
+            return Some(HelperValue::Param(rest.to_owned()));
+        }
+        let value = decode_js_string(inner)?.into_owned();
+        return Some(HelperValue::Fixed(Value::String(value)));
+    }
+    if bytes[0].is_ascii_alphabetic() || matches!(bytes[0], b'_' | b'$') {
+        if bytes.iter().all(|byte| is_ident_byte(*byte)) {
+            let name = raw;
+            return match name {
+                "true" => Some(HelperValue::Fixed(Value::Bool(true))),
+                "false" => Some(HelperValue::Fixed(Value::Bool(false))),
+                "null" => Some(HelperValue::Fixed(Value::Null)),
+                _ if params.iter().any(|param| param == name) => {
+                    Some(HelperValue::Param(name.to_owned()))
+                }
+                _ => None,
+            };
+        }
+        return None;
+    }
+    if matches!(bytes[0], b'-' | b'+' | b'0'..=b'9') {
+        let (value, end) = parse_number(raw, 0)?;
+        return (skip_trivia(raw, end) == raw.len()).then_some(HelperValue::Fixed(value));
+    }
+    if matches!(bytes[0], b'[' | b'{') {
+        let empty_store = Store::new();
+        let (value, end) = parse_js_value(raw, 0, &empty_store, 0)?;
+        return match value {
+            JsValue::Supported(value) if skip_trivia(raw, end) == raw.len() => {
+                Some(HelperValue::Fixed(value))
+            }
+            _ => None,
+        };
     }
     None
+}
+
+fn parse_helper_command_arguments(inner: &str, params: &[String]) -> Option<Vec<HelperArgument>> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('{') {
+        let value = parse_template_value_exact(trimmed, params)?;
+        if matches!(
+            value,
+            HelperValue::Fixed(Value::String(_)) | HelperValue::Param(_)
+        ) {
+            return Some(vec![HelperArgument::Property("cmd".to_owned(), value)]);
+        }
+        return None;
+    }
+    let end = scan_balanced(trimmed, 0)?;
+    if skip_trivia(trimmed, end) != trimmed.len() {
+        return None;
+    }
+    let inner = &trimmed[1..end - 1];
+    let bytes = inner.as_bytes();
+    let mut properties: Vec<HelperArgument> = Vec::new();
+    let mut pos = skip_trivia(inner, 0);
+    while pos < inner.len() {
+        if inner[pos..].starts_with("...") {
+            let name_start = skip_trivia(inner, pos + 3);
+            let mut name_end = name_start;
+            while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+                name_end += 1;
+            }
+            let name = &inner[name_start..name_end];
+            if name.is_empty() || !params.iter().any(|param| param == name) {
+                return None;
+            }
+            properties.push(HelperArgument::Spread(name.to_owned()));
+            pos = skip_trivia(inner, name_end);
+        } else {
+            let key = if matches!(bytes[pos], b'\'' | b'"' | b'`') {
+                let (inner_key, next, quote) = scan_quoted(inner, pos)?;
+                if quote == '`' && inner_key.contains("${") {
+                    return None;
+                }
+                let key = decode_js_string(inner_key)?.into_owned();
+                pos = skip_trivia(inner, next);
+                key
+            } else {
+                let start = pos;
+                while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+                    pos += 1;
+                }
+                if pos == start || bytes[start].is_ascii_digit() {
+                    return None;
+                }
+                let key = inner[start..pos].to_owned();
+                pos = skip_trivia(inner, pos);
+                key
+            };
+            let value = if bytes.get(pos) == Some(&b':') {
+                let value_start = skip_trivia(inner, pos + 1);
+                let value_end = skip_unsupported_expression(inner, value_start, b",}");
+                if value_end <= value_start {
+                    return None;
+                }
+                let value = parse_template_value_exact(&inner[value_start..value_end], params)?;
+                pos = skip_trivia(inner, value_end);
+                value
+            } else if pos >= inner.len() || bytes.get(pos) == Some(&b',') {
+                if !params.iter().any(|param| param == &key) {
+                    return None;
+                }
+                HelperValue::Param(key.clone())
+            } else {
+                return None;
+            };
+            if properties.iter().any(
+                |entry| matches!(entry, HelperArgument::Property(existing, _) if existing == &key),
+            ) {
+                return None;
+            }
+            properties.push(HelperArgument::Property(key, value));
+        }
+        if pos >= inner.len() {
+            break;
+        }
+        if bytes.get(pos) != Some(&b',') {
+            return None;
+        }
+        pos = skip_trivia(inner, pos + 1);
+        if pos >= inner.len() {
+            break;
+        }
+    }
+    Some(properties)
+}
+
+fn parse_helper_body_expression(body: &str) -> Option<&str> {
+    let body = body.trim();
+    let expression = if body.starts_with('{') {
+        let end = scan_balanced(body, 0)?;
+        if skip_trivia(body, end) != body.len() {
+            return None;
+        }
+        let inner = body[1..end - 1].trim();
+        let rest = inner.strip_prefix("return")?;
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| is_ident_byte(*byte))
+        {
+            return None;
+        }
+        rest.trim()
+    } else {
+        body
+    };
+    let expression = expression.trim();
+    let expression = expression.strip_suffix(';').unwrap_or(expression).trim();
+    (!expression.is_empty()).then_some(expression)
+}
+
+fn classify_helper_definition(value: &str) -> HelperDefinition {
+    let trimmed = value.trim();
+    let (params, body_start) = match parse_function_header(trimmed) {
+        FunctionHeader::NotFunction => return HelperDefinition::NotFunction,
+        FunctionHeader::Unsupported => return HelperDefinition::Helper(HelperKind::Unsupported),
+        FunctionHeader::Parsed { params, body_start } => (params, body_start),
+    };
+    let Some(expression) = parse_helper_body_expression(&trimmed[body_start..]) else {
+        return HelperDefinition::Helper(HelperKind::Unsupported);
+    };
+    let bytes = expression.as_bytes();
+    let mut pos = skip_trivia(expression, 0);
+    if keyword_at(expression, pos, "await") {
+        pos = skip_trivia(expression, pos + "await".len());
+    }
+    if !keyword_at(expression, pos, "tools") {
+        return HelperDefinition::Helper(HelperKind::Unsupported);
+    }
+    pos = skip_trivia(expression, pos + "tools".len());
+    if bytes.get(pos) != Some(&b'.') {
+        return HelperDefinition::Helper(HelperKind::Unsupported);
+    }
+    pos = skip_trivia(expression, pos + 1);
+    let tool_start = pos;
+    while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        pos += 1;
+    }
+    if pos == tool_start {
+        return HelperDefinition::Helper(HelperKind::Unsupported);
+    }
+    let tool = &expression[tool_start..pos];
+    pos = skip_trivia(expression, pos);
+    if bytes.get(pos) != Some(&b'(') {
+        return HelperDefinition::Helper(HelperKind::Unsupported);
+    }
+    let Some(close) = scan_balanced(expression, pos) else {
+        return HelperDefinition::Helper(HelperKind::Unsupported);
+    };
+    if skip_trivia(expression, close) != expression.len() {
+        return HelperDefinition::Helper(HelperKind::Unsupported);
+    }
+    match tool {
+        "exec_command" => {
+            let Some(arguments) =
+                parse_helper_command_arguments(&expression[pos + 1..close - 1], &params)
+            else {
+                return HelperDefinition::Helper(HelperKind::Unsupported);
+            };
+            let Some(command) = arguments.iter().find_map(|entry| match entry {
+                HelperArgument::Property(key, value) if key == "cmd" => Some(value),
+                _ => None,
+            }) else {
+                return HelperDefinition::Helper(HelperKind::Unsupported);
+            };
+            let valid_command = match command {
+                HelperValue::Fixed(Value::String(_)) => true,
+                HelperValue::Param(name) => params.iter().any(|param| param == name),
+                _ => false,
+            };
+            if !valid_command {
+                return HelperDefinition::Helper(HelperKind::Unsupported);
+            }
+            HelperDefinition::Helper(HelperKind::Command(CommandHelper { params, arguments }))
+        }
+        _ => HelperDefinition::Helper(HelperKind::Unsupported),
+    }
 }
 
 fn parse_store_call<'a>(
     input: &'a str,
     store_start: usize,
     store: &mut Store,
+    apply_effects: bool,
 ) -> (Vec<PendingOp<'a>>, usize) {
     let bytes = input.as_bytes();
     let mut pos = skip_trivia(input, store_start + "store".len());
@@ -1737,7 +2175,7 @@ fn parse_store_call<'a>(
     }
     let value_start = skip_trivia(input, pos + 1);
     let parsed = if value_start < inner_end {
-        parse_js_value(input, value_start, store)
+        parse_js_value(input, value_start, store, 0)
     } else {
         None
     };
@@ -1745,22 +2183,30 @@ fn parse_store_call<'a>(
         let end = skip_trivia(input, end);
         (end == inner_end).then_some(value)
     });
+    if !apply_effects {
+        store.redefine(&key, None, None);
+        return (
+            vec![PendingOp::Unsupported {
+                raw: &input[store_start..close],
+                reason: "store effect was not established",
+            }],
+            close,
+        );
+    }
     match supported {
         Some(JsValue::Supported(Value::String(value))) => {
-            if let Some(helper) = helper_from_definition(&key, &value) {
-                store.values.remove(&key);
-                store.set_helper(&key, helper);
-            } else {
-                store.values.insert(key, value);
+            match classify_helper_definition(&value) {
+                HelperDefinition::NotFunction => {
+                    store.redefine(&key, None, Some(value));
+                }
+                HelperDefinition::Helper(helper) => {
+                    store.redefine(&key, Some(helper), None);
+                }
             }
             (Vec::new(), close)
         }
         _ => {
-            if key.is_empty() || key == "write" {
-                store.set_helper(&key, HelperKind::Unsupported);
-            } else {
-                store.values.remove(&key);
-            }
+            store.redefine(&key, None, None);
             (
                 vec![PendingOp::Unsupported {
                     raw: &input[store_start..close],
@@ -1770,6 +2216,80 @@ fn parse_store_call<'a>(
             )
         }
     }
+}
+
+fn parse_call_argument_values(
+    input: &str,
+    start: usize,
+    end: usize,
+    store: &Store,
+) -> Option<Vec<Value>> {
+    let inner = &input[start..end];
+    let mut values = Vec::new();
+    let mut pos = skip_trivia(inner, 0);
+    if pos >= inner.len() {
+        return Some(values);
+    }
+    loop {
+        let (value, next) = parse_js_value(inner, pos, store, 0)?;
+        let next = skip_trivia(inner, next);
+        match value {
+            JsValue::Supported(value) => values.push(value),
+            JsValue::Unsupported => return None,
+        }
+        if next >= inner.len() {
+            break;
+        }
+        if inner.as_bytes().get(next) != Some(&b',') {
+            return None;
+        }
+        pos = skip_trivia(inner, next + 1);
+        if pos >= inner.len() {
+            break;
+        }
+    }
+    Some(values)
+}
+
+fn resolve_command_helper(
+    helper: &CommandHelper,
+    args: &[Value],
+    raw: &str,
+) -> Option<(String, OperationArguments)> {
+    let mut map = Map::new();
+    for entry in &helper.arguments {
+        match entry {
+            HelperArgument::Property(key, template) => {
+                let value = match template {
+                    HelperValue::Fixed(value) => value.clone(),
+                    HelperValue::Param(name) => {
+                        let index = helper.params.iter().position(|param| param == name)?;
+                        args.get(index)?.clone()
+                    }
+                };
+                map.insert(key.clone(), value);
+            }
+            HelperArgument::Spread(name) => {
+                let index = helper.params.iter().position(|param| param == name)?;
+                if let Some(value) = args.get(index) {
+                    let object = value.as_object()?;
+                    for (key, value) in object {
+                        map.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+    let script = match map.get("cmd")? {
+        Value::String(script) => script.clone(),
+        _ => return None,
+    };
+    let arguments = OperationArguments {
+        raw: (!raw.trim().is_empty()).then(|| raw.trim().to_owned()),
+        value: Some(Value::Object(map)),
+        unsupported: BTreeMap::new(),
+    };
+    Some((script, arguments))
 }
 
 fn parse_eval_helper<'a>(
@@ -1845,7 +2365,7 @@ fn parse_eval_helper<'a>(
             }],
             close,
         ),
-        HelperKind::Write => {
+        HelperKind::DefaultWrite => {
             let mut cursor = skip_trivia(input, inner_start);
             let Some((label, label_end, _)) = parse_string_or_template(input, cursor, store) else {
                 return (
@@ -1888,6 +2408,7 @@ fn parse_eval_helper<'a>(
             let arguments = OperationArguments {
                 raw: Some(input[inner_start..inner_end].trim().to_owned()),
                 value: None,
+                unsupported: BTreeMap::new(),
             };
             (
                 vec![PendingOp::Write {
@@ -1898,7 +2419,7 @@ fn parse_eval_helper<'a>(
                 close,
             )
         }
-        HelperKind::Command => {
+        HelperKind::DefaultCommand => {
             let mut cursor = skip_trivia(input, inner_start);
             let Some((script, script_end, _)) = parse_string_or_template(input, cursor, store)
             else {
@@ -1930,6 +2451,45 @@ fn parse_eval_helper<'a>(
                 }
             } else {
                 OperationArguments::default()
+            };
+            let cwd = arguments
+                .string("workdir")
+                .or_else(|| arguments.string("cwd"))
+                .map(str::to_owned);
+            let approval = approval_from_arguments(&arguments);
+            let mut ops = Vec::new();
+            if let Some(approval) = approval.clone() {
+                ops.push(PendingOp::Approval(approval));
+            }
+            ops.push(PendingOp::Command {
+                parsed_script: script,
+                cwd,
+                arguments,
+                approval,
+            });
+            (ops, close)
+        }
+        HelperKind::Command(helper) => {
+            let Some(args) = parse_call_argument_values(input, inner_start, inner_end, store)
+            else {
+                return (
+                    vec![PendingOp::Unsupported {
+                        raw,
+                        reason: "unsupported helper arguments",
+                    }],
+                    close,
+                );
+            };
+            let caller_raw = input[inner_start..inner_end].trim();
+            let Some((script, arguments)) = resolve_command_helper(&helper, &args, caller_raw)
+            else {
+                return (
+                    vec![PendingOp::Unsupported {
+                        raw,
+                        reason: "helper command is not a supported literal",
+                    }],
+                    close,
+                );
             };
             let cwd = arguments
                 .string("workdir")
@@ -2068,7 +2628,7 @@ fn parse_tools_call<'a>(
                     close,
                 );
             }
-            let Some((map, obj_end)) = parse_js_object(inner, args_start, store) else {
+            let Some((object, obj_end)) = parse_js_object(inner, args_start, store, 0) else {
                 return (
                     vec![PendingOp::Unsupported {
                         raw: raw_call,
@@ -2086,7 +2646,7 @@ fn parse_tools_call<'a>(
                     close,
                 );
             }
-            let Some(Value::String(script)) = map.get("cmd").cloned() else {
+            let Some(Value::String(script)) = object.map.get("cmd").cloned() else {
                 return (
                     vec![PendingOp::Unsupported {
                         raw: raw_call,
@@ -2096,7 +2656,7 @@ fn parse_tools_call<'a>(
                 );
             };
             let raw_args = &inner[args_start..obj_end];
-            let arguments = arguments_from_map(map, raw_args);
+            let arguments = arguments_from_object(object, raw_args);
             let cwd = arguments
                 .string("workdir")
                 .or_else(|| arguments.string("cwd"))
@@ -2124,7 +2684,7 @@ fn parse_tools_call<'a>(
                     close,
                 );
             }
-            let Some((map, obj_end)) = parse_js_object(inner, args_start, store) else {
+            let Some((object, obj_end)) = parse_js_object(inner, args_start, store, 0) else {
                 return (
                     vec![PendingOp::Unsupported {
                         raw: raw_call,
@@ -2143,7 +2703,7 @@ fn parse_tools_call<'a>(
                 );
             }
             let raw_args = &inner[args_start..obj_end];
-            let arguments = arguments_from_map(map, raw_args);
+            let arguments = arguments_from_object(object, raw_args);
             let Some(session_id) = arguments.field("session_id").and_then(id_u64) else {
                 return (
                     vec![PendingOp::Unsupported {
@@ -2169,7 +2729,7 @@ fn parse_tools_call<'a>(
         }
         "sleep" => {
             let arguments = if first_byte == b'{' {
-                let Some((map, obj_end)) = parse_js_object(inner, args_start, store) else {
+                let Some((object, obj_end)) = parse_js_object(inner, args_start, store, 0) else {
                     return (
                         vec![PendingOp::Unsupported {
                             raw: raw_call,
@@ -2187,7 +2747,7 @@ fn parse_tools_call<'a>(
                         close,
                     );
                 }
-                arguments_from_map(map, &inner[args_start..obj_end])
+                arguments_from_object(object, &inner[args_start..obj_end])
             } else {
                 parse_literal_arguments(inner, args_start, store)
             };
@@ -2205,7 +2765,7 @@ fn parse_tools_call<'a>(
         }
         "request_user_input_async" | "request_user_input" => {
             let arguments = if first_byte == b'{' {
-                let Some((map, obj_end)) = parse_js_object(inner, args_start, store) else {
+                let Some((object, obj_end)) = parse_js_object(inner, args_start, store, 0) else {
                     return (
                         vec![PendingOp::Unsupported {
                             raw: raw_call,
@@ -2223,7 +2783,7 @@ fn parse_tools_call<'a>(
                         close,
                     );
                 }
-                arguments_from_map(map, &inner[args_start..obj_end])
+                arguments_from_object(object, &inner[args_start..obj_end])
             } else {
                 parse_literal_arguments(inner, args_start, store)
             };
@@ -2238,7 +2798,7 @@ fn parse_tools_call<'a>(
         }
         "wait" => {
             let arguments = if first_byte == b'{' {
-                let Some((map, obj_end)) = parse_js_object(inner, args_start, store) else {
+                let Some((object, obj_end)) = parse_js_object(inner, args_start, store, 0) else {
                     return (
                         vec![PendingOp::Unsupported {
                             raw: raw_call,
@@ -2256,7 +2816,7 @@ fn parse_tools_call<'a>(
                         close,
                     );
                 }
-                arguments_from_map(map, &inner[args_start..obj_end])
+                arguments_from_object(object, &inner[args_start..obj_end])
             } else {
                 parse_literal_arguments(inner, args_start, store)
             };
@@ -2299,10 +2859,251 @@ fn parse_tools_call<'a>(
     }
 }
 
-fn parse_js_operations<'a>(input: &'a str, store: &mut Store) -> Vec<PendingOp<'a>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emission {
+    None,
+    Supported,
+    Unsupported,
+}
+
+struct ParsedOp<'a> {
+    pending: PendingOp<'a>,
+    emission: Emission,
+}
+
+fn pending_consumes_result(pending: &PendingOp<'_>) -> bool {
+    matches!(
+        pending,
+        PendingOp::Command { .. }
+            | PendingOp::Poll { .. }
+            | PendingOp::Question { .. }
+            | PendingOp::Sleep { .. }
+            | PendingOp::Write { .. }
+            | PendingOp::Generic { .. }
+    )
+}
+
+fn leading_keyword(input: &str, start: usize) -> &str {
+    let bytes = input.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        pos += 1;
+    }
+    &input[start..pos]
+}
+
+fn unsupported_controls_flow(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    matches!(
+        leading_keyword(trimmed, 0),
+        "if" | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "try"
+            | "with"
+            | "function"
+            | "class"
+            | "return"
+            | "throw"
+            | "break"
+            | "continue"
+    )
+}
+
+fn contains_text_output_call(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let mut prev_non_ws = None;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if matches!(byte, b'\'' | b'"' | b'`') {
+            let Some((_, end, _)) = scan_quoted(raw, pos) else {
+                return true;
+            };
+            prev_non_ws = Some(b'`');
+            pos = end;
+            continue;
+        }
+        if byte == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            pos = raw[pos..]
+                .find('\n')
+                .map_or(raw.len(), |offset| pos + offset + 1);
+            continue;
+        }
+        if byte == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            pos = raw[pos + 2..]
+                .find("*/")
+                .map_or(raw.len(), |offset| pos + 2 + offset + 2);
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$') {
+            let start = pos;
+            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+                pos += 1;
+            }
+            if &raw[start..pos] == "text" && prev_non_ws != Some(b'.') {
+                let open = skip_trivia(raw, pos);
+                if bytes.get(open) == Some(&b'(') {
+                    return true;
+                }
+            }
+            prev_non_ws = Some(b'a');
+            continue;
+        }
+        if !byte.is_ascii_whitespace() {
+            prev_non_ws = Some(byte);
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn starts_recognizable_statement(input: &str, start: usize) -> bool {
+    let mut pos = skip_trivia(input, start);
+    if keyword_at(input, pos, "await") {
+        pos = skip_trivia(input, pos + "await".len());
+    }
+    keyword_at(input, pos, "text")
+        || keyword_at(input, pos, "store")
+        || keyword_at(input, pos, "eval")
+        || keyword_at(input, pos, "tools")
+}
+
+fn can_end_statement_at_newline(raw_prefix: &str, last: u8) -> bool {
+    if matches!(
+        last,
+        b'=' | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'!'
+            | b'~'
+            | b'<'
+            | b'>'
+            | b'?'
+            | b':'
+            | b','
+            | b'.'
+            | b'('
+            | b'['
+            | b'{'
+    ) {
+        return false;
+    }
+    let keyword = leading_keyword(raw_prefix.trim_start(), 0);
+    if matches!(
+        keyword,
+        "if" | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "try"
+            | "with"
+            | "function"
+            | "class"
+            | "else"
+            | "catch"
+            | "finally"
+    ) {
+        return raw_prefix.trim_end().ends_with('}');
+    }
+    true
+}
+
+fn unsupported_statement_end(input: &str, start: usize) -> (usize, usize) {
+    let bytes = input.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut pos = start;
+    let mut saw_top_level_block_close = false;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if matches!(byte, b'\'' | b'"' | b'`') {
+            let Some((_, end, _)) = scan_quoted(input, pos) else {
+                return (input.len(), input.len());
+            };
+            pos = end;
+            continue;
+        }
+        if byte == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            pos = input[pos..]
+                .find('\n')
+                .map_or(input.len(), |offset| pos + offset + 1);
+            continue;
+        }
+        if byte == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            pos = input[pos + 2..]
+                .find("*/")
+                .map_or(input.len(), |offset| pos + 2 + offset + 2);
+            continue;
+        }
+        match byte {
+            b'(' => stack.push(b')'),
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b')' | b'}' | b']' => {
+                if stack.last().copied() != Some(byte) {
+                    return (input.len(), input.len());
+                }
+                stack.pop();
+                if stack.is_empty() && byte == b'}' {
+                    saw_top_level_block_close = true;
+                }
+            }
+            b';' if stack.is_empty() => {
+                return (pos + 1, pos + 1);
+            }
+            b'\n' if stack.is_empty() => {
+                let next = skip_trivia(input, pos + 1);
+                if next >= input.len() {
+                    let end = input[start..pos].trim_end().len() + start;
+                    return (end, input.len());
+                }
+                if starts_recognizable_statement(input, next) {
+                    let mut prev = pos;
+                    while prev > start && bytes[prev - 1].is_ascii_whitespace() {
+                        prev -= 1;
+                    }
+                    let last = prev.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+                    let raw_prefix = &input[start..prev];
+                    let control_block_ok = !matches!(
+                        leading_keyword(raw_prefix.trim_start(), 0),
+                        "if" | "for"
+                            | "while"
+                            | "do"
+                            | "switch"
+                            | "try"
+                            | "with"
+                            | "function"
+                            | "class"
+                            | "else"
+                            | "catch"
+                            | "finally"
+                    ) || saw_top_level_block_close
+                        || raw_prefix.trim_end().ends_with('}');
+                    if control_block_ok
+                        && last.is_some_and(|last| can_end_statement_at_newline(raw_prefix, last))
+                    {
+                        return (prev, next);
+                    }
+                }
+            }
+            _ => (),
+        }
+        pos += 1;
+    }
+    (input.len(), input.len())
+}
+
+fn parse_js_operations<'a>(input: &'a str, store: &mut Store) -> Vec<ParsedOp<'a>> {
     let bytes = input.as_bytes();
     let mut ops = Vec::new();
     let mut pos = 0usize;
+    let mut reliable_store_flow = true;
     loop {
         pos = skip_statements(input, pos);
         if pos >= bytes.len() {
@@ -2324,28 +3125,46 @@ fn parse_js_operations<'a>(input: &'a str, store: &mut Store) -> Vec<PendingOp<'
         if keyword_at(input, pos, "await") {
             pos = skip_trivia(input, pos + "await".len());
         }
-        if keyword_at(input, pos, "store") {
-            let (mut parsed, end) = parse_store_call(input, pos, store);
-            ops.append(&mut parsed);
-            pos = end;
+        let parsed = if keyword_at(input, pos, "store") {
+            Some(parse_store_call(input, pos, store, reliable_store_flow))
         } else if keyword_at(input, pos, "eval") {
-            let (mut parsed, end) = parse_eval_helper(input, pos, store);
-            ops.append(&mut parsed);
-            pos = end;
+            Some(parse_eval_helper(input, pos, store))
         } else if keyword_at(input, pos, "tools") {
-            let (mut parsed, end) = parse_tools_call(input, pos, store);
-            ops.append(&mut parsed);
-            pos = end;
+            Some(parse_tools_call(input, pos, store))
         } else {
-            ops.push(PendingOp::Unsupported {
-                raw: &input[statement_start..],
-                reason: "unsupported expression",
-            });
-            break;
-        }
+            None
+        };
+        let Some((parsed, end)) = parsed else {
+            let (statement_end, next) = unsupported_statement_end(input, statement_start);
+            let raw = input[statement_start..statement_end].trim_end();
+            if !raw.is_empty() {
+                if unsupported_controls_flow(raw) {
+                    reliable_store_flow = false;
+                }
+                let emits = contains_text_output_call(raw);
+                ops.push(ParsedOp {
+                    pending: PendingOp::Unsupported {
+                        raw,
+                        reason: "unsupported expression",
+                    },
+                    emission: if emits {
+                        Emission::Unsupported
+                    } else {
+                        Emission::None
+                    },
+                });
+            }
+            if next <= statement_start {
+                break;
+            }
+            pos = next;
+            continue;
+        };
+        pos = end;
+        let mut closed = true;
         if text_parens > 0 {
-            let mut closed = 0;
-            while closed < text_parens {
+            let mut count = 0usize;
+            while count < text_parens {
                 pos = skip_trivia(input, pos);
                 if input[pos..].starts_with(".output")
                     && !input
@@ -2358,11 +3177,44 @@ fn parse_js_operations<'a>(input: &'a str, store: &mut Store) -> Vec<PendingOp<'
                 }
                 if bytes.get(pos) == Some(&b')') {
                     pos += 1;
-                    closed += 1;
+                    count += 1;
                     continue;
                 }
+                closed = false;
                 break;
             }
+        }
+        if !closed {
+            let (statement_end, next) = unsupported_statement_end(input, statement_start);
+            let raw = input[statement_start..statement_end].trim_end();
+            if !raw.is_empty() {
+                ops.push(ParsedOp {
+                    pending: PendingOp::Unsupported {
+                        raw,
+                        reason: "malformed text output expression",
+                    },
+                    emission: Emission::Unsupported,
+                });
+            }
+            if next <= statement_start {
+                break;
+            }
+            pos = next;
+            continue;
+        }
+        for pending in parsed {
+            let emission = if text_parens > 0 {
+                if pending_consumes_result(&pending) {
+                    Emission::Supported
+                } else if matches!(pending, PendingOp::Unsupported { .. }) {
+                    Emission::Unsupported
+                } else {
+                    Emission::None
+                }
+            } else {
+                Emission::None
+            };
+            ops.push(ParsedOp { pending, emission });
         }
     }
     ops
@@ -2411,6 +3263,13 @@ fn prior_store<'a>(session: &'a Session, current: &'a Activity) -> Store {
         let Some(input) = call.get("input").and_then(Value::as_str) else {
             continue;
         };
+        if parse_output(session, activity, true)
+            .wrapper
+            .and_then(|wrapper| wrapper.status())
+            != Some(Status::Completed)
+        {
+            continue;
+        }
         let _ = parse_js_operations(input, &mut store);
     }
     store
@@ -2424,11 +3283,13 @@ fn direct_arguments(call: &Value) -> OperationArguments {
             OperationArguments {
                 raw: Some(raw.clone()),
                 value,
+                unsupported: BTreeMap::new(),
             }
         }
         Some(value) => OperationArguments {
             raw: Some(value.to_string()),
             value: Some(value.clone()),
+            unsupported: BTreeMap::new(),
         },
         None => OperationArguments::default(),
     }
@@ -2727,15 +3588,171 @@ fn normalize_pending(detail: &mut OperationDetail<'_>) {
     }
 }
 
-pub(crate) fn execution_operations<'a>(
+fn recorded_command_value<'a>(session: &'a Session, activity: &'a Activity) -> Option<&'a Value> {
+    activity.details.iter().rev().find_map(|occurrence| {
+        let value = session.content.get(occurrence.content_id.as_deref()?)?;
+        value.get("command").map(|_| value)
+    })
+}
+
+fn native_command_matches_script(session: &Session, native: &Activity, script: &str) -> bool {
+    if let Some(recorded) = recorded_command_script(session, native) {
+        return recorded == script;
+    }
+    let Some(value) = recorded_command_value(session, native) else {
+        return false;
+    };
+    match value.get("command") {
+        Some(Value::String(command)) => command == script,
+        Some(Value::Array(items)) => {
+            let Some(args) = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+                return false;
+            };
+            if args.len() == 1 {
+                args[0] == script
+            } else {
+                args.join(" ") == script
+            }
+        }
+        _ => false,
+    }
+}
+
+fn normalized_path(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_owned()
+}
+
+fn native_matches_command(
+    session: &Session,
+    native: &Activity,
+    command: &CommandOperation<'_>,
+) -> bool {
+    let mut positive = false;
+    if let Some(parsed) = command.parsed_script.as_deref() {
+        if let Some(recorded) = recorded_command_script(session, native) {
+            if parsed != recorded {
+                return false;
+            }
+            positive = true;
+        } else if native_command_matches_script(session, native, parsed) {
+            positive = true;
+        } else {
+            return false;
+        }
+    }
+    if let (Some(parsed), Some(recorded)) = (
+        command.cwd.as_deref().filter(|cwd| !cwd.is_empty()),
+        recorded_command_cwd(session, native).filter(|cwd| !cwd.is_empty()),
+    ) {
+        if normalized_path(parsed) != normalized_path(recorded) {
+            return false;
+        }
+        positive = true;
+    }
+    let result_session = command
+        .result
+        .as_ref()
+        .and_then(OperationResult::session_id);
+    if let (Some(session_id), Some(process_id)) = (result_session, response_process_id(native)) {
+        if process_id != session_id.to_string() {
+            return false;
+        }
+        positive = true;
+    }
+    positive
+}
+
+fn attach_native_command<'a>(
     session: &'a Session,
-    activity: &'a Activity,
-) -> Vec<ExecutionOperation<'a>> {
-    if activity.kind == Kind::Retrieval {
+    command: &mut CommandOperation<'a>,
+    native: &'a Activity,
+) {
+    command.native = Some(native);
+    if let Some(script) = recorded_command_script(session, native) {
+        command.recorded_script = Some(script.to_owned());
+    }
+    if let Some(cwd) = recorded_command_cwd(session, native) {
+        if !cwd.is_empty() {
+            command.cwd = Some(cwd.to_owned());
+        }
+    }
+}
+
+fn assign_exec_outputs<'a>(
+    details: &mut [OperationDetail<'a>],
+    emissions: &[Emission],
+    outputs: Vec<EmittedOutput<'a>>,
+) -> Vec<OperationResult<'a>> {
+    let mut out_index = 0usize;
+    let mut blocked = false;
+    for (detail, emission) in details.iter_mut().zip(emissions.iter().copied()) {
+        match emission {
+            Emission::None => (),
+            Emission::Supported => {
+                if blocked {
+                    continue;
+                }
+                if let Some(output) = outputs.get(out_index) {
+                    assign_result_to_detail(detail, output.result.clone());
+                    out_index += 1;
+                }
+            }
+            Emission::Unsupported => {
+                blocked = true;
+            }
+        }
+    }
+    outputs
+        .into_iter()
+        .skip(out_index)
+        .map(|output| output.result)
+        .collect()
+}
+
+fn assign_direct_outputs<'a>(
+    details: &mut [OperationDetail<'a>],
+    outputs: Vec<OperationResult<'a>>,
+) -> Vec<OperationResult<'a>> {
+    if outputs.is_empty() {
+        return outputs;
+    }
+    if let Some(generic) = details.iter_mut().find_map(|detail| match detail {
+        OperationDetail::Generic(generic) => Some(generic),
+        _ => None,
+    }) {
+        generic.results.extend(outputs);
         return Vec::new();
     }
+    if let Some(detail) = details
+        .iter_mut()
+        .find(|detail| details_consume_result(detail))
+    {
+        if let Some(result) = outputs.last().cloned() {
+            assign_result_to_detail(detail, result);
+        }
+        let keep = outputs.len().saturating_sub(1);
+        return outputs.into_iter().take(keep).collect();
+    }
+    outputs
+}
+
+struct AnalyzedOperations<'a> {
+    operations: Vec<ExecutionOperation<'a>>,
+    unresolved_results: Vec<OperationResult<'a>>,
+}
+
+fn analyze_execution<'a>(session: &'a Session, activity: &'a Activity) -> AnalyzedOperations<'a> {
+    if activity.kind == Kind::Retrieval {
+        return AnalyzedOperations {
+            operations: Vec::new(),
+            unresolved_results: Vec::new(),
+        };
+    }
     let Some((call, invocation_evidence)) = call_occurrence(session, activity) else {
-        return Vec::new();
+        return AnalyzedOperations {
+            operations: Vec::new(),
+            unresolved_results: Vec::new(),
+        };
     };
     let name = call.get("name").and_then(Value::as_str);
     let exec_input = (name == Some("exec"))
@@ -2743,49 +3760,39 @@ pub(crate) fn execution_operations<'a>(
         .flatten();
     let exec_mode = exec_input.is_some();
     let parsed_output = parse_output(session, activity, exec_mode);
-    let pending = match exec_input {
+    let (pending, emissions) = match exec_input {
         Some(input) => {
             let mut store = prior_store(session, activity);
-            parse_js_operations(input, &mut store)
+            let parsed = parse_js_operations(input, &mut store);
+            let emissions = parsed.iter().map(|op| op.emission).collect();
+            let pending = parsed.into_iter().map(|op| op.pending).collect();
+            (pending, emissions)
         }
-        None => direct_pending(call),
+        None => {
+            let pending = direct_pending(call);
+            let emissions = vec![Emission::None; pending.len()];
+            (pending, emissions)
+        }
     };
     let mut details: Vec<OperationDetail<'a>> = pending
         .into_iter()
         .map(|pending| pending_to_detail(pending, session, activity, invocation_evidence))
         .collect();
-
-    if exec_mode {
-        let mut chunks = parsed_output.chunks.into_iter();
-        for detail in &mut details {
-            if !details_consume_result(detail) {
-                continue;
-            }
-            let Some(chunk) = chunks.next() else {
-                break;
-            };
-            assign_result_to_detail(detail, chunk);
-        }
-    } else if !parsed_output.results.is_empty() {
-        if let Some(generic) = details.iter_mut().find_map(|detail| match detail {
-            OperationDetail::Generic(generic) => Some(generic),
-            _ => None,
-        }) {
-            generic.results.extend(parsed_output.results);
-        } else if let Some(detail) = details
-            .iter_mut()
-            .find(|detail| details_consume_result(detail))
-        {
-            if let Some(result) = parsed_output.results.into_iter().last() {
-                assign_result_to_detail(detail, result);
-            }
-        }
-    }
+    let unresolved_results = if exec_mode {
+        assign_exec_outputs(&mut details, &emissions, parsed_output.outputs)
+    } else {
+        let outputs = parsed_output
+            .outputs
+            .into_iter()
+            .map(|output| output.result)
+            .collect();
+        assign_direct_outputs(&mut details, outputs)
+    };
 
     // Map recorded native CommandExecution activities onto parsed command
-    // operations, preferring explicit yielded process/session identity matches.
+    // operations only when available evidence is compatible. Ambiguous or
+    // contradictory natives stay as independent operations in chronology.
     let native_rows = super::hierarchy::execution_command_activities(session, activity);
-    let mut used = vec![false; native_rows.len()];
     let command_indices: Vec<usize> = details
         .iter()
         .enumerate()
@@ -2793,98 +3800,135 @@ pub(crate) fn execution_operations<'a>(
             matches!(detail, OperationDetail::Command(_)).then_some(index)
         })
         .collect();
-    for &index in &command_indices {
-        let session_id = match &details[index] {
-            OperationDetail::Command(command) => command
-                .result
-                .as_ref()
-                .and_then(OperationResult::session_id),
-            _ => None,
-        };
-        let Some(session_id) = session_id else {
-            continue;
-        };
-        if let Some((row_index, (native, _))) =
+    let candidate_sets: Vec<Vec<usize>> = command_indices
+        .iter()
+        .map(|&index| {
+            let OperationDetail::Command(command) = &details[index] else {
+                return Vec::new();
+            };
             native_rows
                 .iter()
                 .enumerate()
-                .find(|(row_index, (native, _))| {
-                    !used[*row_index]
-                        && response_process_id(native)
-                            .is_some_and(|pid| pid == session_id.to_string())
+                .filter_map(|(row_index, (native, _))| {
+                    native_matches_command(session, native, command).then_some(row_index)
                 })
-        {
-            if let OperationDetail::Command(command) = &mut details[index] {
-                command.native = Some(*native);
-                if let Some(script) = recorded_command_script(session, native) {
-                    command.recorded_script = Some(script.to_owned());
-                }
-                if let Some(cwd) = recorded_command_cwd(session, native) {
-                    if !cwd.is_empty() {
-                        command.cwd = Some(cwd.to_owned());
-                    }
-                }
+                .collect()
+        })
+        .collect();
+    let mut used_commands = vec![false; command_indices.len()];
+    let mut used_native = vec![false; native_rows.len()];
+    let mut native_positions: Vec<Option<usize>> = vec![None; details.len()];
+    loop {
+        let mut assigned_any = false;
+        for (position, &index) in command_indices.iter().enumerate() {
+            if used_commands[position] {
+                continue;
             }
-            used[row_index] = true;
+            let available: Vec<usize> = candidate_sets[position]
+                .iter()
+                .copied()
+                .filter(|row| !used_native[*row])
+                .collect();
+            if available.len() != 1 {
+                continue;
+            }
+            let row = available[0];
+            let referencing = candidate_sets
+                .iter()
+                .enumerate()
+                .filter(|(other_position, candidates)| {
+                    !used_commands[*other_position] && candidates.contains(&row)
+                })
+                .count();
+            if referencing != 1 {
+                continue;
+            }
+            let (native, _) = native_rows[row];
+            if let OperationDetail::Command(command) = &mut details[index] {
+                attach_native_command(session, command, native);
+            }
+            native_positions[index] = Some(row);
+            used_commands[position] = true;
+            used_native[row] = true;
+            assigned_any = true;
         }
-    }
-    let mut next_native = 0usize;
-    for &index in &command_indices {
-        if matches!(&details[index], OperationDetail::Command(command) if command.native.is_some())
-        {
-            continue;
-        }
-        while next_native < native_rows.len() && used[next_native] {
-            next_native += 1;
-        }
-        if next_native >= native_rows.len() {
+        if !assigned_any {
             break;
         }
-        let (native, _) = native_rows[next_native];
-        if let OperationDetail::Command(command) = &mut details[index] {
-            command.native = Some(native);
-            if let Some(script) = recorded_command_script(session, native) {
-                command.recorded_script = Some(script.to_owned());
-            }
-            if let Some(cwd) = recorded_command_cwd(session, native) {
-                if !cwd.is_empty() {
-                    command.cwd = Some(cwd.to_owned());
-                }
-            }
-        }
-        used[next_native] = true;
-        next_native += 1;
     }
-    for (index, (native, parent_evidence)) in native_rows.iter().enumerate() {
-        if used[index] {
+
+    let mut unmatched: Vec<(usize, OperationDetail<'a>)> = Vec::new();
+    for (row_index, (native, parent_evidence)) in native_rows.iter().enumerate() {
+        if used_native[row_index] {
             continue;
         }
         let script = recorded_command_script(session, native).map(str::to_owned);
         let cwd = recorded_command_cwd(session, native).map(str::to_owned);
-        details.push(OperationDetail::Command(CommandOperation {
-            session,
-            invocation: activity,
-            native: Some(native),
-            recorded_script: script,
-            parsed_script: None,
-            cwd,
-            arguments: OperationArguments::default(),
-            approval: None,
-            result: None,
-            yielded_session_id: None,
-            invocation_evidence: *parent_evidence,
-        }));
+        let process_session = response_process_id(native).and_then(|pid| pid.parse().ok());
+        unmatched.push((
+            row_index,
+            OperationDetail::Command(CommandOperation {
+                session,
+                invocation: activity,
+                native: Some(*native),
+                recorded_script: script,
+                parsed_script: None,
+                cwd,
+                arguments: OperationArguments::default(),
+                approval: None,
+                result: None,
+                yielded_session_id: process_session,
+                invocation_evidence: *parent_evidence,
+            }),
+        ));
+    }
+    if !unmatched.is_empty() {
+        let mut merged = Vec::with_capacity(details.len() + unmatched.len());
+        let mut unmatched_iter = unmatched.into_iter().peekable();
+        for (index, detail) in details.into_iter().enumerate() {
+            if let Some(row_index) = native_positions[index] {
+                while let Some((unmatched_row, _)) = unmatched_iter.peek() {
+                    if *unmatched_row < row_index {
+                        merged.push(unmatched_iter.next().unwrap().1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            merged.push(detail);
+        }
+        for (_, detail) in unmatched_iter {
+            merged.push(detail);
+        }
+        details = merged;
     }
 
     for detail in &mut details {
         normalize_pending(detail);
     }
 
-    details
-        .into_iter()
-        .enumerate()
-        .map(|(index, detail)| ExecutionOperation { index, detail })
-        .collect()
+    AnalyzedOperations {
+        operations: details
+            .into_iter()
+            .enumerate()
+            .map(|(index, detail)| ExecutionOperation { index, detail })
+            .collect(),
+        unresolved_results,
+    }
+}
+
+pub(crate) fn execution_operations<'a>(
+    session: &'a Session,
+    activity: &'a Activity,
+) -> Vec<ExecutionOperation<'a>> {
+    analyze_execution(session, activity).operations
+}
+
+pub(crate) fn execution_unresolved_results<'a>(
+    session: &'a Session,
+    activity: &'a Activity,
+) -> Vec<OperationResult<'a>> {
+    analyze_execution(session, activity).unresolved_results
 }
 
 fn direct_wrapper<'a>(
