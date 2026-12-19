@@ -273,7 +273,111 @@ fn argument_command_matches(v: &Value, script: &str) -> bool {
         .any(|key| v.get(key).is_some_and(|value| same(value)))
 }
 
-fn quoted_literals(input: &str) -> Vec<&str> {
+fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
+    let mut decoded = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            decoded.push('\\');
+            break;
+        };
+        match escape {
+            'n' => decoded.push('\n'),
+            'r' => decoded.push('\r'),
+            't' => decoded.push('\t'),
+            'b' => decoded.push('\u{0008}'),
+            'f' => decoded.push('\u{000c}'),
+            'v' => decoded.push('\u{000b}'),
+            '0' => decoded.push('\0'),
+            '\\' => decoded.push('\\'),
+            '\'' => decoded.push('\''),
+            '"' => decoded.push('"'),
+            '`' => decoded.push('`'),
+            '/' => decoded.push('/'),
+            '\n' => (),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            'x' => {
+                let mut digits = String::new();
+                for _ in 0..2 {
+                    if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                        digits.push(chars.next().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+                if digits.len() == 2 {
+                    if let Ok(value) = u32::from_str_radix(&digits, 16) {
+                        if let Some(ch) = char::from_u32(value) {
+                            decoded.push(ch);
+                            continue;
+                        }
+                    }
+                }
+                decoded.push('\\');
+                decoded.push('x');
+                decoded.push_str(&digits);
+            }
+            'u' => {
+                let mut digits = String::new();
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    while chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                        digits.push(chars.next().unwrap());
+                    }
+                    if chars.next() != Some('}') || digits.is_empty() || digits.len() > 6 {
+                        decoded.push('\\');
+                        decoded.push('u');
+                        decoded.push('{');
+                        decoded.push_str(&digits);
+                        continue;
+                    }
+                } else {
+                    for _ in 0..4 {
+                        if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                            digits.push(chars.next().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                    if digits.len() != 4 {
+                        decoded.push('\\');
+                        decoded.push('u');
+                        decoded.push_str(&digits);
+                        continue;
+                    }
+                }
+                if let Ok(value) = u32::from_str_radix(&digits, 16) {
+                    if let Some(ch) = char::from_u32(value) {
+                        decoded.push(ch);
+                        continue;
+                    }
+                }
+                decoded.push('\\');
+                decoded.push('u');
+                decoded.push_str(&digits);
+            }
+            other => {
+                decoded.push('\\');
+                decoded.push(other);
+            }
+        }
+    }
+    Cow::Owned(decoded)
+}
+
+fn quoted_literals(input: &str) -> Vec<std::borrow::Cow<'_, str>> {
     let mut literals = Vec::new();
     let bytes = input.as_bytes();
     let mut index = 0;
@@ -301,7 +405,7 @@ fn quoted_literals(input: &str) -> Vec<&str> {
         }
         if let Some(end) = closed {
             if let Ok(literal) = std::str::from_utf8(&bytes[start..end]) {
-                literals.push(literal);
+                literals.push(decode_js_string(literal));
             }
             index = end + 1;
         } else {

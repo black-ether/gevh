@@ -930,6 +930,29 @@ fn private_reference_hierarchy_coverage() {
     assert_eq!(rounds.len(), 45);
     assert_eq!(executions.len(), 39);
     assert_eq!(commands, 41);
+    assert_eq!(owned_commands, 41);
+    assert!(unassociated.is_empty());
     assert_eq!(access.info().turn_count, 4);
     assert_eq!(access.info().execution_count, 39);
+    for (command_line, invocation_line) in [(71, 69), (78, 76), (132, 130), (326, 324), (362, 360)]
+    {
+        let command = session
+            .activities
+            .iter()
+            .find(|activity| {
+                activity.kind == Kind::Command && activity.records[0].line == command_line
+            })
+            .unwrap_or_else(|| panic!("command at line {command_line}"));
+        let parent = command
+            .links
+            .iter()
+            .find_map(|link| match link {
+                Link::Parent { parent, .. } => Some(parent.as_str()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("command at line {command_line} has no parent"));
+        let tool = session.resolve(parent).unwrap();
+        assert_eq!(tool.kind, Kind::Tool);
+        assert_eq!(tool.records[0].line, invocation_line);
+    }
 }

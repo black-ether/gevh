@@ -1448,3 +1448,99 @@ fn codex_metadata_incremental_ingestion_matches_offline_import() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn escaped_code_mode_command_string_matches_exact_decoded_script() {
+    const T0: u64 = 1_767_225_600_000;
+    let script = "@'\nprint(\"one\")\nprint('two')\n'@ | python -";
+    let input = "text(await tools.exec_command({cmd:\"@'\\nprint(\\\"one\\\")\\nprint('two')\\n'@ | python -\",\"max_output_tokens\":100}));";
+    let mut reader = stream();
+    send(
+        &mut reader,
+        json!({
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "turn_id": "t1",
+                "name": "exec",
+                "call_id": "escaped",
+                "input": input
+            }
+        }),
+    );
+    send(
+        &mut reader,
+        json!({
+            "timestamp": "2026-01-01T00:00:02.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "started_at_ms": T0 + 1050,
+                "completed_at_ms": T0 + 1200,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "exec-escaped",
+                    "command": ["pwsh", "-Command", script],
+                    "cwd": "C:/repo",
+                    "source": "unified_exec",
+                    "status": "completed",
+                    "exit_code": 0,
+                    "aggregated_output": "one",
+                    "durationMs": 150
+                }
+            }
+        }),
+    );
+    send(
+        &mut reader,
+        json!({
+            "timestamp": "2026-01-01T00:00:03.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "started_at_ms": T0 + 1100,
+                "completed_at_ms": T0 + 1250,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "exec-other",
+                    "command": ["pwsh", "-Command", script.replace("two", "three")],
+                    "cwd": "C:/repo",
+                    "source": "unified_exec",
+                    "status": "completed",
+                    "exit_code": 0,
+                    "aggregated_output": "three",
+                    "durationMs": 150
+                }
+            }
+        }),
+    );
+    let session = reader.finish();
+    let tool = session
+        .activities
+        .iter()
+        .find(|activity| activity.kind == Kind::Tool)
+        .unwrap();
+    let commands: Vec<_> = session
+        .activities
+        .iter()
+        .filter(|activity| activity.kind == Kind::Command)
+        .collect();
+    assert_eq!(commands.len(), 2);
+    let matching = &commands[0];
+    let other = &commands[1];
+    assert!(matching.links.iter().any(|link| matches!(
+        link,
+        Link::Parent { parent, evidence: Evidence::Inferred } if parent == &tool.id
+    )));
+    assert!(
+        other.links.is_empty(),
+        "non-exact decoded text must stay uncorrelated"
+    );
+    let access = session.access();
+    let execution = access.execution(&tool.id).unwrap();
+    assert_eq!(execution.commands().count(), 1);
+    assert_eq!(execution.commands().next().unwrap().id(), matching.id);
+}
