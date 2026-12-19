@@ -557,7 +557,7 @@ fn removing_a_session_invalidates_references_without_cross_session_fallback() {
         None,
         "it never resolves to another session"
     );
-    assert_eq!(app.slot_in_wall(&pinned, false), None);
+    assert_eq!(app.slot_in_wall(&pinned, WallMode::Execution), None);
     app.prepare_detail(detail);
     assert_eq!(
         app.detail_view(detail).unwrap().pinned,
@@ -708,24 +708,31 @@ fn binding_one_view_resets_only_that_view() {
     let untouched_before = inspection(&app, untouched);
     {
         let view = app.win.views.get_mut(target);
-        view.in_context = true;
+        view.set_mode(WallMode::Context);
         view.size = Size::Large;
         view.sel = Some(1);
         view.scroll = 4;
         view.left = 3;
         view.context_panned = true;
-        view.other_wall = Some(crate::session_view::SavedWall {
-            selected: Some(DetailTarget::new(first, DetailId::Imported("old".into()))),
-            scroll: 9,
-            follow: false,
-            ..Default::default()
-        });
         view.reveal_mapped = true;
+        let execution = view.state_mut(WallMode::Execution);
+        execution.size = Size::Micro;
+        execution.sel = Some(2);
+        execution.scroll = 9;
+        execution.follow = false;
+        execution.wall_anchor = Some((
+            DetailTarget::new(first, DetailId::Imported("old".into())),
+            2,
+        ));
     }
     assert!(app.bind_session_view(target, second));
     let view = app.win.views.get(target);
     assert_eq!(view.session, Some(second));
-    assert!(view.in_context, "binding keeps the view's display mode");
+    assert_eq!(
+        view.mode,
+        WallMode::Context,
+        "binding keeps the view's display mode"
+    );
     assert_eq!(
         view.size,
         Size::Large,
@@ -733,10 +740,19 @@ fn binding_one_view_resets_only_that_view() {
     );
     assert_eq!(view.left, 0);
     assert!(!view.context_panned);
-    assert!(view.other_wall.is_none());
     assert!(view.wall_anchor.is_none());
     assert!(!view.reveal_mapped);
-    let expected = if view.in_context {
+    let execution = view.state(WallMode::Execution);
+    assert_eq!(
+        execution.size,
+        Size::Micro,
+        "binding keeps the other mode's brick size"
+    );
+    assert!(execution.sel.is_none());
+    assert_eq!(execution.scroll, 0);
+    assert!(execution.wall_anchor.is_none());
+    assert!(!execution.reveal_mapped);
+    let expected = if view.mode.is_context() {
         app.ws.get(second).unwrap().projection().context.count
     } else {
         app.ws.get(second).unwrap().projection().wall_ids.len()

@@ -769,7 +769,7 @@ impl App {
             let drag = self.context_drag.as_ref()?;
             self.session_view(drag.pane)
         });
-        if pan_view.is_some_and(|view| self.win.views.get(view).in_context) {
+        if pan_view.is_some_and(|view| self.win.views.get(view).mode.is_context()) {
             if m.kind == MouseEventKind::Drag(MouseButton::Middle) {
                 self.drag_context(m.column, m.row, viewport_h);
                 return;
@@ -985,7 +985,7 @@ impl App {
                             .find(|(_, rect)| rect.contains(position))
                             .map(|(event, _)| *event);
                         let view = self.win.views.get_mut(view);
-                        if view.in_context {
+                        if view.mode.is_context() {
                             view.context_panned = false;
                         }
                         view.sel = selected;

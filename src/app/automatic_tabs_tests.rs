@@ -614,7 +614,10 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
     assert_ne!(first_view, manual_view);
     assert_eq!(app.win.views.get(first_view).session, Some(first_id));
     assert_eq!(app.win.views.get(manual_view).session, Some(first_id));
-    app.win.views.get_mut(first_view).in_context = true;
+    app.win
+        .views
+        .get_mut(first_view)
+        .set_mode(WallMode::Context);
     app.win.views.get_mut(manual_view).size = Size::Large;
 
     let label = app.ws.get(first_id).unwrap().tab_label();
@@ -640,7 +643,7 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
     app.choose_session(index, false);
     assert_eq!(app.view_session(manual_view), second_id);
     assert_eq!(app.view_session(first_view), first_id);
-    assert!(!app.win.views.get(manual_view).in_context);
+    assert_eq!(app.win.views.get(manual_view).mode, WallMode::Execution);
     assert_eq!(app.win.views.get(manual_view).size, Size::Large);
     assert_eq!(
         session_tabs(&app, pane).len(),

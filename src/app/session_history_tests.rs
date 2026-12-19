@@ -435,7 +435,7 @@ fn manual_historical_inspection_survives_empty_presentation_and_new_sessions() {
     );
     {
         let historical = app.win.views.get_mut(view);
-        historical.in_context = true;
+        historical.set_mode(WallMode::Context);
         historical.size = Size::Large;
         historical.scroll = 3;
     }
@@ -456,7 +456,7 @@ fn manual_historical_inspection_survives_empty_presentation_and_new_sessions() {
     assert_eq!(session_tabs(&app, pane).len(), 2);
     assert_eq!(app.view_session(view), first);
     assert!(!app.win.views.get(view).automatic);
-    assert!(app.win.views.get(view).in_context);
+    assert_eq!(app.win.views.get(view).mode, WallMode::Context);
     assert_eq!(app.win.views.get(view).size, Size::Large);
     assert_eq!(app.win.views.get(view).scroll, 3);
     let automatic = session_tabs(&app, pane)

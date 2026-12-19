@@ -18,7 +18,7 @@ use crate::data::{self, Event, Question, QuestionSource, Status};
 use crate::layout::{Flow, Size};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Repository;
-use crate::session_view::{SavedWall, SessionView, SessionViewId, Views};
+use crate::session_view::{SessionView, SessionViewId, Views, WallMode};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
@@ -580,11 +580,16 @@ impl App {
         bound.unwrap_or_else(|| self.ws.default_id())
     }
 
-    /// Whether the Session view an unpinned Detail reads is showing Context. Detail
+    /// The wall mode of the Session view an unpinned Detail reads. Detail
     /// presentation follows the same view its selection comes from.
-    pub(crate) fn detail_in_context(&self) -> bool {
+    pub(crate) fn detail_mode(&self) -> WallMode {
         self.default_view_id()
-            .is_some_and(|id| self.win.views.get(id).in_context)
+            .map_or(WallMode::Execution, |id| self.win.views.get(id).mode)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detail_in_context(&self) -> bool {
+        self.detail_mode().is_context()
     }
 
     /// The Session view for one Session-tab compatibility slot: `None` is the
@@ -703,15 +708,20 @@ impl App {
         self.win.answers.retain(|tab, _| tabs.contains(tab));
     }
 
-    /// Slots in the view's current mode, read from the record the view is bound to.
-    /// An installed snapshot projects its own count; a demo record reads its shared
-    /// arrival count.
-    pub(crate) fn slots(&self, view: &SessionView) -> usize {
+    /// Slots in `mode` for the view, read from the record the view is bound to.
+    /// An installed snapshot projects its own per-mode count; a demo record reads
+    /// its shared arrival count.
+    pub(crate) fn mode_slots(&self, view: &SessionView, mode: WallMode) -> usize {
         match view.session.and_then(|session| self.ws.get(session)) {
-            Some(record) if record.snapshot().is_some() => view.slots,
+            Some(record) if record.snapshot().is_some() => view.state(mode).slots,
             Some(record) => record.events().len(),
             None => 0,
         }
+    }
+
+    /// Slots in the view's current mode.
+    pub(crate) fn slots(&self, view: &SessionView) -> usize {
+        self.mode_slots(view, view.mode)
     }
 
     // ---- wall access for the binaries and headless benches ----
@@ -787,15 +797,17 @@ impl App {
             .and_then(|session| self.ws.get(session))
             .is_none_or(|record| record.projection().context.rows.is_empty());
         let view = self.win.views.get_mut(view_id);
+        let mode = view.mode;
         let window_h = view.wall_window_h(self.win.window_rows, body.height);
         view.clamp_scroll(window_h);
-        if view.in_context {
+        if mode.is_context() {
             let left = view.left_column();
             view.left = left;
         }
         if context_empty {
-            view.left = 0;
-            view.context_panned = false;
+            let context = view.state_mut(WallMode::Context);
+            context.left = 0;
+            context.context_panned = false;
         }
     }
 
@@ -1195,10 +1207,14 @@ impl App {
             .expect("a Session view is bound to a session")
     }
 
-    /// Identity of slot `i` in the projection `view_id` is showing, qualified with
-    /// the session whose projection it came from. The view's mode picks the slot
-    /// domain; the ids themselves come from the record's projection.
-    pub(crate) fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailTarget {
+    /// Identity of slot `i` in the named mode's projection `view_id`, qualified
+    /// with the session whose projection it came from.
+    pub(crate) fn slot_id_in(
+        &self,
+        view_id: SessionViewId,
+        mode: WallMode,
+        i: usize,
+    ) -> DetailTarget {
         let view = self.win.views.get(view_id);
         let session = view
             .session
@@ -1207,15 +1223,21 @@ impl App {
             .ws
             .get(session)
             .expect("a Session view is bound to a live session");
-        DetailTarget::new(session, record.slot_id(view.in_context, i))
+        DetailTarget::new(session, record.slot_id(mode, i))
+    }
+
+    /// Identity of slot `i` in the projection `view_id` is showing, qualified with
+    /// the session whose projection it came from. The view's mode picks the slot
+    /// domain; the ids themselves come from the record's projection.
+    pub(crate) fn slot_id(&self, view_id: SessionViewId, i: usize) -> DetailTarget {
+        let mode = self.win.views.get(view_id).mode;
+        self.slot_id_in(view_id, mode, i)
     }
 
     /// Resolve a qualified target to its slot in the named mode's domain. The
     /// session is resolved first; a missing session resolves to nothing.
-    pub(crate) fn slot_in_wall(&self, target: &DetailTarget, context: bool) -> Option<usize> {
-        self.ws
-            .get(target.session)?
-            .slot_in_wall(&target.id, context)
+    pub(crate) fn slot_in_wall(&self, target: &DetailTarget, mode: WallMode) -> Option<usize> {
+        self.ws.get(target.session)?.slot_in_wall(&target.id, mode)
     }
 
     /// Toggles the Session wall the user is working in. Pane-routed input calls
@@ -1228,139 +1250,95 @@ impl App {
         self.toggle_wall_in(view);
     }
 
-    /// Switch one view between Execution and Context and restore that mode's saved
+    /// Advance one view to the next wall mode in [`WallMode::ALL`].
+    pub(crate) fn toggle_wall_in(&mut self, view_id: SessionViewId) {
+        let target = self.win.views.get(view_id).mode.next();
+        self.switch_wall_mode_in(view_id, target);
+    }
+
+    /// Switch one view to a named wall mode and restore that mode's saved
     /// inspection position.
     ///
     /// Mode, brick size, slot count and geometry change in one step, so a renderer can
-    /// never build tiles from one mode's geometry against the other mode's projection.
-    /// Toggle a wall between Execution and Context for the view's bound session.
-    pub(crate) fn toggle_wall_in(&mut self, view_id: SessionViewId) {
-        let Some(session) = self.win.views.get(view_id).session else {
+    /// never build tiles from one mode's geometry against another mode's projection.
+    /// Each mode keeps its own inspection state, so adding a mode does not introduce a
+    /// new current/other pair.
+    pub(crate) fn switch_wall_mode_in(&mut self, view_id: SessionViewId, target: WallMode) {
+        let (session, source_mode) = {
+            let view = self.win.views.get(view_id);
+            (view.session, view.mode)
+        };
+        let Some(session) = session else {
             return;
         };
-        let mapped = {
-            let view = self.win.views.get(view_id);
-            let record = self.ws.get(session);
-            let Some((record, snapshot)) = record.and_then(|r| r.snapshot().map(|s| (r, s))) else {
-                return;
-            };
-            let projection = record.projection();
-            view.sel.and_then(|slot| {
-                if view.in_context {
-                    let id = projection.context.execution_id(snapshot, slot)?;
-                    projection.brick_slot(id)
-                } else {
-                    let previous = view
-                        .other_wall
-                        .as_ref()
-                        .and_then(|state| state.selected.as_ref())
-                        .filter(|target| target.session == session)
-                        .map(|target| &target.id);
-                    let preferred = match previous {
-                        Some(DetailId::Input { round, source }) => {
-                            projection.context.slot(round, Some(*source))
-                        }
-                        Some(DetailId::Imported(id)) => projection.context.slot(id, None),
-                        _ => None,
-                    };
-                    projection.context.matching_slot(
-                        snapshot,
-                        projection.wall_ids.get(slot)?,
-                        preferred,
-                    )
-                }
-            })
-        };
+        if source_mode == target {
+            return;
+        }
+        if self
+            .ws
+            .get(session)
+            .is_none_or(|record| record.snapshot().is_none())
+        {
+            return;
+        }
         self.remember_wall_anchor(view_id);
-        let (selected, anchor, was_context) = {
+        // Read the source position after anchoring so the mapped selection is the
+        // one whose reflow anchor was just recorded.
+        let (mapped, restored, prefer_restored, had_previous, slots) = {
+            let record = self.ws.get(session).expect("the record exists");
+            let snapshot = record.snapshot().expect("toggle requires a snapshot");
             let view = self.win.views.get(view_id);
+            let source = view.state(source_mode);
+            let dest = view.state(target);
+            let dest_slots = record.slots_in_mode(target);
+            let saved_target = dest
+                .sel
+                .filter(|&slot| slot < dest_slots)
+                .map(|slot| self.slot_id_in(view_id, target, slot));
+            let mapped = source
+                .sel
+                .filter(|&slot| slot < record.slots_in_mode(source_mode))
+                .and_then(|slot| {
+                    Self::map_wall_slot(
+                        record,
+                        snapshot,
+                        source_mode,
+                        target,
+                        slot,
+                        saved_target.as_ref(),
+                    )
+                });
+            let restored = saved_target.as_ref().and_then(|saved| {
+                if saved.session != session {
+                    return None;
+                }
+                record.slot_in_wall(&saved.id, target)
+            });
+            let prefer_restored = source_mode == WallMode::Execution
+                && target == WallMode::Context
+                && restored.is_some()
+                && Self::same_context_subject(
+                    record,
+                    snapshot,
+                    source.sel,
+                    saved_target
+                        .as_ref()
+                        .filter(|saved| saved.session == session),
+                );
             (
-                view.sel.map(|i| self.slot_id(view_id, i)),
-                view.wall_anchor.clone(),
-                view.in_context,
+                mapped,
+                restored,
+                prefer_restored,
+                dest.initialized,
+                dest_slots,
             )
         };
-        // The destination mode decides which domain the saved selection resolves in.
-        let restored = {
-            let view = self.win.views.get(view_id);
-            view.other_wall
-                .as_ref()
-                .and_then(|state| state.selected.as_ref())
-                .and_then(|target| {
-                    if target.session != session {
-                        return None;
-                    }
-                    let record = self.ws.get(target.session)?;
-                    record.slot_in_wall(&target.id, !was_context)
-                })
-        };
-        let prefer_restored = !was_context && restored.is_some() && {
-            let current_slot = self.win.views.get(view_id).sel;
-            let saved = self
-                .win
-                .views
-                .get(view_id)
-                .other_wall
-                .as_ref()
-                .and_then(|state| state.selected.as_ref())
-                .filter(|target| target.session == session);
-            match (current_slot, saved) {
-                (
-                    Some(slot),
-                    Some(DetailTarget {
-                        id: DetailId::Input { round, source },
-                        ..
-                    }),
-                ) => self.ws.get(session).is_some_and(|record| {
-                    let Some(snapshot) = record.snapshot() else {
-                        return false;
-                    };
-                    let context = &record.projection().context;
-                    context
-                        .slot(round, Some(*source))
-                        .and_then(|slot| context.execution_id(snapshot, slot))
-                        .and_then(|id| record.projection().brick_slot(id))
-                        == Some(slot)
-                }),
-                (
-                    Some(slot),
-                    Some(DetailTarget {
-                        id: DetailId::Imported(id),
-                        ..
-                    }),
-                ) => {
-                    self.ws
-                        .get(session)
-                        .and_then(|record| record.projection().brick_slot(id))
-                        == Some(slot)
-                }
-                _ => false,
-            }
-        };
-        let saved = SavedWall {
-            selected,
-            anchor,
-            scroll: self.win.views.get(view_id).scroll,
-            follow: self.win.views.get(view_id).follow,
-        };
-        let had_previous = self.win.views.get(view_id).other_wall.is_some();
-        let previous = self.win.views.get_mut(view_id).other_wall.replace(saved);
-        self.context_drag = None;
-        let state = previous.unwrap_or_default();
-        let slots = self.ws.get(session).map_or(0, |record| {
-            if was_context {
-                record.projection().wall_ids.len()
-            } else {
-                record.projection().context.count
-            }
-        });
         let view = self.win.views.get_mut(view_id);
-        view.in_context = !view.in_context;
-        std::mem::swap(&mut view.size, &mut view.other_size);
-        view.slots = slots;
-        view.flow = Flow::default();
-        view.reveal_mapped = mapped.is_some();
-        view.sel = if prefer_restored {
+        let dest = view.state_mut(target);
+        dest.slots = slots;
+        dest.flow = Flow::default();
+        dest.reveal_mapped = mapped.is_some();
+        dest.sel = if prefer_restored {
             restored
         } else {
             mapped.or_else(|| {
@@ -1371,17 +1349,83 @@ impl App {
                 }
             })
         };
-        view.wall_anchor = state.anchor;
-        view.scroll = state.scroll;
-        view.follow = state.follow;
+        dest.initialized = true;
+        view.state_mut(source_mode).reveal_mapped = false;
+        view.set_mode(target);
+        self.context_drag = None;
         self.hits.blocks.clear();
+    }
+
+    fn map_wall_slot(
+        record: &SessionRecord,
+        snapshot: &crate::session::Session,
+        from: WallMode,
+        to: WallMode,
+        slot: usize,
+        saved_target: Option<&DetailTarget>,
+    ) -> Option<usize> {
+        let projection = record.projection();
+        match (from, to) {
+            (WallMode::Context, WallMode::Execution) => {
+                let id = projection.context.execution_id(snapshot, slot)?;
+                projection.brick_slot(id)
+            }
+            (WallMode::Execution, WallMode::Context) => {
+                let previous = saved_target.map(|target| &target.id);
+                let preferred = match previous {
+                    Some(DetailId::Input { round, source }) => {
+                        projection.context.slot(round, Some(*source))
+                    }
+                    Some(DetailId::Imported(id)) => projection.context.slot(id, None),
+                    _ => None,
+                };
+                projection.context.matching_slot(
+                    snapshot,
+                    projection.wall_ids.get(slot)?,
+                    preferred,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn same_context_subject(
+        record: &SessionRecord,
+        snapshot: &crate::session::Session,
+        current_slot: Option<usize>,
+        saved: Option<&DetailTarget>,
+    ) -> bool {
+        match (current_slot, saved) {
+            (
+                Some(slot),
+                Some(DetailTarget {
+                    id: DetailId::Input { round, source },
+                    ..
+                }),
+            ) => {
+                let context = &record.projection().context;
+                context
+                    .slot(round, Some(*source))
+                    .and_then(|slot| context.execution_id(snapshot, slot))
+                    .and_then(|id| record.projection().brick_slot(id))
+                    == Some(slot)
+            }
+            (
+                Some(slot),
+                Some(DetailTarget {
+                    id: DetailId::Imported(id),
+                    ..
+                }),
+            ) => record.projection().brick_slot(id) == Some(slot),
+            _ => false,
+        }
     }
 
     // Reindex on snapshot installation, never on a static redraw.
     //
     // The projection is built once per record and only the views bound to that
-    // session are reindexed from it: the ids are mode-independent, while each view
-    // keeps its own slot count, selection by identity and geometry. A view
+    // session are reindexed from it: the ids are mode-independent, while each mode of
+    // a view keeps its own slot count, selection by identity and geometry. A view
     // inspecting an older part of the recording therefore survives new evidence
     // without losing its position, and views of other sessions are untouched.
     pub(crate) fn sync_wall(&mut self) {
@@ -1410,18 +1454,37 @@ impl App {
         {
             return;
         }
-        let before: Vec<(SessionViewId, bool, Option<DetailTarget>, bool)> = ids
+        struct ModeBefore {
+            mode: WallMode,
+            initialized: bool,
+            was_empty: bool,
+            selected: Option<DetailTarget>,
+        }
+        struct ViewBefore {
+            view_id: SessionViewId,
+            modes: Vec<ModeBefore>,
+        }
+        let before: Vec<ViewBefore> = ids
             .iter()
             .map(|&view_id| {
                 let view = self.win.views.get(view_id);
-                (
-                    view_id,
-                    view.slots == 0,
-                    view.sel
-                        .filter(|&i| i < view.slots)
-                        .map(|i| self.slot_id(view_id, i)),
-                    view.in_context,
-                )
+                let modes = WallMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        let state = view.state(mode);
+                        let selected = state
+                            .sel
+                            .filter(|&i| i < state.slots)
+                            .map(|i| self.slot_id_in(view_id, mode, i));
+                        ModeBefore {
+                            mode,
+                            initialized: state.initialized,
+                            was_empty: state.slots == 0,
+                            selected,
+                        }
+                    })
+                    .collect();
+                ViewBefore { view_id, modes }
             })
             .collect();
         // The record rebuilds its projection once; every view of this session
@@ -1434,35 +1497,49 @@ impl App {
         let (exec_slots, context_slots) = {
             let record = self.ws.get(session).expect("the record exists");
             (
-                record.projection().wall_ids.len(),
-                record.projection().context.count,
+                record.slots_in_mode(WallMode::Execution),
+                record.slots_in_mode(WallMode::Context),
             )
         };
-        for (view_id, was_empty, selected, in_context) in before {
-            let slots = if in_context {
-                context_slots
-            } else {
-                exec_slots
-            };
-            let sel = selected
-                .as_ref()
-                .filter(|target| target.session == session)
-                .and_then(|target| {
-                    self.ws
-                        .get(target.session)
-                        .and_then(|record| record.slot_in_wall(&target.id, in_context))
-                })
-                .or_else(|| (was_empty && slots > 0).then_some(0));
-            let reset = in_context && lengths_changed;
-            {
-                let view = self.win.views.get_mut(view_id);
-                view.slots = slots;
-                view.sel = sel;
+        let slots_for = |mode: WallMode| match mode {
+            WallMode::Execution => exec_slots,
+            WallMode::Context => context_slots,
+        };
+        for view_before in before {
+            let view_id = view_before.view_id;
+            let current_mode = self.win.views.get(view_id).mode;
+            for mode_before in view_before.modes {
+                let mode = mode_before.mode;
+                let slots = slots_for(mode);
+                let sel = if mode_before.initialized {
+                    mode_before
+                        .selected
+                        .as_ref()
+                        .filter(|target| target.session == session)
+                        .and_then(|target| {
+                            self.ws
+                                .get(target.session)
+                                .and_then(|record| record.slot_in_wall(&target.id, mode))
+                        })
+                        .or_else(|| {
+                            (mode == current_mode && mode_before.was_empty && slots > 0)
+                                .then_some(0)
+                        })
+                } else {
+                    None
+                };
+                let reset = mode.is_context() && lengths_changed;
+                let state = self.win.views.get_mut(view_id).state_mut(mode);
+                state.slots = slots;
+                if mode_before.initialized {
+                    state.sel = sel;
+                }
                 if reset {
-                    view.flow = Flow::default();
+                    state.flow = Flow::default();
                 }
             }
-            if !reset {
+            let current_reset = self.win.views.get(view_id).mode.is_context() && lengths_changed;
+            if !current_reset {
                 self.restore_wall_anchor(view_id);
             }
         }
@@ -1514,10 +1591,7 @@ impl App {
                 if id.session != session {
                     return None;
                 }
-                let slot = self
-                    .ws
-                    .get(id.session)?
-                    .slot_in_wall(&id.id, view.in_context)?;
+                let slot = self.ws.get(id.session)?.slot_in_wall(&id.id, view.mode)?;
                 let block = view.flow.block(slot)?;
                 Some((id.clone(), block.y))
             })
@@ -1651,11 +1725,11 @@ impl App {
             }
         }
         self.remember_wall_anchor(view_id);
-        let (session, in_context, size, slots) = {
+        let (session, mode, size, slots) = {
             let view = self.win.views.get(view_id);
-            (view.session, view.in_context, view.size, self.slots(view))
+            (view.session, view.mode, view.size, self.slots(view))
         };
-        let margin_and_lengths = if in_context {
+        let margin_and_lengths = if mode.is_context() {
             session
                 .and_then(|session| self.ws.get(session))
                 .map(|record| {
@@ -2242,6 +2316,8 @@ mod test_support;
 mod view_tests;
 #[cfg(test)]
 mod viewport_tests;
+#[cfg(test)]
+mod wall_mode_tests;
 #[cfg(test)]
 mod window_state_tests;
 #[cfg(test)]

@@ -37,6 +37,7 @@ use crate::session::live::{Reader, Update};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Session as Snapshot;
 use crate::session::{gev, SessionAccess, SessionRepository, SessionTitle};
+use crate::session_view::WallMode;
 
 /// Identifies one session for the lifetime of the workspace.
 ///
@@ -1491,39 +1492,53 @@ impl SessionRecord {
         lengths_changed
     }
 
-    /// Identity of slot `i` in this session's projection, for a view showing the
-    /// Execution (`in_context == false`) or Context wall.
-    pub(crate) fn slot_id(&self, in_context: bool, i: usize) -> DetailId {
-        if in_context {
-            let (_, row) = self.projection.context.locate(i);
-            if i == row.dot {
-                DetailId::Imported(row.id.clone())
-            } else {
-                DetailId::Input {
-                    round: row.id.clone(),
-                    source: row.source(i),
-                }
-            }
-        } else if self.snapshot().is_some() {
-            DetailId::Imported(self.projection.wall_ids[i].clone())
-        } else {
-            DetailId::Demo(
-                self.demo()
-                    .expect("the demo session is current")
-                    .session
-                    .events[i]
-                    .id,
-            )
+    /// Number of slots in `mode`'s projection.
+    pub(crate) fn slots_in_mode(&self, mode: WallMode) -> usize {
+        match mode {
+            WallMode::Execution => self.projection.wall_ids.len(),
+            WallMode::Context => self.projection.context.count,
         }
     }
 
-    /// Whether `id` still has a slot in the named mode's projection.
-    pub(crate) fn slot_in_wall(&self, id: &DetailId, context: bool) -> Option<usize> {
-        match id {
-            DetailId::Input { round, source } => self.projection.context.slot(round, Some(*source)),
-            DetailId::Imported(id) if context => self.projection.context.slot(id, None),
-            DetailId::Imported(id) => self.projection.brick_slot(id),
-            DetailId::Demo(_) => None,
+    /// Identity of slot `i` in this session's projection for the named mode.
+    pub(crate) fn slot_id(&self, mode: WallMode, i: usize) -> DetailId {
+        match mode {
+            WallMode::Context => {
+                let (_, row) = self.projection.context.locate(i);
+                if i == row.dot {
+                    DetailId::Imported(row.id.clone())
+                } else {
+                    DetailId::Input {
+                        round: row.id.clone(),
+                        source: row.source(i),
+                    }
+                }
+            }
+            WallMode::Execution => {
+                if self.snapshot().is_some() {
+                    DetailId::Imported(self.projection.wall_ids[i].clone())
+                } else {
+                    DetailId::Demo(
+                        self.demo()
+                            .expect("the demo session is current")
+                            .session
+                            .events[i]
+                            .id,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Whether `id` still has a slot in `mode`'s projection.
+    pub(crate) fn slot_in_wall(&self, id: &DetailId, mode: WallMode) -> Option<usize> {
+        match (mode, id) {
+            (WallMode::Context, DetailId::Input { round, source }) => {
+                self.projection.context.slot(round, Some(*source))
+            }
+            (WallMode::Context, DetailId::Imported(id)) => self.projection.context.slot(id, None),
+            (WallMode::Execution, DetailId::Imported(id)) => self.projection.brick_slot(id),
+            (_, DetailId::Demo(_)) | (WallMode::Execution, DetailId::Input { .. }) => None,
         }
     }
 

@@ -57,7 +57,7 @@ fn every_view_of_the_session_reads_one_projection() {
     let projection = (app.wall_ids().len(), app.context().count);
     for &id in &views {
         let view = app.win.views.get(id);
-        let slots = if view.in_context {
+        let slots = if view.mode.is_context() {
             projection.1
         } else {
             projection.0
@@ -78,7 +78,7 @@ fn every_view_of_the_session_reads_one_projection() {
     );
     for &id in &views {
         let view = app.win.views.get(id);
-        let slots = if view.in_context {
+        let slots = if view.mode.is_context() {
             rebuilt.1
         } else {
             rebuilt.0
@@ -276,7 +276,7 @@ fn the_record_is_the_only_owner_of_session_resources() {
     for id in app.win.views.ids().collect::<Vec<_>>() {
         assert_eq!(
             app.win.views.get(id).slots,
-            if app.win.views.get(id).in_context {
+            if app.win.views.get(id).mode.is_context() {
                 app.context().count
             } else {
                 app.wall_ids().len()

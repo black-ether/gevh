@@ -427,7 +427,7 @@ fn manual_and_rebound_views_survive_session_completion() {
     assert!(!app.win.views.get(manual).automatic);
     {
         let view = app.win.views.get_mut(manual);
-        view.in_context = true;
+        view.set_mode(WallMode::Context);
         view.size = Size::Large;
         view.scroll = 7;
     }
@@ -445,7 +445,7 @@ fn manual_and_rebound_views_survive_session_completion() {
     assert_eq!(app.view_session(manual), first);
     assert_eq!(app.view_session(auto_second_view), first);
     assert_eq!(app.win.views.get(manual).scroll, 7);
-    assert!(app.win.views.get(manual).in_context);
+    assert_eq!(app.win.views.get(manual).mode, WallMode::Context);
     assert_eq!(app.win.views.get(manual).size, Size::Large);
     assert_eq!(app.win.layout.focus(), pane);
 
@@ -562,8 +562,8 @@ fn completed_history_picker_pin_and_session_ids_survive() {
         .expect("manual view");
     assert_eq!(app.view_session(extra), first);
     assert!(!app.win.views.get(extra).automatic);
-    app.win.views.get_mut(picked).in_context = true;
-    assert!(!app.win.views.get(extra).in_context);
+    app.win.views.get_mut(picked).set_mode(WallMode::Context);
+    assert_eq!(app.win.views.get(extra).mode, WallMode::Execution);
     frame_text(&mut app, 100);
 
     // Explicit removal keeps manual views unresolved; ids are never reused.

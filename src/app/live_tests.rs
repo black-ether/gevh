@@ -166,9 +166,9 @@ fn execution_and_context_views_track_their_own_projections_during_playback() {
     click(&mut app, wall_tab);
     frame(&mut app, &mut terminal);
     assert_eq!(app.kind_in(left), Kind::Wall);
-    assert!(app.win.views.get(hidden).in_context);
-    assert!(app.win.views.get(context).in_context);
-    assert!(!app.win.views.get(execution).in_context);
+    assert_eq!(app.win.views.get(hidden).mode, WallMode::Context);
+    assert_eq!(app.win.views.get(context).mode, WallMode::Context);
+    assert_eq!(app.win.views.get(execution).mode, WallMode::Execution);
     // The toggle cleared this view's geometry and it has not been drawn since.
     let drawn_width = app.win.views.get(hidden).flow.width;
     assert_eq!(drawn_width, 0);
@@ -282,14 +282,14 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
         );
         assert_eq!(
             app.win.views.get(wall).sel,
-            app.slot_in_wall(&subject, false)
+            app.slot_in_wall(&subject, WallMode::Execution)
         );
         let selected_slot = app.win.views.get(wall).sel.unwrap();
         let selected = app.slot_id(wall, selected_slot);
         assert_eq!(app.detail_id(right), Some(selected.clone()));
         if selected != subject {
             assert_eq!(
-                app.slot_in_wall(&subject, false),
+                app.slot_in_wall(&subject, WallMode::Execution),
                 Some(selected_slot),
                 "{at}s: detail moved to an unrelated target"
             );
@@ -499,7 +499,7 @@ fn playing_and_seeking_deliver_the_same_projection_to_every_view() {
         frame(app, &mut terminal);
         assert!(app
             .view_id(right, None)
-            .is_some_and(|id| app.win.views.get(id).in_context));
+            .is_some_and(|id| app.win.views.get(id).mode.is_context()));
     }
     let t = Instant::now();
     for app in [&mut played, &mut sought] {
@@ -531,7 +531,7 @@ fn playing_and_seeking_deliver_the_same_projection_to_every_view() {
     ] {
         let (left, right) = (played.win.views.get(a), sought.win.views.get(b));
         assert_eq!(left.slots, right.slots);
-        assert_eq!(left.in_context, right.in_context);
+        assert_eq!(left.mode, right.mode);
         assert_eq!(left.sel, right.sel);
         assert_eq!(left.scroll, right.scroll);
         assert_eq!(left.follow, right.follow);

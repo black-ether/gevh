@@ -16,6 +16,7 @@ use crate::app::{
 use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
 use crate::layout::Size;
+use crate::session_view::WallMode;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.playback_frame = None;
@@ -1294,10 +1295,11 @@ fn draw_wall_area(
     }
     // Reserve one line inside Context only, keeping at least one tile visible.
     let mut area = area;
-    let (in_context, size) = {
+    let (mode, size) = {
         let view = app.win.views.get(view_id);
-        (view.in_context, view.size)
+        (view.mode, view.size)
     };
+    let in_context = mode.is_context();
     let axis =
         in_context && app.slots(app.win.views.get(view_id)) > 0 && area.height > size.tile_h();
     if axis {
@@ -1334,7 +1336,7 @@ fn draw_wall_area(
         );
         return;
     }
-    if view.in_context && app.slots(view) == 0 {
+    if mode.is_context() && app.slots(view) == 0 {
         buf.set_stringn(
             area.x,
             area.y,
@@ -1366,7 +1368,7 @@ fn draw_wall_area(
         if row.is_empty() {
             break;
         }
-        if view.in_context {
+        if mode.is_context() {
             // Short rounds can be completely off screen. Keep their numbers.
             let digits = usize::from(margin.saturating_sub(1));
             let ink = if is_light(bg) {
@@ -1391,7 +1393,7 @@ fn draw_wall_area(
                 continue;
             };
             if let Some(session) = record.snapshot() {
-                let tile = if view.in_context {
+                let tile = if mode.is_context() {
                     let context = &record.projection().context;
                     let row = &context.rows[n];
                     let round = row.round(session);
@@ -1514,7 +1516,7 @@ fn prepare_wall(app: &mut App, view_id: crate::session_view::SessionViewId, area
     // a manual pan away from it or disengaging Follow.
     let refollow = {
         let view = app.win.views.get(view_id);
-        reflow && !view.follow && !(view.in_context && view.context_panned) && was_visible
+        reflow && !view.follow && !(view.mode.is_context() && view.context_panned) && was_visible
     };
     if reveal_mapped || refollow {
         app.win.views.get_mut(view_id).ensure_visible(window_h);
@@ -2350,12 +2352,22 @@ fn draw_pane(
                 } else {
                     (inner.right(), area.bottom() - 1, inner.width)
                 };
-                let (left, right) = match room {
-                    19.. => ("Execution", "Context"),
-                    10.. => ("Exec", "Ctx"),
-                    _ => ("E", "C"),
+                let modes = WallMode::ALL;
+                let width_of = |labels: &[&str]| {
+                    labels.iter().map(|label| label.len()).sum::<usize>()
+                        + labels.len().saturating_sub(1) * 3
                 };
-                let width = (left.len() + right.len() + 3) as u16;
+                let full: Vec<&str> = modes.into_iter().map(WallMode::label).collect();
+                let short: Vec<&str> = modes.into_iter().map(WallMode::short_label).collect();
+                let tiny: Vec<&str> = modes.into_iter().map(WallMode::initial).collect();
+                let labels = if usize::from(room) >= width_of(&full) {
+                    full
+                } else if usize::from(room) >= width_of(&short) {
+                    short
+                } else {
+                    tiny
+                };
+                let width = width_of(&labels) as u16;
                 let button = Rect::new(right_edge.saturating_sub(width), y, width, 1);
                 let active = Style::new()
                     .fg(if light_pane {
@@ -2370,15 +2382,22 @@ fn draw_pane(
                 } else {
                     palette.border
                 });
-                let in_context = app.win.views.get(view).in_context;
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(left, if in_context { inactive } else { active }),
-                        Span::styled(" / ", inactive),
-                        Span::styled(right, if in_context { active } else { inactive }),
-                    ])),
-                    button,
-                );
+                let active_mode = app.win.views.get(view).mode;
+                let mut spans = Vec::new();
+                for (index, (mode, label)) in modes.into_iter().zip(labels).enumerate() {
+                    if index > 0 {
+                        spans.push(Span::styled(" / ", inactive));
+                    }
+                    spans.push(Span::styled(
+                        label,
+                        if mode == active_mode {
+                            active
+                        } else {
+                            inactive
+                        },
+                    ));
+                }
+                f.render_widget(Paragraph::new(Line::from(spans)), button);
                 hits.mode_buttons.push((id, button));
             }
         }
@@ -2582,7 +2601,7 @@ fn draw_detail_tab(
     bg: Color,
     hits: &mut HitRects,
 ) {
-    let in_context = app.detail_in_context();
+    let in_context = app.detail_mode().is_context();
     let pinned = app.prepare_detail(pane).pinned.is_some();
     let event_index = app.detail_event_index(pane);
     let detail_session = app.detail_session(pane);
@@ -3580,10 +3599,10 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
                 None => display_title(&title).to_owned(),
             };
             // The status text reports the Session wall the focused pane is showing.
-            let in_context = app
+            let mode = app
                 .focused_session_view()
-                .is_some_and(|id| app.win.views.get(id).in_context);
-            let mode = if in_context { "Context" } else { "Execution" };
+                .map_or(WallMode::Execution, |id| app.win.views.get(id).mode)
+                .label();
             if let Some(live) = record.live() {
                 let harness = record.harness();
                 let labels = [

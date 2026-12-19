@@ -700,7 +700,7 @@ mod tests {
     fn a_second_registration_keeps_existing_real_session_views_and_positions() {
         use crate::app::DetailId;
         use crate::layout::Size;
-        use crate::session_view::SavedWall;
+        use crate::session_view::WallMode;
         use std::io::Write;
         let mut app = App::new();
         let root = crate::pty::launch_root().unwrap();
@@ -736,18 +736,18 @@ mod tests {
         );
         {
             let view = app.view_mut();
-            view.in_context = true;
+            view.set_mode(WallMode::Context);
             view.size = Size::Large;
             view.left = 6;
             view.context_panned = true;
-            view.other_wall = Some(SavedWall {
-                selected: Some(retained.clone()),
-                anchor: Some((retained.clone(), 4)),
-                scroll: 9,
-                follow: false,
-            });
-            view.wall_anchor = Some((retained, 2));
+            view.wall_anchor = Some((retained.clone(), 2));
             view.reveal_mapped = true;
+            let execution = view.state_mut(WallMode::Execution);
+            execution.size = Size::Small;
+            execution.sel = Some(0);
+            execution.scroll = 9;
+            execution.follow = false;
+            execution.wall_anchor = Some((retained.clone(), 4));
         }
 
         let second = recording(&root, "second");
@@ -759,7 +759,11 @@ mod tests {
             Some(first_session)
         );
         let view = app.view();
-        assert!(view.in_context, "a new session changed the display mode");
+        assert_eq!(
+            view.mode,
+            WallMode::Context,
+            "a new session changed the display mode"
+        );
         assert_eq!(
             view.size,
             Size::Large,
@@ -767,10 +771,23 @@ mod tests {
         );
         assert_eq!(view.left, 6, "a Context pan was reset by another session");
         assert!(view.context_panned);
-        assert!(
-            view.other_wall.is_some(),
-            "a saved mode position was dropped by another session"
+        let execution = view.state(WallMode::Execution);
+        assert_eq!(
+            execution.size,
+            Size::Small,
+            "a new session changed the Execution brick size"
         );
+        assert_eq!(
+            execution.sel,
+            Some(0),
+            "a new session changed the Execution selection"
+        );
+        assert_eq!(
+            execution.scroll, 9,
+            "a new session changed the Execution scroll"
+        );
+        assert!(!execution.follow);
+        assert_eq!(execution.wall_anchor, Some((retained, 4)));
         assert!(view.wall_anchor.is_some());
         assert!(view.reveal_mapped);
         assert_eq!(

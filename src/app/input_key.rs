@@ -603,7 +603,7 @@ impl App {
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
         {
             if let Some(view) = view.filter(|&view| {
-                self.win.views.get(view).in_context
+                self.win.views.get(view).mode.is_context()
                     && matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_))
             }) {
                 self.session_input_geometry(view, pane, viewport_h);

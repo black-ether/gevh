@@ -281,8 +281,8 @@ fn execution_and_context_panes_navigate_and_pan_independently() {
     let mode = mode_button(&app, right);
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
-    assert!(app.win.views.get(right_view).in_context);
-    assert!(!app.win.views.get(left_view).in_context);
+    assert_eq!(app.win.views.get(right_view).mode, WallMode::Context);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Execution);
 
     // Context navigation happens in the Context pane only.
     let left_before = app.win.views.get(left_view).sel;

@@ -144,8 +144,14 @@ fn matching_activity_ids_in_two_records_never_resolve_across_sessions() {
     let second_target = DetailTarget::new(second_session, DetailId::Imported(shared));
     assert_eq!(app.slot_id(first_view, first_slot), first_target);
     assert_eq!(app.slot_id(second_view, second_slot), second_target);
-    assert_eq!(app.slot_in_wall(&first_target, false), Some(first_slot));
-    assert_eq!(app.slot_in_wall(&second_target, false), Some(second_slot));
+    assert_eq!(
+        app.slot_in_wall(&first_target, WallMode::Execution),
+        Some(first_slot)
+    );
+    assert_eq!(
+        app.slot_in_wall(&second_target, WallMode::Execution),
+        Some(second_slot)
+    );
     assert_eq!(app.target_event_index(&first_target), Some(first_slot));
     assert_eq!(app.target_event_index(&second_target), Some(second_slot));
 }
@@ -170,10 +176,10 @@ fn a_removed_session_id_never_resolves_against_a_newly_allocated_session() {
 
     // The old SessionId names a missing session even though the new record has
     // the same activity id at slot 0.
-    assert_eq!(app.slot_in_wall(&old_target, false), None);
+    assert_eq!(app.slot_in_wall(&old_target, WallMode::Execution), None);
     assert_eq!(app.target_event_index(&old_target), None);
     let rebound = DetailTarget::new(new_session, old_target.id.clone());
-    assert_eq!(app.slot_in_wall(&rebound, false), Some(0));
+    assert_eq!(app.slot_in_wall(&rebound, WallMode::Execution), Some(0));
     assert_eq!(app.target_event_index(&rebound), Some(0));
 }
 
@@ -249,7 +255,7 @@ fn detail_follows_the_source_view_and_its_session() {
     assert_eq!(target.id, DetailId::Imported(second_ids[1].clone()));
     assert_eq!(app.detail_event_index(detail), Some(1));
 
-    app.view_mut_in(second_view).in_context = true;
+    app.switch_wall_mode_in(second_view, WallMode::Context);
     assert!(app.detail_in_context());
     app.win.session_focus = Some(first_view);
     let target = app.detail_id(detail).expect("the first view has a target");
@@ -269,12 +275,6 @@ fn detail_follows_the_source_view_and_its_session() {
     );
 }
 
-impl App {
-    fn view_mut_in(&mut self, view: SessionViewId) -> &mut SessionView {
-        self.win.views.get_mut(view)
-    }
-}
-
 #[test]
 fn a_pinned_input_stops_resolving_when_its_projection_slot_disappears() {
     let mut app = App::from_session(codex_session());
@@ -289,7 +289,7 @@ fn a_pinned_input_stops_resolving_when_its_projection_slot_disappears() {
             .iter()
             .find(|row| row.start != row.dot)
             .expect("the fixture has a round input");
-        DetailTarget::new(session, record.slot_id(true, row.start))
+        DetailTarget::new(session, record.slot_id(WallMode::Context, row.start))
     };
     assert!(matches!(target.id, DetailId::Input { .. }), "{target:?}");
     assert!(app.target_event_index(&target).is_some());
@@ -384,17 +384,16 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     let stale_saved = DetailTarget::new(old_session, DetailId::Imported("stale".into()));
     {
         let view = app.view_mut();
-        view.in_context = true;
+        view.set_mode(WallMode::Context);
         view.size = Size::Large;
         view.follow = false;
-        view.other_wall = Some(SavedWall {
-            selected: Some(stale_saved.clone()),
-            anchor: Some((stale_saved.clone(), 4)),
-            scroll: 9,
-            follow: false,
-        });
         view.wall_anchor = Some((stale_saved.clone(), 2));
         view.reveal_mapped = true;
+        let execution = view.state_mut(WallMode::Execution);
+        execution.sel = Some(1);
+        execution.wall_anchor = Some((stale_saved.clone(), 4));
+        execution.scroll = 9;
+        execution.follow = false;
     }
     let other_session = app.ws.insert_synthetic(synthetic(gev_session(
         "tests/fixtures/gev/need/events.jsonl",
@@ -430,16 +429,24 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     let view_id = app.view_id(0, None).unwrap();
     let view = app.win.views.get(view_id);
     assert_eq!(view.session, Some(new_session));
-    assert!(view.in_context, "replacement changed the display mode");
+    assert_eq!(
+        view.mode,
+        WallMode::Context,
+        "replacement changed the display mode"
+    );
     assert_eq!(view.size, Size::Large, "replacement changed the brick size");
     assert!(!view.follow, "replacement changed Follow");
-    assert!(view.other_wall.is_none());
     assert!(view.wall_anchor.is_none());
     assert!(!view.reveal_mapped);
+    let execution = view.state(WallMode::Execution);
+    assert!(execution.sel.is_none());
+    assert_eq!(execution.scroll, 0);
+    assert!(execution.wall_anchor.is_none());
+    assert!(!execution.reveal_mapped);
     let detail_view = &app.detail_view(detail).unwrap();
     assert!(detail_view.pinned.is_none());
     assert!(detail_view.viewport.event.is_none());
-    assert_eq!(app.slot_in_wall(&stale_saved, false), None);
+    assert_eq!(app.slot_in_wall(&stale_saved, WallMode::Execution), None);
     assert_eq!(app.target_event_index(&stale_target), None);
     assert_ne!(app.detail_id(detail), Some(stale_target));
     assert_eq!(app.win.views.get(other_view).session, Some(other_session));

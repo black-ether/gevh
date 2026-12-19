@@ -3,10 +3,23 @@ use super::*;
 // Everything a view decides about how it is shown and inspected. Two of these
 // must be equal when only one view was rendered or navigated.
 #[derive(Debug, PartialEq)]
+struct StateInspection {
+    size: Size,
+    sel: Option<usize>,
+    scroll: usize,
+    follow: bool,
+    left: usize,
+    panned: bool,
+    slots: usize,
+    anchor: Option<(DetailTarget, usize)>,
+    reveal: bool,
+    flow: (u16, usize, usize),
+}
+
+#[derive(Debug, PartialEq)]
 pub(super) struct Inspection {
-    pub(super) mode: bool,
+    pub(super) mode: WallMode,
     pub(super) size: Size,
-    other_size: Size,
     pub(super) sel: Option<usize>,
     scroll: usize,
     pub(super) follow: bool,
@@ -14,9 +27,9 @@ pub(super) struct Inspection {
     panned: bool,
     slots: usize,
     anchor: Option<(DetailTarget, usize)>,
-    saved: Option<SavedWall>,
     reveal: bool,
     flow: (u16, usize, usize),
+    states: Vec<(WallMode, StateInspection)>,
 }
 
 use crate::bsp::{Dir, PaneId};
@@ -106,10 +119,24 @@ pub(super) fn imported_session() -> crate::session::Session {
 
 pub(super) fn inspection(app: &App, id: SessionViewId) -> Inspection {
     let view = app.win.views.get(id);
+    let state_inspection = |mode: WallMode| {
+        let state = view.state(mode);
+        StateInspection {
+            size: state.size,
+            sel: state.sel,
+            scroll: state.scroll,
+            follow: state.follow,
+            left: state.left,
+            panned: state.context_panned,
+            slots: state.slots,
+            anchor: state.wall_anchor.clone(),
+            reveal: state.reveal_mapped,
+            flow: (state.flow.width, state.flow.count, state.flow.rows),
+        }
+    };
     Inspection {
-        mode: view.in_context,
+        mode: view.mode,
         size: view.size,
-        other_size: view.other_size,
         sel: view.sel,
         scroll: view.scroll,
         follow: view.follow,
@@ -117,9 +144,12 @@ pub(super) fn inspection(app: &App, id: SessionViewId) -> Inspection {
         panned: view.context_panned,
         slots: view.slots,
         anchor: view.wall_anchor.clone(),
-        saved: view.other_wall.as_ref().cloned(),
         reveal: view.reveal_mapped,
         flow: (view.flow.width, view.flow.count, view.flow.rows),
+        states: WallMode::ALL
+            .into_iter()
+            .map(|mode| (mode, state_inspection(mode)))
+            .collect(),
     }
 }
 

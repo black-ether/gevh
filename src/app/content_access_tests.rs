@@ -69,8 +69,8 @@ fn session_access_is_independent_of_selection_mode_and_detail_state() {
     assert_eq!(expected_ids.len(), 169);
 
     // Change presentation state: selection, mode, active Detail and Live follow.
+    app.view_mut().set_mode(WallMode::Context);
     app.view_mut().sel = Some(37);
-    app.view_mut().in_context = true;
     app.view_mut().follow = false;
     app.set_kind(pane::Kind::Detail);
     let pane = app.win.layout.focus();
@@ -371,7 +371,7 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
     let mut app = App::from_session(s);
     let pane = app.win.layout.focus();
     app.set_kind_in(pane, pane::Kind::Detail);
-    app.view_mut().in_context = true;
+    app.view_mut().set_mode(WallMode::Context);
     let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
 
     let dot = app.context().rows[0].dot;
@@ -1039,7 +1039,7 @@ fn export_control_writes_complete_execution_markdown_under_presentation_filterin
     let id = app.current_session_id();
     // Context mode, a narrow viewport and a parked selection must not narrow
     // the export to the currently visible or currently projected bricks.
-    app.view_mut().in_context = true;
+    app.view_mut().set_mode(WallMode::Context);
     app.view_mut().sel = Some(1);
     app.view_mut().follow = false;
     app.view_mut().scroll = 0;

@@ -72,14 +72,34 @@ impl App {
         let Some(session) = self.ws.playback_id() else {
             return;
         };
-        // Capture each bound view's selection before the projection is replaced: the
-        // slot index is only meaningful against the projection it was read from.
-        let before: Vec<(SessionViewId, Option<usize>)> = self
+        // Capture every mode's selection before the projection is replaced: slot
+        // indices are only meaningful against the projection they were read from.
+        struct ModeSelection {
+            mode: WallMode,
+            previous: Option<usize>,
+        }
+        struct ViewSelections {
+            view_id: SessionViewId,
+            modes: Vec<ModeSelection>,
+        }
+        let before: Vec<ViewSelections> = self
             .win
             .views
             .ids()
             .filter(|&id| self.win.views.get(id).session == Some(session))
-            .map(|id| (id, self.win.views.get(id).sel))
+            .map(|id| {
+                let view = self.win.views.get(id);
+                ViewSelections {
+                    view_id: id,
+                    modes: WallMode::ALL
+                        .into_iter()
+                        .map(|mode| ModeSelection {
+                            mode,
+                            previous: view.state(mode).sel,
+                        })
+                        .collect(),
+                }
+            })
             .collect();
         self.ws
             .get_mut(session)
@@ -89,54 +109,39 @@ impl App {
             .seek(target);
         self.playback_frame = None;
         self.sync_session(session);
-        // Preserve surviving identities. Only the manual selection can
-        // fall back to a nearby slot. Pins wait for their exact identity.
-        for (view_id, selected) in before {
-            let slots = self.slots(self.win.views.get(view_id));
-            let mut selection = self.win.views.get(view_id).sel;
-            if selection.is_none() && slots > 0 {
-                selection = selected.map(|i| i.min(slots - 1));
-            }
-            let (anchor_alive, saved_anchor_alive, saved_selected_alive) = {
-                let view = self.win.views.get(view_id);
-                (
-                    view.wall_anchor.as_ref().is_none_or(|(target, _)| {
-                        target.session == session
-                            && self.slot_in_wall(target, view.in_context).is_some()
-                    }),
-                    view.other_wall
-                        .as_ref()
-                        .and_then(|saved| saved.anchor.as_ref())
-                        .is_none_or(|(target, _)| {
-                            target.session == session
-                                && self.slot_in_wall(target, !view.in_context).is_some()
-                        }),
-                    view.other_wall
-                        .as_ref()
-                        .and_then(|saved| saved.selected.as_ref())
-                        .is_none_or(|target| {
-                            target.session == session
-                                && self.slot_in_wall(target, !view.in_context).is_some()
-                        }),
-                )
-            };
-            let view = self.win.views.get_mut(view_id);
-            view.sel = selection;
-            if !anchor_alive {
-                view.wall_anchor = None;
-            }
-            if let Some(mut saved) = view.other_wall.take() {
-                if !saved_anchor_alive {
-                    saved.anchor = None;
-                    saved.scroll = 0;
+        // Preserve surviving identities in every mode. Only the displayed mode's
+        // manual selection falls back to a nearby slot. Pins wait for their exact
+        // identity.
+        for view_before in before {
+            let view_id = view_before.view_id;
+            let current_mode = self.win.views.get(view_id).mode;
+            for selection in view_before.modes {
+                let mode = selection.mode;
+                let slots = self.mode_slots(self.win.views.get(view_id), mode);
+                let anchor_alive = self
+                    .win
+                    .views
+                    .get(view_id)
+                    .state(mode)
+                    .wall_anchor
+                    .as_ref()
+                    .is_none_or(|(target, _)| {
+                        target.session == session && self.slot_in_wall(target, mode).is_some()
+                    });
+                let is_current = mode == current_mode;
+                let state = self.win.views.get_mut(view_id).state_mut(mode);
+                if is_current && state.sel.is_none() && slots > 0 {
+                    state.sel = selection.previous.map(|i| i.min(slots - 1));
                 }
-                if !saved_selected_alive {
-                    saved.selected = None;
+                if !anchor_alive {
+                    state.wall_anchor = None;
+                    if !is_current {
+                        state.scroll = 0;
+                    }
                 }
-                view.other_wall = Some(saved);
+                state.reveal_mapped = false;
+                state.flow = Flow::default();
             }
-            view.reveal_mapped = false;
-            view.flow = Flow::default();
         }
         self.hits.blocks.clear();
         self.hits.file_links.clear();

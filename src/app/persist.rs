@@ -545,17 +545,12 @@ impl App {
         let colors = &self.session_colors;
         // Brick sizes are saved for the workspace, so they come from the view the user
         // was last working in; restoring them seeds every view.
-        let (execution, context) = match self.default_view_id() {
-            Some(id) => {
-                let view = self.win.views.get(id);
-                if view.in_context {
-                    (view.other_size, view.size)
-                } else {
-                    (view.size, view.other_size)
-                }
-            }
-            None => (Size::default(), Size::default()),
-        };
+        let execution = self.default_view_id().map_or(Size::default(), |id| {
+            self.win.views.get(id).state(WallMode::Execution).size
+        });
+        let context = self.default_view_id().map_or(Size::default(), |id| {
+            self.win.views.get(id).state(WallMode::Context).size
+        });
         format!(
             "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
@@ -588,14 +583,14 @@ impl App {
                 }
                 "execution_size" | "context_size" => {
                     if let Some(size) = Size::ALL.into_iter().find(|s| s.label() == value) {
+                        let mode = if key == "context_size" {
+                            WallMode::Context
+                        } else {
+                            WallMode::Execution
+                        };
                         // A saved size seeds every view: appearance is workspace-wide.
                         for id in self.win.views.ids().collect::<Vec<_>>() {
-                            let view = self.win.views.get_mut(id);
-                            if view.in_context == (key == "context_size") {
-                                view.size = size;
-                            } else {
-                                view.other_size = size;
-                            }
+                            self.win.views.get_mut(id).state_mut(mode).size = size;
                         }
                     }
                     continue;

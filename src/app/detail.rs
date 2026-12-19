@@ -281,7 +281,7 @@ impl App {
         if self
             .detail_view(pane)
             .is_none_or(|v| !v.live && v.pinned.is_none())
-            && !view.in_context
+            && view.mode == WallMode::Execution
         {
             self.ws.get(view.session?)?;
             return view.sel.filter(|&i| i < self.slots(view));
@@ -653,7 +653,7 @@ impl App {
                 }
             }
             DetailId::Imported(id) => {
-                let is_round = self.detail_in_context()
+                let is_round = self.detail_mode().is_context()
                     && snapshot
                         .resolve(id)
                         .is_some_and(|activity| activity.round.is_some());
@@ -679,7 +679,7 @@ impl App {
                 | Resource::ContextOccurrence { session, .. } => *session,
             })
             .ok_or_else(|| "session unavailable".to_owned())?;
-        let in_context = self.detail_in_context();
+        let in_context = self.detail_mode().is_context();
         let body = match &resource {
             Resource::Activity { id, .. } => if let Some(action) = (!in_context)
                 .then(|| record.projection().wall.action(id))
@@ -813,7 +813,7 @@ impl App {
                     .is_some_and(|slot| context.input(snapshot, slot).is_some())
             }
             DetailId::Imported(id) => {
-                if self.detail_in_context() {
+                if self.detail_mode().is_context() {
                     snapshot
                         .resolve(id)
                         .is_some_and(|activity| activity.round.is_some())

@@ -1,10 +1,10 @@
 //! Session presentation and inspection state.
 //!
 //! A [`SessionView`] owns everything that decides how one Session wall is shown and
-//! inspected: display mode, brick size, selection, viewport, horizontal pan, reflow
-//! bookkeeping and the geometry cache. The session itself, its shared projection and
-//! the recording clock stay in the workspace's `SessionRecord`, so another view never
-//! duplicates session data.
+//! inspected: display mode, per-mode brick sizes, selection, viewport, horizontal pan,
+//! reflow bookkeeping and the geometry cache. The session itself, its shared projection
+//! and the recording clock stay in the workspace's `SessionRecord`, so another view
+//! never duplicates session data.
 //!
 //! Views have stable identities (`SessionViewId`), independent of the pane or tab
 //! that displays them. `App` allocates one per open Session tab — the pane's Session
@@ -20,10 +20,12 @@
 //! - The recording/playback engine, the live reader and the demo clock live on that
 //!   same record. The window's layout, views and focus live in `WindowState`; `App`
 //!   keeps only transient input state: the timeline drag gesture and the frame deadline.
-//! - Everything in this module is per view: inspection state, the derived slot count
-//!   for the current mode, and the geometry cache built for that view's mode and size.
+//! - Everything in this module is per view: inspection state for every wall mode, the
+//!   derived slot count per mode, and the geometry cache built for that view's current
+//!   mode and size.
 
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 
 use crate::app::{DetailTarget, SessionId};
 use crate::layout::{Flow, Size};
@@ -31,18 +33,91 @@ use crate::layout::{Flow, Size};
 /// Distance one horizontal pan step moves the Context wall, in occurrences.
 const PAN_STEP: isize = 3;
 
+/// A Session wall presentation mode.
+///
+/// Modes are ordered and cycled through [`WallMode::ALL`], so switching never assumes
+/// there are only two of them. New modes keep their inspection state in their own
+/// [`WallState`] slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum WallMode {
+    #[default]
+    Execution,
+    Context,
+}
+
+impl WallMode {
+    /// Every mode in switching order. New modes are appended here.
+    pub(crate) const ALL: [Self; 2] = [Self::Execution, Self::Context];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Execution => "Execution",
+            Self::Context => "Context",
+        }
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            Self::Execution => "Exec",
+            Self::Context => "Ctx",
+        }
+    }
+
+    pub(crate) fn initial(self) -> &'static str {
+        match self {
+            Self::Execution => "E",
+            Self::Context => "C",
+        }
+    }
+
+    /// The next mode in [`WallMode::ALL`], wrapping after the last one.
+    pub(crate) fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|&mode| mode == self)
+            .expect("every wall mode is listed in WallMode::ALL");
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub(crate) fn is_context(self) -> bool {
+        self == Self::Context
+    }
+}
+
 /// Stable identity of a Session view, allocated once and never derived from a pane
 /// or tab position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct SessionViewId(u64);
 
-/// The inspection position saved for the mode a wall is not showing.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct SavedWall {
-    pub(crate) selected: Option<DetailTarget>,
-    pub(crate) anchor: Option<(DetailTarget, usize)>,
+/// Inspection state and geometry local to one Session view in one wall mode.
+#[derive(Default)]
+pub(crate) struct WallState {
+    /// Brick size for this mode.
+    pub(crate) size: Size,
+    /// Selected slot in this mode's projection.
+    pub(crate) sel: Option<usize>,
     pub(crate) scroll: usize,
+    /// Keep the newest rows in view until the user scrolls up.
     pub(crate) follow: bool,
+    /// Context horizontal pan, in occurrences.
+    pub(crate) left: usize,
+    /// The user panned away from the selected occurrence.
+    pub(crate) context_panned: bool,
+    /// Top slot and scroll kept across reflow while Follow is off.
+    pub(crate) wall_anchor: Option<(DetailTarget, usize)>,
+    /// The mode switch wants the mapped selection revealed after layout.
+    pub(crate) reveal_mapped: bool,
+    /// Geometry cache for this view's mode, size and projection length.
+    pub(crate) flow: Flow,
+    /// Slots in this mode: activities on the Execution wall, round inputs on
+    /// the Context wall. Derived from the record's shared projection when a snapshot
+    /// is installed. The live demo wall uses the demo record's arrival count
+    /// instead, because its length is a clock reading rather than a projection.
+    pub(crate) slots: usize,
+    /// Whether this mode has been entered (or is the view's initial mode). An
+    /// unvisited mode still has a size preference and derived slot count, but no
+    /// inspection position of its own yet.
+    pub(crate) initialized: bool,
 }
 
 /// Inspection state and geometry local to one Session view.
@@ -53,33 +128,11 @@ pub(crate) struct SessionView {
     /// automatic Session tab has no fallback tab and its session ended. The
     /// empty presentation binds no record and never names a synthetic one.
     pub(crate) session: Option<SessionId>,
-    /// Execution (false) or Context (true) wall.
-    pub(crate) in_context: bool,
-    /// Brick size of the mode being shown; `other_size` belongs to the other mode.
-    pub(crate) size: Size,
-    pub(crate) other_size: Size,
-    /// Selected slot in the current mode's projection.
-    pub(crate) sel: Option<usize>,
-    pub(crate) scroll: usize,
-    /// Keep the newest rows in view until the user scrolls up.
-    pub(crate) follow: bool,
-    /// Context horizontal pan, in occurrences.
-    pub(crate) left: usize,
-    /// The user panned away from the selected occurrence.
-    pub(crate) context_panned: bool,
-    /// Inspection position of the other mode, restored by the next toggle.
-    pub(crate) other_wall: Option<SavedWall>,
-    /// Top slot and scroll kept across reflow while Follow is off.
-    pub(crate) wall_anchor: Option<(DetailTarget, usize)>,
-    /// The mode toggle wants the mapped selection revealed after layout.
-    pub(crate) reveal_mapped: bool,
-    /// Geometry cache for this view's size, mode and projection length.
-    pub(crate) flow: Flow,
-    /// Slots in the current mode: activities on the Execution wall, round inputs on
-    /// the Context wall. Derived from the record's shared projection when a snapshot
-    /// is installed. The live demo wall uses the demo record's arrival count
-    /// instead, because its length is a clock reading rather than a projection.
-    pub(crate) slots: usize,
+    /// The wall mode currently shown by this view.
+    pub(crate) mode: WallMode,
+    /// Inspection state for every wall mode, so each mode is addressed by its
+    /// typed key instead of a current/other pair.
+    states: BTreeMap<WallMode, WallState>,
     /// Window-local provenance: an automatic Session tab (created by automatic
     /// tab creation, a default pane strip or layout restore of the default
     /// Session slot) is removed when its session reaches a terminal lifecycle
@@ -90,22 +143,20 @@ pub(crate) struct SessionView {
 
 impl SessionView {
     fn new(id: SessionViewId, session: SessionId) -> Self {
+        let mut states: BTreeMap<WallMode, WallState> = WallMode::ALL
+            .into_iter()
+            .map(|mode| (mode, WallState::default()))
+            .collect();
+        let initial = states
+            .get_mut(&WallMode::default())
+            .expect("the default wall mode has state");
+        initial.follow = true;
+        initial.initialized = true;
         Self {
             id,
             session: Some(session),
-            in_context: false,
-            size: Size::default(),
-            other_size: Size::default(),
-            sel: None,
-            scroll: 0,
-            follow: true,
-            left: 0,
-            context_panned: false,
-            other_wall: None,
-            wall_anchor: None,
-            reveal_mapped: false,
-            flow: Flow::default(),
-            slots: 0,
+            mode: WallMode::default(),
+            states,
             automatic: false,
         }
     }
@@ -114,9 +165,36 @@ impl SessionView {
         self.id
     }
 
+    /// Inspection state for `mode`, whether or not it is the mode being shown.
+    pub(crate) fn state(&self, mode: WallMode) -> &WallState {
+        self.states
+            .get(&mode)
+            .expect("every wall mode has inspection state")
+    }
+
+    /// Mutable inspection state for `mode`.
+    pub(crate) fn state_mut(&mut self, mode: WallMode) -> &mut WallState {
+        self.states.entry(mode).or_default()
+    }
+
+    pub(crate) fn current(&self) -> &WallState {
+        self.state(self.mode)
+    }
+
+    pub(crate) fn current_mut(&mut self) -> &mut WallState {
+        self.state_mut(self.mode)
+    }
+
+    /// Set the displayed mode and mark it visited. Selection mapping and geometry
+    /// invalidation belong to the caller.
+    pub(crate) fn set_mode(&mut self, mode: WallMode) {
+        self.mode = mode;
+        self.state_mut(mode).initialized = true;
+    }
+
     /// Context uses the full pane. The rolling activity wall keeps its row cap.
     pub(crate) fn wall_window_h(&self, window_rows: u16, area_h: u16) -> u16 {
-        if self.in_context {
+        if self.mode.is_context() {
             return area_h;
         }
         let want = window_rows.saturating_mul(self.size.pitch());
@@ -155,7 +233,7 @@ impl SessionView {
     }
 
     pub(crate) fn left_column(&self) -> usize {
-        if self.in_context {
+        if self.mode.is_context() {
             self.left.min(self.max_left())
         } else {
             0
@@ -164,12 +242,12 @@ impl SessionView {
 
     pub(crate) fn ensure_visible(&mut self, viewport_h: u16) {
         let Some(ev) = self.sel else { return };
-        let Some(b) = self.flow.block(ev) else {
+        let Some((bx, by)) = self.flow.block(ev).map(|b| (b.x, b.y)) else {
             return;
         };
-        if self.in_context {
+        if self.mode.is_context() {
             self.context_panned = false;
-            let column = b.x / self.size.stride();
+            let column = bx / self.size.stride();
             let last_offset = usize::from(self.flow.per_row.saturating_sub(1));
             let left = self.left_column();
             if column < left || column > left + last_offset {
@@ -177,11 +255,11 @@ impl SessionView {
             }
         }
         let top = self.scroll_rows(viewport_h);
-        if b.y < top {
-            self.scroll = b.y;
+        if by < top {
+            self.scroll = by;
             self.follow = false;
-        } else if b.y + usize::from(self.size.tile_h()) > top + usize::from(viewport_h) {
-            self.scroll = (b.y + usize::from(self.size.tile_h())).saturating_sub(viewport_h.into());
+        } else if by + usize::from(self.size.tile_h()) > top + usize::from(viewport_h) {
+            self.scroll = (by + usize::from(self.size.tile_h())).saturating_sub(viewport_h.into());
             self.scroll = self.scroll.next_multiple_of(self.size.pitch().into());
             self.follow = self.follow && self.scroll >= self.max_scroll(viewport_h);
         }
@@ -228,7 +306,7 @@ impl SessionView {
         }
         let Some(cur) = self.sel else {
             self.sel = Some(0);
-            if self.in_context {
+            if self.mode.is_context() {
                 self.ensure_visible(viewport_h);
             }
             return;
@@ -238,32 +316,47 @@ impl SessionView {
         } else {
             cur.saturating_sub(1)
         };
-        if self.in_context && self.context_panned && cur == next {
+        if self.mode.is_context() && self.context_panned && cur == next {
             return;
         }
         self.sel = Some(next);
         self.ensure_visible(viewport_h);
     }
 
-    /// Drop every position that names a session the view is no longer showing: the
-    /// selection, the saved other-mode position, the reflow anchor, a pending mapped
-    /// reveal, the Context pan and the geometry cache.
-    ///
-    /// Called when the stream is restarted or another recording is attached. The view's
-    /// identity, display mode and brick sizes are presentation preferences and stay, and
-    /// pins live on `App` because they are per Detail, not per view. `follow` is the
-    /// caller's decision: a live stream should keep following, a recording restarts parked.
+    /// Drop every position that names a session the view is no longer showing in
+    /// every mode: selection, scroll, reflow anchors, pending mapped reveal, pan and
+    /// geometry caches. Brick sizes and the displayed mode stay presentation
+    /// preferences, and pins live on `App` because they are per Detail, not per view.
+    /// `follow` is the caller's decision for the displayed mode: a live stream should
+    /// keep following, a recording restarts parked.
     pub(crate) fn reset_for_replacement(&mut self, follow: bool) {
-        self.sel = None;
-        self.slots = 0;
-        self.scroll = 0;
-        self.follow = follow;
-        self.wall_anchor = None;
-        self.other_wall = None;
-        self.reveal_mapped = false;
-        self.left = 0;
-        self.context_panned = false;
-        self.flow = Flow::default();
+        let current = self.mode;
+        for (&mode, state) in &mut self.states {
+            state.sel = None;
+            state.slots = 0;
+            state.scroll = 0;
+            state.follow = mode == current && follow;
+            state.wall_anchor = None;
+            state.reveal_mapped = false;
+            state.left = 0;
+            state.context_panned = false;
+            state.flow = Flow::default();
+            state.initialized = mode == current;
+        }
+    }
+}
+
+impl Deref for SessionView {
+    type Target = WallState;
+
+    fn deref(&self) -> &WallState {
+        self.current()
+    }
+}
+
+impl DerefMut for SessionView {
+    fn deref_mut(&mut self) -> &mut WallState {
+        self.current_mut()
     }
 }
 
@@ -333,12 +426,29 @@ mod tests {
         assert_eq!(views.len(), 2);
         assert_eq!(views.get(first).id(), first);
         assert_eq!(views.get(first).session, Some(session));
-        assert!(!views.get(first).in_context);
+        assert_eq!(views.get(first).mode, WallMode::Execution);
         assert_eq!(views.get(first).slots, 0);
+        assert_eq!(
+            views.get(first).state(WallMode::Context).slots,
+            0,
+            "each mode has independently addressable state"
+        );
         views.remove(first);
         assert!(!views.contains(first));
         assert!(views.contains(second));
         // Identity is never reused, even after its view is dropped.
         assert_ne!(views.allocate(session), first);
+    }
+
+    #[test]
+    fn wall_modes_cycle_through_every_listed_mode() {
+        let mut mode = WallMode::Execution;
+        let mut seen = Vec::new();
+        for _ in 0..WallMode::ALL.len() {
+            seen.push(mode);
+            mode = mode.next();
+        }
+        assert_eq!(seen, WallMode::ALL);
+        assert_eq!(mode, WallMode::Execution);
     }
 }

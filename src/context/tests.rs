@@ -1,5 +1,6 @@
 use super::*;
 use crate::appearance::Tone;
+use crate::session_view::WallMode;
 use crate::{draw, session, App, Size};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{backend::TestBackend, layout::Rect, Terminal};
@@ -158,7 +159,7 @@ fn selection_scroll_follow_and_pin_are_independent() {
     toggle(&mut app);
     app.view_mut().sel = Some(0); // Inspect the unowned additional_tools input.
     let screen = frame(&mut app);
-    assert!(app.view().in_context);
+    assert_eq!(app.view().mode, WallMode::Context);
     assert!(screen.to_string().contains("Content unavailable"));
     let first = app.hits.blocks[0].1;
     assert_eq!(screen.buffer()[(first.x + 1, first.y)].symbol(), "×");
@@ -323,7 +324,7 @@ fn selection_reveals_same_round_in_both_viewports() {
             assert!(
                 app.hits.blocks.iter().any(|(slot, _)| *slot == expected),
                 "{fixture} {expected} context={} left={} scroll={} {:?} {:?}",
-                app.view().in_context,
+                app.view().mode.is_context(),
                 app.view().left,
                 app.view().scroll,
                 app.view().flow.block(expected),
@@ -479,15 +480,19 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.restore_appearance("theme=Forest\ncontext_size=invalid\n");
     assert_eq!(app.view().size, Size::Small);
-    for context in [false, true] {
-        assert_eq!(app.view().in_context, context);
+    for mode in [WallMode::Execution, WallMode::Context] {
+        assert_eq!(app.view().mode, mode);
         for size in [Size::Small, Size::Large, Size::Micro, Size::Compact] {
             let screen = render(&mut app, 40, 12);
             assert_eq!(app.view().size, size);
             assert!(screen.to_string().contains(&size.label().replace('x', "×")));
             key(&mut app, KeyCode::Char('t'));
         }
-        let target = if context { Size::Large } else { Size::Compact };
+        let target = if mode.is_context() {
+            Size::Large
+        } else {
+            Size::Compact
+        };
         render(&mut app, 40, 12);
         let rect = app
             .hits
@@ -498,7 +503,7 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
             .1;
         click(&mut app, rect);
         assert_eq!(app.view().size, target);
-        if !context {
+        if mode == WallMode::Execution {
             toggle(&mut app);
         }
     }

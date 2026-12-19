@@ -273,7 +273,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     let slot = app
         .slot_in_wall(
             &app.current_target(DetailId::Imported(active.id.clone())),
-            false,
+            WallMode::Execution,
         )
         .expect("the active activity projects to a brick");
     assert_eq!(
@@ -417,7 +417,7 @@ fn session_progress_keeps_round_and_source_positions_distinct() {
     let position = app
         .slot_in_wall(
             &app.current_target(DetailId::Imported(app.context().rows[2].id.clone())),
-            false,
+            WallMode::Execution,
         )
         .unwrap()
         + 1;

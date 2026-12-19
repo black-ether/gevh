@@ -62,17 +62,20 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
         Some(app.current_target(DetailId::Imported(tool.clone())))
     );
     assert_eq!(
-        app.slot_in_wall(&app.current_target(DetailId::Imported(end.clone())), false),
+        app.slot_in_wall(
+            &app.current_target(DetailId::Imported(end.clone())),
+            WallMode::Execution
+        ),
         Some(end_slot)
     );
     assert_eq!(
         app.slot_in_wall(
             &app.current_target(DetailId::Imported(ids[1].clone())),
-            false
+            WallMode::Execution
         ),
         app.slot_in_wall(
             &app.current_target(DetailId::Imported(ids[2].clone())),
-            false
+            WallMode::Execution
         )
     );
     assert_eq!(app.prepare_detail(1).viewport.scroll, 7);
@@ -192,7 +195,7 @@ fn drawn_tiles_index_the_projection_of_the_mode_they_draw() {
                 frame(&mut app, &mut terminal);
                 assert_eq!(app.view().flow.count, app.view().slots);
                 for (slot, rect) in &app.hits.blocks {
-                    if app.view().in_context {
+                    if app.view().mode.is_context() {
                         assert!(*slot < app.context().count, "{width}x{height} ctx {slot}");
                     } else {
                         assert!(*slot < app.wall_ids().len(), "{width}x{height} exec {slot}");
@@ -260,7 +263,7 @@ fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
         .into_iter()
         .map(|id| (id, inspection(&app, id)))
         .collect();
-    assert!(before[0].1.sel.is_some() && before[2].1.mode);
+    assert!(before[0].1.sel.is_some() && before[2].1.mode == WallMode::Context);
     assert_ne!(before[0].1.size, before[2].1.size);
     assert!(before[0].1.follow && !before[2].1.follow);
     let _ = slot;
@@ -338,7 +341,7 @@ fn switching_display_mode_restores_each_views_saved_position() {
     let mode = mode_button(&app, left);
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
-    assert!(app.win.views.get(left_view).in_context);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Context);
     let context_empty = empty_cell(&app, left);
     mouse(
         &mut app,
@@ -356,13 +359,13 @@ fn switching_display_mode_restores_each_views_saved_position() {
     // Execution comes back at the position it was left in.
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
-    assert!(!app.win.views.get(left_view).in_context);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Execution);
     assert_eq!(position(&app, left_view), execution_position);
 
     // Context comes back at its own position.
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
-    assert!(app.win.views.get(left_view).in_context);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Context);
     assert_eq!(position(&app, left_view), context_position);
 
     // None of that reached the other pane.

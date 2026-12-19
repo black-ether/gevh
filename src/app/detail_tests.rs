@@ -231,7 +231,10 @@ fn a_pinned_detail_keeps_its_identity_across_sources_and_seeks() {
     frame(&mut app, &mut terminal);
     assert_eq!(app.default_view_id(), Some(extra));
     assert_eq!(app.detail_id(right), Some(pinned.clone()));
-    assert!(app.detail_in_context() == app.win.views.get(extra).in_context);
+    assert_eq!(
+        app.detail_mode().is_context(),
+        app.win.views.get(extra).mode.is_context()
+    );
 
     // A seek that has not revealed the pinned activity waits for it.
     app.seek(Duration::from_secs(40));
