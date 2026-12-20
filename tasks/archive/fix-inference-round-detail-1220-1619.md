@@ -2,12 +2,12 @@
 
 - Agent: DeepSeek-V4.1-Flash-1214 (pi)
 - Started: 2026-12-20 16:19 +0800
-- Completed: pending close-out
+- Completed: 2026-12-20 17:12 +0800
 
 ## Report
 
 - Outcome: done.
-- Implementation SHA: `<implementation-sha>` (this task record is committed with the implementation commit; the closing commit records this report and archives the task).
+- Implementation SHA: `83bdb717cf4edcb51791c90c311f5b618743ae97` (implementation commit `83bdb717cf4edcb51791c90c311f5b618743ae97`; the closing commit records this final report and archives the task).
 - What changed: Round Detail is now a strictly inference-oriented document: newly consumed inputs first, then recorded model outputs in order (Thinking, Progress, Actions, Final answer); retained history/Previous Context, original invocation wrappers, raw execution metadata, retained inputs and repeated provenance are absent from the ordinary document and remain in Context/Metadata; actions use compact operation presentation plus compact outcome summaries and never append full tool result payloads; results are placed at the consuming inference through shared resource relationships, with separate originating-execution and consuming-inference attribution and explicit Recorded/Inferred/Ambiguous states; usage-only Round 7 exposes the sleep result as a newly consumed Inferred input while Round 8 starts with Steering and retains the sleep result only in context; Round Copy follows the same boundaries; removed initial routine harness metadata from default Round Detail while keeping newly introduced harness input and Metadata/Context access.
 - How: added shared consumption projection (`RoundProjection.consumed_inputs`, `result_consumptions`) in `src/session/projection.rs`, public `ConsumptionAttribution` in `src/session/model.rs`, `ConsumedInput`/`RoundResource::consumed_inputs()` in `src/session/access.rs`, and `ResultConsumption`/`ExecutionResource::result_consumers()`, `consuming_rounds()`, `result_consumption_ambiguous()` in `src/session/hierarchy.rs`. `src/session/document.rs` now renders `document::round` from inputs first and output children second, removes Previous Context/Original invocation·raw/result payloads from actions, keeps compact outcome gating and failure/unsupported/ambiguity indicators, and skips initial routine harness input. `src/session/markdown.rs` keeps comprehensive metadata copy (round input content, observed command content, original execution content, original invocation raw, execution/unresolved result raw) while ordinary copy uses the same compact document. No reducer, recording format, count/identity, steering ownership, execution ownership, Context projection, or chronological export changes.
 - Before/after summary: Round 1/6/8/9/16/44/45 actions changed from `Exit ... · Recorded/Inferred` and occasional appended `Result` sections to `Outcome · ...` summaries; Round 7 gained `Result · Inferred` with `Sleep completed.` and moved `Response content unavailable` to the output position; Round 8 starts with `## Steering`; Round 3 and Round 2 result payloads remain only in the consuming Round input; full result payload duplication across consecutive rounds is demonstrated below (boundary fixture: before Round 1 action `Result` + Round 2 input `Result`; after Round 1 `Outcome · Unresolved` and payload only in Round 2 input).
@@ -25,7 +25,7 @@
 
 ### 1. Exact implementation SHA
 
-`<implementation-sha>` (implementation commit; closing archive report commit follows it and records this SHA).
+`83bdb717cf4edcb51791c90c311f5b618743ae97` (implementation commit; closing archive report commit follows it and records this SHA).
 
 ### 2. Final Round presentation contract
 
