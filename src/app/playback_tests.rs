@@ -289,10 +289,7 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
 }
 
 fn after_progress(screen: &str) -> &str {
-    screen
-        .rsplit("──── Agent Feedback · progress ────")
-        .next()
-        .unwrap_or("")
+    screen.rsplit("──── Progress ────").next().unwrap_or("")
 }
 
 #[test]
@@ -311,8 +308,7 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     app.set_detail_scroll(pane, u16::MAX);
     let first = frame(&mut app, 120);
     assert!(
-        first.contains("Agent Feedback · progress")
-            && !after_progress(&first).contains("example 16"),
+        first.contains("──── Progress ────") && !after_progress(&first).contains("example 16"),
         "{first}"
     );
     assert_eq!(app.playback_frame, Some(at(7100)));
@@ -497,8 +493,7 @@ fn rendered_playback_states() {
     app.advance_playback(at(8300));
     app.toggle_wall();
     let context = frame(&mut app, 112);
-    assert!(context.contains("example_tool") && context.contains("21.1k"));
-    println!("---context---\n{context}");
+    assert!(context.contains("#1 Model inference") && context.contains("21.1k"));
     app.control_at(Toggle, at(8300));
     app.toggle_wall();
     app.restore_appearance("color_profile=Duration");
@@ -1013,14 +1008,20 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
     let at = |ms| t + Duration::from_millis(ms);
     app.control_at(Toggle, t);
     app.advance_playback(at(1050));
+    frame(&mut app);
+    let (result_pane, result_key) = app
+        .hits
+        .detail_section_buttons
+        .iter()
+        .find(|(_, _, key)| key.contains("Result"))
+        .map(|(pane, _, key)| (*pane, key.clone()))
+        .expect("collapsed Result section");
+    app.toggle_detail_section(result_pane, &result_key);
     let partial = frame(&mut app);
     assert!(partial.contains("Round 01"), "{partial}");
     assert!(partial.contains("BEGIN"), "{partial}");
     assert!(!partial.contains("END-"), "{partial}");
-    assert!(!partial.contains("Exit code"), "{partial}");
-    assert!(!partial.contains("Command status"), "{partial}");
-    assert!(!partial.contains("Execution status"), "{partial}");
-    assert!(!partial.contains("Command duration"), "{partial}");
+    assert!(!partial.contains("Exit 0"), "{partial}");
     assert!(!partial.contains("ZEBRA"), "{partial}");
 
     app.control_at(Toggle, at(1050));
@@ -1029,10 +1030,7 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
         paused.contains("BEGIN") && !paused.contains("END-"),
         "{paused}"
     );
-    assert!(
-        !paused.contains("Exit code") && !paused.contains("Execution status"),
-        "{paused}"
-    );
+    assert!(!paused.contains("Exit 0"), "{paused}");
     app.advance_playback(at(1400));
     assert_eq!(frame(&mut app), paused);
     app.control_at(Toggle, at(1400));
@@ -1040,22 +1038,23 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
     let resumed = frame(&mut app);
     assert!(resumed.contains("BEGIN"), "{resumed}");
     assert!(!resumed.contains("END-"), "{resumed}");
-    assert!(!resumed.contains("Exit code"), "{resumed}");
+    assert!(!resumed.contains("Exit 0"), "{resumed}");
 
     app.seek(Duration::from_millis(900));
     let earlier = frame(&mut app);
     assert!(!earlier.contains("BEGIN"), "{earlier}");
-    assert!(!earlier.contains("Exit code"), "{earlier}");
+    assert!(!earlier.contains("Exit 0"), "{earlier}");
     app.seek(Duration::from_millis(1050));
     let sought = frame(&mut app);
     assert!(sought.contains("END-"), "{sought}");
-    assert!(sought.contains("Exit code"), "{sought}");
-    assert!(sought.contains("Command status · Completed"), "{sought}");
-    assert!(sought.contains("Execution status · Completed"), "{sought}");
+    assert!(
+        sought.contains("Exit 0 · Completed · 500 ms · Recorded"),
+        "{sought}"
+    );
     app.seek(Duration::from_millis(1950));
     let complete = frame(&mut app);
     assert!(complete.contains("END-"), "{complete}");
-    assert!(complete.contains("Exit code"), "{complete}");
+    assert!(complete.contains("Exit 0"), "{complete}");
 
     app.seek(Duration::from_millis(1950));
     let after = Instant::now();

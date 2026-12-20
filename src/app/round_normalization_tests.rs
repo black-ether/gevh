@@ -81,18 +81,18 @@ fn grouped_detail_collapses_instructions_and_copy_uses_the_same_document() {
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("Harness Input · developer instructions · collapsed"),
+        screen.contains("Instructions · developer · collapsed"),
         "{screen}"
     );
     assert!(
-        screen.contains("Harness Input · configuration · collapsed"),
+        screen.contains("Instructions · configuration · collapsed"),
         "{screen}"
     );
     assert!(
-        screen.contains("Harness Input · injected instructions · collapsed"),
+        screen.contains("Instructions · injected · collapsed"),
         "{screen}"
     );
-    assert!(screen.contains("User Input · request"), "{screen}");
+    assert!(screen.contains("User"), "{screen}");
     assert!(!screen.contains("Base greeting rules"), "{screen}");
     assert!(!screen.contains("Activity ID"), "{screen}");
     assert!(!screen.contains("Raw record"), "{screen}");
@@ -262,55 +262,55 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("Harness Input · developer instructions · collapsed"),
+        screen.contains("Instructions · developer · collapsed"),
         "{screen}"
     );
     assert!(
-        screen.contains("Harness Input · injected instructions · collapsed"),
+        screen.contains("Instructions · injected · collapsed"),
         "{screen}"
     );
     assert!(!screen.contains("Base greeting rules"), "{screen}");
     assert!(!screen.contains("Follow fixture rules"), "{screen}");
 
     // Expand only the developer instructions; neighbouring collapsed sections stay closed.
-    click_section(&mut app, detail, "Harness Input · developer instructions");
+    click_section(&mut app, detail, "Instructions · developer");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("Base greeting rules"), "{screen}");
     assert!(
-        !screen.contains("Harness Input · developer instructions · collapsed"),
+        !screen.contains("Instructions · developer · collapsed"),
         "{screen}"
     );
     assert!(
-        screen.contains("Harness Input · injected instructions · collapsed"),
+        screen.contains("Instructions · injected · collapsed"),
         "{screen}"
     );
     assert!(!screen.contains("Follow fixture rules"), "{screen}");
 
     // A second section expands independently.
-    click_section(&mut app, detail, "Harness Input · injected instructions");
+    click_section(&mut app, detail, "Instructions · injected");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("Base greeting rules"), "{screen}");
     assert!(screen.contains("Follow fixture rules"), "{screen}");
     assert!(
-        !screen.contains("Harness Input · injected instructions · collapsed"),
+        !screen.contains("Instructions · injected · collapsed"),
         "{screen}"
     );
 
     // Collapsing the first section leaves the second expanded.
-    click_section(&mut app, detail, "Harness Input · developer instructions");
+    click_section(&mut app, detail, "Instructions · developer");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(!screen.contains("Base greeting rules"), "{screen}");
     assert!(screen.contains("Follow fixture rules"), "{screen}");
     assert!(
-        screen.contains("Harness Input · developer instructions · collapsed"),
+        screen.contains("Instructions · developer · collapsed"),
         "{screen}"
     );
 
     // A default-expanded section collapses and restores independently as well.
-    click_section(&mut app, detail, "User Input · request");
+    click_section(&mut app, detail, "User");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(!screen.contains("\nhi\n"), "{screen}");
@@ -322,8 +322,8 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     assert!(markdown.contains("Follow fixture rules"));
     assert!(markdown.contains("Hello! What would you like to work on?"));
     assert!(!markdown.contains("Base greeting rules"));
-    assert!(!markdown.contains("## User Input · request"));
-    click_section(&mut app, detail, "User Input · request");
+    assert!(!markdown.contains("## User"));
+    click_section(&mut app, detail, "User");
     frame(&mut app, &mut terminal);
 
     // Expanded content stays in Copy even when the viewport is far away.
@@ -331,7 +331,7 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     frame(&mut app, &mut terminal);
     let markdown = detail_copy(&mut app, detail);
     assert!(markdown.contains("Follow fixture rules"));
-    assert!(markdown.contains("## User Input · request"));
+    assert!(markdown.contains("## User"));
     assert!(markdown.contains("hi"));
     assert!(!markdown.contains("Base greeting rules"));
     assert!(!markdown.contains("Activity ID"));
@@ -489,9 +489,7 @@ fn wrapped_and_scrolled_grouped_detail_section_headers_are_hittable() {
             .hits
             .detail_section_buttons
             .iter()
-            .find(|(pane, _, key)| {
-                *pane == detail && key.contains("Harness Input · injected instructions")
-            })
+            .find(|(pane, _, key)| *pane == detail && key.contains("Instructions · injected"))
             .map(|(_, rect, key)| (*rect, key.clone()))
         {
             found = Some((rect, key));
@@ -532,12 +530,21 @@ fn grouped_detail_header_mouse_click_uses_rendered_wrapped_rows() {
         .map(|(_, rect)| *rect)
         .unwrap();
     let screen = body_text(&app, &terminal, detail);
+    let before_collapsed = screen
+        .matches("Instructions · configuration · collapsed")
+        .count();
     let rows: Vec<&str> = screen.lines().collect();
     let row = rows
         .iter()
-        .position(|line| line.contains("Harness Input · configuration"))
-        .expect("wrapped developer header row");
-    assert!(rows[row + 1].contains("collapsed"), "{screen}");
+        .position(|line| line.contains("Instructions · configuration"))
+        .expect("wrapped configuration header row");
+    assert!(
+        rows[row].contains("collapsed")
+            || rows
+                .get(row + 1)
+                .is_some_and(|row| row.contains("collapsed")),
+        "{screen}"
+    );
     let (rect, key) = app
         .hits
         .detail_section_buttons
@@ -546,7 +553,7 @@ fn grouped_detail_header_mouse_click_uses_rendered_wrapped_rows() {
         .map(|(_, rect, key)| (*rect, key.clone()))
         .next()
         .expect("rendered header has a hit rectangle");
-    assert!(key.starts_with("Harness Input · configuration"));
+    assert!(key.starts_with("Instructions · configuration"));
     assert_eq!(rect.height, 2);
     assert_eq!(rect.y, pane_rect.y + row as u16);
 
@@ -564,8 +571,11 @@ fn grouped_detail_header_mouse_click_uses_rendered_wrapped_rows() {
             .get(&key),
         Some(&true)
     );
-    assert!(
-        !body_text(&app, &terminal, detail).contains("Harness Input · configuration · collapsed"),
+    assert_eq!(
+        body_text(&app, &terminal, detail)
+            .matches("Instructions · configuration · collapsed")
+            .count(),
+        before_collapsed - 1,
         "the clicked header expanded"
     );
 }
@@ -701,16 +711,16 @@ fn standalone_brick_detail_sections_toggle_mouse_keyboard_and_copy() {
     assert!(screen.contains("await run()"), "{screen}");
     assert_eq!(screen.matches("await run()").count(), 1, "{screen}");
 
-    click_section(&mut app, detail, "Operation 1");
+    click_section(&mut app, detail, "Unsupported expression");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("Operation 1 · Unsupported expression · collapsed"),
+        screen.contains("Unsupported expression · collapsed"),
         "{screen}"
     );
     let markdown = detail_copy(&mut app, detail);
     assert!(!markdown.contains("await run()"), "{markdown}");
-    click_section(&mut app, detail, "Operation 1");
+    click_section(&mut app, detail, "Unsupported expression");
     frame(&mut app, &mut terminal);
     let markdown = detail_copy(&mut app, detail);
     assert!(markdown.contains("await run()"), "{markdown}");
@@ -774,10 +784,7 @@ fn previous_context_is_collapsed_expands_and_copies_off_viewport_content() {
         "{screen}"
     );
     assert!(screen.contains("answer two"), "{screen}");
-    assert!(
-        screen.contains("Native role · function_call_output"),
-        "{screen}"
-    );
+    assert!(!screen.contains("Native role"), "{screen}");
     assert!(!screen.contains("question one"), "{screen}");
     assert!(!screen.contains("answer one"), "{screen}");
     assert!(!screen.contains("question two"), "{screen}");
@@ -790,7 +797,7 @@ fn previous_context_is_collapsed_expands_and_copies_off_viewport_content() {
     assert!(screen.contains("question one"), "{screen}");
     assert!(screen.contains("answer one"), "{screen}");
     assert!(screen.contains("question two"), "{screen}");
-    assert!(screen.contains("Agent Feedback · final answer"), "{screen}");
+    assert!(screen.contains("Final Answer"), "{screen}");
     assert!(!screen.contains("Retained input"), "{screen}");
 
     app.set_detail_scroll(detail, 900);

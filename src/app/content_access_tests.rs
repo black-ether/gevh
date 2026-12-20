@@ -318,10 +318,12 @@ fn execution_detail_copy_respects_metadata_expansion_and_consumes_once() {
     click(&mut app, button);
 
     let collapsed = app.take_markdown_copy().unwrap();
-    assert!(collapsed.ends_with(&expected_content));
-    assert!(collapsed.contains("\nSession · "));
-    assert!(collapsed.starts_with("#1 Model inference  "));
+    assert_eq!(collapsed, expected_content);
+    assert!(!collapsed.contains("\nSession · "));
+    assert!(!collapsed.starts_with("#1 Model inference"));
     assert!(!collapsed.contains("- Activity ID:"));
+    assert!(collapsed.contains("Duration ·"));
+    assert!(collapsed.contains("Tokens ·"));
     assert_eq!(app.feedback.as_deref(), Some("Copied Markdown"));
     // The clipboard payload is consumed once, never copied repeatedly.
     assert!(app.take_markdown_copy().is_none());
@@ -588,8 +590,8 @@ fn detail_copy_is_complete_regardless_of_viewport_scroll_and_metadata_state() {
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
     let collapsed = app.take_markdown_copy().unwrap();
-    assert!(collapsed.ends_with(&expected_content));
-    assert!(collapsed.contains("\nSession · "));
+    assert_eq!(collapsed, expected_content);
+    assert!(!collapsed.contains("\nSession · "));
     assert!(collapsed.contains("unique-line-00"));
     assert!(collapsed.contains("unique-line-79"));
     assert!(!collapsed.contains("- Activity ID:"));
@@ -611,8 +613,8 @@ fn detail_copy_is_complete_regardless_of_viewport_scroll_and_metadata_state() {
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
     let collapsed = app.take_markdown_copy().unwrap();
-    assert!(collapsed.ends_with(&expected_content));
-    assert!(collapsed.contains("\nSession · "));
+    assert_eq!(collapsed, expected_content);
+    assert!(!collapsed.contains("\nSession · "));
 }
 
 #[test]
@@ -735,8 +737,8 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
             .1;
         click(&mut app, copy);
         let copied = app.take_markdown_copy().unwrap();
-        assert!(copied.ends_with(&expected_content));
-        assert!(copied.contains("\nSession · "));
+        assert_eq!(copied, expected_content);
+        assert!(!copied.contains("\nSession · "));
         assert!(!copied.contains("- Activity ID:"));
         assert!(!copied.contains("- Duration:"));
         assert!(!copied.contains("## Evidence"));
@@ -779,7 +781,7 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
 }
 
 #[test]
-fn collapsed_detail_copy_keeps_visible_header_timing_and_session_progress() {
+fn collapsed_detail_copy_is_the_compact_round_document_without_session_progress() {
     let mut app = recording("codex.jsonl");
     app.open_prompt_workspace();
     let pane = app.win.layout.focus();
@@ -800,22 +802,12 @@ fn collapsed_detail_copy_keeps_visible_header_timing_and_session_progress() {
     click(&mut app, button);
     let copied = app.take_markdown_copy().unwrap();
     assert!(
-        copied.starts_with(&format!("#{} Model inference  ", slot + 1)),
+        copied.starts_with("- Turn 01 · Round 01 · Response recorded"),
         "{copied}"
     );
-    assert!(
-        copied.contains("\nDuration · ") || copied.contains("\nResponse · "),
-        "{copied}"
-    );
-    assert!(
-        copied.contains(&format!(
-            "\nSession · {}/{} (",
-            slot + 1,
-            app.wall_ids().len()
-        )),
-        "{copied}"
-    );
-    assert!(copied.contains(" / 00:11:09\n\n"), "{copied}");
+    assert!(copied.contains("\n- Duration · "), "{copied}");
+    assert!(copied.contains("\n- Tokens · "), "{copied}");
+    assert!(!copied.contains("\nSession · "), "{copied}");
     assert!(!copied.contains("- Activity ID:"), "{copied}");
     assert!(!copied.contains("## Evidence"), "{copied}");
     assert!(!copied.contains("Raw record"), "{copied}");
@@ -881,8 +873,8 @@ fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
     let rect = copy(&app, right);
     click(&mut app, rect);
     let collapsed = app.take_markdown_copy().unwrap();
-    assert!(collapsed.ends_with(&first_content));
-    assert!(collapsed.contains("\nSession · "));
+    assert_eq!(collapsed, first_content);
+    assert!(!collapsed.contains("\nSession · "));
     assert!(!collapsed.contains("- Activity ID:"));
 
     let pin = app
@@ -910,8 +902,8 @@ fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
     let rect = copy(&app, right);
     click(&mut app, rect);
     let collapsed = app.take_markdown_copy().unwrap();
-    assert!(collapsed.ends_with(&second_content));
-    assert!(collapsed.contains("\nSession · "));
+    assert_eq!(collapsed, second_content);
+    assert!(!collapsed.contains("\nSession · "));
     assert!(!collapsed.contains("- Activity ID:"));
 }
 
@@ -1294,11 +1286,12 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
     for expected in [
         "plain user text\nsecond line",
         assistant_markdown,
-        "## Reasoning",
+        "## Thinking",
         "Visible reasoning line",
-        "## Operation 1 · Generic tool",
-        "- `Tool`: shell",
-        "echo one\\necho two",
+        "## Tool · shell",
+        "- `cmd`:",
+        "echo one\necho two",
+        "- `path`: src/lib.rs",
         "tool result\nline two",
     ] {
         assert!(all.contains(expected), "missing {expected:?}\n{all}");

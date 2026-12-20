@@ -519,6 +519,10 @@ fn response_metadata(lines: &mut Vec<String>, t: &semantic::ResponseTiming<'_>) 
     if let Some(warning) = t.warning {
         lines.push(format!("Excluded from response coloring · {warning:?}"));
     }
+    match t.first_output.elapsed {
+        Ok(duration) => lines.push(format!("First output · ≈{} · Inferred", elapsed(duration))),
+        Err(gap) => lines.push(format!("First output · Unavailable · {}", timing_gap(gap))),
+    }
     if let Some(cutoff) = t.sampled_through {
         lines.push(format!("Sampled through history sequence {cutoff}"));
     }
@@ -786,11 +790,105 @@ pub(crate) fn round_playback_detail_interactive(
     }
 }
 
+fn full_usage_text(usage: &semantic::Tokens) -> String {
+    let parts: Vec<_> = [
+        ("input", usage.input),
+        ("output", usage.output),
+        ("cached input", usage.cached_input),
+        ("cache write", usage.cache_write),
+        ("reasoning", usage.reasoning),
+        ("total", usage.total),
+    ]
+    .into_iter()
+    .filter_map(|(label, value)| value.map(|value| format!("{value} {label}")))
+    .collect();
+    if parts.is_empty() {
+        "Unavailable".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 pub(crate) fn round_metadata(
     s: &Session,
     round: crate::session::RoundResource<'_>,
 ) -> Vec<Line<'static>> {
-    let mut lines = metadata(s, round.model().activity());
+    let mut lines = vec![Line::raw("Metadata")];
+    if let Some(turn) = round.parent_turn() {
+        lines.push(Line::raw(clean(&format!(
+            "Turn {:02} · {} · {}",
+            turn.number(),
+            turn.id(),
+            turn.state().as_str()
+        ))));
+    } else if let Some(turn) = round.turn_id() {
+        lines.push(Line::raw(clean(&format!("Turn {turn} · unavailable"))));
+    } else {
+        lines.push(Line::raw("Turn · unassociated"));
+    }
+    lines.push(Line::raw(clean(&format!(
+        "Round {:02} · {}",
+        round.number(),
+        round.id()
+    ))));
+    if let Some(response) = round.response_id() {
+        lines.push(Line::raw(clean(&format!("Response ID {response}"))));
+    }
+    if let Some(window) = round.window() {
+        lines.push(Line::raw(clean(&format!("Window {window}"))));
+    }
+    if let Some(sampled) = round.sampled_through() {
+        lines.push(Line::raw(format!(
+            "Sampled through history sequence {sampled}"
+        )));
+    }
+    if let Some(model) = round.model().model_name() {
+        lines.push(Line::raw(clean(&format!("Model {model}"))));
+    }
+    lines.push(Line::raw(clean(&match round.usage() {
+        Some(usage) => format!("Tokens · {}", full_usage_text(&usage)),
+        None => "Tokens · Unavailable".into(),
+    })));
+    let summary = round.usage_summary();
+    if summary.partial {
+        let detail = if summary.rounds_missing_usage > 0 {
+            format!(
+                "{} of {} rounds recorded",
+                summary.rounds_with_usage, summary.rounds_total
+            )
+        } else {
+            "some fields missing".into()
+        };
+        lines.push(Line::raw(clean(&format!("Usage · partial · {detail}"))));
+    }
+    let model_view = round.model().semantic();
+    if let Content::Model(model) = &model_view.content {
+        if model.missing_outputs {
+            lines.push(Line::raw("Coverage · response items unavailable"));
+        }
+    }
+    for gap in round.gaps() {
+        lines.push(Line::raw(clean(&format!("Coverage · {gap}"))));
+    }
+    for gap in round.model().gaps() {
+        lines.push(Line::raw(clean(&format!("Coverage · {gap}"))));
+    }
+    if !round.has_outputs() {
+        lines.push(Line::raw("Response content · unavailable"));
+    }
+    for (index, occurrence) in round.inputs().enumerate() {
+        lines.push(Line::raw(clean(&format!("Round input {}:", index + 1))));
+        let mut fields = Vec::new();
+        occurrence_metadata(&mut fields, occurrence.occurrence());
+        for field in fields {
+            lines.push(Line::raw(clean(&format!("  {field}"))));
+        }
+    }
+    let mut model_lines = metadata(s, round.model().activity());
+    if !model_lines.is_empty() {
+        model_lines.remove(0);
+    }
+    lines.extend(model_lines);
     for child in round.children() {
         match child {
             crate::session::RoundChild::Execution(execution) => {
@@ -1060,6 +1158,15 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
         }
     }
     if let Content::Shell(shell) = &view.content {
+        if let Some(name) = shell.shell {
+            lines.push(format!("Shell {name}"));
+        }
+        if let Some(cwd) = shell.cwd {
+            lines.push(format!("Working directory {cwd}"));
+        }
+        for path in &shell.paths {
+            lines.push(format!("Path {path}"));
+        }
         if let Some(code) = shell.exit_code {
             lines.push(format!("Exit code {code}"));
         }

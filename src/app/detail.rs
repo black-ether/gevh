@@ -833,6 +833,14 @@ impl App {
         if include_metadata {
             return Ok(body);
         }
+        // The default Round Detail copy is the compact semantic document itself:
+        // its header already carries identity, status, duration and tokens, while
+        // session playback position stays in the playback UI.
+        if let Resource::Activity { id, .. } = &resource {
+            if !in_context && snapshot.access().round(id).is_some() {
+                return Ok(body);
+            }
+        }
         let summary = match &resource {
             Resource::Supplementary { .. } => vec!["Supplementary evidence".into()],
             Resource::Activity { id, .. } | Resource::ContextRound { id, .. } => {

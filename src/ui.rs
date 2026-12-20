@@ -4230,17 +4230,17 @@ mod tests {
             (
                 1,
                 "#2 Round 02 · Model inference  Response recorded",
-                "response items unavailable",
+                "Response unavailable",
             ),
             (
                 2,
                 "#3 Round 03 · Model inference  failed",
-                "response items unavailable",
+                "Response content unavailable",
             ),
             (
                 3,
                 "#4 Round 04 · Model inference  done",
-                "response items unavailable",
+                "Response content unavailable",
             ),
         ] {
             app.view_mut().sel = Some(i);
@@ -4248,7 +4248,7 @@ mod tests {
             let screen = terminal.backend().to_string();
             assert!(screen.contains(title) && screen.contains(body), "{screen}");
             if i == 0 {
-                assert!(screen.contains("Agent Feedback · progress"), "{screen}");
+                assert!(screen.contains("──── Progress ────"), "{screen}");
             }
             assert!(!screen.contains(" read") && !screen.contains(" write"));
         }
@@ -4304,12 +4304,10 @@ mod tests {
             let model = draw(&mut app, 0);
             for token in [
                 "Round 01 ·",
-                "Response r",
-                "Sampled through history sequence 1",
+                "Response recorded",
                 "Duration · Unavailable",
-                "Observed · 2026-01-01T01:00:01.525123Z – 2026-01-01T01:00:32.029123Z",
-                "Tokens · 7 output",
-                "Usage · partial · some fields missing",
+                "Tokens · 7 output · partial",
+                "User",
                 "Question",
                 "Final Answer",
                 "Ready",
@@ -4317,24 +4315,43 @@ mod tests {
                 assert!(model.contains(token), "{model}");
             }
             assert!(!model.contains("400 ms"));
+            assert!(!model.contains("Observed ·"));
+            assert!(!model.contains("Sampled through"));
+            assert!(!model.contains("Response ID r"));
             app.detail_view_mut(0).viewport.metadata = true;
             let meta = draw(&mut app, 0);
-            assert!(meta.contains("Metadata"), "{meta}");
-            assert!(meta.contains("Activity ID"), "{meta}");
+            for token in [
+                "Metadata",
+                "Activity ID",
+                "Response ID r",
+                "Sampled through history sequence 1",
+                "Sampled input to accounting",
+                "First output ·",
+                "Observed 2026-01-01",
+                "Tokens · 7 output",
+            ] {
+                assert!(meta.contains(token), "{meta}");
+            }
             app.detail_view_mut(0).viewport.metadata = false;
             let only_usage = draw(&mut app, 1);
             for token in [
                 "Round 02 ·",
-                "Response next",
+                "Response unavailable",
                 "Duration · Unavailable",
-                "Usage · partial · some fields missing",
-                "Response content · unavailable",
+                "Tokens · Unavailable",
+                "Response content unavailable",
             ] {
                 assert!(only_usage.contains(token), "{only_usage}");
             }
             assert!(!only_usage.contains('≈'));
             app.detail_view_mut(0).viewport.metadata = true;
-            assert!(draw(&mut app, 1).contains("Metadata"));
+            let meta = draw(&mut app, 1);
+            assert!(meta.contains("Metadata"), "{meta}");
+            assert!(meta.contains("Response ID next"), "{meta}");
+            assert!(
+                meta.contains("Usage · partial · some fields missing"),
+                "{meta}"
+            );
         }
     }
 
@@ -4357,14 +4374,14 @@ mod tests {
         for width in [84, 36] {
             let mut terminal = Terminal::new(TestBackend::new(width, 160)).unwrap();
             app.view_mut().sel = Some(0);
-            let mut draw = |app: &mut App| {
+            let draw = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
                 let mut hits = HitRects::default();
                 terminal
                     .draw(|f| draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut hits))
                     .unwrap();
                 hits
             };
-            let hits = draw(&mut app);
+            let hits = draw(&mut app, &mut terminal);
             for (_, _, key) in hits
                 .detail_section_buttons
                 .iter()
@@ -4379,7 +4396,7 @@ mod tests {
                     app.toggle_detail_section(0, key);
                 }
             }
-            draw(&mut app);
+            draw(&mut app, &mut terminal);
             let rows = terminal
                 .backend()
                 .buffer()
@@ -4395,24 +4412,33 @@ mod tests {
                 .collect::<Vec<_>>();
             let screen = rows.join("\n");
             assert!(screen.contains("Round 01 ·"), "{screen}");
-            assert!(screen.contains("Operation 1 ·"), "{screen}");
-            assert!(screen.contains("Wrapper · Completed"), "{screen}");
-            assert!(
-                screen
-                    .replace('\n', " ")
-                    .contains("Wrapper duration · 1.500 s · Recorded"),
-                "{screen}"
-            );
+            assert!(screen.contains("Unsupported expression"), "{screen}");
+            assert!(screen.contains("text(await run())"), "{screen}");
             assert!(screen.contains("Unresolved Result"), "{screen}");
             assert!(
                 screen.contains("first") && screen.contains("second"),
                 "{screen}"
             );
-            assert!(screen.matches("42 ms").count() >= 1, "{screen}");
-            assert!(screen.contains("check"), "{screen}");
             assert!(screen.contains("Supplementary"), "{screen}");
             assert!(!screen.contains("Wall time 1.5 seconds"), "{screen}");
             assert!(!screen.contains("exit_code"), "{screen}");
+            app.detail_view_mut(0).viewport.metadata = true;
+            draw(&mut app, &mut terminal);
+            let meta = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(width as usize)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(meta.contains("Activity ID"), "{meta}");
+            assert!(meta.contains("1.500 s"), "{meta}");
+            assert!(meta.contains("exit_code"), "{meta}");
+            app.detail_view_mut(0).viewport.metadata = false;
         }
     }
 
@@ -4466,8 +4492,6 @@ mod tests {
         for token in [
             "Round 01 · Model inference",
             "cat ui.rs",
-            "Working directory",
-            "src",
             "example output",
             "+changed",
             "Supplementary",
@@ -4476,11 +4500,15 @@ mod tests {
             assert!(initial.contains(token), "{initial}");
         }
         assert!(!initial.contains("Raw record"));
+        assert!(!initial.contains("Working directory"));
         let link = &app.hits.file_links[0];
         assert!(link.url.ends_with("/src/ui.rs"));
         assert_eq!(link.imported_pane, Some(0));
         app.detail_view_mut(0).viewport.metadata = true;
-        assert!(render(&mut app).contains("Activity ID"));
+        let metadata = render(&mut app);
+        assert!(metadata.contains("Activity ID"), "{metadata}");
+        assert!(metadata.contains("Working directory"), "{metadata}");
+        assert!(metadata.contains("src"), "{metadata}");
     }
 
     #[test]

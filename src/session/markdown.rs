@@ -541,6 +541,15 @@ fn write_activity_metadata(
             }
         }
         Content::Shell(shell) => {
+            if let Some(name) = shell.shell {
+                push_line(out, &format!("- Shell: {}", inline_code(name)));
+            }
+            if let Some(cwd) = shell.cwd {
+                push_line(out, &format!("- Working directory: {}", inline_code(cwd)));
+            }
+            for path in &shell.paths {
+                push_line(out, &format!("- Path: {}", inline_code(path)));
+            }
             if let Some(code) = shell.exit_code {
                 push_line(out, &format!("- Exit code: {code}"));
             }
@@ -1004,6 +1013,10 @@ pub(crate) fn round_document_activity(session: &Session, round: RoundResource<'_
     let document = document::round(session, &round);
     write_document(&mut out, &document, 3, true);
     heading(&mut out, 2, "Evidence");
+    for occurrence in round.inputs().chain(round.outputs()) {
+        write_occurrence_fields(&mut out, occurrence.occurrence());
+        out.push('\n');
+    }
     for child in round.children() {
         match child {
             super::hierarchy::RoundChild::Execution(execution) => {

@@ -980,6 +980,79 @@ fn output_heading(message: &Message<'_>) -> (String, Category) {
     (title, Category::AgentFeedback)
 }
 
+fn compact_output_heading(message: &Message<'_>) -> (String, Category) {
+    let title = match message.role {
+        Role::Commentary => "Progress",
+        Role::FinalAnswer => "Final Answer",
+        Role::Assistant => "Response",
+        Role::User => "User",
+        Role::Developer | Role::System | Role::BaseInstructions => "Instructions",
+        _ => "Agent Feedback",
+    };
+    (title.into(), Category::AgentFeedback)
+}
+
+fn compact_input_heading(
+    session: &Session,
+    message: &Message<'_>,
+    raw_role: &str,
+) -> (String, Category) {
+    let text = message_text(message);
+    let category = message_category_for(session, message.role, message.body.line, &text);
+    let title = match category {
+        Category::HarnessInput => match message.role {
+            Role::BaseInstructions => "Instructions · base",
+            Role::System => "Instructions · system",
+            Role::Developer if is_config_text(&text) => "Instructions · configuration",
+            Role::Developer => "Instructions · developer",
+            Role::User => "Instructions · injected",
+            _ => return (format!("Instructions · {raw_role}"), category),
+        }
+        .to_owned(),
+        Category::UserInput => "User".into(),
+        Category::AgentFeedback => compact_output_heading(message).0,
+        Category::Thinking => "Thinking".into(),
+        Category::Action => "Action".into(),
+        Category::ToolResult => "Result".into(),
+    };
+    (title, category)
+}
+
+fn push_message_block_compact(
+    document: &mut Document,
+    message: &Message<'_>,
+    title: &str,
+    collapsed: bool,
+) {
+    document.push_section(title, collapsed, None);
+    let reveal = matches!(
+        message.role,
+        Role::Commentary | Role::FinalAnswer | Role::Assistant
+    )
+    .then_some(RevealSpec {
+        record: message.body.line,
+        unit: RevealUnit::Text,
+    });
+    let mut extra = Document::new();
+    extra.message(message, reveal);
+    document.append(extra);
+}
+
+fn push_flat_message_compact(document: &mut Document, message: &Message<'_>, title: &str) {
+    let reveal = matches!(
+        message.role,
+        Role::Commentary | Role::FinalAnswer | Role::Assistant | Role::User
+    )
+    .then_some(RevealSpec {
+        record: message.body.line,
+        unit: RevealUnit::Text,
+    });
+    let mut extra = Document::new();
+    extra.message(message, reveal);
+    document.metrics(title.to_owned(), reveal);
+    document.append_flat(extra);
+}
+
 fn push_message_block(
     document: &mut Document,
     message: &Message<'_>,
@@ -1774,22 +1847,14 @@ fn render_parts(document: &mut Document, parts: &[Part<'_>], reveal: Option<Reve
                 document.code("json", &json, reveal);
             }
             Part::Command(chunk) => {
-                document.metrics(
-                    format!(
-                        "Output chunk · {}{}{}",
-                        chunk
-                            .exit_code
-                            .map_or_else(String::new, |code| format!("exit {code} · ")),
-                        chunk
-                            .duration()
-                            .map_or_else(String::new, |duration| format!(
-                                "{} · ",
-                                elapsed(duration)
-                            )),
-                        format!("{:?}", chunk.evidence)
-                    ),
-                    reveal,
-                );
+                let exit = chunk
+                    .exit_code
+                    .map_or_else(String::new, |code| format!("exit {code} · "));
+                let duration = chunk
+                    .duration()
+                    .map_or_else(String::new, |duration| format!("{} · ", elapsed(duration)));
+                let evidence = format!("{:?}", chunk.evidence);
+                document.metrics(format!("Output chunk · {exit}{duration}{evidence}"), reveal);
                 if let Some(id) = &chunk.chunk_id {
                     document.field("Chunk", id, reveal);
                 }
@@ -2251,13 +2316,654 @@ fn render_generic(
     gate
 }
 
+fn response_status_text(view: &SemanticActivity<'_>) -> Option<&'static str> {
+    use semantic::Status::*;
+    match view.status {
+        Failed => Some("Failed"),
+        Running => Some("Running"),
+        Incomplete => Some("Incomplete"),
+        Cancelled => Some("Cancelled"),
+        Completed => Some("Completed"),
+        Unknown => None,
+    }
+}
+
+fn compact_response_status(
+    round: &RoundResource<'_>,
+    view: &SemanticActivity<'_>,
+) -> Option<&'static str> {
+    if let Some(status) = response_status_text(view) {
+        return Some(status);
+    }
+    let model = match &view.content {
+        Content::Model(model) => Some(model),
+        _ => None,
+    };
+    if !round.has_outputs() || model.is_some_and(|model| model.missing_outputs) {
+        return Some("Response unavailable");
+    }
+    model
+        .is_some_and(|model| model.response_recorded)
+        .then_some("Response recorded")
+}
+
+fn compact_primary_duration(round: &RoundResource<'_>, view: &SemanticActivity<'_>) -> String {
+    let (duration, inferred, label) = if let Some((duration, source)) = round.duration() {
+        let (inferred, label) = match source {
+            semantic::DurationSource::Recorded => (false, "Recorded"),
+            semantic::DurationSource::Timestamps => (true, "Inferred"),
+            semantic::DurationSource::InferredWrapper => (true, "Inferred"),
+        };
+        (duration, inferred, label)
+    } else if let Content::Model(model) = &view.content {
+        let Some(timing) = &model.response_timing else {
+            return "Duration · Unavailable".into();
+        };
+        if !timing.heatmap_eligible() {
+            return "Duration · Unavailable".into();
+        }
+        match timing.accounting.elapsed {
+            Ok(duration) => (duration, true, "Inferred"),
+            Err(_) => return "Duration · Unavailable".into(),
+        }
+    } else {
+        return "Duration · Unavailable".into();
+    };
+    format!(
+        "Duration · {}{} · {label}",
+        if inferred { "≈" } else { "" },
+        elapsed(duration)
+    )
+}
+
+fn compact_usage(round: &RoundResource<'_>) -> String {
+    let Some(usage) = round.usage() else {
+        return "Tokens · Unavailable".into();
+    };
+    let parts: Vec<_> = [
+        ("input", usage.input),
+        ("cached input", usage.cached_input),
+        ("output", usage.output),
+    ]
+    .into_iter()
+    .filter_map(|(label, count)| count.map(|count| format!("{count} {label}")))
+    .collect();
+    if parts.is_empty() {
+        return "Tokens · Unavailable".into();
+    }
+    let mut text = format!("Tokens · {}", parts.join(" · "));
+    if round.usage_summary().partial {
+        text.push_str(" · partial");
+    }
+    text
+}
+
+fn approval_state_text(approval: &ApprovalOperation) -> &'static str {
+    match approval.state() {
+        ApprovalState::Requested => "Requested · grant not recorded",
+        ApprovalState::Granted => "Granted",
+        ApprovalState::Denied => "Denied",
+    }
+}
+
+fn render_approval_compact(
+    document: &mut Document,
+    approval: &ApprovalOperation,
+    reveal: Option<RevealSpec>,
+    inline: bool,
+) {
+    let state = approval_state_text(approval);
+    if inline {
+        document.metrics(format!("Approval · {state}"), reveal);
+    } else {
+        document.metrics(state.to_owned(), reveal);
+    }
+    if let Some(permissions) = approval.permissions() {
+        document.field("Permissions", permissions, reveal);
+    }
+    if let Some(justification) = approval.justification() {
+        document.field("Justification", justification, reveal);
+    }
+}
+
+fn same_approval(a: &ApprovalOperation, b: &ApprovalOperation) -> bool {
+    a.state() == b.state()
+        && a.permissions() == b.permissions()
+        && a.justification() == b.justification()
+        && a.evidence() == b.evidence()
+        && a.decision_evidence() == b.decision_evidence()
+}
+
+fn approval_matches_command(
+    operations: &[ExecutionOperation<'_>],
+    approval: &ApprovalOperation,
+) -> bool {
+    operations
+        .iter()
+        .filter_map(ExecutionOperation::command)
+        .filter_map(|command| command.approval())
+        .any(|command_approval| same_approval(command_approval, approval))
+}
+
+fn render_result_compact(
+    document: &mut Document,
+    text: &str,
+    line: Option<usize>,
+    policy: DisplayPolicy,
+) {
+    if text.is_empty() || text == "(empty)" {
+        return;
+    }
+    let stats = text_stats(text);
+    let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+    document.push_section("Result", collapsed, None);
+    document.output_text(text, reveal_output(line));
+}
+
+fn render_command_compact(
+    document: &mut Document,
+    command: &CommandOperation<'_>,
+    invocation_line: Option<usize>,
+    policy: DisplayPolicy,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    if let Some(approval) = command.approval() {
+        render_approval_compact(document, approval, text_reveal, true);
+    }
+    if let Some(script) = command.script() {
+        document.command("bash", script, text_reveal);
+    } else if let Some(raw) = command.arguments().raw() {
+        document.code("text", raw, text_reveal);
+    } else {
+        document.text("Command script unavailable", None);
+    }
+    if command.is_parsed_only() {
+        document.metrics("Parsed only · no execution evidence".into(), None);
+    }
+    if let Some(session_id) = command.yielded_session_id() {
+        document.metrics(format!("Yielded · session {session_id}"), text_reveal);
+    }
+
+    let native = command.native();
+    let mut output_text = String::new();
+    let mut output_line = None;
+    let mut rendered_output = false;
+    if let Some(result) = command.result() {
+        rendered_output = true;
+        output_text = result_display_text(result);
+        output_line = result.source_line();
+    } else if let Some(native) = &native {
+        if let Content::Shell(shell) = &native.semantic().content {
+            if let Some(parts) = &shell.output {
+                rendered_output = true;
+                output_text = part_display_text(parts);
+                output_line = native
+                    .records()
+                    .iter()
+                    .map(|record| record.line)
+                    .chain(native.details().iter().map(|occurrence| occurrence.line))
+                    .max();
+            }
+        }
+    }
+    let display_result = !output_text.is_empty() && output_text != "(empty)";
+    let mut gate: Option<OutputGate> = None;
+    if display_result {
+        if let Some(line) = output_line {
+            merge_gate(&mut gate, Some(line), output_units(&output_text));
+        }
+    } else if let Some(line) = output_line {
+        merge_gate(&mut gate, Some(line), 0);
+    }
+    if !rendered_output && !command.is_parsed_only() {
+        document.metrics("Result · unavailable in this snapshot".into(), None);
+    }
+
+    let status = command.status();
+    let mut parts = Vec::new();
+    if let Some(exit) = command.exit_code() {
+        parts.push(format!("Exit {exit}"));
+    }
+    parts.push(status_name(status).to_owned());
+    if let Some((duration, source)) = command.duration() {
+        let inferred = matches!(
+            source,
+            semantic::DurationSource::Timestamps | semantic::DurationSource::InferredWrapper
+        );
+        parts.push(format!(
+            "{}{}",
+            if inferred { "≈" } else { "" },
+            elapsed(duration)
+        ));
+        parts.push(
+            if source == semantic::DurationSource::Recorded {
+                "Recorded"
+            } else {
+                "Inferred"
+            }
+            .to_owned(),
+        );
+    }
+    let status_line = native
+        .as_ref()
+        .and_then(|native| native.records().iter().map(|record| record.line).max());
+    if display_result {
+        merge_gate(&mut gate, status_line, 0);
+        document.gated_metrics(parts.join(" · "), gate, status_line);
+        render_result_compact(document, &output_text, output_line, policy);
+    } else {
+        document.metrics(parts.join(" · "), text_reveal);
+    }
+    gate
+}
+
+fn render_poll_compact(
+    document: &mut Document,
+    poll: &super::operations::PollOperation<'_>,
+    invocation_line: Option<usize>,
+    policy: DisplayPolicy,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    let kind = match poll.kind() {
+        PollKind::WriteStdin => "Write stdin",
+        PollKind::Wait => "Wait",
+    };
+    document.push_section(&format!("Poll · {kind}"), false, None);
+    let mut parts = Vec::new();
+    if let Some(session_id) = poll.session_id() {
+        parts.push(format!("session {session_id}"));
+    } else if let Some(process) = poll.referenced_process_id() {
+        parts.push(format!("process {process}"));
+    }
+    if let Some(chars) = poll.chars().filter(|chars| !chars.is_empty()) {
+        parts.push(format!("chars {}", one_line(chars)));
+    }
+    if let Some(terminate) = poll.terminate() {
+        parts.push(format!("terminate {terminate}"));
+    }
+    if poll.reference_ambiguous() {
+        parts.push("origin ambiguous".into());
+    } else if poll.referenced_execution_id().is_none() {
+        parts.push("origin unresolved".into());
+    }
+    if !parts.is_empty() {
+        document.metrics(parts.join(" · "), text_reveal);
+    }
+
+    let mut gate = None;
+    let mut display_result = false;
+    let mut result_text = None;
+    let mut result_line = None;
+    if let Some(result) = poll.result() {
+        let line = result.source_line();
+        let text = result_display_text(result);
+        display_result = !text.is_empty() && text != "(empty)";
+        if display_result {
+            if let Some(line) = line {
+                merge_gate(&mut gate, Some(line), output_units(&text));
+            }
+            result_text = Some(text);
+            result_line = line;
+        } else if let Some(line) = line {
+            merge_gate(&mut gate, Some(line), 0);
+        }
+    }
+    let status = format!("Poll status · {}", status_name(poll.status()));
+    if display_result {
+        document.gated_metrics(status, gate, None);
+    } else {
+        document.metrics(status, text_reveal);
+    }
+    if let Some(text) = result_text {
+        render_result_compact(document, &text, result_line, policy);
+    }
+    gate
+}
+
+fn render_question_compact(
+    document: &mut Document,
+    question: &QuestionOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    document.push_section("Question", false, None);
+    let multiple = question.questions().len() > 1;
+    for (index, item) in question.questions().iter().enumerate() {
+        let key = if multiple {
+            format!("Question {}", index + 1)
+        } else {
+            "Question".into()
+        };
+        document.field(&key, &item.title, text_reveal);
+        for option in &item.options {
+            let value = match &option.description {
+                Some(description) => format!("{} · {}", option.label, description),
+                None => option.label.clone(),
+            };
+            document.field("Option", &value, text_reveal);
+        }
+    }
+    let mut gate = None;
+    if let Some(result) = question.result() {
+        if let Some(line) = result.source_line() {
+            merge_gate(
+                &mut gate,
+                Some(line),
+                output_units(&result_display_text(result)),
+            );
+        }
+    }
+    let line = question.result().and_then(OperationResult::source_line);
+    let state = match question.state() {
+        QuestionState::Asked => "Asked",
+        QuestionState::Accepted => "Accepted",
+        QuestionState::Answered => "Answered",
+    };
+    let mut parts = vec![format!("Question · {state}")];
+    if let Some(accepted) = question.accepted() {
+        parts.push(format!("accepted {accepted}"));
+    }
+    parts.push(format!(
+        "answered {}",
+        if question.answered() { "yes" } else { "no" }
+    ));
+    let state_text = parts.join(" · ");
+    if question.result().is_some() {
+        document.gated_metrics(state_text, gate, line);
+    } else {
+        document.metrics(state_text, text_reveal);
+    }
+    if let Some(answer) = question.answer() {
+        let text = serde_json::to_string_pretty(answer).unwrap_or_default();
+        if question.result().is_some() {
+            document.gated_field("Answer", &text, gate, line);
+        } else {
+            document.field("Answer", &text, text_reveal);
+        }
+    }
+    gate
+}
+
+fn render_sleep_compact(
+    document: &mut Document,
+    sleep: &super::operations::SleepOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    document.push_section("Sleep", false, None);
+    if let Some(duration_ms) = sleep.duration_ms() {
+        document.metrics(
+            format!(
+                "Requested · {}",
+                elapsed(Duration::from_millis(duration_ms))
+            ),
+            text_reveal,
+        );
+    }
+    let mut gate = None;
+    if let Some(result) = sleep.result() {
+        if let Some(line) = result.source_line() {
+            merge_gate(
+                &mut gate,
+                Some(line),
+                output_units(&result_display_text(result)),
+            );
+        }
+    } else {
+        document.text("Result not recorded", None);
+    }
+    let line = sleep.result().and_then(OperationResult::source_line);
+    let completed = match sleep.completed() {
+        Some(true) => "Completed",
+        Some(false) => "Not completed",
+        None => "Completion not recorded",
+    };
+    let mut parts = vec![completed.to_owned()];
+    if let Some(duration) = sleep.elapsed() {
+        parts.push(elapsed(duration));
+    }
+    let text = parts.join(" · ");
+    if sleep.result().is_some() {
+        document.gated_metrics(text, gate, line);
+    } else {
+        document.metrics(text, text_reveal);
+    }
+    gate
+}
+
+fn render_write_compact(
+    document: &mut Document,
+    write: &super::operations::WriteOperation<'_>,
+    invocation_line: Option<usize>,
+    policy: DisplayPolicy,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    let title = write
+        .path()
+        .map_or_else(|| "Write".to_owned(), |path| format!("Write · {path}"));
+    document.push_section(&title, false, None);
+    if write.body().is_empty() {
+        document.text("(empty)", text_reveal);
+    } else {
+        document.code("text", write.body(), text_reveal);
+    }
+    let mut gate = None;
+    if let Some(result) = write.result() {
+        let line = result.source_line();
+        let text = result_display_text(result);
+        if !text.is_empty() && text != "(empty)" {
+            if let Some(line) = line {
+                merge_gate(&mut gate, Some(line), output_units(&text));
+            }
+            render_result_compact(document, &text, line, policy);
+        } else if let Some(line) = line {
+            merge_gate(&mut gate, Some(line), 0);
+        }
+    }
+    gate
+}
+
+fn render_generic_compact(
+    document: &mut Document,
+    generic: &GenericOperation<'_>,
+    invocation_line: Option<usize>,
+    policy: DisplayPolicy,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    let title = generic
+        .name()
+        .map_or_else(|| "Tool".to_owned(), |name| format!("Tool · {name}"));
+    document.push_section(&title, false, None);
+    if let Some(value) = generic.arguments().value() {
+        document.data(&Data::from(value), text_reveal);
+    } else if let Some(raw) = generic.raw_arguments() {
+        document.code("text", raw, text_reveal);
+    } else {
+        document.text("Arguments not recorded", None);
+    }
+    if generic.results().is_empty() {
+        document.text("Result not recorded", None);
+    }
+    let mut gate = None;
+    for result in generic.results() {
+        let line = result.source_line();
+        let text = result_display_text(result);
+        if !text.is_empty() && text != "(empty)" {
+            if let Some(line) = line {
+                merge_gate(&mut gate, Some(line), output_units(&text));
+            }
+            render_result_compact(document, &text, line, policy);
+        } else if let Some(line) = line {
+            merge_gate(&mut gate, Some(line), 0);
+        }
+    }
+    gate
+}
+
 fn render_execution(
     document: &mut Document,
-    session: &Session,
+    _session: &Session,
     execution: &super::hierarchy::ExecutionResource<'_>,
+    policy: DisplayPolicy,
 ) {
     let label = execution.semantic().label.to_owned();
-    render_execution_titled(document, session, execution, format!("Execution · {label}"));
+    let title = if label.is_empty() {
+        "Execution".to_owned()
+    } else {
+        format!("Execution · {label}")
+    };
+    document.push_section(&title, false, None);
+    let invocation_line = execution
+        .details()
+        .iter()
+        .find(|occurrence| occurrence.role.ends_with("_call"))
+        .map(|occurrence| occurrence.line)
+        .or_else(|| execution.records().first().map(|record| record.line));
+    let mut execution_gate: Option<OutputGate> = None;
+    let operations: Vec<_> = execution.operations().collect();
+    if let Some(wrapper) = execution.wrapper() {
+        if let Some(status) = wrapper.status() {
+            if status != semantic::Status::Completed {
+                let line = wrapper.source_line();
+                let text = wrapper.text().unwrap_or_default();
+                let wrapper_gate = line.map(|line| OutputGate {
+                    line,
+                    units: output_units(text),
+                });
+                merge_gate(&mut execution_gate, line, output_units(text));
+                let mut parts = vec![format!("Wrapper · {}", status_name(status))];
+                if let Some(duration) = wrapper.duration() {
+                    parts.push(elapsed(duration));
+                }
+                document.gated_metrics(parts.join(" · "), wrapper_gate, line);
+            }
+        }
+    }
+    if operations.is_empty() {
+        document.text(
+            "No parsed operations; see original invocation evidence",
+            None,
+        );
+    }
+    let command_count = operations
+        .iter()
+        .filter(|operation| operation.kind() == super::operations::OperationKind::Command)
+        .count();
+    let mut command_index = 0usize;
+    for operation in &operations {
+        let text_reveal = reveal_text(operation.source_line());
+        let gate = match operation.kind() {
+            super::operations::OperationKind::Approval => {
+                if let Some(approval) = operation.approval() {
+                    if !approval_matches_command(&operations, approval) {
+                        document.push_section("Approval", false, None);
+                        render_approval_compact(document, approval, text_reveal, false);
+                    }
+                }
+                None
+            }
+            super::operations::OperationKind::Command => {
+                if let Some(command) = operation.command() {
+                    command_index += 1;
+                    if command_count > 1 {
+                        document.push_section(&format!("Command {command_index}"), false, None);
+                    }
+                    render_command_compact(document, command, operation.source_line(), policy)
+                } else {
+                    None
+                }
+            }
+            super::operations::OperationKind::Poll => {
+                if let Some(poll) = operation.poll() {
+                    render_poll_compact(document, poll, operation.source_line(), policy)
+                } else {
+                    None
+                }
+            }
+            super::operations::OperationKind::Question => {
+                if let Some(question) = operation.question() {
+                    render_question_compact(document, question, operation.source_line())
+                } else {
+                    None
+                }
+            }
+            super::operations::OperationKind::Sleep => {
+                if let Some(sleep) = operation.sleep() {
+                    render_sleep_compact(document, sleep, operation.source_line())
+                } else {
+                    None
+                }
+            }
+            super::operations::OperationKind::Write => {
+                if let Some(write) = operation.write() {
+                    render_write_compact(document, write, operation.source_line(), policy)
+                } else {
+                    None
+                }
+            }
+            super::operations::OperationKind::Generic => {
+                if let Some(generic) = operation.generic() {
+                    render_generic_compact(document, generic, operation.source_line(), policy)
+                } else {
+                    None
+                }
+            }
+            super::operations::OperationKind::Unsupported => {
+                if let Some(unsupported) = operation.unsupported() {
+                    document.push_section("Unsupported expression", false, None);
+                    document.metrics(format!("Unsupported · {}", unsupported.reason()), None);
+                    document.code("text", unsupported.raw(), text_reveal);
+                }
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            merge_gate(&mut execution_gate, Some(gate.line), gate.units);
+        }
+        render_unsupported_arguments(document, operation, text_reveal);
+    }
+    for result in execution.unresolved_results() {
+        document.push_section("Unresolved Result", false, None);
+        document.metrics("Not assigned to any parsed operation".into(), None);
+        let line = result.source_line();
+        let text = result_display_text(&result);
+        let display = if text.is_empty() {
+            "(empty)"
+        } else {
+            text.as_str()
+        };
+        merge_gate(&mut execution_gate, line, output_units(display));
+        document.output_text(display, reveal_output(line));
+    }
+    if operations.is_empty() {
+        document.gated_metrics(
+            format!("Execution status · {}", status_name(execution.status())),
+            execution_gate,
+            None,
+        );
+    }
+    document.push_section("Original invocation · raw", true, None);
+    if let Some(invocation) = execution.invocation() {
+        let json = serde_json::to_string_pretty(invocation).unwrap_or_default();
+        document.code("json", &json, reveal_text(invocation_line));
+    } else {
+        document.text("Invocation content unavailable", None);
+    }
+    if let Some(wrapper) = execution.wrapper() {
+        if let Some(text) = wrapper.text() {
+            document.output_text(text, reveal_output(wrapper.source_line()));
+        }
+    }
+    if let Some(result) = execution.result() {
+        let json = serde_json::to_string_pretty(result).unwrap_or_default();
+        let line = execution
+            .details()
+            .iter()
+            .rev()
+            .find(|occurrence| occurrence.role.ends_with("_output"))
+            .map(|occurrence| occurrence.line);
+        document.code("json", &json, reveal_output(line));
+    }
 }
 
 fn render_execution_titled(
@@ -2358,24 +3064,32 @@ fn status_name(status: semantic::Status) -> &'static str {
     }
 }
 
+fn compact_category_label(category: Category) -> &'static str {
+    match category {
+        Category::Thinking => "Thinking",
+        Category::Action => "Action",
+        Category::ToolResult => "Result",
+        Category::HarnessInput => "Instructions",
+        Category::UserInput => "User",
+        Category::AgentFeedback => "Agent Feedback",
+    }
+}
+
 fn render_input_occurrence(
     document: &mut Document,
     session: &Session,
     occurrence: &ContextOccurrence<'_>,
     policy: DisplayPolicy,
-    request_keys: &BTreeSet<(usize, String, String)>,
+    _request_keys: &BTreeSet<(usize, String, String)>,
     steering_keys: &BTreeSet<(usize, String, String)>,
 ) {
     if occurrence.content_id().is_none() {
         let category = unavailable_category(occurrence.role());
+        if category == Category::HarnessInput {
+            return;
+        }
         document.metrics(
-            format!(
-                "{} · {} · unavailable · Evidence {:?} · line {}",
-                category.label(),
-                occurrence.role(),
-                occurrence.evidence(),
-                occurrence.line()
-            ),
+            format!("{} · unavailable", compact_category_label(category)),
             None,
         );
         return;
@@ -2383,35 +3097,16 @@ fn render_input_occurrence(
     let view = occurrence.semantic();
     if let Content::Message(message) = &view.content {
         let raw_role = occurrence.role();
-        let (mut title, category) = input_heading(session, message, raw_role);
+        let (mut title, category) = compact_input_heading(session, message, raw_role);
         let key = occurrence_key(occurrence.occurrence());
         if category == Category::UserInput && steering_keys.contains(&key) {
-            title = "User Input · steering".into();
-        } else if category == Category::UserInput && request_keys.contains(&key) {
-            title = "User Input · request".into();
+            title = "Steering".into();
         }
         let stats = message_stats(message);
         let collapsed = policy.collapse(category, stats.0, stats.1);
-        push_message_block(
-            document,
-            message,
-            &title,
-            collapsed,
-            occurrence.evidence(),
-            occurrence.line(),
-            raw_role,
-        );
+        push_message_block_compact(document, message, &title, collapsed);
     } else {
-        document.metrics(
-            format!(
-                "Native role · {} · Evidence · {:?} · line {}",
-                occurrence.role(),
-                occurrence.evidence(),
-                occurrence.line()
-            ),
-            None,
-        );
-        document.append(content(session, &view));
+        render_compact_content(document, session, &view, occurrence.line(), policy);
     }
 }
 
@@ -2423,13 +3118,7 @@ fn render_retained_input_occurrence(
     if occurrence.content_id().is_none() {
         let category = unavailable_category(occurrence.role());
         document.metrics(
-            format!(
-                "{} · {} · unavailable · Evidence {:?} · line {}",
-                category.label(),
-                occurrence.role(),
-                occurrence.evidence(),
-                occurrence.line()
-            ),
+            format!("{} · unavailable", compact_category_label(category)),
             None,
         );
         return;
@@ -2437,27 +3126,20 @@ fn render_retained_input_occurrence(
     let view = occurrence.semantic();
     if let Content::Message(message) = &view.content {
         let raw_role = occurrence.role();
-        let (title, _) = input_heading(session, message, raw_role);
-        push_flat_message(
-            document,
-            session,
-            message,
-            &title,
-            raw_role,
-            occurrence.evidence(),
-            occurrence.line(),
-        );
+        let (title, _) = compact_input_heading(session, message, raw_role);
+        push_flat_message_compact(document, message, &title);
     } else {
-        document.metrics(
-            format!(
-                "Native role · {} · Evidence · {:?} · line {}",
-                occurrence.role(),
-                occurrence.evidence(),
-                occurrence.line()
-            ),
-            None,
+        let category = presentation_category(session, &view);
+        document.metrics(compact_category_label(category).to_owned(), None);
+        let mut extra = Document::new();
+        render_compact_content(
+            &mut extra,
+            session,
+            &view,
+            occurrence.line(),
+            DisplayPolicy::for_session(session),
         );
-        document.append_flat(content(session, &view));
+        document.append_flat(extra);
     }
 }
 
@@ -2469,34 +3151,17 @@ fn render_reasoning_occurrence(
 ) {
     let view = occurrence.semantic();
     let Content::Message(message) = &view.content else {
-        document.append(content(session, &view));
+        render_compact_content(document, session, &view, occurrence.line(), policy);
         return;
     };
     let Some(parts) = &message.body.parts else {
-        document.push_section("Reasoning · unavailable", true, None);
-        document.metrics(
-            format!(
-                "Evidence · {:?} · line {} · Content unavailable",
-                occurrence.evidence(),
-                occurrence.line()
-            ),
-            None,
-        );
         return;
     };
     let text = parts.join("\n");
     let stats = text_stats(&text);
     document.push_section(
-        "Reasoning",
+        "Thinking",
         policy.collapse(Category::Thinking, stats.0, stats.1),
-        None,
-    );
-    document.metrics(
-        format!(
-            "Evidence · {:?} · line {}",
-            occurrence.evidence(),
-            occurrence.line()
-        ),
         None,
     );
     let reveal = Some(RevealSpec {
@@ -2522,44 +3187,25 @@ fn render_output_occurrence(
 ) {
     if occurrence.content_id().is_none() {
         let category = unavailable_category(occurrence.role());
-        document.push_section(&format!("{} · unavailable", category.label()), true, None);
-        document.metrics(
-            format!(
-                "Native role · {} · Evidence · {:?} · line {} · Content unavailable",
-                occurrence.role(),
-                occurrence.evidence(),
-                occurrence.line()
-            ),
+        if category == Category::HarnessInput {
+            return;
+        }
+        document.push_section(
+            &format!("{} · unavailable", compact_category_label(category)),
+            true,
             None,
         );
+        document.text("Content unavailable", None);
         return;
     }
     let view = occurrence.semantic();
     if let Content::Message(message) = &view.content {
-        let raw_role = occurrence.role();
-        let (title, category) = output_heading(message);
+        let (title, category) = compact_output_heading(message);
         let stats = message_stats(message);
         let collapsed = policy.collapse(category, stats.0, stats.1);
-        push_message_block(
-            document,
-            message,
-            &title,
-            collapsed,
-            occurrence.evidence(),
-            occurrence.line(),
-            raw_role,
-        );
+        push_message_block_compact(document, message, &title, collapsed);
     } else {
-        document.metrics(
-            format!(
-                "Native role · {} · Evidence · {:?} · line {}",
-                occurrence.role(),
-                occurrence.evidence(),
-                occurrence.line()
-            ),
-            None,
-        );
-        document.append(content(session, &view));
+        render_compact_content(document, session, &view, occurrence.line(), policy);
     }
 }
 
@@ -2576,35 +3222,247 @@ fn render_final_answer(
         answer.semantic()
     };
     if let Content::Message(message) = &semantic.content {
-        push_message_block(
-            document,
-            message,
-            "Final Answer",
-            false,
-            answer.evidence(),
-            answer.line(),
-            &occurrence.role,
-        );
+        push_message_block_compact(document, message, "Final Answer", false);
     } else if occurrence.content_id.is_none() {
         document.push_section("Final Answer · unavailable", true, None);
-        document.metrics(
-            format!(
-                "Evidence · {:?} · line {} · Content unavailable",
-                answer.evidence(),
-                answer.line()
-            ),
-            None,
-        );
+        document.text("Content unavailable", None);
     } else {
-        document.metrics(
-            format!(
-                "Final Answer · Evidence · {:?} · line {}",
-                answer.evidence(),
-                answer.line()
-            ),
-            None,
-        );
-        document.append(content(session, &semantic));
+        render_compact_content(document, session, &semantic, answer.line(), _policy);
+    }
+}
+
+fn render_tool_compact(document: &mut Document, tool: &Tool<'_>, policy: DisplayPolicy) {
+    let name = tool.name.filter(|name| !name.is_empty());
+    if !tool.calls.is_empty() {
+        let title = name.map_or_else(|| "Tool".to_owned(), |name| format!("Tool · {name}"));
+        document.push_section(&title, false, None);
+        for call in &tool.calls {
+            let reveal = Some(RevealSpec {
+                record: call.line,
+                unit: RevealUnit::Text,
+            });
+            if let Some(arguments) = &call.arguments {
+                document.data(arguments, reveal);
+            } else {
+                document.text("Arguments not recorded", None);
+            }
+        }
+    }
+    for result in &tool.results {
+        let parts_missing = result.parts.is_none();
+        let text = result
+            .parts
+            .as_ref()
+            .map(|parts| part_display_text(parts))
+            .unwrap_or_default();
+        let mut failed = result
+            .wrapper
+            .as_ref()
+            .is_some_and(|wrapper| wrapper.status != semantic::Status::Completed);
+        if let Some(parts) = &result.parts {
+            for part in parts {
+                if let Part::Command(chunk) = part {
+                    if chunk.exit_code.is_some_and(|code| code != 0) {
+                        failed = true;
+                    }
+                }
+            }
+        }
+        if failed {
+            let mut parts = vec!["Failed".to_owned()];
+            if let Some(wrapper) = &result.wrapper {
+                parts.push(elapsed(wrapper.duration));
+            }
+            document.metrics(
+                format!("Result · {}", parts.join(" · ")),
+                reveal_output(Some(result.line)),
+            );
+        }
+        if !text.is_empty() && text != "(empty)" {
+            let stats = text_stats(&text);
+            let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+            document.push_section("Result", collapsed, None);
+            document.output_text(&text, reveal_output(Some(result.line)));
+        } else if parts_missing {
+            document.push_section("Result", false, None);
+            document.text("Content unavailable", None);
+        }
+    }
+    if tool.calls.is_empty() && tool.results.is_empty() {
+        if let Some(name) = name {
+            document.metrics(format!("Tool · {name}"), None);
+        }
+    }
+}
+
+fn render_shell_compact(
+    document: &mut Document,
+    shell: &semantic::Shell<'_>,
+    record: usize,
+    policy: DisplayPolicy,
+) {
+    if let Some(command) = shell.command.as_ref().map(|command| {
+        let (language, text) = if let Some(script) = shell.script {
+            (shell_language(shell.shell), script.to_owned())
+        } else {
+            match command {
+                Command::Line(line) => (shell_language(shell.shell), (*line).to_owned()),
+                Command::Argv(args) => (shell_language(shell.shell), argv(args)),
+            }
+        };
+        (language, text)
+    }) {
+        document.command(command.0, &command.1, None);
+    }
+    if let Some(output) = &shell.output {
+        let text = part_display_text(output);
+        if !text.is_empty() && text != "(empty)" {
+            let stats = text_stats(&text);
+            let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+            document.push_section("Result", collapsed, None);
+            document.output_text(
+                &text,
+                Some(RevealSpec {
+                    record,
+                    unit: RevealUnit::Output,
+                }),
+            );
+        }
+    }
+    if let Some(exit) = shell.exit_code {
+        document.metrics(format!("Exit {exit}"), None);
+    }
+}
+
+fn render_files_compact(
+    document: &mut Document,
+    files: &semantic::Files<'_>,
+    record: usize,
+    policy: DisplayPolicy,
+) {
+    if let Some(changes) = &files.changes {
+        if changes.is_empty() {
+            document.text("No file changes", None);
+        }
+        for change in changes {
+            let operation = match &change.operation {
+                Some(Operation::Add) => "Add".to_owned(),
+                Some(Operation::Update) => "Update".to_owned(),
+                Some(Operation::Delete) => "Delete".to_owned(),
+                Some(Operation::Move) => "Move".to_owned(),
+                Some(Operation::Other(name)) => one_line(name),
+                None => "Change".to_owned(),
+            };
+            document.push_section(&format!("File · {operation}"), false, None);
+            document.field("Path", change.path, None);
+            if let Some(destination) = change.destination {
+                document.field("Destination", destination, None);
+            }
+            let reveal = Some(RevealSpec {
+                record,
+                unit: RevealUnit::Lines,
+            });
+            if let Some(diff) = change.diff {
+                document.diff(diff, reveal);
+            }
+            if let Some(content) = change.content {
+                document.output_text(content, reveal);
+            }
+        }
+    }
+    for (title, value) in [("Output", files.stdout), ("Error output", files.stderr)] {
+        if let Some(text) = value {
+            if text.is_empty() {
+                continue;
+            }
+            let stats = text_stats(text);
+            let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+            document.push_section(title, collapsed, None);
+            document.output_text(
+                text,
+                Some(RevealSpec {
+                    record,
+                    unit: RevealUnit::Output,
+                }),
+            );
+        }
+    }
+}
+
+fn render_generic_round(document: &mut Document, generic: &Generic<'_>, policy: DisplayPolicy) {
+    match generic {
+        Generic::Retrieval { query, result } => {
+            if let Some(query) = query {
+                document.push_section("Retrieval", false, None);
+                document.text(query, None);
+            }
+            if let Some(result) = result {
+                if let Some(parts) = &result.parts {
+                    let text = parts.join("\n");
+                    if !text.is_empty() {
+                        let stats = text_stats(&text);
+                        let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+                        document.push_section("Result", collapsed, None);
+                        document.text(&text, reveal_output(Some(result.line)));
+                    }
+                } else {
+                    document.push_section("Result", false, None);
+                    document.text("Content unavailable", None);
+                }
+            }
+        }
+        Generic::Compaction {
+            previous_window,
+            window,
+        } => {
+            if let Some(previous) = previous_window {
+                document.field("Previous window", previous, None);
+            }
+            if let Some(window) = window {
+                document.field("Window", window, None);
+            }
+        }
+        Generic::Child { thread } => {
+            if let Some(thread) = thread {
+                document.field("Thread", thread, None);
+            }
+        }
+    }
+}
+
+fn render_compact_content(
+    document: &mut Document,
+    session: &Session,
+    view: &SemanticActivity<'_>,
+    record: usize,
+    policy: DisplayPolicy,
+) {
+    match &view.content {
+        Content::Message(message) => {
+            if message.body.parts.is_none() {
+                let category = presentation_category(session, view);
+                if category == Category::HarnessInput {
+                    return;
+                }
+                document.push_section(
+                    &format!("{} · unavailable", compact_category_label(category)),
+                    true,
+                    None,
+                );
+                document.text("Content unavailable", None);
+                return;
+            }
+            let raw_role = role_name(message.role);
+            let (title, category) = compact_input_heading(session, message, raw_role);
+            let stats = message_stats(message);
+            let collapsed = policy.collapse(category, stats.0, stats.1);
+            push_message_block_compact(document, message, &title, collapsed);
+        }
+        Content::Tool(tool) => render_tool_compact(document, tool, policy),
+        Content::Shell(shell) => render_shell_compact(document, shell, record, policy),
+        Content::Files(files) => render_files_compact(document, files, record, policy),
+        Content::Generic(generic) => render_generic_round(document, generic, policy),
+        Content::Model(_) => document.append(content(session, view)),
     }
 }
 
@@ -2612,34 +3470,42 @@ fn render_standalone_activity(
     document: &mut Document,
     session: &Session,
     activity: &ActivityResource<'_>,
-    _policy: DisplayPolicy,
+    policy: DisplayPolicy,
 ) {
     let view = activity.semantic();
-    document.push_section(
-        &format!(
-            "Standalone · {} · {:?}",
-            semantic_label(activity.kind()),
-            activity.kind()
-        ),
-        false,
-        None,
-    );
-    document.metrics(
-        format!(
-            "Activity {} · status {:?} · line {}",
-            activity.id(),
-            activity.status(),
-            activity
-                .details()
-                .iter()
-                .map(|occurrence| occurrence.line)
-                .min()
-                .or_else(|| activity.records().first().map(|record| record.line))
-                .unwrap_or(0)
-        ),
-        None,
-    );
-    document.append(content(session, &view));
+    let record = activity
+        .details()
+        .iter()
+        .map(|occurrence| occurrence.line)
+        .min()
+        .or_else(|| activity.records().first().map(|record| record.line))
+        .unwrap_or(0);
+    if let Content::Message(message) = &view.content {
+        if message.body.parts.is_none() {
+            let category = presentation_category(session, &view);
+            if category == Category::HarnessInput {
+                return;
+            }
+            document.push_section(
+                &format!("{} · unavailable", compact_category_label(category)),
+                true,
+                None,
+            );
+            document.text("Content unavailable", None);
+            return;
+        }
+        let raw_role = activity
+            .details()
+            .last()
+            .map(|occurrence| occurrence.role.as_str())
+            .unwrap_or_else(|| role_name(message.role));
+        let (title, category) = compact_input_heading(session, message, raw_role);
+        let stats = message_stats(message);
+        let collapsed = policy.collapse(category, stats.0, stats.1);
+        push_message_block_compact(document, message, &title, collapsed);
+    } else {
+        render_compact_content(document, session, &view, record, policy);
+    }
 }
 
 pub(crate) fn supplementary_activities<'a>(
@@ -2828,90 +3694,25 @@ fn render_supplementary(document: &mut Document, session: &Session) {
 pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
     let policy = DisplayPolicy::for_session(session);
     let mut document = Document::new();
-    if let Some(turn) = round.parent_turn() {
-        document.metrics(
-            format!(
-                "Turn {:02} · {} · {}",
-                turn.number(),
-                turn.id(),
-                turn.state().as_str()
-            ),
-            None,
-        );
-    } else if let Some(turn) = round.turn_id() {
-        document.metrics(format!("Turn {turn} · unavailable"), None);
-    } else {
-        document.metrics("Turn · unassociated".into(), None);
-    }
-    document.metrics(
-        format!("Round {:02} · {}", round.number(), round.id()),
-        None,
-    );
-    if let Some(response) = round.response_id() {
-        document.field("Response", response, None);
-    }
-    if let Some(window) = round.window() {
-        document.field("Window", window, None);
-    }
-    if let Some(sampled) = round.sampled_through() {
-        document.metrics(format!("Sampled through history sequence {sampled}"), None);
-    }
-    if let Some((duration, source)) = round.duration() {
-        document.metrics(
-            format!(
-                "Duration · {} · {}",
-                elapsed(duration),
-                duration_label(source)
-            ),
-            None,
-        );
-    } else {
-        document.metrics("Duration · Unavailable".into(), None);
-    }
-    let timing = round.timing();
-    if let Some(first) = timing.first_observed {
-        if let Some(last) = timing.last_observed.filter(|last| *last != first) {
-            document.metrics(format!("Observed · {first} – {last}"), None);
-        } else {
-            document.metrics(format!("Observed · {first}"), None);
-        }
-    }
-    let usage_summary = round.usage_summary();
-    if usage_summary.is_available() {
-        document.metrics(usage(round.usage().as_ref()), None);
-        if usage_summary.partial {
-            let detail = if usage_summary.rounds_missing_usage > 0 {
-                format!(
-                    "{} of {} rounds recorded",
-                    usage_summary.rounds_with_usage, usage_summary.rounds_total
-                )
-            } else {
-                "some fields missing".into()
-            };
-            document.metrics(format!("Usage · partial · {detail}"), None);
-        }
-    } else {
-        document.metrics("Usage · Unavailable".into(), None);
-    }
-    if let Some(name) = round.model().model_name() {
-        document.field("Model", name, None);
-    }
     let model_view = round.model().semantic();
-    if let Content::Model(model) = &model_view.content {
-        if model.missing_outputs {
-            document.metrics("Coverage · response items unavailable".into(), None);
-        }
-    }
-    for gap in round.gaps() {
-        if gap != "response items unavailable" {
-            document.metrics(format!("Coverage · {}", one_line(gap)), None);
-        }
-    }
-    for gap in round.model().gaps() {
-        document.metrics(format!("Coverage · {}", one_line(gap)), None);
-    }
+    let status = compact_response_status(round, &model_view);
+    let status = status.map_or_else(String::new, |status| format!(" · {status}"));
+    let header = if let Some(turn) = round.parent_turn() {
+        format!(
+            "Turn {:02} · Round {:02}{status}",
+            turn.number(),
+            round.number()
+        )
+    } else if let Some(turn) = round.turn_id() {
+        format!("Turn {turn} · Round {:02}{status}", round.number())
+    } else {
+        format!("Round {:02}{status}", round.number())
+    };
+    document.metrics(header, None);
+    document.metrics(compact_primary_duration(round, &model_view), None);
+    document.metrics(compact_usage(round), None);
     if !round.has_outputs() {
-        document.metrics("Response content · unavailable".into(), None);
+        document.metrics("Response content unavailable".into(), None);
     }
 
     let final_answers: Vec<FinalAnswer<'_>> = round.final_answers().collect();
@@ -3008,7 +3809,7 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
                 }
             }
             RoundChild::Execution(execution) => {
-                render_execution(&mut document, session, &execution);
+                render_execution(&mut document, session, &execution, policy);
             }
         }
     }
