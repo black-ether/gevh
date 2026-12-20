@@ -7,7 +7,9 @@
 
 use super::access::{ActivityResource, ContextOccurrence, RoundResource, SessionAccess};
 use super::semantic::{self, Content, DurationSource, Role, Status, Timing, Tokens};
-use super::{Activity, Evidence, Kind, Link, Observation, Occurrence, Round, Session};
+use super::{
+    Activity, ConsumptionAttribution, Evidence, Kind, Link, Observation, Occurrence, Round, Session,
+};
 use serde::Serialize;
 use serde_json::Value;
 #[allow(unused_imports)]
@@ -584,6 +586,45 @@ impl<'a> TurnResource<'a> {
     }
 }
 
+/// One consuming-inference relationship for an execution result.
+///
+/// The originating execution stays owned by its producing round. This resource
+/// separately records which inference received the result as new input and
+/// whether that relationship was recorded in the round input list, inferred
+/// from accounting evidence, or ambiguous.
+#[derive(Clone, Copy)]
+pub struct ResultConsumption<'a> {
+    round: Option<RoundResource<'a>>,
+    attribution: ConsumptionAttribution,
+    result_line: Option<usize>,
+}
+
+impl std::fmt::Debug for ResultConsumption<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResultConsumption")
+            .field("round_id", &self.round_id())
+            .field("attribution", &self.attribution)
+            .field("result_line", &self.result_line)
+            .finish()
+    }
+}
+
+impl<'a> ResultConsumption<'a> {
+    pub fn round(&self) -> Option<RoundResource<'a>> {
+        self.round
+    }
+    pub fn round_id(&self) -> Option<&'a str> {
+        self.round.map(|round| round.id())
+    }
+    pub fn attribution(&self) -> ConsumptionAttribution {
+        self.attribution
+    }
+    pub fn result_line(&self) -> Option<usize> {
+        self.result_line
+    }
+}
+
 /// Borrowed access to one model-issued tool invocation (including gev retrieval).
 #[derive(Clone, Copy)]
 pub struct ExecutionResource<'a> {
@@ -775,6 +816,40 @@ impl<'a> ExecutionResource<'a> {
                 occurrence.role.ends_with("_output") || self.activity.kind == Kind::Retrieval
             })
             .map(|occurrence| occurrence.evidence)
+    }
+    /// Consuming-inference relationships for this execution's result content,
+    /// separate from its originating round ownership.
+    pub fn result_consumers(&self) -> Vec<ResultConsumption<'a>> {
+        let projection = self.session.semantic_projection();
+        let Some(entries) = projection.result_consumptions.get(&self.index) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .map(|entry| ResultConsumption {
+                round: entry
+                    .consumer_round_index
+                    .map(|round_index| round_resource_at(self.session, round_index)),
+                attribution: entry.attribution,
+                result_line: self
+                    .activity
+                    .details
+                    .get(entry.result_detail_index)
+                    .map(|occurrence| occurrence.line),
+            })
+            .collect()
+    }
+    pub fn consuming_rounds(&self) -> impl Iterator<Item = RoundResource<'a>> + 'a {
+        self.result_consumers()
+            .into_iter()
+            .filter_map(|consumption| consumption.round())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+    pub fn result_consumption_ambiguous(&self) -> bool {
+        self.result_consumers()
+            .iter()
+            .any(|consumption| consumption.attribution() == ConsumptionAttribution::Ambiguous)
     }
     pub fn records(&self) -> &'a [Observation] {
         &self.activity.records

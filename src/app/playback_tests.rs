@@ -1008,36 +1008,23 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
     let at = |ms| t + Duration::from_millis(ms);
     app.control_at(Toggle, t);
     app.advance_playback(at(1050));
-    frame(&mut app);
-    let (result_pane, result_key) = app
-        .hits
-        .detail_section_buttons
-        .iter()
-        .find(|(_, _, key)| key.contains("Result"))
-        .map(|(pane, _, key)| (*pane, key.clone()))
-        .expect("collapsed Result section");
-    app.toggle_detail_section(result_pane, &result_key);
     let partial = frame(&mut app);
     assert!(partial.contains("Round 01"), "{partial}");
-    assert!(partial.contains("BEGIN"), "{partial}");
+    assert!(!partial.contains("BEGIN"), "{partial}");
     assert!(!partial.contains("END-"), "{partial}");
     assert!(!partial.contains("Exit 0"), "{partial}");
     assert!(!partial.contains("ZEBRA"), "{partial}");
 
     app.control_at(Toggle, at(1050));
     let paused = frame(&mut app);
-    assert!(
-        paused.contains("BEGIN") && !paused.contains("END-"),
-        "{paused}"
-    );
     assert!(!paused.contains("Exit 0"), "{paused}");
+    assert!(!paused.contains("BEGIN"), "{paused}");
     app.advance_playback(at(1400));
     assert_eq!(frame(&mut app), paused);
     app.control_at(Toggle, at(1400));
     app.advance_playback(at(1500));
     let resumed = frame(&mut app);
-    assert!(resumed.contains("BEGIN"), "{resumed}");
-    assert!(!resumed.contains("END-"), "{resumed}");
+    assert!(!resumed.contains("BEGIN"), "{resumed}");
     assert!(!resumed.contains("Exit 0"), "{resumed}");
 
     app.seek(Duration::from_millis(900));
@@ -1046,15 +1033,18 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
     assert!(!earlier.contains("Exit 0"), "{earlier}");
     app.seek(Duration::from_millis(1050));
     let sought = frame(&mut app);
-    assert!(sought.contains("END-"), "{sought}");
+    assert!(!sought.contains("BEGIN"), "{sought}");
     assert!(
-        sought.contains("Exit 0 · Completed · 500 ms · Recorded"),
+        sought.contains("Outcome · Exit 0 · Completed · 500 ms"),
         "{sought}"
     );
     app.seek(Duration::from_millis(1950));
     let complete = frame(&mut app);
-    assert!(complete.contains("END-"), "{complete}");
-    assert!(complete.contains("Exit 0"), "{complete}");
+    assert!(!complete.contains("BEGIN"), "{complete}");
+    assert!(
+        complete.contains("Outcome · Exit 0 · Completed · 500 ms"),
+        "{complete}"
+    );
 
     app.seek(Duration::from_millis(1950));
     let after = Instant::now();
@@ -1152,13 +1142,47 @@ fn round_scope_and_steering_stay_correct_across_forward_backward_playback_and_re
             supplement.matches("steer during partial playback").count(),
             1
         );
-        for round in snapshot.access().rounds() {
-            let copy = crate::session::round_content_with_expansion(snapshot, round, &empty);
+        let rounds: Vec<_> = snapshot.access().rounds().collect();
+        assert_eq!(rounds.len(), 2);
+        let result_copy = crate::session::round_content_with_expansion(snapshot, rounds[1], &empty);
+        assert!(
+            result_copy.contains("## Result · Inferred"),
+            "{result_copy}"
+        );
+        assert!(result_copy.contains("Sleep completed."), "{result_copy}");
+        let first_copy = crate::session::round_content_with_expansion(snapshot, rounds[0], &empty);
+        assert!(!first_copy.contains("Sleep completed."), "{first_copy}");
+        assert!(!first_copy.contains("## Result"), "{first_copy}");
+        let sleep_execution = rounds[0].executions().next().expect("sleep execution");
+        let consumers = sleep_execution.result_consumers();
+        assert_eq!(consumers.len(), 1);
+        assert_eq!(consumers[0].round_id(), Some(rounds[1].id()));
+        assert_eq!(
+            consumers[0].attribution(),
+            crate::session::ConsumptionAttribution::Inferred
+        );
+        for round in &rounds {
+            let copy = crate::session::round_content_with_expansion(snapshot, *round, &empty);
             assert!(!copy.contains("steer during partial playback"), "{copy}");
             assert!(!copy.contains("Supplementary"), "{copy}");
         }
         steering.id.clone()
     };
+
+    // Before the usage-only accounting record arrives, the result is not yet
+    // attributed to a consuming inference.
+    app.seek(Duration::from_millis(450));
+    assert_eq!(app.wall_ids().len(), 1);
+    {
+        let snapshot = app.snapshot().unwrap();
+        let rounds: Vec<_> = snapshot.access().rounds().collect();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].consumed_inputs().count(), 1);
+        let sleep_execution = rounds[0].executions().next().expect("sleep execution");
+        assert!(sleep_execution.result_consumers().is_empty());
+        let copy = crate::session::round_content_with_expansion(snapshot, rounds[0], &empty);
+        assert!(!copy.contains("Sleep completed."), "{copy}");
+    }
 
     // Forward seek: the consuming round now owns steering.
     app.seek(Duration::from_millis(1350));
@@ -1184,8 +1208,22 @@ fn round_scope_and_steering_stay_correct_across_forward_backward_playback_and_re
             consuming_copy.contains("steer during partial playback"),
             "{consuming_copy}"
         );
-        for round in snapshot.access().rounds().take(2) {
-            let copy = crate::session::round_content_with_expansion(snapshot, round, &empty);
+        let rounds: Vec<_> = snapshot.access().rounds().collect();
+        let round2_copy = crate::session::round_content_with_expansion(snapshot, rounds[1], &empty);
+        assert!(
+            round2_copy.contains("## Result · Inferred"),
+            "{round2_copy}"
+        );
+        assert!(round2_copy.contains("Sleep completed."), "{round2_copy}");
+        let first_copy = crate::session::round_content_with_expansion(snapshot, rounds[0], &empty);
+        assert!(!first_copy.contains("Sleep completed."), "{first_copy}");
+        assert!(
+            !consuming_copy.contains("Sleep completed."),
+            "{consuming_copy}"
+        );
+        assert!(!consuming_copy.contains("## Result"), "{consuming_copy}");
+        for round in rounds.iter().take(2) {
+            let copy = crate::session::round_content_with_expansion(snapshot, *round, &empty);
             assert!(!copy.contains("steer during partial playback"), "{copy}");
             assert!(!copy.contains("Supplementary"), "{copy}");
         }
@@ -1213,8 +1251,15 @@ fn round_scope_and_steering_stay_correct_across_forward_backward_playback_and_re
         supplement.matches("steer during partial playback").count(),
         1
     );
-    for round in snapshot.access().rounds() {
-        let copy = crate::session::round_content_with_expansion(snapshot, round, &empty);
+    let rounds: Vec<_> = snapshot.access().rounds().collect();
+    let round2_copy = crate::session::round_content_with_expansion(snapshot, rounds[1], &empty);
+    assert!(
+        round2_copy.contains("## Result · Inferred"),
+        "{round2_copy}"
+    );
+    assert!(round2_copy.contains("Sleep completed."), "{round2_copy}");
+    for round in &rounds {
+        let copy = crate::session::round_content_with_expansion(snapshot, *round, &empty);
         assert!(!copy.contains("steer during partial playback"), "{copy}");
     }
 

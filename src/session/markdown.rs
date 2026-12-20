@@ -1012,6 +1012,21 @@ pub(crate) fn round_document_activity(session: &Session, round: RoundResource<'_
     heading(&mut out, 2, "Content");
     let document = document::round(session, &round);
     write_document(&mut out, &document, 3, true);
+    heading(&mut out, 2, "Round input content");
+    let inputs: Vec<_> = round.inputs().collect();
+    if inputs.is_empty() {
+        push_line(&mut out, "(none)");
+        out.push('\n');
+    } else {
+        for occurrence in inputs {
+            heading(
+                &mut out,
+                3,
+                &format!("Input {} · {}", occurrence.index() + 1, occurrence.role()),
+            );
+            write_occurrence_content(&mut out, &access, occurrence, 4);
+        }
+    }
     heading(&mut out, 2, "Evidence");
     for occurrence in round.inputs().chain(round.outputs()) {
         write_occurrence_fields(&mut out, occurrence.occurrence());
@@ -1044,6 +1059,53 @@ pub(crate) fn round_document_activity(session: &Session, round: RoundResource<'_
                     );
                     write_activity_metadata(&mut out, &access, command, &command_view, false);
                     write_relationships(&mut out, &access, command);
+                    heading(&mut out, 4, "Observed command content");
+                    if !write_semantic_content(&mut out, session, &command_view, 5) {
+                        push_line(&mut out, "No content recorded");
+                    }
+                }
+                heading(&mut out, 4, "Original execution content");
+                let execution_view = execution.semantic();
+                if !write_semantic_content(&mut out, session, &execution_view, 5) {
+                    push_line(&mut out, "No content recorded");
+                }
+                heading(&mut out, 4, "Original invocation · raw");
+                if let Some(invocation) = execution.invocation() {
+                    write_fenced(
+                        &mut out,
+                        &serde_json::to_string_pretty(invocation).unwrap_or_default(),
+                        "json",
+                    );
+                } else {
+                    push_line(&mut out, "Invocation content unavailable");
+                }
+                if let Some(wrapper) = execution.wrapper() {
+                    if let Some(text) = wrapper.text() {
+                        write_fenced(&mut out, text, "text");
+                    }
+                }
+                if let Some(result) = execution.result() {
+                    heading(&mut out, 4, "Execution result · raw");
+                    write_fenced(
+                        &mut out,
+                        &serde_json::to_string_pretty(result).unwrap_or_default(),
+                        "json",
+                    );
+                }
+                let unresolved = execution.unresolved_results();
+                if !unresolved.is_empty() {
+                    heading(&mut out, 4, "Unresolved result · raw");
+                    for result in unresolved {
+                        if let Some(value) = result.value() {
+                            write_fenced(
+                                &mut out,
+                                &serde_json::to_string_pretty(value).unwrap_or_default(),
+                                "json",
+                            );
+                        } else if let Some(text) = result.text() {
+                            write_fenced(&mut out, text, "text");
+                        }
+                    }
                 }
             }
             super::hierarchy::RoundChild::Activity(activity) => {

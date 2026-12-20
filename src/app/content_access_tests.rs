@@ -1292,10 +1292,10 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
         "- `cmd`:",
         "echo one\necho two",
         "- `path`: src/lib.rs",
-        "tool result\nline two",
     ] {
         assert!(all.contains(expected), "missing {expected:?}\n{all}");
     }
+    assert!(!all.contains("tool result\nline two"), "{all}");
     let expanded = expanded_all.join("\n----\n");
     for expected in [
         "plain user text\nsecond line",

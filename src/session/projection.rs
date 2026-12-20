@@ -6,7 +6,9 @@ use super::group::{self, MemberRelation};
 use super::hierarchy::{summarize_round_usage, summarize_usage, TurnCounts, TurnState};
 use super::operations::{self, ProjectedExecution};
 use super::semantic::{self, Category, Content, DurationSource, Role};
-use super::{Activity, Evidence, Kind, Link, Observation, Occurrence, Session};
+use super::{
+    Activity, ConsumptionAttribution, Evidence, Kind, Link, Observation, Occurrence, Session,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -23,6 +25,31 @@ pub(crate) struct RoundLinkProjection {
     pub(crate) round_activity_index: Option<usize>,
     pub(crate) evidence: Evidence,
     pub(crate) ambiguous: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsumedInputSource {
+    RoundInput {
+        input_index: usize,
+    },
+    ExecutionResult {
+        execution_activity_index: usize,
+        detail_index: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConsumedInputProjection {
+    pub(crate) source: ConsumedInputSource,
+    pub(crate) attribution: ConsumptionAttribution,
+    pub(crate) origin_execution_activity_index: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResultConsumptionProjection {
+    pub(crate) result_detail_index: usize,
+    pub(crate) consumer_round_index: Option<usize>,
+    pub(crate) attribution: ConsumptionAttribution,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +113,7 @@ pub(crate) struct RoundProjection {
     pub(crate) standalone: Vec<usize>,
     pub(crate) final_answers: Vec<FinalAnswerProjection>,
     pub(crate) usage: super::hierarchy::UsageSummary,
+    pub(crate) consumed_inputs: Vec<ConsumedInputProjection>,
 }
 
 pub(crate) struct SemanticProjection {
@@ -100,6 +128,7 @@ pub(crate) struct SemanticProjection {
     pub(crate) unassociated: Vec<usize>,
     pub(crate) ambiguous: Vec<usize>,
     pub(crate) commands_by_execution: BTreeMap<usize, Vec<(usize, Evidence)>>,
+    pub(crate) result_consumptions: BTreeMap<usize, Vec<ResultConsumptionProjection>>,
     pub(crate) executions: Vec<ProjectedExecution>,
     pub(crate) execution_by_activity: Vec<Option<usize>>,
     pub(crate) usage: super::hierarchy::UsageSummary,
@@ -297,6 +326,293 @@ fn occurrence_belongs_to_other_turn(
                         || detail.reference == occurrence.reference)
             })
     })
+}
+
+fn same_membership(a: &Occurrence, b: &Occurrence) -> bool {
+    if a.reference.is_some() || b.reference.is_some() {
+        a.reference == b.reference && a.line == b.line && a.role == b.role
+    } else {
+        a.line == b.line
+            && a.role == b.role
+            && a.content_id.is_some()
+            && a.content_id == b.content_id
+    }
+}
+
+fn same_retained_occurrence(session: &Session, a: &Occurrence, b: &Occurrence) -> bool {
+    if same_membership(a, b) {
+        return true;
+    }
+    // gev records each request's complete message snapshot on a fresh record
+    // line. Identical non-tool-result messages in later requests are retained
+    // history, not new inputs.
+    session.source.starts_with("gev:")
+        && !a.role.ends_with("_output")
+        && !b.role.ends_with("_output")
+        && a.role != "result"
+        && b.role != "result"
+        && a.role == b.role
+        && a.content_id.is_some()
+        && a.content_id == b.content_id
+}
+
+fn add_consumption(
+    map: &mut BTreeMap<usize, Vec<ResultConsumptionProjection>>,
+    execution_index: usize,
+    entry: ResultConsumptionProjection,
+) {
+    let rows = map.entry(execution_index).or_default();
+    if !rows.iter().any(|row| {
+        row.result_detail_index == entry.result_detail_index
+            && row.consumer_round_index == entry.consumer_round_index
+            && row.attribution == entry.attribution
+    }) {
+        rows.push(entry);
+    }
+}
+
+struct ResultRef<'a> {
+    execution_index: usize,
+    detail_index: usize,
+    occurrence: &'a Occurrence,
+    producer_round_index: Option<usize>,
+}
+
+fn build_consumption(
+    session: &Session,
+    execution_order: &[usize],
+    round_activity_indices: &[usize],
+    round_by_activity: &[Option<usize>],
+    round_links: &[RoundLinkProjection],
+) -> (
+    Vec<Vec<ConsumedInputProjection>>,
+    BTreeMap<usize, Vec<ResultConsumptionProjection>>,
+) {
+    let mut results: Vec<ResultRef<'_>> = Vec::new();
+    let mut results_by_producer: Vec<Vec<usize>> = vec![Vec::new(); round_activity_indices.len()];
+    for &execution_index in execution_order {
+        let activity = &session.activities[execution_index];
+        if !is_execution(activity) {
+            continue;
+        }
+        let link = &round_links[execution_index];
+        let producer_round_index = (!link.ambiguous)
+            .then_some(link.round_activity_index)
+            .flatten()
+            .and_then(|activity_index| round_by_activity.get(activity_index).copied().flatten());
+        for (detail_index, occurrence) in activity.details.iter().enumerate() {
+            let is_result = match activity.kind {
+                Kind::Tool => occurrence.role.ends_with("_output"),
+                Kind::Retrieval => occurrence.role == "result",
+                _ => false,
+            };
+            if !is_result {
+                continue;
+            }
+            let result_index = results.len();
+            results.push(ResultRef {
+                execution_index,
+                detail_index,
+                occurrence,
+                producer_round_index,
+            });
+            if let Some(producer) = producer_round_index {
+                results_by_producer[producer].push(result_index);
+            }
+        }
+    }
+
+    let mut consumed_by_round: Vec<Vec<ConsumedInputProjection>> =
+        vec![Vec::new(); round_activity_indices.len()];
+    let mut result_consumptions: BTreeMap<usize, Vec<ResultConsumptionProjection>> =
+        BTreeMap::new();
+    let mut consumed_results: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut seen: Vec<Occurrence> = Vec::new();
+
+    for round_index in 0..round_activity_indices.len() {
+        let activity = &session.activities[round_activity_indices[round_index]];
+        let round = activity.round.as_ref().expect("round activity");
+        let mut consumed: Vec<ConsumedInputProjection> = Vec::new();
+        if !round.inputs.is_empty() {
+            for (input_index, occurrence) in round.inputs.iter().enumerate() {
+                if seen
+                    .iter()
+                    .any(|prior| same_retained_occurrence(session, prior, occurrence))
+                {
+                    continue;
+                }
+                if occurrence.role.ends_with("_output") {
+                    let matches: Vec<usize> = results
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, result)| same_membership(result.occurrence, occurrence))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if !matches.is_empty() {
+                        if matches
+                            .iter()
+                            .any(|result_index| consumed_results.contains_key(result_index))
+                        {
+                            continue;
+                        }
+                        if matches.len() == 1 {
+                            let result_index = matches[0];
+                            let result = &results[result_index];
+                            let mut intervening_usage_only = false;
+                            if let Some(producer) = result.producer_round_index {
+                                if producer < round_index {
+                                    intervening_usage_only = (producer + 1..round_index).any(|j| {
+                                        let other = &session.activities[round_activity_indices[j]];
+                                        let other_round =
+                                            other.round.as_ref().expect("round activity");
+                                        other_round.inputs.is_empty()
+                                            && other_round.outputs.is_empty()
+                                            && other.records.iter().any(|record| {
+                                                record.event == "token_usage_record"
+                                                    && record.line > occurrence.line
+                                            })
+                                    });
+                                }
+                            }
+                            if intervening_usage_only {
+                                add_consumption(
+                                    &mut result_consumptions,
+                                    result.execution_index,
+                                    ResultConsumptionProjection {
+                                        result_detail_index: result.detail_index,
+                                        consumer_round_index: None,
+                                        attribution: ConsumptionAttribution::Ambiguous,
+                                    },
+                                );
+                                consumed_results.insert(result_index, round_index);
+                                continue;
+                            }
+                            consumed.push(ConsumedInputProjection {
+                                source: ConsumedInputSource::RoundInput { input_index },
+                                attribution: ConsumptionAttribution::Recorded,
+                                origin_execution_activity_index: Some(result.execution_index),
+                            });
+                            add_consumption(
+                                &mut result_consumptions,
+                                result.execution_index,
+                                ResultConsumptionProjection {
+                                    result_detail_index: result.detail_index,
+                                    consumer_round_index: Some(round_index),
+                                    attribution: ConsumptionAttribution::Recorded,
+                                },
+                            );
+                            consumed_results.insert(result_index, round_index);
+                        } else {
+                            consumed.push(ConsumedInputProjection {
+                                source: ConsumedInputSource::RoundInput { input_index },
+                                attribution: ConsumptionAttribution::Recorded,
+                                origin_execution_activity_index: None,
+                            });
+                            for result_index in matches {
+                                let result = &results[result_index];
+                                add_consumption(
+                                    &mut result_consumptions,
+                                    result.execution_index,
+                                    ResultConsumptionProjection {
+                                        result_detail_index: result.detail_index,
+                                        consumer_round_index: None,
+                                        attribution: ConsumptionAttribution::Ambiguous,
+                                    },
+                                );
+                                consumed_results.insert(result_index, round_index);
+                            }
+                        }
+                    } else {
+                        consumed.push(ConsumedInputProjection {
+                            source: ConsumedInputSource::RoundInput { input_index },
+                            attribution: ConsumptionAttribution::Recorded,
+                            origin_execution_activity_index: None,
+                        });
+                    }
+                } else {
+                    consumed.push(ConsumedInputProjection {
+                        source: ConsumedInputSource::RoundInput { input_index },
+                        attribution: ConsumptionAttribution::Recorded,
+                        origin_execution_activity_index: None,
+                    });
+                }
+            }
+        } else if round.outputs.is_empty() {
+            let usage_line = activity
+                .records
+                .iter()
+                .filter(|record| record.event == "token_usage_record")
+                .map(|record| record.line)
+                .min();
+            if let (Some(usage_line), Some(producer)) = (usage_line, round_index.checked_sub(1)) {
+                let mut candidates: Vec<usize> = results_by_producer[producer]
+                    .iter()
+                    .copied()
+                    .filter(|&result_index| {
+                        results[result_index].occurrence.line < usage_line
+                            && !consumed_results.contains_key(&result_index)
+                    })
+                    .collect();
+                candidates.sort_by_key(|&result_index| results[result_index].occurrence.line);
+                let mut groups: Vec<Vec<usize>> = Vec::new();
+                for result_index in candidates {
+                    if let Some(group) = groups.iter_mut().find(|group| {
+                        same_membership(
+                            results[group[0]].occurrence,
+                            results[result_index].occurrence,
+                        )
+                    }) {
+                        group.push(result_index);
+                    } else {
+                        groups.push(vec![result_index]);
+                    }
+                }
+                for group in groups {
+                    if group.len() == 1 {
+                        let result_index = group[0];
+                        let result = &results[result_index];
+                        consumed.push(ConsumedInputProjection {
+                            source: ConsumedInputSource::ExecutionResult {
+                                execution_activity_index: result.execution_index,
+                                detail_index: result.detail_index,
+                            },
+                            attribution: ConsumptionAttribution::Inferred,
+                            origin_execution_activity_index: Some(result.execution_index),
+                        });
+                        add_consumption(
+                            &mut result_consumptions,
+                            result.execution_index,
+                            ResultConsumptionProjection {
+                                result_detail_index: result.detail_index,
+                                consumer_round_index: Some(round_index),
+                                attribution: ConsumptionAttribution::Inferred,
+                            },
+                        );
+                        consumed_results.insert(result_index, round_index);
+                    } else {
+                        for result_index in group {
+                            let result = &results[result_index];
+                            add_consumption(
+                                &mut result_consumptions,
+                                result.execution_index,
+                                ResultConsumptionProjection {
+                                    result_detail_index: result.detail_index,
+                                    consumer_round_index: None,
+                                    attribution: ConsumptionAttribution::Ambiguous,
+                                },
+                            );
+                            consumed_results.insert(result_index, round_index);
+                        }
+                    }
+                }
+            }
+        }
+        consumed_by_round[round_index].extend(consumed);
+        for occurrence in round.inputs.iter().chain(round.outputs.iter()) {
+            seen.push(occurrence.clone());
+        }
+    }
+    (consumed_by_round, result_consumptions)
 }
 
 #[derive(Clone, Copy)]
@@ -628,6 +944,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
             standalone: Vec::new(),
             final_answers: Vec::new(),
             usage: summarize_round_usage(round),
+            consumed_inputs: Vec::new(),
         });
     }
     for &index in &execution_order {
@@ -697,6 +1014,19 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
             });
         }
         round.final_answers = answers;
+    }
+
+    let round_activity_indices: Vec<usize> =
+        rounds.iter().map(|round| round.activity_index).collect();
+    let (mut consumed_by_round, result_consumptions) = build_consumption(
+        session,
+        &execution_order,
+        &round_activity_indices,
+        &round_by_activity,
+        &round_links,
+    );
+    for (round, consumed) in rounds.iter_mut().zip(consumed_by_round.iter_mut()) {
+        round.consumed_inputs.append(consumed);
     }
 
     // Process lifecycle and operation projection.
@@ -971,6 +1301,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         unassociated,
         ambiguous,
         commands_by_execution,
+        result_consumptions,
         executions,
         execution_by_activity,
         usage,

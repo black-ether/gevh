@@ -1062,13 +1062,12 @@ fn round_documents_exclude_supplementary_evidence_and_keep_it_in_one_collection(
 }
 
 #[test]
-fn sleep_result_is_retained_context_not_a_fresh_input_and_steering_keeps_its_label() {
+fn usage_only_round_exposes_inferred_result_consumption_and_later_round_retains_context() {
     let session = codex_rows(&sleep_wakeup_rows());
     let access = session.access();
     let rounds: Vec<_> = access.rounds().collect();
     assert_eq!(rounds.len(), 4);
-    // Resource classification is preserved: the result is a recorded input of
-    // the consuming round, and the usage-only round stays input/output empty.
+    // Recorded context membership is preserved unchanged.
     assert!(rounds[2]
         .inputs()
         .any(|input| input.role() == "function_call_output"));
@@ -1078,99 +1077,58 @@ fn sleep_result_is_retained_context_not_a_fresh_input_and_steering_keeps_its_lab
     assert_eq!(rounds[0].executions().count(), 1);
     assert_eq!(rounds[2].executions().count(), 0);
 
+    // The shared resource relationship exposes the usage-only round as the
+    // inferred consuming inference of the sleep result.
+    let sleep_execution = rounds[0].executions().next().unwrap();
+    let consumers = sleep_execution.result_consumers();
+    assert_eq!(consumers.len(), 1);
+    assert_eq!(consumers[0].round_id(), Some(rounds[1].id()));
+    assert_eq!(
+        consumers[0].attribution(),
+        crate::session::ConsumptionAttribution::Inferred
+    );
+    let consumed = rounds[1].consumed_inputs().next().unwrap();
+    assert_eq!(
+        consumed.attribution(),
+        crate::session::ConsumptionAttribution::Inferred
+    );
+    assert_eq!(consumed.evidence(), Evidence::Inferred);
+    assert_eq!(consumed.origin_execution_id(), Some(sleep_execution.id()));
+
     let empty = std::collections::BTreeMap::new();
     let round3 = rounds[2];
     let doc3 = crate::session::document::round(&session, &round3);
-    let prev3 = doc3
-        .blocks
-        .iter()
-        .enumerate()
-        .find_map(|(index, block)| match &block.kind {
-            crate::session::document::BlockKind::Section(title)
-                if title.starts_with("Previous Context") =>
-            {
-                Some((
-                    index,
-                    title.clone(),
-                    block.collapsed,
-                    block.section_key.clone(),
-                ))
-            }
-            _ => None,
-        })
-        .expect("round 3 retained context");
-    assert!(prev3.1.contains("4 retained inputs"), "{}", prev3.1);
-    assert!(prev3.2, "Previous Context must default collapsed");
-    let sleep_pos = doc3
-        .blocks
-        .iter()
-        .position(|block| match &block.kind {
-            crate::session::document::BlockKind::Section(text)
-            | crate::session::document::BlockKind::Metrics(text)
-            | crate::session::document::BlockKind::Text(text) => text.contains("Sleep completed."),
-            crate::session::document::BlockKind::Field { key, value, .. } => {
-                key.contains("Sleep completed.") || value.contains("Sleep completed.")
-            }
-            crate::session::document::BlockKind::Message { parts, .. } => {
-                parts.iter().any(|part| part.contains("Sleep completed."))
-            }
-            crate::session::document::BlockKind::Command { script, .. } => {
-                script.contains("Sleep completed.")
-            }
-            crate::session::document::BlockKind::Code { text, .. } => {
-                text.contains("Sleep completed.")
-            }
-            crate::session::document::BlockKind::Diff(text) => text.contains("Sleep completed."),
-        })
-        .expect("sleep result appears in retained context");
-    assert!(
-        sleep_pos > prev3.0,
-        "sleep result rendered as a fresh input"
-    );
-
+    assert!(!doc3.blocks.iter().any(|block| {
+        matches!(&block.kind, crate::session::document::BlockKind::Section(title)
+            if title.starts_with("Previous Context"))
+    }));
     let compact3 = crate::session::round_content_with_expansion(&session, round3, &empty);
     assert!(compact3.contains("## Steering"), "{compact3}");
     assert!(compact3.contains("steer next"), "{compact3}");
     assert!(!compact3.contains("Sleep completed."), "{compact3}");
     assert!(!compact3.contains("## Result"), "{compact3}");
     assert!(!compact3.contains("Wall time: 20.000"), "{compact3}");
-    let mut expansion = std::collections::BTreeMap::new();
-    expansion.insert(prev3.3, true);
-    let expanded3 = crate::session::round_content_with_expansion(&session, round3, &expansion);
-    assert!(expanded3.contains("Previous Context"), "{expanded3}");
-    assert!(expanded3.contains("Sleep completed."), "{expanded3}");
-    assert!(expanded3.contains("## Steering"), "{expanded3}");
+    assert!(!compact3.contains("Previous Context"), "{compact3}");
+    assert_eq!(round3.consumed_inputs().count(), 1);
+    assert_eq!(round3.consumed_inputs().next().unwrap().role(), "user");
+    let context3 = access.markdown_context_round_content(round3.id()).unwrap();
+    assert!(context3.contains("Sleep completed."), "{context3}");
+    assert!(context3.contains("steer next"), "{context3}");
 
-    // Once a steering message is sampled by its consuming round, a later
-    // round retains it with the Steering classification instead of User.
+    // A later round retains steering in context without presenting it as fresh
+    // input or repeating the sleep result in the ordinary document.
     let round4 = rounds[3];
-    let doc4 = crate::session::document::round(&session, &round4);
-    let prev4 = doc4
-        .blocks
-        .iter()
-        .find_map(|block| match &block.kind {
-            crate::session::document::BlockKind::Section(title)
-                if title.starts_with("Previous Context") =>
-            {
-                Some((block.collapsed, block.section_key.clone()))
-            }
-            _ => None,
-        })
-        .expect("round 4 retained context");
-    assert!(prev4.0);
-    let compact4 = crate::session::round_content_with_expansion(&session, round4, &empty);
-    assert!(!compact4.contains("steer next"), "{compact4}");
-    expansion.clear();
-    expansion.insert(prev4.1, true);
-    let expanded4 = crate::session::round_content_with_expansion(&session, round4, &expansion);
-    assert!(expanded4.contains("- Steering"), "{expanded4}");
-    assert!(expanded4.contains("steer next"), "{expanded4}");
-
-    // Retained inputs stay available in the Context projection.
+    assert_eq!(round4.consumed_inputs().count(), 0);
     assert_eq!(round4.inputs().count(), 6);
     assert!(round4
         .inputs()
         .any(|occurrence| occurrence.role() == "function_call_output"));
+    let compact4 = crate::session::round_content_with_expansion(&session, round4, &empty);
+    assert!(!compact4.contains("steer next"), "{compact4}");
+    assert!(!compact4.contains("Sleep completed."), "{compact4}");
+    assert!(!compact4.contains("Previous Context"), "{compact4}");
+    let context4 = access.markdown_context_round_content(round4.id()).unwrap();
+    assert!(context4.contains("steer next"), "{context4}");
 }
 
 #[test]
@@ -4064,6 +4022,361 @@ fn semantic_projection_is_shared_invalidated_and_session_local() {
     // Addresses can be compared only while both sessions are alive; compare
     // identities through their independent observed counts instead.
     let _ = (a_pointer, b_pointer);
+}
+
+fn round_body(session: &Session, round: RoundResource<'_>) -> String {
+    let empty = std::collections::BTreeMap::new();
+    crate::session::round_content_with_expansion(session, round, &empty)
+}
+
+#[test]
+fn round_detail_orders_new_inputs_then_outputs_and_next_round_consumes_result() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "run it"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-a","name":"exec","input":"text(await tools.exec_command({cmd:\"echo hello\"}))"}}),
+        usage("r1", 10, 2),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"custom_tool_call_output","call_id":"call-a","output":"RESULT-ONLY-NEXT-ROUND"}}),
+        assistant(4, 3, "r2", "finished"),
+        usage("r2", 20, 3),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 2);
+    let first = round_body(&session, rounds[0]);
+    let user_pos = first.find("## User").expect("user input");
+    let exec_pos = first.find("## Execution · exec").expect("execution");
+    assert!(user_pos < exec_pos, "{first}");
+    assert!(first.contains("echo hello"), "{first}");
+    assert!(!first.contains("RESULT-ONLY-NEXT-ROUND"), "{first}");
+    assert!(!first.contains("Previous Context"), "{first}");
+    assert_eq!(rounds[0].consumed_inputs().count(), 1);
+    let input = rounds[0].consumed_inputs().next().unwrap();
+    assert_eq!(input.role(), "user");
+    assert_eq!(input.attribution(), ConsumptionAttribution::Recorded);
+
+    let execution = rounds[0].executions().next().expect("execution");
+    let consumers = execution.result_consumers();
+    assert_eq!(consumers.len(), 1);
+    assert_eq!(consumers[0].round_id(), Some(rounds[1].id()));
+    assert_eq!(consumers[0].attribution(), ConsumptionAttribution::Recorded);
+
+    let second = round_body(&session, rounds[1]);
+    let result_pos = second.find("## Result").expect("result input");
+    let final_pos = second.find("## Final Answer").expect("final answer");
+    assert!(result_pos < final_pos, "{second}");
+    assert!(second.contains("RESULT-ONLY-NEXT-ROUND"), "{second}");
+    assert!(!second.contains("run it"), "{second}");
+    assert!(!second.contains("echo hello"), "{second}");
+    assert_eq!(rounds[1].consumed_inputs().count(), 1);
+    let consumed = rounds[1].consumed_inputs().next().unwrap();
+    assert_eq!(consumed.role(), "custom_tool_call_output");
+    assert_eq!(consumed.attribution(), ConsumptionAttribution::Recorded);
+    assert_eq!(consumed.origin_execution_id(), Some(execution.id()));
+
+    // Metadata/evidence controls keep the original invocation and raw result.
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(metadata.contains("Original invocation · raw"), "{metadata}");
+    assert!(metadata.contains("echo hello"), "{metadata}");
+    assert!(metadata.contains("RESULT-ONLY-NEXT-ROUND"), "{metadata}");
+}
+
+#[test]
+fn multiple_execution_results_are_consumed_by_one_round_without_duplication() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "run both"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-a","name":"exec","input":"text(await tools.exec_command({cmd:\"echo one\"}))"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-b","name":"exec","input":"text(await tools.exec_command({cmd:\"echo two\"}))"}}),
+        usage("r1", 10, 2),
+        json!({"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"custom_tool_call_output","call_id":"call-a","output":"ALPHA-RESULT"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":5},"payload":{"type":"custom_tool_call_output","call_id":"call-b","output":"BETA-RESULT"}}),
+        assistant(6, 5, "r2", "both done"),
+        usage("r2", 20, 3),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 2);
+    let first = round_body(&session, rounds[0]);
+    assert!(first.contains("echo one"), "{first}");
+    assert!(first.contains("echo two"), "{first}");
+    assert!(!first.contains("ALPHA-RESULT"), "{first}");
+    assert!(!first.contains("BETA-RESULT"), "{first}");
+    assert_eq!(rounds[0].executions().count(), 2);
+
+    let second = round_body(&session, rounds[1]);
+    assert_eq!(second.matches("## Result").count(), 2, "{second}");
+    assert!(second.contains("ALPHA-RESULT"), "{second}");
+    assert!(second.contains("BETA-RESULT"), "{second}");
+    assert!(!second.contains("echo one"), "{second}");
+    assert!(!second.contains("echo two"), "{second}");
+    assert_eq!(rounds[1].consumed_inputs().count(), 2);
+    let origins: Vec<_> = rounds[1]
+        .consumed_inputs()
+        .map(|input| {
+            input
+                .origin_execution_id()
+                .expect("origin execution")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(origins.len(), 2);
+    assert_ne!(origins[0], origins[1]);
+    for execution in rounds[0].executions() {
+        let consumers = execution.result_consumers();
+        assert_eq!(consumers.len(), 1);
+        assert_eq!(consumers[0].round_id(), Some(rounds[1].id()));
+        assert_eq!(consumers[0].attribution(), ConsumptionAttribution::Recorded);
+    }
+}
+
+#[test]
+fn delayed_result_is_not_consumed_by_the_immediately_following_round() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "start"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-a","name":"exec","input":"text(await tools.exec_command({cmd:\"echo delayed\"}))"}}),
+        usage("r1", 10, 2),
+        json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":2},"payload":{"type":"message","role":"assistant","phase":"commentary","response_id":"r2","content":"waiting"}}),
+        usage("r2", 11, 3),
+        json!({"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"custom_tool_call_output","call_id":"call-a","output":"DELAYED-RESULT"}}),
+        assistant(5, 4, "r3", "after delayed"),
+        usage("r3", 12, 4),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 3);
+    for round in rounds.iter().take(2) {
+        let body = round_body(&session, *round);
+        assert!(!body.contains("DELAYED-RESULT"), "{body}");
+    }
+    assert!(!rounds[1]
+        .consumed_inputs()
+        .any(|input| input.role().ends_with("_output")));
+    let third = round_body(&session, rounds[2]);
+    assert!(third.contains("## Result"), "{third}");
+    assert!(third.contains("DELAYED-RESULT"), "{third}");
+    let consumed: Vec<_> = rounds[2].consumed_inputs().collect();
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].role(), "custom_tool_call_output");
+    assert_eq!(consumed[0].attribution(), ConsumptionAttribution::Recorded);
+    let execution = rounds[0].executions().next().unwrap();
+    let consumers = execution.result_consumers();
+    assert_eq!(consumers.len(), 1);
+    assert_eq!(consumers[0].round_id(), Some(rounds[2].id()));
+}
+
+#[test]
+fn yielded_command_and_poll_keep_actions_compact_and_place_results_in_consumers() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "start async"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-yield","name":"exec","input":"text(await tools.exec_command({cmd:\"long task\",yield_time_ms:1000}));"}}),
+        usage("r1", 10, 2),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"custom_tool_call_output","call_id":"call-yield","output":[
+            {"type":"input_text","text":"Script completed\nWall time 0.5 seconds\nOutput:\n"},
+            {"type":"input_text","text":json!({"chunk_id":"y1","wall_time_seconds":0.4,"session_id":42,"output":"YIELDED-PAYLOAD"}).to_string()}
+        ]}}),
+        json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"custom_tool_call","response_id":"r2","call_id":"call-poll","name":"exec","input":"text(await tools.write_stdin({session_id:42,chars:\"\"}));"}}),
+        usage("r2", 11, 3),
+        json!({"type":"response_item","metadata":{"history_sequence":5},"payload":{"type":"custom_tool_call_output","call_id":"call-poll","output":[
+            {"type":"input_text","text":"Script completed\nWall time 0.25 seconds\nOutput:\n"},
+            {"type":"input_text","text":json!({"chunk_id":"p1","wall_time_seconds":0.2,"exit_code":0,"output":"POLL-PAYLOAD"}).to_string()}
+        ]}}),
+        assistant(6, 5, "r3", "poll complete"),
+        usage("r3", 12, 4),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 3);
+    let first = round_body(&session, rounds[0]);
+    assert!(first.contains("Yielded · session 42"), "{first}");
+    assert!(!first.contains("YIELDED-PAYLOAD"), "{first}");
+    let expand_result = |round: RoundResource<'_>| {
+        let document = crate::session::document::round(&session, &round);
+        let key = document
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::session::document::BlockKind::Section(title) if title == "Result" => {
+                    Some((block.section_key.clone(), block.collapsed))
+                }
+                _ => None,
+            })
+            .expect("result input section");
+        assert!(key.1, "lengthy chunk result is collapsed by default");
+        let mut expansion = std::collections::BTreeMap::new();
+        expansion.insert(key.0, true);
+        crate::session::round_content_with_expansion(&session, round, &expansion)
+    };
+    let second = expand_result(rounds[1]);
+    assert!(second.contains("## Result"), "{second}");
+    assert!(second.contains("YIELDED-PAYLOAD"), "{second}");
+    assert!(second.contains("Poll · Write stdin"), "{second}");
+    assert!(second.contains("Poll status · Completed"), "{second}");
+    assert!(!second.contains("POLL-PAYLOAD"), "{second}");
+    let third = expand_result(rounds[2]);
+    assert!(third.contains("## Result"), "{third}");
+    assert!(third.contains("POLL-PAYLOAD"), "{third}");
+    assert!(!third.contains("YIELDED-PAYLOAD"), "{third}");
+}
+
+#[test]
+fn result_without_a_consuming_inference_stays_in_metadata_not_the_round_action() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "run orphan"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-a","name":"exec","input":"text(await tools.exec_command({cmd:\"echo orphan\"}));"}}),
+        usage("r1", 10, 2),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"custom_tool_call_output","call_id":"call-a","output":"ORPHAN-RESULT-PAYLOAD"}}),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 1);
+    let execution = rounds[0].executions().next().unwrap();
+    assert!(execution.result_consumers().is_empty());
+    assert!(!execution.result_consumption_ambiguous());
+    assert!(execution.result().is_some());
+    let body = round_body(&session, rounds[0]);
+    assert!(body.contains("## Execution · exec"), "{body}");
+    assert!(!body.contains("ORPHAN-RESULT-PAYLOAD"), "{body}");
+    assert!(!body.contains("## Result"), "{body}");
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(metadata.contains("ORPHAN-RESULT-PAYLOAD"), "{metadata}");
+    assert!(metadata.contains("Original invocation · raw"), "{metadata}");
+}
+
+#[test]
+fn ambiguous_consumption_preserves_uncertainty_without_assigning_a_round() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "start"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-a","name":"exec","input":"text(await tools.exec_command({cmd:\"echo ambiguous\"}));"}}),
+        usage("r1", 10, 2),
+        json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":2},"payload":{"type":"message","role":"assistant","phase":"commentary","response_id":"r2","content":"intermediate"}}),
+        usage("r2", 11, 3),
+        json!({"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"custom_tool_call_output","call_id":"call-a","output":"AMBIGUOUS-RESULT"}}),
+        usage("r3", 1, 1),
+        assistant(5, 4, "r4", "later"),
+        usage("r4", 12, 4),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 4);
+    let execution = rounds[0].executions().next().unwrap();
+    let consumers = execution.result_consumers();
+    assert_eq!(consumers.len(), 1, "{consumers:?}");
+    assert!(consumers[0].round().is_none());
+    assert_eq!(
+        consumers[0].attribution(),
+        ConsumptionAttribution::Ambiguous
+    );
+    assert!(execution.result_consumption_ambiguous());
+    for round in &rounds {
+        let body = round_body(&session, *round);
+        assert!(!body.contains("AMBIGUOUS-RESULT"), "{body}");
+    }
+    let first = round_body(&session, rounds[0]);
+    assert!(first.contains("consumption ambiguous"), "{first}");
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(metadata.contains("AMBIGUOUS-RESULT"), "{metadata}");
+}
+
+#[test]
+fn newly_introduced_harness_input_is_kept_but_initial_harness_metadata_is_not() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"developer","content":"INITIAL-ROUTINE-INSTRUCTIONS"}}),
+        user(2, "question"),
+        assistant(3, 2, "r1", "answer one"),
+        usage("r1", 10, 2),
+        json!({"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"message","role":"developer","content":"NEW-HARNESS-INPUT"}}),
+        assistant(5, 4, "r2", "answer two"),
+        usage("r2", 11, 3),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 2);
+    let first = round_body(&session, rounds[0]);
+    assert!(!first.contains("INITIAL-ROUTINE-INSTRUCTIONS"), "{first}");
+    assert!(!first.contains("Instructions"), "{first}");
+    let second = crate::session::document::round(&session, &rounds[1]);
+    assert!(!second.blocks.iter().any(|block| match &block.kind {
+        crate::session::document::BlockKind::Section(title) =>
+            title.contains("INITIAL-ROUTINE-INSTRUCTIONS"),
+        _ => false,
+    }));
+    assert!(second.blocks.iter().any(|block| match &block.kind {
+        crate::session::document::BlockKind::Section(title) =>
+            title.starts_with("Instructions · developer"),
+        _ => false,
+    }));
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(
+        metadata.contains("INITIAL-ROUTINE-INSTRUCTIONS"),
+        "{metadata}"
+    );
+    let metadata2 = crate::session::round_document_activity(&session, rounds[1]);
+    assert!(metadata2.contains("NEW-HARNESS-INPUT"), "{metadata2}");
+}
+
+#[test]
+fn gev_direct_and_need_round_detail_keep_native_structure_and_retained_history() {
+    let direct = load("gev", "gev/direct/events.jsonl");
+    let direct_access = direct.access();
+    let direct_round = direct_access.rounds().next().expect("direct round");
+    let direct_body = round_body(&direct, direct_round);
+    assert!(direct_body.contains("## User"), "{direct_body}");
+    assert!(direct_body.contains("sample question"), "{direct_body}");
+    assert!(direct_body.contains("## Response"), "{direct_body}");
+    assert!(direct_body.contains("fixture answer"), "{direct_body}");
+    assert!(
+        !direct_body.contains("Instructions · system"),
+        "{direct_body}"
+    );
+    let direct_inputs: Vec<_> = direct_round.consumed_inputs().collect();
+    assert_eq!(direct_inputs.len(), 2);
+    assert_eq!(direct_inputs[0].role(), "system");
+    assert_eq!(direct_inputs[1].role(), "user");
+    let direct_context = direct_access
+        .markdown_context_round_content(direct_round.id())
+        .unwrap();
+    assert!(direct_context.contains("(empty)"), "{direct_context}");
+
+    let need = load("gev", "gev/need/events.jsonl");
+    let need_access = need.access();
+    let rounds: Vec<_> = need_access.rounds().collect();
+    assert_eq!(rounds.len(), 2);
+    let first = round_body(&need, rounds[0]);
+    assert!(first.contains("Question: retrieve fixture"), "{first}");
+    assert!(first.contains("NEED: lines 2-2"), "{first}");
+    let second = round_body(&need, rounds[1]);
+    assert!(second.contains("## User"), "{second}");
+    assert!(second.contains("[gev fetched: lines 2–2]"), "{second}");
+    assert!(second.contains("fixture answer"), "{second}");
+    assert!(!second.contains("Question: retrieve fixture"), "{second}");
+    assert!(!second.contains("NEED: lines 2-2"), "{second}");
+    assert_eq!(rounds[1].consumed_inputs().count(), 1);
+    assert_eq!(rounds[1].consumed_inputs().next().unwrap().role(), "user");
+    let retrieval = need_access
+        .executions()
+        .find(|execution| execution.kind() == &Kind::Retrieval)
+        .expect("need retrieval");
+    assert!(retrieval.result_consumers().is_empty());
+    let metadata = crate::session::round_document_activity(&need, rounds[0]);
+    assert!(metadata.contains("fixture data"), "{metadata}");
+    let context2 = need_access
+        .markdown_context_round_content(rounds[1].id())
+        .unwrap();
+    assert!(context2.contains("retrieve fixture"), "{context2}");
+    assert!(context2.contains("NEED: lines 2-2"), "{context2}");
 }
 
 #[test]

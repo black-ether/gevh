@@ -17,6 +17,28 @@ pub enum Evidence {
     Unavailable,
 }
 
+/// Attribution of a consumption relationship between recorded evidence and a
+/// model inference. `Recorded` follows an input occurrence already present in
+/// the round's recorded/sampled input list; `Inferred` is derived from
+/// recorded execution ownership and accounting boundaries; `Ambiguous` marks
+/// evidence that cannot be assigned to one inference without guessing.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsumptionAttribution {
+    Recorded,
+    Inferred,
+    Ambiguous,
+}
+
+impl ConsumptionAttribution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recorded => "Recorded",
+            Self::Inferred => "Inferred",
+            Self::Ambiguous => "Ambiguous",
+        }
+    }
+}
+
 impl Evidence {
     pub fn as_str(self) -> &'static str {
         match self {

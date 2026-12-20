@@ -4415,10 +4415,8 @@ mod tests {
             assert!(screen.contains("Unsupported expression"), "{screen}");
             assert!(screen.contains("text(await run())"), "{screen}");
             assert!(screen.contains("Unresolved Result"), "{screen}");
-            assert!(
-                screen.contains("first") && screen.contains("second"),
-                "{screen}"
-            );
+            assert!(!screen.contains("first"), "{screen}");
+            assert!(!screen.contains("second"), "{screen}");
             assert!(!screen.contains("Supplementary"), "{screen}");
             assert!(!screen.contains("Wall time 1.5 seconds"), "{screen}");
             assert!(!screen.contains("exit_code"), "{screen}");
@@ -4489,15 +4487,10 @@ mod tests {
                 .join("\n")
         };
         let initial = render(&mut app);
-        for token in [
-            "Round 01 · Model inference",
-            "cat ui.rs",
-            "example output",
-            "▸ Metadata",
-        ] {
+        for token in ["Round 01 · Model inference", "cat ui.rs", "▸ Metadata"] {
             assert!(initial.contains(token), "{initial}");
         }
-        for excluded in ["+changed", "Supplementary"] {
+        for excluded in ["+changed", "Supplementary", "example output"] {
             assert!(!initial.contains(excluded), "{initial}");
         }
         let supplementary =
@@ -4513,6 +4506,8 @@ mod tests {
         assert!(metadata.contains("Activity ID"), "{metadata}");
         assert!(metadata.contains("Working directory"), "{metadata}");
         assert!(metadata.contains("src"), "{metadata}");
+        let metadata_copy = app.detail_copy_markdown(0).unwrap();
+        assert!(metadata_copy.contains("example output"), "{metadata_copy}");
     }
 
     #[test]

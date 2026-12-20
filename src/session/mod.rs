@@ -18,8 +18,8 @@ mod tests;
 pub use access::*;
 pub(crate) use group::{owns_input, wall_projection, ActionGroup, InferenceGroup, WallProjection};
 pub use hierarchy::{
-    ExecutionResource, FinalAnswer, RoundChild, TurnCounts, TurnMessage, TurnOutcome, TurnResource,
-    TurnState, UsageSummary,
+    ExecutionResource, FinalAnswer, ResultConsumption, RoundChild, TurnCounts, TurnMessage,
+    TurnOutcome, TurnResource, TurnState, UsageSummary,
 };
 pub use markdown::*;
 #[allow(unused_imports)]

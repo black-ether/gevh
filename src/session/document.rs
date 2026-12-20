@@ -4,7 +4,7 @@
 //! the terminal Detail renderer and the Markdown serializer. It never reads
 //! rendered cells, viewport state or raw native records.
 
-use super::access::{ActivityResource, ContextOccurrence, RoundResource};
+use super::access::{ActivityResource, ConsumedInput, ContextOccurrence, RoundResource};
 use super::group::{ActionGroup, GroupMember, InferenceGroup, MemberRelation};
 use super::hierarchy::{FinalAnswer, RoundChild};
 use super::operations::{
@@ -15,7 +15,7 @@ use super::semantic::{
     self, is_config_text, is_injected_text, message_category, message_text, Category, Command,
     Content, Data, Generic, Message, Model, Operation, Part, Role, SemanticActivity, Tool,
 };
-use super::{Evidence, Kind, Link, Occurrence, Session};
+use super::{ConsumptionAttribution, Evidence, Kind, Link, Occurrence, Session};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -1036,21 +1036,6 @@ fn push_message_block_compact(
     let mut extra = Document::new();
     extra.message(message, reveal);
     document.append(extra);
-}
-
-fn push_flat_message_compact(document: &mut Document, message: &Message<'_>, title: &str) {
-    let reveal = matches!(
-        message.role,
-        Role::Commentary | Role::FinalAnswer | Role::Assistant | Role::User
-    )
-    .then_some(RevealSpec {
-        record: message.body.line,
-        unit: RevealUnit::Text,
-    });
-    let mut extra = Document::new();
-    extra.message(message, reveal);
-    document.metrics(title.to_owned(), reveal);
-    document.append_flat(extra);
 }
 
 fn push_message_block(
@@ -2518,26 +2503,22 @@ fn approval_matches_command(
         .any(|command_approval| same_approval(command_approval, approval))
 }
 
-fn render_result_compact(
-    document: &mut Document,
-    text: &str,
-    line: Option<usize>,
-    policy: DisplayPolicy,
-) {
-    if text.is_empty() || text == "(empty)" {
-        return;
+fn compact_status_name(status: semantic::Status) -> &'static str {
+    match status {
+        semantic::Status::Unknown => "Unresolved",
+        semantic::Status::Running => "Running",
+        semantic::Status::Incomplete => "Incomplete",
+        semantic::Status::Completed => "Completed",
+        semantic::Status::Failed => "Failed",
+        semantic::Status::Cancelled => "Cancelled",
     }
-    let stats = text_stats(text);
-    let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
-    document.push_section("Result", collapsed, None);
-    document.output_text(text, reveal_output(line));
 }
 
 fn render_command_compact(
     document: &mut Document,
     command: &CommandOperation<'_>,
     invocation_line: Option<usize>,
-    policy: DisplayPolicy,
+    _policy: DisplayPolicy,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     if let Some(approval) = command.approval() {
@@ -2558,74 +2539,74 @@ fn render_command_compact(
     }
 
     let native = command.native();
-    let mut output_text = String::new();
-    let mut output_line = None;
+    let mut gate: Option<OutputGate> = None;
     let mut rendered_output = false;
     if let Some(result) = command.result() {
         rendered_output = true;
-        output_text = result_display_text(result);
-        output_line = result.source_line();
+        let text = result_display_text(result);
+        if let Some(line) = result.source_line() {
+            merge_gate(&mut gate, Some(line), output_units(&text));
+        }
     } else if let Some(native) = &native {
         if let Content::Shell(shell) = &native.semantic().content {
             if let Some(parts) = &shell.output {
                 rendered_output = true;
-                output_text = part_display_text(parts);
-                output_line = native
+                let text = part_display_text(parts);
+                let line = native
                     .records()
                     .iter()
                     .map(|record| record.line)
                     .chain(native.details().iter().map(|occurrence| occurrence.line))
                     .max();
+                merge_gate(&mut gate, line, output_units(&text));
             }
         }
     }
-    let display_result = !output_text.is_empty() && output_text != "(empty)";
-    let mut gate: Option<OutputGate> = None;
-    if display_result {
-        if let Some(line) = output_line {
-            merge_gate(&mut gate, Some(line), output_units(&output_text));
-        }
-    } else if let Some(line) = output_line {
-        merge_gate(&mut gate, Some(line), 0);
-    }
+    let status_line = native.as_ref().and_then(|native| {
+        native
+            .records()
+            .iter()
+            .map(|record| record.line)
+            .chain(native.details().iter().map(|occurrence| occurrence.line))
+            .max()
+    });
+    merge_gate(&mut gate, status_line, 0);
     if !rendered_output && !command.is_parsed_only() {
-        document.metrics("Result · unavailable in this snapshot".into(), None);
+        document.metrics(
+            "Outcome · unresolved · result unavailable in this snapshot".into(),
+            None,
+        );
     }
-
     let status = command.status();
     let mut parts = Vec::new();
     if let Some(exit) = command.exit_code() {
         parts.push(format!("Exit {exit}"));
     }
-    parts.push(status_name(status).to_owned());
-    if let Some((duration, source)) = command.duration() {
-        let inferred = matches!(
-            source,
-            semantic::DurationSource::Timestamps | semantic::DurationSource::InferredWrapper
-        );
-        parts.push(format!(
-            "{}{}",
-            if inferred { "≈" } else { "" },
-            elapsed(duration)
-        ));
-        parts.push(
-            if source == semantic::DurationSource::Recorded {
-                "Recorded"
+    if !(command.is_parsed_only()
+        && status == semantic::Status::Unknown
+        && parts.is_empty()
+        && command.duration().is_none())
+    {
+        parts.push(compact_status_name(status).to_owned());
+        if let Some((duration, source)) = command.duration() {
+            let inferred = matches!(
+                source,
+                semantic::DurationSource::Timestamps | semantic::DurationSource::InferredWrapper
+            );
+            parts.push(format!(
+                "{}{}",
+                if inferred { "≈" } else { "" },
+                elapsed(duration)
+            ));
+        }
+        if !(command.is_parsed_only() && parts == ["Unresolved"]) {
+            let outcome = format!("Outcome · {}", parts.join(" · "));
+            if gate.is_some() {
+                document.gated_metrics(outcome, gate, None);
             } else {
-                "Inferred"
+                document.metrics(outcome, text_reveal);
             }
-            .to_owned(),
-        );
-    }
-    let status_line = native
-        .as_ref()
-        .and_then(|native| native.records().iter().map(|record| record.line).max());
-    if display_result {
-        merge_gate(&mut gate, status_line, 0);
-        document.gated_metrics(parts.join(" · "), gate, status_line);
-        render_result_compact(document, &output_text, output_line, policy);
-    } else {
-        document.metrics(parts.join(" · "), text_reveal);
+        }
     }
     gate
 }
@@ -2634,7 +2615,7 @@ fn render_poll_compact(
     document: &mut Document,
     poll: &super::operations::PollOperation<'_>,
     invocation_line: Option<usize>,
-    policy: DisplayPolicy,
+    _policy: DisplayPolicy,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     let kind = match poll.kind() {
@@ -2664,31 +2645,15 @@ fn render_poll_compact(
     }
 
     let mut gate = None;
-    let mut display_result = false;
-    let mut result_text = None;
-    let mut result_line = None;
     if let Some(result) = poll.result() {
-        let line = result.source_line();
         let text = result_display_text(result);
-        display_result = !text.is_empty() && text != "(empty)";
-        if display_result {
-            if let Some(line) = line {
-                merge_gate(&mut gate, Some(line), output_units(&text));
-            }
-            result_text = Some(text);
-            result_line = line;
-        } else if let Some(line) = line {
-            merge_gate(&mut gate, Some(line), 0);
-        }
+        merge_gate(&mut gate, result.source_line(), output_units(&text));
     }
-    let status = format!("Poll status · {}", status_name(poll.status()));
-    if display_result {
+    let status = format!("Poll status · {}", compact_status_name(poll.status()));
+    if gate.is_some() {
         document.gated_metrics(status, gate, None);
     } else {
         document.metrics(status, text_reveal);
-    }
-    if let Some(text) = result_text {
-        render_result_compact(document, &text, result_line, policy);
     }
     gate
 }
@@ -2718,15 +2683,12 @@ fn render_question_compact(
     }
     let mut gate = None;
     if let Some(result) = question.result() {
-        if let Some(line) = result.source_line() {
-            merge_gate(
-                &mut gate,
-                Some(line),
-                output_units(&result_display_text(result)),
-            );
-        }
+        merge_gate(
+            &mut gate,
+            result.source_line(),
+            output_units(&result_display_text(result)),
+        );
     }
-    let line = question.result().and_then(OperationResult::source_line);
     let state = match question.state() {
         QuestionState::Asked => "Asked",
         QuestionState::Accepted => "Accepted",
@@ -2742,17 +2704,9 @@ fn render_question_compact(
     ));
     let state_text = parts.join(" · ");
     if question.result().is_some() {
-        document.gated_metrics(state_text, gate, line);
+        document.gated_metrics(state_text, gate, None);
     } else {
         document.metrics(state_text, text_reveal);
-    }
-    if let Some(answer) = question.answer() {
-        let text = serde_json::to_string_pretty(answer).unwrap_or_default();
-        if question.result().is_some() {
-            document.gated_field("Answer", &text, gate, line);
-        } else {
-            document.field("Answer", &text, text_reveal);
-        }
     }
     gate
 }
@@ -2775,17 +2729,14 @@ fn render_sleep_compact(
     }
     let mut gate = None;
     if let Some(result) = sleep.result() {
-        if let Some(line) = result.source_line() {
-            merge_gate(
-                &mut gate,
-                Some(line),
-                output_units(&result_display_text(result)),
-            );
-        }
+        merge_gate(
+            &mut gate,
+            result.source_line(),
+            output_units(&result_display_text(result)),
+        );
     } else {
         document.text("Result not recorded", None);
     }
-    let line = sleep.result().and_then(OperationResult::source_line);
     let completed = match sleep.completed() {
         Some(true) => "Completed",
         Some(false) => "Not completed",
@@ -2797,7 +2748,7 @@ fn render_sleep_compact(
     }
     let text = parts.join(" · ");
     if sleep.result().is_some() {
-        document.gated_metrics(text, gate, line);
+        document.gated_metrics(text, gate, None);
     } else {
         document.metrics(text, text_reveal);
     }
@@ -2808,7 +2759,7 @@ fn render_write_compact(
     document: &mut Document,
     write: &super::operations::WriteOperation<'_>,
     invocation_line: Option<usize>,
-    policy: DisplayPolicy,
+    _policy: DisplayPolicy,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     let title = write
@@ -2822,16 +2773,9 @@ fn render_write_compact(
     }
     let mut gate = None;
     if let Some(result) = write.result() {
-        let line = result.source_line();
         let text = result_display_text(result);
-        if !text.is_empty() && text != "(empty)" {
-            if let Some(line) = line {
-                merge_gate(&mut gate, Some(line), output_units(&text));
-            }
-            render_result_compact(document, &text, line, policy);
-        } else if let Some(line) = line {
-            merge_gate(&mut gate, Some(line), 0);
-        }
+        merge_gate(&mut gate, result.source_line(), output_units(&text));
+        document.gated_metrics("Result · recorded".into(), gate, None);
     }
     gate
 }
@@ -2840,7 +2784,7 @@ fn render_generic_compact(
     document: &mut Document,
     generic: &GenericOperation<'_>,
     invocation_line: Option<usize>,
-    policy: DisplayPolicy,
+    _policy: DisplayPolicy,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     let title = generic
@@ -2859,15 +2803,19 @@ fn render_generic_compact(
     }
     let mut gate = None;
     for result in generic.results() {
-        let line = result.source_line();
         let text = result_display_text(result);
-        if !text.is_empty() && text != "(empty)" {
-            if let Some(line) = line {
-                merge_gate(&mut gate, Some(line), output_units(&text));
-            }
-            render_result_compact(document, &text, line, policy);
-        } else if let Some(line) = line {
-            merge_gate(&mut gate, Some(line), 0);
+        merge_gate(&mut gate, result.source_line(), output_units(&text));
+    }
+    if !generic.results().is_empty() {
+        let summary = if generic.results().len() == 1 {
+            "Result · recorded".to_owned()
+        } else {
+            format!("Results · {} recorded", generic.results().len())
+        };
+        if gate.is_some() {
+            document.gated_metrics(summary, gate, None);
+        } else {
+            document.metrics(summary, text_reveal);
         }
     }
     gate
@@ -2886,12 +2834,6 @@ fn render_execution(
         format!("Execution · {label}")
     };
     document.push_section(&title, false, None);
-    let invocation_line = execution
-        .details()
-        .iter()
-        .find(|occurrence| occurrence.role.ends_with("_call"))
-        .map(|occurrence| occurrence.line)
-        .or_else(|| execution.records().first().map(|record| record.line));
     let mut execution_gate: Option<OutputGate> = None;
     let operations: Vec<_> = execution.operations().collect();
     if let Some(wrapper) = execution.wrapper() {
@@ -2904,7 +2846,7 @@ fn render_execution(
                     units: output_units(text),
                 });
                 merge_gate(&mut execution_gate, line, output_units(text));
-                let mut parts = vec![format!("Wrapper · {}", status_name(status))];
+                let mut parts = vec![format!("Wrapper · {}", compact_status_name(status))];
                 if let Some(duration) = wrapper.duration() {
                     parts.push(elapsed(duration));
                 }
@@ -2997,45 +2939,39 @@ fn render_execution(
     }
     for result in execution.unresolved_results() {
         document.push_section("Unresolved Result", false, None);
-        document.metrics("Not assigned to any parsed operation".into(), None);
-        let line = result.source_line();
-        let text = result_display_text(&result);
-        let display = if text.is_empty() {
-            "(empty)"
-        } else {
-            text.as_str()
-        };
-        merge_gate(&mut execution_gate, line, output_units(display));
-        document.output_text(display, reveal_output(line));
+        document.metrics(
+            "Not assigned to any parsed operation · payload available in Metadata".into(),
+            None,
+        );
+        merge_gate(
+            &mut execution_gate,
+            result.source_line(),
+            output_units(&result_display_text(&result)),
+        );
     }
     if operations.is_empty() {
         document.gated_metrics(
-            format!("Execution status · {}", status_name(execution.status())),
+            format!(
+                "Execution status · {}",
+                compact_status_name(execution.status())
+            ),
             execution_gate,
             None,
         );
     }
-    document.push_section("Original invocation · raw", true, None);
-    if let Some(invocation) = execution.invocation() {
-        let json = serde_json::to_string_pretty(invocation).unwrap_or_default();
-        document.code("json", &json, reveal_text(invocation_line));
-    } else {
-        document.text("Invocation content unavailable", None);
-    }
-    if let Some(wrapper) = execution.wrapper() {
-        if let Some(text) = wrapper.text() {
-            document.output_text(text, reveal_output(wrapper.source_line()));
-        }
-    }
-    if let Some(result) = execution.result() {
-        let json = serde_json::to_string_pretty(result).unwrap_or_default();
+    if execution.result_consumption_ambiguous() {
         let line = execution
             .details()
             .iter()
             .rev()
             .find(|occurrence| occurrence.role.ends_with("_output"))
             .map(|occurrence| occurrence.line);
-        document.code("json", &json, reveal_output(line));
+        merge_gate(&mut execution_gate, line, 0);
+        document.gated_metrics(
+            "Result · consumption ambiguous · see Metadata".into(),
+            execution_gate,
+            None,
+        );
     }
 }
 
@@ -3148,16 +3084,15 @@ fn compact_category_label(category: Category) -> &'static str {
     }
 }
 
-fn render_input_occurrence(
+fn render_consumed_input(
     document: &mut Document,
     session: &Session,
-    occurrence: &ContextOccurrence<'_>,
+    input: ConsumedInput<'_>,
     policy: DisplayPolicy,
-    _request_keys: &BTreeSet<(usize, String, String)>,
     steering_keys: &BTreeSet<(usize, String, String)>,
 ) {
-    if occurrence.content_id().is_none() {
-        let category = unavailable_category(occurrence.role());
+    if input.content_id().is_none() {
+        let category = unavailable_category(input.role());
         if category == Category::HarnessInput {
             return;
         }
@@ -3167,11 +3102,16 @@ fn render_input_occurrence(
         );
         return;
     }
-    let view = occurrence.semantic();
+    let view = input.semantic();
     if let Content::Message(message) = &view.content {
-        let raw_role = occurrence.role();
+        let raw_role = input.role();
         let (mut title, category) = compact_input_heading(session, message, raw_role);
-        let key = occurrence_key(occurrence.occurrence());
+        if category == Category::HarnessInput && input.round_number() == 1 {
+            // Initial instructions, configuration and injected harness setup
+            // are routine session metadata; they stay in Context/Metadata.
+            return;
+        }
+        let key = occurrence_key(input.occurrence());
         if category == Category::UserInput && steering_keys.contains(&key) {
             title = "Steering".into();
         }
@@ -3179,45 +3119,12 @@ fn render_input_occurrence(
         let collapsed = policy.collapse(category, stats.0, stats.1);
         push_message_block_compact(document, message, &title, collapsed);
     } else {
-        render_compact_content(document, session, &view, occurrence.line(), policy);
-    }
-}
-
-fn render_retained_input_occurrence(
-    document: &mut Document,
-    session: &Session,
-    occurrence: &ContextOccurrence<'_>,
-    steering_keys: &BTreeSet<(usize, String, String)>,
-) {
-    if occurrence.content_id().is_none() {
-        let category = unavailable_category(occurrence.role());
-        document.metrics(
-            format!("{} · unavailable", compact_category_label(category)),
-            None,
-        );
-        return;
-    }
-    let view = occurrence.semantic();
-    if let Content::Message(message) = &view.content {
-        let raw_role = occurrence.role();
-        let (mut title, category) = compact_input_heading(session, message, raw_role);
-        let key = occurrence_key(occurrence.occurrence());
-        if category == Category::UserInput && steering_keys.contains(&key) {
-            title = "Steering".into();
-        }
-        push_flat_message_compact(document, message, &title);
-    } else {
-        let category = presentation_category(session, &view);
-        document.metrics(compact_category_label(category).to_owned(), None);
-        let mut extra = Document::new();
-        render_compact_content(
-            &mut extra,
-            session,
-            &view,
-            occurrence.line(),
-            DisplayPolicy::for_session(session),
-        );
-        document.append_flat(extra);
+        let result_title = if input.attribution() == ConsumptionAttribution::Inferred {
+            "Result · Inferred"
+        } else {
+            "Result"
+        };
+        render_compact_content_titled(document, session, &view, input.line(), policy, result_title);
     }
 }
 
@@ -3309,7 +3216,12 @@ fn render_final_answer(
     }
 }
 
-fn render_tool_compact(document: &mut Document, tool: &Tool<'_>, policy: DisplayPolicy) {
+fn render_tool_compact(
+    document: &mut Document,
+    tool: &Tool<'_>,
+    policy: DisplayPolicy,
+    result_title: &str,
+) {
     let name = tool.name.filter(|name| !name.is_empty());
     if !tool.calls.is_empty() {
         let title = name.map_or_else(|| "Tool".to_owned(), |name| format!("Tool · {name}"));
@@ -3352,17 +3264,17 @@ fn render_tool_compact(document: &mut Document, tool: &Tool<'_>, policy: Display
                 parts.push(elapsed(wrapper.duration));
             }
             document.metrics(
-                format!("Result · {}", parts.join(" · ")),
+                format!("{result_title} · {}", parts.join(" · ")),
                 reveal_output(Some(result.line)),
             );
         }
         if !text.is_empty() && text != "(empty)" {
             let stats = text_stats(&text);
             let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
-            document.push_section("Result", collapsed, None);
+            document.push_section(result_title, collapsed, None);
             document.output_text(&text, reveal_output(Some(result.line)));
         } else if parts_missing {
-            document.push_section("Result", false, None);
+            document.push_section(result_title, false, None);
             document.text("Content unavailable", None);
         }
     }
@@ -3515,6 +3427,17 @@ fn render_compact_content(
     record: usize,
     policy: DisplayPolicy,
 ) {
+    render_compact_content_titled(document, session, view, record, policy, "Result");
+}
+
+fn render_compact_content_titled(
+    document: &mut Document,
+    session: &Session,
+    view: &SemanticActivity<'_>,
+    record: usize,
+    policy: DisplayPolicy,
+    result_title: &str,
+) {
     match &view.content {
         Content::Message(message) => {
             if message.body.parts.is_none() {
@@ -3536,7 +3459,7 @@ fn render_compact_content(
             let collapsed = policy.collapse(category, stats.0, stats.1);
             push_message_block_compact(document, message, &title, collapsed);
         }
-        Content::Tool(tool) => render_tool_compact(document, tool, policy),
+        Content::Tool(tool) => render_tool_compact(document, tool, policy, result_title),
         Content::Shell(shell) => render_shell_compact(document, shell, record, policy),
         Content::Files(files) => render_files_compact(document, files, record, policy),
         Content::Generic(generic) => render_generic_round(document, generic, policy),
@@ -3728,21 +3651,24 @@ fn push_round_header(document: &mut Document, round: &RoundResource<'_>) {
     document.metrics(header, None);
     document.metrics(compact_primary_duration(round, &model_view), None);
     document.metrics(compact_usage(round), None);
-    if !round.has_outputs() {
-        document.metrics("Response content unavailable".into(), None);
-    }
 }
 
 /// Compact header used when a valid round has no context occurrences to list.
 pub(crate) fn round_header(round: &RoundResource<'_>) -> Document {
     let mut document = Document::new();
     push_round_header(&mut document, round);
+    if !round.has_outputs() {
+        document.metrics("Response content unavailable".into(), None);
+    }
+    document.assign_section_keys();
     document
 }
 
-/// Compose one Round Detail document from the shared hierarchy and execution
-/// resources. Round-owned standalone activities and executions stay in
-/// chronological child order; final answers are rendered once per evidence.
+/// Compose one inference-oriented Round Detail document.
+///
+/// Newly consumed inputs appear first, then recorded model outputs in order.
+/// Retained historical context stays in Context mode; original invocation and
+/// raw execution evidence stay in Metadata/evidence disclosure.
 pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
     let policy = DisplayPolicy::for_session(session);
     let mut document = Document::new();
@@ -3753,21 +3679,11 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
         .iter()
         .map(|answer| occurrence_key(answer.occurrence()))
         .collect();
-    let (request_keys, steering_keys) = round.parent_turn().map_or_else(
-        || (BTreeSet::new(), BTreeSet::new()),
-        |turn| {
-            let request = turn
-                .initial_request()
-                .map(|message| occurrence_key(message.occurrence()))
-                .into_iter()
-                .collect();
-            let steering = turn
-                .steering()
-                .map(|message| occurrence_key(message.occurrence()))
-                .collect();
-            (request, steering)
-        },
-    );
+    let steering_keys: BTreeSet<_> = round.parent_turn().map_or_else(BTreeSet::new, |turn| {
+        turn.steering()
+            .map(|message| occurrence_key(message.occurrence()))
+            .collect()
+    });
     let mut rendered_final: BTreeSet<(usize, String, String)> = BTreeSet::new();
     let command_ids: BTreeSet<String> = round
         .executions()
@@ -3778,23 +3694,14 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut retained_inputs = Vec::new();
+
+    for input in round.consumed_inputs() {
+        render_consumed_input(&mut document, session, input, policy, &steering_keys);
+    }
+
     for child in round.children() {
         match child {
-            RoundChild::Input(occurrence) => {
-                if retained_from_earlier_round(session, round.id(), occurrence.occurrence()) {
-                    retained_inputs.push(occurrence);
-                } else {
-                    render_input_occurrence(
-                        &mut document,
-                        session,
-                        &occurrence,
-                        policy,
-                        &request_keys,
-                        &steering_keys,
-                    );
-                }
-            }
+            RoundChild::Input(_) => continue,
             RoundChild::Output(occurrence) => {
                 if occurrence.role().ends_with("_call") {
                     // Tool invocations are rendered once as structured
@@ -3852,18 +3759,8 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
             render_final_answer(&mut document, session, answer, policy);
         }
     }
-    if !retained_inputs.is_empty() {
-        document.push_section(
-            &format!(
-                "Previous Context · {} retained inputs",
-                retained_inputs.len()
-            ),
-            true,
-            None,
-        );
-        for occurrence in retained_inputs {
-            render_retained_input_occurrence(&mut document, session, &occurrence, &steering_keys);
-        }
+    if !round.has_outputs() {
+        document.metrics("Response content unavailable".into(), None);
     }
     document.assign_section_keys();
     document

@@ -231,12 +231,14 @@ fn private_reference_compact_round_presentation() {
     assert!(round1.contains("\n## User\n"));
     assert!(round1.contains("\n## Progress\n"));
     assert!(round1.contains("\n## Execution · exec\n"));
-    assert!(round1.contains("\n- Exit 0 · Completed · "));
+    assert!(round1.contains("\n- Outcome · Exit 0 · Completed · "));
     assert!(!round1.contains("## Result"));
+    assert!(!round1.contains("Previous Context"));
+    assert!(!round1.contains("Original invocation"));
     let r1_round = rounds.iter().find(|round| round.number() == 1).unwrap();
     let document = crate::session::document::round(&session, r1_round);
-    assert!(document.blocks.iter().any(|block| {
-        matches!(&block.kind, BlockKind::Section(title) if title == "Result") && block.collapsed
+    assert!(!document.blocks.iter().any(|block| {
+        matches!(&block.kind, BlockKind::Section(title) if title == "Result" || title.starts_with("Previous Context") || title.starts_with("Original invocation"))
     }));
     let metadata_copy = crate::session::round_document_activity(&session, *r1_round);
     for token in [
@@ -274,7 +276,12 @@ fn private_reference_compact_round_presentation() {
 
     let round16 = body(16);
     assert_eq!(round16.matches("\n## Command ").count(), 2);
-    assert_eq!(round16.matches("\n- Exit 0 · Completed · ").count(), 2);
+    assert_eq!(
+        round16
+            .matches("\n- Outcome · Exit 0 · Completed · ")
+            .count(),
+        2
+    );
     assert!(!round16.contains("Operation "));
 
     let round15 = body(15);
@@ -290,7 +297,7 @@ fn private_reference_compact_round_presentation() {
 
     let round11 = body(11);
     assert!(round11.contains("Yielded · session "));
-    assert!(round11.contains("\n- Exit 0 · Completed · "));
+    assert!(round11.contains("\n- Outcome · Exit 0 · Completed · "));
 
     let round13 = body(13);
     assert!(round13.contains("## Poll · Write stdin"));
@@ -303,14 +310,18 @@ fn private_reference_compact_round_presentation() {
     assert_eq!(round2.matches("- `Option`:").count(), 2);
 
     let round31 = body(31);
-    assert!(round31.contains("\n- Exit 1 · Failed · "));
+    assert!(round31.contains("\n- Outcome · Exit 1 · Failed · "));
     assert!(!round31.contains("Operation "));
 
     let round7 = body(7);
     assert!(round7.starts_with(
         "- Turn 01 · Round 07 · Response unavailable\n- Duration · Unavailable\n- Tokens · "
     ));
-    assert!(round7.contains("Response content unavailable"));
+    assert!(round7.contains("\n## Result · Inferred\n"), "{round7}");
+    assert!(round7.contains("Sleep completed."), "{round7}");
+    assert!(round7.contains("Response content unavailable"), "{round7}");
+    assert!(!round7.contains("Previous Context"), "{round7}");
+    assert!(!round7.contains("Steering"), "{round7}");
 
     let round21 = body(21);
     assert!(round21.contains("\n## Final Answer\n"));
@@ -365,9 +376,10 @@ fn compact_round_presentation_collapses_long_results_and_keeps_evidence_accessib
     assert!(document.blocks.iter().any(|block| {
         matches!(&block.kind, BlockKind::Section(title) if title == "Execution · exec")
     }));
-    assert!(document.blocks.iter().any(|block| {
-        matches!(&block.kind, BlockKind::Section(title) if title == "Result") && block.collapsed
-    }));
+    assert!(!document
+        .blocks
+        .iter()
+        .any(|block| { matches!(&block.kind, BlockKind::Section(title) if title == "Result") }));
     assert!(!document.blocks.iter().any(|block| {
         matches!(&block.kind, BlockKind::Section(title) if title.starts_with("Operation"))
     }));
@@ -381,12 +393,14 @@ fn compact_round_presentation_collapses_long_results_and_keeps_evidence_accessib
     assert!(default.contains("- Tokens · 10 input · 4 cached input · 2 output · partial"));
     assert!(default.contains("echo hello"), "{default}");
     assert!(
-        default.contains("- Exit 0 · Completed · ≈500 ms · Inferred"),
+        default.contains("- Outcome · Exit 0 · Completed · ≈500 ms"),
         "{default}"
     );
     assert!(!default.contains("long-result-row-00"));
     assert!(!default.contains("Native role"));
     assert!(!default.contains("Evidence ·"));
+    assert!(!default.contains("Previous Context"));
+    assert!(!default.contains("Original invocation"));
 
     let mut app = App::from_session(session);
     let wall = app.win.layout.focus();
@@ -401,34 +415,17 @@ fn compact_round_presentation_collapses_long_results_and_keeps_evidence_accessib
     let mut terminal = Terminal::new(TestBackend::new(180, 80)).unwrap();
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("Result · collapsed"), "{screen}");
     assert!(
-        screen.contains("Exit 0 · Completed · ≈500 ms · Inferred"),
+        screen.contains("Outcome · Exit 0 · Completed · ≈500 ms"),
         "{screen}"
     );
+    assert!(!screen.contains("Result · collapsed"), "{screen}");
     assert!(!screen.contains("long-result-row-00"), "{screen}");
 
     let ordinary = app.detail_copy_markdown(detail).unwrap();
     assert_eq!(ordinary, default);
     assert!(!ordinary.contains("long-result-row-00"));
     assert!(!ordinary.contains("Session · "));
-
-    let (_, key) = app
-        .hits
-        .detail_section_buttons
-        .iter()
-        .find(|(pane, _, key)| *pane == detail && key.contains("Result"))
-        .map(|(_, _, key)| (detail, key.clone()))
-        .expect("Result disclosure");
-    app.toggle_detail_section(detail, &key);
-    frame(&mut app, &mut terminal);
-    let expanded_screen = body_text(&app, &terminal, detail);
-    assert!(
-        expanded_screen.contains("long-result-row-00"),
-        "{expanded_screen}"
-    );
-    let expanded = app.detail_copy_markdown(detail).unwrap();
-    assert!(expanded.contains("long-result-row-00"), "{expanded}");
 
     app.detail_view_mut(detail).viewport.metadata = true;
     frame(&mut app, &mut terminal);
@@ -444,11 +441,16 @@ fn compact_round_presentation_collapses_long_results_and_keeps_evidence_accessib
     assert!(metadata_copy.contains("- Activity ID:"), "{metadata_copy}");
     assert!(metadata_copy.contains("## Evidence"), "{metadata_copy}");
 
-    let short_session = compact_result_session("ok");
+    let short_session = compact_result_session("unique-short-result");
     let short_round = short_session.access().rounds().next().unwrap();
     let short = crate::session::round_content_with_expansion(&short_session, short_round, &empty);
-    assert!(short.contains("## Result"), "{short}");
-    assert!(short.contains("ok"), "{short}");
+    assert!(!short.contains("## Result"), "{short}");
+    assert!(!short.contains("unique-short-result"), "{short}");
+    let short_metadata = crate::session::round_document_activity(&short_session, short_round);
+    assert!(
+        short_metadata.contains("unique-short-result"),
+        "{short_metadata}"
+    );
 }
 
 #[test]
@@ -477,7 +479,9 @@ fn private_reference_round_scope_input_attribution_and_context_fallback() {
         }));
     }
 
-    // Round 7 remains a genuine usage-only inference with unavailable content.
+    // Round 7 remains a genuine usage-only inference with unavailable content,
+    // and the sleep result is exposed as its inferred newly consumed input
+    // through the shared resource relationship.
     let round7 = &rounds[6];
     let tokens7 = round7.usage().unwrap();
     assert_eq!(
@@ -487,6 +491,31 @@ fn private_reference_round_scope_input_attribution_and_context_fallback() {
     assert!(!round7.has_outputs());
     assert_eq!(round7.inputs().count(), 0);
     assert_eq!(round7.outputs().count(), 0);
+    assert_eq!(round7.consumed_inputs().count(), 1);
+    let inferred7 = round7.consumed_inputs().next().unwrap();
+    assert_eq!(
+        inferred7.attribution(),
+        crate::session::ConsumptionAttribution::Inferred
+    );
+    assert_eq!(inferred7.evidence(), crate::session::Evidence::Inferred);
+    assert_eq!(inferred7.role(), "function_call_output");
+    assert!(inferred7.recorded_input_index().is_none());
+    let sleep_execution = rounds[5].executions().next().expect("sleep execution");
+    assert_eq!(inferred7.origin_execution_id(), Some(sleep_execution.id()));
+    let consumers = sleep_execution.result_consumers();
+    assert_eq!(consumers.len(), 1, "{consumers:?}");
+    assert_eq!(consumers[0].round_id(), Some(round7.id()));
+    assert_eq!(
+        consumers[0].attribution(),
+        crate::session::ConsumptionAttribution::Inferred
+    );
+    assert_eq!(
+        sleep_execution
+            .consuming_rounds()
+            .map(|round| round.id())
+            .collect::<Vec<_>>(),
+        vec![round7.id()]
+    );
     assert!(round7
         .gaps()
         .iter()
@@ -500,10 +529,14 @@ fn private_reference_round_scope_input_attribution_and_context_fallback() {
     };
     let round7_body = body(7);
     assert!(round7_body.starts_with(
-        "- Turn 01 · Round 07 · Response unavailable\n- Duration · Unavailable\n- Tokens · 30687 input · 30464 cached input · 1 output\n- Response content unavailable\n"
+        "- Turn 01 · Round 07 · Response unavailable\n- Duration · Unavailable\n- Tokens · 30687 input · 30464 cached input · 1 output\n\n## Result · Inferred\n"
     ), "{round7_body}");
+    assert!(round7_body.contains("Sleep completed."), "{round7_body}");
+    assert!(
+        round7_body.ends_with("- Response content unavailable\n"),
+        "{round7_body}"
+    );
     assert!(!round7_body.contains("## Steering"), "{round7_body}");
-    assert!(!round7_body.contains("## Result"), "{round7_body}");
     assert!(!round7_body.contains("## Progress"), "{round7_body}");
 
     // The sleep execution belongs to Round 6, never Round 7 or Round 8.
@@ -522,53 +555,35 @@ fn private_reference_round_scope_input_attribution_and_context_fallback() {
     assert_eq!(round8_sleeps, 0);
     assert!(body(6).contains("## Sleep"), "{}", body(6));
 
-    // Steering belongs to Round 8; the sleep result is retained context, not
-    // a fresh Round 8 input.
+    // Steering belongs to Round 8; the sleep result is retained context there,
+    // not a fresh Round 8 input and not part of the default Round 8 document.
     let turns: Vec<_> = access.turns().collect();
     let steer8 = turns[0].steering().next().expect("first steering");
     assert_eq!(steer8.round_id(), Some(rounds[7].id()));
     let steer39 = turns[3].steering().next().expect("second steering");
     assert_eq!(steer39.round_id(), Some(rounds[38].id()));
     let document8 = crate::session::document::round(&session, &rounds[7]);
-    let previous8 = document8
-        .blocks
-        .iter()
-        .enumerate()
-        .find_map(|(index, block)| match &block.kind {
-            BlockKind::Section(title) if title.starts_with("Previous Context") => {
-                Some((index, block.collapsed, block.section_key.clone()))
-            }
-            _ => None,
-        })
-        .expect("Round 8 retained context");
-    assert!(previous8.1);
-    let sleep_pos = document8
-        .blocks
-        .iter()
-        .position(|block| match &block.kind {
-            BlockKind::Section(text) | BlockKind::Metrics(text) | BlockKind::Text(text) => {
-                text.contains("Sleep completed.")
-            }
-            BlockKind::Field { key, value, .. } => {
-                key.contains("Sleep completed.") || value.contains("Sleep completed.")
-            }
-            BlockKind::Message { parts, .. } => {
-                parts.iter().any(|part| part.contains("Sleep completed."))
-            }
-            BlockKind::Command { script, .. } => script.contains("Sleep completed."),
-            BlockKind::Code { text, .. } => text.contains("Sleep completed."),
-            BlockKind::Diff(text) => text.contains("Sleep completed."),
-        })
-        .expect("sleep result retained in Round 8");
-    assert!(sleep_pos > previous8.0);
+    assert!(!document8.blocks.iter().any(|block| {
+        matches!(&block.kind, BlockKind::Section(title) if title.starts_with("Previous Context"))
+    }));
+    let round8_inputs: Vec<_> = rounds[7].consumed_inputs().collect();
+    assert_eq!(round8_inputs.len(), 1);
+    assert_eq!(round8_inputs[0].role(), "user");
+    assert_eq!(
+        round8_inputs[0].attribution(),
+        crate::session::ConsumptionAttribution::Recorded
+    );
     let round8_body = body(8);
+    let after_header = round8_body.split_once("\n\n").unwrap().1;
+    assert!(after_header.starts_with("## Steering\n"), "{round8_body}");
     assert!(!round8_body.contains("Sleep completed."), "{round8_body}");
     assert!(!round8_body.contains("## Result"), "{round8_body}");
-    assert!(round8_body.contains("## Steering"), "{round8_body}");
-    let mut expansion = std::collections::BTreeMap::new();
-    expansion.insert(previous8.2, true);
-    let expanded8 = crate::session::round_content_with_expansion(&session, rounds[7], &expansion);
-    assert!(expanded8.contains("Sleep completed."), "{expanded8}");
+    assert!(!round8_body.contains("Previous Context"), "{round8_body}");
+    let context8 = access
+        .markdown_context_round_content(rounds[7].id())
+        .unwrap();
+    assert!(context8.contains("Sleep completed."), "{context8}");
+    assert!(context8.contains("steer"), "{context8}");
 
     // The equivalent steering boundary at Rounds 38/39 remains correct.
     let body38 = body(38);
@@ -588,11 +603,121 @@ fn private_reference_round_scope_input_attribution_and_context_fallback() {
     assert!(body(45).contains("## Final Answer"), "{}", body(45));
     let context7 = access.markdown_context_round_content(round7.id()).unwrap();
     assert!(!context7.contains("(none)"), "{context7}");
-    assert_eq!(context7, round7_body);
+    assert!(context7.contains("Round 07"), "{context7}");
+    assert!(
+        context7.contains("Tokens · 30687 input · 30464 cached input · 1 output"),
+        "{context7}"
+    );
+    assert!(
+        context7.contains("Response content unavailable"),
+        "{context7}"
+    );
+    assert!(!context7.contains("Result · Inferred"), "{context7}");
+
+    let summary = access.usage_summary();
+    assert_eq!(summary.rounds_total, 45);
+    assert_eq!(summary.rounds_with_usage, 45);
+    assert!(!summary.partial);
 
     // One brick per round, with no separate steering brick.
     let round_ids: Vec<String> = rounds.iter().map(|round| round.id().to_owned()).collect();
     let app = App::from_session(session);
     assert_eq!(app.wall_ids().len(), 45);
     assert_eq!(app.wall_ids(), round_ids.as_slice());
+}
+
+#[test]
+fn round_copy_and_metadata_follow_inference_boundaries() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"run the command"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"custom_tool_call","response_id":"r1","call_id":"call-a","name":"exec","input":"text(await tools.exec_command({cmd:\"echo hello\"}));"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"custom_tool_call_output","call_id":"call-a","output":"UNIQUE-RESULT-VALUE"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r2","content":"finished"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r2","usage":{"input_tokens":20,"output_tokens":3}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let session = reader.finish();
+    let rounds: Vec<_> = session.access().rounds().collect();
+    assert_eq!(rounds.len(), 2);
+    let empty = std::collections::BTreeMap::new();
+    let copy1 = crate::session::round_content_with_expansion(&session, rounds[0], &empty);
+    let copy2 = crate::session::round_content_with_expansion(&session, rounds[1], &empty);
+    assert!(!copy1.contains("UNIQUE-RESULT-VALUE"), "{copy1}");
+    assert!(!copy1.contains("## Result"), "{copy1}");
+    assert!(!copy1.contains("Previous Context"), "{copy1}");
+    assert!(!copy1.contains("Original invocation"), "{copy1}");
+    assert_eq!(copy2.matches("UNIQUE-RESULT-VALUE").count(), 1, "{copy2}");
+    let result_pos = copy2.find("## Result").unwrap();
+    let final_pos = copy2.find("## Final Answer").unwrap();
+    assert!(result_pos < final_pos, "{copy2}");
+    assert!(!copy2.contains("run the command"), "{copy2}");
+    assert!(!copy2.contains("echo hello"), "{copy2}");
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(metadata.contains("Original invocation · raw"), "{metadata}");
+    assert!(metadata.contains("UNIQUE-RESULT-VALUE"), "{metadata}");
+    assert!(metadata.contains("echo hello"), "{metadata}");
+
+    let mut app = App::from_session(session);
+    let wall = app.win.layout.focus();
+    let detail = app
+        .win
+        .layout
+        .split(wall, crate::bsp::Dir::Horizontal, 0.6)
+        .unwrap();
+    app.set_kind_in(detail, pane::Kind::Detail);
+    let view = app.view_id(wall, None).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(180, 70)).unwrap();
+    app.win.views.get_mut(view).sel = Some(0);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.detail_copy_markdown(detail).unwrap(), copy1);
+    app.win.views.get_mut(view).sel = Some(1);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.detail_copy_markdown(detail).unwrap(), copy2);
+    app.detail_view_mut(detail).viewport.metadata = true;
+    frame(&mut app, &mut terminal);
+    let metadata_copy = app.detail_copy_markdown(detail).unwrap();
+    assert!(metadata_copy.contains("- Activity ID:"), "{metadata_copy}");
+    assert!(
+        metadata_copy.contains("UNIQUE-RESULT-VALUE"),
+        "{metadata_copy}"
+    );
+}
+
+#[test]
+fn unavailable_response_round_copy_keeps_identity_usage_and_unavailable_state() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"question"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"answer"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r2","usage":{"input_tokens":9,"cached_input_tokens":3,"output_tokens":1}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let session = reader.finish();
+    let rounds: Vec<_> = session.access().rounds().collect();
+    assert_eq!(rounds.len(), 2);
+    let empty = std::collections::BTreeMap::new();
+    let body = crate::session::round_content_with_expansion(&session, rounds[1], &empty);
+    assert!(
+        body.starts_with("- Turn 01 · Round 02 · Response unavailable"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Tokens · 9 input · 3 cached input · 1 output"),
+        "{body}"
+    );
+    assert!(body.ends_with("- Response content unavailable\n"), "{body}");
+    assert!(!body.contains("Previous Context"), "{body}");
+    assert!(!body.contains("## Result"), "{body}");
+    assert_eq!(rounds[1].consumed_inputs().count(), 0);
 }

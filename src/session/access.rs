@@ -5,7 +5,9 @@
 //! occurrences remain distinct resources with their own stable identity.
 
 use super::semantic::{self, Content, SemanticActivity, Status, Timing, Tokens};
-use super::{Activity, Evidence, Kind, Link, Observation, Occurrence, Round, Session};
+use super::{
+    Activity, ConsumptionAttribution, Evidence, Kind, Link, Observation, Occurrence, Round, Session,
+};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -307,6 +309,56 @@ impl<'a> RoundResource<'a> {
                 occurrence,
             })
     }
+    /// Inputs newly consumed by this inference, in recorded semantic order.
+    ///
+    /// Recorded inputs follow the round's sampled/request input list; an
+    /// inferred consumption (for a usage-only inference without a sampled
+    /// input list) is exposed through the shared resource relationship rather
+    /// than fabricated into the recorded input list.
+    pub fn consumed_inputs(&self) -> impl Iterator<Item = ConsumedInput<'a>> + 'a {
+        let session = self.session;
+        let model = self.model;
+        let number = self.number;
+        let projection = session.semantic_projection();
+        let round_index = projection
+            .round_by_activity
+            .get(self.model_index)
+            .copied()
+            .flatten()
+            .expect("round resource has a round projection");
+        let rows: Vec<ConsumedInput<'a>> = projection.rounds[round_index]
+            .consumed_inputs
+            .iter()
+            .filter_map(|entry| {
+                let (occurrence, input_index, origin) = match entry.source {
+                    super::projection::ConsumedInputSource::RoundInput { input_index } => (
+                        self.round.inputs.get(input_index)?,
+                        Some(input_index),
+                        entry
+                            .origin_execution_activity_index
+                            .and_then(|index| session.activities.get(index)),
+                    ),
+                    super::projection::ConsumedInputSource::ExecutionResult {
+                        execution_activity_index,
+                        detail_index,
+                    } => {
+                        let activity = session.activities.get(execution_activity_index)?;
+                        (activity.details.get(detail_index)?, None, Some(activity))
+                    }
+                };
+                Some(ConsumedInput {
+                    session,
+                    model,
+                    round_number: number,
+                    occurrence,
+                    attribution: entry.attribution,
+                    input_index,
+                    origin_execution: origin,
+                })
+            })
+            .collect();
+        rows.into_iter()
+    }
     pub fn occurrence(
         &self,
         direction: ContextDirection,
@@ -453,6 +505,83 @@ impl<'a> ContextOccurrence<'a> {
         super::MarkdownSerializer::new(self.session)
             .context_occurrence_content(self.round_id(), self.direction, self.index)
             .expect("occurrence belongs to this session")
+    }
+}
+
+/// One newly consumed input of a model inference through the shared resource
+/// relationship. Recorded inputs come from the round's recorded/sampled input
+/// list; inferred consumption comes from recorded execution ownership and
+/// accounting evidence for a usage-only inference.
+#[derive(Clone, Copy)]
+pub struct ConsumedInput<'a> {
+    session: &'a Session,
+    model: &'a Activity,
+    round_number: usize,
+    occurrence: &'a Occurrence,
+    attribution: ConsumptionAttribution,
+    input_index: Option<usize>,
+    origin_execution: Option<&'a Activity>,
+}
+
+impl<'a> ConsumedInput<'a> {
+    pub fn occurrence(&self) -> &'a Occurrence {
+        self.occurrence
+    }
+    pub fn line(&self) -> usize {
+        self.occurrence.line
+    }
+    pub fn role(&self) -> &'a str {
+        &self.occurrence.role
+    }
+    pub fn content_id(&self) -> Option<&'a str> {
+        self.occurrence.content_id.as_deref()
+    }
+    pub fn evidence(&self) -> Evidence {
+        if self.attribution == ConsumptionAttribution::Inferred {
+            Evidence::Inferred
+        } else {
+            self.occurrence.evidence
+        }
+    }
+    pub fn phase(&self) -> Option<&'a str> {
+        self.occurrence.phase.as_deref()
+    }
+    pub fn status(&self) -> Option<&'a str> {
+        self.occurrence.status.as_deref()
+    }
+    pub fn reference(&self) -> Option<&'a str> {
+        self.occurrence.reference.as_deref()
+    }
+    pub fn content(&self) -> Option<&'a Value> {
+        self.occurrence
+            .content_id
+            .as_deref()
+            .and_then(|id| self.session.content.get(id))
+    }
+    pub fn round_number(&self) -> usize {
+        self.round_number
+    }
+    pub fn attribution(&self) -> ConsumptionAttribution {
+        self.attribution
+    }
+    pub fn is_inferred(&self) -> bool {
+        self.attribution == ConsumptionAttribution::Inferred
+    }
+    /// Position in the round's recorded/sampled input list, when present.
+    pub fn recorded_input_index(&self) -> Option<usize> {
+        self.input_index
+    }
+    /// The originating execution that produced this tool result, when known.
+    pub fn origin_execution(&self) -> Option<ActivityResource<'a>> {
+        self.origin_execution
+            .map(|activity| ActivityResource::from_ref(self.session, activity))
+    }
+    pub fn origin_execution_id(&self) -> Option<&'a str> {
+        self.origin_execution.map(|activity| activity.id.as_str())
+    }
+    /// Typed semantic content projected for this consumed input alone.
+    pub fn semantic(&self) -> SemanticActivity<'a> {
+        self.session.semantic_input(self.model, self.occurrence)
     }
 }
 
