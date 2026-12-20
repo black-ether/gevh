@@ -376,7 +376,6 @@ impl App {
             .map(|i| self.slot_id(view.id(), i))
             .or_else(|| {
                 if view.mode == WallMode::Round
-                    && self.slots(view) == 0
                     && record.snapshot().is_some_and(|snapshot| {
                         !crate::session::document::supplementary_activities(snapshot).is_empty()
                     })

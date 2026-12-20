@@ -152,8 +152,8 @@ impl<'a> MarkdownSerializer<'a> {
             write_occurrence_content(&mut out, &self.access, occurrence, 2);
         }
         if out.is_empty() {
-            push_line(&mut out, "(none)");
-            out.push('\n');
+            let document = document::round_header(&round);
+            write_document(&mut out, &document, 2, false);
         }
         Some(out)
     }

@@ -15,7 +15,7 @@ use super::semantic::{
     self, is_config_text, is_injected_text, message_category, message_text, Category, Command,
     Content, Data, Generic, Message, Model, Operation, Part, Role, SemanticActivity, Tool,
 };
-use super::{Evidence, Kind, Occurrence, Session};
+use super::{Evidence, Kind, Link, Occurrence, Session};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -1209,7 +1209,80 @@ fn retained_from_earlier_round(session: &Session, model_id: &str, occurrence: &O
             return true;
         }
     }
-    false
+    tool_result_retained_across_intervening_round(session, model_id, occurrence)
+}
+
+/// A tool result linked to an earlier round's execution can be missing from the
+/// recorded sampled inputs when an intervening usage-only round has no output
+/// carrying a sampled cutoff. Keep it in retained context when that
+/// intervening round's recorded accounting follows the result, rather than
+/// presenting it as a fresh input of a later round. This uses the recorded
+/// tool-to-round relationship and accounting evidence, not line adjacency
+/// alone; any ambiguous producer or unsampled boundary stays fresh.
+fn tool_result_retained_across_intervening_round(
+    session: &Session,
+    model_id: &str,
+    occurrence: &Occurrence,
+) -> bool {
+    if !occurrence.role.ends_with("_output") {
+        return false;
+    }
+    let mut matches = 0usize;
+    let mut producers = BTreeSet::new();
+    for activity in &session.activities {
+        if activity.kind != Kind::Tool
+            || !activity
+                .details
+                .iter()
+                .any(|detail| same_input_membership(detail, occurrence))
+        {
+            continue;
+        }
+        matches += 1;
+        for link in &activity.links {
+            if let Link::Parent { parent, .. } = link {
+                if session.resolve(parent).is_some_and(|round| {
+                    round.round.is_some()
+                        && !super::group::turn_conflict(
+                            activity.turn.as_deref(),
+                            round.turn.as_deref(),
+                        )
+                }) {
+                    producers.insert(parent.as_str());
+                }
+            }
+        }
+    }
+    if matches != 1 || producers.len() != 1 {
+        return false;
+    }
+    let producer = *producers.iter().next().expect("one producer");
+    let rounds: Vec<&super::Activity> = session
+        .activities
+        .iter()
+        .filter(|activity| activity.round.is_some())
+        .collect();
+    let Some(producer_index) = rounds.iter().position(|activity| activity.id == producer) else {
+        return false;
+    };
+    let Some(current_index) = rounds.iter().position(|activity| activity.id == model_id) else {
+        return false;
+    };
+    if producer_index + 1 >= current_index {
+        return false;
+    }
+    rounds[producer_index + 1..current_index]
+        .iter()
+        .any(|intervening| {
+            let Some(round) = &intervening.round else {
+                return false;
+            };
+            round.inputs.is_empty()
+                && round.outputs.is_empty()
+                && intervening.records.iter().any(|record| {
+                    record.event == "token_usage_record" && record.line > occurrence.line
+                })
+        })
 }
 
 fn unavailable_category(role: &str) -> Category {
@@ -3114,6 +3187,7 @@ fn render_retained_input_occurrence(
     document: &mut Document,
     session: &Session,
     occurrence: &ContextOccurrence<'_>,
+    steering_keys: &BTreeSet<(usize, String, String)>,
 ) {
     if occurrence.content_id().is_none() {
         let category = unavailable_category(occurrence.role());
@@ -3126,7 +3200,11 @@ fn render_retained_input_occurrence(
     let view = occurrence.semantic();
     if let Content::Message(message) = &view.content {
         let raw_role = occurrence.role();
-        let (title, _) = compact_input_heading(session, message, raw_role);
+        let (mut title, category) = compact_input_heading(session, message, raw_role);
+        let key = occurrence_key(occurrence.occurrence());
+        if category == Category::UserInput && steering_keys.contains(&key) {
+            title = "Steering".into();
+        }
         push_flat_message_compact(document, message, &title);
     } else {
         let category = presentation_category(session, &view);
@@ -3632,68 +3710,7 @@ pub(crate) fn supplementary(session: &Session) -> Document {
     document
 }
 
-fn render_supplementary(document: &mut Document, session: &Session) {
-    let rows = supplementary_activities(session);
-    if rows.is_empty() {
-        return;
-    }
-    document.push_section(
-        &format!(
-            "Supplementary evidence · {} activities outside rounds",
-            rows.len()
-        ),
-        false,
-        None,
-    );
-    for (category, activity) in rows {
-        let view = activity.semantic();
-        let label = presentation_label(session, &view);
-        let line = activity
-            .details()
-            .iter()
-            .map(|occurrence| occurrence.line)
-            .min()
-            .or_else(|| activity.records().first().map(|record| record.line))
-            .unwrap_or(0);
-        let evidence = activity
-            .details()
-            .iter()
-            .map(|occurrence| occurrence.evidence)
-            .next()
-            .unwrap_or(Evidence::Unavailable);
-        if session.access().execution(activity.id()).is_some() {
-            render_supplementary_activity(document, session, category, &activity, false);
-            continue;
-        }
-        document.push_section(
-            &format!("Supplementary · {category} · {} · {label}", activity.id()),
-            true,
-            None,
-        );
-        let duration = activity
-            .duration()
-            .map(|(duration, source)| format!("{} · {}", elapsed(duration), duration_label(source)))
-            .unwrap_or_else(|| "Unavailable".into());
-        document.metrics(
-            format!(
-                "Activity {} · {label} · {:?} · status {:?} · Duration · {duration} · line {line} · Evidence {:?}",
-                activity.id(),
-                activity.kind(),
-                activity.status(),
-                evidence
-            ),
-            None,
-        );
-        render_supplementary_activity(document, session, category, &activity, true);
-    }
-}
-
-/// Compose one Round Detail document from the shared hierarchy and execution
-/// resources. Round-owned standalone activities and executions stay in
-/// chronological child order; final answers are rendered once per evidence.
-pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
-    let policy = DisplayPolicy::for_session(session);
-    let mut document = Document::new();
+fn push_round_header(document: &mut Document, round: &RoundResource<'_>) {
     let model_view = round.model().semantic();
     let status = compact_response_status(round, &model_view);
     let status = status.map_or_else(String::new, |status| format!(" · {status}"));
@@ -3714,6 +3731,22 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
     if !round.has_outputs() {
         document.metrics("Response content unavailable".into(), None);
     }
+}
+
+/// Compact header used when a valid round has no context occurrences to list.
+pub(crate) fn round_header(round: &RoundResource<'_>) -> Document {
+    let mut document = Document::new();
+    push_round_header(&mut document, round);
+    document
+}
+
+/// Compose one Round Detail document from the shared hierarchy and execution
+/// resources. Round-owned standalone activities and executions stay in
+/// chronological child order; final answers are rendered once per evidence.
+pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
+    let policy = DisplayPolicy::for_session(session);
+    let mut document = Document::new();
+    push_round_header(&mut document, round);
 
     let final_answers: Vec<FinalAnswer<'_>> = round.final_answers().collect();
     let final_keys: BTreeSet<_> = final_answers
@@ -3829,10 +3862,9 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
             None,
         );
         for occurrence in retained_inputs {
-            render_retained_input_occurrence(&mut document, session, &occurrence);
+            render_retained_input_occurrence(&mut document, session, &occurrence, &steering_keys);
         }
     }
-    render_supplementary(&mut document, session);
     document.assign_section_keys();
     document
 }

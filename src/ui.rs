@@ -4419,7 +4419,7 @@ mod tests {
                 screen.contains("first") && screen.contains("second"),
                 "{screen}"
             );
-            assert!(screen.contains("Supplementary"), "{screen}");
+            assert!(!screen.contains("Supplementary"), "{screen}");
             assert!(!screen.contains("Wall time 1.5 seconds"), "{screen}");
             assert!(!screen.contains("exit_code"), "{screen}");
             app.detail_view_mut(0).viewport.metadata = true;
@@ -4493,12 +4493,16 @@ mod tests {
             "Round 01 · Model inference",
             "cat ui.rs",
             "example output",
-            "+changed",
-            "Supplementary",
             "▸ Metadata",
         ] {
             assert!(initial.contains(token), "{initial}");
         }
+        for excluded in ["+changed", "Supplementary"] {
+            assert!(!initial.contains(excluded), "{initial}");
+        }
+        let supplementary =
+            crate::session::supplementary_document(app.snapshot().expect("session snapshot"));
+        assert!(supplementary.contains("+changed"), "{supplementary}");
         assert!(!initial.contains("Raw record"));
         assert!(!initial.contains("Working directory"));
         let link = &app.hits.file_links[0];

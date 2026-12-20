@@ -1080,3 +1080,162 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn round_scope_and_steering_stay_correct_across_forward_backward_playback_and_reveal_gating() {
+    use serde_json::json;
+    let stamp = |ms: u64| format!("2026-01-01T00:00:{:02}.{:03}Z", ms / 1000, ms % 1000);
+    let rows = [
+        json!({"timestamp":stamp(0),"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"timestamp":stamp(0),"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"start"}}),
+        json!({"timestamp":stamp(100),"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"commentary","response_id":"r1","content":"working"}}),
+        json!({"timestamp":stamp(200),"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":1},"payload":{"type":"function_call","response_id":"r1","call_id":"call-sleep","name":"sleep","arguments":"{\"duration_ms\":20000}"}}),
+        json!({"timestamp":stamp(300),"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}),
+        json!({"timestamp":stamp(400),"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"function_call_output","call_id":"call-sleep","output":"Wall time: 20.000 seconds\nSleep completed."}}),
+        json!({"timestamp":stamp(500),"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r2","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+        json!({"timestamp":stamp(600),"type":"response_item","metadata":{"history_sequence":5},"payload":{"type":"message","role":"user","content":"steer during partial playback"}}),
+        json!({"timestamp":stamp(1200),"type":"response_item","metadata":{"history_sequence":6,"sampled_through_sequence":5},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r3","content":"PARTIAL-REVEAL-ANSWER-1234567890"}}),
+        json!({"timestamp":stamp(1300),"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r3","usage":{"input_tokens":120,"output_tokens":10,"total_tokens":130}}}),
+        json!({"timestamp":stamp(3000),"type":"world_state"}),
+    ];
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&row.to_string());
+        text.push('\n');
+    }
+    let dir = crate::temp::TestDir::new("round-playback-scope");
+    let path = dir.join("rollout-round-scope.jsonl");
+    std::fs::write(&path, &text).unwrap();
+
+    let mut app = App::load_recording("codex", &path).unwrap();
+    app.open_prompt_workspace();
+    app.win.reveal_rate = 20;
+    let wall = app.win.layout.focus();
+    let view = app.view_id(wall, None).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(160, 60)).unwrap();
+    let mut frame = |app: &mut App| {
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal.backend().to_string()
+    };
+    let empty = std::collections::BTreeMap::new();
+
+    // Partial playback: steering is recorded but not yet sampled by a round.
+    app.seek(Duration::from_millis(600));
+    assert_eq!(app.wall_ids().len(), 2);
+    let steering_id = {
+        let snapshot = app.snapshot().unwrap();
+        assert_eq!(snapshot.access().rounds().count(), 2);
+        let steering = snapshot
+            .execution()
+            .find(|activity| {
+                activity.kind == Kind::User
+                    && snapshot
+                        .semantic_activity(&activity.id)
+                        .is_some_and(|view| {
+                            matches!(&view.content, crate::session::semantic::Content::Message(message)
+                                if message.body.parts.as_ref().is_some_and(|parts| parts.iter().any(|part| part.contains("steer during partial playback"))))
+                        })
+            })
+            .expect("recorded steering activity");
+        assert!(snapshot
+            .access()
+            .activity(&steering.id)
+            .unwrap()
+            .owner_round_id()
+            .is_none());
+        let supplement = crate::session::supplementary_document(snapshot);
+        assert!(
+            supplement.contains("steer during partial playback"),
+            "{supplement}"
+        );
+        assert_eq!(
+            supplement.matches("steer during partial playback").count(),
+            1
+        );
+        for round in snapshot.access().rounds() {
+            let copy = crate::session::round_content_with_expansion(snapshot, round, &empty);
+            assert!(!copy.contains("steer during partial playback"), "{copy}");
+            assert!(!copy.contains("Supplementary"), "{copy}");
+        }
+        steering.id.clone()
+    };
+
+    // Forward seek: the consuming round now owns steering.
+    app.seek(Duration::from_millis(1350));
+    assert_eq!(app.wall_ids().len(), 3);
+    app.win.views.get_mut(view).sel = Some(2);
+    {
+        let snapshot = app.snapshot().unwrap();
+        assert_eq!(snapshot.access().rounds().count(), 3);
+        let consuming = snapshot.access().rounds().nth(2).unwrap();
+        assert_eq!(
+            snapshot
+                .access()
+                .activity(&steering_id)
+                .unwrap()
+                .owner_round_id(),
+            Some(consuming.id())
+        );
+        assert!(crate::session::document::supplementary_activities(snapshot).is_empty());
+        let consuming_copy =
+            crate::session::round_content_with_expansion(snapshot, consuming, &empty);
+        assert!(consuming_copy.contains("## Steering"), "{consuming_copy}");
+        assert!(
+            consuming_copy.contains("steer during partial playback"),
+            "{consuming_copy}"
+        );
+        for round in snapshot.access().rounds().take(2) {
+            let copy = crate::session::round_content_with_expansion(snapshot, round, &empty);
+            assert!(!copy.contains("steer during partial playback"), "{copy}");
+            assert!(!copy.contains("Supplementary"), "{copy}");
+        }
+    }
+
+    // Backward seek rebuilds the earlier prefix without future steering/answer.
+    app.seek(Duration::from_millis(600));
+    assert_eq!(app.wall_ids().len(), 2);
+    app.win.views.get_mut(view).sel = Some(0);
+    let screen = frame(&mut app);
+    assert!(
+        !screen.contains("PARTIAL-REVEAL-ANSWER-1234567890"),
+        "{screen}"
+    );
+    let snapshot = app.snapshot().unwrap();
+    assert_eq!(snapshot.access().rounds().count(), 2);
+    assert!(snapshot
+        .access()
+        .activity(&steering_id)
+        .unwrap()
+        .owner_round_id()
+        .is_none());
+    let supplement = crate::session::supplementary_document(snapshot);
+    assert_eq!(
+        supplement.matches("steer during partial playback").count(),
+        1
+    );
+    for round in snapshot.access().rounds() {
+        let copy = crate::session::round_content_with_expansion(snapshot, round, &empty);
+        assert!(!copy.contains("steer during partial playback"), "{copy}");
+    }
+
+    // Live playback from that prefix reveals the consuming round and gates the
+    // final answer progressively before showing it fully.
+    let now = Instant::now();
+    app.control_at(Toggle, now);
+    app.advance_playback(now + Duration::from_millis(650));
+    assert_eq!(app.wall_ids().len(), 3);
+    app.win.views.get_mut(view).sel = Some(2);
+    let partial = frame(&mut app);
+    assert!(partial.contains("Round 03"), "{partial}");
+    assert!(partial.contains("PA"), "{partial}");
+    assert!(
+        !partial.contains("PARTIAL-REVEAL-ANSWER-1234567890"),
+        "{partial}"
+    );
+    app.advance_playback(now + Duration::from_millis(2400));
+    let complete = frame(&mut app);
+    assert!(
+        complete.contains("PARTIAL-REVEAL-ANSWER-1234567890"),
+        "{complete}"
+    );
+}

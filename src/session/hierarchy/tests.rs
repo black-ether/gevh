@@ -59,6 +59,23 @@ fn usage(response: &str, input: u64, output: u64) -> Value {
     })
 }
 
+fn sleep_wakeup_rows() -> Vec<Value> {
+    vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "start"),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"commentary","response_id":"r1","content":"working"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":1},"payload":{"type":"function_call","response_id":"r1","call_id":"call-sleep","name":"sleep","arguments":"{\"duration_ms\":20000}"}}),
+        usage("r1", 100, 20),
+        json!({"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"function_call_output","call_id":"call-sleep","output":"Wall time: 20.000 seconds\nSleep completed."}}),
+        usage("r2", 1, 1),
+        user(5, "steer next"),
+        assistant(6, 5, "r3", "answer after steering"),
+        usage("r3", 120, 10),
+        assistant(7, 6, "r4", "answer after retained steering"),
+        usage("r4", 130, 12),
+    ]
+}
+
 fn content_text(message: &TurnMessage<'_>) -> String {
     message
         .content()
@@ -921,6 +938,303 @@ fn consumed_tool_results_missing_responses_and_ambiguous_ownership() {
             .count(),
         0
     );
+}
+
+#[test]
+fn round_documents_exclude_supplementary_evidence_and_keep_it_in_one_collection() {
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "hello"),
+        assistant(2, 1, "r1", "answer one"),
+        usage("r1", 10, 2),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"FileChange","status":"completed","id":"file-turn","changes":{"src/turn.rs":{"type":"update","unified_diff":"+turn"}},"stdout":"turn-owned-file"}}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","status":"completed","id":"file-orphan","changes":{"src/orphan.rs":{"type":"update","unified_diff":"+orphan"}},"stdout":"orphan-file"}}}),
+    ];
+    let mut session = codex_rows(&rows);
+    let round_id = session
+        .activities
+        .iter()
+        .find(|activity| activity.round.is_some())
+        .unwrap()
+        .id
+        .clone();
+    let line = session.raw_records.keys().max().copied().unwrap_or(0) + 1;
+    let detail = session.item(
+        line,
+        "file change",
+        json!({
+            "changes": {"src/ambiguous.rs": {"type": "update", "unified_diff": "+ambiguous"}},
+            "stdout": "ambiguous-file"
+        }),
+    );
+    session.activities.push(Activity {
+        id: "ambiguous-file".into(),
+        turn: Some("other-turn".into()),
+        kind: Kind::FileChange,
+        records: vec![Observation {
+            line,
+            ordinal: None,
+            event: "item_completed".into(),
+            observed_at: None,
+            duration_ms: None,
+            native: Default::default(),
+        }],
+        message_completion: None,
+        links: vec![Link::Parent {
+            parent: round_id,
+            evidence: Evidence::Recorded,
+        }],
+        details: vec![detail],
+        gaps: vec![],
+        round: None,
+    });
+
+    let access = session.access();
+    assert_eq!(access.rounds().count(), 1);
+    assert_eq!(access.unassociated_activities().count(), 1);
+    assert_eq!(access.ambiguous_activities().count(), 1);
+    let turn = access.turn("t1").unwrap();
+    assert_eq!(
+        turn.standalone_activities()
+            .filter(|activity| activity.kind() == &Kind::FileChange)
+            .count(),
+        1
+    );
+    let categories: Vec<&str> = crate::session::document::supplementary_activities(&session)
+        .into_iter()
+        .map(|(category, _)| category)
+        .collect();
+    assert_eq!(
+        categories,
+        ["Turn-owned standalone", "Unassociated", "Ambiguous"]
+    );
+
+    let round = access.rounds().next().unwrap();
+    let empty = std::collections::BTreeMap::new();
+    let compact = crate::session::round_content_with_expansion(&session, round, &empty);
+    let full = crate::session::round_document_activity(&session, round);
+    let document = crate::session::document::round(&session, &round);
+    for text in [&compact, &full] {
+        assert!(text.contains("answer one"), "{text}");
+        for excluded in [
+            "src/turn.rs",
+            "turn-owned-file",
+            "src/orphan.rs",
+            "orphan-file",
+            "src/ambiguous.rs",
+            "ambiguous-file",
+            "Supplementary",
+        ] {
+            assert!(
+                !text.contains(excluded),
+                "round copy leaked {excluded:?}\n{text}"
+            );
+        }
+    }
+    assert!(!document.blocks.iter().any(|block| {
+        matches!(&block.kind, crate::session::document::BlockKind::Section(title) if title.starts_with("Supplementary"))
+    }));
+
+    let supplementary = crate::session::supplementary_document(&session);
+    for expected in [
+        "src/turn.rs",
+        "src/orphan.rs",
+        "src/ambiguous.rs",
+        "Turn-owned standalone",
+        "Unassociated",
+        "Ambiguous",
+    ] {
+        assert!(
+            supplementary.contains(expected),
+            "supplementary missing {expected:?}\n{supplementary}"
+        );
+    }
+    assert_eq!(supplementary.matches("src/turn.rs").count(), 1);
+    assert_eq!(supplementary.matches("src/orphan.rs").count(), 1);
+    assert_eq!(supplementary.matches("src/ambiguous.rs").count(), 1);
+
+    // Chronological export remains complete and unaffected by round scope.
+    let export = access.markdown_execution();
+    for expected in ["src/turn.rs", "src/orphan.rs", "src/ambiguous.rs"] {
+        assert!(export.contains(expected), "{export}");
+    }
+}
+
+#[test]
+fn sleep_result_is_retained_context_not_a_fresh_input_and_steering_keeps_its_label() {
+    let session = codex_rows(&sleep_wakeup_rows());
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 4);
+    // Resource classification is preserved: the result is a recorded input of
+    // the consuming round, and the usage-only round stays input/output empty.
+    assert!(rounds[2]
+        .inputs()
+        .any(|input| input.role() == "function_call_output"));
+    assert_eq!(rounds[1].inputs().count(), 0);
+    assert_eq!(rounds[1].outputs().count(), 0);
+    assert_eq!(rounds[1].usage().unwrap().input, Some(1));
+    assert_eq!(rounds[0].executions().count(), 1);
+    assert_eq!(rounds[2].executions().count(), 0);
+
+    let empty = std::collections::BTreeMap::new();
+    let round3 = rounds[2];
+    let doc3 = crate::session::document::round(&session, &round3);
+    let prev3 = doc3
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(index, block)| match &block.kind {
+            crate::session::document::BlockKind::Section(title)
+                if title.starts_with("Previous Context") =>
+            {
+                Some((
+                    index,
+                    title.clone(),
+                    block.collapsed,
+                    block.section_key.clone(),
+                ))
+            }
+            _ => None,
+        })
+        .expect("round 3 retained context");
+    assert!(prev3.1.contains("4 retained inputs"), "{}", prev3.1);
+    assert!(prev3.2, "Previous Context must default collapsed");
+    let sleep_pos = doc3
+        .blocks
+        .iter()
+        .position(|block| match &block.kind {
+            crate::session::document::BlockKind::Section(text)
+            | crate::session::document::BlockKind::Metrics(text)
+            | crate::session::document::BlockKind::Text(text) => text.contains("Sleep completed."),
+            crate::session::document::BlockKind::Field { key, value, .. } => {
+                key.contains("Sleep completed.") || value.contains("Sleep completed.")
+            }
+            crate::session::document::BlockKind::Message { parts, .. } => {
+                parts.iter().any(|part| part.contains("Sleep completed."))
+            }
+            crate::session::document::BlockKind::Command { script, .. } => {
+                script.contains("Sleep completed.")
+            }
+            crate::session::document::BlockKind::Code { text, .. } => {
+                text.contains("Sleep completed.")
+            }
+            crate::session::document::BlockKind::Diff(text) => text.contains("Sleep completed."),
+        })
+        .expect("sleep result appears in retained context");
+    assert!(
+        sleep_pos > prev3.0,
+        "sleep result rendered as a fresh input"
+    );
+
+    let compact3 = crate::session::round_content_with_expansion(&session, round3, &empty);
+    assert!(compact3.contains("## Steering"), "{compact3}");
+    assert!(compact3.contains("steer next"), "{compact3}");
+    assert!(!compact3.contains("Sleep completed."), "{compact3}");
+    assert!(!compact3.contains("## Result"), "{compact3}");
+    assert!(!compact3.contains("Wall time: 20.000"), "{compact3}");
+    let mut expansion = std::collections::BTreeMap::new();
+    expansion.insert(prev3.3, true);
+    let expanded3 = crate::session::round_content_with_expansion(&session, round3, &expansion);
+    assert!(expanded3.contains("Previous Context"), "{expanded3}");
+    assert!(expanded3.contains("Sleep completed."), "{expanded3}");
+    assert!(expanded3.contains("## Steering"), "{expanded3}");
+
+    // Once a steering message is sampled by its consuming round, a later
+    // round retains it with the Steering classification instead of User.
+    let round4 = rounds[3];
+    let doc4 = crate::session::document::round(&session, &round4);
+    let prev4 = doc4
+        .blocks
+        .iter()
+        .find_map(|block| match &block.kind {
+            crate::session::document::BlockKind::Section(title)
+                if title.starts_with("Previous Context") =>
+            {
+                Some((block.collapsed, block.section_key.clone()))
+            }
+            _ => None,
+        })
+        .expect("round 4 retained context");
+    assert!(prev4.0);
+    let compact4 = crate::session::round_content_with_expansion(&session, round4, &empty);
+    assert!(!compact4.contains("steer next"), "{compact4}");
+    expansion.clear();
+    expansion.insert(prev4.1, true);
+    let expanded4 = crate::session::round_content_with_expansion(&session, round4, &expansion);
+    assert!(expanded4.contains("- Steering"), "{expanded4}");
+    assert!(expanded4.contains("steer next"), "{expanded4}");
+
+    // Retained inputs stay available in the Context projection.
+    assert_eq!(round4.inputs().count(), 6);
+    assert!(round4
+        .inputs()
+        .any(|occurrence| occurrence.role() == "function_call_output"));
+}
+
+#[test]
+fn unsampled_steering_is_supplementary_until_its_consuming_round_arrives() {
+    let rows = sleep_wakeup_rows();
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in &rows[..8] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let before = reader.snapshot().clone();
+    let access = before.access();
+    assert_eq!(access.rounds().count(), 2);
+    let turn = access.turn("t1").unwrap();
+    let steering = turn.steering().next().expect("unsampled steering");
+    let steering_id = steering
+        .activity_id()
+        .expect("steering activity")
+        .to_owned();
+    assert_eq!(steering.round_id(), None);
+    assert_eq!(
+        access.activity(&steering_id).unwrap().owner_round_id(),
+        None
+    );
+    let supplementary_before = crate::session::document::supplementary_activities(&before);
+    assert_eq!(supplementary_before.len(), 1);
+    assert_eq!(supplementary_before[0].0, "Turn-owned standalone");
+    assert_eq!(supplementary_before[0].1.id(), steering_id);
+    let doc_before = crate::session::supplementary_document(&before);
+    assert!(doc_before.contains("steer next"), "{doc_before}");
+    assert_eq!(doc_before.matches("steer next").count(), 1);
+    let empty = std::collections::BTreeMap::new();
+    for round in access.rounds() {
+        let copy = crate::session::round_content_with_expansion(&before, round, &empty);
+        assert!(!copy.contains("steer next"), "{copy}");
+        assert!(!copy.contains("Supplementary"), "{copy}");
+    }
+
+    for row in &rows[8..10] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let after = reader.finish();
+    let access = after.access();
+    assert_eq!(access.rounds().count(), 3);
+    let consuming = access.rounds().nth(2).unwrap();
+    let steering = access
+        .turn("t1")
+        .unwrap()
+        .steering()
+        .next()
+        .expect("steering message");
+    assert_eq!(steering.round_id(), Some(consuming.id()));
+    assert_eq!(
+        access.activity(&steering_id).unwrap().owner_round_id(),
+        Some(consuming.id())
+    );
+    assert!(crate::session::document::supplementary_activities(&after).is_empty());
+    let consuming_copy = crate::session::round_content_with_expansion(&after, consuming, &empty);
+    assert!(consuming_copy.contains("## Steering"), "{consuming_copy}");
+    assert!(consuming_copy.contains("steer next"), "{consuming_copy}");
+    for round in access.rounds().take(2) {
+        let copy = crate::session::round_content_with_expansion(&after, round, &empty);
+        assert!(!copy.contains("steer next"), "{copy}");
+        assert!(!copy.contains("Supplementary"), "{copy}");
+    }
 }
 
 #[test]

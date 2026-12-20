@@ -965,3 +965,235 @@ fn late_command_evidence_merges_action_without_duplicate_brick_or_selection_loss
     assert!(copy.contains("clock output"), "{copy}");
     let _ = tool_id;
 }
+
+#[test]
+fn round_copy_scope_excludes_turn_owned_standalone_and_supplementary_stays_separate() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader =
+        Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"request"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"round one answer"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"id":"file-turn","type":"FileChange","status":"completed","stdout":"turn-only-evidence","changes":{"src/turn-only.rs":{"type":"update","unified_diff":"+turn-only"}}}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let session = reader.finish();
+    assert_eq!(session.access().rounds().count(), 1);
+    let mut app = App::from_session(session);
+    let wall = app.win.layout.focus();
+    let detail = split_detail(&mut app);
+    let view = app.view_id(wall, None).unwrap();
+    app.win.views.get_mut(view).sel = Some(0);
+    let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.wall_ids().len(),
+        1,
+        "no supplementary brick in Round mode"
+    );
+    let copy = detail_copy(&mut app, detail);
+    assert!(copy.contains("round one answer"), "{copy}");
+    for excluded in [
+        "src/turn-only.rs",
+        "turn-only-evidence",
+        "+turn-only",
+        "Supplementary",
+    ] {
+        assert!(
+            !copy.contains(excluded),
+            "round copy leaked {excluded:?}\n{copy}"
+        );
+    }
+    app.detail_view_mut(detail).viewport.metadata = true;
+    frame(&mut app, &mut terminal);
+    let metadata = detail_copy(&mut app, detail);
+    for excluded in ["src/turn-only.rs", "turn-only-evidence", "Supplementary"] {
+        assert!(
+            !metadata.contains(excluded),
+            "round metadata copy leaked {excluded:?}\n{metadata}"
+        );
+    }
+    let supplementary = crate::session::supplementary_document(app.snapshot().expect("snapshot"));
+    assert!(
+        supplementary.contains("src/turn-only.rs"),
+        "{supplementary}"
+    );
+    assert!(
+        supplementary.contains("turn-only-evidence"),
+        "{supplementary}"
+    );
+    assert_eq!(supplementary.matches("src/turn-only.rs").count(), 1);
+
+    // Clearing the Round wall selection reaches the dedicated supplementary
+    // Detail target without adding a brick or duplicating round content.
+    app.detail_view_mut(detail).viewport.metadata = false;
+    app.win.views.get_mut(view).sel = None;
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.detail_id(detail).map(|target| target.id),
+        Some(DetailId::Supplementary)
+    );
+    let copied_supplementary = detail_copy(&mut app, detail);
+    assert!(
+        copied_supplementary.contains("src/turn-only.rs"),
+        "{copied_supplementary}"
+    );
+    assert_eq!(copied_supplementary.matches("src/turn-only.rs").count(), 1);
+    assert!(
+        !copied_supplementary.contains("round one answer"),
+        "{copied_supplementary}"
+    );
+    assert_eq!(app.wall_ids().len(), 1);
+}
+
+#[test]
+fn round_copy_contains_exactly_the_selected_round() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader =
+        Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"first question"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"first answer"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"message","role":"user","content":"second question"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r2","content":"second answer"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r2","usage":{"input_tokens":20,"output_tokens":3}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let session = reader.finish();
+    assert_eq!(session.access().rounds().count(), 2);
+    let mut app = App::from_session(session);
+    let wall = app.win.layout.focus();
+    let detail = split_detail(&mut app);
+    let view = app.view_id(wall, None).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
+
+    app.win.views.get_mut(view).sel = Some(0);
+    frame(&mut app, &mut terminal);
+    let first = detail_copy(&mut app, detail);
+    assert!(first.contains("Round 01"), "{first}");
+    assert!(first.contains("first question"), "{first}");
+    assert!(first.contains("first answer"), "{first}");
+    assert!(!first.contains("Round 02"), "{first}");
+    assert!(!first.contains("second question"), "{first}");
+    assert!(!first.contains("second answer"), "{first}");
+
+    app.win.views.get_mut(view).sel = Some(1);
+    frame(&mut app, &mut terminal);
+    let second = detail_copy(&mut app, detail);
+    assert!(second.contains("Round 02"), "{second}");
+    assert!(second.contains("second question"), "{second}");
+    assert!(second.contains("second answer"), "{second}");
+    assert!(!second.contains("Round 01"), "{second}");
+    assert!(!second.contains("first question"), "{second}");
+    assert!(!second.contains("first answer"), "{second}");
+    assert!(!second.contains("Supplementary"), "{second}");
+}
+
+#[test]
+fn context_copy_of_unavailable_response_round_keeps_identity_usage_and_availability() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader =
+        Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"question"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"answer"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r2","usage":{"input_tokens":9,"cached_input_tokens":3,"output_tokens":1}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let session = reader.finish();
+    let round2_id = session
+        .access()
+        .rounds()
+        .nth(1)
+        .expect("usage-only round")
+        .id()
+        .to_owned();
+    let expected = session
+        .access()
+        .markdown_context_round_content(&round2_id)
+        .unwrap();
+    assert!(!expected.contains("(none)"), "{expected}");
+    assert!(expected.contains("Round 02"), "{expected}");
+    assert!(
+        expected.contains("Tokens · 9 input · 3 cached input · 1 output"),
+        "{expected}"
+    );
+    assert!(expected.contains("Response unavailable"), "{expected}");
+    assert!(
+        expected.contains("Response content unavailable"),
+        "{expected}"
+    );
+
+    let mut app = App::from_session(session);
+    let detail = split_detail(&mut app);
+    app.view_mut().set_mode(WallMode::Context);
+    let dot = app
+        .context()
+        .rows
+        .iter()
+        .find(|row| row.id == round2_id)
+        .expect("round 2 context row")
+        .dot;
+    app.view_mut().sel = Some(dot);
+    let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.detail_id(detail).unwrap().id,
+        DetailId::Imported(round2_id)
+    );
+    let copy = app.detail_copy_markdown(detail).unwrap();
+    assert!(copy.contains("Round 02"), "{copy}");
+    assert!(
+        copy.contains("Tokens · 9 input · 3 cached input · 1 output"),
+        "{copy}"
+    );
+    assert!(copy.contains("Response unavailable"), "{copy}");
+    assert!(copy.contains("Response content unavailable"), "{copy}");
+    assert!(!copy.contains("(none)"), "{copy}");
+}
+
+#[test]
+fn zero_round_supplementary_evidence_is_accessible_without_round_bricks() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader =
+        Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    reader.push(
+        format!(
+            "{}\n",
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"orphan-file","type":"FileChange","status":"completed","stdout":"orphan-evidence","changes":{"src/orphan.rs":{"type":"update","unified_diff":"+orphan"}}}}})
+        )
+        .as_bytes(),
+    );
+    let session = reader.finish();
+    assert_eq!(session.access().rounds().count(), 0);
+    assert_eq!(session.access().unassociated_activities().count(), 1);
+    let mut app = App::from_session(session);
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    frame(&mut app, &mut terminal);
+    assert!(app.wall_ids().is_empty());
+    assert_eq!(app.view().slots, 0);
+    assert!(matches!(
+        app.detail_id(detail).map(|target| target.id),
+        Some(DetailId::Supplementary)
+    ));
+    let copy = app.detail_copy_markdown(detail).unwrap();
+    assert!(copy.contains("src/orphan.rs"), "{copy}");
+    assert!(copy.contains("+orphan"), "{copy}");
+    assert_eq!(copy.matches("src/orphan.rs").count(), 1);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Supplementary evidence"), "{screen}");
+}

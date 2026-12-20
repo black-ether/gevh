@@ -451,3 +451,148 @@ fn compact_round_presentation_collapses_long_results_and_keeps_evidence_accessib
     assert!(short.contains("ok"), "{short}");
 }
 
+#[test]
+#[ignore = "requires GEVH_REFERENCE pointing at the private rollout"]
+fn private_reference_round_scope_input_attribution_and_context_fallback() {
+    let rollout = std::env::var_os("GEVH_REFERENCE").unwrap();
+    let session = crate::session::import("codex", Path::new(&rollout)).unwrap();
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 45);
+    assert_eq!(
+        access
+            .turns()
+            .map(|turn| turn.rounds().count())
+            .collect::<Vec<_>>(),
+        vec![21, 3, 11, 10]
+    );
+    assert_eq!(access.executions().count(), 39);
+    assert!(crate::session::document::supplementary_activities(&session).is_empty());
+
+    let empty = std::collections::BTreeMap::new();
+    for round in &rounds {
+        let document = crate::session::document::round(&session, round);
+        assert!(!document.blocks.iter().any(|block| {
+            matches!(&block.kind, BlockKind::Section(title) if title.starts_with("Supplementary"))
+        }));
+    }
+
+    // Round 7 remains a genuine usage-only inference with unavailable content.
+    let round7 = &rounds[6];
+    let tokens7 = round7.usage().unwrap();
+    assert_eq!(
+        (tokens7.input, tokens7.cached_input, tokens7.output),
+        (Some(30687), Some(30464), Some(1))
+    );
+    assert!(!round7.has_outputs());
+    assert_eq!(round7.inputs().count(), 0);
+    assert_eq!(round7.outputs().count(), 0);
+    assert!(round7
+        .gaps()
+        .iter()
+        .any(|gap| gap == "response items unavailable"));
+    let body = |number: usize| {
+        let round = rounds
+            .iter()
+            .find(|round| round.number() == number)
+            .unwrap_or_else(|| panic!("round {number}"));
+        crate::session::round_content_with_expansion(&session, *round, &empty)
+    };
+    let round7_body = body(7);
+    assert!(round7_body.starts_with(
+        "- Turn 01 · Round 07 · Response unavailable\n- Duration · Unavailable\n- Tokens · 30687 input · 30464 cached input · 1 output\n- Response content unavailable\n"
+    ), "{round7_body}");
+    assert!(!round7_body.contains("## Steering"), "{round7_body}");
+    assert!(!round7_body.contains("## Result"), "{round7_body}");
+    assert!(!round7_body.contains("## Progress"), "{round7_body}");
+
+    // The sleep execution belongs to Round 6, never Round 7 or Round 8.
+    let sleep_operations = rounds[5]
+        .executions()
+        .flat_map(|execution| execution.operations().collect::<Vec<_>>())
+        .filter(|operation| operation.kind() == OperationKind::Sleep)
+        .count();
+    assert_eq!(sleep_operations, 1);
+    assert_eq!(rounds[6].executions().count(), 0);
+    let round8_sleeps = rounds[7]
+        .executions()
+        .flat_map(|execution| execution.operations().collect::<Vec<_>>())
+        .filter(|operation| operation.kind() == OperationKind::Sleep)
+        .count();
+    assert_eq!(round8_sleeps, 0);
+    assert!(body(6).contains("## Sleep"), "{}", body(6));
+
+    // Steering belongs to Round 8; the sleep result is retained context, not
+    // a fresh Round 8 input.
+    let turns: Vec<_> = access.turns().collect();
+    let steer8 = turns[0].steering().next().expect("first steering");
+    assert_eq!(steer8.round_id(), Some(rounds[7].id()));
+    let steer39 = turns[3].steering().next().expect("second steering");
+    assert_eq!(steer39.round_id(), Some(rounds[38].id()));
+    let document8 = crate::session::document::round(&session, &rounds[7]);
+    let previous8 = document8
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(index, block)| match &block.kind {
+            BlockKind::Section(title) if title.starts_with("Previous Context") => {
+                Some((index, block.collapsed, block.section_key.clone()))
+            }
+            _ => None,
+        })
+        .expect("Round 8 retained context");
+    assert!(previous8.1);
+    let sleep_pos = document8
+        .blocks
+        .iter()
+        .position(|block| match &block.kind {
+            BlockKind::Section(text) | BlockKind::Metrics(text) | BlockKind::Text(text) => {
+                text.contains("Sleep completed.")
+            }
+            BlockKind::Field { key, value, .. } => {
+                key.contains("Sleep completed.") || value.contains("Sleep completed.")
+            }
+            BlockKind::Message { parts, .. } => {
+                parts.iter().any(|part| part.contains("Sleep completed."))
+            }
+            BlockKind::Command { script, .. } => script.contains("Sleep completed."),
+            BlockKind::Code { text, .. } => text.contains("Sleep completed."),
+            BlockKind::Diff(text) => text.contains("Sleep completed."),
+        })
+        .expect("sleep result retained in Round 8");
+    assert!(sleep_pos > previous8.0);
+    let round8_body = body(8);
+    assert!(!round8_body.contains("Sleep completed."), "{round8_body}");
+    assert!(!round8_body.contains("## Result"), "{round8_body}");
+    assert!(round8_body.contains("## Steering"), "{round8_body}");
+    let mut expansion = std::collections::BTreeMap::new();
+    expansion.insert(previous8.2, true);
+    let expanded8 = crate::session::round_content_with_expansion(&session, rounds[7], &expansion);
+    assert!(expanded8.contains("Sleep completed."), "{expanded8}");
+
+    // The equivalent steering boundary at Rounds 38/39 remains correct.
+    let body38 = body(38);
+    let body39 = body(39);
+    assert!(!body38.contains("## Steering"), "{body38}");
+    assert!(body39.contains("## Steering"), "{body39}");
+    assert!(body39.contains("## Progress"), "{body39}");
+    assert!(body(9).contains("## Execution · exec"), "{}", body(9));
+
+    // Round 45 usage is unchanged, and Context content keeps empty-round
+    // identity, usage and availability instead of returning only "(none)".
+    let tokens45 = rounds[44].usage().unwrap();
+    assert_eq!(
+        (tokens45.input, tokens45.cached_input, tokens45.output),
+        (Some(106916), Some(106368), Some(65))
+    );
+    assert!(body(45).contains("## Final Answer"), "{}", body(45));
+    let context7 = access.markdown_context_round_content(round7.id()).unwrap();
+    assert!(!context7.contains("(none)"), "{context7}");
+    assert_eq!(context7, round7_body);
+
+    // One brick per round, with no separate steering brick.
+    let round_ids: Vec<String> = rounds.iter().map(|round| round.id().to_owned()).collect();
+    let app = App::from_session(session);
+    assert_eq!(app.wall_ids().len(), 45);
+    assert_eq!(app.wall_ids(), round_ids.as_slice());
+}

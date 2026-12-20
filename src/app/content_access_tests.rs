@@ -1298,15 +1298,35 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
     }
     let expanded = expanded_all.join("\n----\n");
     for expected in [
-        "src/example.rs",
-        "new\nfile",
-        "warning text",
-        "first\nsecond",
-        "Supplementary",
+        "plain user text\nsecond line",
+        assistant_markdown,
+        "Visible reasoning line",
+        "echo one\necho two",
+        "tool result\nline two",
     ] {
         assert!(
             expanded.contains(expected),
             "missing {expected:?}\n{expanded}"
+        );
+    }
+    for excluded in ["src/example.rs", "warning text", "Supplementary evidence"] {
+        assert!(
+            !expanded.contains(excluded),
+            "round copy leaked {excluded:?}\n{expanded}"
+        );
+    }
+    let supplementary =
+        crate::session::supplementary_document(app.snapshot().expect("session snapshot"));
+    for expected in [
+        "src/example.rs",
+        "new\nfile",
+        "warning text",
+        "first\nsecond",
+        "Supplementary:",
+    ] {
+        assert!(
+            supplementary.contains(expected),
+            "missing {expected:?} from supplementary\n{supplementary}"
         );
     }
     for forbidden in [
