@@ -3,7 +3,7 @@
 ## Report
 
 - Outcome: done.
-- Implementation SHA: `PENDING_FIRST_COMMIT` (recorded in the closing task-record update; implementation is its parent).
+- Implementation SHA: `c4ecccd7ea403f6763e4227ae74e11de3faedb72` (recorded in the closing task-record update; implementation is its parent).
 - What changed: replaced the mixed Execution wall with one Round brick per `RoundResource` using typed `WallMode::Round` (saved `execution_size` compatibility retained; Context unchanged); composed Round Detail from shared hierarchy/execution/operation resources including identity, timing/usage, inputs/steering, reasoning/commentary, executions, structured operations/results, round-owned standalone activities, final answers and collapsed supplementary evidence for turn-owned/unassociated/ambiguous activities; added playback reveal gating for outputs, completion/exit statuses, wrapper/execution statuses and final answers; preserved follow/pin/copy/disclosure/file links and chronological export.
 - How: `src/session_view.rs`/`src/app/workspace.rs` map wall IDs to authoritative round IDs and preserve per-mode state/pan; `src/session/document.rs` and `src/session/markdown.rs` build Round/supplementary documents from resource APIs; `src/session/operations.rs` exposes result/wrapper source lines; `src/execution.rs`/`src/execution/reveal.rs` gate derived status/content against the existing playback reveal pacing; `src/app/detail.rs`/`src/ui.rs` route Round and supplementary Detail, metadata, file links and copy.
 - Verification: formatting clean; focused Round normalization/playback/live/UI/context/viewport tests passed; private reference test passed (45 Round bricks, turn distribution 21/3/11/10, 39 executions, 41 commands/command blocks with no duplicates, 4 multi-command invocations, 5 polls/4 invocations, 5 yielded commands, 7 justified escalation requests, 1 accepted unanswered async question, 1 sleep, 1 failed command, 4 final answers, Round 7 legitimate); full suite `cargo test --offline -- --test-threads=4` passed: lib 649 passed/15 ignored, main 9 passed, duration_terminal 1 passed, no failures. Before/after wall brick counts: Codex fixture 147 wall slots → 42 Round bricks; private reference 171 activities/slots → 45 Round bricks.
@@ -13,7 +13,7 @@
 
 Agent: Pi (DeepSeek-V4.1-Flash-1214)
 Started: 2026-12-20 10:43:36 +0800
-Completed: 2026-12-20 11:47:47 +0800
+Completed: 2026-12-20 11:48:18 +0800
 
 ## Original prompt (verbatim)
 
@@ -219,7 +219,7 @@ Stop after Q4.1d.
 
 ## Deliverable details
 
-1. Implementation SHA: `PENDING_FIRST_COMMIT` (implementation commit; closing record commit follows).
+1. Implementation SHA: `c4ecccd7ea403f6763e4227ae74e11de3faedb72` (implementation commit; closing record commit follows).
 2. Round projection and identity: `WallMode` has two modes, `Round` and `Context`; `WallMode::Execution` remains a compatibility alias. Every wall ID is a stable model-round `RoundId` from `SessionAccess::rounds()` in authoritative chronological order. Selection, pinning, follow, metadata, file lookup and copy resolve through session-qualified targets and round identity. Per-mode selection, size, scroll, pan and follow state are preserved; switching to a manually panned Context wall does not reset its pan.
 3. Detail composition/disclosure: `document::round` uses shared `RoundResource` inputs/outputs/children/executions/final-answers; renders turn/round identity, gaps, timing, usage, model name, user inputs/steering, reasoning/commentary, chronological executions with projected operations, round-owned standalone activities and deduplicated final answers. Unavailable/empty/incomplete states remain distinct; raw invocation/wrapper metadata and supplementary evidence are collapsed by default; disclosure sections and metadata remain navigable and copyable.
 4. Standalone/unassociated access: round-owned standalones are rendered in Round Detail; turn-owned, unassociated and ambiguous activities are exposed in a collapsed `Supplementary evidence` collection in Round Detail and through `DetailId::Supplementary` fallback when no Round bricks exist; no artificial rounds are created and no evidence is silently discarded. Command children already presented inside executions are not duplicated.
