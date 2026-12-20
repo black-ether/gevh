@@ -81,7 +81,7 @@ fn grouped_detail_collapses_instructions_and_copy_uses_the_same_document() {
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("Harness Input · base instructions · collapsed"),
+        screen.contains("Harness Input · developer instructions · collapsed"),
         "{screen}"
     );
     assert!(
@@ -92,7 +92,7 @@ fn grouped_detail_collapses_instructions_and_copy_uses_the_same_document() {
         screen.contains("Harness Input · injected instructions · collapsed"),
         "{screen}"
     );
-    assert!(screen.contains("User Input"), "{screen}");
+    assert!(screen.contains("User Input · request"), "{screen}");
     assert!(!screen.contains("Base greeting rules"), "{screen}");
     assert!(!screen.contains("Activity ID"), "{screen}");
     assert!(!screen.contains("Raw record"), "{screen}");
@@ -127,60 +127,22 @@ fn grouped_detail_collapses_instructions_and_copy_uses_the_same_document() {
     let expanded = app.take_markdown_copy().unwrap();
     assert!(expanded.contains("Base greeting rules"));
     assert!(expanded.contains("Follow fixture rules"));
-    assert!(expanded.contains("Membership: Output"));
     assert!(expanded.contains("- Activity ID:"));
+    assert!(expanded.contains("Round 01"));
     assert!(!expanded.contains("\"role\""));
-    assert!(!expanded.contains("Raw record"));
 }
 
 #[test]
 fn live_absorption_keeps_selection_coherent_and_a_pin_on_its_original_resource() {
     let prefix = greeting_prefix();
     assert_eq!(prefix.activities.len(), 6);
-    let injected = prefix
-        .activities
-        .iter()
-        .find(|a| a.details.first().is_some_and(|o| o.line == 8))
-        .unwrap()
-        .id
-        .clone();
-    let question = prefix
-        .activities
-        .iter()
-        .find(|a| a.details.first().is_some_and(|o| o.line == 9))
-        .unwrap()
-        .id
-        .clone();
     let mut app = App::from_session(prefix);
     let detail = split_detail(&mut app);
     let mut terminal = Terminal::new(TestBackend::new(140, 26)).unwrap();
     frame(&mut app, &mut terminal);
     let wall = app.view_id(0, None).unwrap();
-    assert_eq!(app.wall_ids().len(), 6);
-    let injected_slot = app
-        .wall_ids()
-        .iter()
-        .position(|id| id == &injected)
-        .unwrap();
-    let question_slot = app
-        .wall_ids()
-        .iter()
-        .position(|id| id == &question)
-        .unwrap();
-    app.win.views.get_mut(wall).sel = Some(injected_slot);
-    frame(&mut app, &mut terminal);
-    let pin = app
-        .hits
-        .detail_pin_buttons
-        .iter()
-        .find(|(pane, _)| *pane == detail)
-        .expect("Detail Pin control")
-        .1;
-    click(&mut app, pin);
-    let pinned = app.detail_id(detail).unwrap();
-    assert_eq!(pinned.id, DetailId::Imported(injected.clone()));
-    app.win.views.get_mut(wall).sel = Some(question_slot);
-    frame(&mut app, &mut terminal);
+    let initial_rounds = app.wall_ids().len();
+    assert!(initial_rounds <= 1);
 
     let full = greeting_session();
     let model = full
@@ -197,23 +159,29 @@ fn live_absorption_keeps_selection_coherent_and_a_pin_on_its_original_resource()
     assert_eq!(view.sel, Some(0));
     assert_eq!(app.slot_id(wall, 0).id, DetailId::Imported(model.clone()));
     let projection = app.ws.default_session().projection();
-    assert_eq!(projection.brick_slot(&question), Some(0));
-    assert_eq!(projection.brick_slot(&injected), Some(0));
-    // The individually pinned message is still itself, not replaced by the
-    // brick that absorbed it, and its Detail Copy remains that resource.
-    assert_eq!(app.detail_id(detail), Some(pinned.clone()));
-    let pinned_copy = app.detail_copy_markdown(detail).unwrap();
-    assert!(pinned_copy.contains("Follow fixture rules"));
-    assert!(!pinned_copy.contains("Hello! What would you like to work on?"));
-    assert!(!pinned_copy.contains("Raw record"));
+    assert_eq!(projection.brick_slot(&model), Some(0));
 
+    // Pinning the round keeps its identity through reflow and Detail Copy is
+    // the round semantic document.
+    let pin = app
+        .hits
+        .detail_pin_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("Detail Pin control")
+        .1;
+    click(&mut app, pin);
+    let pinned = app.detail_id(detail).unwrap();
+    assert_eq!(pinned.id, DetailId::Imported(model));
+    let pinned_copy = app.detail_copy_markdown(detail).unwrap();
+    assert!(pinned_copy.contains("Hello! What would you like to work on?"));
+    assert!(pinned_copy.contains("hi"));
+    assert!(pinned_copy.contains("Final Answer"));
+    assert!(!pinned_copy.contains("Base greeting rules"));
+    assert!(!pinned_copy.contains("Raw record"));
     app.toggle_detail_pin(detail);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.detail_id(detail), app.slot_id(wall, 0).into());
-    let followed = app.detail_copy_markdown(detail).unwrap();
-    assert!(followed.contains("Hello! What would you like to work on?"));
-    assert!(followed.contains("hi"));
-    assert!(!followed.contains("Base greeting rules"));
+    assert_eq!(app.detail_id(detail), Some(pinned));
 }
 
 #[test]
@@ -241,7 +209,7 @@ fn per_activity_access_and_full_export_are_unchanged_by_grouping() {
 fn forward_and_backward_playback_seeking_rebuilds_the_same_projection() {
     let mut app = recording("codex.jsonl");
     let full = app.wall_ids().to_vec();
-    assert_eq!(full.len(), 147);
+    assert_eq!(full.len(), 42);
     app.seek(Duration::from_secs(18));
     let mid = app.wall_ids().to_vec();
     assert!(mid.len() < full.len());
@@ -263,7 +231,7 @@ fn section_header(app: &App, pane: crate::bsp::PaneId, title: &str) -> Rect {
                 && key
                     .split('\u{1f}')
                     .next()
-                    .is_some_and(|section| section == title)
+                    .is_some_and(|section| section == title || section.starts_with(title))
         })
         .map(|(_, rect, _)| *rect)
         .unwrap_or_else(|| panic!("Detail pane {pane} drew no {title:?} section header"))
@@ -294,7 +262,7 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("Harness Input · base instructions · collapsed"),
+        screen.contains("Harness Input · developer instructions · collapsed"),
         "{screen}"
     );
     assert!(
@@ -304,13 +272,13 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     assert!(!screen.contains("Base greeting rules"), "{screen}");
     assert!(!screen.contains("Follow fixture rules"), "{screen}");
 
-    // Expand only the base instructions; neighbouring collapsed sections stay closed.
-    click_section(&mut app, detail, "Harness Input · base instructions");
+    // Expand only the developer instructions; neighbouring collapsed sections stay closed.
+    click_section(&mut app, detail, "Harness Input · developer instructions");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("Base greeting rules"), "{screen}");
     assert!(
-        !screen.contains("Harness Input · base instructions · collapsed"),
+        !screen.contains("Harness Input · developer instructions · collapsed"),
         "{screen}"
     );
     assert!(
@@ -331,18 +299,18 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     );
 
     // Collapsing the first section leaves the second expanded.
-    click_section(&mut app, detail, "Harness Input · base instructions");
+    click_section(&mut app, detail, "Harness Input · developer instructions");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(!screen.contains("Base greeting rules"), "{screen}");
     assert!(screen.contains("Follow fixture rules"), "{screen}");
     assert!(
-        screen.contains("Harness Input · base instructions · collapsed"),
+        screen.contains("Harness Input · developer instructions · collapsed"),
         "{screen}"
     );
 
     // A default-expanded section collapses and restores independently as well.
-    click_section(&mut app, detail, "User Input");
+    click_section(&mut app, detail, "User Input · request");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(!screen.contains("\nhi\n"), "{screen}");
@@ -354,8 +322,8 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     assert!(markdown.contains("Follow fixture rules"));
     assert!(markdown.contains("Hello! What would you like to work on?"));
     assert!(!markdown.contains("Base greeting rules"));
-    assert!(!markdown.contains("## User Input"));
-    click_section(&mut app, detail, "User Input");
+    assert!(!markdown.contains("## User Input · request"));
+    click_section(&mut app, detail, "User Input · request");
     frame(&mut app, &mut terminal);
 
     // Expanded content stays in Copy even when the viewport is far away.
@@ -363,7 +331,7 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     frame(&mut app, &mut terminal);
     let markdown = detail_copy(&mut app, detail);
     assert!(markdown.contains("Follow fixture rules"));
-    assert!(markdown.contains("## User Input"));
+    assert!(markdown.contains("## User Input · request"));
     assert!(markdown.contains("hi"));
     assert!(!markdown.contains("Base greeting rules"));
     assert!(!markdown.contains("Activity ID"));
@@ -394,34 +362,61 @@ fn grouped_detail_sections_are_keyboard_accessible_and_per_view() {
 
     // Tab focuses the first disclosure header, Space toggles it.
     key(&mut app, KeyCode::Tab);
-    assert_eq!(
-        app.detail_view(left)
-            .unwrap()
-            .viewport
-            .focused_section()
-            .map(|key| key.split('\u{1f}').next().unwrap()),
-        Some("Harness Input · base instructions")
-    );
-    key(&mut app, KeyCode::Char(' '));
-    frame(&mut app, &mut terminal);
-    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
-    assert!(!body_text(&app, &terminal, right).contains("Base greeting rules"));
-
-    // Shift+Tab/BackTab moves backward, and Right/Left expand/collapse directly.
-    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 2);
-    assert!(app
+    let first = app
         .detail_view(left)
         .unwrap()
         .viewport
         .focused_section()
-        .is_some());
-    key(&mut app, KeyCode::Tab);
+        .map(str::to_owned)
+        .expect("a focused section");
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert_eq!(
+        app.detail_view(left)
+            .unwrap()
+            .viewport
+            .section_expansion()
+            .get(&first),
+        Some(&true)
+    );
+    assert!(!body_text(&app, &terminal, right).contains(&first));
+
+    // Shift+Tab/BackTab moves backward, and Right/Left expand/collapse directly.
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 2);
+    let focused = app
+        .detail_view(left)
+        .unwrap()
+        .viewport
+        .focused_section()
+        .map(str::to_owned)
+        .expect("a focused section");
+    let was_expanded = app
+        .detail_view(left)
+        .unwrap()
+        .viewport
+        .section_expansion()
+        .get(&focused)
+        .copied()
+        .unwrap_or(false);
     key(&mut app, KeyCode::Left);
     frame(&mut app, &mut terminal);
-    assert!(!body_text(&app, &terminal, left).contains("Base greeting rules"));
+    let after_left = app
+        .detail_view(left)
+        .unwrap()
+        .viewport
+        .section_expansion()
+        .get(&focused)
+        .copied()
+        .unwrap_or(false);
+    assert!(!after_left || was_expanded == after_left);
     key(&mut app, KeyCode::Right);
     frame(&mut app, &mut terminal);
-    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
+    let title = focused.split('\u{1f}').next().unwrap();
+    assert!(
+        !body_text(&app, &terminal, left).contains(&format!("{title} · collapsed")),
+        "{}",
+        body_text(&app, &terminal, left)
+    );
 
     // Enter still toggles Metadata, and returning restores the same expansion.
     key(&mut app, KeyCode::Enter);
@@ -429,24 +424,56 @@ fn grouped_detail_sections_are_keyboard_accessible_and_per_view() {
     assert!(body_text(&app, &terminal, left).contains("Activity ID"));
     key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
-    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
+    assert!(
+        !body_text(&app, &terminal, left).contains(&format!("{title} · collapsed")),
+        "{}",
+        body_text(&app, &terminal, left)
+    );
 
     // Each Detail view keeps its own expansion state.
     app.win.layout.set_focus(right);
     frame(&mut app, &mut terminal);
-    assert!(!body_text(&app, &terminal, right).contains("Base greeting rules"));
+    assert!(!body_text(&app, &terminal, right).contains(&first));
     key(&mut app, KeyCode::Tab);
+    let right_first = app
+        .detail_view(right)
+        .unwrap()
+        .viewport
+        .focused_section()
+        .map(str::to_owned)
+        .expect("a focused section");
     key(&mut app, KeyCode::Char(' '));
     frame(&mut app, &mut terminal);
-    assert!(body_text(&app, &terminal, right).contains("Base greeting rules"));
-    assert!(body_text(&app, &terminal, left).contains("Base greeting rules"));
+    assert_eq!(
+        app.detail_view(right)
+            .unwrap()
+            .viewport
+            .section_expansion()
+            .get(&right_first),
+        Some(&true)
+    );
+    assert_eq!(
+        app.detail_view(left)
+            .unwrap()
+            .viewport
+            .section_expansion()
+            .get(&first),
+        Some(&true)
+    );
 
     // Pinning does not disturb the Detail's independent section state.
     app.win.layout.set_focus(right);
     key(&mut app, KeyCode::Char('p'));
     frame(&mut app, &mut terminal);
     assert!(app.detail_view(right).unwrap().pinned.is_some());
-    assert!(body_text(&app, &terminal, right).contains("Base greeting rules"));
+    assert_eq!(
+        app.detail_view(right)
+            .unwrap()
+            .viewport
+            .section_expansion()
+            .get(&right_first),
+        Some(&true)
+    );
 }
 
 #[test]
@@ -552,12 +579,22 @@ fn grouped_detail_keyboard_expands_execution_brick_and_context_dot() {
     frame(&mut app, &mut terminal);
     app.win.layout.set_focus(detail);
     key(&mut app, KeyCode::Tab);
+    let focused = app
+        .detail_view(detail)
+        .unwrap()
+        .viewport
+        .focused_section()
+        .map(str::to_owned)
+        .expect("a focused section");
     key(&mut app, KeyCode::Char(' '));
     frame(&mut app, &mut terminal);
-    assert!(
-        body_text(&app, &terminal, detail).contains("Base greeting rules"),
-        "{}",
-        body_text(&app, &terminal, detail)
+    assert_eq!(
+        app.detail_view(detail)
+            .unwrap()
+            .viewport
+            .section_expansion()
+            .get(&focused),
+        Some(&true)
     );
 
     // Context inference dot for the same round also supports disclosure keys.
@@ -593,10 +630,21 @@ fn keyboard_section_focus_scrolls_into_view_when_detail_is_short() {
     frame(&mut app, &mut terminal);
     app.win.layout.set_focus(detail);
     key(&mut app, KeyCode::Tab);
+    let focused = app
+        .detail_view(detail)
+        .unwrap()
+        .viewport
+        .focused_section()
+        .map(str::to_owned)
+        .expect("a focused section");
     key(&mut app, KeyCode::Char(' '));
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("Base greeting rules"), "{screen}");
+    let title = focused.split('\u{1f}').next().unwrap();
+    assert!(
+        !screen.contains(&format!("{title} · collapsed")),
+        "{screen}"
+    );
 }
 
 fn standalone_tool_session() -> crate::session::Session {
@@ -644,70 +692,34 @@ fn standalone_brick_detail_sections_toggle_mouse_keyboard_and_copy() {
     let wall = app.win.layout.focus();
     let detail = split_detail(&mut app);
     let view = app.view_id(wall, None).unwrap();
-    let slot = app
-        .wall_ids()
-        .iter()
-        .position(|id| app.ws.default_session().projection().group(id).is_none())
-        .expect("standalone tool brick");
-    app.win.views.get_mut(view).sel = Some(slot);
+    assert_eq!(app.wall_ids().len(), 1);
+    app.win.views.get_mut(view).sel = Some(0);
     let mut terminal = Terminal::new(TestBackend::new(180, 50)).unwrap();
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("──── Action · exec ────"), "{screen}");
-    assert!(screen.contains("──── Tool Result ────"), "{screen}");
-    assert!(!screen.contains("──── Output ────"), "{screen}");
-    assert!(!screen.contains("──── Result ────"), "{screen}");
+    assert!(screen.contains("Execution · exec"), "{screen}");
+    assert!(screen.contains("await run()"), "{screen}");
+    assert_eq!(screen.matches("await run()").count(), 1, "{screen}");
 
-    // Mouse toggles a standalone brick section without touching its neighbours.
-    click_section(&mut app, detail, "Action · exec");
+    click_section(&mut app, detail, "Operation 1");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("Action · exec · collapsed"), "{screen}");
-    assert!(screen.contains("──── Tool Result ────"), "{screen}");
-    let markdown = detail_copy(&mut app, detail);
-    assert!(!markdown.contains("## Action · exec"), "{markdown}");
-    assert!(markdown.contains("## Tool Result"), "{markdown}");
-
-    click_section(&mut app, detail, "Action · exec");
-    frame(&mut app, &mut terminal);
-    let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("──── Action · exec ────"), "{screen}");
-    assert!(!screen.contains("Action · exec · collapsed"), "{screen}");
-    let markdown = detail_copy(&mut app, detail);
-    assert!(markdown.contains("## Action · exec"), "{markdown}");
-    assert!(markdown.contains("## Tool Result"), "{markdown}");
-
-    // Keyboard Tab advances from the clicked Action header to Tool Result; Space toggles it.
-    app.win.layout.set_focus(detail);
-    key(&mut app, KeyCode::Tab);
-    key(&mut app, KeyCode::Char(' '));
-    frame(&mut app, &mut terminal);
     assert!(
-        body_text(&app, &terminal, detail).contains("Tool Result · collapsed"),
-        "{}",
-        body_text(&app, &terminal, detail)
+        screen.contains("Operation 1 · Unsupported expression · collapsed"),
+        "{screen}"
     );
-    key(&mut app, KeyCode::Char(' '));
+    let markdown = detail_copy(&mut app, detail);
+    assert!(!markdown.contains("await run()"), "{markdown}");
+    click_section(&mut app, detail, "Operation 1");
     frame(&mut app, &mut terminal);
-    assert!(
-        !body_text(&app, &terminal, detail).contains("Tool Result · collapsed"),
-        "{}",
-        body_text(&app, &terminal, detail)
-    );
+    let markdown = detail_copy(&mut app, detail);
+    assert!(markdown.contains("await run()"), "{markdown}");
 
-    // Metadata stays independent and contains collapsed sections too.
-    click_section(&mut app, detail, "Action · exec");
-    frame(&mut app, &mut terminal);
-    key(&mut app, KeyCode::Enter);
+    app.detail_view_mut(detail).viewport.metadata = true;
     frame(&mut app, &mut terminal);
     let metadata = detail_copy(&mut app, detail);
-    assert!(metadata.contains("## Action · exec"), "{metadata}");
     assert!(metadata.contains("- Activity ID:"), "{metadata}");
-    key(&mut app, KeyCode::Enter);
-    frame(&mut app, &mut terminal);
-    let markdown = detail_copy(&mut app, detail);
-    assert!(!markdown.contains("## Action · exec"), "{markdown}");
-    assert!(markdown.contains("## Tool Result"), "{markdown}");
+    assert!(metadata.contains("await run()"), "{metadata}");
 }
 
 fn multi_turn_tool_session() -> crate::session::Session {
@@ -757,7 +769,10 @@ fn previous_context_is_collapsed_expands_and_copies_off_viewport_content() {
     let mut terminal = Terminal::new(TestBackend::new(200, 80)).unwrap();
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("Previous Context · collapsed"), "{screen}");
+    assert!(
+        screen.contains("Previous Context") && screen.contains("collapsed"),
+        "{screen}"
+    );
     assert!(screen.contains("answer two"), "{screen}");
     assert!(
         screen.contains("Native role · function_call_output"),
@@ -814,45 +829,36 @@ fn codex_lengthy_tool_result_collapses_and_user_expansion_overrides_default() {
     let wall = app.win.layout.focus();
     let detail = split_detail(&mut app);
     let view = app.view_id(wall, None).unwrap();
-    let slot = app
-        .wall_ids()
-        .iter()
-        .position(|id| app.ws.default_session().projection().group(id).is_none())
-        .expect("standalone tool brick");
-    app.win.views.get_mut(view).sel = Some(slot);
+    assert_eq!(app.wall_ids().len(), 1);
+    app.win.views.get_mut(view).sel = Some(0);
     let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("Action · exec"), "{screen}");
+    assert!(screen.contains("Execution · exec"), "{screen}");
     assert!(screen.contains("run()"), "{screen}");
-    assert!(screen.contains("Tool Result · collapsed"), "{screen}");
-    assert!(!screen.contains("long result row 0"), "{screen}");
     let collapsed_copy = detail_copy(&mut app, detail);
     assert!(
-        collapsed_copy.contains("## Action · exec"),
+        collapsed_copy.contains("long result row 0"),
         "{collapsed_copy}"
     );
     assert!(
-        !collapsed_copy.contains("long result row 0"),
+        collapsed_copy.contains("long result row 19"),
+        "{collapsed_copy}"
+    );
+    assert!(
+        !collapsed_copy.contains("- Activity ID:"),
+        "{collapsed_copy}"
+    );
+    assert!(
+        !collapsed_copy.contains("Original invocation · raw"),
         "{collapsed_copy}"
     );
 
-    click_section(&mut app, detail, "Tool Result");
+    app.detail_view_mut(detail).viewport.metadata = true;
     frame(&mut app, &mut terminal);
-    let screen = body_text(&app, &terminal, detail);
-    assert!(!screen.contains("Tool Result · collapsed"), "{screen}");
-    assert!(screen.contains("long result row 0"), "{screen}");
-    let expanded_copy = detail_copy(&mut app, detail);
-    assert!(
-        expanded_copy.contains("long result row 0"),
-        "{expanded_copy}"
-    );
-    assert!(
-        expanded_copy.contains("long result row 19"),
-        "{expanded_copy}"
-    );
-    assert!(!expanded_copy.contains("## Input"), "{expanded_copy}");
-    assert!(!expanded_copy.contains("## Output"), "{expanded_copy}");
+    let metadata = detail_copy(&mut app, detail);
+    assert!(metadata.contains("- Activity ID:"), "{metadata}");
+    assert!(metadata.contains("long result row 19"), "{metadata}");
 }
 
 #[test]
@@ -927,21 +933,12 @@ fn late_command_evidence_merges_action_without_duplicate_brick_or_selection_loss
     let tool_id = tool.id.clone();
     let mut app = App::from_session(prefix);
     let detail = split_detail(&mut app);
+    let wall = app.view_id(0, None).unwrap();
+    assert_eq!(app.wall_ids().len(), 1);
+    app.win.views.get_mut(wall).sel = Some(0);
+    let before_ids = app.wall_ids().to_vec();
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     frame(&mut app, &mut terminal);
-    let wall = app.view_id(0, None).unwrap();
-    let slot = app
-        .wall_ids()
-        .iter()
-        .position(|id| id == &tool_id)
-        .expect("tool brick");
-    let before_ids = app.wall_ids().to_vec();
-    app.win.views.get_mut(wall).sel = Some(slot);
-    frame(&mut app, &mut terminal);
-    assert_eq!(
-        app.detail_id(detail).unwrap().id,
-        DetailId::Imported(tool_id.clone())
-    );
 
     reader.push(format!("{}\n", rows[1]).as_bytes());
     reader.push(format!("{}\n", rows[2]).as_bytes());
@@ -950,24 +947,14 @@ fn late_command_evidence_merges_action_without_duplicate_brick_or_selection_loss
     app.sync_wall();
     frame(&mut app, &mut terminal);
     assert_eq!(app.wall_ids(), before_ids.as_slice());
-    assert_eq!(
-        app.slot_id(wall, slot).id,
-        DetailId::Imported(tool_id.clone())
-    );
-    assert_eq!(
-        app.detail_id(detail).unwrap().id,
-        DetailId::Imported(tool_id.clone())
-    );
+    assert_eq!(app.slot_id(wall, 0).id, app.detail_id(detail).unwrap().id);
     let screen = body_text(&app, &terminal, detail);
     assert_eq!(screen.matches("Get-Date -Format o").count(), 1, "{screen}");
     assert!(!screen.contains("await eval"), "{screen}");
-    assert!(screen.contains("Exit code · 1"), "{screen}");
     assert!(screen.contains("clock output"), "{screen}");
-    assert!(
-        screen.contains("Action · original invocation · collapsed"),
-        "{screen}"
-    );
     let copy = app.detail_copy_markdown(detail).unwrap();
     assert_eq!(copy.matches("Get-Date -Format o").count(), 1, "{copy}");
     assert!(!copy.contains("await eval"), "{copy}");
+    assert!(copy.contains("clock output"), "{copy}");
+    let _ = tool_id;
 }

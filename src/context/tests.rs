@@ -188,16 +188,14 @@ fn selection_scroll_follow_and_pin_are_independent() {
     frame(&mut app);
     assert_eq!(app.detail_input(pane).unwrap().number, 3);
     toggle(&mut app);
-    let activity = app
-        .snapshot()
-        .unwrap()
-        .resolve(&app.wall_ids()[app.view().sel.unwrap()])
-        .unwrap();
-    assert_eq!(activity.kind, Kind::Tool);
-    assert!(activity
-        .details
+    let snapshot = app.snapshot().unwrap();
+    let round_id = &app.wall_ids()[app.view().sel.unwrap()];
+    let round = snapshot.access().round(round_id).unwrap();
+    assert_eq!(*round.model().kind(), Kind::Model);
+    assert!(round.executions().any(|execution| execution
+        .details()
         .iter()
-        .any(|o| o.reference.as_deref() == Some("history:11")));
+        .any(|o| o.reference.as_deref() == Some("history:11"))));
     assert!(frame(&mut app).to_string().contains("Round 03"));
     toggle(&mut app);
     frame(&mut app);
@@ -264,28 +262,13 @@ fn selection_scroll_follow_and_pin_are_independent() {
 #[test]
 fn selection_maps_observations_and_retains_the_preferred_result() {
     let mut app = App::from_session(load("context-window.jsonl"));
-    let slot = |app: &App, line| {
-        app.wall_ids()
-            .iter()
-            .position(|id| {
-                app.snapshot()
-                    .unwrap()
-                    .resolve(id)
-                    .unwrap()
-                    .details
-                    .iter()
-                    .any(|o| o.line == line)
-            })
-            .unwrap()
-    };
-    let tool = slot(&app, 3);
     let round_two = app
         .wall_ids()
         .iter()
         .position(|id| *id == app.context().rows[1].id)
         .unwrap();
-    // An absorbed user message map to its inference brick, and the round brick
-    // maps to its Context dot.
+    // The Round brick maps to its Context dot, and an input maps to its owning
+    // Round brick while the preferred occurrence survives repeated switches.
     app.view_mut().sel = Some(round_two);
     app.toggle_wall();
     assert_eq!(app.view().sel, Some(app.context().rows[1].dot));
@@ -295,18 +278,43 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
     assert_eq!(app.view().sel, Some(round_two));
     app.toggle_wall();
     assert_eq!(app.view().sel, Some(input));
-    // A standalone tool maps to the occurrence it owns and remembers the
-    // preferred result across mode switches.
-    let result = app.context().rows[2].start + 3;
-    app.view_mut().sel = Some(result);
+    // Find an input owned by a round; its Round brick retains the preferred
+    // occurrence across repeated mode switches.
+    let owned = (0..app.context().count)
+        .find(|&slot| {
+            let record = app.ws.default_session();
+            let snapshot = record.snapshot().unwrap();
+            let projection = record.projection();
+            projection
+                .context
+                .input(snapshot, slot)
+                .and_then(|input| {
+                    projection
+                        .context
+                        .execution_id(snapshot, slot)
+                        .map(|id| (input, id))
+                })
+                .and_then(|(_, id)| projection.round_slot_for_activity(snapshot, id))
+                .is_some()
+        })
+        .expect("an occurrence owned by a round");
+    let record = app.ws.default_session();
+    let snapshot = record.snapshot().unwrap();
+    let projection = record.projection();
+    let owner = projection
+        .context
+        .execution_id(snapshot, owned)
+        .and_then(|id| projection.round_slot_for_activity(snapshot, id))
+        .unwrap();
+    app.view_mut().sel = Some(owned);
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(tool));
+    assert_eq!(app.view().sel, Some(owner));
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(result));
+    assert_eq!(app.view().sel, Some(owned));
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(tool));
+    assert_eq!(app.view().sel, Some(owner));
     app.toggle_wall();
-    assert_eq!(app.view().sel, Some(result));
+    assert_eq!(app.view().sel, Some(owned));
 }
 
 #[test]
@@ -480,7 +488,7 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
     let mut app = App::from_session(load("codex.jsonl"));
     app.restore_appearance("theme=Forest\ncontext_size=invalid\n");
     assert_eq!(app.view().size, Size::Small);
-    for mode in [WallMode::Execution, WallMode::Context] {
+    for mode in [WallMode::Round, WallMode::Context] {
         assert_eq!(app.view().mode, mode);
         for size in [Size::Small, Size::Large, Size::Micro, Size::Compact] {
             let screen = render(&mut app, 40, 12);
@@ -503,7 +511,7 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
             .1;
         click(&mut app, rect);
         assert_eq!(app.view().size, target);
-        if mode == WallMode::Execution {
+        if mode == WallMode::Round {
             toggle(&mut app);
         }
     }
@@ -690,27 +698,41 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
         toggle(&mut app);
         render(&mut app, 50, 18);
         assert_eq!(app.view().left_column(), 0);
-        // Unmapped commands leave the saved Context pan and selection alone.
+        // Switching from a Round brick restores the matching Context dot when
+        // Context has no preferred occurrence to restore.
         app.view_mut().sel = app
             .wall_ids()
             .iter()
-            .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
+            .position(|id| *id == app.context().rows[0].id);
         assert!(app.view().sel.is_some());
+        let view_id = app.view().id();
+        {
+            let context = app
+                .win
+                .views
+                .get_mut(view_id)
+                .state_mut(crate::session_view::WallMode::Context);
+            context.sel = None;
+            context.initialized = false;
+        }
         toggle(&mut app);
         render(&mut app, 40, 16);
-        assert_eq!(app.view().left_column(), 9);
+        assert_eq!(app.view().sel, Some(app.context().rows[0].dot));
         key(&mut app, KeyCode::Right);
-        assert_eq!(app.view().left_column(), 1);
-        assert_eq!(app.view().sel, Some(1));
+        assert_eq!(app.view().sel, Some(app.context().rows[0].dot + 1));
+        let slot = app.view().sel.unwrap();
         let frame = render(&mut app, 40, 16);
-        let (i, r) = app.hits.blocks[0];
-        assert_eq!((i, r.x), (1, wall.x + 3));
-        assert_eq!(
-            frame.buffer()[(r.x, r.y)].bg,
-            app.session_colors.execution_selection()
-        );
+        let (i, r) = app
+            .hits
+            .blocks
+            .iter()
+            .find(|(i, _)| *i == slot)
+            .copied()
+            .expect("selected slot is rendered");
+        assert_eq!(i, slot);
+        assert!(frame.buffer()[(r.x, r.y)].bg == app.session_colors.execution_selection());
         key(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.view().sel, Some(app.context().rows[1].start + 1));
+        assert_eq!(app.view().sel, Some(app.context().rows[2].start));
     }
 }
 

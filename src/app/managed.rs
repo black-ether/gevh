@@ -742,7 +742,7 @@ mod tests {
             view.context_panned = true;
             view.wall_anchor = Some((retained.clone(), 2));
             view.reveal_mapped = true;
-            let execution = view.state_mut(WallMode::Execution);
+            let execution = view.state_mut(WallMode::Round);
             execution.size = Size::Small;
             execution.sel = Some(0);
             execution.scroll = 9;
@@ -771,7 +771,7 @@ mod tests {
         );
         assert_eq!(view.left, 6, "a Context pan was reset by another session");
         assert!(view.context_panned);
-        let execution = view.state(WallMode::Execution);
+        let execution = view.state(WallMode::Round);
         assert_eq!(
             execution.size,
             Size::Small,

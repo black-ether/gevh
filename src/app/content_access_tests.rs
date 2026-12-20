@@ -291,33 +291,22 @@ fn execution_detail_copy_respects_metadata_expansion_and_consumes_once() {
     app.set_kind_in(detail, pane::Kind::Detail);
     frame(&mut app, &mut terminal);
     let view = app.view_id(wall, None).unwrap();
-    let standalone = (0..app.slots(app.win.views.get(view)))
-        .find(|&slot| {
-            matches!(
-                &app.slot_id(view, slot).id,
-                DetailId::Imported(id)
-                    if app.snapshot().unwrap().resolve(id).is_some_and(|a| {
-                        matches!(
-                            a.kind,
-                            crate::session::Kind::Tool
-                                | crate::session::Kind::Command
-                                | crate::session::Kind::FileChange
-                        )
-                    })
-            )
-        })
-        .expect("a standalone brick");
-    app.win.views.get_mut(view).sel = Some(standalone);
+    app.win.views.get_mut(view).sel = Some(0);
     frame(&mut app, &mut terminal);
 
-    let target = app.slot_id(view, standalone);
-    let DetailId::Imported(activity_id) = target.id else {
-        panic!("expected imported activity target");
+    let target = app.slot_id(view, 0);
+    let DetailId::Imported(round_id) = target.id else {
+        panic!("expected imported round target");
     };
-    let access = app.ws.session_access(app.current_session_id()).unwrap();
-    let expected_content = access.markdown_activity_content(&activity_id).unwrap();
-    let expected_full = access.markdown_activity(&activity_id).unwrap();
-    assert!(expected_full.contains(&format!("- Activity ID: `{activity_id}`")));
+    let snapshot = app.snapshot().unwrap();
+    let round = snapshot.access().round(&round_id).unwrap();
+    let expected_content = crate::session::round_content_with_expansion(
+        snapshot,
+        round,
+        &std::collections::BTreeMap::new(),
+    );
+    let expected_full = crate::session::round_document_activity(snapshot, round);
+    assert!(expected_full.contains(&format!("- Activity ID: `{round_id}`")));
     assert!(!expected_content.contains("- Activity ID:"));
     let button = app
         .hits
@@ -330,12 +319,8 @@ fn execution_detail_copy_respects_metadata_expansion_and_consumes_once() {
 
     let collapsed = app.take_markdown_copy().unwrap();
     assert!(collapsed.ends_with(&expected_content));
-    assert!(
-        collapsed.contains("\nDuration · ")
-            || collapsed.contains("\nResponse · ")
-            || collapsed.contains("\nCall to result · ")
-    );
     assert!(collapsed.contains("\nSession · "));
+    assert!(collapsed.starts_with("#1 Model inference  "));
     assert!(!collapsed.contains("- Activity ID:"));
     assert_eq!(app.feedback.as_deref(), Some("Copied Markdown"));
     // The clipboard payload is consumed once, never copied repeatedly.
@@ -484,46 +469,17 @@ fn pinned_detail_copy_resolves_its_own_target_while_follow_tracks_selection() {
     app.set_kind_in(detail, pane::Kind::Detail);
     let view = app.view_id(wall, None).unwrap();
     let (first, second, first_slot, second_slot) = {
-        let record = app.ws.default_session();
-        let projection = record.projection();
-        let access = app.ws.session_access(app.current_session_id()).unwrap();
-        let picked: Vec<(String, usize)> = access
-            .activities()
-            .filter(|activity| {
-                matches!(
-                    activity.kind(),
-                    crate::session::Kind::Tool
-                        | crate::session::Kind::Command
-                        | crate::session::Kind::FileChange
-                ) && projection.wall.brick_id(activity.id()) == Some(activity.id())
-            })
-            .take(2)
-            .map(|activity| {
-                (
-                    activity.id().to_owned(),
-                    projection.brick_slot(activity.id()).unwrap(),
-                )
-            })
-            .collect();
-        (
-            picked[0].0.clone(),
-            picked[1].0.clone(),
-            picked[0].1,
-            picked[1].1,
-        )
+        let ids: Vec<String> = app.wall_ids().to_vec();
+        assert!(ids.len() >= 2);
+        (ids[0].clone(), ids[1].clone(), 0, 1)
     };
-    let expected_first = app
-        .ws
-        .session_access(app.current_session_id())
-        .unwrap()
-        .markdown_activity(&first)
-        .unwrap();
-    let expected_second = app
-        .ws
-        .session_access(app.current_session_id())
-        .unwrap()
-        .markdown_activity(&second)
-        .unwrap();
+    let snapshot = app.snapshot().unwrap();
+    let expected_first =
+        crate::session::round_document_activity(snapshot, snapshot.access().round(&first).unwrap());
+    let expected_second = crate::session::round_document_activity(
+        snapshot,
+        snapshot.access().round(&second).unwrap(),
+    );
 
     app.win.views.get_mut(view).sel = Some(first_slot);
     frame(&mut app, &mut terminal);
@@ -601,7 +557,11 @@ fn detail_copy_is_complete_regardless_of_viewport_scroll_and_metadata_state() {
         "metadata":{"history_sequence":1},
         "payload":{"type":"message","role":"assistant","content":body}
     });
-    reader.push(format!("{row}\n").as_bytes());
+    let usage = serde_json::json!({
+        "type":"token_usage_record",
+        "payload":{"response_id":"r","usage":{}}
+    });
+    reader.push(format!("{row}\n{usage}\n").as_bytes());
     let mut app = App::from_session(reader.finish());
     let pane = app.win.layout.focus();
     app.set_kind_in(pane, pane::Kind::Detail);
@@ -610,23 +570,21 @@ fn detail_copy_is_complete_regardless_of_viewport_scroll_and_metadata_state() {
     frame(&mut app, &mut terminal);
     assert!(!body_text(&app, &terminal, pane).contains("unique-line-79"));
 
-    let activity = app
+    let round_id = app
         .detail_id(pane)
         .and_then(|target| match target.id {
             DetailId::Imported(id) => Some(id),
             _ => None,
         })
         .unwrap();
-    let group = app
-        .ws
-        .default_session()
-        .projection()
-        .group(&activity)
-        .cloned()
-        .expect("grouped inference");
     let snapshot = app.snapshot().unwrap();
-    let expected_content = crate::session::grouped_content(snapshot, &group).unwrap();
-    let expected_full = crate::session::grouped_activity(snapshot, &group).unwrap();
+    let round = snapshot.access().round(&round_id).unwrap();
+    let expected_content = crate::session::round_content_with_expansion(
+        snapshot,
+        round,
+        &std::collections::BTreeMap::new(),
+    );
+    let expected_full = crate::session::round_document_activity(snapshot, round);
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
     let collapsed = app.take_markdown_copy().unwrap();
@@ -741,39 +699,8 @@ fn global_ctrl_c_semantics_and_clipboard_copy_remain_unchanged_by_detail_copy() 
 
 #[test]
 fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
-    use crate::session::Ingestor;
-    let commentary = "I’ll check the accepted evaluation and repository state first, then trace the existing import path and use its fixtures to verify incremental replay.";
-    let assistant_markdown = "# Result\n\n- one\n- two\n\n```rust\nfn main() {}\n```";
-    let literal_json = r#"{"exit_code":3,"output":"literal"}"#;
-    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
-    for row in [
-        serde_json::json!({
-            "type":"response_item",
-            "metadata":{"history_sequence":1},
-            "payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":commentary}],"status":"completed"}
-        }),
-        serde_json::json!({
-            "type":"response_item",
-            "metadata":{"history_sequence":2},
-            "payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":assistant_markdown}],"status":"completed"}
-        }),
-        serde_json::json!({
-            "type":"event_msg",
-            "payload":{
-                "type":"item_completed",
-                "item":{
-                    "id":"cmd1","type":"CommandExecution",
-                    "command":["pwsh.exe","-NoProfile","-Command","first\nsecond"],
-                    "cwd":"repo","parsed_cmd":[{"path":"src/a.rs"}],
-                    "exit_code":0,"duration":{"secs":0,"nanos":12},
-                    "aggregated_output":literal_json,"status":"completed"
-                }
-            }
-        }),
-    ] {
-        reader.push(format!("{row}\n").as_bytes());
-    }
-    let mut app = App::from_session(reader.finish());
+    let session = load("codex", "codex.jsonl");
+    let mut app = App::from_session(session);
     let mut terminal = Terminal::new(TestBackend::new(180, 30)).unwrap();
     let wall = app.win.layout.focus();
     let detail = app
@@ -784,31 +711,21 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
     app.set_kind_in(detail, pane::Kind::Detail);
     let view = app.view_id(wall, None).unwrap();
     frame(&mut app, &mut terminal);
-    let session = app.current_session_id();
     let mut collapsed = Vec::new();
     for slot in 0..app.slots(app.win.views.get(view)) {
-        let DetailId::Imported(activity_id) = app.slot_id(view, slot).id else {
-            panic!("expected imported brick");
+        let DetailId::Imported(round_id) = app.slot_id(view, slot).id else {
+            panic!("expected imported round");
         };
         app.win.views.get_mut(view).sel = Some(slot);
         frame(&mut app, &mut terminal);
-        let access = app.ws.session_access(session).unwrap();
-        let group = app
-            .ws
-            .default_session()
-            .projection()
-            .group(&activity_id)
-            .cloned();
-        let (expected_content, expected_full) = match &group {
-            Some(group) => (
-                crate::session::grouped_content(app.snapshot().unwrap(), group).unwrap(),
-                crate::session::grouped_activity(app.snapshot().unwrap(), group).unwrap(),
-            ),
-            None => (
-                access.markdown_activity_content(&activity_id).unwrap(),
-                access.markdown_activity(&activity_id).unwrap(),
-            ),
-        };
+        let snapshot = app.snapshot().unwrap();
+        let round = snapshot.access().round(&round_id).unwrap();
+        let expected_content = crate::session::round_content_with_expansion(
+            snapshot,
+            round,
+            &std::collections::BTreeMap::new(),
+        );
+        let expected_full = crate::session::round_document_activity(snapshot, round);
         let copy = app
             .hits
             .detail_copy_buttons
@@ -823,7 +740,7 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
         assert!(!copied.contains("- Activity ID:"));
         assert!(!copied.contains("- Duration:"));
         assert!(!copied.contains("## Evidence"));
-        collapsed.push((activity_id.clone(), copied));
+        collapsed.push((round_id.clone(), copied));
 
         let metadata = app
             .hits
@@ -853,21 +770,12 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
         .map(|(_, text)| text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(all_collapsed.contains(commentary));
-    assert!(all_collapsed.contains("## Agent Feedback · progress"));
-    assert!(all_collapsed.contains("\nSession · "));
-    assert!(all_collapsed.contains(assistant_markdown));
-    assert!(all_collapsed.contains("## Agent Feedback · final answer"));
-    let command_copied = collapsed
-        .iter()
-        .find(|(_, text)| text.contains("## Action"))
-        .map(|(_, text)| text.as_str())
-        .expect("command copy");
-    assert!(command_copied.contains("Action  done"));
-    assert!(command_copied.contains("```powershell\nfirst\nsecond\n```"));
-    assert!(command_copied.contains(literal_json));
-    assert!(!command_copied.contains("```json"));
-    assert!(!command_copied.contains("- Exit code:"));
+    assert!(all_collapsed.contains("example 8"));
+    assert!(all_collapsed.contains("example 16"));
+    assert!(all_collapsed.contains("Round 01"));
+    assert!(all_collapsed.contains("example_tool"));
+    assert!(all_collapsed.contains("sample output 24"));
+    assert!(!all_collapsed.contains("Original invocation · raw"));
 }
 
 #[test]
@@ -932,38 +840,23 @@ fn detail_copy_metadata_state_is_independent_per_pane_with_follow_and_pin() {
     app.set_kind_in(right, pane::Kind::Detail);
     let view = app.view_id(wall, None).unwrap();
     let (first, second, first_slot, second_slot) = {
-        let record = app.ws.default_session();
-        let projection = record.projection();
-        let access = app.ws.session_access(app.current_session_id()).unwrap();
-        let picked: Vec<(String, usize)> = access
-            .activities()
-            .filter(|activity| {
-                matches!(
-                    activity.kind(),
-                    crate::session::Kind::Tool
-                        | crate::session::Kind::Command
-                        | crate::session::Kind::FileChange
-                ) && projection.wall.brick_id(activity.id()) == Some(activity.id())
-            })
-            .take(2)
-            .map(|activity| {
-                (
-                    activity.id().to_owned(),
-                    projection.brick_slot(activity.id()).unwrap(),
-                )
-            })
-            .collect();
-        (
-            picked[0].0.clone(),
-            picked[1].0.clone(),
-            picked[0].1,
-            picked[1].1,
-        )
+        let ids = app.wall_ids().to_vec();
+        assert!(ids.len() >= 2);
+        (ids[0].clone(), ids[1].clone(), 0, 1)
     };
-    let access = app.ws.session_access(app.current_session_id()).unwrap();
-    let first_content = access.markdown_activity_content(&first).unwrap();
-    let first_full = access.markdown_activity(&first).unwrap();
-    let second_content = access.markdown_activity_content(&second).unwrap();
+    let snapshot = app.snapshot().unwrap();
+    let first_content = crate::session::round_content_with_expansion(
+        snapshot,
+        snapshot.access().round(&first).unwrap(),
+        &std::collections::BTreeMap::new(),
+    );
+    let first_full =
+        crate::session::round_document_activity(snapshot, snapshot.access().round(&first).unwrap());
+    let second_content = crate::session::round_content_with_expansion(
+        snapshot,
+        snapshot.access().round(&second).unwrap(),
+        &std::collections::BTreeMap::new(),
+    );
     assert!(!first_content.contains("- Activity ID:"));
     assert!(first_full.contains("- Activity ID:"));
     assert!(!second_content.contains("- Activity ID:"));
@@ -1367,8 +1260,10 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
     let view = app.view_id(wall, None).unwrap();
     frame(&mut app, &mut terminal);
     let mut copied = Vec::new();
+    let mut expanded_all = Vec::new();
     for slot in 0..app.slots(app.win.views.get(view)) {
         app.win.views.get_mut(view).sel = Some(slot);
+        app.detail_view_mut(detail).viewport.metadata = false;
         frame(&mut app, &mut terminal);
         let button = app
             .hits
@@ -1382,23 +1277,44 @@ fn detail_copy_outputs_human_readable_markdown_for_representative_content() {
             app.take_markdown_copy()
                 .unwrap_or_else(|| panic!("no copied Markdown for slot {slot}")),
         );
+        app.detail_view_mut(detail).viewport.metadata = true;
+        frame(&mut app, &mut terminal);
+        let button = app
+            .hits
+            .detail_copy_buttons
+            .iter()
+            .find(|(pane, _)| *pane == detail)
+            .expect("Detail Copy control")
+            .1;
+        click(&mut app, button);
+        expanded_all.push(app.take_markdown_copy().unwrap());
+        app.detail_view_mut(detail).viewport.metadata = false;
     }
     let all = copied.join("\n----\n");
     for expected in [
         "plain user text\nsecond line",
         assistant_markdown,
-        "## Thinking",
+        "## Reasoning",
         "Visible reasoning line",
-        "## Action\n\n```powershell\nfirst\nsecond\n```",
-        "## Tool Result\n\n```text\nline one\nline two\n```",
-        "## Action · shell\n\n- `cmd`:\n\n```bash\necho one\necho two\n```",
-        "- `path`: src/lib.rs",
-        "## Tool Result\n\n```text\ntool result\nline two\n```",
-        "## Action · Update\n\n- `Path`: src/example.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
-        "## Action · Add\n\n- `Path`: src/new.rs\n\n```text\nnew\nfile\n```",
-        "## Tool Result · error output\n\n```text\nwarning text\n```",
+        "## Operation 1 · Generic tool",
+        "- `Tool`: shell",
+        "echo one\\necho two",
+        "tool result\nline two",
     ] {
         assert!(all.contains(expected), "missing {expected:?}\n{all}");
+    }
+    let expanded = expanded_all.join("\n----\n");
+    for expected in [
+        "src/example.rs",
+        "new\nfile",
+        "warning text",
+        "first\nsecond",
+        "Supplementary",
+    ] {
+        assert!(
+            expanded.contains(expected),
+            "missing {expected:?}\n{expanded}"
+        );
     }
     for forbidden in [
         "Raw record",

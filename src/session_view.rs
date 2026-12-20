@@ -41,31 +41,36 @@ const PAN_STEP: isize = 3;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum WallMode {
     #[default]
-    Execution,
+    Round,
     Context,
 }
 
 impl WallMode {
+    /// Compatibility alias for saved layouts/configuration that still name the
+    /// retired Execution mode. New code and saved modes use Round.
+    #[allow(non_upper_case_globals, dead_code)]
+    pub(crate) const Execution: Self = Self::Round;
+
     /// Every mode in switching order. New modes are appended here.
-    pub(crate) const ALL: [Self; 2] = [Self::Execution, Self::Context];
+    pub(crate) const ALL: [Self; 2] = [Self::Round, Self::Context];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Execution => "Execution",
+            Self::Round => "Round",
             Self::Context => "Context",
         }
     }
 
     pub(crate) fn short_label(self) -> &'static str {
         match self {
-            Self::Execution => "Exec",
+            Self::Round => "Rnd",
             Self::Context => "Ctx",
         }
     }
 
     pub(crate) fn initial(self) -> &'static str {
         match self {
-            Self::Execution => "E",
+            Self::Round => "R",
             Self::Context => "C",
         }
     }
@@ -426,7 +431,7 @@ mod tests {
         assert_eq!(views.len(), 2);
         assert_eq!(views.get(first).id(), first);
         assert_eq!(views.get(first).session, Some(session));
-        assert_eq!(views.get(first).mode, WallMode::Execution);
+        assert_eq!(views.get(first).mode, WallMode::Round);
         assert_eq!(views.get(first).slots, 0);
         assert_eq!(
             views.get(first).state(WallMode::Context).slots,
@@ -442,13 +447,13 @@ mod tests {
 
     #[test]
     fn wall_modes_cycle_through_every_listed_mode() {
-        let mut mode = WallMode::Execution;
+        let mut mode = WallMode::Round;
         let mut seen = Vec::new();
         for _ in 0..WallMode::ALL.len() {
             seen.push(mode);
             mode = mode.next();
         }
         assert_eq!(seen, WallMode::ALL);
-        assert_eq!(mode, WallMode::Execution);
+        assert_eq!(mode, WallMode::Round);
     }
 }

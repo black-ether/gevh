@@ -94,16 +94,12 @@ fn matching_activity_ids_in_two_records_never_resolve_across_sessions() {
     let probe = App::from_session(full.clone());
     let shared = probe
         .wall_ids()
-        .iter()
-        .find(|id| {
-            full.resolve(id)
-                .is_some_and(|activity| activity.round.is_none())
-        })
+        .first()
         .cloned()
-        .expect("a standalone projected brick");
+        .expect("a projected round brick");
     let mut second = full.clone();
-    // Same activity identities, different display order: the shared id lands on
-    // a different projected slot in the second record.
+    // Same activity identities, different display order: the shared round id
+    // lands on a different projected slot in the second record.
     let moved = second
         .activities
         .iter()
@@ -145,11 +141,11 @@ fn matching_activity_ids_in_two_records_never_resolve_across_sessions() {
     assert_eq!(app.slot_id(first_view, first_slot), first_target);
     assert_eq!(app.slot_id(second_view, second_slot), second_target);
     assert_eq!(
-        app.slot_in_wall(&first_target, WallMode::Execution),
+        app.slot_in_wall(&first_target, WallMode::Round),
         Some(first_slot)
     );
     assert_eq!(
-        app.slot_in_wall(&second_target, WallMode::Execution),
+        app.slot_in_wall(&second_target, WallMode::Round),
         Some(second_slot)
     );
     assert_eq!(app.target_event_index(&first_target), Some(first_slot));
@@ -176,10 +172,10 @@ fn a_removed_session_id_never_resolves_against_a_newly_allocated_session() {
 
     // The old SessionId names a missing session even though the new record has
     // the same activity id at slot 0.
-    assert_eq!(app.slot_in_wall(&old_target, WallMode::Execution), None);
+    assert_eq!(app.slot_in_wall(&old_target, WallMode::Round), None);
     assert_eq!(app.target_event_index(&old_target), None);
     let rebound = DetailTarget::new(new_session, old_target.id.clone());
-    assert_eq!(app.slot_in_wall(&rebound, WallMode::Execution), Some(0));
+    assert_eq!(app.slot_in_wall(&rebound, WallMode::Round), Some(0));
     assert_eq!(app.target_event_index(&rebound), Some(0));
 }
 
@@ -389,7 +385,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
         view.follow = false;
         view.wall_anchor = Some((stale_saved.clone(), 2));
         view.reveal_mapped = true;
-        let execution = view.state_mut(WallMode::Execution);
+        let execution = view.state_mut(WallMode::Round);
         execution.sel = Some(1);
         execution.wall_anchor = Some((stale_saved.clone(), 4));
         execution.scroll = 9;
@@ -438,7 +434,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     assert!(!view.follow, "replacement changed Follow");
     assert!(view.wall_anchor.is_none());
     assert!(!view.reveal_mapped);
-    let execution = view.state(WallMode::Execution);
+    let execution = view.state(WallMode::Round);
     assert!(execution.sel.is_none());
     assert_eq!(execution.scroll, 0);
     assert!(execution.wall_anchor.is_none());
@@ -446,7 +442,7 @@ fn recording_replacement_rebinds_views_and_clears_stale_inspection_state() {
     let detail_view = &app.detail_view(detail).unwrap();
     assert!(detail_view.pinned.is_none());
     assert!(detail_view.viewport.event.is_none());
-    assert_eq!(app.slot_in_wall(&stale_saved, WallMode::Execution), None);
+    assert_eq!(app.slot_in_wall(&stale_saved, WallMode::Round), None);
     assert_eq!(app.target_event_index(&stale_target), None);
     assert_ne!(app.detail_id(detail), Some(stale_target));
     assert_eq!(app.win.views.get(other_view).session, Some(other_session));

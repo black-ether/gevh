@@ -94,17 +94,6 @@ fn parent(link: &Link) -> Option<(&str, Evidence)> {
     }
 }
 
-/// Execution-wall brick order derived from the current snapshot.
-#[cfg(test)]
-pub(crate) fn wall_order(s: &Session) -> Vec<&Activity> {
-    let projection = crate::session::wall_projection(s);
-    projection
-        .bricks
-        .iter()
-        .filter_map(|id| s.resolve(id))
-        .collect()
-}
-
 fn text(lines: &mut Vec<String>, value: &str) {
     lines.extend(
         value
@@ -134,9 +123,11 @@ struct Body<'a> {
 }
 
 impl Body<'_> {
-    fn animate(&mut self, start: usize, record: usize, unit: Unit) {
+    fn animate(&mut self, start: usize, record: usize, unit: Unit) -> bool {
         if let Some(reveal) = &mut self.reveal {
-            reveal.apply(&mut self.lines, start, record, unit);
+            reveal.apply(&mut self.lines, start, record, unit)
+        } else {
+            true
         }
     }
 
@@ -248,6 +239,7 @@ impl Body<'_> {
     fn document(&mut self, document: document::Document) {
         let mut index = 0usize;
         let mut collapsed = false;
+        let mut last_reveal: Option<(usize, Unit, bool)> = None;
         while index < document.blocks.len() {
             if let document::BlockKind::Section(title) = &document.blocks[index].kind {
                 let title = title.clone();
@@ -274,6 +266,26 @@ impl Body<'_> {
                 index += 1;
                 continue;
             }
+            if let Some(gate) = document.blocks[index].gate {
+                if let Some(reveal) = &mut self.reveal {
+                    let unit = match gate.unit {
+                        document::RevealUnit::Text => Unit::Text,
+                        document::RevealUnit::Output => Unit::Output,
+                        document::RevealUnit::Lines => Unit::Lines,
+                    };
+                    let same_group_incomplete =
+                        last_reveal.is_some_and(|(record, last, complete)| {
+                            record == gate.record && last == unit && !complete
+                        });
+                    if same_group_incomplete || !reveal.complete(gate.record, unit, gate.units) {
+                        index += 1;
+                        continue;
+                    }
+                }
+                self.block(&document.blocks[index].kind);
+                index += 1;
+                continue;
+            }
             let Some(spec) = document.blocks[index].reveal else {
                 self.block(&document.blocks[index].kind);
                 index += 1;
@@ -292,7 +304,8 @@ impl Body<'_> {
                 document::RevealUnit::Output => Unit::Output,
                 document::RevealUnit::Lines => Unit::Lines,
             };
-            self.animate(start, spec.record, unit);
+            let complete = self.animate(start, spec.record, unit);
+            last_reveal = Some((spec.record, unit, complete));
         }
     }
 }
@@ -639,7 +652,7 @@ pub(crate) fn content_playback_detail_interactive(
             player,
             rate,
             pending: false,
-            activity: s.resolve(view.id).expect("activity from current snapshot"),
+            activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
@@ -693,7 +706,7 @@ pub(crate) fn grouped_playback_detail_interactive(
             player,
             rate,
             pending: false,
-            activity: s.resolve(view.id).expect("activity from current snapshot"),
+            activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
@@ -725,7 +738,7 @@ pub(crate) fn action_playback_detail_interactive(
             player,
             rate,
             pending: false,
-            activity: s.resolve(view.id).expect("activity from current snapshot"),
+            activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
@@ -739,6 +752,133 @@ pub(crate) fn action_playback_detail_interactive(
         pending,
         sections: body.sections,
     }
+}
+
+pub(crate) fn round_playback_detail_interactive(
+    s: &Session,
+    round: crate::session::RoundResource<'_>,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
+    let model = round.model();
+    let mut body = Body {
+        lines: vec![],
+        palette,
+        reveal: player.map(|player| Reveal {
+            player,
+            rate,
+            pending: false,
+            activity: Some(model.activity()),
+        }),
+        focused_section: sections.1.map(str::to_owned),
+        sections: Vec::new(),
+    };
+    let mut document = document::round(s, &round);
+    document.apply_section_expansion(sections.0);
+    body.document(document);
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    GroupedDetail {
+        lines: body.lines,
+        pending,
+        sections: body.sections,
+    }
+}
+
+pub(crate) fn round_metadata(
+    s: &Session,
+    round: crate::session::RoundResource<'_>,
+) -> Vec<Line<'static>> {
+    let mut lines = metadata(s, round.model().activity());
+    for child in round.children() {
+        match child {
+            crate::session::RoundChild::Execution(execution) => {
+                lines.push(Line::default());
+                lines.push(Line::raw(format!("Execution · {}", execution.id())));
+                lines.extend(metadata(s, execution.activity().activity()));
+                for command in execution.commands() {
+                    lines.push(Line::default());
+                    lines.push(Line::raw(format!("Command · {}", command.id())));
+                    lines.extend(metadata(s, command.activity()));
+                }
+            }
+            crate::session::RoundChild::Activity(activity) => {
+                lines.push(Line::default());
+                lines.push(Line::raw(format!("Standalone · {}", activity.id())));
+                lines.extend(metadata(s, activity.activity()));
+            }
+            _ => (),
+        }
+    }
+    lines
+}
+
+pub(crate) fn round_file(
+    session: &Session,
+    round: crate::session::RoundResource<'_>,
+) -> Option<std::path::PathBuf> {
+    for child in round.children() {
+        match child {
+            crate::session::RoundChild::Execution(execution) => {
+                if let Some(path) = file(session, execution.activity().activity()) {
+                    return Some(path);
+                }
+                for command in execution.commands() {
+                    if let Some(path) = file(session, command.activity()) {
+                        return Some(path);
+                    }
+                }
+            }
+            crate::session::RoundChild::Activity(activity) => {
+                if let Some(path) = file(session, activity.activity()) {
+                    return Some(path);
+                }
+            }
+            _ => (),
+        }
+    }
+    None
+}
+
+pub(crate) fn supplementary_playback_detail_interactive(
+    s: &Session,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
+    let mut body = Body {
+        lines: vec![],
+        palette,
+        reveal: player.map(|player| Reveal {
+            player,
+            rate,
+            pending: false,
+            activity: None,
+        }),
+        focused_section: sections.1.map(str::to_owned),
+        sections: Vec::new(),
+    };
+    let mut document = document::supplementary(s);
+    document.apply_section_expansion(sections.0);
+    body.document(document);
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    GroupedDetail {
+        lines: body.lines,
+        sections: body.sections,
+        pending,
+    }
+}
+
+pub(crate) fn supplementary_metadata(s: &Session) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (category, activity) in document::supplementary_activities(s) {
+        lines.push(Line::raw(format!("{} · {}", category, activity.id())));
+        lines.extend(metadata(s, activity.activity()));
+        lines.push(Line::default());
+    }
+    lines
 }
 
 pub(crate) fn action_metadata(

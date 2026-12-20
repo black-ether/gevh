@@ -45,7 +45,7 @@ fn each_session_tab_and_pane_owns_a_distinct_session_view() {
     assert_eq!(app.view_id(left, Some(2)), None);
     assert!(!app.win.views.contains(second_extra));
     assert_eq!(app.view_id(left, Some(1)), Some(first_extra));
-    assert_eq!(app.win.views.get(first_extra).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(first_extra).mode, WallMode::Round);
 
     // Closing a pane takes every view it owned, and no other pane's.
     app.win.layout.set_focus(right);
@@ -83,7 +83,7 @@ fn two_panes_render_different_modes_in_one_frame() {
     assert_ne!(left_view, right_view);
     assert_eq!(
         app.win.views.get(left_view).mode,
-        WallMode::Execution,
+        WallMode::Round,
         "the left pane kept Execution"
     );
     assert_eq!(
@@ -132,9 +132,9 @@ fn two_panes_render_different_modes_in_one_frame() {
     // Leaving Context on the right leaves the left pane where it was.
     click(&mut app, button);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.views.get(right_view).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(right_view).mode, WallMode::Round);
     assert_eq!(app.win.views.get(right_view).slots, app.wall_ids().len());
-    assert_eq!(app.win.views.get(left_view).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Round);
     assert_eq!(app.win.views.get(left_view).slots, app.wall_ids().len());
 }
 
@@ -168,7 +168,7 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     assert_eq!(app.win.views.get(extra).slots, app.context().count);
     assert_eq!(
         app.win.views.get(wall).mode,
-        WallMode::Execution,
+        WallMode::Round,
         "the pane's Session tab kept Execution"
     );
     assert_eq!(app.win.views.get(wall).slots, app.wall_ids().len());
@@ -187,7 +187,7 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     click(&mut app, wall_tab);
     frame(&mut app, &mut terminal);
     assert_eq!(app.kind_in(0), Kind::Wall);
-    assert_eq!(app.win.views.get(wall).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(wall).mode, WallMode::Round);
     assert_eq!(app.win.views.get(extra).mode, WallMode::Context);
 
     let extra_tab = tab(&app, Kind::SessionTab(1));
@@ -242,13 +242,13 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
     let left_view = app.view_id(left, None).unwrap();
     let right_view = app.view_id(right, None).unwrap();
     assert_eq!(app.win.views.get(right_view).mode, WallMode::Context);
-    let execution_id = app
+    let round_id = app
         .win
         .views
         .get(left_view)
         .sel
         .map(|slot| app.wall_ids()[slot].clone())
-        .expect("the Execution view has a selection");
+        .expect("the Round view has a selection");
     let context_slot = app
         .win
         .views
@@ -258,10 +258,10 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
     let context_id = app.slot_id(right_view, context_slot);
 
     let updated = ingest(&[first, second]);
-    let expected = (crate::execution::wall_order(&updated).len(), {
-        let context = crate::context::Context::new(&updated);
-        context.count
-    });
+    let expected = (
+        updated.access().rounds().count(),
+        crate::context::Context::new(&updated).count,
+    );
     app.install_snapshot(updated);
     app.sync_wall();
 
@@ -275,8 +275,8 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
             .get(left_view)
             .sel
             .map(|slot| app.wall_ids()[slot].clone()),
-        Some(execution_id),
-        "the Execution view kept the activity it was inspecting"
+        Some(round_id),
+        "the Round view kept the round it was inspecting"
     );
     assert_eq!(
         app.win
@@ -330,7 +330,7 @@ fn closing_and_reopening_a_session_tab_leaves_surviving_views_alone() {
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(extra).mode, WallMode::Context);
     let wall_before = inspection(&app, wall_view);
-    assert_eq!(wall_before.mode, WallMode::Execution);
+    assert_eq!(wall_before.mode, WallMode::Round);
 
     // Alt+W closes S1 and takes its view with it.
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
@@ -344,7 +344,7 @@ fn closing_and_reopening_a_session_tab_leaves_surviving_views_alone() {
     frame(&mut app, &mut terminal);
     let reopened = app.view_id(0, Some(1)).unwrap();
     assert_ne!(reopened, extra);
-    assert_eq!(app.win.views.get(reopened).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(reopened).mode, WallMode::Round);
     assert_eq!(inspection(&app, wall_view), wall_before);
 }
 
@@ -469,12 +469,12 @@ fn restart_completion_and_replacement_have_distinct_reset_rules() {
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(execution).size, execution_size);
     assert_eq!(app.win.views.get(context).size, context_size);
-    assert_eq!(app.win.views.get(execution).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(execution).mode, WallMode::Round);
     assert_eq!(app.win.views.get(context).mode, WallMode::Context);
     assert!(app.wall_ids().len() < 8);
 
     // Seeking within the same recording keeps Follow and size; only positions move.
-    app.seek(Duration::from_secs(40));
+    app.seek(Duration::MAX);
     frame(&mut app, &mut terminal);
     assert!(app.wall_ids().len() > 8);
     assert_eq!(app.win.views.get(execution).size, execution_size);
@@ -518,7 +518,7 @@ fn restarting_the_demo_stream_drops_positions_that_name_the_old_session() {
         view.context_panned = true;
         view.wall_anchor = Some((stale.clone(), 3));
         view.reveal_mapped = true;
-        let execution = view.state_mut(WallMode::Execution);
+        let execution = view.state_mut(WallMode::Round);
         execution.size = Size::Compact;
         execution.sel = Some(0);
         execution.scroll = 4;
@@ -541,7 +541,7 @@ fn restarting_the_demo_stream_drops_positions_that_name_the_old_session() {
     assert!(!view.reveal_mapped);
     assert!(view.sel.is_none());
     assert!(view.follow, "a live stream should follow after a restart");
-    let execution = view.state(WallMode::Execution);
+    let execution = view.state(WallMode::Round);
     assert_eq!(
         execution.size,
         Size::Compact,

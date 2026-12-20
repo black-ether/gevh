@@ -26,6 +26,8 @@ pub use markdown::*;
 pub(crate) use markdown::{
     action_activity, action_content_with_expansion, activity_content_with_expansion,
     grouped_activity, grouped_content, grouped_content_with_expansion,
+    round_content_with_expansion, round_document_activity, supplementary_content_with_expansion,
+    supplementary_document,
 };
 pub use model::*;
 pub use operations::{

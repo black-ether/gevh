@@ -85,9 +85,15 @@ pub struct OperationResult<'a> {
     raw_value: Option<&'a Value>,
     parsed: Option<Value>,
     evidence: Evidence,
+    line: Option<usize>,
 }
 
 impl<'a> OperationResult<'a> {
+    /// Record line of the occurrence that delivered this result, when recorded.
+    /// Playback reveal gating uses this source line without re-projecting.
+    pub fn source_line(&self) -> Option<usize> {
+        self.line
+    }
     pub fn text(&self) -> Option<&str> {
         self.text
     }
@@ -152,9 +158,14 @@ pub struct ExecutionWrapper<'a> {
     duration: Option<Duration>,
     text: Option<&'a str>,
     evidence: Evidence,
+    line: Option<usize>,
 }
 
 impl<'a> ExecutionWrapper<'a> {
+    /// Record line of the occurrence that delivered this wrapper, when recorded.
+    pub fn source_line(&self) -> Option<usize> {
+        self.line
+    }
     pub fn status(&self) -> Option<Status> {
         self.status
     }
@@ -1113,6 +1124,7 @@ fn parse_wrapper<'a>(text: &'a str, evidence: Evidence) -> Option<ExecutionWrapp
         duration,
         text: Some(text),
         evidence,
+        line: None,
     })
 }
 
@@ -3342,7 +3354,10 @@ fn call_line(activity: &Activity) -> Option<usize> {
 }
 
 fn direct_arguments(call: &Value) -> OperationArguments {
-    let arguments = call.get("arguments").filter(|value| !value.is_null());
+    let arguments = call
+        .get("arguments")
+        .filter(|value| !value.is_null())
+        .or_else(|| call.get("input").filter(|value| !value.is_null()));
     match arguments {
         Some(Value::String(raw)) => {
             let value = serde_json::from_str::<Value>(raw).ok();
@@ -3601,6 +3616,26 @@ fn result_content(session: &Session, activity_index: usize, detail_index: usize)
     session.content.get(occurrence.content_id.as_deref()?)
 }
 
+fn result_source_line(session: &Session, source: &ResultSource) -> Option<usize> {
+    let (activity_index, detail_index) = match source {
+        ResultSource::Whole {
+            activity_index,
+            detail_index,
+        }
+        | ResultSource::Text {
+            activity_index,
+            detail_index,
+            ..
+        } => (*activity_index, *detail_index),
+    };
+    session
+        .activities
+        .get(activity_index)?
+        .details
+        .get(detail_index)
+        .map(|occurrence| occurrence.line)
+}
+
 fn result_source_value<'a>(session: &'a Session, source: &ResultSource) -> Option<&'a Value> {
     match source {
         ResultSource::Whole {
@@ -3689,6 +3724,7 @@ fn materialize_result<'a>(
         raw_value,
         parsed: result.parsed.clone(),
         evidence: result.evidence,
+        line: result_source_line(session, &result.source),
     }
 }
 
@@ -5208,5 +5244,6 @@ pub(crate) fn materialize_wrapper<'a>(
                 .expect("wrapper text source belongs to this session"),
         ),
         evidence: wrapper.evidence,
+        line: result_source_line(session, &wrapper.source),
     })
 }

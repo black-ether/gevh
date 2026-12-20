@@ -21,6 +21,8 @@ pub(crate) enum DetailId {
         round: String,
         source: crate::context::Source,
     },
+    /// Explicit supplementary collection for evidence without round ownership.
+    Supplementary,
 }
 
 /// An activity or input reference together with the session it names.
@@ -281,10 +283,12 @@ impl App {
         if self
             .detail_view(pane)
             .is_none_or(|v| !v.live && v.pinned.is_none())
-            && view.mode == WallMode::Execution
+            && view.mode == WallMode::Round
         {
             self.ws.get(view.session?)?;
-            return view.sel.filter(|&i| i < self.slots(view));
+            if let Some(index) = view.sel.filter(|&i| i < self.slots(view)) {
+                return Some(index);
+            }
         }
         let target = self.detail_id(pane)?;
         self.target_event_index(&target)
@@ -297,11 +301,26 @@ impl App {
         let record = self.ws.get(target.session)?;
         match &target.id {
             DetailId::Demo(id) => record.events().iter().position(|e| e.id == *id),
-            DetailId::Imported(id) => record.projection().brick_slot(id),
+            DetailId::Imported(id) => {
+                if let Some(slot) = record.projection().brick_slot(id) {
+                    Some(slot)
+                } else if record
+                    .snapshot()
+                    .is_some_and(|snapshot| snapshot.resolve(id).is_some())
+                {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
             DetailId::Input { round, source } => {
                 record.projection().context.slot(round, Some(*source))?;
                 record.projection().brick_slot(round)
             }
+            DetailId::Supplementary => record.snapshot().and_then(|snapshot| {
+                (!crate::session::document::supplementary_activities(snapshot).is_empty())
+                    .then_some(0)
+            }),
         }
     }
 
@@ -351,10 +370,22 @@ impl App {
             return self.resolve_target(target);
         }
         let view = self.win.views.get(self.default_view_id()?);
-        self.ws.get(view.session?)?;
+        let record = self.ws.get(view.session?)?;
         view.sel
             .filter(|&i| i < self.slots(view))
             .map(|i| self.slot_id(view.id(), i))
+            .or_else(|| {
+                if view.mode == WallMode::Round
+                    && self.slots(view) == 0
+                    && record.snapshot().is_some_and(|snapshot| {
+                        !crate::session::document::supplementary_activities(snapshot).is_empty()
+                    })
+                {
+                    Some(DetailTarget::new(view.session?, DetailId::Supplementary))
+                } else {
+                    None
+                }
+            })
     }
 
     /// Whether a stored target still names an available activity in its own
@@ -439,19 +470,34 @@ impl App {
         let Some(target) = self.detail_id(pane) else {
             return Vec::new();
         };
-        let DetailId::Imported(id) = &target.id else {
-            return Vec::new();
-        };
         let Some(record) = self.ws.get(target.session) else {
             return Vec::new();
         };
         let Some(snapshot) = record.snapshot() else {
             return Vec::new();
         };
+        if matches!(target.id, DetailId::Supplementary) {
+            return crate::session::document::supplementary(snapshot)
+                .blocks
+                .iter()
+                .filter_map(|block| match &block.kind {
+                    crate::session::document::BlockKind::Section(_) => {
+                        Some((block.section_key.clone(), block.collapsed))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        let DetailId::Imported(id) = &target.id else {
+            return Vec::new();
+        };
         if snapshot.resolve(id).is_none() {
             return Vec::new();
         }
-        let document = if let Some(action) = record.projection().wall.action(id) {
+        let in_context = self.detail_mode().is_context();
+        let document = if !in_context && snapshot.access().round(id).is_some() {
+            crate::session::document::round(snapshot, &snapshot.access().round(id).unwrap())
+        } else if let Some(action) = record.projection().wall.action(id) {
             crate::session::document::action(snapshot, action)
         } else if let Some(group) = record.projection().group(id) {
             crate::session::document::inference(snapshot, group)
@@ -537,7 +583,7 @@ impl App {
         viewport.reveal_focused_section = true;
     }
 
-    pub(super) fn toggle_detail_section(&mut self, pane: crate::bsp::PaneId, key: &str) {
+    pub(crate) fn toggle_detail_section(&mut self, pane: crate::bsp::PaneId, key: &str) {
         let Some(default_collapsed) = self
             .detail_sections(pane)
             .into_iter()
@@ -562,6 +608,9 @@ impl App {
         let Some(snapshot) = record.snapshot() else {
             return;
         };
+        if matches!(target.id, DetailId::Supplementary) {
+            return;
+        }
         let Some(path) = (if let DetailId::Input { round, source } = &target.id {
             let Some(slot) = record.projection().context.slot(round, Some(*source)) else {
                 return;
@@ -570,21 +619,35 @@ impl App {
                 return;
             };
             crate::execution::target(&snapshot.semantic_input(input.model, input.item).content)
+        } else if let DetailId::Imported(id) = &target.id {
+            if !self.detail_mode().is_context() {
+                if let Some(round) = snapshot.access().round(id) {
+                    crate::execution::round_file(snapshot, round)
+                } else {
+                    let Some(activity) = snapshot.resolve(id) else {
+                        return;
+                    };
+                    crate::execution::file(snapshot, activity)
+                }
+            } else {
+                let Some(index) = self.target_event_index(&target) else {
+                    return;
+                };
+                let id = if snapshot.resolve(id).is_some() {
+                    id.as_str()
+                } else {
+                    match record.projection().wall_ids.get(index) {
+                        Some(id) => id.as_str(),
+                        None => return,
+                    }
+                };
+                let Some(activity) = snapshot.resolve(id) else {
+                    return;
+                };
+                crate::execution::file(snapshot, activity)
+            }
         } else {
-            let Some(index) = self.target_event_index(&target) else {
-                return;
-            };
-            let id = match &target.id {
-                DetailId::Imported(id) if snapshot.resolve(id).is_some() => id.as_str(),
-                _ => match record.projection().wall_ids.get(index) {
-                    Some(id) => id.as_str(),
-                    None => return,
-                },
-            };
-            let Some(activity) = snapshot.resolve(id) else {
-                return;
-            };
-            crate::execution::file(snapshot, activity)
+            return;
         }) else {
             return;
         };
@@ -616,6 +679,9 @@ impl App {
                 round: String,
                 direction: crate::session::ContextDirection,
                 index: usize,
+            },
+            Supplementary {
+                session: SessionId,
             },
         }
 
@@ -670,62 +736,88 @@ impl App {
                 }
             }
             DetailId::Demo(_) => return Err("demo events have no session Markdown".into()),
+            DetailId::Supplementary => Resource::Supplementary {
+                session: target.session,
+            },
         };
         let access = self
             .ws
             .session_access(match &resource {
                 Resource::Activity { session, .. }
                 | Resource::ContextRound { session, .. }
-                | Resource::ContextOccurrence { session, .. } => *session,
+                | Resource::ContextOccurrence { session, .. }
+                | Resource::Supplementary { session } => *session,
             })
             .ok_or_else(|| "session unavailable".to_owned())?;
         let in_context = self.detail_mode().is_context();
         let body = match &resource {
-            Resource::Activity { id, .. } => if let Some(action) = (!in_context)
-                .then(|| record.projection().wall.action(id))
-                .flatten()
-            {
-                if include_metadata {
-                    crate::session::action_activity(snapshot, action)
+            Resource::Activity { id, .. } => {
+                if let Some(round) = (!in_context).then(|| snapshot.access().round(id)).flatten() {
+                    Some(if include_metadata {
+                        crate::session::round_document_activity(snapshot, round)
+                    } else {
+                        crate::session::round_content_with_expansion(
+                            snapshot,
+                            round,
+                            &section_expansion,
+                        )
+                    })
+                } else if let Some(action) = (!in_context)
+                    .then(|| record.projection().wall.action(id))
+                    .flatten()
+                {
+                    if include_metadata {
+                        crate::session::action_activity(snapshot, action)
+                    } else {
+                        crate::session::action_content_with_expansion(
+                            snapshot,
+                            action,
+                            &section_expansion,
+                        )
+                    }
+                } else if let Some(group) = (!in_context)
+                    .then(|| record.projection().group(id))
+                    .flatten()
+                {
+                    if include_metadata {
+                        crate::session::grouped_activity(snapshot, group)
+                    } else {
+                        crate::session::grouped_content_with_expansion(
+                            snapshot,
+                            group,
+                            &section_expansion,
+                        )
+                    }
+                } else if include_metadata {
+                    access.markdown_activity(id)
                 } else {
-                    crate::session::action_content_with_expansion(
+                    let view = snapshot
+                        .semantic_activity(id)
+                        .ok_or_else(|| "selected activity unavailable".to_owned())?;
+                    Some(crate::session::activity_content_with_expansion(
                         snapshot,
-                        action,
+                        &view,
                         &section_expansion,
-                    )
+                    ))
                 }
-            } else if let Some(group) = (!in_context)
-                .then(|| record.projection().group(id))
-                .flatten()
-            {
-                if include_metadata {
-                    crate::session::grouped_activity(snapshot, group)
-                } else {
-                    crate::session::grouped_content_with_expansion(
-                        snapshot,
-                        group,
-                        &section_expansion,
-                    )
-                }
-            } else if include_metadata {
-                access.markdown_activity(id)
-            } else {
-                let view = snapshot
-                    .semantic_activity(id)
-                    .ok_or_else(|| "selected activity unavailable".to_owned())?;
-                Some(crate::session::activity_content_with_expansion(
-                    snapshot,
-                    &view,
-                    &section_expansion,
-                ))
+                .ok_or_else(|| "selected activity unavailable".to_owned())?
             }
-            .ok_or_else(|| "selected activity unavailable".to_owned())?,
             Resource::ContextRound { id, .. } => if include_metadata {
                 access.markdown_context_round(id)
             } else {
                 access.markdown_context_round_content(id)
             }
             .ok_or_else(|| "selected round unavailable".to_owned())?,
+            Resource::Supplementary { .. } => {
+                if include_metadata {
+                    crate::session::supplementary_document(snapshot)
+                } else {
+                    crate::session::supplementary_content_with_expansion(
+                        snapshot,
+                        &section_expansion,
+                    )
+                }
+            }
             Resource::ContextOccurrence {
                 round,
                 direction,
@@ -742,6 +834,7 @@ impl App {
             return Ok(body);
         }
         let summary = match &resource {
+            Resource::Supplementary { .. } => vec!["Supplementary evidence".into()],
             Resource::Activity { id, .. } | Resource::ContextRound { id, .. } => {
                 let view = snapshot
                     .semantic_activity(id)
@@ -820,6 +913,9 @@ impl App {
                 } else {
                     snapshot.resolve(id).is_some()
                 }
+            }
+            DetailId::Supplementary => {
+                !crate::session::document::supplementary_activities(snapshot).is_empty()
             }
         }
     }

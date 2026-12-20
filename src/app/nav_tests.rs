@@ -12,6 +12,7 @@ fn imported_codex_navigation_and_pin() {
     let mut app = App::from_session(session);
     assert_eq!(app.view().slots, app.wall_ids().len());
     assert_eq!(app.snapshot().unwrap().activities.len(), 169);
+    assert_eq!(app.wall_ids().len(), 42);
     assert_eq!(app.next_wakeup(), None);
     assert!(app.events().is_empty());
     let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
@@ -21,14 +22,11 @@ fn imported_codex_navigation_and_pin() {
         assert_eq!(app.view().sel, Some(i));
     }
     frame(&mut app, &mut terminal);
-    assert!(
-        app.view().scroll > 0
-            && app
-                .hits
-                .blocks
-                .iter()
-                .any(|(i, _)| *i == app.view().slots - 1)
-    );
+    assert!(app
+        .hits
+        .blocks
+        .iter()
+        .any(|(i, _)| *i == app.view().slots - 1));
     key(&mut app, KeyCode::Home);
     frame(&mut app, &mut terminal);
     let (i, area) = *app
@@ -36,47 +34,48 @@ fn imported_codex_navigation_and_pin() {
         .blocks
         .iter()
         .find(|(i, _)| {
-            app.installed_snapshot()
-                .unwrap()
-                .resolve(&app.wall_ids()[*i])
-                .unwrap()
-                .kind
-                == crate::session::Kind::Tool
+            let snapshot = app.installed_snapshot().unwrap();
+            let round_id = &app.wall_ids()[*i];
+            snapshot
+                .access()
+                .round(round_id)
+                .is_some_and(|round| round.executions().next().is_some())
         })
-        .unwrap();
+        .expect("a round with an execution");
+    let round_id = app.wall_ids()[i].clone();
     click(&mut app, area);
     assert_eq!(app.view().sel, Some(i));
     key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
-    let session = app.installed_snapshot().unwrap();
-    let id = app.wall_ids()[i].clone();
-    let native = session.execution().position(|a| a.id == id).unwrap();
-    assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
-    assert!(
-        crate::execution::metadata(session, &session.activities[native])
-            .iter()
-            .any(|line| line.to_string().contains(&id))
-    );
+    let body = app.detail_copy_markdown(0).unwrap();
+    assert!(body.contains("Execution"), "{body}");
     key(&mut app, KeyCode::Char('p'));
     app.view_mut().sel = Some(3);
-    app.installed_snapshot_mut()
-        .unwrap()
+    let snapshot = app.installed_snapshot_mut().unwrap();
+    let non_models: Vec<usize> = snapshot
         .activities
-        .swap(native, 4);
+        .iter()
+        .enumerate()
+        .filter_map(|(index, activity)| {
+            (activity.round.is_none() && activity.kind != crate::session::Kind::Model)
+                .then_some(index)
+        })
+        .collect();
+    assert!(non_models.len() >= 2);
+    snapshot.activities.swap(non_models[0], non_models[1]);
     app.sync_wall();
     frame(&mut app, &mut terminal);
     let expected_index = app
         .ws
         .default_session()
         .projection()
-        .brick_slot(&id)
-        .expect("the pinned tool still owns a brick");
+        .brick_slot(&round_id)
+        .expect("the pinned round still owns a brick");
     assert_eq!(app.detail_event_index(0), Some(expected_index));
-    assert!(body_text(&app, &terminal, 0).contains("sample input 17"));
-    assert_eq!(app.installed_snapshot().unwrap().activities[4].id, id);
+    assert!(app.detail_copy_markdown(0).unwrap().contains("Execution"));
     key(&mut app, KeyCode::Char('p'));
     assert_eq!(app.detail_event_index(0), app.view().sel);
-    assert!(app.hits.file_links.is_empty());
+    let _ = round_id;
 }
 
 #[test]
@@ -102,8 +101,8 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     let mut terminal = Terminal::new(TestBackend::new(112, 24)).unwrap();
     frame(&mut app, &mut terminal);
     let slots = app.hits.blocks.clone();
-    assert_eq!(slots.len(), 3);
-    let dot = slots[2].1;
+    assert_eq!(slots.len(), 2);
+    let dot = slots[1].1;
     assert_eq!((dot.width, dot.height), (3, 1));
     assert_eq!(
         terminal.backend().buffer()[(dot.x + 1, dot.y)].symbol(),
@@ -111,8 +110,12 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     );
     click(&mut app, dot); // Padding still belongs to the dot.
     frame(&mut app, &mut terminal);
-    assert_eq!(app.view().sel, Some(2));
-    assert!(body_text(&app, &terminal, detail).contains("#3 Model inference  done"));
+    assert_eq!(app.view().sel, Some(1));
+    let text = body_text(&app, &terminal, detail);
+    assert!(
+        text.contains("#2 Round 02") && text.contains("Model inference"),
+        "{text}"
+    );
     app.toggle_detail_pin(detail);
     key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Left);
@@ -121,20 +124,23 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     assert_eq!(app.hits.blocks, slots);
     assert_eq!(
         app.detail_id(detail),
-        Some(app.current_target(DetailId::Imported(app.wall_ids()[2].clone())))
+        Some(app.current_target(DetailId::Imported(app.wall_ids()[1].clone())))
     );
-    assert!(body_text(&app, &terminal, detail).contains("#3 Model inference"));
+    assert!(body_text(&app, &terminal, detail).contains("#2 Round 02"));
     app.toggle_detail_pin(detail);
     frame(&mut app, &mut terminal);
     let text = body_text(&app, &terminal, detail);
-    assert!(text.contains("#1 Model inference  done") && text.contains("first token 3 ms"));
+    assert!(
+        text.contains("#1 Round 01") && text.contains("Duration · 3 ms"),
+        "{text}"
+    );
     mouse(
         &mut app,
         MouseEventKind::Down(MouseButton::Left),
         dot.x + 1,
         dot.y,
     );
-    assert_eq!(app.view().sel, Some(2));
+    assert_eq!(app.view().sel, Some(1));
 }
 
 fn shift_wheel(app: &mut App, kind: MouseEventKind, pane: PaneId) {
@@ -159,12 +165,15 @@ fn shift_wheel(app: &mut App, kind: MouseEventKind, pane: PaneId) {
 fn two_session_panels_navigate_selection_scroll_and_follow_independently() {
     let mut app = App::from_session(imported_session());
     let (left, right) = two_panes(&mut app, Kind::Wall);
-    let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
     frame(&mut app, &mut terminal);
     let (left_view, right_view) = (
         app.view_id(left, None).unwrap(),
         app.view_id(right, None).unwrap(),
     );
+    app.win.views.get_mut(left_view).size = Size::Large;
+    app.win.views.get_mut(right_view).size = Size::Large;
+    frame(&mut app, &mut terminal);
     assert_ne!(left_view, right_view);
     assert_eq!(app.win.views.get(left_view).sel, Some(0));
     assert_eq!(app.win.views.get(right_view).sel, Some(0));
@@ -282,7 +291,7 @@ fn execution_and_context_panes_navigate_and_pan_independently() {
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(right_view).mode, WallMode::Context);
-    assert_eq!(app.win.views.get(left_view).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Round);
 
     // Context navigation happens in the Context pane only.
     let left_before = app.win.views.get(left_view).sel;

@@ -584,7 +584,7 @@ impl App {
     /// presentation follows the same view its selection comes from.
     pub(crate) fn detail_mode(&self) -> WallMode {
         self.default_view_id()
-            .map_or(WallMode::Execution, |id| self.win.views.get(id).mode)
+            .map_or(WallMode::Round, |id| self.win.views.get(id).mode)
     }
 
     #[cfg(test)]
@@ -1314,7 +1314,7 @@ impl App {
                 }
                 record.slot_in_wall(&saved.id, target)
             });
-            let prefer_restored = source_mode == WallMode::Execution
+            let prefer_restored = source_mode == WallMode::Round
                 && target == WallMode::Context
                 && restored.is_some()
                 && Self::same_context_subject(
@@ -1337,7 +1337,6 @@ impl App {
         let dest = view.state_mut(target);
         dest.slots = slots;
         dest.flow = Flow::default();
-        dest.reveal_mapped = mapped.is_some();
         dest.sel = if prefer_restored {
             restored
         } else {
@@ -1349,6 +1348,8 @@ impl App {
                 }
             })
         };
+        dest.reveal_mapped =
+            mapped.is_some() && !(target == WallMode::Context && dest.context_panned);
         dest.initialized = true;
         view.state_mut(source_mode).reveal_mapped = false;
         view.set_mode(target);
@@ -1366,11 +1367,11 @@ impl App {
     ) -> Option<usize> {
         let projection = record.projection();
         match (from, to) {
-            (WallMode::Context, WallMode::Execution) => {
+            (WallMode::Context, WallMode::Round) => {
                 let id = projection.context.execution_id(snapshot, slot)?;
-                projection.brick_slot(id)
+                projection.round_slot_for_activity(snapshot, id)
             }
-            (WallMode::Execution, WallMode::Context) => {
+            (WallMode::Round, WallMode::Context) => {
                 let previous = saved_target.map(|target| &target.id);
                 let preferred = match previous {
                     Some(DetailId::Input { round, source }) => {
@@ -1404,11 +1405,15 @@ impl App {
                 }),
             ) => {
                 let context = &record.projection().context;
-                context
-                    .slot(round, Some(*source))
-                    .and_then(|slot| context.execution_id(snapshot, slot))
-                    .and_then(|id| record.projection().brick_slot(id))
-                    == Some(slot)
+                if context.slot(round, Some(*source)).is_none() {
+                    return false;
+                }
+                record.projection().wall_ids.get(slot) == Some(round)
+                    || context
+                        .slot(round, Some(*source))
+                        .and_then(|slot| context.execution_id(snapshot, slot))
+                        .and_then(|id| record.projection().round_slot_for_activity(snapshot, id))
+                        == Some(slot)
             }
             (
                 Some(slot),
@@ -1497,12 +1502,12 @@ impl App {
         let (exec_slots, context_slots) = {
             let record = self.ws.get(session).expect("the record exists");
             (
-                record.slots_in_mode(WallMode::Execution),
+                record.slots_in_mode(WallMode::Round),
                 record.slots_in_mode(WallMode::Context),
             )
         };
         let slots_for = |mode: WallMode| match mode {
-            WallMode::Execution => exec_slots,
+            WallMode::Round => exec_slots,
             WallMode::Context => context_slots,
         };
         for view_before in before {
@@ -2292,6 +2297,8 @@ mod recording_browser_tests;
 mod repository_metadata_tests;
 #[cfg(test)]
 mod retention_tests;
+#[cfg(test)]
+mod round_detail_tests;
 #[cfg(test)]
 mod round_normalization_tests;
 #[cfg(test)]

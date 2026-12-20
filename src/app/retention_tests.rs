@@ -557,7 +557,7 @@ fn removing_a_session_invalidates_references_without_cross_session_fallback() {
         None,
         "it never resolves to another session"
     );
-    assert_eq!(app.slot_in_wall(&pinned, WallMode::Execution), None);
+    assert_eq!(app.slot_in_wall(&pinned, WallMode::Round), None);
     app.prepare_detail(detail);
     assert_eq!(
         app.detail_view(detail).unwrap().pinned,
@@ -715,7 +715,7 @@ fn binding_one_view_resets_only_that_view() {
         view.left = 3;
         view.context_panned = true;
         view.reveal_mapped = true;
-        let execution = view.state_mut(WallMode::Execution);
+        let execution = view.state_mut(WallMode::Round);
         execution.size = Size::Micro;
         execution.sel = Some(2);
         execution.scroll = 9;
@@ -742,7 +742,7 @@ fn binding_one_view_resets_only_that_view() {
     assert!(!view.context_panned);
     assert!(view.wall_anchor.is_none());
     assert!(!view.reveal_mapped);
-    let execution = view.state(WallMode::Execution);
+    let execution = view.state(WallMode::Round);
     assert_eq!(
         execution.size,
         Size::Micro,

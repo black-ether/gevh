@@ -28,13 +28,13 @@ fn switching_repeatedly_between_modes_keeps_each_modes_inspection_state() {
     let view = app.view_id(0, None).unwrap();
 
     {
-        let execution = app.win.views.get_mut(view).state_mut(WallMode::Execution);
+        let execution = app.win.views.get_mut(view).state_mut(WallMode::Round);
         execution.size = Size::Compact;
         execution.sel = None;
     }
     frame(&mut app, &mut terminal);
     {
-        let execution = app.win.views.get_mut(view).state_mut(WallMode::Execution);
+        let execution = app.win.views.get_mut(view).state_mut(WallMode::Round);
         execution.scroll = 4;
         execution.follow = false;
     }
@@ -64,24 +64,24 @@ fn switching_repeatedly_between_modes_keeps_each_modes_inspection_state() {
             .context_panned
     );
 
-    let execution_before = fields(&app, view, WallMode::Execution);
+    let execution_before = fields(&app, view, WallMode::Round);
     let context_before = fields(&app, view, WallMode::Context);
     assert_eq!(execution_before.0, Size::Compact);
     assert_eq!(context_before.0, Size::Large);
     assert_ne!(execution_before.3, context_before.3);
 
     for expected in [
-        WallMode::Execution,
+        WallMode::Round,
         WallMode::Context,
-        WallMode::Execution,
+        WallMode::Round,
         WallMode::Context,
-        WallMode::Execution,
+        WallMode::Round,
         WallMode::Context,
     ] {
         app.toggle_wall_in(view);
         frame(&mut app, &mut terminal);
         assert_eq!(app.win.views.get(view).mode, expected);
-        assert_eq!(fields(&app, view, WallMode::Execution), execution_before);
+        assert_eq!(fields(&app, view, WallMode::Round), execution_before);
         assert_eq!(fields(&app, view, WallMode::Context), context_before);
         assert_eq!(
             app.win.views.get(view).flow.count,
@@ -107,7 +107,7 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
     frame(&mut app, &mut terminal);
     {
         let view = app.win.views.get_mut(left_view);
-        let execution = view.state_mut(WallMode::Execution);
+        let execution = view.state_mut(WallMode::Round);
         execution.size = Size::Compact;
         execution.sel = None;
         execution.scroll = 0;
@@ -122,7 +122,7 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
     }
     {
         let view = app.win.views.get_mut(right_view);
-        let execution = view.state_mut(WallMode::Execution);
+        let execution = view.state_mut(WallMode::Round);
         execution.size = Size::Micro;
         execution.sel = None;
         execution.scroll = 0;
@@ -136,27 +136,23 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
     frame(&mut app, &mut terminal);
 
     let right_before = inspection(&app, right_view);
-    let left_execution = fields(&app, left_view, WallMode::Execution);
+    let left_execution = fields(&app, left_view, WallMode::Round);
     let left_context = fields(&app, left_view, WallMode::Context);
     assert_ne!(
         left_execution.0,
-        app.win
-            .views
-            .get(right_view)
-            .state(WallMode::Execution)
-            .size
+        app.win.views.get(right_view).state(WallMode::Round).size
     );
     assert_ne!(
         left_context.0,
         app.win.views.get(right_view).state(WallMode::Context).size
     );
 
-    for expected in [WallMode::Execution, WallMode::Context] {
+    for expected in [WallMode::Round, WallMode::Context] {
         app.toggle_wall_in(left_view);
         frame(&mut app, &mut terminal);
         assert_eq!(app.win.views.get(left_view).mode, expected);
         assert_eq!(inspection(&app, right_view), right_before);
-        assert_eq!(fields(&app, left_view, WallMode::Execution), left_execution);
+        assert_eq!(fields(&app, left_view, WallMode::Round), left_execution);
         assert_eq!(fields(&app, left_view, WallMode::Context), left_context);
     }
 }
@@ -185,10 +181,10 @@ fn selection_mapping_uses_identity_across_repeated_mode_switches() {
     );
 
     app.view_mut().sel = Some(input);
-    app.switch_wall_mode_in(view, WallMode::Execution);
+    app.switch_wall_mode_in(view, WallMode::Round);
     assert_eq!(app.win.views.get(view).sel, Some(round_two));
     assert_eq!(
-        app.slot_id_in(view, WallMode::Execution, round_two).id,
+        app.slot_id_in(view, WallMode::Round, round_two).id,
         DetailId::Imported(app.context().rows[1].id.clone())
     );
 
@@ -198,10 +194,10 @@ fn selection_mapping_uses_identity_across_repeated_mode_switches() {
         app.switch_wall_mode_in(view, WallMode::Context);
         assert_eq!(app.win.views.get(view).sel, Some(input));
         assert_eq!(app.slot_id_in(view, WallMode::Context, input), input_target);
-        app.switch_wall_mode_in(view, WallMode::Execution);
+        app.switch_wall_mode_in(view, WallMode::Round);
         assert_eq!(app.win.views.get(view).sel, Some(round_two));
         assert_eq!(
-            app.slot_id_in(view, WallMode::Execution, round_two).id,
+            app.slot_id_in(view, WallMode::Round, round_two).id,
             DetailId::Imported(app.context().rows[1].id.clone())
         );
     }
@@ -230,7 +226,7 @@ fn mode_state_survives_resize_and_playback_seek() {
         context.sel = Some(context_slot);
         context.scroll = 0;
         context.follow = false;
-        let execution = view_mut.state_mut(WallMode::Execution);
+        let execution = view_mut.state_mut(WallMode::Round);
         execution.size = Size::Compact;
         execution.sel = Some(execution_slot);
         execution.scroll = 0;
@@ -238,7 +234,7 @@ fn mode_state_survives_resize_and_playback_seek() {
         execution.initialized = true;
     }
     let context_target = app.slot_id_in(view, WallMode::Context, context_slot);
-    let execution_target = app.slot_id_in(view, WallMode::Execution, execution_slot);
+    let execution_target = app.slot_id_in(view, WallMode::Round, execution_slot);
     frame(&mut app, &mut terminal);
 
     let mut terminal = Terminal::new(TestBackend::new(96, 24)).unwrap();
@@ -254,7 +250,7 @@ fn mode_state_survives_resize_and_playback_seek() {
     {
         let view_ref = app.win.views.get(view);
         assert_eq!(view_ref.mode, WallMode::Context);
-        assert_eq!(view_ref.state(WallMode::Execution).size, Size::Compact);
+        assert_eq!(view_ref.state(WallMode::Round).size, Size::Compact);
         assert_eq!(view_ref.state(WallMode::Context).size, Size::Large);
         assert_eq!(view_ref.state(WallMode::Context).flow.width, body_width);
         assert_eq!(
@@ -268,8 +264,8 @@ fn mode_state_survives_resize_and_playback_seek() {
         assert_eq!(
             app.slot_id_in(
                 view,
-                WallMode::Execution,
-                view_ref.state(WallMode::Execution).sel.unwrap()
+                WallMode::Round,
+                view_ref.state(WallMode::Round).sel.unwrap()
             ),
             execution_target
         );
@@ -281,7 +277,7 @@ fn mode_state_survives_resize_and_playback_seek() {
     {
         let view_ref = app.win.views.get(view);
         assert_eq!(view_ref.mode, WallMode::Context);
-        assert_eq!(view_ref.state(WallMode::Execution).size, Size::Compact);
+        assert_eq!(view_ref.state(WallMode::Round).size, Size::Compact);
         assert_eq!(view_ref.state(WallMode::Context).size, Size::Large);
         assert_eq!(
             app.slot_id_in(view, WallMode::Context, view_ref.sel.unwrap()),
@@ -290,8 +286,8 @@ fn mode_state_survives_resize_and_playback_seek() {
         assert_eq!(
             app.slot_id_in(
                 view,
-                WallMode::Execution,
-                view_ref.state(WallMode::Execution).sel.unwrap()
+                WallMode::Round,
+                view_ref.state(WallMode::Round).sel.unwrap()
             ),
             execution_target
         );
@@ -304,7 +300,7 @@ fn mode_state_survives_resize_and_playback_seek() {
     {
         let view_ref = app.win.views.get(view);
         assert_eq!(view_ref.mode, WallMode::Context);
-        assert_eq!(view_ref.state(WallMode::Execution).size, Size::Compact);
+        assert_eq!(view_ref.state(WallMode::Round).size, Size::Compact);
         assert_eq!(view_ref.state(WallMode::Context).size, Size::Large);
         let context_state = view_ref.state(WallMode::Context);
         assert!(context_state
@@ -319,29 +315,29 @@ fn mode_state_survives_resize_and_playback_seek() {
                 context_target
             );
         }
-        let execution_state = view_ref.state(WallMode::Execution);
+        let execution_state = view_ref.state(WallMode::Round);
         if let Some(slot) = execution_state.sel {
             assert!(slot < execution_state.slots);
             assert_eq!(
-                app.slot_id_in(view, WallMode::Execution, slot),
+                app.slot_id_in(view, WallMode::Round, slot),
                 execution_target
             );
         } else {
             assert!(app
-                .slot_in_wall(&execution_target, WallMode::Execution)
+                .slot_in_wall(&execution_target, WallMode::Round)
                 .is_none());
         }
     }
 
-    app.switch_wall_mode_in(view, WallMode::Execution);
+    app.switch_wall_mode_in(view, WallMode::Round);
     frame(&mut app, &mut terminal);
     let view_ref = app.win.views.get(view);
-    assert_eq!(view_ref.mode, WallMode::Execution);
-    assert_eq!(view_ref.state(WallMode::Execution).size, Size::Compact);
+    assert_eq!(view_ref.mode, WallMode::Round);
+    assert_eq!(view_ref.state(WallMode::Round).size, Size::Compact);
     assert_eq!(view_ref.state(WallMode::Context).size, Size::Large);
     assert_eq!(
-        view_ref.state(WallMode::Execution).flow.count,
-        view_ref.state(WallMode::Execution).slots
+        view_ref.state(WallMode::Round).flow.count,
+        view_ref.state(WallMode::Round).slots
     );
 }
 
@@ -351,14 +347,14 @@ fn existing_appearance_and_layout_preferences_stay_compatible() {
     app.restore_appearance("theme=Forest\nexecution_size=4x2\ncontext_size=2x1\n");
     let view = app.view_id(0, None).unwrap();
     assert_eq!(
-        app.win.views.get(view).state(WallMode::Execution).size,
+        app.win.views.get(view).state(WallMode::Round).size,
         Size::Large
     );
     assert_eq!(
         app.win.views.get(view).state(WallMode::Context).size,
         Size::Compact
     );
-    assert_eq!(app.win.views.get(view).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(view).mode, WallMode::Round);
 
     app.add_session_tab(0);
     let saved_layout = app.layout_preferences();
@@ -372,8 +368,8 @@ fn existing_appearance_and_layout_preferences_stay_compatible() {
     assert!(!ids.is_empty());
     for id in ids {
         let view = restored.win.views.get(id);
-        assert_eq!(view.mode, WallMode::Execution);
-        assert_eq!(view.state(WallMode::Execution).size, Size::Large);
+        assert_eq!(view.mode, WallMode::Round);
+        assert_eq!(view.state(WallMode::Round).size, Size::Large);
         assert_eq!(view.state(WallMode::Context).size, Size::Compact);
     }
 

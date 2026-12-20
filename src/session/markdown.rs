@@ -914,6 +914,144 @@ pub(crate) fn grouped_activity(session: &Session, group: &InferenceGroup) -> Opt
     Some(out)
 }
 
+/// Markdown for the explicit supplementary collection of evidence without
+/// round ownership.
+pub(crate) fn supplementary_content_with_expansion(
+    session: &Session,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
+    let mut document = document::supplementary(session);
+    document.apply_section_expansion(expansion);
+    let mut out = String::new();
+    write_document(&mut out, &document, 2, false);
+    out
+}
+
+pub(crate) fn supplementary_document(session: &Session) -> String {
+    let mut out = String::new();
+    let document = document::supplementary(session);
+    write_document(&mut out, &document, 2, true);
+    let access = SessionAccess::new(session);
+    for (category, activity) in document::supplementary_activities(session) {
+        let view = activity.semantic();
+        push_line(
+            &mut out,
+            &format!(
+                "- Supplementary: {} · {} · {}",
+                category,
+                inline_code(activity.id()),
+                activity_id_label(activity, &view)
+            ),
+        );
+        write_activity_metadata(&mut out, &access, activity, &view, false);
+    }
+    out
+}
+
+fn activity_id_label(activity: ActivityResource<'_>, _view: &SemanticActivity<'_>) -> &'static str {
+    match activity.kind() {
+        super::Kind::Instruction => "Harness Input",
+        super::Kind::User => "User Input",
+        super::Kind::Assistant => "Agent Feedback",
+        super::Kind::Model => "Model inference",
+        _ => "Activity",
+    }
+}
+
+/// Markdown for the expanded Round Detail document using the caller's
+/// disclosure state. Collapsed raw evidence remains in metadata serialization.
+pub(crate) fn round_content_with_expansion(
+    session: &Session,
+    round: RoundResource<'_>,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
+    let mut document = document::round(session, &round);
+    document.apply_section_expansion(expansion);
+    let mut out = String::new();
+    write_document(&mut out, &document, 2, false);
+    out
+}
+
+/// Complete Markdown document for one Round, including collapsed evidence and
+/// raw metadata, used by the Detail Metadata view and copy action.
+pub(crate) fn round_document_activity(session: &Session, round: RoundResource<'_>) -> String {
+    let access = SessionAccess::new(session);
+    let model = round.model();
+    let view = model.semantic();
+    let mut out = String::new();
+    heading(
+        &mut out,
+        1,
+        &format!(
+            "Round {:02} · {}",
+            round.number(),
+            document::presentation_label(session, &view)
+        ),
+    );
+    push_line(
+        &mut out,
+        &format!("- Model ID: {}", inline_code(round.id())),
+    );
+    push_line(
+        &mut out,
+        &format!("- Activity ID: {}", inline_code(round.id())),
+    );
+    if let Some(turn) = round.turn() {
+        push_line(&mut out, &format!("- Turn: {}", inline_code(turn)));
+    }
+    write_activity_metadata(&mut out, &access, model, &view, true);
+    heading(&mut out, 2, "Content");
+    let document = document::round(session, &round);
+    write_document(&mut out, &document, 3, true);
+    heading(&mut out, 2, "Evidence");
+    for child in round.children() {
+        match child {
+            super::hierarchy::RoundChild::Execution(execution) => {
+                let activity = execution.activity();
+                let view = activity.semantic();
+                heading(
+                    &mut out,
+                    3,
+                    &format!(
+                        "Execution · {}",
+                        document::presentation_label(session, &view)
+                    ),
+                );
+                write_activity_metadata(&mut out, &access, activity, &view, false);
+                write_relationships(&mut out, &access, activity);
+                for command in execution.commands() {
+                    let command_view = command.semantic();
+                    push_line(
+                        &mut out,
+                        &format!(
+                            "- Command: {} · {}",
+                            inline_code(command.id()),
+                            command_view.presentation_label()
+                        ),
+                    );
+                    write_activity_metadata(&mut out, &access, command, &command_view, false);
+                    write_relationships(&mut out, &access, command);
+                }
+            }
+            super::hierarchy::RoundChild::Activity(activity) => {
+                let view = activity.semantic();
+                push_line(
+                    &mut out,
+                    &format!(
+                        "- Standalone: {} · {:?}",
+                        inline_code(activity.id()),
+                        activity.kind()
+                    ),
+                );
+                write_activity_metadata(&mut out, &access, activity, &view, false);
+                write_relationships(&mut out, &access, activity);
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
 /// Markdown for the expanded semantic sections of one correlated Action brick.
 pub(crate) fn action_content_with_expansion(
     session: &Session,

@@ -643,7 +643,7 @@ fn manual_views_of_one_session_share_label_and_stay_independent() {
     app.choose_session(index, false);
     assert_eq!(app.view_session(manual_view), second_id);
     assert_eq!(app.view_session(first_view), first_id);
-    assert_eq!(app.win.views.get(manual_view).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(manual_view).mode, WallMode::Round);
     assert_eq!(app.win.views.get(manual_view).size, Size::Large);
     assert_eq!(
         session_tabs(&app, pane).len(),

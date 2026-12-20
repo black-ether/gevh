@@ -4,15 +4,22 @@
 //! the terminal Detail renderer and the Markdown serializer. It never reads
 //! rendered cells, viewport state or raw native records.
 
+use super::access::{ActivityResource, ContextOccurrence, RoundResource};
 use super::group::{ActionGroup, GroupMember, InferenceGroup, MemberRelation};
+use super::hierarchy::{FinalAnswer, RoundChild};
+use super::operations::{
+    ApprovalOperation, ApprovalState, CommandOperation, ExecutionOperation, GenericOperation,
+    OperationResult, PollKind, QuestionOperation, QuestionState,
+};
 use super::semantic::{
     self, is_config_text, is_injected_text, message_category, message_text, Category, Command,
     Content, Data, Generic, Message, Model, Operation, Part, Role, SemanticActivity, Tool,
 };
 use super::{Evidence, Kind, Occurrence, Session};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HarnessPolicy {
@@ -94,6 +101,16 @@ pub(crate) struct RevealSpec {
     pub unit: RevealUnit,
 }
 
+/// Visibility gate for derived status or metadata that must not appear until
+/// the content it accompanies has finished revealing. `units` is the rendered
+/// content unit count (`Text` graphemes, `Output` graphemes, `Lines` lines).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RevealGate {
+    pub record: usize,
+    pub unit: RevealUnit,
+    pub units: usize,
+}
+
 pub(crate) enum BlockKind {
     Section(String),
     Metrics(String),
@@ -121,6 +138,7 @@ pub(crate) enum BlockKind {
 pub(crate) struct Block {
     pub kind: BlockKind,
     pub reveal: Option<RevealSpec>,
+    pub gate: Option<RevealGate>,
     pub collapsed: bool,
     pub section_key: String,
 }
@@ -138,6 +156,21 @@ impl Document {
         self.blocks.push(Block {
             kind,
             reveal,
+            gate: None,
+            collapsed: false,
+            section_key: String::new(),
+        });
+    }
+
+    fn push_gated(&mut self, kind: BlockKind, record: usize, unit: RevealUnit, units: usize) {
+        self.blocks.push(Block {
+            kind,
+            reveal: None,
+            gate: Some(RevealGate {
+                record,
+                unit,
+                units,
+            }),
             collapsed: false,
             section_key: String::new(),
         });
@@ -147,6 +180,7 @@ impl Document {
         self.blocks.push(Block {
             kind: BlockKind::Section(title.to_owned()),
             reveal,
+            gate: None,
             collapsed,
             section_key: String::new(),
         });
@@ -157,6 +191,7 @@ impl Document {
             self.blocks.push(Block {
                 kind: block.kind,
                 reveal: block.reveal,
+                gate: block.gate,
                 collapsed: block.collapsed,
                 section_key: block.section_key,
             });
@@ -172,6 +207,7 @@ impl Document {
                 kind => self.blocks.push(Block {
                     kind,
                     reveal: block.reveal,
+                    gate: block.gate,
                     collapsed: false,
                     section_key: String::new(),
                 }),
@@ -1513,6 +1549,1489 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
         }
     }
 
+    document.assign_section_keys();
+    document
+}
+
+#[derive(Clone, Copy)]
+struct OutputGate {
+    line: usize,
+    units: usize,
+}
+
+fn merge_gate(gate: &mut Option<OutputGate>, line: Option<usize>, units: usize) {
+    let Some(line) = line else {
+        return;
+    };
+    *gate = Some(match *gate {
+        None => OutputGate { line, units },
+        Some(current) if line > current.line => OutputGate { line, units },
+        Some(current) if line == current.line => OutputGate {
+            line,
+            units: current.units.saturating_add(units),
+        },
+        Some(current) => current,
+    });
+}
+
+fn output_units(text: &str) -> usize {
+    let text = if text.is_empty() { "(empty)" } else { text };
+    text.lines().map(|line| line.graphemes(true).count()).sum()
+}
+
+fn reveal_text(line: Option<usize>) -> Option<RevealSpec> {
+    line.map(|record| RevealSpec {
+        record,
+        unit: RevealUnit::Text,
+    })
+}
+
+fn reveal_output(line: Option<usize>) -> Option<RevealSpec> {
+    line.map(|record| RevealSpec {
+        record,
+        unit: RevealUnit::Output,
+    })
+}
+
+impl Document {
+    fn gated_metrics(&mut self, text: String, gate: Option<OutputGate>, line: Option<usize>) {
+        if let Some(gate) = gate {
+            self.push_gated(
+                BlockKind::Metrics(text),
+                gate.line,
+                RevealUnit::Output,
+                gate.units,
+            );
+        } else if let Some(line) = line {
+            self.metrics(text, reveal_output(Some(line)));
+        } else {
+            self.metrics(text, None);
+        }
+    }
+
+    fn gated_field(
+        &mut self,
+        key: &str,
+        value: &str,
+        gate: Option<OutputGate>,
+        line: Option<usize>,
+    ) {
+        let kind = BlockKind::Field {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            code: None,
+        };
+        if let Some(gate) = gate {
+            self.push_gated(kind, gate.line, RevealUnit::Output, gate.units);
+        } else if let Some(line) = line {
+            self.push(kind, reveal_output(Some(line)));
+        } else {
+            self.push(kind, None);
+        }
+    }
+}
+
+fn duration_label(source: semantic::DurationSource) -> &'static str {
+    match source {
+        semantic::DurationSource::Recorded => "Recorded",
+        semantic::DurationSource::Timestamps => "From timestamps",
+        semantic::DurationSource::InferredWrapper => "Inferred wrapper",
+    }
+}
+
+fn occurrence_key(occurrence: &Occurrence) -> (usize, String, String) {
+    (
+        occurrence.line,
+        occurrence.content_id.clone().unwrap_or_default(),
+        occurrence.reference.clone().unwrap_or_default(),
+    )
+}
+
+fn part_display_text(parts: &[Part<'_>]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        match part {
+            Part::Text(text) => out.push_str(text),
+            Part::Command(chunk) => out.push_str(&chunk.output),
+            Part::Other(data) => {
+                out.push_str(&serde_json::to_string_pretty(data).unwrap_or_default())
+            }
+        }
+    }
+    out
+}
+
+fn result_display_text(result: &OperationResult<'_>) -> String {
+    if let Some(value) = result.value() {
+        if let Some(output) = value.get("output").and_then(Value::as_str) {
+            return output.to_owned();
+        }
+        if value.is_string() {
+            if let Some(text) = result.text() {
+                return text.to_owned();
+            }
+        }
+    }
+    if let Some(text) = result.text() {
+        return text.to_owned();
+    }
+    if let Some(value) = result.value() {
+        return serde_json::to_string_pretty(value).unwrap_or_default();
+    }
+    "(empty)".into()
+}
+
+fn result_gate(result: &OperationResult<'_>) -> Option<OutputGate> {
+    let line = result.source_line()?;
+    Some(OutputGate {
+        line,
+        units: output_units(&result_display_text(result)),
+    })
+}
+
+fn render_result(document: &mut Document, result: &OperationResult<'_>) {
+    let line = result.source_line();
+    let reveal = reveal_output(line);
+    let gate = result_gate(result);
+    document.metrics(
+        format!(
+            "Result · {:?}{}",
+            result.evidence(),
+            line.map_or_else(String::new, |line| format!(" · line {line}"))
+        ),
+        reveal,
+    );
+    if let Some(value) = result.value() {
+        if let Some(object) = value.as_object() {
+            for (key, label) in [
+                ("chunk_id", "Chunk"),
+                ("session_id", "Session"),
+                ("wall_time_seconds", "Wall time"),
+                ("original_token_count", "Original tokens"),
+            ] {
+                if let Some(entry) = object.get(key).filter(|value| !value.is_null()) {
+                    document.field(label, &entry.to_string(), reveal);
+                }
+            }
+            if let Some(exit) = result.exit_code() {
+                document.gated_field("Exit code", &exit.to_string(), gate, line);
+            }
+            let mut extra = object.clone();
+            for key in [
+                "output",
+                "chunk_id",
+                "session_id",
+                "wall_time_seconds",
+                "original_token_count",
+                "exit_code",
+            ] {
+                extra.remove(key);
+            }
+            if !extra.is_empty() {
+                let json = serde_json::to_string_pretty(&Value::Object(extra)).unwrap_or_default();
+                document.code("json", &json, reveal);
+            }
+        }
+    }
+    if let Some(output) = result
+        .value()
+        .and_then(|value| value.get("output"))
+        .and_then(Value::as_str)
+    {
+        document.output_text(output, reveal);
+    } else if let Some(text) = result.text() {
+        if let Some(value) = result.value().filter(|value| !value.is_string()) {
+            if value.get("output").is_none() {
+                document.json(&Data::from(value), reveal);
+            } else {
+                document.output_text(text, reveal);
+            }
+        } else {
+            document.output_text(text, reveal);
+        }
+    } else if let Some(value) = result.value().filter(|value| value.is_string()) {
+        document.output_text(value.as_str().unwrap_or(""), reveal);
+    } else if let Some(value) = result.value() {
+        document.json(&Data::from(value), reveal);
+    } else {
+        document.text("Content unavailable", None);
+    }
+}
+
+fn render_parts(document: &mut Document, parts: &[Part<'_>], reveal: Option<RevealSpec>) {
+    if parts.is_empty() {
+        document.text("(empty)", reveal);
+        return;
+    }
+    for part in parts {
+        match part {
+            Part::Text(text) => document.output_text(text, reveal),
+            Part::Other(data) => {
+                let json = serde_json::to_string_pretty(data).unwrap_or_default();
+                document.code("json", &json, reveal);
+            }
+            Part::Command(chunk) => {
+                document.metrics(
+                    format!(
+                        "Output chunk · {}{}{}",
+                        chunk
+                            .exit_code
+                            .map_or_else(String::new, |code| format!("exit {code} · ")),
+                        chunk
+                            .duration()
+                            .map_or_else(String::new, |duration| format!(
+                                "{} · ",
+                                elapsed(duration)
+                            )),
+                        format!("{:?}", chunk.evidence)
+                    ),
+                    reveal,
+                );
+                if let Some(id) = &chunk.chunk_id {
+                    document.field("Chunk", id, reveal);
+                }
+                if let Some(id) = chunk.session_id {
+                    document.field("Session", &id.to_string(), reveal);
+                }
+                document.output_text(&chunk.output, reveal);
+            }
+        }
+    }
+}
+
+fn render_approval(
+    document: &mut Document,
+    approval: &ApprovalOperation,
+    reveal: Option<RevealSpec>,
+) {
+    let state = match approval.state() {
+        ApprovalState::Requested => "Requested · grant not recorded",
+        ApprovalState::Granted => "Granted",
+        ApprovalState::Denied => "Denied",
+    };
+    document.metrics(format!("Approval · {state}"), reveal);
+    if let Some(permissions) = approval.permissions() {
+        document.field("Permissions", permissions, reveal);
+    }
+    if let Some(justification) = approval.justification() {
+        document.field("Justification", justification, reveal);
+    }
+    document.metrics(
+        format!("Approval evidence · {:?}", approval.evidence()),
+        reveal,
+    );
+    if let Some(decision) = approval.decision_evidence() {
+        document.metrics(format!("Decision evidence · {decision:?}"), reveal);
+    }
+}
+
+fn render_operation(
+    document: &mut Document,
+    session: &Session,
+    operation: &ExecutionOperation<'_>,
+) -> Option<OutputGate> {
+    let invocation_line = operation.source_line();
+    let text_reveal = reveal_text(invocation_line);
+    let title = match operation.kind() {
+        super::operations::OperationKind::Command => "Command",
+        super::operations::OperationKind::Poll => "Poll",
+        super::operations::OperationKind::Question => "Question",
+        super::operations::OperationKind::Approval => "Approval",
+        super::operations::OperationKind::Sleep => "Sleep",
+        super::operations::OperationKind::Write => "Write",
+        super::operations::OperationKind::Generic => "Generic tool",
+        super::operations::OperationKind::Unsupported => "Unsupported expression",
+    };
+    document.push_section(
+        &format!("Operation {} · {title}", operation.index() + 1),
+        false,
+        None,
+    );
+    document.metrics(
+        format!(
+            "Evidence · {:?} · invocation {}",
+            operation.invocation_evidence(),
+            operation.invocation_id()
+        ),
+        None,
+    );
+    if operation.is_parsed_only()
+        && operation.kind() != super::operations::OperationKind::Approval
+        && operation.kind() != super::operations::OperationKind::Unsupported
+    {
+        document.metrics("Parsed only · no execution evidence".into(), None);
+    }
+    let gate = if let Some(command) = operation.command() {
+        render_command(document, session, command, invocation_line)
+    } else if let Some(poll) = operation.poll() {
+        render_poll(document, poll, invocation_line)
+    } else if let Some(question) = operation.question() {
+        render_question(document, question, invocation_line)
+    } else if let Some(approval) = operation.approval() {
+        render_approval(document, approval, text_reveal);
+        None
+    } else if let Some(sleep) = operation.sleep() {
+        render_sleep(document, sleep, invocation_line)
+    } else if let Some(write) = operation.write() {
+        render_write(document, write, invocation_line)
+    } else if let Some(generic) = operation.generic() {
+        render_generic(document, generic, invocation_line)
+    } else if let Some(unsupported) = operation.unsupported() {
+        document.metrics(format!("Unsupported · {}", unsupported.reason()), None);
+        document.code("text", unsupported.raw(), text_reveal);
+        document.metrics(
+            format!(
+                "Unsupported evidence · {:?} · no result assigned",
+                unsupported.invocation_evidence()
+            ),
+            None,
+        );
+        None
+    } else {
+        None
+    };
+    render_unsupported_arguments(document, operation, text_reveal);
+    gate
+}
+
+fn render_unsupported_arguments(
+    document: &mut Document,
+    operation: &ExecutionOperation<'_>,
+    reveal: Option<RevealSpec>,
+) {
+    let arguments = match operation.detail() {
+        super::operations::OperationDetail::Command(command) => Some(command.arguments()),
+        super::operations::OperationDetail::Poll(poll) => Some(poll.arguments()),
+        super::operations::OperationDetail::Question(question) => Some(question.arguments()),
+        super::operations::OperationDetail::Sleep(sleep) => Some(sleep.arguments()),
+        super::operations::OperationDetail::Write(write) => Some(write.arguments()),
+        super::operations::OperationDetail::Generic(generic) => Some(generic.arguments()),
+        super::operations::OperationDetail::Approval(_)
+        | super::operations::OperationDetail::Unsupported(_) => None,
+    };
+    let Some(arguments) = arguments else {
+        return;
+    };
+    let unsupported: Vec<_> = arguments.unsupported_fields().collect();
+    if unsupported.is_empty() {
+        return;
+    }
+    document.push_section("Unsupported arguments", false, None);
+    for (key, raw) in unsupported {
+        document.code_field(key, raw, "text", reveal);
+    }
+}
+
+fn render_command(
+    document: &mut Document,
+    _session: &Session,
+    command: &CommandOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    let mut gate: Option<OutputGate> = None;
+    if let Some(approval) = command.approval() {
+        render_approval(document, approval, text_reveal);
+    }
+    if let Some(script) = command.script() {
+        document.command("bash", script, text_reveal);
+    } else if let Some(raw) = command.arguments().raw() {
+        document.code("text", raw, text_reveal);
+    } else {
+        document.text("Command script unavailable", None);
+    }
+    if let Some(cwd) = command.cwd() {
+        document.field("Working directory", cwd, text_reveal);
+    }
+    if let Some(permissions) = command.sandbox_permissions() {
+        if command.approval().is_none() && !command.arguments().contains("sandbox_permissions") {
+            document.field("Sandbox permissions", permissions, text_reveal);
+        }
+    }
+    if let Some(session_id) = command.yielded_session_id() {
+        let display = format!("Session {session_id} · yielded");
+        let line = command.result().and_then(OperationResult::source_line);
+        merge_gate(&mut gate, line, 0);
+        document.gated_field("Yielded", &display, gate, line);
+    }
+    if let Some(process) = command.process_id() {
+        let line = command
+            .native()
+            .and_then(|native| native.records().iter().map(|record| record.line).max())
+            .or_else(|| command.result().and_then(OperationResult::source_line));
+        merge_gate(&mut gate, line, 0);
+        document.gated_field("Process", &process, gate, line);
+    }
+    // Result chunks from the original tool invocation.
+    if let Some(result) = command.result() {
+        let line = result.source_line();
+        merge_gate(&mut gate, line, output_units(&result_display_text(result)));
+        render_result(document, result);
+    }
+    // Native command details provide authoritative cwd/exit/duration and the
+    // observed shell output when no invocation result already carries it.
+    let native = command.native();
+    let mut rendered_output = false;
+    if let Some(native) = &native {
+        let native_semantic = native.semantic();
+        let shell = match &native_semantic.content {
+            Content::Shell(shell) => Some(shell),
+            _ => None,
+        };
+        if let Some(shell) = shell {
+            if command.cwd().is_none() {
+                if let Some(cwd) = shell.cwd {
+                    document.field("Working directory", cwd, text_reveal);
+                }
+            }
+            let native_line = native
+                .records()
+                .iter()
+                .map(|record| record.line)
+                .chain(native.details().iter().map(|occurrence| occurrence.line))
+                .max();
+            if command.result().is_none() {
+                if let Some(parts) = &shell.output {
+                    rendered_output = true;
+                    let text = part_display_text(parts);
+                    merge_gate(&mut gate, native_line, output_units(&text));
+                    render_parts(document, parts, reveal_output(native_line));
+                }
+            } else {
+                rendered_output = true;
+            }
+        }
+    }
+    if command.result().is_some() {
+        rendered_output = true;
+    }
+    if !rendered_output && !command.is_parsed_only() {
+        document.metrics("Result · unavailable in this snapshot".into(), None);
+    }
+    // Authoritative native status and timing, gated behind result reveal.
+    let status = command.status();
+    let exit = command.exit_code();
+    let native = native.as_ref();
+    let status_line =
+        native.and_then(|native| native.records().iter().map(|record| record.line).max());
+    if let Some(exit) = exit {
+        merge_gate(&mut gate, status_line, 0);
+        document.gated_field("Exit code", &exit.to_string(), gate, status_line);
+    }
+    let status_label = match status {
+        semantic::Status::Unknown => "Unknown",
+        semantic::Status::Running => "Running",
+        semantic::Status::Incomplete => "Incomplete",
+        semantic::Status::Completed => "Completed",
+        semantic::Status::Failed => "Failed",
+        semantic::Status::Cancelled => "Cancelled",
+    };
+    document.gated_metrics(
+        format!("Command status · {status_label}"),
+        gate,
+        status_line,
+    );
+    if let Some((duration, source)) = command.duration() {
+        document.gated_metrics(
+            format!(
+                "Command duration · {} · {}",
+                elapsed(duration),
+                duration_label(source)
+            ),
+            gate,
+            status_line,
+        );
+    }
+    if let Some((duration, source)) = command.native_duration() {
+        let line =
+            native.and_then(|native| native.records().iter().map(|record| record.line).max());
+        let mut native_gate = gate;
+        merge_gate(&mut native_gate, line, 0);
+        document.gated_metrics(
+            format!(
+                "Native duration · {} · {}",
+                elapsed(duration),
+                duration_label(source)
+            ),
+            native_gate,
+            line,
+        );
+    }
+    gate
+}
+
+fn render_poll(
+    document: &mut Document,
+    poll: &super::operations::PollOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    let kind = match poll.kind() {
+        PollKind::WriteStdin => "Write stdin",
+        PollKind::Wait => "Wait",
+    };
+    document.field("Poll kind", kind, text_reveal);
+    if let Some(session_id) = poll.session_id() {
+        document.field("Session", &session_id.to_string(), text_reveal);
+    }
+    if let Some(cell) = poll.cell_id() {
+        document.field("Cell", cell, text_reveal);
+    }
+    if let Some(chars) = poll.chars() {
+        document.field("Chars", chars, text_reveal);
+    }
+    if let Some(terminate) = poll.terminate() {
+        document.field("Terminate", &terminate.to_string(), text_reveal);
+    }
+    if poll.reference_ambiguous() {
+        document.metrics("Origin · ambiguous".into(), text_reveal);
+    } else if let Some(execution) = poll.referenced_execution_id() {
+        document.field("Originating execution", &execution, text_reveal);
+    } else {
+        document.metrics("Origin · unresolved".into(), text_reveal);
+    }
+    if let Some(process) = poll.referenced_process_id() {
+        document.field("Process", &process, text_reveal);
+    }
+    let mut gate = None;
+    if let Some(result) = poll.result() {
+        let line = result.source_line();
+        merge_gate(&mut gate, line, output_units(&result_display_text(result)));
+        render_result(document, result);
+    }
+    let status = match poll.status() {
+        semantic::Status::Unknown => "Unknown",
+        semantic::Status::Running => "Running",
+        semantic::Status::Incomplete => "Incomplete",
+        semantic::Status::Completed => "Completed",
+        semantic::Status::Failed => "Failed",
+        semantic::Status::Cancelled => "Cancelled",
+    };
+    document.gated_metrics(
+        format!("Poll status · {status}"),
+        gate,
+        poll.result().and_then(OperationResult::source_line),
+    );
+    gate
+}
+
+fn render_question(
+    document: &mut Document,
+    question: &QuestionOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    for (index, item) in question.questions().iter().enumerate() {
+        document.field(&format!("Question {}", index + 1), &item.title, text_reveal);
+        for (option_index, option) in item.options.iter().enumerate() {
+            let value = match &option.description {
+                Some(description) => format!("{} · {}", option.label, description),
+                None => option.label.clone(),
+            };
+            document.field(&format!("Option {}", option_index + 1), &value, text_reveal);
+        }
+    }
+    let mut gate = None;
+    if let Some(result) = question.result() {
+        let line = result.source_line();
+        merge_gate(&mut gate, line, output_units(&result_display_text(result)));
+        render_result(document, result);
+    }
+    let line = question.result().and_then(OperationResult::source_line);
+    let state = match question.state() {
+        QuestionState::Asked => "Asked",
+        QuestionState::Accepted => "Accepted",
+        QuestionState::Answered => "Answered",
+    };
+    document.gated_metrics(format!("Question state · {state}"), gate, line);
+    if let Some(accepted) = question.accepted() {
+        document.gated_metrics(format!("Accepted · {accepted}"), gate, line);
+    }
+    document.gated_metrics(
+        format!(
+            "Answered · {}",
+            if question.answered() { "yes" } else { "no" }
+        ),
+        gate,
+        line,
+    );
+    if let Some(answer) = question.answer() {
+        let text = serde_json::to_string_pretty(answer).unwrap_or_default();
+        document.gated_field("Answer", &text, gate, line);
+    }
+    gate
+}
+
+fn render_sleep(
+    document: &mut Document,
+    sleep: &super::operations::SleepOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    if let Some(duration) = sleep.duration_ms() {
+        document.field("Requested duration", &format!("{duration} ms"), text_reveal);
+    }
+    let mut gate = None;
+    if let Some(result) = sleep.result() {
+        let line = result.source_line();
+        merge_gate(&mut gate, line, output_units(&result_display_text(result)));
+        render_result(document, result);
+    }
+    let line = sleep.result().and_then(OperationResult::source_line);
+    let completed = match sleep.completed() {
+        Some(true) => "Completed · yes",
+        Some(false) => "Completed · no",
+        None => "Completion · not recorded",
+    };
+    document.gated_metrics(format!("Sleep · {completed}"), gate, line);
+    if let Some(duration) = sleep.elapsed() {
+        document.gated_metrics(format!("Elapsed · {}", elapsed(duration)), gate, line);
+    }
+    gate
+}
+
+fn render_write(
+    document: &mut Document,
+    write: &super::operations::WriteOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    if let Some(path) = write.path() {
+        document.field("Path", path, text_reveal);
+    }
+    if !write.body().is_empty() {
+        document.code("text", write.body(), text_reveal);
+    } else {
+        document.text("(empty)", text_reveal);
+    }
+    let mut gate = None;
+    if let Some(result) = write.result() {
+        merge_gate(
+            &mut gate,
+            result.source_line(),
+            output_units(&result_display_text(result)),
+        );
+        render_result(document, result);
+    }
+    gate
+}
+
+fn render_generic(
+    document: &mut Document,
+    generic: &GenericOperation<'_>,
+    invocation_line: Option<usize>,
+) -> Option<OutputGate> {
+    let text_reveal = reveal_text(invocation_line);
+    if let Some(name) = generic.name() {
+        document.field("Tool", name, text_reveal);
+    }
+    if let Some(value) = generic.arguments().value() {
+        let json = serde_json::to_string_pretty(value).unwrap_or_default();
+        document.code("json", &json, text_reveal);
+    } else if let Some(raw) = generic.raw_arguments() {
+        document.code("text", raw, text_reveal);
+    } else {
+        document.text("Arguments not recorded", None);
+    }
+    if generic.results().is_empty() {
+        document.text("Result not recorded", None);
+    }
+    let mut gate = None;
+    for result in generic.results() {
+        merge_gate(
+            &mut gate,
+            result.source_line(),
+            output_units(&result_display_text(result)),
+        );
+        render_result(document, result);
+    }
+    gate
+}
+
+fn render_execution(
+    document: &mut Document,
+    session: &Session,
+    execution: &super::hierarchy::ExecutionResource<'_>,
+) {
+    let label = execution.semantic().label.to_owned();
+    render_execution_titled(document, session, execution, format!("Execution · {label}"));
+}
+
+fn render_execution_titled(
+    document: &mut Document,
+    session: &Session,
+    execution: &super::hierarchy::ExecutionResource<'_>,
+    title: String,
+) {
+    let status = execution.status();
+    document.push_section(&title, false, None);
+    let invocation_line = execution
+        .details()
+        .iter()
+        .find(|occurrence| occurrence.role.ends_with("_call"))
+        .map(|occurrence| occurrence.line)
+        .or_else(|| execution.records().first().map(|record| record.line));
+    document.metrics(
+        format!(
+            "Invocation {} · round association {:?}",
+            execution.id(),
+            execution.association_evidence()
+        ),
+        None,
+    );
+    let mut execution_gate: Option<OutputGate> = None;
+    if let Some(wrapper) = execution.wrapper() {
+        let line = wrapper.source_line();
+        let text = wrapper.text().unwrap_or_default();
+        let wrapper_gate = line.map(|line| OutputGate {
+            line,
+            units: output_units(text),
+        });
+        merge_gate(&mut execution_gate, line, output_units(text));
+        let status_label = wrapper.status().map_or("Unknown", status_name);
+        document.gated_metrics(format!("Wrapper · {status_label}"), wrapper_gate, line);
+        if let Some(duration) = wrapper.duration() {
+            document.gated_metrics(
+                format!(
+                    "Wrapper duration · {} · {:?}",
+                    elapsed(duration),
+                    wrapper.evidence()
+                ),
+                wrapper_gate,
+                line,
+            );
+        }
+    }
+    let operations: Vec<_> = execution.operations().collect();
+    if operations.is_empty() {
+        document.text(
+            "No parsed operations; see original invocation evidence",
+            None,
+        );
+    }
+    for operation in &operations {
+        if let Some(gate) = render_operation(document, session, operation) {
+            merge_gate(&mut execution_gate, Some(gate.line), gate.units);
+        }
+    }
+    for result in execution.unresolved_results() {
+        document.push_section("Unresolved Result", false, None);
+        document.metrics("Not assigned to any parsed operation".into(), None);
+        render_result(document, &result);
+        merge_gate(
+            &mut execution_gate,
+            result.source_line(),
+            output_units(&result_display_text(&result)),
+        );
+    }
+    document.gated_metrics(
+        format!("Execution status · {}", status_name(status)),
+        execution_gate,
+        None,
+    );
+    // Original invocation and wrapper text stay collapsed by default.
+    document.push_section("Original invocation · raw", true, None);
+    if let Some(invocation) = execution.invocation() {
+        let json = serde_json::to_string_pretty(invocation).unwrap_or_default();
+        document.code("json", &json, reveal_text(invocation_line));
+    } else {
+        document.text("Invocation content unavailable", None);
+    }
+    if let Some(wrapper) = execution.wrapper() {
+        if let Some(text) = wrapper.text() {
+            document.output_text(text, reveal_output(wrapper.source_line()));
+        }
+    }
+}
+
+fn status_name(status: semantic::Status) -> &'static str {
+    match status {
+        semantic::Status::Unknown => "Unknown",
+        semantic::Status::Running => "Running",
+        semantic::Status::Incomplete => "Incomplete",
+        semantic::Status::Completed => "Completed",
+        semantic::Status::Failed => "Failed",
+        semantic::Status::Cancelled => "Cancelled",
+    }
+}
+
+fn render_input_occurrence(
+    document: &mut Document,
+    session: &Session,
+    occurrence: &ContextOccurrence<'_>,
+    policy: DisplayPolicy,
+    request_keys: &BTreeSet<(usize, String, String)>,
+    steering_keys: &BTreeSet<(usize, String, String)>,
+) {
+    if occurrence.content_id().is_none() {
+        let category = unavailable_category(occurrence.role());
+        document.metrics(
+            format!(
+                "{} · {} · unavailable · Evidence {:?} · line {}",
+                category.label(),
+                occurrence.role(),
+                occurrence.evidence(),
+                occurrence.line()
+            ),
+            None,
+        );
+        return;
+    }
+    let view = occurrence.semantic();
+    if let Content::Message(message) = &view.content {
+        let raw_role = occurrence.role();
+        let (mut title, category) = input_heading(session, message, raw_role);
+        let key = occurrence_key(occurrence.occurrence());
+        if category == Category::UserInput && steering_keys.contains(&key) {
+            title = "User Input · steering".into();
+        } else if category == Category::UserInput && request_keys.contains(&key) {
+            title = "User Input · request".into();
+        }
+        let stats = message_stats(message);
+        let collapsed = policy.collapse(category, stats.0, stats.1);
+        push_message_block(
+            document,
+            message,
+            &title,
+            collapsed,
+            occurrence.evidence(),
+            occurrence.line(),
+            raw_role,
+        );
+    } else {
+        document.metrics(
+            format!(
+                "Native role · {} · Evidence · {:?} · line {}",
+                occurrence.role(),
+                occurrence.evidence(),
+                occurrence.line()
+            ),
+            None,
+        );
+        document.append(content(session, &view));
+    }
+}
+
+fn render_retained_input_occurrence(
+    document: &mut Document,
+    session: &Session,
+    occurrence: &ContextOccurrence<'_>,
+) {
+    if occurrence.content_id().is_none() {
+        let category = unavailable_category(occurrence.role());
+        document.metrics(
+            format!(
+                "{} · {} · unavailable · Evidence {:?} · line {}",
+                category.label(),
+                occurrence.role(),
+                occurrence.evidence(),
+                occurrence.line()
+            ),
+            None,
+        );
+        return;
+    }
+    let view = occurrence.semantic();
+    if let Content::Message(message) = &view.content {
+        let raw_role = occurrence.role();
+        let (title, _) = input_heading(session, message, raw_role);
+        push_flat_message(
+            document,
+            session,
+            message,
+            &title,
+            raw_role,
+            occurrence.evidence(),
+            occurrence.line(),
+        );
+    } else {
+        document.metrics(
+            format!(
+                "Native role · {} · Evidence · {:?} · line {}",
+                occurrence.role(),
+                occurrence.evidence(),
+                occurrence.line()
+            ),
+            None,
+        );
+        document.append_flat(content(session, &view));
+    }
+}
+
+fn render_reasoning_occurrence(
+    document: &mut Document,
+    session: &Session,
+    occurrence: &ContextOccurrence<'_>,
+    policy: DisplayPolicy,
+) {
+    let view = occurrence.semantic();
+    let Content::Message(message) = &view.content else {
+        document.append(content(session, &view));
+        return;
+    };
+    let Some(parts) = &message.body.parts else {
+        document.push_section("Reasoning · unavailable", true, None);
+        document.metrics(
+            format!(
+                "Evidence · {:?} · line {} · Content unavailable",
+                occurrence.evidence(),
+                occurrence.line()
+            ),
+            None,
+        );
+        return;
+    };
+    let text = parts.join("\n");
+    let stats = text_stats(&text);
+    document.push_section(
+        "Reasoning",
+        policy.collapse(Category::Thinking, stats.0, stats.1),
+        None,
+    );
+    document.metrics(
+        format!(
+            "Evidence · {:?} · line {}",
+            occurrence.evidence(),
+            occurrence.line()
+        ),
+        None,
+    );
+    let reveal = Some(RevealSpec {
+        record: occurrence.line(),
+        unit: RevealUnit::Text,
+    });
+    if parts.iter().all(|part| part.is_empty()) {
+        document.text("(empty)", reveal);
+    } else {
+        for part in parts {
+            if !part.is_empty() {
+                document.text(part, reveal);
+            }
+        }
+    }
+}
+
+fn render_output_occurrence(
+    document: &mut Document,
+    session: &Session,
+    occurrence: &ContextOccurrence<'_>,
+    policy: DisplayPolicy,
+) {
+    if occurrence.content_id().is_none() {
+        let category = unavailable_category(occurrence.role());
+        document.push_section(&format!("{} · unavailable", category.label()), true, None);
+        document.metrics(
+            format!(
+                "Native role · {} · Evidence · {:?} · line {} · Content unavailable",
+                occurrence.role(),
+                occurrence.evidence(),
+                occurrence.line()
+            ),
+            None,
+        );
+        return;
+    }
+    let view = occurrence.semantic();
+    if let Content::Message(message) = &view.content {
+        let raw_role = occurrence.role();
+        let (title, category) = output_heading(message);
+        let stats = message_stats(message);
+        let collapsed = policy.collapse(category, stats.0, stats.1);
+        push_message_block(
+            document,
+            message,
+            &title,
+            collapsed,
+            occurrence.evidence(),
+            occurrence.line(),
+            raw_role,
+        );
+    } else {
+        document.metrics(
+            format!(
+                "Native role · {} · Evidence · {:?} · line {}",
+                occurrence.role(),
+                occurrence.evidence(),
+                occurrence.line()
+            ),
+            None,
+        );
+        document.append(content(session, &view));
+    }
+}
+
+fn render_final_answer(
+    document: &mut Document,
+    session: &Session,
+    answer: &FinalAnswer<'_>,
+    _policy: DisplayPolicy,
+) {
+    let occurrence = answer.occurrence();
+    let semantic = if let Some(activity) = answer.activity() {
+        activity.semantic()
+    } else {
+        answer.semantic()
+    };
+    if let Content::Message(message) = &semantic.content {
+        push_message_block(
+            document,
+            message,
+            "Final Answer",
+            false,
+            answer.evidence(),
+            answer.line(),
+            &occurrence.role,
+        );
+    } else if occurrence.content_id.is_none() {
+        document.push_section("Final Answer · unavailable", true, None);
+        document.metrics(
+            format!(
+                "Evidence · {:?} · line {} · Content unavailable",
+                answer.evidence(),
+                answer.line()
+            ),
+            None,
+        );
+    } else {
+        document.metrics(
+            format!(
+                "Final Answer · Evidence · {:?} · line {}",
+                answer.evidence(),
+                answer.line()
+            ),
+            None,
+        );
+        document.append(content(session, &semantic));
+    }
+}
+
+fn render_standalone_activity(
+    document: &mut Document,
+    session: &Session,
+    activity: &ActivityResource<'_>,
+    _policy: DisplayPolicy,
+) {
+    let view = activity.semantic();
+    document.push_section(
+        &format!(
+            "Standalone · {} · {:?}",
+            semantic_label(activity.kind()),
+            activity.kind()
+        ),
+        false,
+        None,
+    );
+    document.metrics(
+        format!(
+            "Activity {} · status {:?} · line {}",
+            activity.id(),
+            activity.status(),
+            activity
+                .details()
+                .iter()
+                .map(|occurrence| occurrence.line)
+                .min()
+                .or_else(|| activity.records().first().map(|record| record.line))
+                .unwrap_or(0)
+        ),
+        None,
+    );
+    document.append(content(session, &view));
+}
+
+pub(crate) fn supplementary_activities<'a>(
+    session: &'a Session,
+) -> Vec<(&'static str, ActivityResource<'a>)> {
+    let access = session.access();
+    let command_ids: BTreeSet<String> = access
+        .executions()
+        .flat_map(|execution| {
+            execution
+                .commands()
+                .map(|command| command.id().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut rows: Vec<(&'static str, ActivityResource<'a>)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for turn in access.turns() {
+        for activity in turn.standalone_activities() {
+            if activity.owner_round_id().is_none()
+                && !command_ids.contains(activity.id())
+                && seen.insert(activity.id().to_owned())
+            {
+                rows.push(("Turn-owned standalone", activity));
+            }
+        }
+    }
+    for activity in access.unassociated_activities() {
+        if !command_ids.contains(activity.id()) && seen.insert(activity.id().to_owned()) {
+            rows.push(("Unassociated", activity));
+        }
+    }
+    for activity in access.ambiguous_activities() {
+        if !command_ids.contains(activity.id()) && seen.insert(activity.id().to_owned()) {
+            rows.push(("Ambiguous", activity));
+        }
+    }
+    rows
+}
+
+fn render_supplementary_activity(
+    document: &mut Document,
+    session: &Session,
+    category: &str,
+    activity: &ActivityResource<'_>,
+    flat: bool,
+) {
+    if let Some(execution) = session.access().execution(activity.id()) {
+        let label = activity.semantic().label.to_owned();
+        render_execution_titled(
+            document,
+            session,
+            &execution,
+            format!("Supplementary · {category} · Execution · {label}"),
+        );
+    } else {
+        let view = activity.semantic();
+        let body = content(session, &view);
+        if flat {
+            document.append_flat(body);
+        } else {
+            document.append(body);
+        }
+    }
+}
+
+/// Explicit supplementary collection for evidence with no round ownership.
+pub(crate) fn supplementary(session: &Session) -> Document {
+    let mut document = Document::new();
+    let rows = supplementary_activities(session);
+    if rows.is_empty() {
+        document.text("No supplementary activities", None);
+    } else {
+        document.metrics(
+            format!(
+                "Supplementary evidence · {} activities outside rounds",
+                rows.len()
+            ),
+            None,
+        );
+        for (category, activity) in rows {
+            let view = activity.semantic();
+            let label = presentation_label(session, &view);
+            let line = activity
+                .details()
+                .iter()
+                .map(|occurrence| occurrence.line)
+                .min()
+                .or_else(|| activity.records().first().map(|record| record.line))
+                .unwrap_or(0);
+            let evidence = activity
+                .details()
+                .iter()
+                .map(|occurrence| occurrence.evidence)
+                .next()
+                .unwrap_or(Evidence::Unavailable);
+            if session.access().execution(activity.id()).is_none() {
+                document.push_section(
+                    &format!("Supplementary · {category} · {} · {label}", activity.id()),
+                    false,
+                    None,
+                );
+                let duration = activity
+                    .duration()
+                    .map(|(duration, source)| {
+                        format!("{} · {}", elapsed(duration), duration_label(source))
+                    })
+                    .unwrap_or_else(|| "Unavailable".into());
+                document.metrics(
+                    format!(
+                        "Activity {} · {:?} · status {:?} · Duration · {duration} · line {line} · Evidence {:?}",
+                        activity.id(),
+                        activity.kind(),
+                        activity.status(),
+                        evidence
+                    ),
+                    None,
+                );
+            }
+            render_supplementary_activity(&mut document, session, category, &activity, false);
+        }
+    }
+    document.assign_section_keys();
+    document
+}
+
+fn render_supplementary(document: &mut Document, session: &Session) {
+    let rows = supplementary_activities(session);
+    if rows.is_empty() {
+        return;
+    }
+    document.push_section(
+        &format!(
+            "Supplementary evidence · {} activities outside rounds",
+            rows.len()
+        ),
+        false,
+        None,
+    );
+    for (category, activity) in rows {
+        let view = activity.semantic();
+        let label = presentation_label(session, &view);
+        let line = activity
+            .details()
+            .iter()
+            .map(|occurrence| occurrence.line)
+            .min()
+            .or_else(|| activity.records().first().map(|record| record.line))
+            .unwrap_or(0);
+        let evidence = activity
+            .details()
+            .iter()
+            .map(|occurrence| occurrence.evidence)
+            .next()
+            .unwrap_or(Evidence::Unavailable);
+        if session.access().execution(activity.id()).is_some() {
+            render_supplementary_activity(document, session, category, &activity, false);
+            continue;
+        }
+        document.push_section(
+            &format!("Supplementary · {category} · {} · {label}", activity.id()),
+            true,
+            None,
+        );
+        let duration = activity
+            .duration()
+            .map(|(duration, source)| format!("{} · {}", elapsed(duration), duration_label(source)))
+            .unwrap_or_else(|| "Unavailable".into());
+        document.metrics(
+            format!(
+                "Activity {} · {label} · {:?} · status {:?} · Duration · {duration} · line {line} · Evidence {:?}",
+                activity.id(),
+                activity.kind(),
+                activity.status(),
+                evidence
+            ),
+            None,
+        );
+        render_supplementary_activity(document, session, category, &activity, true);
+    }
+}
+
+/// Compose one Round Detail document from the shared hierarchy and execution
+/// resources. Round-owned standalone activities and executions stay in
+/// chronological child order; final answers are rendered once per evidence.
+pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
+    let policy = DisplayPolicy::for_session(session);
+    let mut document = Document::new();
+    if let Some(turn) = round.parent_turn() {
+        document.metrics(
+            format!(
+                "Turn {:02} · {} · {}",
+                turn.number(),
+                turn.id(),
+                turn.state().as_str()
+            ),
+            None,
+        );
+    } else if let Some(turn) = round.turn_id() {
+        document.metrics(format!("Turn {turn} · unavailable"), None);
+    } else {
+        document.metrics("Turn · unassociated".into(), None);
+    }
+    document.metrics(
+        format!("Round {:02} · {}", round.number(), round.id()),
+        None,
+    );
+    if let Some(response) = round.response_id() {
+        document.field("Response", response, None);
+    }
+    if let Some(window) = round.window() {
+        document.field("Window", window, None);
+    }
+    if let Some(sampled) = round.sampled_through() {
+        document.metrics(format!("Sampled through history sequence {sampled}"), None);
+    }
+    if let Some((duration, source)) = round.duration() {
+        document.metrics(
+            format!(
+                "Duration · {} · {}",
+                elapsed(duration),
+                duration_label(source)
+            ),
+            None,
+        );
+    } else {
+        document.metrics("Duration · Unavailable".into(), None);
+    }
+    let timing = round.timing();
+    if let Some(first) = timing.first_observed {
+        if let Some(last) = timing.last_observed.filter(|last| *last != first) {
+            document.metrics(format!("Observed · {first} – {last}"), None);
+        } else {
+            document.metrics(format!("Observed · {first}"), None);
+        }
+    }
+    let usage_summary = round.usage_summary();
+    if usage_summary.is_available() {
+        document.metrics(usage(round.usage().as_ref()), None);
+        if usage_summary.partial {
+            let detail = if usage_summary.rounds_missing_usage > 0 {
+                format!(
+                    "{} of {} rounds recorded",
+                    usage_summary.rounds_with_usage, usage_summary.rounds_total
+                )
+            } else {
+                "some fields missing".into()
+            };
+            document.metrics(format!("Usage · partial · {detail}"), None);
+        }
+    } else {
+        document.metrics("Usage · Unavailable".into(), None);
+    }
+    if let Some(name) = round.model().model_name() {
+        document.field("Model", name, None);
+    }
+    let model_view = round.model().semantic();
+    if let Content::Model(model) = &model_view.content {
+        if model.missing_outputs {
+            document.metrics("Coverage · response items unavailable".into(), None);
+        }
+    }
+    for gap in round.gaps() {
+        if gap != "response items unavailable" {
+            document.metrics(format!("Coverage · {}", one_line(gap)), None);
+        }
+    }
+    for gap in round.model().gaps() {
+        document.metrics(format!("Coverage · {}", one_line(gap)), None);
+    }
+    if !round.has_outputs() {
+        document.metrics("Response content · unavailable".into(), None);
+    }
+
+    let final_answers: Vec<FinalAnswer<'_>> = round.final_answers().collect();
+    let final_keys: BTreeSet<_> = final_answers
+        .iter()
+        .map(|answer| occurrence_key(answer.occurrence()))
+        .collect();
+    let (request_keys, steering_keys) = round.parent_turn().map_or_else(
+        || (BTreeSet::new(), BTreeSet::new()),
+        |turn| {
+            let request = turn
+                .initial_request()
+                .map(|message| occurrence_key(message.occurrence()))
+                .into_iter()
+                .collect();
+            let steering = turn
+                .steering()
+                .map(|message| occurrence_key(message.occurrence()))
+                .collect();
+            (request, steering)
+        },
+    );
+    let mut rendered_final: BTreeSet<(usize, String, String)> = BTreeSet::new();
+    let command_ids: BTreeSet<String> = round
+        .executions()
+        .flat_map(|execution| {
+            execution
+                .commands()
+                .map(|command| command.id().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut retained_inputs = Vec::new();
+    for child in round.children() {
+        match child {
+            RoundChild::Input(occurrence) => {
+                if retained_from_earlier_round(session, round.id(), occurrence.occurrence()) {
+                    retained_inputs.push(occurrence);
+                } else {
+                    render_input_occurrence(
+                        &mut document,
+                        session,
+                        &occurrence,
+                        policy,
+                        &request_keys,
+                        &steering_keys,
+                    );
+                }
+            }
+            RoundChild::Output(occurrence) => {
+                if occurrence.role().ends_with("_call") {
+                    // Tool invocations are rendered once as structured
+                    // executions from the shared hierarchy.
+                    continue;
+                }
+                let key = occurrence_key(occurrence.occurrence());
+                if final_keys.contains(&key) {
+                    if rendered_final.insert(key.clone()) {
+                        if let Some(answer) = final_answers
+                            .iter()
+                            .find(|answer| occurrence_key(answer.occurrence()) == key)
+                        {
+                            render_final_answer(&mut document, session, answer, policy);
+                        }
+                    }
+                } else if occurrence.role() == "reasoning" {
+                    render_reasoning_occurrence(&mut document, session, &occurrence, policy);
+                } else {
+                    render_output_occurrence(&mut document, session, &occurrence, policy);
+                }
+            }
+            RoundChild::Activity(activity) => {
+                if command_ids.contains(activity.id()) {
+                    // Native commands are presented once as structured
+                    // operations inside their owning execution.
+                    continue;
+                }
+                let final_key = activity
+                    .details()
+                    .iter()
+                    .map(occurrence_key)
+                    .find(|key| final_keys.contains(key));
+                if let Some(key) = final_key {
+                    if rendered_final.insert(key.clone()) {
+                        if let Some(answer) = final_answers
+                            .iter()
+                            .find(|answer| occurrence_key(answer.occurrence()) == key)
+                        {
+                            render_final_answer(&mut document, session, answer, policy);
+                        }
+                    }
+                } else {
+                    render_standalone_activity(&mut document, session, &activity, policy);
+                }
+            }
+            RoundChild::Execution(execution) => {
+                render_execution(&mut document, session, &execution);
+            }
+        }
+    }
+    for answer in &final_answers {
+        let key = occurrence_key(answer.occurrence());
+        if rendered_final.insert(key) {
+            render_final_answer(&mut document, session, answer, policy);
+        }
+    }
+    if !retained_inputs.is_empty() {
+        document.push_section(
+            &format!(
+                "Previous Context · {} retained inputs",
+                retained_inputs.len()
+            ),
+            true,
+            None,
+        );
+        for occurrence in retained_inputs {
+            render_retained_input_occurrence(&mut document, session, &occurrence);
+        }
+    }
+    render_supplementary(&mut document, session);
     document.assign_section_keys();
     document
 }

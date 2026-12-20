@@ -563,7 +563,7 @@ fn completed_history_picker_pin_and_session_ids_survive() {
     assert_eq!(app.view_session(extra), first);
     assert!(!app.win.views.get(extra).automatic);
     app.win.views.get_mut(picked).set_mode(WallMode::Context);
-    assert_eq!(app.win.views.get(extra).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(extra).mode, WallMode::Round);
     frame_text(&mut app, 100);
 
     // Explicit removal keeps manual views unresolved; ids are never reused.

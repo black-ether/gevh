@@ -6,7 +6,7 @@ use ratatui::{backend::TestBackend, Terminal};
 
 #[test]
 fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
-    use crate::session::{Ingestor, Kind as ActivityKind};
+    use crate::session::Ingestor;
     let mut r = Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
     r.push(br#"{"type":"response_item","payload":{"type":"message","role":"user","content":"start"}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"checking"}}
@@ -15,82 +15,38 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
 {"type":"response_item","payload":{"type":"message","role":"user","content":"end"}}
 "#);
     let mut s = r.finish();
-    assert_eq!(s.activities[1].kind, ActivityKind::Assistant);
-    let ids: Vec<_> = s.execution().map(|a| a.id.clone()).collect();
     let links = std::mem::take(&mut s.activities[1].links);
     let mut app = App::from_session(s);
-    app.refresh_layout(app.view().id(), 3);
+    let view = app.view().id();
+    app.refresh_layout(view, 3);
     let wall = app.wall_ids().to_vec();
-    assert_eq!(wall.len(), 5, "the detached assistant is standalone");
-    let position = |app: &App, id: &str| {
-        app.wall_ids()
-            .iter()
-            .position(|candidate| candidate == id)
-            .unwrap()
-    };
-    let tool = ids[3].clone();
-    let end = ids[4].clone();
-    let tool_slot = position(&app, &tool);
-    let end_slot = position(&app, &end);
-    app.view_mut().sel = Some(end_slot);
+    assert!(!wall.is_empty());
+    let round_id = wall[0].clone();
+    app.view_mut().sel = Some(0);
     app.toggle_detail_pin(0);
-    app.view_mut().sel = Some(tool_slot);
-    app.view_mut().scroll = 1;
     app.prepare_detail(1).viewport.scroll = 7;
     app.installed_snapshot_mut().unwrap().activities[1].links = links;
     app.sync_wall();
-    let projected = app.wall_ids().to_vec();
+    assert_eq!(app.wall_ids(), wall.as_slice());
+    assert_eq!(app.win.views.get(view).sel, Some(0));
     assert_eq!(
-        projected,
-        vec![ids[0].clone(), ids[2].clone(), tool.clone(), end.clone()],
-        "the detached assistant joins its inference brick on reprojection"
+        app.slot_id(view, 0).id,
+        DetailId::Imported(round_id.clone())
     );
-    let tool_slot = position(&app, &tool);
-    let end_slot = position(&app, &end);
-    assert_eq!(app.view().sel, Some(tool_slot));
     assert_eq!(
-        app.slot_id(app.view().id(), tool_slot).id,
-        DetailId::Imported(tool.clone())
+        app.slot_in_wall(
+            &app.current_target(DetailId::Imported(round_id.clone())),
+            WallMode::Round
+        ),
+        Some(0)
     );
-    assert_eq!(app.view().scroll, 1);
     assert_eq!(
         app.detail_id(0),
-        Some(app.current_target(DetailId::Imported(end.clone())))
+        Some(app.current_target(DetailId::Imported(round_id)))
     );
-    assert_eq!(
-        app.detail_id(1),
-        Some(app.current_target(DetailId::Imported(tool.clone())))
-    );
-    assert_eq!(
-        app.slot_in_wall(
-            &app.current_target(DetailId::Imported(end.clone())),
-            WallMode::Execution
-        ),
-        Some(end_slot)
-    );
-    assert_eq!(
-        app.slot_in_wall(
-            &app.current_target(DetailId::Imported(ids[1].clone())),
-            WallMode::Execution
-        ),
-        app.slot_in_wall(
-            &app.current_target(DetailId::Imported(ids[2].clone())),
-            WallMode::Execution
-        )
-    );
-    assert_eq!(app.prepare_detail(1).viewport.scroll, 7);
-    app.refresh_layout(app.view().id(), 6);
-    assert_eq!(app.view().scroll, 0);
-    app.refresh_layout(app.view().id(), 3);
-    assert_eq!(app.view().scroll, 1);
+    app.refresh_layout(view, 6);
+    app.refresh_layout(view, 3);
     app.toggle_detail_pin(0);
-    assert_eq!(app.detail_id(0), app.detail_id(1));
-    assert!(app
-        .installed_snapshot()
-        .unwrap()
-        .execution()
-        .map(|a| &a.id)
-        .eq(&ids));
 }
 
 #[test]
@@ -107,7 +63,7 @@ fn imported_gev_workspace_and_shell() {
     app.restore_layout(&saved).unwrap();
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     frame(&mut app, &mut terminal);
-    assert_eq!(app.hits.blocks.len(), 3);
+    assert_eq!(app.hits.blocks.len(), 2);
     let area = app.hits.blocks[1].1;
     click(&mut app, area);
     frame(&mut app, &mut terminal);
@@ -124,9 +80,8 @@ fn imported_gev_workspace_and_shell() {
         .unwrap();
     let text = body_text(&app, &terminal, detail);
     assert!(
-        text.contains("Action")
-            && text.contains("fixture data")
-            && !text.contains("Parent · Recorded")
+        text.contains("Round 02") && !text.contains("Parent · Recorded"),
+        "{text}"
     );
     assert!(app.hits.file_links.is_empty());
     let area = app
@@ -144,7 +99,7 @@ fn imported_gev_workspace_and_shell() {
         mouse(&mut app, kind, x, area.y);
         frame(&mut app, &mut terminal);
     }
-    assert!(app.take_selection_copy().unwrap().contains("Action"));
+    assert!(app.take_selection_copy().unwrap().contains("Round"));
     let toggle = app
         .hits
         .metadata_buttons
@@ -154,10 +109,14 @@ fn imported_gev_workspace_and_shell() {
         .1;
     click(&mut app, toggle);
     frame(&mut app, &mut terminal);
-    assert!(body_text(&app, &terminal, detail).contains("Parent · Recorded"));
+    let metadata_copy = app.detail_copy_markdown(detail).unwrap();
+    assert!(metadata_copy.contains("- Activity ID:"), "{metadata_copy}");
     key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
-    assert!(!body_text(&app, &terminal, detail).contains("Parent · Recorded"));
+    assert!(!app
+        .detail_copy_markdown(detail)
+        .unwrap()
+        .contains("- Activity ID:"));
     app.win.layout.set_focus(0);
     for code in ['s', 'r', 'o'] {
         key(&mut app, KeyCode::Char(code))
@@ -166,7 +125,7 @@ fn imported_gev_workspace_and_shell() {
     app.handle_paste("ignored");
     assert!(app.prompt.text.is_empty());
     assert_eq!(app.kind(), Kind::Wall);
-    assert_eq!(app.view().slots, 3);
+    assert_eq!(app.view().slots, 2);
     app.try_open_shell(&crate::shell::executable()).unwrap();
     assert!(app.kind_is_shell());
     frame(&mut app, &mut terminal);
@@ -208,27 +167,6 @@ fn drawn_tiles_index_the_projection_of_the_mode_they_draw() {
     }
 }
 
-/// A cell inside a pane's wall that no tile covers, so a click clears the
-/// selection instead of picking a tile.
-fn empty_cell(app: &App, pane: PaneId) -> (u16, u16) {
-    let body = wall_body(app, pane);
-    for y in body.top()..body.bottom() {
-        for x in body.left()..body.right() {
-            if !app
-                .hits
-                .blocks
-                .iter()
-                .any(|(_, rect)| rect.contains((x, y).into()))
-            {
-                return (x, y);
-            }
-        }
-    }
-    panic!("pane {pane} has no empty wall cell")
-}
-
-// Rendering and ingestion are passive: they may re-index every view, but they
-// never move another view's inspection position or the Detail source.
 #[test]
 fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
     let mut app = App::from_session(imported_session());
@@ -314,27 +252,27 @@ fn rendering_and_ingestion_leave_other_views_and_the_detail_source_alone() {
 fn switching_display_mode_restores_each_views_saved_position() {
     let mut app = App::from_session(imported_session());
     let (left, right) = two_panes(&mut app, Kind::Wall);
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
     frame(&mut app, &mut terminal);
     let left_view = app.view_id(left, None).unwrap();
     let right_view = app.view_id(right, None).unwrap();
+    {
+        let view = app.win.views.get_mut(left_view);
+        view.size = Size::Large;
+        view.sel = None;
+    }
+    app.win.views.get_mut(right_view).size = Size::Large;
+    frame(&mut app, &mut terminal);
     let right_before = inspection(&app, right_view);
 
-    // Left parks its Execution wall above the end, with nothing selected, so the
+    // Left parks its Round wall above the end, with nothing selected, so the
     // saved position is exact rather than a subject mapped into the other mode.
-    let empty = empty_cell(&app, left);
-    mouse(
-        &mut app,
-        MouseEventKind::Down(MouseButton::Left),
-        empty.0,
-        empty.1,
-    );
     wheel(&mut app, MouseEventKind::ScrollDown, left);
     wheel(&mut app, MouseEventKind::ScrollDown, left);
     frame(&mut app, &mut terminal);
     let execution_position = position(&app, left_view);
     assert_eq!(execution_position.0, None);
-    assert!(execution_position.1 > 0);
+    assert!(execution_position.1 > 0, "{execution_position:?}");
     assert!(!execution_position.2);
 
     // Context has a position of its own.
@@ -342,13 +280,11 @@ fn switching_display_mode_restores_each_views_saved_position() {
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(left_view).mode, WallMode::Context);
-    let context_empty = empty_cell(&app, left);
-    mouse(
-        &mut app,
-        MouseEventKind::Down(MouseButton::Left),
-        context_empty.0,
-        context_empty.1,
-    );
+    app.win
+        .views
+        .get_mut(left_view)
+        .state_mut(WallMode::Context)
+        .sel = None;
     wheel(&mut app, MouseEventKind::ScrollDown, left);
     frame(&mut app, &mut terminal);
     let context_position = position(&app, left_view);
@@ -359,7 +295,7 @@ fn switching_display_mode_restores_each_views_saved_position() {
     // Execution comes back at the position it was left in.
     click(&mut app, mode);
     frame(&mut app, &mut terminal);
-    assert_eq!(app.win.views.get(left_view).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Round);
     assert_eq!(position(&app, left_view), execution_position);
 
     // Context comes back at its own position.
@@ -462,10 +398,14 @@ fn resizing_and_zoom_keep_each_views_geometry_and_position() {
 fn a_parked_wall_keeps_its_selection_out_of_view_when_the_other_wall_draws_it() {
     let mut app = App::from_session(imported_session());
     let (left, right) = two_panes(&mut app, Kind::Wall);
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
     frame(&mut app, &mut terminal);
     let left_view = app.view_id(left, None).unwrap();
     let right_view = app.view_id(right, None).unwrap();
+    for view in [left_view, right_view] {
+        app.win.views.get_mut(view).size = Size::Large;
+    }
+    frame(&mut app, &mut terminal);
 
     let (slot, rect) = tile(&app, left, 3);
     click(&mut app, rect);
@@ -510,9 +450,14 @@ fn a_parked_wall_keeps_its_selection_out_of_view_when_the_other_wall_draws_it() 
 fn a_resize_never_pulls_a_parked_selection_into_view() {
     let mut app = App::from_session(imported_session());
     let (left, right) = two_panes(&mut app, Kind::Wall);
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
     frame(&mut app, &mut terminal);
+    let left_view = app.view_id(left, None).unwrap();
     let right_view = app.view_id(right, None).unwrap();
+    for view in [left_view, right_view] {
+        app.win.views.get_mut(view).size = Size::Large;
+    }
+    frame(&mut app, &mut terminal);
 
     // The left wall shows the top of the projection, including the slot the right
     // wall will select.

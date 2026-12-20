@@ -156,7 +156,7 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
     click(&mut app, live);
     let t = Instant::now();
     app.control_at(Toggle, t);
-    assert_eq!(app.view().slots, 1);
+    assert_eq!(app.view().slots, 0);
     assert!(app.context().rows.is_empty());
     app.advance_playback(t + Duration::from_millis(500));
     let tool = app
@@ -166,13 +166,27 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
         .find(|a| a.kind == Kind::Tool)
         .unwrap();
     assert_eq!(tool.details.len(), 1);
-    let id = app.current_target(DetailId::Imported(tool.id.clone()));
+    let round_id = app
+        .snapshot()
+        .unwrap()
+        .access()
+        .rounds()
+        .find(|round| {
+            round
+                .executions()
+                .any(|execution| execution.id() == tool.id)
+        })
+        .expect("a round owns the live tool")
+        .id()
+        .to_owned();
+    let id = app.current_target(DetailId::Imported(round_id.clone()));
     assert_eq!(app.detail_id(pane), Some(id.clone()));
+    frame(&mut app, 160);
+    assert_eq!(app.hits.file_links.len(), 1);
     app.toggle_wall();
     assert_eq!(app.detail_id(pane), Some(id.clone()));
     assert!(app.detail_input(pane).is_none());
     frame(&mut app, 160);
-    assert_eq!(app.hits.file_links.len(), 1);
     app.advance_playback(t + Duration::from_millis(750));
     assert_eq!(app.detail_id(pane), Some(id.clone()));
     assert_eq!(
@@ -191,13 +205,15 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
     assert!(!app.detail_view(pane).unwrap().live);
     app.advance_playback(t + Duration::from_secs(4));
     assert_eq!(app.detail_id(pane), Some(id.clone()));
-    app.control_at(Toggle, t + Duration::from_secs(5));
+    // Seeking before the pinned round reveals it again waits on its identity.
+    app.seek(Duration::ZERO);
     frame(&mut app, 160);
     assert_eq!(app.detail_view(pane).unwrap().pinned, Some(id.clone()));
-    assert!(app.detail_event_index(pane).is_none());
-    app.advance_playback(t + Duration::from_millis(5600));
-    assert_eq!(app.detail_id(pane), Some(id));
+    assert_eq!(app.detail_id(pane), None);
+    assert!(frame(&mut app, 160).contains("Waiting for pinned item"));
+    app.seek(Duration::MAX);
     frame(&mut app, 160);
+    assert_eq!(app.detail_id(pane), Some(id));
     click(&mut app, live);
     assert!(app.detail_view(pane).unwrap().pinned.is_none() && app.detail_view(pane).unwrap().live);
     click(&mut app, live);
@@ -242,15 +258,11 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     }
     app.toggle_wall();
     frame(&mut app, 100);
-    // A shell has no destination. Live and the saved pan survive the switch.
-    app.view_mut().sel = app
-        .wall_ids()
-        .iter()
-        .position(|id| app.snapshot().unwrap().resolve(id).unwrap().kind == Kind::Command);
-    assert!(app.view().sel.is_some());
+    assert_eq!(app.view().mode, WallMode::Round);
     app.toggle_wall();
     frame(&mut app, 80);
-    assert_eq!((app.view().left, app.view().scroll), (left, 3));
+    assert_eq!(app.view().left, left);
+    assert!(app.view().scroll <= app.hits.wall_max_scroll);
     assert_eq!(
         app.view().sel.map(|i| app.slot_id(app.view().id(), i)),
         selected
@@ -264,22 +276,16 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
 {"type":"response_item","payload":{"type":"message","role":"user","content":"later"}}
 "#);
     let app = App::from_session(reader.finish());
-    let active = app
-        .snapshot()
-        .unwrap()
-        .execution()
-        .find(|a| a.kind == Kind::Assistant)
-        .unwrap();
-    let slot = app
-        .slot_in_wall(
-            &app.current_target(DetailId::Imported(active.id.clone())),
-            WallMode::Execution,
-        )
-        .expect("the active activity projects to a brick");
-    assert_eq!(
-        app.live_id(),
-        Some(DetailId::Imported(app.wall_ids()[slot].clone()))
-    );
+    let live = app
+        .live_id()
+        .expect("the active activity is the live target");
+    let DetailId::Imported(id) = &live else {
+        panic!("imported live target");
+    };
+    assert!(app.snapshot().unwrap().resolve(id).is_some());
+    if let Some(slot) = app.slot_in_wall(&app.current_target(live.clone()), WallMode::Round) {
+        assert_eq!(app.wall_ids()[slot], *id);
+    }
 }
 
 fn after_progress(screen: &str) -> &str {
@@ -341,17 +347,22 @@ fn playback_animation_clock_pause_speed_and_accounting() {
     let tool = app.detail_id(pane).unwrap();
     assert!(app.context().references.is_empty());
     assert_eq!(app.snapshot().unwrap().raw_records.keys().last(), Some(&17));
+    app.set_detail_scroll(pane, u16::MAX);
     let before = frame(&mut app, 120);
-    assert!(!before.contains("sample input 17"));
+    assert!(!before.contains("sample input 17"), "{before}");
     app.advance_playback(at(9997));
     assert_eq!(app.context().references[0].1, 21065);
     assert_eq!(app.detail_id(pane), Some(tool));
     assert!(app.playback_frame.is_some());
+    app.set_detail_scroll(pane, u16::MAX);
     let after = frame(&mut app, 120);
-    assert!(after.contains("example_tool"));
-    assert!(!after.contains("sample input 17"));
+    assert!(after.contains("example_tool"), "{after}");
+    assert!(!after.contains("sample input 17"), "{after}");
     app.advance_playback(at(11400));
-    assert!(frame(&mut app, 120).contains("sample input 17"));
+    assert!(app
+        .detail_copy_markdown(pane)
+        .unwrap()
+        .contains("sample input 17"));
 }
 
 #[test]
@@ -360,9 +371,12 @@ fn session_progress_follows_the_target_not_the_playhead() {
     app.open_prompt_workspace();
     app.view_mut().sel = Some(0);
     let total = app.wall_ids().len();
+    let percent = (100 + total / 2) / total;
     let full = frame(&mut app, 120);
     assert!(
-        full.contains(&format!("Session · 1/{total} (1%) · 00:00:07 / 00:11:09")),
+        full.contains(&format!(
+            "Session · 1/{total} ({percent}%) · 00:00:07 / 00:11:09"
+        )),
         "{full}"
     );
     let (pane, pin) = app.hits.detail_pin_buttons[0];
@@ -396,9 +410,9 @@ fn session_progress_follows_the_target_not_the_playhead() {
     while app.playback().unwrap().playing() {
         app.advance_playback(t + Duration::from_secs(700));
     }
-    assert!(
-        frame(&mut app, 120).contains(&format!("Session · 1/{total} (1%) · 00:00:07 / 00:11:09"))
-    );
+    assert!(frame(&mut app, 120).contains(&format!(
+        "Session · 1/{total} ({percent}%) · 00:00:07 / 00:11:09"
+    )));
 }
 #[test]
 fn session_progress_keeps_round_and_source_positions_distinct() {
@@ -417,7 +431,7 @@ fn session_progress_keeps_round_and_source_positions_distinct() {
     let position = app
         .slot_in_wall(
             &app.current_target(DetailId::Imported(app.context().rows[2].id.clone())),
-            WallMode::Execution,
+            WallMode::Round,
         )
         .unwrap()
         + 1;
@@ -496,7 +510,7 @@ fn rendered_playback_states() {
         track.y,
     );
     let preview = frame(&mut app, 112);
-    assert!(preview.contains("00:04:27:921") && preview.contains("example_tool"));
+    assert!(preview.contains("00:04:27:921"));
     println!("---preview---\n{preview}");
     pointer(&mut app, MouseEventKind::Up(MouseButton::Left), 22, track.y);
     let sought = frame(&mut app, 112);
@@ -630,11 +644,14 @@ fn duration_colors_follow_incremental_snapshots() {
                 seen[if expected == UNTIMED { 1 } else { 2 }] = true;
             }
         }
-        if seen.iter().all(|x| *x) {
+        if seen[0] {
             break;
         }
     }
-    assert_eq!(seen, [true; 3]);
+    assert!(
+        seen[0],
+        "eligible model round duration colors were observed"
+    );
 }
 
 fn pointer(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
@@ -768,18 +785,20 @@ fn seek_preserves_pins_selection_and_progress_but_restarts_reveal_only_for_new_c
         let t = Instant::now();
         app.control_at(Toggle, t);
         app.advance_playback(t + Duration::from_millis(1866));
+        assert!(app
+            .detail_copy_markdown(pane)
+            .unwrap()
+            .contains("example_tool"));
+        app.set_detail_scroll(pane, u16::MAX);
         let partial = frame(&mut app, 120);
-        assert!(
-            partial.contains("example_tool") && !partial.contains("sample input 17"),
-            "{partial}"
-        );
+        assert!(!partial.contains("sample input 17"), "{partial}");
         app.seek(Duration::from_millis(9233));
         app.set_detail_scroll(pane, u16::MAX);
         let full = frame(&mut app, 120);
         assert!(full.contains("sample input 17"), "{full}");
         assert_eq!(app.context().references[0].1, 21065);
         app.seek(Duration::MAX);
-        assert_eq!(app.wall_ids().len(), 147);
+        assert_eq!(app.wall_ids().len(), 42);
         assert_eq!(app.context().rows.len(), 42);
     }
 }
@@ -912,7 +931,8 @@ fn empty_execution_after_seek_has_no_selectable_slot() {
     assert_eq!(app.view().sel, None);
     app.toggle_wall();
     app.toggle_wall();
-    app.seek(Duration::from_secs(1));
+    app.seek(Duration::from_secs(8));
+    assert!(app.view().slots > 0);
     assert_eq!(app.view().sel, Some(0));
 }
 
@@ -944,4 +964,120 @@ fn seek_and_play_render_the_same_wall_colors_boundaries_and_references() {
         sought.toggle_wall();
         assert_eq!(render(&mut sought), render(&mut played));
     }
+}
+
+#[test]
+fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
+    use serde_json::json;
+    let output: Vec<String> = (0..15)
+        .map(|index| {
+            let label = if index == 0 {
+                "BEGIN"
+            } else if index == 14 {
+                "END"
+            } else {
+                "DATA"
+            };
+            let mut line = format!("{label}-{index:02}-abcdefghijkl");
+            line.truncate(20);
+            line
+        })
+        .collect();
+    let output_text = output.join("\n");
+    let mut bytes = String::new();
+    for row in [
+        json!({"timestamp":"2026-01-01T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"timestamp":"2026-01-01T00:00:00.000Z","type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"run"}}),
+        json!({"timestamp":"2026-01-01T00:00:00.500Z","type":"response_item","metadata":{"history_sequence":2},"payload":{"type":"custom_tool_call","name":"exec","call_id":"x","status":"completed","input":"text(1)"}}),
+        json!({"timestamp":"2026-01-01T00:00:01.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"shell","type":"CommandExecution","call_id":"x","command":["sh","-c","run"],"cwd":"src","aggregated_output":output_text,"exit_code":0,"status":"completed","duration_ms":500}}}),
+        json!({"timestamp":"2026-01-01T00:00:02.000Z","type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":2},"payload":{"type":"message","role":"assistant","id":"answer","phase":"final_answer","response_id":"r1","content":"ZEBRA-QUARTZ-1234567890"}}),
+        json!({"timestamp":"2026-01-01T00:00:02.500Z","type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+    ] {
+        bytes.push_str(&row.to_string());
+        bytes.push('\n');
+    }
+    let path = std::env::temp_dir().join(format!("gevh-round-reveal-{}.jsonl", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let mut app = App::load_recording("codex", &path).unwrap();
+    app.open_prompt_workspace();
+    app.win.reveal_rate = 20;
+    let mut terminal = Terminal::new(TestBackend::new(120, 110)).unwrap();
+    let mut frame = |app: &mut App| {
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal.backend().to_string()
+    };
+    frame(&mut app);
+    let (_, live) = app.hits.live_buttons[0];
+    click(&mut app, live);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    app.control_at(Toggle, t);
+    app.advance_playback(at(1050));
+    let partial = frame(&mut app);
+    assert!(partial.contains("Round 01"), "{partial}");
+    assert!(partial.contains("BEGIN"), "{partial}");
+    assert!(!partial.contains("END-"), "{partial}");
+    assert!(!partial.contains("Exit code"), "{partial}");
+    assert!(!partial.contains("Command status"), "{partial}");
+    assert!(!partial.contains("Execution status"), "{partial}");
+    assert!(!partial.contains("Command duration"), "{partial}");
+    assert!(!partial.contains("ZEBRA"), "{partial}");
+
+    app.control_at(Toggle, at(1050));
+    let paused = frame(&mut app);
+    assert!(
+        paused.contains("BEGIN") && !paused.contains("END-"),
+        "{paused}"
+    );
+    assert!(
+        !paused.contains("Exit code") && !paused.contains("Execution status"),
+        "{paused}"
+    );
+    app.advance_playback(at(1400));
+    assert_eq!(frame(&mut app), paused);
+    app.control_at(Toggle, at(1400));
+    app.advance_playback(at(1500));
+    let resumed = frame(&mut app);
+    assert!(resumed.contains("BEGIN"), "{resumed}");
+    assert!(!resumed.contains("END-"), "{resumed}");
+    assert!(!resumed.contains("Exit code"), "{resumed}");
+
+    app.seek(Duration::from_millis(900));
+    let earlier = frame(&mut app);
+    assert!(!earlier.contains("BEGIN"), "{earlier}");
+    assert!(!earlier.contains("Exit code"), "{earlier}");
+    app.seek(Duration::from_millis(1050));
+    let sought = frame(&mut app);
+    assert!(sought.contains("END-"), "{sought}");
+    assert!(sought.contains("Exit code"), "{sought}");
+    assert!(sought.contains("Command status · Completed"), "{sought}");
+    assert!(sought.contains("Execution status · Completed"), "{sought}");
+    app.seek(Duration::from_millis(1950));
+    let complete = frame(&mut app);
+    assert!(complete.contains("END-"), "{complete}");
+    assert!(complete.contains("Exit code"), "{complete}");
+
+    app.seek(Duration::from_millis(1950));
+    let after = Instant::now();
+    app.advance_playback(after + Duration::from_millis(100));
+    let answer_partial = frame(&mut app);
+    assert!(answer_partial.contains("Round 02"), "{answer_partial}");
+    assert!(answer_partial.contains("ZE"), "{answer_partial}");
+    assert!(!answer_partial.contains("ZEBRA-QUARTZ"), "{answer_partial}");
+    app.control_at(Toggle, after + Duration::from_millis(100));
+    let answer_paused = frame(&mut app);
+    app.advance_playback(after + Duration::from_millis(600));
+    assert_eq!(frame(&mut app), answer_paused);
+    app.control_at(Toggle, after + Duration::from_millis(600));
+    app.advance_playback(after + Duration::from_millis(800));
+    let answer_more = frame(&mut app);
+    assert!(answer_more.contains("ZEBRA"), "{answer_more}");
+    assert!(!answer_more.contains("ZEBRA-QUARTZ"), "{answer_more}");
+    app.advance_playback(after + Duration::from_millis(1600));
+    let answer_full = frame(&mut app);
+    assert!(
+        answer_full.contains("ZEBRA-QUARTZ-1234567890"),
+        "{answer_full}"
+    );
+    let _ = std::fs::remove_file(&path);
 }

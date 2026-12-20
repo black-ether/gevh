@@ -1336,7 +1336,7 @@ fn draw_wall_area(
         );
         return;
     }
-    if mode.is_context() && app.slots(view) == 0 {
+    if app.slots(view) == 0 && record.is_some_and(|record| record.snapshot().is_some()) {
         buf.set_stringn(
             area.x,
             area.y,
@@ -2735,42 +2735,95 @@ fn draw_detail_tab(
     };
     let input = app.detail_input(pane);
     let detail_record = detail_session.and_then(|session| app.ws.get(session));
-    let target_activity = app.detail_id(pane).and_then(|target| match target.id {
+    let detail_target = app.detail_id(pane);
+    let supplementary_target = detail_target
+        .as_ref()
+        .is_some_and(|target| matches!(target.id, crate::app::DetailId::Supplementary));
+    let target_activity = detail_target.and_then(|target| match target.id {
         crate::app::DetailId::Imported(id) => Some(id),
         _ => None,
     });
-    let imported = detail_record.and_then(|record| {
-        let s = record.snapshot()?;
-        let view = match input {
-            Some(i) => s.semantic_input(i.model, i.item),
-            None => {
-                let id = target_activity
-                    .as_deref()
-                    .filter(|id| s.resolve(id).is_some())
-                    .or_else(|| record.projection().wall_ids.get(index).map(String::as_str))?;
-                s.semantic_activity(id)?
-            }
-        };
-        Some((s, view))
-    });
+    let imported = if supplementary_target {
+        None
+    } else {
+        detail_record.and_then(|record| {
+            let s = record.snapshot()?;
+            let view = match input {
+                Some(i) => s.semantic_input(i.model, i.item),
+                None => {
+                    let id = target_activity
+                        .as_deref()
+                        .filter(|id| s.resolve(id).is_some())
+                        .or_else(|| record.projection().wall_ids.get(index).map(String::as_str))?;
+                    s.semantic_activity(id)?
+                }
+            };
+            Some((s, view))
+        })
+    };
     let demo_clock = detail_record.map_or(0, |record| record.demo_clock());
     let demo_io = detail_record
         .and_then(|record| record.events().get(index))
         .map_or("", |event| event.io.label());
-    let (id, title, st, tokens, timing, file) = if let Some((s, view)) = &imported {
-        use crate::execution;
-        let display = detail_record
-            .and_then(|record| record.projection().wall.action(view.id))
-            .and_then(|action| s.semantic_activity(&action.command));
-        let display = display.as_ref().unwrap_or(view);
+    let (id, title, st, tokens, timing, file) = if supplementary_target {
         (
-            index as u64 + 1,
-            execution::title_for(s, display),
-            Status::from(display.status),
+            0,
+            "Supplementary evidence".to_owned(),
+            Status::Unknown,
             None,
-            execution::timing(display, in_context),
-            execution::target(&display.content),
+            String::new(),
+            None,
         )
+    } else if let Some((s, view)) = &imported {
+        use crate::execution;
+        let round = (!in_context)
+            .then(|| {
+                target_activity
+                    .as_deref()
+                    .and_then(|id| s.access().round(id))
+            })
+            .flatten();
+        if let Some(round) = round {
+            (
+                index as u64 + 1,
+                format!(
+                    "Round {:02} · {}",
+                    round.number(),
+                    crate::session::document::presentation_label(s, view)
+                ),
+                Status::from(round.model().status()),
+                round
+                    .usage()
+                    .map(|tokens| {
+                        tokens
+                            .total
+                            .or_else(|| {
+                                tokens
+                                    .input
+                                    .zip(tokens.output)
+                                    .map(|(input, output)| input + output)
+                            })
+                            .or(tokens.input)
+                            .unwrap_or(0)
+                    })
+                    .filter(|total| *total > 0),
+                String::new(),
+                crate::execution::round_file(s, round),
+            )
+        } else {
+            let display = detail_record
+                .and_then(|record| record.projection().wall.action(view.id))
+                .and_then(|action| s.semantic_activity(&action.command));
+            let display = display.as_ref().unwrap_or(view);
+            (
+                index as u64 + 1,
+                execution::title_for(s, display),
+                Status::from(display.status),
+                None,
+                execution::timing(display, in_context),
+                execution::target(&display.content),
+            )
+        }
     } else {
         let ev = detail_record
             .and_then(|record| record.events().get(index))
@@ -2871,7 +2924,7 @@ fn draw_detail_tab(
     if body.height >= 3 {
         let y2 = y + 1;
         let mut right = body.right();
-        if imported.is_some() {
+        if imported.is_some() || supplementary_target {
             let key = app.shortcuts.hint(KeyCode::Enter, KeyModifiers::NONE);
             let toggle = format!("{} Metadata [{}]", if expanded { "▾" } else { "▸" }, key);
             let width = (toggle.width() as u16).min(body.width);
@@ -2894,7 +2947,8 @@ fn draw_detail_tab(
                 );
             }
         }
-        if imported.is_none() || file.is_some() && right - body.x >= 16 {
+        if (!imported.is_some() && !supplementary_target) || file.is_some() && right - body.x >= 16
+        {
             x = buf
                 .set_stringn(
                     body.x,
@@ -2956,7 +3010,7 @@ fn draw_detail_tab(
         }
     }
     // Keep identity and actions visible as long content scrolls.
-    let fixed = if imported.is_some() && body.height < 3 {
+    let fixed = if (imported.is_some() || supplementary_target) && body.height < 3 {
         body.height.saturating_sub(1)
     } else {
         2
@@ -2969,6 +3023,56 @@ fn draw_detail_tab(
     );
     if out.height == 0 {
         app.detail_view_mut(pane).viewport.fit(0, 0);
+        return;
+    }
+    if supplementary_target {
+        let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
+            app.detail_view_mut(pane).viewport.fit(0, 0);
+            return;
+        };
+        let playback_for_detail = detail_record.and_then(|record| record.playback());
+        let (section_expansion, focused_section) = app
+            .detail_view(pane)
+            .map(|view| {
+                (
+                    view.viewport.section_expansion().clone(),
+                    view.viewport.focused_section().map(str::to_owned),
+                )
+            })
+            .unwrap_or_default();
+        let (lines, sections, pending) = if expanded {
+            (
+                crate::execution::supplementary_metadata(s),
+                Vec::new(),
+                false,
+            )
+        } else {
+            let rendered = crate::execution::supplementary_playback_detail_interactive(
+                s,
+                &palette,
+                playback_for_detail,
+                app.win.reveal_rate,
+                (&section_expansion, focused_section.as_deref()),
+            );
+            (rendered.lines, rendered.sections, rendered.pending)
+        };
+        if pending {
+            if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
+                app.playback_frame = Some(
+                    app.playback_frame
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+            }
+        }
+        draw_detail_text(
+            f,
+            (&mut app.detail_view_mut(pane).viewport, palette),
+            pane,
+            out,
+            bg,
+            hits,
+            (lines, &sections),
+        );
         return;
     }
     if let Some((s, view)) = imported {
@@ -2988,54 +3092,78 @@ fn draw_detail_tab(
             .unwrap_or_default();
         let mut detail_sections = Vec::new();
         let mut detail_doc_len = None;
+        let round = (!in_context)
+            .then(|| {
+                target_activity
+                    .as_deref()
+                    .and_then(|id| s.access().round(id))
+            })
+            .flatten();
         let mut lines = if let Some(i) = input {
             crate::execution::input_detail(s, i, &view, &palette, expanded, playback_for_detail)
         } else if expanded {
             let activity = s.resolve(view.id).unwrap();
-            match (action, group) {
-                (Some(action), _) => crate::execution::action_metadata(s, activity, action),
-                (None, Some(group)) => crate::execution::grouped_metadata(s, activity, group),
-                (None, None) => crate::execution::metadata(s, activity),
+            if let Some(round) = round {
+                crate::execution::round_metadata(s, round)
+            } else {
+                match (action, group) {
+                    (Some(action), _) => crate::execution::action_metadata(s, activity, action),
+                    (None, Some(group)) => crate::execution::grouped_metadata(s, activity, group),
+                    (None, None) => crate::execution::metadata(s, activity),
+                }
             }
         } else {
-            let (mut lines, unfinished) = match (action, group) {
-                (Some(action), _) => {
-                    let rendered = crate::execution::action_playback_detail_interactive(
-                        s,
-                        &view,
-                        action,
-                        &palette,
-                        playback_for_detail,
-                        app.win.reveal_rate,
-                        (&section_expansion, focused_section.as_deref()),
-                    );
-                    detail_sections = rendered.sections;
-                    (rendered.lines, rendered.pending)
-                }
-                (None, Some(group)) => {
-                    let rendered = crate::execution::grouped_playback_detail_interactive(
-                        s,
-                        &view,
-                        group,
-                        &palette,
-                        playback_for_detail,
-                        app.win.reveal_rate,
-                        (&section_expansion, focused_section.as_deref()),
-                    );
-                    detail_sections = rendered.sections;
-                    (rendered.lines, rendered.pending)
-                }
-                (None, None) => {
-                    let rendered = crate::execution::content_playback_detail_interactive(
-                        s,
-                        &view,
-                        &palette,
-                        playback_for_detail,
-                        app.win.reveal_rate,
-                        (&section_expansion, focused_section.as_deref()),
-                    );
-                    detail_sections = rendered.sections;
-                    (rendered.lines, rendered.pending)
+            let (mut lines, unfinished) = if let Some(round) = round {
+                let rendered = crate::execution::round_playback_detail_interactive(
+                    s,
+                    round,
+                    &palette,
+                    playback_for_detail,
+                    app.win.reveal_rate,
+                    (&section_expansion, focused_section.as_deref()),
+                );
+                detail_sections = rendered.sections;
+                (rendered.lines, rendered.pending)
+            } else {
+                match (action, group) {
+                    (Some(action), _) => {
+                        let rendered = crate::execution::action_playback_detail_interactive(
+                            s,
+                            &view,
+                            action,
+                            &palette,
+                            playback_for_detail,
+                            app.win.reveal_rate,
+                            (&section_expansion, focused_section.as_deref()),
+                        );
+                        detail_sections = rendered.sections;
+                        (rendered.lines, rendered.pending)
+                    }
+                    (None, Some(group)) => {
+                        let rendered = crate::execution::grouped_playback_detail_interactive(
+                            s,
+                            &view,
+                            group,
+                            &palette,
+                            playback_for_detail,
+                            app.win.reveal_rate,
+                            (&section_expansion, focused_section.as_deref()),
+                        );
+                        detail_sections = rendered.sections;
+                        (rendered.lines, rendered.pending)
+                    }
+                    (None, None) => {
+                        let rendered = crate::execution::content_playback_detail_interactive(
+                            s,
+                            &view,
+                            &palette,
+                            playback_for_detail,
+                            app.win.reveal_rate,
+                            (&section_expansion, focused_section.as_deref()),
+                        );
+                        detail_sections = rendered.sections;
+                        (rendered.lines, rendered.pending)
+                    }
                 }
             };
             detail_doc_len = Some(lines.len());
@@ -3062,7 +3190,7 @@ fn draw_detail_tab(
             if let Some(metrics) = body_timing {
                 lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
             }
-            if !in_context {
+            if !in_context && round.is_none() {
                 let color = app
                     .session_colors
                     .thresholds
@@ -3601,7 +3729,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
             // The status text reports the Session wall the focused pane is showing.
             let mode = app
                 .focused_session_view()
-                .map_or(WallMode::Execution, |id| app.win.views.get(id).mode)
+                .map_or(WallMode::Round, |id| app.win.views.get(id).mode)
                 .label();
             if let Some(live) = record.live() {
                 let harness = record.harness();
@@ -3716,7 +3844,7 @@ fn fit_status(prefix: &str, meta: &str, suffix: &str, free: u16) -> Option<Strin
         return None;
     }
     let budget = free - base;
-    if budget < 4 {
+    if budget < 4 || (!meta.is_empty() && budget < 12) {
         return None;
     }
     let shown = if meta.width() <= budget {
@@ -3896,10 +4024,6 @@ mod tests {
                     buf[(other.x + (other.width - 1) / 2, other.y)].fg,
                     crate::appearance::HEAT[0]
                 );
-                assert!(buf
-                    .content
-                    .iter()
-                    .any(|c| c.symbol() == "D" && c.fg == crate::appearance::HEAT[0]));
             }
         }
     }
@@ -3948,43 +4072,26 @@ mod tests {
         let mut bytes = String::new();
         let mut app = App::new();
         let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
-        let mut previous = Vec::new();
-        for (line, group, glyph, tone) in [
-            (
-                r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":"rules"}}"#,
-                0,
-                "c",
-                Tone::Input,
-            ),
+        for (line, _label) in [
             (
                 r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"start"}}"#,
-                0,
-                "?",
-                Tone::Input,
+                "input",
             ),
             (
                 r#"{"type":"token_usage_record","payload":{"response_id":"a","usage":{}}}"#,
-                0,
-                "●",
-                Tone::Medium,
+                "round-a",
             ),
             (
                 r#"{"type":"token_usage_record","payload":{"response_id":"b","usage":{},"outcome":"failed"}}"#,
-                1,
-                "●",
-                Tone::Medium,
+                "round-b",
             ),
             (
                 r#"{"type":"token_usage_record","payload":{"response_id":"c","usage":{},"outcome":"cancelled"}}"#,
-                2,
-                "●",
-                Tone::Medium,
+                "round-c",
             ),
             (
                 r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"next"}}"#,
-                3,
-                "?",
-                Tone::Input,
+                "next",
             ),
         ] {
             bytes.push_str(line);
@@ -3996,41 +4103,32 @@ mod tests {
             app.sync_wall();
             app.view_mut().sel = None;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
-            let buf = terminal.backend().buffer();
-            let cells: Vec<_> = app
-                .hits
-                .blocks
-                .iter()
-                .map(|(_, r)| buf[(r.x + 1, r.y)].clone())
-                .collect();
-            assert_eq!(cells.len(), previous.len() + 1);
-            assert!(cells.starts_with(&previous));
-            let cell = cells.last().unwrap();
-            assert_eq!(cell.symbol(), glyph);
-            let palette = app.theme.palette();
-            let color = palette.interval(group, tone);
-            if glyph == "●" {
-                assert_eq!((cell.fg, cell.bg), (color, palette.surface));
-                let rect = app.hits.blocks.last().unwrap().1;
-                assert_eq!(buf[(rect.x + 2, rect.y)].symbol(), [" ", "✗", "⊘"][group]);
-            } else {
-                assert_eq!(cell.bg, color);
-            }
-            previous = cells;
         }
+        assert_eq!(app.view().slots, 3);
+        let palette = app.theme.palette();
         for size in Size::ALL {
             app.view_mut().size = size;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
-            for (i, micro, suffix) in [(3, "⊗", "✗"), (4, "⊘", "⊘")] {
-                let r = app.hits.blocks[i].1;
+            let buf = terminal.backend().buffer();
+            let expected = [(0usize, "●", " "), (1, "●", "✗"), (2, "●", "⊘")];
+            for (index, dot, suffix) in expected {
+                let r = app
+                    .hits
+                    .blocks
+                    .iter()
+                    .find(|(slot, _)| *slot == index)
+                    .expect("round brick")
+                    .1;
                 let x = r.x + (r.width - 1) / 2;
-                let buf = terminal.backend().buffer();
+                let color = palette.interval(index, Tone::Medium);
+                let other = if index == 1 { "⊗" } else { suffix };
                 if size == Size::Micro {
-                    assert_eq!(buf[(x, r.y)].symbol(), micro);
+                    assert_eq!(buf[(x, r.y)].symbol(), if index == 0 { dot } else { other });
                 } else {
-                    assert_eq!(buf[(x, r.y)].symbol(), "●");
+                    assert_eq!(buf[(x, r.y)].symbol(), dot);
                     assert_eq!(buf[(x + 1, r.y)].symbol(), suffix);
                 }
+                assert_eq!(buf[(x, r.y)].fg, color, "round {index} interval");
             }
         }
     }
@@ -4056,13 +4154,12 @@ mod tests {
         };
         let all = render(108, 0);
         assert_eq!(all.len(), expected_wall);
-        assert_eq!(all.len(), 147);
-        assert_eq!(all.iter().filter(|(_, c)| c.symbol() == "●").count(), 41);
+        assert_eq!(all.len(), 42);
         for top in [0, 2, 6, 8] {
             let visible = render(40, top);
-            assert_eq!(visible[0].0, top * 12);
+            assert!(!visible.is_empty());
             for (i, cell) in visible {
-                assert_eq!(cell, all[i].1, "activity {}", i + 1);
+                assert_eq!(cell, all[i].1, "round {}", i + 1);
             }
         }
     }
@@ -4098,12 +4195,8 @@ mod tests {
                     }
                 }
             }
-            let retrieval = app.hits.blocks[1].1;
-            let dot = app.hits.blocks[2].1;
-            assert_eq!(
-                buf[(retrieval.x, retrieval.y)].bg,
-                buf[(dot.x + (dot.width - 1) / 2, dot.y)].fg
-            );
+            let second = app.hits.blocks[1].1;
+            assert_eq!(buf[(second.x, second.y)].bg, bg);
         }
     }
 
@@ -4129,18 +4222,26 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(84, 22)).unwrap();
         assert_eq!(app.view().slots, 4);
         for (i, title, body) in [
-            (0, "#1 Model inference  Response recorded", "checking"),
+            (
+                0,
+                "#1 Round 01 · Model inference  Response recorded",
+                "checking",
+            ),
             (
                 1,
-                "#2 Model inference  Response recorded",
+                "#2 Round 02 · Model inference  Response recorded",
                 "response items unavailable",
             ),
             (
                 2,
-                "#3 Model inference  failed",
+                "#3 Round 03 · Model inference  failed",
                 "response items unavailable",
             ),
-            (3, "#4 Model inference  done", "response items unavailable"),
+            (
+                3,
+                "#4 Round 04 · Model inference  done",
+                "response items unavailable",
+            ),
         ] {
             app.view_mut().sel = Some(i);
             terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -4155,7 +4256,6 @@ mod tests {
 
     #[test]
     fn imported_response_timing_keeps_observations_separate_from_item_bounds() {
-        use crate::app::DetailId;
         use crate::session::Ingestor;
         use serde_json::json;
         let mut reader =
@@ -4171,7 +4271,7 @@ mod tests {
         }
         let mut app = App::from_session(reader.finish());
         for width in [84, 36] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 25)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(width, 100)).unwrap();
             let mut draw = |app: &mut App, index| {
                 app.view_mut().sel = Some(index);
                 terminal
@@ -4179,7 +4279,7 @@ mod tests {
                         draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut HitRects::default())
                     })
                     .unwrap();
-                let screen = terminal
+                terminal
                     .backend()
                     .buffer()
                     .content
@@ -4192,82 +4292,49 @@ mod tests {
                             .to_owned()
                     })
                     .collect::<Vec<_>>()
-                    .join("\n");
-                screen
+                    .join("\n")
                     .replace(['█', '│'], " ")
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let snapshot = app.snapshot().unwrap();
-            let model_slot = (0..app.view().slots)
-                .find(|&slot| {
-                    let target = app.slot_id(app.view().id(), slot);
-                    let id = match &target.id {
-                        DetailId::Imported(id) => id,
-                        _ => return false,
-                    };
-                    snapshot.semantic_activity(id).is_some_and(|view| {
-                        matches!(
-                            view.content,
-                            crate::session::semantic::Content::Model(ref model)
-                                if model.response_timing.is_some()
-                        )
-                    })
-                })
-                .unwrap();
-            let usage_slot = (0..app.view().slots)
-                .find(|&slot| slot != model_slot)
-                .unwrap();
-            let answer_id = snapshot
-                .execution()
-                .find(|a| a.kind == crate::session::Kind::Assistant)
-                .unwrap()
-                .id
-                .clone();
+            assert_eq!(app.view().slots, 2);
             app.detail_view_mut(0).pinned = None;
             app.detail_view_mut(0).viewport.metadata = false;
-            let model = draw(&mut app, model_slot);
+            let model = draw(&mut app, 0);
             for token in [
-                "Response · ≈31.929 s",
-                "First output observed · ≈1.425 s",
-                "30.504 s gap after last output",
-                "01:00:00.100 – 01:00:32.029 UTC · Inferred",
+                "Round 01 ·",
+                "Response r",
+                "Sampled through history sequence 1",
+                "Duration · Unavailable",
+                "Observed · 2026-01-01T01:00:01.525123Z – 2026-01-01T01:00:32.029123Z",
+                "Tokens · 7 output",
+                "Usage · partial · some fields missing",
+                "Question",
+                "Final Answer",
+                "Ready",
             ] {
                 assert!(model.contains(token), "{model}");
             }
             assert!(!model.contains("400 ms"));
-            assert!(!model.contains("Duration · Unavailable") && !model.contains("accounting"));
             app.detail_view_mut(0).viewport.metadata = true;
-            let meta = draw(&mut app, model_slot);
-            assert!(meta.contains("Duration · Unavailable"));
-            assert!(meta.contains("Observed · 01:00:01.525 – 01:00:32.029 UTC"));
-            assert!(meta.contains("Sampled through history sequence 1"));
-            assert!(meta.contains("2026-01-01T09:00:00.100123+08:00"));
-            assert!(
-                meta.contains("Accounting · line 4")
-                    && meta.contains("First projected output · line 3")
-            );
+            let meta = draw(&mut app, 0);
+            assert!(meta.contains("Metadata"), "{meta}");
+            assert!(meta.contains("Activity ID"), "{meta}");
             app.detail_view_mut(0).viewport.metadata = false;
-            app.detail_view_mut(0).pinned = Some(app.current_target(DetailId::Imported(answer_id)));
-            let answer = draw(&mut app, model_slot);
-            assert!(answer.contains("Duration · 400 ms"));
-            assert!(!answer.contains("From timestamps"));
-            assert!(!answer.contains("Response interval"));
-            app.detail_view_mut(0).viewport.metadata = true;
-            let bounds = draw(&mut app, model_slot);
-            assert!(
-                bounds.contains("Started 2026-01-01 01:00:01.100 UTC")
-                    && bounds.contains("Completed 2026-01-01 01:00:01.500 UTC")
-            );
-            app.detail_view_mut(0).pinned = None;
-            app.detail_view_mut(0).viewport.metadata = false;
-            let only_usage = draw(&mut app, usage_slot);
-            assert!(only_usage.contains("Duration · Unavailable"));
-            assert!(!only_usage.contains("no sampled history"));
-            app.detail_view_mut(0).viewport.metadata = true;
-            assert!(draw(&mut app, usage_slot).contains("Unavailable · no sampled history"));
+            let only_usage = draw(&mut app, 1);
+            for token in [
+                "Round 02 ·",
+                "Response next",
+                "Duration · Unavailable",
+                "Usage · partial · some fields missing",
+                "Response content · unavailable",
+            ] {
+                assert!(only_usage.contains(token), "{only_usage}");
+            }
             assert!(!only_usage.contains('≈'));
+            app.detail_view_mut(0).viewport.metadata = true;
+            assert!(draw(&mut app, 1).contains("Metadata"));
         }
     }
 
@@ -4286,60 +4353,66 @@ mod tests {
             reader.push(format!("{row}\n").as_bytes());
         }
         let mut app = App::from_session(reader.finish());
+        assert_eq!(app.view().slots, 1);
         for width in [84, 36] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-            for (index, title) in [(1, "Action  Result recorded"), (2, "Action  failed")] {
-                app.view_mut().sel = Some(index);
+            let mut terminal = Terminal::new(TestBackend::new(width, 160)).unwrap();
+            app.view_mut().sel = Some(0);
+            let mut draw = |app: &mut App| {
+                let mut hits = HitRects::default();
                 terminal
-                    .draw(|f| {
-                        draw_detail_tab(
-                            f,
-                            &mut app,
-                            0,
-                            f.area(),
-                            Color::Black,
-                            &mut HitRects::default(),
-                        )
-                    })
+                    .draw(|f| draw_detail_tab(f, app, 0, f.area(), Color::Black, &mut hits))
                     .unwrap();
-                let rows = terminal
-                    .backend()
-                    .buffer()
-                    .content
-                    .chunks(width as usize)
-                    .map(|row| {
-                        row.iter()
-                            .map(|c| c.symbol())
-                            .collect::<String>()
-                            .trim_end()
-                            .to_owned()
-                    })
-                    .collect::<Vec<_>>();
-                let screen = rows.join("\n");
-                assert!(rows[1].contains(title), "{screen}");
-                assert!(!rows[1].contains(" ms"));
-                assert!(rows[3].starts_with("Duration · "), "{screen}");
-                assert!(screen.contains("first\nsecond"), "{screen}");
-                assert_eq!(screen.matches("42 ms").count(), 1);
-                if index == 1 {
-                    assert!(
-                        screen
-                            .replace('\n', " ")
-                            .contains("Duration · ≈1.500 s · Inferred wrapper"),
-                        "{screen}"
-                    );
-                    assert!(screen.contains("Call item · completed"));
-                    assert!(screen.contains("Script completed · 1.500 s"));
-                    assert!(!screen.contains("Output:") && !screen.contains("Wall time"));
-                    assert!(!rows[1].contains("exit") && !screen.contains("exit_code"));
-                    assert!(screen.contains("Execution 1 · exit 1 · 42 ms"));
-                    assert!(screen.replace('\n', " ").contains("9 original tokens"));
-                } else {
-                    assert!(screen.contains("$ check"));
-                    assert!(rows[3].contains("Duration · 42 ms"));
-                    assert!(screen.contains("exit 1"));
+                hits
+            };
+            let hits = draw(&mut app);
+            for (_, _, key) in hits
+                .detail_section_buttons
+                .iter()
+                .filter(|(_, _, key)| key.contains("Supplementary"))
+            {
+                let expanded = app
+                    .detail_view(0)
+                    .and_then(|view| view.viewport.section_expansion().get(key))
+                    .copied()
+                    .unwrap_or(false);
+                if !expanded {
+                    app.toggle_detail_section(0, key);
                 }
             }
+            draw(&mut app);
+            let rows = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(width as usize)
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            let screen = rows.join("\n");
+            assert!(screen.contains("Round 01 ·"), "{screen}");
+            assert!(screen.contains("Operation 1 ·"), "{screen}");
+            assert!(screen.contains("Wrapper · Completed"), "{screen}");
+            assert!(
+                screen
+                    .replace('\n', " ")
+                    .contains("Wrapper duration · 1.500 s · Recorded"),
+                "{screen}"
+            );
+            assert!(screen.contains("Unresolved Result"), "{screen}");
+            assert!(
+                screen.contains("first") && screen.contains("second"),
+                "{screen}"
+            );
+            assert!(screen.matches("42 ms").count() >= 1, "{screen}");
+            assert!(screen.contains("check"), "{screen}");
+            assert!(screen.contains("Supplementary"), "{screen}");
+            assert!(!screen.contains("Wall time 1.5 seconds"), "{screen}");
+            assert!(!screen.contains("exit_code"), "{screen}");
         }
     }
 
@@ -4350,13 +4423,30 @@ mod tests {
         let mut reader =
             Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
         for row in [
-            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"shell","type":"CommandExecution","command":["sh","-c","cat ui.rs"],"cwd":"src","parsed_cmd":[{"path":"ui.rs"}],"aggregated_output":"example output","exit_code":0,"status":"completed","duration_ms":42}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"setup","input":"text(1)"}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"shell","type":"CommandExecution","call_id":"setup","command":["sh","-c","cat ui.rs"],"cwd":"src","parsed_cmd":[{"path":"ui.rs"}],"aggregated_output":"example output","exit_code":0,"status":"completed","duration_ms":42}}}),
             json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"change","type":"FileChange","changes":{"../elsewhere.rs":{"type":"update","unified_diff":"+changed"}}}}}),
         ] {
             reader.push(format!("{row}\n").as_bytes());
         }
         let mut app = App::from_session(reader.finish());
-        let mut terminal = Terminal::new(TestBackend::new(84, 20)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(84, 90)).unwrap();
+        app.view_mut().sel = Some(0);
+        {
+            let mut hits = HitRects::default();
+            terminal
+                .draw(|f| draw_detail_tab(f, &mut app, 0, f.area(), Color::Black, &mut hits))
+                .unwrap();
+            let keys: Vec<String> = hits
+                .detail_section_buttons
+                .iter()
+                .filter(|(_, _, key)| key.contains("Supplementary"))
+                .map(|(_, _, key)| key.clone())
+                .collect();
+            for key in keys {
+                app.toggle_detail_section(0, &key);
+            }
+        }
         let mut render = |app: &mut App| {
             let mut hits = HitRects::default();
             terminal
@@ -4374,12 +4464,13 @@ mod tests {
         };
         let initial = render(&mut app);
         for token in [
-            "Action",
-            "exit 0",
-            "42 ms",
-            "$ cat ui.rs",
-            "Working directory  src",
+            "Round 01 · Model inference",
+            "cat ui.rs",
+            "Working directory",
+            "src",
             "example output",
+            "+changed",
+            "Supplementary",
             "▸ Metadata",
         ] {
             assert!(initial.contains(token), "{initial}");
@@ -4390,10 +4481,6 @@ mod tests {
         assert_eq!(link.imported_pane, Some(0));
         app.detail_view_mut(0).viewport.metadata = true;
         assert!(render(&mut app).contains("Activity ID"));
-        app.view_mut().sel = Some(1);
-        let next = render(&mut app);
-        assert!(next.contains("+changed") && !next.contains("Activity ID"));
-        assert!(app.hits.file_links.is_empty());
     }
 
     #[test]

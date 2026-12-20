@@ -37,10 +37,10 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
         let t = Instant::now();
         app.control_at(PlaybackAction::Toggle, t);
         assert!(app.playback().unwrap().playing());
-        play_to(&mut app, t + Duration::from_secs(5));
+        play_to(&mut app, t + Duration::from_secs(8));
         frame(&mut app, &mut terminal);
         let early = app.wall_ids().len();
-        assert!(early > 0 && early < full);
+        assert!(early > 0 && early < full, "early={early} full={full}");
 
         // Park the left wall at the top; let the right one follow the newest rows.
         app.win.layout.set_focus(left);
@@ -64,7 +64,7 @@ fn a_playing_recording_reaches_every_view_and_only_following_walls_advance() {
         assert!(app.win.views.get(following).follow);
 
         let mut observed = (early, app.snapshot().unwrap().raw_records.len(), early);
-        for at in [10u64, 20, 40, 80] {
+        for at in [12u64, 20, 40, 80] {
             play_to(&mut app, t + Duration::from_secs(at));
             frame(&mut app, &mut terminal);
             let slots = app.wall_ids().len();
@@ -168,7 +168,7 @@ fn execution_and_context_views_track_their_own_projections_during_playback() {
     assert_eq!(app.kind_in(left), Kind::Wall);
     assert_eq!(app.win.views.get(hidden).mode, WallMode::Context);
     assert_eq!(app.win.views.get(context).mode, WallMode::Context);
-    assert_eq!(app.win.views.get(execution).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(execution).mode, WallMode::Round);
     // The toggle cleared this view's geometry and it has not been drawn since.
     let drawn_width = app.win.views.get(hidden).flow.width;
     assert_eq!(drawn_width, 0);
@@ -258,9 +258,9 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
 
     let t = Instant::now();
     app.control_at(PlaybackAction::Toggle, t);
-    play_to(&mut app, t + Duration::from_secs(5));
+    play_to(&mut app, t + Duration::from_secs(40));
     frame(&mut app, &mut terminal);
-    // The user picks an activity once playback is running.
+    // The user picks a round once playback is running.
     let (slot, rect) = tile(&app, left, 2);
     click(&mut app, rect);
     frame(&mut app, &mut terminal);
@@ -272,7 +272,7 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
         Some(subject.clone())
     );
 
-    for at in [10u64, 20, 40] {
+    for at in [45u64, 55, 65] {
         play_to(&mut app, t + Duration::from_secs(at));
         frame(&mut app, &mut terminal);
         assert_eq!(
@@ -282,14 +282,14 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
         );
         assert_eq!(
             app.win.views.get(wall).sel,
-            app.slot_in_wall(&subject, WallMode::Execution)
+            app.slot_in_wall(&subject, WallMode::Round)
         );
         let selected_slot = app.win.views.get(wall).sel.unwrap();
         let selected = app.slot_id(wall, selected_slot);
         assert_eq!(app.detail_id(right), Some(selected.clone()));
         if selected != subject {
             assert_eq!(
-                app.slot_in_wall(&subject, WallMode::Execution),
+                app.slot_in_wall(&subject, WallMode::Round),
                 Some(selected_slot),
                 "{at}s: detail moved to an unrelated target"
             );
@@ -333,11 +333,11 @@ fn playback_and_rendering_never_move_the_detail_source_and_live_tracks_the_recor
             ..
         } = &live
         else {
-            panic!("a recording's Live subject is an activity");
+            panic!("a recording's Live subject is a round");
         };
         assert!(
             app.wall_ids().contains(id),
-            "{at}s: Live named an activity the recording had not revealed"
+            "{at}s: Live named a round the recording had not revealed"
         );
         assert_eq!(app.detail_id(right), Some(live));
         let (other_slot, rect) = tile(&app, left, 1);

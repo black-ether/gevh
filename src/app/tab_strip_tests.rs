@@ -93,7 +93,7 @@ fn tab_activation_preserves_independent_session_views() {
     let extra_view = app.view_id(pane, Some(1)).unwrap();
     {
         let wall = app.win.views.get_mut(wall_view);
-        wall.set_mode(WallMode::Execution);
+        wall.set_mode(WallMode::Round);
         wall.sel = Some(3);
         wall.scroll = 7;
         wall.size = Size::Large;
@@ -128,7 +128,7 @@ fn tab_activation_preserves_independent_session_views() {
     let wall = app.win.views.get(wall_view);
     assert_eq!(
         (wall.sel, wall.scroll, wall.mode),
-        (Some(3), 7, WallMode::Execution)
+        (Some(3), 7, WallMode::Round)
     );
     assert_eq!(wall.size, Size::Large);
     let extra = app.win.views.get(extra_view);

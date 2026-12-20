@@ -52,6 +52,7 @@ pub(crate) struct ActionGroup {
 /// Derived Execution-wall projection. `slots` resolves every original activity
 /// identity to its owning brick slot, including absorbed activities.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub(crate) struct WallProjection {
     pub bricks: Vec<String>,
     pub groups: BTreeMap<String, InferenceGroup>,
@@ -59,6 +60,7 @@ pub(crate) struct WallProjection {
     pub slots: BTreeMap<String, usize>,
 }
 
+#[allow(dead_code)]
 impl WallProjection {
     pub(crate) fn group(&self, id: &str) -> Option<&InferenceGroup> {
         self.groups.get(id)

@@ -546,7 +546,7 @@ impl App {
         // Brick sizes are saved for the workspace, so they come from the view the user
         // was last working in; restoring them seeds every view.
         let execution = self.default_view_id().map_or(Size::default(), |id| {
-            self.win.views.get(id).state(WallMode::Execution).size
+            self.win.views.get(id).state(WallMode::Round).size
         });
         let context = self.default_view_id().map_or(Size::default(), |id| {
             self.win.views.get(id).state(WallMode::Context).size
@@ -581,12 +581,12 @@ impl App {
                         crate::appearance::Thresholds::parse(value).unwrap_or_default();
                     continue;
                 }
-                "execution_size" | "context_size" => {
+                "execution_size" | "round_size" | "context_size" => {
                     if let Some(size) = Size::ALL.into_iter().find(|s| s.label() == value) {
                         let mode = if key == "context_size" {
                             WallMode::Context
                         } else {
-                            WallMode::Execution
+                            WallMode::Round
                         };
                         // A saved size seeds every view: appearance is workspace-wide.
                         for id in self.win.views.ids().collect::<Vec<_>>() {
