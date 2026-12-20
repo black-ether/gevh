@@ -2,7 +2,30 @@
 
 - Agent: DeepSeek-V4.1-Flash-1214 (pi)
 - Started: 2026-12-20T14:37:16+08:00
-- Completed:
+- Completed: 2026-12-20T14:58:43+08:00
+
+## Report
+
+- Outcome: done.
+- Implementation SHA: `f2384afbce99f5d655c087e670217c11d5cd4e05`.
+- Root causes:
+  1. `document::round` unconditionally appended every supplementary activity (turn-owned standalone, unassociated, ambiguous) to every Round Detail/copy; the dedicated `DetailId::Supplementary` target was only reachable when a session had zero rounds.
+  2. Retained-input classification only checked membership in earlier rounds' recorded inputs/outputs. Usage-only Round 7 has no sampled input list, so the sleep result from Round 6's execution (linked to Round 6, recorded before Round 7's accounting) was not recognized as retained and appeared as a fresh Round 8 `Result` input. Retained steering also lost its `Steering` label because the retained renderer ignored steering keys.
+  3. `context_round_content` returned `(none)` for any round with no context occurrences, dropping valid round identity, usage and unavailable-content state.
+- Corrections:
+  1. Removed automatic supplementary rendering from `document::round`; Round Detail/ordinary and metadata Copy now contain only selected-round content. Round-owned standalone activities remain in their round; turn-owned/unassociated/ambiguous activities stay in the existing `document::supplementary` / `DetailId::Supplementary` infrastructure, reachable in Round mode by clearing selection as well as in zero-round sessions. No round or supplementary bricks were added.
+  2. Added a narrow retained-tool-result fallback in document composition using recorded relationships: a uniquely matched tool result linked to a single earlier round, with a strictly intervening usage-only round whose recorded `token_usage_record` follows the result. Ambiguous producers, turn conflicts, missing accounting boundaries and normal fresh next-round results stay unchanged. Round inputs, round identity/count and steering ownership were not changed. Retained steering now renders with the `Steering` label.
+  3. `context_round_content` now emits the same compact header (round identity, duration, usage, availability) as Round mode when a valid round has no occurrences.
+- Before/after document samples (private reference):
+  - Round 7 Context content before: `(none)`. After: `- Turn 01 · Round 07 · Response unavailable`, `- Duration · Unavailable`, `- Tokens · 30687 input · 30464 cached input · 1 output`, `- Response content unavailable`.
+  - Round 8 compact body before had a fresh `## Result` containing `Wall time: 20.0159 seconds` / `Sleep completed.` before `## Steering`. After, it has `## Steering`, then `## Progress`/execution, with the sleep result inside collapsed `Previous Context · N retained inputs` (visible when expanded). Round 6 still contains the `## Sleep` execution.
+- Verification:
+  - `cargo fmt --all -- --check` passed.
+  - Focused: hierarchy 39 passed/1 ignored; app round 20 passed/3 ignored; content access 19 passed; UI 20 passed.
+  - Full suite `cargo test -- --test-threads=4`: lib 658 passed/17 ignored; main 9 passed; integration 1 passed; doc-tests 0. All non-ignored tests passed.
+  - Private reference `GEVH_REFERENCE=...`: `private_reference_round_scope_input_attribution_and_context_fallback` passed, verifying Round 7 tokens/usage/unavailable response, Round 6 sleep ownership, Round 8/39 steering ownership, Round 38/39 boundary, Round 45 usage `106916/106368/65`, 45 rounds, 39 executions, empty supplementary on the full reference, no steering brick, and Context fallback. Existing private hierarchy/playback/response/compact tests passed; `execution::tests::tool_interval_reference_coverage` passed.
+  - Pre-existing ignored failure (unchanged test from baseline `0a1a463`): `app::playback_tests::private_reference_walls_and_live_detail` still asserts the old pre-Round-wall `Session · 89/171 (52%)` status string; not caused by this change and left unmodified.
+- Left over: no Turn/Execution wall implemented; no new supplementary navigation control added (uses existing empty-selection/zero-round target and document API); the stale ignored private playback test above remains. No private recording data committed; `PLAN.md` and `MAP.md` were not read or modified.
 
 ## Original prompt
 
