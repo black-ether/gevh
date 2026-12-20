@@ -10,7 +10,7 @@ use super::semantic::{DurationSource, Status};
 use super::{Activity, Evidence, Kind, Session};
 use crate::session::codex::decode_js_string;
 use serde_json::{Map, Number, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const MAX_LITERAL_DEPTH: usize = 64;
@@ -231,6 +231,7 @@ pub struct CommandOperation<'a> {
     session: &'a Session,
     invocation: &'a Activity,
     parsed_from_script: bool,
+    recovered_native: bool,
     native: Option<&'a Activity>,
     recorded_script: Option<String>,
     parsed_script: Option<String>,
@@ -263,6 +264,11 @@ impl<'a> CommandOperation<'a> {
         self.native
             .and_then(|activity| native_value(activity, "id"))
             .and_then(Value::as_str)
+    }
+    /// Whether this command was recovered from an invocation-level native
+    /// command record without a parsed expression owning it.
+    pub fn is_recovered_native(&self) -> bool {
+        self.recovered_native
     }
     pub fn script(&self) -> Option<&str> {
         self.recorded_script
@@ -3018,6 +3024,39 @@ fn unsupported_controls_flow(raw: &str) -> bool {
     )
 }
 
+fn provably_non_emitting_statement(raw: &str, store: &Store) -> bool {
+    let trimmed = raw.trim().trim_end_matches(';').trim_end();
+    let mut rest = trimmed;
+    let mut saw_declaration = false;
+    for keyword in ["const", "let", "var"] {
+        if keyword_at(rest, 0, keyword) {
+            rest = &rest[skip_trivia(rest, keyword.len())..];
+            saw_declaration = true;
+            break;
+        }
+    }
+    if !saw_declaration {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        pos += 1;
+    }
+    if pos == 0 {
+        return false;
+    }
+    pos = skip_trivia(rest, pos);
+    if bytes.get(pos) != Some(&b'=') {
+        return false;
+    }
+    let value_start = skip_trivia(rest, pos + 1);
+    let Some((value, end)) = parse_js_value(rest, value_start, store, 0) else {
+        return false;
+    };
+    matches!(value, JsValue::Supported(_)) && skip_trivia(rest, end) == rest.len()
+}
+
 fn contains_text_output_call(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let mut pos = 0usize;
@@ -3265,17 +3304,19 @@ fn parse_js_operations<'a>(input: &'a str, store: &mut Store) -> Vec<ParsedOp<'a
                 if unsupported_controls_flow(raw) {
                     reliable_store_flow = false;
                 }
-                let emits = contains_text_output_call(raw);
+                let emission = if contains_text_output_call(raw)
+                    || !provably_non_emitting_statement(raw, store)
+                {
+                    Emission::Unsupported
+                } else {
+                    Emission::None
+                };
                 ops.push(ParsedOp {
                     pending: PendingOp::Unsupported {
                         raw,
                         reason: "unsupported expression",
                     },
-                    emission: if emits {
-                        Emission::Unsupported
-                    } else {
-                        Emission::None
-                    },
+                    emission,
                 });
             }
             if next <= statement_start {
@@ -3327,11 +3368,13 @@ fn parse_js_operations<'a>(input: &'a str, store: &mut Store) -> Vec<ParsedOp<'a
             continue;
         }
         for pending in parsed {
-            let emission = if text_parens > 0 {
+            let emission = if matches!(pending, PendingOp::Unsupported { .. }) {
+                // An unsupported helper or expression may emit any number of
+                // results internally; it must block positional assignment.
+                Emission::Unsupported
+            } else if text_parens > 0 {
                 if pending_consumes_result(&pending) {
                     Emission::Supported
-                } else if matches!(pending, PendingOp::Unsupported { .. }) {
-                    Emission::Unsupported
                 } else {
                     Emission::None
                 }
@@ -3739,6 +3782,7 @@ struct ProjectedWrapper {
 #[derive(Clone, Debug)]
 struct ProjectedCommand {
     parsed_from_script: bool,
+    recovered_native: bool,
     native_index: Option<usize>,
     recorded_script: Option<String>,
     parsed_script: Option<String>,
@@ -4006,6 +4050,7 @@ fn pending_to_projected(
                 approval.map(|approval| approval_operation(approval, invocation_evidence));
             ProjectedOperation::Command(ProjectedCommand {
                 parsed_from_script,
+                recovered_native: false,
                 native_index: None,
                 recorded_script: None,
                 parsed_script: Some(parsed_script),
@@ -4169,15 +4214,67 @@ fn projected_details_consume_result(detail: &ProjectedOperation) -> bool {
     )
 }
 
+fn collect_session_ids_from_value(value: &Value, out: &mut BTreeSet<u64>) {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 20
+                && trimmed.chars().all(|c| c.is_ascii_digit())
+            {
+                if let Ok(id) = trimmed.parse() {
+                    out.insert(id);
+                }
+            }
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    collect_session_ids_from_value(&parsed, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_session_ids_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(session) = map.get("session_id").and_then(id_u64) {
+                out.insert(session);
+            }
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                collect_session_ids_from_value(&Value::String(text.to_owned()), out);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn recorded_session_ids(result: &ProjectedResult, session: &Session) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    if let Some(value) = result.value(session) {
+        collect_session_ids_from_value(value, &mut out);
+    }
+    if let Some(text) = result.text(session) {
+        collect_session_ids_from_value(&Value::String(text.to_owned()), &mut out);
+    }
+    out
+}
+
 fn assign_projected_exec_outputs(
     session: &Session,
     details: &mut [ProjectedOperation],
     emissions: &[Emission],
     outputs: Vec<ProjectedResult>,
 ) -> Vec<ProjectedResult> {
+    let mut consumed = vec![false; outputs.len()];
+    let mut assigned = vec![false; details.len()];
     let mut out_index = 0usize;
     let mut blocked = false;
-    for (detail, emission) in details.iter_mut().zip(emissions.iter().copied()) {
+    for (index, (detail, emission)) in details
+        .iter_mut()
+        .zip(emissions.iter().copied())
+        .enumerate()
+    {
         match emission {
             Emission::None => (),
             Emission::Supported => {
@@ -4186,6 +4283,8 @@ fn assign_projected_exec_outputs(
                 }
                 if let Some(output) = outputs.get(out_index) {
                     assign_result_to_projected(session, detail, output.clone());
+                    consumed[out_index] = true;
+                    assigned[index] = true;
                     out_index += 1;
                 }
             }
@@ -4194,7 +4293,142 @@ fn assign_projected_exec_outputs(
             }
         }
     }
-    outputs.into_iter().skip(out_index).collect()
+    // An unsupported statement blocks positional ownership for everything
+    // after it, but a result with an explicit recorded session identity can
+    // still be associated with a uniquely matching poll operation.
+    let mut results_by_session: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (index, output) in outputs.iter().enumerate() {
+        if consumed[index] {
+            continue;
+        }
+        if let Some(session_id) = output.session_id(session) {
+            results_by_session
+                .entry(session_id)
+                .or_default()
+                .push(index);
+        }
+    }
+    for (session_id, result_indices) in results_by_session {
+        if result_indices.len() != 1 {
+            continue;
+        }
+        let result_index = result_indices[0];
+        let candidates: Vec<usize> = details
+            .iter()
+            .enumerate()
+            .filter_map(|(index, detail)| {
+                if assigned[index] {
+                    return None;
+                }
+                match detail {
+                    ProjectedOperation::Poll(poll)
+                        if poll.result.is_none() && poll.session_id == Some(session_id) =>
+                    {
+                        Some(index)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if candidates.len() == 1 {
+            let index = candidates[0];
+            assign_result_to_projected(session, &mut details[index], outputs[result_index].clone());
+            assigned[index] = true;
+            consumed[result_index] = true;
+        }
+    }
+    outputs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, output)| (!consumed[index]).then_some(output))
+        .collect()
+}
+
+fn projected_native_process_id(session: &Session, command: &ProjectedCommand) -> Option<String> {
+    command
+        .native_index
+        .and_then(|index| session.activities.get(index))
+        .and_then(|native| native_value(native, "process_id"))
+        .and_then(id_string)
+}
+
+fn assign_recovered_native_evidence(
+    session: &Session,
+    details: &mut [ProjectedOperation],
+    unresolved: Vec<ProjectedResult>,
+) -> Vec<ProjectedResult> {
+    if unresolved.is_empty() {
+        return unresolved;
+    }
+    let mut results_by_session: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (index, result) in unresolved.iter().enumerate() {
+        if let Some(session_id) = result.session_id(session) {
+            results_by_session
+                .entry(session_id)
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut recovered_by_process: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (index, detail) in details.iter().enumerate() {
+        let ProjectedOperation::Command(command) = detail else {
+            continue;
+        };
+        if !command.recovered_native || command.result.is_some() {
+            continue;
+        }
+        let Some(process_id) = projected_native_process_id(session, command)
+            .and_then(|process| process.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        recovered_by_process
+            .entry(process_id)
+            .or_default()
+            .push(index);
+    }
+    let mut consumed = vec![false; unresolved.len()];
+    for (session_id, result_indices) in &results_by_session {
+        if result_indices.len() != 1 {
+            continue;
+        }
+        let Some(command_indices) = recovered_by_process.get(session_id) else {
+            continue;
+        };
+        if command_indices.len() != 1 {
+            continue;
+        }
+        let command_index = command_indices[0];
+        assign_result_to_projected(
+            session,
+            &mut details[command_index],
+            unresolved[result_indices[0]].clone(),
+        );
+        consumed[result_indices[0]] = true;
+    }
+    let remaining: Vec<ProjectedResult> = unresolved
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, result)| (!consumed[index]).then_some(result))
+        .collect();
+    // An explicit numeric session token in the remaining invocation output
+    // corroborates a recovered native process identity, but never invents a
+    // yielded session from the process id alone.
+    let mut corroborating_ids = BTreeSet::new();
+    for result in &remaining {
+        corroborating_ids.extend(recorded_session_ids(result, session));
+    }
+    for (process_id, command_indices) in recovered_by_process {
+        if command_indices.len() != 1 || !corroborating_ids.contains(&process_id) {
+            continue;
+        }
+        if let ProjectedOperation::Command(command) = &mut details[command_indices[0]] {
+            if command.result.is_none() && command.yielded_session_id.is_none() {
+                command.yielded_session_id = Some(process_id);
+            }
+        }
+    }
+    remaining
 }
 
 fn assign_projected_direct_outputs(
@@ -4481,11 +4715,11 @@ fn analyze_projected_one(
         let native = &session.activities[*native_index];
         let script = recorded_command_script(session, native).map(str::to_owned);
         let cwd = recorded_command_cwd(session, native).map(str::to_owned);
-        let process_session = response_process_id(native).and_then(|pid| pid.parse().ok());
         unmatched.push((
             row_index,
             ProjectedOperation::Command(ProjectedCommand {
                 parsed_from_script: false,
+                recovered_native: true,
                 native_index: Some(*native_index),
                 recorded_script: script,
                 parsed_script: None,
@@ -4493,7 +4727,7 @@ fn analyze_projected_one(
                 arguments: OperationArguments::default(),
                 approval: None,
                 result: None,
-                yielded_session_id: process_session,
+                yielded_session_id: None,
                 invocation_evidence: *parent_evidence,
                 lifecycle: CommandLifecycleState::Absent,
                 status: Status::Unknown,
@@ -4522,6 +4756,8 @@ fn analyze_projected_one(
         details = merged;
     }
 
+    let unresolved_results =
+        assign_recovered_native_evidence(session, &mut details, unresolved_results);
     for detail in &mut details {
         if let ProjectedOperation::Question(question) = detail {
             normalize_projected_question(session, question);
@@ -4704,6 +4940,13 @@ fn apply_projected_lifecycle(
                     {
                         keys.insert(format!("s:{session_id}"));
                     }
+                    let native_process_id = projected_native_process_id(session, command);
+                    if let Some(process_id) = &native_process_id {
+                        // Native process identity is indexed separately from
+                        // explicit yielded-session identity so process-based
+                        // poll correlation does not fabricate yielded state.
+                        keys.insert(format!("p:{process_id}"));
+                    }
                     if command_count == 1 {
                         for cell in cells.keys() {
                             keys.insert(format!("c:{cell}"));
@@ -4713,11 +4956,7 @@ fn apply_projected_lifecycle(
                         continue;
                     }
                     let id = lifecycles.len();
-                    let process_id = command
-                        .native_index
-                        .and_then(|index| session.activities.get(index))
-                        .and_then(|native| native_value(native, "process_id"))
-                        .and_then(id_string)
+                    let process_id = native_process_id
                         .or_else(|| {
                             command
                                 .yielded_session_id
@@ -4797,12 +5036,19 @@ fn apply_projected_lifecycle(
             } => {
                 let mut provided: Vec<Vec<usize>> = Vec::new();
                 if let Some(session_id) = session_id {
-                    provided.push(
+                    let explicit = started_by_key
+                        .get(&format!("s:{session_id}"))
+                        .cloned()
+                        .unwrap_or_default();
+                    let candidates = if explicit.is_empty() {
                         started_by_key
-                            .get(&format!("s:{session_id}"))
+                            .get(&format!("p:{session_id}"))
                             .cloned()
-                            .unwrap_or_default(),
-                    );
+                            .unwrap_or_default()
+                    } else {
+                        explicit
+                    };
+                    provided.push(candidates);
                 }
                 if let Some(cell_id) = cell_id {
                     provided.push(
@@ -5100,6 +5346,7 @@ fn materialize_detail<'a>(
                 session,
                 invocation,
                 parsed_from_script: command.parsed_from_script,
+                recovered_native: command.recovered_native,
                 native,
                 recorded_script: command.recorded_script.clone(),
                 parsed_script: command.parsed_script.clone(),

@@ -191,9 +191,10 @@ fn operation_fingerprint(execution: &ExecutionResource<'_>) -> String {
         out.push_str(&format!("{}:{:?};", operation.index(), operation.kind()));
         if let Some(command) = operation.command() {
             out.push_str(&format!(
-                "command script={:?} recorded={:?} cwd={:?} status={:?} exit={:?} duration={:?} yielded={} session={:?} process={:?} native={:?} args={:?} unsupported={:?} approval={:?} result={:?};",
+                "command script={:?} recorded={:?} recovered={} cwd={:?} status={:?} exit={:?} duration={:?} yielded={} session={:?} process={:?} native={:?} args={:?} unsupported={:?} approval={:?} result={:?};",
                 command.script(),
                 command.recorded_script(),
+                command.is_recovered_native(),
                 command.cwd(),
                 command.status(),
                 command.exit_code(),
@@ -2274,7 +2275,9 @@ fn operations_reject_contradictory_native_commands_and_preserve_ambiguity_chrono
     assert!(commands[0].native().is_none());
     assert_eq!(commands[0].parsed_script(), Some("first parsed"));
     assert_eq!(commands[1].native_id(), Some("native-extra"));
-    assert!(commands[1].yielded());
+    assert!(commands[1].is_recovered_native());
+    assert!(!commands[1].yielded());
+    assert_eq!(commands[1].yielded_session_id(), None);
     assert_eq!(commands[1].process_id().as_deref(), Some("123"));
     assert_eq!(commands[2].native_id(), Some("native-second"));
     assert_eq!(commands[2].parsed_script(), Some("second parsed"));
@@ -2509,6 +2512,28 @@ text(await tools.exec_command({cmd:"echo later"}));"#;
         .contains("const value"));
     let command = operations[1].command().expect("recovered command");
     assert_eq!(command.parsed_script(), Some("echo later"));
+    // The arbitrary RHS call has unknown emission behavior, so it blocks
+    // positional assignment to the later command.
+    assert!(command.result().is_none());
+    assert_eq!(execution.unresolved_results().len(), 1);
+    assert_eq!(execution.unresolved_results()[0].exit_code(), Some(0));
+
+    let input = r#"const value = 42;
+text(await tools.exec_command({cmd:"echo literal"}));"#;
+    let output = exec_output(vec![chunk_text(json!({
+        "chunk_id": "literal",
+        "wall_time_seconds": 0.1,
+        "exit_code": 0,
+        "output": "literal"
+    }))]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    let command = operations[1].command().expect("literal command");
+    assert_eq!(command.parsed_script(), Some("echo literal"));
     assert_eq!(
         command.result().and_then(|result| result.exit_code()),
         Some(0)
@@ -2535,13 +2560,11 @@ text(await tools.exec_command({cmd:"echo later"}))"#;
             .and_then(|command| command.parsed_script()),
         Some("echo later")
     );
-    assert_eq!(
-        operations[1]
-            .command()
-            .and_then(|command| command.result())
-            .and_then(|result| result.exit_code()),
-        Some(0)
-    );
+    assert!(operations[1]
+        .command()
+        .and_then(|command| command.result())
+        .is_none());
+    assert_eq!(execution.unresolved_results().len(), 1);
 
     let input = r#"if (flag) {
   text(await tools.exec_command({cmd:"conditional"}));
@@ -2590,10 +2613,10 @@ text(await tools.exec_command({cmd:"after"}));"#;
     assert!(operations[0].unsupported().is_some());
     let command = operations[1].command().expect("same-line command");
     assert_eq!(command.parsed_script(), Some("same line"));
-    assert_eq!(
-        command.result().and_then(|result| result.exit_code()),
-        Some(0)
-    );
+    // The control block may emit internally even without a literal text(...)
+    // token, so the unknown emission barrier remains.
+    assert!(command.result().is_none());
+    assert_eq!(execution.unresolved_results().len(), 1);
 }
 
 #[test]
@@ -2688,6 +2711,62 @@ store('x', 'plain string');
 await eval(load('x'))('echo two');"#,
         ),
         custom_output_row(9, "call-d", exec_output(vec![input_text("done")])),
+        custom_call_row(
+            10,
+            "call-e",
+            "await eval(load('missing'))('first');\ntext(await tools.exec_command({cmd:\"after barrier\"}));",
+        ),
+        custom_output_row(
+            11,
+            "call-e",
+            exec_output(vec![
+                input_text("UNKNOWN-OUTPUT"),
+                chunk_text(json!({
+                    "chunk_id": "later",
+                    "wall_time_seconds": 0.1,
+                    "exit_code": 0,
+                    "output": "after barrier"
+                })),
+            ]),
+        ),
+        custom_call_row(
+            12,
+            "call-f",
+            r#"await eval(load('missing'))('recovered');"#,
+        ),
+        custom_output_row(
+            13,
+            "call-f",
+            exec_output(vec![input_text("55555")]),
+        ),
+        owned_command_row(
+            14,
+            "native-f",
+            "recovered",
+            "C:/repo",
+            Some(55555),
+            "call-f",
+            12050,
+            12150,
+            "completed",
+            0,
+            "recovered done",
+        ),
+        custom_call_row(
+            15,
+            "call-g",
+            r#"text(await tools.write_stdin({session_id:55555,chars:""}));"#,
+        ),
+        custom_output_row(
+            16,
+            "call-g",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "polled"
+            }))]),
+        ),
     ];
     let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
     let dir = crate::temp::TestDir::new("operations-adversarial");
@@ -2738,6 +2817,497 @@ await eval(load('x'))('echo two');"#,
             "seek line {line}"
         );
     }
+}
+
+#[test]
+fn recovered_native_command_requires_corroborated_yielded_identity() {
+    let input = r#"await eval(load('missing'))('run');"#;
+
+    let session = exec_native_session(
+        input,
+        exec_output(vec![input_text("no session token")]),
+        vec![owned_command_row(
+            4,
+            "native-false",
+            "run",
+            "C:/repo",
+            Some(73469),
+            "call",
+            2050,
+            2150,
+            "failed",
+            1,
+            "failed",
+        )],
+    );
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let command = execution
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("recovered command");
+    assert!(command.is_recovered_native());
+    assert_eq!(command.native_id(), Some("native-false"));
+    assert_eq!(command.process_id().as_deref(), Some("73469"));
+    assert_eq!(command.yielded_session_id(), None);
+    assert!(!command.yielded());
+    assert_eq!(command.status(), Status::Failed);
+    assert_eq!(command.exit_code(), Some(1));
+    assert_eq!(execution.unresolved_results().len(), 1);
+
+    let session = exec_native_session(
+        input,
+        exec_output(vec![input_text("43545")]),
+        vec![owned_command_row(
+            4,
+            "native-token",
+            "run",
+            "C:/repo",
+            Some(43545),
+            "call",
+            2050,
+            2150,
+            "completed",
+            0,
+            "done",
+        )],
+    );
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let command = execution
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("recovered command");
+    assert!(command.is_recovered_native());
+    assert_eq!(command.process_id().as_deref(), Some("43545"));
+    assert_eq!(command.yielded_session_id(), Some(43545));
+    assert!(command.yielded());
+    assert!(command.result().is_none());
+    assert_eq!(execution.unresolved_results().len(), 1);
+
+    let session = exec_native_session(
+        input,
+        exec_output(vec![chunk_text(json!({
+            "chunk_id": "c1",
+            "wall_time_seconds": 0.1,
+            "session_id": 97595,
+            "output": ""
+        }))]),
+        vec![owned_command_row(
+            4,
+            "native-json",
+            "run",
+            "C:/repo",
+            Some(97595),
+            "call",
+            2050,
+            2150,
+            "completed",
+            0,
+            "done",
+        )],
+    );
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let command = execution
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("recovered command");
+    assert!(command.is_recovered_native());
+    assert_eq!(command.process_id().as_deref(), Some("97595"));
+    assert_eq!(command.yielded_session_id(), Some(97595));
+    assert_eq!(
+        command.result().and_then(|result| result.session_id()),
+        Some(97595)
+    );
+    assert!(execution.unresolved_results().is_empty());
+
+    let session = exec_native_session(
+        input,
+        exec_output(vec![input_text("99999")]),
+        vec![owned_command_row(
+            4,
+            "native-mismatch",
+            "run",
+            "C:/repo",
+            Some(123),
+            "call",
+            2050,
+            2150,
+            "completed",
+            0,
+            "done",
+        )],
+    );
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let command = execution
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("recovered command");
+    assert_eq!(command.yielded_session_id(), None);
+    assert_eq!(execution.unresolved_results().len(), 1);
+    assert_eq!(execution.unresolved_results()[0].text(), Some("99999"));
+}
+
+#[test]
+fn polls_use_process_identity_without_false_yield_and_prefer_explicit_session_identity() {
+    let rows = vec![
+        user(1, "long process"),
+        custom_call_row(
+            2,
+            "call-proc",
+            r#"await eval(load('missing'))('long process');"#,
+        ),
+        custom_output_row(3, "call-proc", exec_output(vec![])),
+        custom_call_row(
+            4,
+            "poll-proc",
+            r#"text(await tools.write_stdin({session_id:45706,chars:""}));"#,
+        ),
+        custom_output_row(
+            5,
+            "poll-proc",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p1",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "done"
+            }))]),
+        ),
+        owned_command_row(
+            6,
+            "native-proc",
+            "long process",
+            "C:/repo",
+            Some(45706),
+            "call-proc",
+            2050,
+            2150,
+            "completed",
+            0,
+            "done",
+        ),
+        usage("response-proc", 1, 1),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let origin = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-proc"))
+        .expect("originating execution");
+    let command = origin
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("recovered command");
+    assert_eq!(command.process_id().as_deref(), Some("45706"));
+    assert_eq!(command.yielded_session_id(), None);
+    assert!(!command.yielded());
+    let poll_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-proc"))
+        .expect("poll execution");
+    let poll = poll_execution
+        .operations()
+        .find_map(|operation| operation.poll().cloned())
+        .expect("poll");
+    assert_eq!(poll.session_id(), Some(45706));
+    assert_eq!(
+        poll.referenced_execution()
+            .map(|activity| activity.id().to_owned()),
+        Some(origin.id().to_owned())
+    );
+    assert_eq!(
+        poll.referenced_command()
+            .map(|activity| activity.id().to_owned()),
+        origin
+            .commands()
+            .next()
+            .map(|activity| activity.id().to_owned())
+    );
+    assert_eq!(poll.referenced_process_id().as_deref(), Some("45706"));
+    assert!(!poll.reference_ambiguous());
+
+    let rows = vec![
+        user(1, "reuse identity"),
+        custom_call_row(
+            2,
+            "call-recovered",
+            r#"await eval(load('missing'))('recovered');"#,
+        ),
+        custom_output_row(3, "call-recovered", exec_output(vec![])),
+        custom_call_row(
+            4,
+            "call-explicit",
+            r#"text(await tools.exec_command({cmd:"explicit"}));"#,
+        ),
+        custom_output_row(
+            5,
+            "call-explicit",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "c",
+                "wall_time_seconds": 0.1,
+                "session_id": 42,
+                "output": "partial"
+            }))]),
+        ),
+        custom_call_row(
+            6,
+            "poll-reuse",
+            r#"text(await tools.write_stdin({session_id:42,chars:""}));"#,
+        ),
+        custom_output_row(
+            7,
+            "poll-reuse",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "p",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "finished"
+            }))]),
+        ),
+        owned_command_row(
+            8,
+            "native-recovered",
+            "recovered",
+            "C:/repo",
+            Some(42),
+            "call-recovered",
+            2050,
+            2150,
+            "completed",
+            0,
+            "recovered done",
+        ),
+        owned_command_row(
+            9,
+            "native-explicit",
+            "explicit",
+            "C:/repo",
+            Some(42),
+            "call-explicit",
+            4050,
+            4150,
+            "completed",
+            0,
+            "explicit done",
+        ),
+        usage("response-reuse", 1, 1),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let recovered_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-recovered"))
+        .expect("recovered execution");
+    let recovered_command = recovered_execution
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("recovered command");
+    assert_eq!(recovered_command.process_id().as_deref(), Some("42"));
+    assert_eq!(recovered_command.yielded_session_id(), None);
+    assert!(!recovered_command.yielded());
+    let explicit_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("call-explicit"))
+        .expect("explicit execution");
+    let explicit_command = explicit_execution
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("explicit command");
+    assert_eq!(explicit_command.process_id().as_deref(), Some("42"));
+    assert_eq!(explicit_command.yielded_session_id(), Some(42));
+    let poll_execution = access
+        .executions()
+        .find(|execution| execution.call_id().as_deref() == Some("poll-reuse"))
+        .expect("poll execution");
+    let poll = poll_execution
+        .operations()
+        .find_map(|operation| operation.poll().cloned())
+        .expect("poll");
+    assert_eq!(
+        poll.referenced_execution()
+            .map(|activity| activity.id().to_owned()),
+        Some(explicit_execution.id().to_owned())
+    );
+    assert_eq!(
+        poll.referenced_command()
+            .map(|activity| activity.id().to_owned()),
+        explicit_execution
+            .commands()
+            .next()
+            .map(|activity| activity.id().to_owned())
+    );
+    assert!(!poll.reference_ambiguous());
+}
+
+#[test]
+fn unsupported_emission_barriers_preserve_result_evidence() {
+    let input = r#"store('x', 'plain string');
+await eval(load('x'))('first');
+text(await tools.exec_command({cmd:"echo second"}));"#;
+    let output = exec_output(vec![
+        input_text("FIRST"),
+        chunk_text(json!({
+            "chunk_id": "c2",
+            "wall_time_seconds": 0.2,
+            "exit_code": 0,
+            "output": "second"
+        })),
+    ]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    let command = operations[1].command().expect("second command");
+    assert_eq!(command.parsed_script(), Some("echo second"));
+    assert!(command.result().is_none());
+    let unresolved = execution.unresolved_results();
+    assert_eq!(unresolved.len(), 2);
+    assert_eq!(unresolved[0].text(), Some("FIRST"));
+    assert_eq!(unresolved[1].exit_code(), Some(0));
+    assert_eq!(unresolved[1].output(), Some("second"));
+
+    let input = r#"await eval(load('missing'))('maybe');
+text(await tools.exec_command({cmd:"one"}));
+text(await tools.exec_command({cmd:"two"}));"#;
+    let output = exec_output(vec![input_text("A"), input_text("B"), input_text("C")]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 3);
+    assert!(operations[0].unsupported().is_some());
+    assert!(operations[1]
+        .command()
+        .and_then(|command| command.result())
+        .is_none());
+    assert!(operations[2]
+        .command()
+        .and_then(|command| command.result())
+        .is_none());
+    let unresolved: Vec<_> = execution
+        .unresolved_results()
+        .iter()
+        .map(|result| result.text().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(unresolved, ["A", "B", "C"]);
+
+    let input = r#"await eval(load('missing'))('opaque');
+text(await tools.write_stdin({session_id:42,chars:""}));"#;
+    let output = exec_output(vec![
+        input_text("OPAQUE"),
+        chunk_text(json!({
+            "chunk_id": "p1",
+            "wall_time_seconds": 0.1,
+            "session_id": 42,
+            "exit_code": 0,
+            "output": "identified"
+        })),
+    ]);
+    let session = exec_session(input, output);
+    let access = session.access();
+    let execution = access.executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].unsupported().is_some());
+    let poll = operations[1].poll().expect("poll");
+    assert_eq!(poll.result().and_then(|result| result.exit_code()), Some(0));
+    assert_eq!(
+        poll.result().and_then(|result| result.output()),
+        Some("identified")
+    );
+    assert_eq!(poll.status(), Status::Completed);
+    let unresolved = execution.unresolved_results();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].text(), Some("OPAQUE"));
+}
+
+#[test]
+fn multiple_unsupported_expressions_and_recovered_commands_keep_invocation_ownership() {
+    let input = r#"await eval(load('missing'))('first');
+await eval(load('missing'))('second');"#;
+    let rows = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "start"),
+        custom_call_row(2, "call-multi", input),
+        custom_output_row(3, "call-multi", exec_output(vec![input_text("43545")])),
+        owned_command_row(
+            4,
+            "native-a",
+            "first",
+            "C:/repo",
+            Some(43545),
+            "call-multi",
+            2050,
+            2150,
+            "completed",
+            0,
+            "first done",
+        ),
+        owned_command_row(
+            5,
+            "native-b",
+            "second",
+            "C:/repo",
+            Some(43546),
+            "call-multi",
+            2060,
+            2160,
+            "completed",
+            0,
+            "second done",
+        ),
+        usage("r1", 10, 2),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 1);
+    let execution = rounds[0].executions().next().expect("execution");
+    let operations: Vec<_> = execution.operations().collect();
+    assert_eq!(operations.len(), 4);
+    assert!(operations[0].unsupported().is_some());
+    assert!(operations[1].unsupported().is_some());
+    let commands: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| operation.command().cloned())
+        .collect();
+    assert_eq!(commands.len(), 2);
+    for command in &commands {
+        assert!(command.is_recovered_native());
+        assert_eq!(command.invocation_evidence(), Evidence::Recorded);
+    }
+    assert_eq!(commands[0].process_id().as_deref(), Some("43545"));
+    assert_eq!(commands[0].yielded_session_id(), Some(43545));
+    assert_eq!(commands[1].process_id().as_deref(), Some("43546"));
+    assert_eq!(commands[1].yielded_session_id(), None);
+    assert_eq!(execution.unresolved_results().len(), 1);
+
+    let body = round_body(&session, rounds[0]);
+    assert_eq!(
+        body.matches("## Unsupported expression").count(),
+        2,
+        "{body}"
+    );
+    assert_eq!(
+        body.matches("## Recovered native command").count(),
+        2,
+        "{body}"
+    );
+    let last_unsupported = body
+        .rfind("## Unsupported expression")
+        .expect("unsupported section");
+    let recovered = body
+        .find("## Recovered native command")
+        .expect("recovered section");
+    assert!(last_unsupported < recovered, "{body}");
+    assert!(body.contains("expression ownership unresolved"), "{body}");
+    assert!(body.contains("Process · 43545"), "{body}");
+    assert!(body.contains("Yielded · session 43545"), "{body}");
+    assert!(!body.contains("Yielded · session 43546"), "{body}");
 }
 
 #[test]

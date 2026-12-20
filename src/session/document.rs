@@ -1958,15 +1958,22 @@ fn render_operation(
 ) -> Option<OutputGate> {
     let invocation_line = operation.source_line();
     let text_reveal = reveal_text(invocation_line);
-    let title = match operation.kind() {
-        super::operations::OperationKind::Command => "Command",
-        super::operations::OperationKind::Poll => "Poll",
-        super::operations::OperationKind::Question => "Question",
-        super::operations::OperationKind::Approval => "Approval",
-        super::operations::OperationKind::Sleep => "Sleep",
-        super::operations::OperationKind::Write => "Write",
-        super::operations::OperationKind::Generic => "Generic tool",
-        super::operations::OperationKind::Unsupported => "Unsupported expression",
+    let recovered_native = operation
+        .command()
+        .is_some_and(|command| command.is_recovered_native());
+    let title = if recovered_native {
+        "Recovered native command"
+    } else {
+        match operation.kind() {
+            super::operations::OperationKind::Command => "Command",
+            super::operations::OperationKind::Poll => "Poll",
+            super::operations::OperationKind::Question => "Question",
+            super::operations::OperationKind::Approval => "Approval",
+            super::operations::OperationKind::Sleep => "Sleep",
+            super::operations::OperationKind::Write => "Write",
+            super::operations::OperationKind::Generic => "Generic tool",
+            super::operations::OperationKind::Unsupported => "Unsupported expression",
+        }
     };
     document.push_section(
         &format!("Operation {} · {title}", operation.index() + 1),
@@ -1981,6 +1988,12 @@ fn render_operation(
         ),
         None,
     );
+    if recovered_native {
+        document.metrics(
+            "Invocation-level native evidence · expression ownership unresolved".into(),
+            None,
+        );
+    }
     if operation.is_parsed_only()
         && operation.kind() != super::operations::OperationKind::Approval
         && operation.kind() != super::operations::OperationKind::Unsupported
@@ -2534,6 +2547,11 @@ fn render_command_compact(
     if command.is_parsed_only() {
         document.metrics("Parsed only · no execution evidence".into(), None);
     }
+    if command.is_recovered_native() {
+        if let Some(process) = command.process_id() {
+            document.metrics(format!("Process · {process}"), text_reveal);
+        }
+    }
     if let Some(session_id) = command.yielded_session_id() {
         document.metrics(format!("Yielded · session {session_id}"), text_reveal);
     }
@@ -2860,12 +2878,29 @@ fn render_execution(
             None,
         );
     }
-    let command_count = operations
+    let parsed_operations: Vec<_> = operations
+        .iter()
+        .filter(|operation| {
+            !operation
+                .command()
+                .is_some_and(|command| command.is_recovered_native())
+        })
+        .collect();
+    let recovered_commands: Vec<_> = operations
+        .iter()
+        .filter_map(|operation| {
+            operation
+                .command()
+                .filter(|command| command.is_recovered_native())
+                .map(|command| (operation.source_line(), command))
+        })
+        .collect();
+    let command_count = parsed_operations
         .iter()
         .filter(|operation| operation.kind() == super::operations::OperationKind::Command)
         .count();
     let mut command_index = 0usize;
-    for operation in &operations {
+    for operation in parsed_operations {
         let text_reveal = reveal_text(operation.source_line());
         let gate = match operation.kind() {
             super::operations::OperationKind::Approval => {
@@ -2936,6 +2971,24 @@ fn render_execution(
             merge_gate(&mut execution_gate, Some(gate.line), gate.units);
         }
         render_unsupported_arguments(document, operation, text_reveal);
+    }
+    for (index, (source_line, command)) in recovered_commands.iter().enumerate() {
+        let title = if recovered_commands.len() > 1 {
+            format!("Recovered native command {}", index + 1)
+        } else {
+            "Recovered native command".to_owned()
+        };
+        document.push_section(&title, false, None);
+        document.metrics(
+            format!(
+                "Invocation association · {:?} · expression ownership unresolved",
+                command.invocation_evidence()
+            ),
+            None,
+        );
+        if let Some(gate) = render_command_compact(document, command, *source_line, policy) {
+            merge_gate(&mut execution_gate, Some(gate.line), gate.units);
+        }
     }
     for result in execution.unresolved_results() {
         document.push_section("Unresolved Result", false, None);
