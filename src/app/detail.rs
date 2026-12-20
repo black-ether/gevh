@@ -65,6 +65,11 @@ impl TextViewport {
         }
     }
 
+    /// Keep Flow viewport state (scroll and disclosure) across active-round changes.
+    pub(crate) fn set_event_without_reset(&mut self, event: Option<DetailTarget>) {
+        self.event = event;
+    }
+
     pub(crate) fn fit(&mut self, page: u16, max_scroll: usize) -> u16 {
         self.page = page;
         self.max_scroll = max_scroll.min(usize::from(u16::MAX)) as u16;
@@ -132,10 +137,52 @@ impl TextViewport {
 }
 
 #[derive(Default)]
+pub(crate) struct FlowPane {
+    /// Active Round identity in the continuous document, or `None` at the
+    /// session-level beginning. Displayed round numbers are labels only.
+    pub(crate) active_round: Option<String>,
+    pub(crate) initialized: bool,
+    /// Last live round target observed while Live follows the session.
+    pub(crate) live_target: Option<String>,
+    /// Last external wall selection observed for selection-driven jumps.
+    pub(crate) wall_selection_seen: Option<Option<DetailTarget>>,
+    /// Pending jump to a document anchor (from external wall selection or a
+    /// live target change).
+    pub(crate) pending_jump: Option<FlowJump>,
+    /// Logical viewport anchor used across layout invalidation.
+    pub(crate) anchor: Option<(String, usize)>,
+    pub(crate) live_follow: bool,
+    pub(crate) last_render_serial: u64,
+    pub(crate) last_layout_width: u16,
+    pub(crate) cache: crate::execution::FlowCache,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlowJump {
+    pub(crate) anchor: String,
+    pub(crate) round: Option<String>,
+}
+
+impl FlowPane {
+    pub(crate) fn reset_navigation(&mut self) {
+        self.active_round = None;
+        self.initialized = false;
+        self.live_target = None;
+        self.wall_selection_seen = None;
+        self.pending_jump = None;
+        self.anchor = None;
+        self.last_render_serial = 0;
+        self.last_layout_width = 0;
+        self.live_follow = true;
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct DetailView {
     pub(crate) live: bool,
     pub(crate) pinned: Option<DetailTarget>,
     pub(crate) viewport: TextViewport,
+    pub(crate) flow: FlowPane,
 }
 
 fn detail_copy_status_label(view: &crate::session::semantic::SemanticActivity<'_>) -> &'static str {
@@ -317,10 +364,7 @@ impl App {
                 record.projection().context.slot(round, Some(*source))?;
                 record.projection().brick_slot(round)
             }
-            DetailId::Supplementary => record.snapshot().and_then(|snapshot| {
-                (!crate::session::document::supplementary_activities(snapshot).is_empty())
-                    .then_some(0)
-            }),
+            DetailId::Supplementary => record.snapshot().map(|_| 0),
         }
     }
 
@@ -355,11 +399,104 @@ impl App {
         self.detail_source_session()
     }
 
+    /// Whether the continuous Round Detail presentation applies to this pane.
+    /// It stays off in Context mode, for pinned panes, and without a snapshot.
+    pub(crate) fn detail_flow_active(&self, pane: crate::bsp::PaneId) -> bool {
+        if !self.detail_settings.flow || self.detail_mode().is_context() {
+            return false;
+        }
+        if self
+            .detail_view(pane)
+            .is_some_and(|view| view.pinned.is_some())
+        {
+            return false;
+        }
+        self.detail_session(pane)
+            .and_then(|session| self.ws.get(session))
+            .is_some_and(|record| record.snapshot().is_some())
+    }
+
+    fn wall_selected_round(&self, session: SessionId) -> Option<String> {
+        let view_id = self.default_view_id()?;
+        let view = self.win.views.get(view_id);
+        if view.session != Some(session) || view.mode != WallMode::Round {
+            return None;
+        }
+        let slot = view.sel.filter(|&slot| slot < self.slots(view))?;
+        let record = self.ws.get(session)?;
+        match record.slot_id(WallMode::Round, slot) {
+            DetailId::Imported(id) if record.projection().brick_slot(&id).is_some() => Some(id),
+            _ => None,
+        }
+    }
+
+    fn live_round_id(&self, session: SessionId) -> Option<String> {
+        let record = self.ws.get(session)?;
+        let snapshot = record.snapshot()?;
+        let id = record.projection().live_id.as_ref()?;
+        match id {
+            DetailId::Imported(id) if record.projection().brick_slot(id).is_some() => {
+                Some(id.clone())
+            }
+            DetailId::Imported(id) => snapshot
+                .access()
+                .activity(id)
+                .and_then(|activity| activity.owner_round_id())
+                .map(str::to_owned)
+                .filter(|round| record.projection().brick_slot(round).is_some()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn flow_session_anchor(&self, session: SessionId) -> String {
+        crate::session::flow::session_anchor(&session.to_string())
+    }
+
+    pub(crate) fn flow_round_anchor(&self, session: SessionId, round: &str) -> String {
+        crate::session::flow::round_anchor(&session.to_string(), round)
+    }
+
+    pub(crate) fn flow_active_round_id(&self, pane: crate::bsp::PaneId) -> Option<String> {
+        let session = self.detail_session(pane)?;
+        let view = self.detail_view(pane);
+        let live = view.is_some_and(|view| view.live);
+        if live {
+            self.live_round_id(session)
+        } else {
+            let state = view?.flow.active_round.clone();
+            if view.is_some_and(|view| view.flow.initialized) {
+                state.filter(|round| {
+                    self.ws
+                        .get(session)
+                        .is_some_and(|record| record.projection().brick_slot(round).is_some())
+                })
+            } else {
+                self.wall_selected_round(session)
+            }
+        }
+    }
+
     pub(crate) fn detail_id(&self, pane: crate::bsp::PaneId) -> Option<DetailTarget> {
         let detail = self.detail_view(pane);
         if detail.is_some_and(|v| v.live) {
             let session = self.detail_source_session()?;
             let record = self.ws.get(session)?;
+            if self.detail_flow_active(pane) {
+                let target = if let Some(round) = self.live_round_id(session) {
+                    DetailTarget::new(session, DetailId::Imported(round))
+                } else if self.live_round_id(session).is_none()
+                    && record.projection().live_id.is_some()
+                {
+                    return record
+                        .projection()
+                        .live_id
+                        .clone()
+                        .map(|id| DetailTarget::new(session, id));
+                } else {
+                    DetailTarget::new(session, DetailId::Supplementary)
+                };
+                return Some(target);
+            }
             return record
                 .projection()
                 .live_id
@@ -369,21 +506,26 @@ impl App {
         if let Some(target) = detail.and_then(|v| v.pinned.as_ref()) {
             return self.resolve_target(target);
         }
+        if self.detail_flow_active(pane) {
+            let session = self.detail_session(pane)?;
+            let record = self.ws.get(session)?;
+            let round = self.flow_active_round_id(pane);
+            return Some(match round {
+                Some(round) if record.projection().brick_slot(&round).is_some() => {
+                    DetailTarget::new(session, DetailId::Imported(round))
+                }
+                _ => DetailTarget::new(session, DetailId::Supplementary),
+            });
+        }
         let view = self.win.views.get(self.default_view_id()?);
         let record = self.ws.get(view.session?)?;
         view.sel
             .filter(|&i| i < self.slots(view))
             .map(|i| self.slot_id(view.id(), i))
             .or_else(|| {
-                if view.mode == WallMode::Round
-                    && record.snapshot().is_some_and(|snapshot| {
-                        !crate::session::document::supplementary_activities(snapshot).is_empty()
-                    })
-                {
-                    Some(DetailTarget::new(view.session?, DetailId::Supplementary))
-                } else {
-                    None
-                }
+                view.session
+                    .filter(|_| view.mode == WallMode::Round && record.snapshot().is_some())
+                    .map(|session| DetailTarget::new(session, DetailId::Supplementary))
             })
     }
 
@@ -410,6 +552,287 @@ impl App {
         context.input(record.snapshot()?, context.slot(round, Some(*source))?)
     }
 
+    fn wall_selection_target(&self, session: SessionId) -> Option<DetailTarget> {
+        let view_id = self.default_view_id()?;
+        let view = self.win.views.get(view_id);
+        if view.session != Some(session) || view.mode != WallMode::Round {
+            return None;
+        }
+        if let Some(slot) = view.sel.filter(|&slot| slot < self.slots(view)) {
+            Some(self.slot_id(view_id, slot))
+        } else {
+            Some(DetailTarget::new(session, DetailId::Supplementary))
+        }
+    }
+
+    fn flow_anchor_for_round(session: SessionId, round: Option<&str>) -> String {
+        round.map_or_else(
+            || crate::session::flow::session_anchor(&session.to_string()),
+            |round| crate::session::flow::round_anchor(&session.to_string(), round),
+        )
+    }
+
+    /// Prepare one visible Flow pane's cached composition/layout, selection
+    /// synchronization and viewport anchor. Returns false when Flow is not the
+    /// active presentation for this pane (Context, pinned, hidden Metadata or
+    /// no snapshot).
+    pub(crate) fn prepare_flow_draw(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        width: u16,
+        height: u16,
+        palette: &crate::appearance::Palette,
+    ) -> bool {
+        if !self.detail_settings.flow || self.detail_mode().is_context() {
+            return false;
+        }
+        let Some(tab) = self.detail_tab_id(pane) else {
+            return false;
+        };
+        let Some(session) = self.detail_session(pane) else {
+            return false;
+        };
+        let Some(record) = self.ws.get(session) else {
+            return false;
+        };
+        if record.snapshot().is_none() {
+            return false;
+        }
+        let Some(detail) = self.win.details.get(&tab) else {
+            return false;
+        };
+        if detail.pinned.is_some() || detail.viewport.metadata {
+            return false;
+        }
+        let live = detail.live;
+        let live_round = if live {
+            self.live_round_id(session)
+        } else {
+            None
+        };
+        let external_selection = if live {
+            None
+        } else {
+            self.wall_selection_target(session)
+        };
+        let reveal_rate = self.win.reveal_rate;
+        let mut selection_update: Option<Option<usize>> = None;
+        let mut frame_deadline = None;
+        {
+            let record = self.ws.get(session).expect("checked above");
+            let snapshot = record.snapshot().expect("checked above");
+            let revision = record.snapshot_revision();
+            let session_key = session.to_string();
+            let settings = &self.detail_settings;
+            let detail = self.win.details.get_mut(&tab).expect("detail state exists");
+            let DetailView { viewport, flow, .. } = detail;
+            let live_round = if live { live_round.clone() } else { None };
+            if !flow.initialized {
+                flow.reset_navigation();
+                flow.initialized = true;
+                flow.live_follow = true;
+                if live {
+                    flow.live_target = live_round.clone();
+                    flow.active_round = live_round.clone();
+                    flow.pending_jump = Some(FlowJump {
+                        anchor: Self::flow_anchor_for_round(session, live_round.as_deref()),
+                        round: live_round.clone(),
+                    });
+                } else {
+                    let selected_round =
+                        external_selection
+                            .as_ref()
+                            .and_then(|target| match &target.id {
+                                DetailId::Imported(id)
+                                    if record.projection().brick_slot(id).is_some() =>
+                                {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            });
+                    flow.wall_selection_seen = Some(external_selection.clone());
+                    flow.pending_jump = Some(FlowJump {
+                        anchor: Self::flow_anchor_for_round(session, selected_round.as_deref()),
+                        round: selected_round,
+                    });
+                }
+            } else if live {
+                if flow.live_target != live_round {
+                    flow.live_target = live_round.clone();
+                    flow.pending_jump = Some(FlowJump {
+                        anchor: Self::flow_anchor_for_round(session, live_round.as_deref()),
+                        round: live_round.clone(),
+                    });
+                    flow.live_follow = true;
+                }
+            } else if flow.wall_selection_seen != Some(external_selection.clone()) {
+                flow.wall_selection_seen = Some(external_selection.clone());
+                let selected_round =
+                    external_selection
+                        .as_ref()
+                        .and_then(|target| match &target.id {
+                            DetailId::Imported(id)
+                                if record.projection().brick_slot(id).is_some() =>
+                            {
+                                Some(id.clone())
+                            }
+                            _ => None,
+                        });
+                flow.pending_jump = Some(FlowJump {
+                    anchor: Self::flow_anchor_for_round(session, selected_round.as_deref()),
+                    round: selected_round,
+                });
+            }
+
+            let expansion = viewport.section_expansion().clone();
+            let focused = viewport.focused_section().map(str::to_owned);
+            let player = record.playback();
+            let previous_serial = flow.last_render_serial;
+            let previous_width = flow.last_layout_width;
+            let (render_serial, pending) = {
+                let rendered = flow.cache.rendered(
+                    snapshot,
+                    &session_key,
+                    revision,
+                    settings,
+                    &expansion,
+                    focused.as_deref(),
+                    palette,
+                    player,
+                    reveal_rate,
+                );
+                (rendered.serial, rendered.pending)
+            };
+            if pending {
+                frame_deadline = player.and_then(|player| player.frame_deadline());
+            }
+            let content_rows_full = flow.cache.layout(width).content_rows;
+            let show_bar = content_rows_full > usize::from(height) && width > 1;
+            let layout_width = if show_bar { width - 1 } else { width };
+            let (anchors, content_rows, layout_width_used) = {
+                let layout = flow.cache.layout(layout_width);
+                (layout.anchors.clone(), layout.content_rows, layout.width)
+            };
+            let max_scroll = content_rows
+                .saturating_sub(usize::from(height))
+                .min(usize::from(u16::MAX)) as u16;
+            viewport.page = height;
+            viewport.max_scroll = max_scroll;
+            let invalidation = previous_serial != 0
+                && (previous_serial != render_serial || previous_width != layout_width_used);
+            let had_pending = flow.pending_jump.is_some();
+            if let Some(jump) = flow.pending_jump.take() {
+                let row = anchors
+                    .iter()
+                    .find(|(key, _)| *key == jump.anchor)
+                    .map_or(0, |(_, row)| *row);
+                viewport.scroll = row.min(usize::from(u16::MAX)) as u16;
+                flow.active_round = jump.round;
+                viewport.reveal_focused_section = false;
+            } else if live && flow.live_follow && (invalidation || had_pending) {
+                viewport.scroll = max_scroll;
+            } else if invalidation {
+                if let Some((anchor_key, offset)) = flow.anchor.clone() {
+                    if let Some((_, row)) = anchors.iter().find(|(key, _)| *key == anchor_key) {
+                        viewport.scroll =
+                            row.saturating_add(offset).min(usize::from(max_scroll)) as u16;
+                    }
+                }
+            }
+            viewport.scroll = viewport.scroll.min(max_scroll);
+            if viewport.reveal_focused_section {
+                viewport.reveal_focused_section = false;
+                if let Some(key) = viewport.focused_section.clone() {
+                    if let Some((start, span_height)) = flow.cache.focused_section_span(&key) {
+                        let current = usize::from(viewport.scroll);
+                        let viewport_height = usize::from(height);
+                        let max = usize::from(max_scroll);
+                        if start < current {
+                            viewport.scroll = start.min(max) as u16;
+                        } else if start.saturating_add(span_height)
+                            > current.saturating_add(viewport_height)
+                        {
+                            let desired = start
+                                .saturating_add(span_height)
+                                .saturating_sub(viewport_height);
+                            viewport.scroll = desired.min(max) as u16;
+                        }
+                    }
+                }
+            }
+            viewport.scroll = viewport.scroll.min(max_scroll);
+
+            let top = usize::from(viewport.scroll);
+            let session_anchor = flow.cache.session_anchor().unwrap_or_default();
+            let round_anchors = flow.cache.round_anchors();
+            let mut active: Option<(String, String, usize)> = None;
+            for (anchor, round) in &round_anchors {
+                if let Some((_, row)) = anchors.iter().find(|(key, _)| key == anchor) {
+                    if *row <= top {
+                        active = Some((anchor.clone(), round.clone(), *row));
+                    }
+                }
+            }
+            let active_round = active.as_ref().map(|(_, round, _)| round.clone());
+            let active_changed = flow.active_round != active_round;
+            if active_changed {
+                flow.active_round = active_round.clone();
+            }
+            if !live && active_changed && !had_pending {
+                let target = match &active_round {
+                    Some(round) => DetailTarget::new(session, DetailId::Imported(round.clone())),
+                    None => DetailTarget::new(session, DetailId::Supplementary),
+                };
+                flow.wall_selection_seen = Some(Some(target));
+                selection_update = Some(
+                    active_round
+                        .as_ref()
+                        .and_then(|round| record.projection().brick_slot(round)),
+                );
+            }
+            let target = match &flow.active_round {
+                Some(round) => DetailTarget::new(session, DetailId::Imported(round.clone())),
+                _ if live => live_round
+                    .clone()
+                    .map(|round| DetailTarget::new(session, DetailId::Imported(round)))
+                    .unwrap_or_else(|| DetailTarget::new(session, DetailId::Supplementary)),
+                None => DetailTarget::new(session, DetailId::Supplementary),
+            };
+            viewport.event = Some(target);
+            flow.anchor = Some(match &active {
+                Some((anchor, _, row)) => (anchor.clone(), top.saturating_sub(*row)),
+                None => (session_anchor, top),
+            });
+            flow.last_render_serial = render_serial;
+            flow.last_layout_width = layout_width_used;
+        }
+        if let Some(slot) = selection_update {
+            if let Some(view_id) = self.default_view_id() {
+                let view = self.win.views.get_mut(view_id);
+                if view.mode == WallMode::Round {
+                    view.state_mut(WallMode::Round).sel = slot;
+                }
+            }
+        }
+        if let Some(deadline) = frame_deadline {
+            self.playback_frame = Some(
+                self.playback_frame
+                    .map_or(deadline, |current| current.min(deadline)),
+            );
+        }
+        true
+    }
+
+    /// An explicit wall selection click should reveal the corresponding Round
+    /// header even when the clicked brick was already selected.
+    pub(crate) fn flow_resync_selection(&mut self) {
+        for detail in self.win.details.values_mut() {
+            if detail.pinned.is_none() && !detail.live {
+                detail.flow.wall_selection_seen = None;
+            }
+        }
+    }
+
     pub(crate) fn prepare_detail(&mut self, pane: crate::bsp::PaneId) -> &mut DetailView {
         let mut event = self.detail_id(pane);
         if event.is_none() {
@@ -434,9 +857,19 @@ impl App {
                 event = self.detail_id(pane);
             }
         }
+        let flow_setting = self.detail_settings.flow && !self.detail_mode().is_context();
         let tab = self.ensure_detail_tab(pane);
         let view = self.win.details.entry(tab).or_default();
-        view.viewport.show(event);
+        if flow_setting && view.pinned.is_none() {
+            view.viewport.set_event_without_reset(event);
+        } else {
+            let was_flow = view.flow.initialized;
+            view.flow.reset_navigation();
+            if was_flow {
+                view.viewport = TextViewport::default();
+            }
+            view.viewport.show(event);
+        }
         view
     }
 
@@ -477,6 +910,22 @@ impl App {
         }
         let state = self.detail_settings.state(SectionKind::Metadata);
         let default_expanded = state == SectionState::Open;
+        if self.detail_flow_active(pane) {
+            let Some(session) = self.detail_session(pane) else {
+                return false;
+            };
+            let anchor = self.flow_active_round_id(pane).map_or_else(
+                || self.flow_session_anchor(session),
+                |round| self.flow_round_anchor(session, &round),
+            );
+            let key = format!("{anchor}\x1eMetadata\x1f1");
+            return view
+                .viewport
+                .section_expansion()
+                .get(&key)
+                .copied()
+                .unwrap_or(default_expanded);
+        }
         view.viewport
             .section_expansion()
             .get(Self::METADATA_SECTION_KEY)
@@ -492,6 +941,14 @@ impl App {
             .is_none_or(|view| view.viewport.metadata)
         {
             return Vec::new();
+        }
+        if self.detail_flow_active(pane) {
+            if let Some(view) = self.detail_view(pane) {
+                let sections = view.flow.cache.sections();
+                if !sections.is_empty() {
+                    return sections;
+                }
+            }
         }
         let Some(target) = self.detail_id(pane) else {
             return Vec::new();
@@ -731,7 +1188,7 @@ impl App {
             },
         }
 
-        let section_expansion = self
+        let base_expansion = self
             .detail_view(pane)
             .map(|view| view.viewport.section_expansion().clone())
             .unwrap_or_default();
@@ -782,6 +1239,35 @@ impl App {
             DetailId::Supplementary => Resource::Supplementary {
                 session: target.session,
             },
+        };
+        let section_expansion = {
+            let prefix = if self.detail_flow_active(pane) {
+                match &resource {
+                    Resource::Activity { session, id }
+                        if !self.detail_mode().is_context()
+                            && snapshot.access().round(id).is_some() =>
+                    {
+                        format!("{}\x1e", self.flow_round_anchor(*session, id))
+                    }
+                    Resource::Supplementary { session } => {
+                        format!("{}\x1e", self.flow_session_anchor(*session))
+                    }
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            if prefix.is_empty() {
+                base_expansion
+            } else {
+                base_expansion
+                    .iter()
+                    .filter_map(|(key, expanded)| {
+                        key.strip_prefix(&prefix)
+                            .map(|local| (local.to_owned(), *expanded))
+                    })
+                    .collect()
+            }
         };
         let access = self
             .ws
@@ -859,7 +1345,7 @@ impl App {
                 if include_metadata {
                     crate::session::supplementary_document(snapshot)
                 } else {
-                    crate::session::supplementary_content_with_settings(
+                    crate::session::session_content_with_settings(
                         snapshot,
                         &self.detail_settings,
                         &section_expansion,
@@ -889,8 +1375,11 @@ impl App {
                 return Ok(body);
             }
         }
+        if matches!(resource, Resource::Supplementary { .. }) {
+            return Ok(body);
+        }
         let summary = match &resource {
-            Resource::Supplementary { .. } => vec!["Supplementary evidence".into()],
+            Resource::Supplementary { .. } => Vec::new(),
             Resource::Activity { id, .. } | Resource::ContextRound { id, .. } => {
                 let view = snapshot
                     .semantic_activity(id)
@@ -970,9 +1459,7 @@ impl App {
                     snapshot.resolve(id).is_some()
                 }
             }
-            DetailId::Supplementary => {
-                !crate::session::document::supplementary_activities(snapshot).is_empty()
-            }
+            DetailId::Supplementary => true,
         }
     }
 
@@ -1166,6 +1653,7 @@ impl App {
         let view = self.win.details.entry(tab).or_default();
         view.live = !view.live;
         view.pinned = None;
+        view.flow.reset_navigation();
         self.prepare_detail(pane);
         self.detail_scroll_drag = None;
     }

@@ -9,6 +9,7 @@ pub(super) struct Reveal<'a> {
     pub rate: u32,
     pub pending: bool,
     pub activity: Option<&'a crate::session::Activity>,
+    pub session: Option<&'a crate::session::Session>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,7 +49,17 @@ impl Reveal<'_> {
     }
 
     fn generation_span(&self, record: usize) -> Option<Duration> {
-        let r = self.activity?.records.iter().find(|r| r.line == record)?;
+        let r = self
+            .activity
+            .into_iter()
+            .flat_map(|activity| activity.records.iter())
+            .chain(
+                self.session
+                    .into_iter()
+                    .flat_map(|session| session.activities.iter())
+                    .flat_map(|activity| activity.records.iter()),
+            )
+            .find(|r| r.line == record)?;
         let first = r.native.get("time_to_first_token_ms")?.as_u64()?;
         let ms = r.duration_ms?.checked_sub(first)?;
         (ms > 0).then(|| Duration::from_millis(ms))

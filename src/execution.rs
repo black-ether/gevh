@@ -1,7 +1,7 @@
 //! Presentation of semantic activities. Raw records stay in expanded metadata.
 use crate::appearance::{Palette, Tone};
 use crate::data::{Answer, Kind as Brick, Status};
-use crate::detail_settings::DetailSettings;
+use crate::detail_settings::{DetailSettings, SectionKind, SectionState};
 use crate::session::{
     document,
     semantic::{self, Content, Generic, Role, SemanticActivity},
@@ -10,6 +10,7 @@ use crate::session::{
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
+    widgets::Paragraph,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -113,6 +114,428 @@ pub(crate) struct GroupedDetail {
     pub lines: Vec<Line<'static>>,
     pub pending: bool,
     pub sections: Vec<DetailSection>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FlowAppliedKey {
+    composition_serial: u64,
+    settings: DetailSettings,
+    expansion: BTreeMap<String, bool>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FlowRevealKey {
+    open: bool,
+    playing: bool,
+    elapsed_ns: u128,
+    rate: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FlowRenderKey {
+    applied_serial: u64,
+    focused_section: Option<String>,
+    reveal: Option<FlowRevealKey>,
+}
+
+pub(crate) struct FlowRendered {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) sections: Vec<DetailSection>,
+    pub(crate) anchors: Vec<(String, usize)>,
+    pub(crate) pending: bool,
+    pub(crate) serial: u64,
+}
+
+pub(crate) struct FlowLayout {
+    pub(crate) serial: u64,
+    pub(crate) width: u16,
+    pub(crate) heights: Vec<usize>,
+    pub(crate) starts: Vec<usize>,
+    pub(crate) content_rows: usize,
+    pub(crate) anchors: Vec<(String, usize)>,
+}
+
+#[derive(Default)]
+pub(crate) struct FlowCache {
+    composition_key: Option<(String, u64)>,
+    composition: Option<crate::session::flow::FlowComposition>,
+    composition_serial: u64,
+    applied_key: Option<FlowAppliedKey>,
+    applied: Option<document::Document>,
+    applied_serial: u64,
+    render_key: Option<FlowRenderKey>,
+    rendered: Option<FlowRendered>,
+    layouts: Vec<FlowLayout>,
+    last_layout_width: u16,
+    next_serial: u64,
+}
+
+fn flow_metadata_section_key(anchor: &str) -> String {
+    format!("{anchor}\x1eMetadata\x1f1")
+}
+
+fn flow_metadata_expanded(
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+    key: &str,
+) -> bool {
+    expansion
+        .get(key)
+        .copied()
+        .unwrap_or(settings.state(SectionKind::Metadata) == SectionState::Open)
+}
+
+fn session_metadata_lines(session: &Session) -> Vec<String> {
+    let info = session.access().info();
+    let mut lines = vec![format!("Source {}", session.source)];
+    if let Some(id) = info.session_id {
+        lines.push(format!("Session ID {id}"));
+    }
+    if let Some(id) = info.thread_id {
+        lines.push(format!("Thread ID {id}"));
+    }
+    lines.push(format!(
+        "Title · {}",
+        match &info.metadata.title {
+            crate::session::SessionTitle::Established(title) => title.clone(),
+            crate::session::SessionTitle::Cleared => "Cleared".into(),
+            crate::session::SessionTitle::Unavailable => "Unavailable".into(),
+        }
+    ));
+    match &info.metadata.repository {
+        crate::session::SessionRepository::Unavailable => {
+            lines.push("Repository · Unavailable".into())
+        }
+        crate::session::SessionRepository::Cleared => lines.push("Repository · Cleared".into()),
+        crate::session::SessionRepository::Present(repository) => {
+            if let Some(root) = &repository.root {
+                lines.push(format!("Repository root {root}"));
+            }
+            if let Some(name) = &repository.name {
+                lines.push(format!("Repository {name}"));
+            }
+            if let Some(working_dir) = &repository.working_dir {
+                lines.push(format!("Repository working directory {working_dir}"));
+            }
+            if let Some(branch) = &repository.branch {
+                lines.push(format!("Branch {branch}"));
+            }
+            if repository.detached {
+                lines.push("Detached true".into());
+            }
+            if let Some(head) = &repository.head {
+                lines.push(format!("HEAD {head}"));
+            }
+            if repository.file_status.state != crate::session::RepositoryFileState::Unavailable {
+                lines.push(format!(
+                    "File status {}",
+                    repository.file_status.state.as_str()
+                ));
+            }
+        }
+    }
+    if let Some(working_dir) = &info.metadata.working_dir {
+        lines.push(format!("Working directory {working_dir}"));
+    }
+    lines.push(format!("Activities {}", info.activity_count));
+    lines.push(format!("Rounds {}", info.round_count));
+    lines.push(format!("Turns {}", info.turn_count));
+    lines.push(format!("Executions {}", info.execution_count));
+    lines.push(format!("Diagnostics {}", info.diagnostic_count));
+    for diagnostic in session.access().diagnostics() {
+        lines.push(format!(
+            "Diagnostic · line {}: {}",
+            diagnostic.line, diagnostic.message
+        ));
+    }
+    lines.into_iter().map(|line| clean(&line)).collect()
+}
+
+pub(crate) fn session_metadata(session: &Session) -> Vec<Line<'static>> {
+    session_metadata_lines(session)
+        .into_iter()
+        .map(Line::raw)
+        .collect()
+}
+
+impl FlowCache {
+    pub(crate) fn sections(&self) -> Vec<(String, bool)> {
+        self.rendered
+            .as_ref()
+            .map(|rendered| {
+                rendered
+                    .sections
+                    .iter()
+                    .map(|section| (section.key.clone(), section.collapsed))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn session_anchor(&self) -> Option<String> {
+        self.composition
+            .as_ref()
+            .map(|composition| composition.session_anchor.clone())
+    }
+
+    pub(crate) fn round_anchors(&self) -> Vec<(String, String)> {
+        self.composition
+            .as_ref()
+            .map(|composition| {
+                composition
+                    .rounds
+                    .iter()
+                    .map(|round| (round.anchor.clone(), round.round_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn rendered_data(&self) -> Option<&FlowRendered> {
+        self.rendered.as_ref()
+    }
+
+    pub(crate) fn layout_data(&self) -> Option<&FlowLayout> {
+        let rendered = self.rendered.as_ref()?;
+        self.layouts
+            .iter()
+            .find(|layout| {
+                layout.serial == rendered.serial && layout.width == self.last_layout_width
+            })
+            .or_else(|| self.layouts.last())
+    }
+
+    pub(crate) fn focused_section_span(&self, key: &str) -> Option<(usize, usize)> {
+        let rendered = self.rendered.as_ref()?;
+        let layout = self
+            .layouts
+            .iter()
+            .find(|layout| {
+                layout.serial == rendered.serial && layout.width == self.last_layout_width
+            })
+            .or_else(|| self.layouts.last())?;
+        let section = rendered
+            .sections
+            .iter()
+            .find(|section| section.key == key)?;
+        let start = *layout.starts.get(section.line)?;
+        let height = *layout.heights.get(section.line)?;
+        if height == 0 {
+            return None;
+        }
+        let follow_lines = if section.collapsed { 1 } else { 2 };
+        let follow: usize = layout
+            .heights
+            .iter()
+            .skip(section.line + 1)
+            .take(follow_lines)
+            .sum();
+        Some((start, height + follow))
+    }
+
+    fn build_applied(
+        composition: &crate::session::flow::FlowComposition,
+        session: &Session,
+        settings: &DetailSettings,
+        expansion: &BTreeMap<String, bool>,
+    ) -> document::Document {
+        let metadata_visible = settings.state(SectionKind::Metadata) != SectionState::Hide;
+        let mut applied = document::Document {
+            blocks: Vec::new(),
+            anchors: Vec::new(),
+        };
+        applied.set_anchor(composition.session_anchor.clone());
+        applied.append_document(composition.session_document.clone());
+        if metadata_visible {
+            let key = flow_metadata_section_key(&composition.session_anchor);
+            let expanded = flow_metadata_expanded(settings, expansion, &key);
+            let lines = if expanded {
+                session_metadata_lines(session)
+            } else {
+                Vec::new()
+            };
+            applied.push_metadata_section("Metadata", key, !expanded, &lines);
+        }
+        for round in &composition.rounds {
+            applied.set_anchor(round.anchor.clone());
+            applied.append_document(round.document.clone());
+            if metadata_visible {
+                let key = flow_metadata_section_key(&round.anchor);
+                let expanded = flow_metadata_expanded(settings, expansion, &key);
+                let lines = if expanded {
+                    session
+                        .access()
+                        .round(&round.round_id)
+                        .map(|round| {
+                            let mut lines: Vec<String> = round_metadata(session, round)
+                                .into_iter()
+                                .map(|line| line.to_string())
+                                .collect();
+                            if lines.first().is_some_and(|line| line.trim() == "Metadata") {
+                                lines.remove(0);
+                            }
+                            lines
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                applied.push_metadata_section("Metadata", key, !expanded, &lines);
+            }
+        }
+        applied.apply_detail_settings(settings, expansion);
+        applied
+    }
+
+    pub(crate) fn rendered(
+        &mut self,
+        session: &Session,
+        session_key: &str,
+        revision: u64,
+        settings: &DetailSettings,
+        expansion: &BTreeMap<String, bool>,
+        focused: Option<&str>,
+        palette: &Palette,
+        player: Option<&crate::session::playback::Playback>,
+        rate: u32,
+    ) -> &FlowRendered {
+        let composition_key = (session_key.to_owned(), revision);
+        if self.composition_key.as_ref() != Some(&composition_key) {
+            self.next_serial += 1;
+            self.composition_serial = self.next_serial;
+            self.composition = Some(crate::session::flow::FlowComposition::build(
+                session,
+                session_key,
+            ));
+            self.composition_key = Some(composition_key);
+            self.applied_key = None;
+            self.applied = None;
+            self.render_key = None;
+            self.rendered = None;
+            self.layouts.clear();
+        }
+        let applied_key = FlowAppliedKey {
+            composition_serial: self.composition_serial,
+            settings: settings.clone(),
+            expansion: expansion.clone(),
+        };
+        if self.applied_key.as_ref() != Some(&applied_key) {
+            self.next_serial += 1;
+            self.applied_serial = self.next_serial;
+            self.applied = Some(Self::build_applied(
+                self.composition
+                    .as_ref()
+                    .expect("flow composition prepared"),
+                session,
+                settings,
+                expansion,
+            ));
+            self.applied_key = Some(applied_key);
+            self.render_key = None;
+            self.rendered = None;
+            self.layouts.clear();
+        }
+        let reveal_key = player.map(|player| FlowRevealKey {
+            open: player.open().is_some(),
+            playing: player.playing(),
+            elapsed_ns: player.elapsed().as_nanos(),
+            rate,
+        });
+        let render_key = FlowRenderKey {
+            applied_serial: self.applied_serial,
+            focused_section: focused.map(str::to_owned),
+            reveal: reveal_key,
+        };
+        if self.render_key.as_ref() != Some(&render_key) {
+            let mut body = Body {
+                lines: vec![],
+                palette,
+                reveal: player.map(|player| Reveal {
+                    player,
+                    rate,
+                    pending: false,
+                    activity: None,
+                    session: Some(session),
+                }),
+                focused_section: focused.map(str::to_owned),
+                sections: Vec::new(),
+            };
+            let anchors = body.document(self.applied.as_ref().expect("flow document prepared"));
+            let pending = body.reveal.as_ref().is_some_and(|reveal| reveal.pending);
+            self.next_serial += 1;
+            let serial = self.next_serial;
+            self.rendered = Some(FlowRendered {
+                lines: body.lines,
+                sections: body.sections,
+                anchors,
+                pending,
+                serial,
+            });
+            self.render_key = Some(render_key);
+            self.layouts.clear();
+        }
+        self.rendered.as_ref().expect("flow render prepared")
+    }
+
+    pub(crate) fn layout(&mut self, width: u16) -> &FlowLayout {
+        let rendered = self.rendered.as_ref().expect("flow render prepared");
+        let serial = rendered.serial;
+        if let Some(index) = self
+            .layouts
+            .iter()
+            .position(|layout| layout.serial == serial && layout.width == width)
+        {
+            self.last_layout_width = width;
+            return &self.layouts[index];
+        }
+        let heights: Vec<usize> = if width == 0 {
+            rendered.lines.iter().map(|_| 0).collect()
+        } else {
+            rendered
+                .lines
+                .iter()
+                .map(|line| {
+                    Paragraph::new(line.clone())
+                        .wrap(ratatui::widgets::Wrap { trim: false })
+                        .line_count(width)
+                })
+                .collect()
+        };
+        let mut starts = Vec::with_capacity(heights.len());
+        let mut total = 0usize;
+        for height in &heights {
+            starts.push(total);
+            total += *height;
+        }
+        let content_rows = if width == 0 {
+            0
+        } else {
+            Paragraph::new(rendered.lines.clone())
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .line_count(width)
+        };
+        let anchors = rendered
+            .anchors
+            .iter()
+            .map(|(key, line)| {
+                let row = starts.get(*line).copied().unwrap_or(content_rows);
+                (key.clone(), row)
+            })
+            .collect();
+        let rendered_serial = rendered.serial;
+        self.layouts
+            .retain(|layout| layout.serial == rendered_serial);
+        self.layouts.push(FlowLayout {
+            serial: rendered_serial,
+            width,
+            heights,
+            starts,
+            content_rows,
+            anchors,
+        });
+        self.last_layout_width = width;
+        self.layouts.last().expect("layout built")
+    }
 }
 
 struct Body<'a> {
@@ -248,11 +671,42 @@ impl Body<'_> {
         }
     }
 
-    fn document(&mut self, document: document::Document) {
+    fn record_anchors(
+        anchors: &[document::DocumentAnchor],
+        anchor_index: &mut usize,
+        anchor_lines: &mut Vec<(String, usize)>,
+        block: usize,
+        line: usize,
+    ) {
+        while *anchor_index < anchors.len() && anchors[*anchor_index].block <= block {
+            if anchors[*anchor_index].block == block {
+                anchor_lines.push((anchors[*anchor_index].key.clone(), line));
+            }
+            *anchor_index += 1;
+        }
+    }
+
+    fn document(&mut self, document: &document::Document) -> Vec<(String, usize)> {
+        let mut anchors = document.anchors.clone();
+        anchors.sort_by_key(|anchor| anchor.block);
+        let anchor_starts: std::collections::BTreeSet<usize> =
+            anchors.iter().map(|anchor| anchor.block).collect();
+        let mut anchor_index = 0usize;
+        let mut anchor_lines = Vec::new();
         let mut index = 0usize;
         let mut collapsed = false;
         let mut last_reveal: Option<(usize, Unit, bool)> = None;
         while index < document.blocks.len() {
+            Self::record_anchors(
+                &anchors,
+                &mut anchor_index,
+                &mut anchor_lines,
+                index,
+                self.lines.len(),
+            );
+            if collapsed && anchor_starts.contains(&index) {
+                collapsed = false;
+            }
             if let document::BlockKind::Section(title) = &document.blocks[index].kind {
                 let title = title.clone();
                 let key = document.blocks[index].section_key.clone();
@@ -305,6 +759,13 @@ impl Body<'_> {
                 && !matches!(document.blocks[index].kind, document::BlockKind::Section(_))
                 && document.blocks[index].reveal == Some(spec)
             {
+                Self::record_anchors(
+                    &anchors,
+                    &mut anchor_index,
+                    &mut anchor_lines,
+                    index,
+                    self.lines.len(),
+                );
                 self.block(&document.blocks[index].kind);
                 index += 1;
             }
@@ -316,6 +777,11 @@ impl Body<'_> {
             let complete = self.animate(start, spec.record, unit);
             last_reveal = Some((spec.record, unit, complete));
         }
+        while anchor_index < anchors.len() {
+            anchor_lines.push((anchors[anchor_index].key.clone(), self.lines.len()));
+            anchor_index += 1;
+        }
+        anchor_lines
     }
 }
 
@@ -686,13 +1152,14 @@ pub(crate) fn content_playback_detail_with_settings(
             rate,
             pending: false,
             activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
+            session: None,
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::content(s, view);
     document.apply_detail_settings(settings, sections.0);
-    body.document(document);
+    body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
@@ -763,13 +1230,14 @@ pub(crate) fn grouped_playback_detail_with_settings(
             rate,
             pending: false,
             activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
+            session: None,
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::inference(s, group);
     document.apply_detail_settings(settings, sections.0);
-    body.document(document);
+    body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
@@ -818,13 +1286,14 @@ pub(crate) fn action_playback_detail_with_settings(
             rate,
             pending: false,
             activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
+            session: None,
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::action(s, group);
     document.apply_detail_settings(settings, sections.0);
-    body.document(document);
+    body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
@@ -871,13 +1340,14 @@ pub(crate) fn round_playback_detail_with_settings(
             rate,
             pending: false,
             activity: Some(model.activity()),
+            session: None,
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::round(s, &round);
     document.apply_detail_settings(settings, sections.0);
-    body.document(document);
+    body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
@@ -1069,13 +1539,14 @@ pub(crate) fn supplementary_playback_detail_with_settings(
             rate,
             pending: false,
             activity: None,
+            session: None,
         }),
         focused_section: sections.1.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::supplementary(s);
     document.apply_detail_settings(settings, sections.0);
-    body.document(document);
+    body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
@@ -1085,7 +1556,8 @@ pub(crate) fn supplementary_playback_detail_with_settings(
 }
 
 pub(crate) fn supplementary_metadata(s: &Session) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+    let mut lines = session_metadata(s);
+    lines.push(Line::default());
     for (category, activity) in document::supplementary_activities(s) {
         lines.push(Line::raw(format!("{} · {}", category, activity.id())));
         lines.extend(metadata(s, activity.activity()));

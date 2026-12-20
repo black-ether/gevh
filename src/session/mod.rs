@@ -3,6 +3,7 @@ mod codex;
 #[cfg(test)]
 mod content_tests;
 pub(crate) mod document;
+pub(crate) mod flow;
 pub(crate) mod gev;
 pub(crate) mod group;
 pub(crate) mod hierarchy;
@@ -28,8 +29,8 @@ pub(crate) use markdown::{
     activity_content_with_expansion, activity_content_with_settings, grouped_activity,
     grouped_content, grouped_content_with_expansion, grouped_content_with_settings,
     round_content_with_expansion, round_content_with_settings, round_document_activity,
-    supplementary_content_with_expansion, supplementary_content_with_settings,
-    supplementary_document,
+    session_content_with_settings, supplementary_content_with_expansion,
+    supplementary_content_with_settings, supplementary_document,
 };
 pub use model::*;
 pub use operations::{

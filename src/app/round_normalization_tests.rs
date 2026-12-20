@@ -1385,5 +1385,12 @@ fn zero_round_supplementary_evidence_is_accessible_without_round_bricks() {
     assert!(copy.contains("+orphan"), "{copy}");
     assert_eq!(copy.matches("src/orphan.rs").count(), 1);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("Supplementary evidence"), "{screen}");
+    assert!(
+        screen.contains("Session") && screen.contains("Supplementary activities"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("#0") && !screen.contains("unknown"),
+        "{screen}"
+    );
 }

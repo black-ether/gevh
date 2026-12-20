@@ -155,6 +155,7 @@ pub(crate) enum SummaryField {
     ResponseStatusExceptional,
 }
 
+#[derive(Clone)]
 pub(crate) struct SummaryPart {
     pub field: SummaryField,
     pub text: String,
@@ -170,11 +171,13 @@ pub(crate) enum ExecutionField {
     ResultStatus,
 }
 
+#[derive(Clone)]
 pub(crate) struct ExecutionPart {
     pub field: ExecutionField,
     pub text: String,
 }
 
+#[derive(Clone)]
 pub(crate) enum BlockKind {
     Section(String),
     Summary(Vec<SummaryPart>),
@@ -201,6 +204,7 @@ pub(crate) enum BlockKind {
     Diff(String),
 }
 
+#[derive(Clone)]
 pub(crate) struct Block {
     pub kind: BlockKind,
     pub reveal: Option<RevealSpec>,
@@ -213,13 +217,64 @@ pub(crate) struct Block {
     progress_record: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DocumentAnchor {
+    pub key: String,
+    pub block: usize,
+}
+
+#[derive(Clone)]
 pub(crate) struct Document {
     pub blocks: Vec<Block>,
+    pub anchors: Vec<DocumentAnchor>,
 }
 
 impl Document {
     fn new() -> Self {
-        Self { blocks: Vec::new() }
+        Self {
+            blocks: Vec::new(),
+            anchors: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_anchor(&mut self, key: impl Into<String>) {
+        self.anchors.push(DocumentAnchor {
+            key: key.into(),
+            block: self.blocks.len(),
+        });
+    }
+
+    pub(crate) fn push_metadata_section(
+        &mut self,
+        title: &str,
+        key: String,
+        collapsed: bool,
+        lines: &[String],
+    ) {
+        self.blocks.push(Block {
+            kind: BlockKind::Section(title.to_owned()),
+            reveal: None,
+            gate: None,
+            collapsed,
+            section_key: key,
+            section_kind: Some(SectionKind::Metadata),
+            section_depth: 1,
+            exec_tag: None,
+            progress_record: None,
+        });
+        if !collapsed {
+            for line in lines {
+                self.push(BlockKind::Text(line.clone()), None);
+            }
+        }
+    }
+
+    pub(crate) fn namespace_section_keys(&mut self, prefix: &str) {
+        for block in &mut self.blocks {
+            if !block.section_key.is_empty() {
+                block.section_key = format!("{prefix}\x1e{}", block.section_key);
+            }
+        }
     }
 
     fn push(&mut self, kind: BlockKind, reveal: Option<RevealSpec>) {
@@ -370,7 +425,18 @@ impl Document {
         }
     }
 
+    pub(crate) fn append_document(&mut self, document: Document) {
+        self.append(document);
+    }
+
     fn append(&mut self, document: Document) {
+        let offset = self.blocks.len();
+        for anchor in document.anchors {
+            self.anchors.push(DocumentAnchor {
+                key: anchor.key,
+                block: offset + anchor.block,
+            });
+        }
         for block in document.blocks {
             self.blocks.push(Block {
                 kind: block.kind,
@@ -386,7 +452,21 @@ impl Document {
         }
     }
 
+    fn append_nested(&mut self, mut document: Document, depth_offset: u8) {
+        for block in &mut document.blocks {
+            block.section_depth = block.section_depth.saturating_add(depth_offset);
+        }
+        self.append(document);
+    }
+
     fn append_flat(&mut self, document: Document) {
+        let offset = self.blocks.len();
+        for anchor in document.anchors {
+            self.anchors.push(DocumentAnchor {
+                key: anchor.key,
+                block: offset + anchor.block,
+            });
+        }
         for block in document.blocks {
             match block.kind {
                 BlockKind::Section(title) => {
@@ -442,8 +522,10 @@ impl Document {
         expansion: &BTreeMap<String, bool>,
     ) {
         let old = std::mem::take(&mut self.blocks);
+        let anchors = std::mem::take(&mut self.anchors);
+        let anchor_starts: BTreeSet<usize> = anchors.iter().map(|anchor| anchor.block).collect();
         let mut filtered = Vec::with_capacity(old.len());
-        for mut block in old {
+        for (old_index, mut block) in old.into_iter().enumerate() {
             match &mut block.kind {
                 BlockKind::Summary(parts) => {
                     parts.retain(|part| match part.field {
@@ -471,20 +553,30 @@ impl Document {
             {
                 continue;
             }
-            filtered.push(block);
+            filtered.push((old_index, block));
         }
 
+        let old_len = filtered
+            .iter()
+            .map(|(index, _)| *index)
+            .max()
+            .map_or(0, |max| max + 1);
+        let max_old = old_len;
         let mut result = Vec::with_capacity(filtered.len());
+        let mut index_map = vec![usize::MAX; max_old + 1];
         let mut skip_depth: Option<u8> = None;
-        for mut block in filtered {
+        for (old_index, mut block) in filtered {
             let is_section = matches!(block.kind, BlockKind::Section(_));
             if let Some(depth) = skip_depth {
-                if !is_section || block.section_depth > depth {
+                if anchor_starts.contains(&old_index) {
+                    skip_depth = None;
+                } else if !is_section || block.section_depth > depth {
                     continue;
+                } else {
+                    skip_depth = None;
                 }
-                skip_depth = None;
             }
-            if is_section {
+            let keep = if is_section {
                 let explicit = block
                     .section_kind
                     .and_then(|kind| settings.explicit_state_including_parent(kind));
@@ -506,23 +598,45 @@ impl Document {
                 match state {
                     SectionState::Hide => {
                         skip_depth = Some(block.section_depth);
-                        continue;
+                        false
                     }
                     SectionState::Fold => {
                         block.collapsed = true;
                         skip_depth = Some(block.section_depth);
-                        result.push(block);
+                        true
                     }
                     SectionState::Open => {
                         block.collapsed = false;
-                        result.push(block);
+                        true
                     }
                 }
             } else {
+                true
+            };
+            if keep {
+                if old_index < index_map.len() {
+                    index_map[old_index] = result.len();
+                }
                 result.push(block);
             }
         }
         self.blocks = result;
+        let final_len = self.blocks.len();
+        self.anchors = anchors
+            .into_iter()
+            .map(|mut anchor| {
+                let mut mapped = final_len;
+                let scan_from = anchor.block.min(max_old);
+                for old_index in scan_from..max_old {
+                    if index_map[old_index] != usize::MAX {
+                        mapped = index_map[old_index];
+                        break;
+                    }
+                }
+                anchor.block = mapped;
+                anchor
+            })
+            .collect();
     }
 }
 
@@ -2982,8 +3096,12 @@ fn render_command_compact(
     });
     merge_gate(&mut gate, status_line, 0);
     if !rendered_output && !command.is_parsed_only() {
-        document.metrics(
-            "Outcome · unresolved · result unavailable in this snapshot".into(),
+        document.exec_outcome(
+            vec![ExecutionPart {
+                field: ExecutionField::Status,
+                text: "unresolved · result unavailable in this snapshot".into(),
+            }],
+            None,
             None,
         );
         document.result_status();
@@ -3074,6 +3192,7 @@ fn render_poll_compact(
     } else {
         document.metrics(status, text_reveal);
     }
+    document.tag_last(ExecutionField::Status);
     gate
 }
 
@@ -3268,11 +3387,20 @@ fn render_execution(
                     units: output_units(text),
                 });
                 merge_gate(&mut execution_gate, line, output_units(text));
-                let mut parts = vec![format!("Wrapper · {}", compact_status_name(status))];
+                document.gated_metrics(
+                    format!("Wrapper · {}", compact_status_name(status)),
+                    wrapper_gate,
+                    line,
+                );
+                document.tag_last(ExecutionField::Status);
                 if let Some(duration) = wrapper.duration() {
-                    parts.push(elapsed(duration));
+                    document.gated_metrics(
+                        format!("Wrapper duration · {}", elapsed(duration)),
+                        wrapper_gate,
+                        line,
+                    );
+                    document.tag_last(ExecutionField::Duration);
                 }
-                document.gated_metrics(parts.join(" · "), wrapper_gate, line);
             }
         }
     }
@@ -3464,6 +3592,7 @@ fn render_execution_titled(
         merge_gate(&mut execution_gate, line, output_units(text));
         let status_label = wrapper.status().map_or("Unknown", status_name);
         document.gated_metrics(format!("Wrapper · {status_label}"), wrapper_gate, line);
+        document.tag_last(ExecutionField::Status);
         if let Some(duration) = wrapper.duration() {
             document.gated_metrics(
                 format!(
@@ -3474,6 +3603,7 @@ fn render_execution_titled(
                 wrapper_gate,
                 line,
             );
+            document.tag_last(ExecutionField::Duration);
         }
     }
     let operations: Vec<_> = execution.operations().collect();
@@ -3493,6 +3623,7 @@ fn render_execution_titled(
         execution_gate,
         None,
     );
+    document.tag_last(ExecutionField::Status);
     // Original invocation and wrapper text stay collapsed by default.
     document.push_subsection(
         "Original invocation · raw",
@@ -3806,7 +3937,7 @@ fn render_shell_compact(
         }
     }
     if let Some(exit) = shell.exit_code {
-        document.metrics(format!("Exit {exit}"), None);
+        document.exec_metric(ExecutionField::ExitCode, format!("Exit {exit}"), None);
     }
 }
 
@@ -4078,88 +4209,92 @@ fn render_supplementary_activity(
     session: &Session,
     category: &str,
     activity: &ActivityResource<'_>,
-    flat: bool,
 ) {
+    let view = activity.semantic();
+    let label = presentation_label(session, &view);
     if let Some(execution) = session.access().execution(activity.id()) {
-        let label = activity.semantic().label.to_owned();
         render_execution_titled(
             document,
             session,
             &execution,
-            format!("Supplementary · {category} · Execution · {label}"),
+            format!("{category} · Execution · {label}"),
         );
     } else {
-        let view = activity.semantic();
-        let body = content(session, &view);
-        if flat {
-            document.append_flat(body);
-        } else {
-            document.append(body);
-        }
-    }
-}
-
-/// Explicit supplementary collection for evidence with no round ownership.
-pub(crate) fn supplementary(session: &Session) -> Document {
-    let mut document = Document::new();
-    let rows = supplementary_activities(session);
-    if rows.is_empty() {
-        document.text("No supplementary activities", None);
-    } else {
+        let line = activity
+            .details()
+            .iter()
+            .map(|occurrence| occurrence.line)
+            .min()
+            .or_else(|| activity.records().first().map(|record| record.line))
+            .unwrap_or(0);
+        let evidence = activity
+            .details()
+            .iter()
+            .map(|occurrence| occurrence.evidence)
+            .next()
+            .unwrap_or(Evidence::Unavailable);
+        document.push_section_kind(&format!("{category} · {label}"), None, 1, false, None);
         document.metrics(
             format!(
-                "Supplementary evidence · {} activities outside rounds",
-                rows.len()
+                "Activity {} · line {line} · Evidence {:?}",
+                activity.id(),
+                evidence
             ),
             None,
         );
+        document.append(content(session, &view));
+    }
+}
+
+/// Neutral session-level document shown at the start of continuous Detail and
+/// when no round is selected. Supplementary evidence stays available through a
+/// configurable folded section; ownership and the supplementary collection are
+/// unchanged.
+pub(crate) fn session_overview(session: &Session) -> Document {
+    let info = session.access().info();
+    let mut document = Document::new();
+    fn counted(count: usize, singular: &str, plural: &str) -> String {
+        format!("{count} {}", if count == 1 { singular } else { plural })
+    }
+    let overview = if info.round_count == 0 {
+        format!(
+            "Session · {}",
+            counted(info.activity_count, "activity", "activities")
+        )
+    } else {
+        format!(
+            "Session · {} · {}",
+            counted(info.round_count, "round", "rounds"),
+            counted(info.turn_count, "turn", "turns")
+        )
+    };
+    document.metrics(overview, None);
+    document.push_section_kind(
+        "Supplementary activities",
+        Some(SectionKind::Supplementary),
+        1,
+        true,
+        None,
+    );
+    let rows = supplementary_activities(session);
+    if rows.is_empty() {
+        document.metrics("No supplementary activities".into(), None);
+    } else {
+        document.metrics(format!("{} activities", rows.len()), None);
         for (category, activity) in rows {
-            let view = activity.semantic();
-            let label = presentation_label(session, &view);
-            let line = activity
-                .details()
-                .iter()
-                .map(|occurrence| occurrence.line)
-                .min()
-                .or_else(|| activity.records().first().map(|record| record.line))
-                .unwrap_or(0);
-            let evidence = activity
-                .details()
-                .iter()
-                .map(|occurrence| occurrence.evidence)
-                .next()
-                .unwrap_or(Evidence::Unavailable);
-            if session.access().execution(activity.id()).is_none() {
-                document.push_section_kind(
-                    &format!("Supplementary · {category} · {} · {label}", activity.id()),
-                    None,
-                    1,
-                    false,
-                    None,
-                );
-                let duration = activity
-                    .duration()
-                    .map(|(duration, source)| {
-                        format!("{} · {}", elapsed(duration), duration_label(source))
-                    })
-                    .unwrap_or_else(|| "Unavailable".into());
-                document.metrics(
-                    format!(
-                        "Activity {} · {:?} · status {:?} · Duration · {duration} · line {line} · Evidence {:?}",
-                        activity.id(),
-                        activity.kind(),
-                        activity.status(),
-                        evidence
-                    ),
-                    None,
-                );
-            }
-            render_supplementary_activity(&mut document, session, category, &activity, false);
+            let mut entry = Document::new();
+            render_supplementary_activity(&mut entry, session, category, &activity);
+            document.append_nested(entry, 1);
         }
     }
-    document.number_progress(session);
     document.assign_section_keys();
     document
+}
+
+/// Session-level document, retaining the historical `supplementary` name for
+/// callers that serialize the overview and its supplementary section.
+pub(crate) fn supplementary(session: &Session) -> Document {
+    session_overview(session)
 }
 
 fn push_round_header(document: &mut Document, round: &RoundResource<'_>) {

@@ -28,6 +28,7 @@ pub(crate) enum SectionKind {
     NativeExpression,
     UnsupportedArguments,
     PreviousContext,
+    Supplementary,
     Metadata,
     Command,
     RecoveredCommand,
@@ -41,7 +42,7 @@ pub(crate) enum SectionKind {
 }
 
 impl SectionKind {
-    pub(crate) const ALL: [Self; 30] = [
+    pub(crate) const ALL: [Self; 31] = [
         Self::UserInput,
         Self::Steering,
         Self::HarnessInput,
@@ -62,6 +63,7 @@ impl SectionKind {
         Self::NativeExpression,
         Self::UnsupportedArguments,
         Self::PreviousContext,
+        Self::Supplementary,
         Self::Metadata,
         Self::Command,
         Self::RecoveredCommand,
@@ -96,6 +98,7 @@ impl SectionKind {
             Self::NativeExpression => "Native expressions",
             Self::UnsupportedArguments => "Unsupported arguments",
             Self::PreviousContext => "Previous Context",
+            Self::Supplementary => "Supplementary activities",
             Self::Metadata => "Metadata",
             Self::Command => "Command",
             Self::RecoveredCommand => "Recovered command",
@@ -131,6 +134,7 @@ impl SectionKind {
             Self::NativeExpression => "native_expression",
             Self::UnsupportedArguments => "unsupported_arguments",
             Self::PreviousContext => "previous_context",
+            Self::Supplementary => "supplementary",
             Self::Metadata => "metadata",
             Self::Command => "command",
             Self::RecoveredCommand => "recovered_command",
@@ -209,6 +213,7 @@ impl SectionKind {
             | Self::ToolResult
             | Self::NativeExpression
             | Self::PreviousContext
+            | Self::Supplementary
             | Self::OriginalInvocation => SectionState::Fold,
             Self::Metadata => SectionState::Hide,
         }
@@ -272,6 +277,7 @@ pub(crate) enum DetailSettingAction {
     SummaryDuration,
     SummaryTokens,
     SummaryResponseStatus,
+    Flow,
     Section(SectionKind),
     ExecutionStatus,
     ExecutionExitCode,
@@ -287,11 +293,12 @@ pub(crate) enum DetailSettingAction {
 }
 
 impl DetailSettingAction {
-    pub(crate) const ALL: [Self; 43] = [
+    pub(crate) const ALL: [Self; 45] = [
         Self::SummaryIdentity,
         Self::SummaryDuration,
         Self::SummaryTokens,
         Self::SummaryResponseStatus,
+        Self::Flow,
         Self::Section(SectionKind::UserInput),
         Self::Section(SectionKind::Steering),
         Self::Section(SectionKind::HarnessInput),
@@ -305,6 +312,7 @@ impl DetailSettingAction {
         Self::Section(SectionKind::FinalAnswer),
         Self::Section(SectionKind::NativeExpression),
         Self::Section(SectionKind::PreviousContext),
+        Self::Section(SectionKind::Supplementary),
         Self::Section(SectionKind::Metadata),
         Self::ResetDefaults,
         Self::OriginalEvidence,
@@ -339,6 +347,7 @@ impl DetailSettingAction {
             Self::SummaryDuration => "Duration",
             Self::SummaryTokens => "Token usage",
             Self::SummaryResponseStatus => "Response status",
+            Self::Flow => "Flow mode",
             Self::Section(kind) => kind.label(),
             Self::ExecutionStatus => "Execution status",
             Self::ExecutionExitCode => "Exit code",
@@ -360,6 +369,7 @@ pub(crate) struct DetailSettings {
     pub summary_duration: bool,
     pub summary_tokens: bool,
     pub summary_response_status: bool,
+    pub flow: bool,
     pub execution_status: bool,
     pub execution_exit_code: bool,
     pub execution_duration: bool,
@@ -378,6 +388,7 @@ impl Default for DetailSettings {
             summary_duration: true,
             summary_tokens: true,
             summary_response_status: false,
+            flow: false,
             execution_status: true,
             execution_exit_code: true,
             execution_duration: true,
@@ -429,6 +440,7 @@ impl DetailSettings {
             DetailSettingAction::SummaryResponseStatus => {
                 self.summary_response_status = !self.summary_response_status
             }
+            DetailSettingAction::Flow => self.flow = !self.flow,
             DetailSettingAction::ExecutionStatus => self.execution_status = !self.execution_status,
             DetailSettingAction::ExecutionExitCode => {
                 self.execution_exit_code = !self.execution_exit_code
@@ -466,6 +478,7 @@ impl DetailSettings {
             DetailSettingAction::SummaryDuration => on_off(self.summary_duration),
             DetailSettingAction::SummaryTokens => on_off(self.summary_tokens),
             DetailSettingAction::SummaryResponseStatus => on_off(self.summary_response_status),
+            DetailSettingAction::Flow => on_off(self.flow),
             DetailSettingAction::Section(kind) => self.state(kind).label().to_owned(),
             DetailSettingAction::ExecutionStatus => on_off(self.execution_status),
             DetailSettingAction::ExecutionExitCode => on_off(self.execution_exit_code),
@@ -506,6 +519,7 @@ impl DetailSettings {
             "detail.response_status={}",
             self.summary_response_status
         );
+        let _ = writeln!(out, "detail.flow={}", self.flow);
         let _ = writeln!(out, "detail.execution_status={}", self.execution_status);
         let _ = writeln!(
             out,
@@ -550,6 +564,7 @@ impl DetailSettings {
             "detail.response_status" => {
                 self.summary_response_status = value.parse().unwrap_or(self.summary_response_status)
             }
+            "detail.flow" => self.flow = value.parse().unwrap_or(self.flow),
             "detail.execution_status" => {
                 self.execution_status = value.parse().unwrap_or(self.execution_status)
             }
@@ -604,9 +619,15 @@ mod tests {
         let mut settings = DetailSettings::default();
         assert_eq!(settings.state(SectionKind::Metadata), SectionState::Hide);
         assert!(!settings.summary_response_status);
+        assert!(!settings.flow);
+        assert_eq!(
+            settings.state(SectionKind::Supplementary),
+            SectionState::Fold
+        );
         assert!(settings.execution_native_process);
         assert!(settings.tool_result_status);
         settings.summary_identity = false;
+        settings.flow = true;
         settings.execution_status = false;
         settings.tool_result_status = false;
         settings.set_section(SectionKind::UserInput, SectionState::Hide);

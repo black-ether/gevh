@@ -2665,27 +2665,29 @@ fn draw_detail_settings_popup(
         for action in all[0..4].iter() {
             entries.push((Some(*action), action.label()));
         }
+        entries.push((None, "Presentation"));
+        entries.push((Some(all[4]), all[4].label()));
         entries.push((None, "Sections"));
-        for action in all[4..18].iter() {
+        for action in all[5..20].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries.push((None, "Actions"));
-        for action in all[18..21].iter() {
+        for action in all[20..23].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries
     };
     let right_entries: Vec<(Option<DetailSettingAction>, &'static str)> = {
         let mut entries = vec![(None, "Instructions")];
-        for action in all[21..26].iter() {
+        for action in all[23..28].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries.push((None, "Execution operations"));
-        for action in all[26..37].iter() {
+        for action in all[28..39].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries.push((None, "Command execution"));
-        for action in all[37..43].iter() {
+        for action in all[39..45].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries
@@ -3077,6 +3079,15 @@ fn draw_detail_tab(
         return;
     }
     let body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
+    if app.detail_flow_active(pane)
+        && !app
+            .detail_view(pane)
+            .is_some_and(|view| view.viewport.metadata)
+        && app.prepare_flow_draw(pane, body.width, body.height, &palette)
+    {
+        draw_flow_detail(f, app, pane, body, bg, &palette, hits);
+        return;
+    }
     let Some(index) = event_index else {
         if let Some(live) = detail_session
             .and_then(|session| app.ws.get(session))
@@ -3292,6 +3303,19 @@ fn draw_detail_tab(
             }
             fixed = yy.saturating_sub(body.y).min(body.height);
         }
+    } else if supplementary_target {
+        let buf = f.buffer_mut();
+        buf.set_stringn(
+            body.x,
+            body.y,
+            "Session",
+            body.width as usize,
+            Style::new()
+                .fg(Color::Rgb(235, 238, 246))
+                .add_modifier(Modifier::BOLD)
+                .bg(bg),
+        );
+        fixed = 1.min(body.height);
     } else {
         let buf = f.buffer_mut();
         let mut x = body.x;
@@ -3713,6 +3737,81 @@ fn draw_detail_tab(
         hits,
         (lines, &[]),
     );
+}
+
+fn draw_flow_detail(
+    f: &mut Frame,
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    mut out: Rect,
+    bg: Color,
+    palette: &Palette,
+    hits: &mut HitRects,
+) {
+    let Some(tab) = app.detail_tab_id(pane) else {
+        return;
+    };
+    let Some(detail) = app.win.details.get_mut(&tab) else {
+        return;
+    };
+    let crate::app::DetailView { viewport, flow, .. } = detail;
+    let Some(rendered) = flow.cache.rendered_data() else {
+        return;
+    };
+    let Some(layout) = flow.cache.layout_data() else {
+        return;
+    };
+    let show_bar = layout.width < out.width && out.width > 1;
+    if show_bar {
+        out.width -= 1;
+    }
+    let max_scroll = layout
+        .content_rows
+        .saturating_sub(usize::from(out.height))
+        .min(usize::from(u16::MAX));
+    let scroll = viewport.fit(out.height, max_scroll);
+    let max_scroll = max_scroll as u16;
+    if !rendered.sections.is_empty() && out.width > 0 && out.height > 0 {
+        let scroll_row = usize::from(scroll);
+        let visible_end = scroll_row + usize::from(out.height);
+        for section in &rendered.sections {
+            let Some(&start) = layout.starts.get(section.line) else {
+                continue;
+            };
+            let Some(&height) = layout.heights.get(section.line) else {
+                continue;
+            };
+            if height == 0 {
+                continue;
+            }
+            let end = start + height;
+            let visible_start = start.max(scroll_row);
+            let visible_end = end.min(visible_end);
+            if visible_start < visible_end {
+                let y = out.y + (visible_start - scroll_row) as u16;
+                let height = (visible_end - visible_start) as u16;
+                hits.detail_section_buttons.push((
+                    pane,
+                    Rect::new(out.x, y, out.width, height),
+                    section.key.clone(),
+                ));
+            }
+        }
+    }
+    if show_bar && max_scroll > 0 {
+        let track = Rect::new(out.right(), out.y, 1, out.height);
+        let thumb = draw_scrollbar(f, track, max_scroll, scroll, *palette, bg);
+        hits.detail_scrollbars.push(Scrollbar {
+            pane,
+            track,
+            thumb,
+            max_scroll,
+        });
+    }
+    let paragraph = Paragraph::new(rendered.lines.as_slice())
+        .wrap(Wrap { trim: false })
+        .style(Style::new().bg(bg));
+    f.render_widget(paragraph.scroll((scroll, 0)), out);
 }
 
 fn draw_detail_file_line(

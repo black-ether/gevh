@@ -1002,18 +1002,48 @@ pub(crate) fn supplementary_content_with_settings(
     settings: &DetailSettings,
     expansion: &BTreeMap<String, bool>,
 ) -> String {
-    let mut document = document::supplementary(session);
-    document.apply_detail_settings(settings, expansion);
+    session_content_with_settings(session, settings, expansion)
+}
+
+/// Markdown for the neutral session-level document and its supplementary
+/// section. Folded content stays in ordinary Copy; hidden settings still remove it.
+pub(crate) fn session_content_with_settings(
+    session: &Session,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
+    let mut document = document::session_overview(session);
+    let mut copy_expansion = expansion.clone();
+    if let Some(key) = document.blocks.iter().find_map(|block| {
+        (block.section_kind == Some(crate::detail_settings::SectionKind::Supplementary))
+            .then(|| block.section_key.clone())
+    }) {
+        copy_expansion.insert(key, true);
+    }
+    document.apply_detail_settings(settings, &copy_expansion);
     let mut out = String::new();
-    write_document(&mut out, &document, 2, false);
+    write_document(&mut out, &document, 2, true);
     out
 }
 
 pub(crate) fn supplementary_document(session: &Session) -> String {
     let mut out = String::new();
+    let access = SessionAccess::new(session);
+    let info = access.info();
+    heading(&mut out, 1, "Session");
+    push_line(&mut out, &format!("- Source: {}", inline_code(info.source)));
+    if let Some(id) = info.session_id {
+        push_line(&mut out, &format!("- Session ID: {}", inline_code(id)));
+    }
+    if let Some(id) = info.thread_id {
+        push_line(&mut out, &format!("- Thread ID: {}", inline_code(id)));
+    }
+    write_session_metadata(&mut out, info.metadata);
+    push_line(&mut out, &format!("- Activities: {}", info.activity_count));
+    push_line(&mut out, &format!("- Model rounds: {}", info.round_count));
+    out.push('\n');
     let document = document::supplementary(session);
     write_document(&mut out, &document, 2, true);
-    let access = SessionAccess::new(session);
     for (category, activity) in document::supplementary_activities(session) {
         let view = activity.semantic();
         push_line(

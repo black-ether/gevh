@@ -2289,6 +2289,8 @@ mod detail_settings_tests;
 #[cfg(test)]
 mod detail_tests;
 #[cfg(test)]
+mod flow_detail_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod lifecycle_tests;

@@ -1312,6 +1312,8 @@ pub(crate) struct SessionRecord {
     /// The mode-independent projection of the installed snapshot: the same
     /// activity ids, round groups, Context index and Live target for every view.
     projection: Projection,
+    /// Monotonic snapshot revision, advanced whenever the projection is rebuilt.
+    revision: u64,
 }
 
 impl SessionRecord {
@@ -1321,6 +1323,7 @@ impl SessionRecord {
             source,
             recording_key: None,
             projection: Projection::default(),
+            revision: 0,
         }
     }
 
@@ -1445,11 +1448,17 @@ impl SessionRecord {
         &self.projection
     }
 
+    /// Monotonic revision of the installed snapshot/projection.
+    pub(crate) fn snapshot_revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Rebuild the shared projection from the installed snapshot.
     ///
     /// Returns whether the Context rows' dot lengths changed, which is the only
     /// part of a rebuild that invalidates a view's geometry cache.
     pub(crate) fn reproject(&mut self) -> bool {
+        self.revision = self.revision.wrapping_add(1);
         let Some(snapshot) = self.snapshot() else {
             self.projection = Projection::default();
             return false;

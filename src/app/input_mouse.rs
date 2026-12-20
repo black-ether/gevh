@@ -1054,6 +1054,7 @@ impl App {
                             view.context_panned = false;
                         }
                         view.sel = selected;
+                        self.flow_resync_selection();
                     }
                     return;
                 }
