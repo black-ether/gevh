@@ -201,10 +201,9 @@ fn selection_scroll_follow_and_pin_are_independent() {
     frame(&mut app);
     click(&mut app, pin);
     assert!(frame(&mut app).to_string().contains("Round 04"));
-    let metadata = app.hits.metadata_buttons[0].1;
-    click(&mut app, metadata);
+    key(&mut app, KeyCode::Enter);
     assert!(frame(&mut app).to_string().contains("Content ID"));
-    click(&mut app, metadata);
+    key(&mut app, KeyCode::Enter);
     app.win.layout.set_focus(0);
     app.view_mut().sel = Some(app.context().rows[1].dot);
     let text = frame(&mut app).to_string();

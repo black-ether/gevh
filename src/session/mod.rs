@@ -24,9 +24,11 @@ pub use hierarchy::{
 pub use markdown::*;
 #[allow(unused_imports)]
 pub(crate) use markdown::{
-    action_activity, action_content_with_expansion, activity_content_with_expansion,
-    grouped_activity, grouped_content, grouped_content_with_expansion,
-    round_content_with_expansion, round_document_activity, supplementary_content_with_expansion,
+    action_activity, action_content_with_expansion, action_content_with_settings,
+    activity_content_with_expansion, activity_content_with_settings, grouped_activity,
+    grouped_content, grouped_content_with_expansion, grouped_content_with_settings,
+    round_content_with_expansion, round_content_with_settings, round_document_activity,
+    supplementary_content_with_expansion, supplementary_content_with_settings,
     supplementary_document,
 };
 pub use model::*;
@@ -91,6 +93,114 @@ fn observe(line: usize, row: &Value, p: &Value, event: &str) -> Observation {
         .collect(),
     }
 }
+/// Earliest and latest recorded observations in a session. Values come only
+/// from recorded timestamps; filesystem metadata is never consulted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedSpan {
+    pub start: time::OffsetDateTime,
+    /// Only present when at least two recorded timestamps exist.
+    pub end: Option<time::OffsetDateTime>,
+}
+
+pub(crate) fn parse_recorded_timestamp(raw: &str) -> Option<time::OffsetDateTime> {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
+    if let Ok(ms) = raw.parse::<i64>() {
+        return OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+            .ok()
+            .map(|time| time.to_offset(UtcOffset::UTC));
+    }
+    OffsetDateTime::parse(raw, &Rfc3339)
+        .ok()
+        .map(|time| time.to_offset(UtcOffset::UTC))
+}
+
+impl Session {
+    /// Recorded session span from all observed timestamps in the snapshot.
+    pub(crate) fn recorded_span(&self) -> Option<RecordedSpan> {
+        let mut times: std::collections::BTreeMap<usize, time::OffsetDateTime> =
+            std::collections::BTreeMap::new();
+        for observation in self
+            .records
+            .iter()
+            .chain(self.turns.values().flatten())
+            .chain(self.activities.iter().flat_map(|activity| {
+                activity
+                    .records
+                    .iter()
+                    .chain(activity.message_completion.iter().map(|o| &**o))
+            }))
+        {
+            if let Some(time) = observation
+                .observed_at
+                .as_deref()
+                .and_then(parse_recorded_timestamp)
+            {
+                times.insert(observation.line, time);
+            }
+        }
+        // Include recorded rows that do not become activities (for example
+        // token-count notices) while keeping one timestamp per record line.
+        for (&line, row) in &self.raw_records {
+            for key in ["timestamp", "ts"] {
+                let Some(value) = row.get(key) else {
+                    continue;
+                };
+                let time = match value {
+                    Value::String(raw) => parse_recorded_timestamp(raw),
+                    Value::Number(number) => number
+                        .as_i64()
+                        .and_then(|ms| parse_recorded_timestamp(&ms.to_string())),
+                    _ => None,
+                };
+                if let Some(time) = time {
+                    times.insert(line, time);
+                    break;
+                }
+            }
+        }
+        let mut iter = times.values();
+        let start = *iter.next()?;
+        let mut min = start;
+        let mut max = start;
+        let count = times.len();
+        for time in iter {
+            min = min.min(*time);
+            max = max.max(*time);
+        }
+        Some(RecordedSpan {
+            start: min,
+            end: (count >= 2).then_some(max),
+        })
+    }
+}
+
+/// Convert a recorded timestamp to the system local time consistently.
+pub(crate) fn recorded_local_time(t: time::OffsetDateTime) -> time::OffsetDateTime {
+    let offset = time::UtcOffset::local_offset_at(t).unwrap_or(time::UtcOffset::UTC);
+    t.to_offset(offset)
+}
+
+/// Recorded start formatted `YY/MM/DD/HH/MM` in local time.
+pub(crate) fn recorded_start_label(t: time::OffsetDateTime) -> String {
+    let local = recorded_local_time(t);
+    format!(
+        "{:02}/{:02}/{:02}/{:02}/{:02}",
+        local.year().rem_euclid(100),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute()
+    )
+}
+
+/// Recorded span in decimal minutes with one decimal place, when both
+/// endpoints were recorded.
+pub(crate) fn recorded_duration_label(span: RecordedSpan) -> Option<String> {
+    let end = span.end?;
+    let minutes = (end - span.start).as_seconds_f64() / 60.0;
+    Some(format!("{minutes:.1} min"))
+}
+
 /// A single append-only JSONL stream. Only finish treats EOF as permanent.
 pub struct Ingestor {
     session: Session,

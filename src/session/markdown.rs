@@ -12,6 +12,7 @@ use super::semantic::{self, Content, ResponseTiming, SemanticActivity};
 use super::{
     Evidence, Link, Occurrence, Session, SessionMetadata, SessionRepository, SessionTitle,
 };
+use crate::detail_settings::DetailSettings;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -824,6 +825,26 @@ fn write_document(out: &mut String, document: &Document, level: usize, include_c
         }
         match &block.kind {
             BlockKind::Section(_) => unreachable!(),
+            BlockKind::Summary(parts) => {
+                let text = parts
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !text.is_empty() {
+                    push_line(out, &format!("- {}", one_line(&text)));
+                }
+            }
+            BlockKind::ExecutionOutcome(parts) => {
+                let text = parts
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !text.is_empty() {
+                    push_line(out, &format!("- Outcome · {}", one_line(&text)));
+                }
+            }
             BlockKind::Metrics(text) => push_line(out, &format!("- {}", one_line(text))),
             BlockKind::Field { key, value, code } => {
                 if let Some(language) = code {
@@ -856,13 +877,23 @@ fn write_document(out: &mut String, document: &Document, level: usize, include_c
 
 /// Markdown for one activity's expanded semantic sections using the Detail
 /// view's disclosure state. Per-activity library serialization stays complete.
+#[allow(dead_code)]
 pub(crate) fn activity_content_with_expansion(
     session: &Session,
     view: &SemanticActivity<'_>,
     expansion: &BTreeMap<String, bool>,
 ) -> String {
+    activity_content_with_settings(session, view, &DetailSettings::default(), expansion)
+}
+
+pub(crate) fn activity_content_with_settings(
+    session: &Session,
+    view: &SemanticActivity<'_>,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
     let mut document = document::content(session, view);
-    document.apply_section_expansion(expansion);
+    document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);
     out
@@ -883,9 +914,18 @@ pub(crate) fn grouped_content_with_expansion(
     group: &InferenceGroup,
     expansion: &BTreeMap<String, bool>,
 ) -> Option<String> {
+    grouped_content_with_settings(session, group, &DetailSettings::default(), expansion)
+}
+
+pub(crate) fn grouped_content_with_settings(
+    session: &Session,
+    group: &InferenceGroup,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> Option<String> {
     session.resolve(&group.model)?;
     let mut document = document::inference(session, group);
-    document.apply_section_expansion(expansion);
+    document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);
     Some(out)
@@ -936,12 +976,21 @@ pub(crate) fn grouped_activity(session: &Session, group: &InferenceGroup) -> Opt
 
 /// Markdown for the explicit supplementary collection of evidence without
 /// round ownership.
+#[allow(dead_code)]
 pub(crate) fn supplementary_content_with_expansion(
     session: &Session,
     expansion: &BTreeMap<String, bool>,
 ) -> String {
+    supplementary_content_with_settings(session, &DetailSettings::default(), expansion)
+}
+
+pub(crate) fn supplementary_content_with_settings(
+    session: &Session,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
     let mut document = document::supplementary(session);
-    document.apply_section_expansion(expansion);
+    document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);
     out
@@ -1000,13 +1049,23 @@ fn activity_id_label(activity: ActivityResource<'_>, _view: &SemanticActivity<'_
 
 /// Markdown for the expanded Round Detail document using the caller's
 /// disclosure state. Collapsed raw evidence remains in metadata serialization.
+#[allow(dead_code)]
 pub(crate) fn round_content_with_expansion(
     session: &Session,
     round: RoundResource<'_>,
     expansion: &BTreeMap<String, bool>,
 ) -> String {
+    round_content_with_settings(session, round, &DetailSettings::default(), expansion)
+}
+
+pub(crate) fn round_content_with_settings(
+    session: &Session,
+    round: RoundResource<'_>,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
     let mut document = document::round(session, &round);
-    document.apply_section_expansion(expansion);
+    document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);
     out
@@ -1159,15 +1218,25 @@ pub(crate) fn round_document_activity(session: &Session, round: RoundResource<'_
 }
 
 /// Markdown for the expanded semantic sections of one correlated Action brick.
+#[allow(dead_code)]
 pub(crate) fn action_content_with_expansion(
     session: &Session,
     group: &ActionGroup,
     expansion: &BTreeMap<String, bool>,
 ) -> Option<String> {
+    action_content_with_settings(session, group, &DetailSettings::default(), expansion)
+}
+
+pub(crate) fn action_content_with_settings(
+    session: &Session,
+    group: &ActionGroup,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> Option<String> {
     session.resolve(&group.tool)?;
     session.resolve(&group.command)?;
     let mut document = document::action(session, group);
-    document.apply_section_expansion(expansion);
+    document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);
     Some(out)

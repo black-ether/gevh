@@ -25,6 +25,12 @@ fn count_rendered(document: &crate::session::document::Document, needle: &str) -
                 script.contains(needle).then_some(needle)
             }
             BlockKind::Diff(diff) => diff.contains(needle).then_some(needle),
+            BlockKind::Summary(parts) => parts
+                .iter()
+                .find_map(|part| part.text.contains(needle).then_some(needle)),
+            BlockKind::ExecutionOutcome(parts) => parts
+                .iter()
+                .find_map(|part| part.text.contains(needle).then_some(needle)),
         })
         .filter(|text| text.contains(needle))
         .count()
@@ -387,10 +393,13 @@ fn compact_round_presentation_collapses_long_results_and_keeps_evidence_accessib
     let empty = std::collections::BTreeMap::new();
     let default = crate::session::round_content_with_expansion(&session, round, &empty);
     assert!(
-        default.starts_with("- Turn 01 · Round 01 · Response recorded"),
+        default.starts_with("- #1 Turn 01 · Round 01 · "),
         "{default}"
     );
-    assert!(default.contains("- Tokens · 10 input · 4 cached input · 2 output · partial"));
+    assert!(
+        default.contains("\n- 10 input · 4 cached input · 2 output · partial"),
+        "{default}"
+    );
     assert!(default.contains("echo hello"), "{default}");
     assert!(
         default.contains("- Outcome · Exit 0 · Completed · ≈500 ms"),
@@ -709,11 +718,11 @@ fn unavailable_response_round_copy_keeps_identity_usage_and_unavailable_state() 
     let empty = std::collections::BTreeMap::new();
     let body = crate::session::round_content_with_expansion(&session, rounds[1], &empty);
     assert!(
-        body.starts_with("- Turn 01 · Round 02 · Response unavailable"),
+        body.starts_with("- #2 Turn 01 · Round 02 · Unavailable · Response unavailable"),
         "{body}"
     );
     assert!(
-        body.contains("Tokens · 9 input · 3 cached input · 1 output"),
+        body.contains("9 input · 3 cached input · 1 output · partial"),
         "{body}"
     );
     assert!(body.ends_with("- Response content unavailable\n"), "{body}");

@@ -7,6 +7,7 @@ mod appearance;
 mod bsp;
 mod context;
 mod data;
+mod detail_settings;
 mod execution;
 mod layout;
 mod metrics;

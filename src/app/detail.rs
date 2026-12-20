@@ -457,6 +457,33 @@ impl App {
         self.detail_scroll_drag = None;
     }
 
+    pub(crate) const METADATA_SECTION_KEY: &'static str = "Metadata\u{1f}1";
+
+    pub(crate) fn metadata_section_visible(&self) -> bool {
+        self.detail_settings.state(SectionKind::Metadata) != SectionState::Hide
+    }
+
+    /// Whether the Metadata section is currently expanded in this pane,
+    /// including an explicit original-evidence view or temporary disclosure.
+    pub(crate) fn metadata_section_expanded(&self, pane: crate::bsp::PaneId) -> bool {
+        let Some(view) = self.detail_view(pane) else {
+            return false;
+        };
+        if view.viewport.metadata {
+            return true;
+        }
+        if !self.metadata_section_visible() {
+            return false;
+        }
+        let state = self.detail_settings.state(SectionKind::Metadata);
+        let default_expanded = state == SectionState::Open;
+        view.viewport
+            .section_expansion()
+            .get(Self::METADATA_SECTION_KEY)
+            .copied()
+            .unwrap_or(default_expanded)
+    }
+
     /// The interactive disclosure sections of the grouped Detail currently shown
     /// in this pane, with their default collapsed state.
     fn detail_sections(&self, pane: crate::bsp::PaneId) -> Vec<(String, bool)> {
@@ -475,47 +502,58 @@ impl App {
         let Some(snapshot) = record.snapshot() else {
             return Vec::new();
         };
+        let mut sections = Vec::new();
         if matches!(target.id, DetailId::Supplementary) {
-            return crate::session::document::supplementary(snapshot)
-                .blocks
-                .iter()
-                .filter_map(|block| match &block.kind {
-                    crate::session::document::BlockKind::Section(_) => {
-                        Some((block.section_key.clone(), block.collapsed))
-                    }
-                    _ => None,
-                })
-                .collect();
-        }
-        let DetailId::Imported(id) = &target.id else {
-            return Vec::new();
-        };
-        if snapshot.resolve(id).is_none() {
-            return Vec::new();
-        }
-        let in_context = self.detail_mode().is_context();
-        let document = if !in_context && snapshot.access().round(id).is_some() {
-            crate::session::document::round(snapshot, &snapshot.access().round(id).unwrap())
-        } else if let Some(action) = record.projection().wall.action(id) {
-            crate::session::document::action(snapshot, action)
-        } else if let Some(group) = record.projection().group(id) {
-            crate::session::document::inference(snapshot, group)
-        } else {
-            let Some(view) = snapshot.semantic_activity(id) else {
+            let mut document = crate::session::document::supplementary(snapshot);
+            document.apply_detail_settings(&self.detail_settings, &BTreeMap::new());
+            sections.extend(
+                document
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        crate::session::document::BlockKind::Section(_) => {
+                            Some((block.section_key.clone(), block.collapsed))
+                        }
+                        _ => None,
+                    }),
+            );
+        } else if let DetailId::Imported(id) = &target.id {
+            if snapshot.resolve(id).is_none() {
                 return Vec::new();
+            }
+            let in_context = self.detail_mode().is_context();
+            let mut document = if !in_context && snapshot.access().round(id).is_some() {
+                crate::session::document::round(snapshot, &snapshot.access().round(id).unwrap())
+            } else if let Some(action) = record.projection().wall.action(id) {
+                crate::session::document::action(snapshot, action)
+            } else if let Some(group) = record.projection().group(id) {
+                crate::session::document::inference(snapshot, group)
+            } else {
+                let Some(view) = snapshot.semantic_activity(id) else {
+                    return Vec::new();
+                };
+                crate::session::document::content(snapshot, &view)
             };
-            crate::session::document::content(snapshot, &view)
-        };
-        document
-            .blocks
-            .iter()
-            .filter_map(|block| match &block.kind {
-                crate::session::document::BlockKind::Section(_) => {
-                    Some((block.section_key.clone(), block.collapsed))
-                }
-                _ => None,
-            })
-            .collect()
+            document.apply_detail_settings(&self.detail_settings, &BTreeMap::new());
+            sections.extend(
+                document
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        crate::session::document::BlockKind::Section(_) => {
+                            Some((block.section_key.clone(), block.collapsed))
+                        }
+                        _ => None,
+                    }),
+            );
+        }
+        if self.metadata_section_visible() {
+            sections.push((
+                Self::METADATA_SECTION_KEY.to_owned(),
+                self.detail_settings.state(SectionKind::Metadata) == SectionState::Fold,
+            ));
+        }
+        sections
     }
 
     pub(super) fn cycle_detail_section(&mut self, pane: crate::bsp::PaneId, backward: bool) {
@@ -663,6 +701,15 @@ impl App {
     /// rendered lines or scrolling. The pane's Metadata expansion state selects
     /// between its semantic body and the comprehensive serialization.
     pub(crate) fn detail_copy_markdown(&self, pane: crate::bsp::PaneId) -> Result<String, String> {
+        let include_metadata = self.metadata_section_expanded(pane);
+        self.detail_copy_markdown_selected(pane, include_metadata)
+    }
+
+    fn detail_copy_markdown_selected(
+        &self,
+        pane: crate::bsp::PaneId,
+        include_metadata: bool,
+    ) -> Result<String, String> {
         #[derive(Clone, Debug, PartialEq)]
         enum Resource {
             Activity {
@@ -684,9 +731,6 @@ impl App {
             },
         }
 
-        let include_metadata = self
-            .detail_view(pane)
-            .is_some_and(|view| view.viewport.metadata);
         let section_expansion = self
             .detail_view(pane)
             .map(|view| view.viewport.section_expansion().clone())
@@ -755,9 +799,10 @@ impl App {
                     Some(if include_metadata {
                         crate::session::round_document_activity(snapshot, round)
                     } else {
-                        crate::session::round_content_with_expansion(
+                        crate::session::round_content_with_settings(
                             snapshot,
                             round,
+                            &self.detail_settings,
                             &section_expansion,
                         )
                     })
@@ -768,9 +813,10 @@ impl App {
                     if include_metadata {
                         crate::session::action_activity(snapshot, action)
                     } else {
-                        crate::session::action_content_with_expansion(
+                        crate::session::action_content_with_settings(
                             snapshot,
                             action,
+                            &self.detail_settings,
                             &section_expansion,
                         )
                     }
@@ -781,9 +827,10 @@ impl App {
                     if include_metadata {
                         crate::session::grouped_activity(snapshot, group)
                     } else {
-                        crate::session::grouped_content_with_expansion(
+                        crate::session::grouped_content_with_settings(
                             snapshot,
                             group,
+                            &self.detail_settings,
                             &section_expansion,
                         )
                     }
@@ -793,9 +840,10 @@ impl App {
                     let view = snapshot
                         .semantic_activity(id)
                         .ok_or_else(|| "selected activity unavailable".to_owned())?;
-                    Some(crate::session::activity_content_with_expansion(
+                    Some(crate::session::activity_content_with_settings(
                         snapshot,
                         &view,
+                        &self.detail_settings,
                         &section_expansion,
                     ))
                 }
@@ -811,8 +859,9 @@ impl App {
                 if include_metadata {
                     crate::session::supplementary_document(snapshot)
                 } else {
-                    crate::session::supplementary_content_with_expansion(
+                    crate::session::supplementary_content_with_settings(
                         snapshot,
+                        &self.detail_settings,
                         &section_expansion,
                     )
                 }
@@ -942,6 +991,174 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Explicit route to the full Metadata Markdown even when ordinary
+    /// Metadata display is configured hidden.
+    pub(crate) fn copy_detail_metadata(&mut self, pane: crate::bsp::PaneId) -> bool {
+        self.markdown_copy = None;
+        match self.detail_copy_markdown_selected(pane, true) {
+            Ok(markdown) => {
+                self.markdown_copy = Some(markdown);
+                self.feedback = Some("Copied metadata".into());
+                true
+            }
+            Err(reason) => {
+                self.feedback = Some(format!("Copy unavailable · {reason}"));
+                false
+            }
+        }
+    }
+
+    /// Copy the absolute recording source path for the inspected session.
+    /// Resolution goes through the common session source interface only.
+    pub(crate) fn copy_session_recording_path(&mut self, session: SessionId) -> bool {
+        self.clipboard_copy = None;
+        let Some(path) = self
+            .ws
+            .get(session)
+            .and_then(|record| record.recording_path())
+        else {
+            self.feedback = Some("No recording path available".into());
+            return false;
+        };
+        let absolute = std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf());
+        let text = absolute.to_string_lossy().into_owned();
+        self.clipboard_copy = Some(text);
+        self.feedback = Some("Copied recording path".into());
+        true
+    }
+
+    pub(crate) fn toggle_detail_settings(&mut self, pane: crate::bsp::PaneId) {
+        self.win.layout.set_focus(pane);
+        if self
+            .detail_settings_menu
+            .as_ref()
+            .is_some_and(|menu| menu.pane == pane)
+        {
+            self.detail_settings_menu = None;
+        } else {
+            self.detail_settings_menu = Some(DetailSettingsMenu {
+                pane,
+                selected: 0,
+                scroll: 0,
+            });
+        }
+    }
+
+    pub(crate) fn activate_detail_setting(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        action: crate::detail_settings::DetailSettingAction,
+    ) {
+        use crate::detail_settings::DetailSettingAction::*;
+        match action {
+            ResetDefaults => self.detail_settings.reset(),
+            OriginalEvidence => {
+                self.toggle_metadata(pane);
+                self.detail_settings_menu = None;
+            }
+            CopyMetadata => {
+                self.copy_detail_metadata(pane);
+                self.detail_settings_menu = None;
+            }
+            SetSection(kind, state) => {
+                self.detail_settings.set_section(kind, state);
+            }
+            _ => {
+                self.detail_settings.activate(action);
+            }
+        }
+        self.detail_scroll_drag = None;
+    }
+
+    pub(crate) fn handle_detail_settings_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = self.detail_settings_menu.clone() else {
+            return false;
+        };
+        use crate::detail_settings::DetailSettingAction;
+        let count = DetailSettingAction::ALL.len();
+        let selected = menu.selected.min(count.saturating_sub(1));
+        match key.code {
+            KeyCode::Esc => {
+                self.detail_settings_menu = None;
+            }
+            KeyCode::Up => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = (selected + 1).min(count - 1);
+                }
+            }
+            KeyCode::Tab => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = (selected + 1).min(count - 1);
+                }
+            }
+            KeyCode::BackTab => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = selected.saturating_sub(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = selected.saturating_sub(5);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = (selected + 5).min(count - 1);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(menu) = self.detail_settings_menu.as_mut() {
+                    menu.selected = count - 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let action = DetailSettingAction::ALL[selected];
+                self.activate_detail_setting(menu.pane, action);
+            }
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                let action = DetailSettingAction::ALL[selected];
+                match action {
+                    DetailSettingAction::Section(kind) => {
+                        self.detail_settings.cycle_section(kind, forward);
+                    }
+                    _ => {
+                        self.detail_settings.activate(action);
+                    }
+                }
+            }
+            KeyCode::Char('h' | 'H') => {
+                if let DetailSettingAction::Section(kind) = DetailSettingAction::ALL[selected] {
+                    self.detail_settings.set_section(kind, SectionState::Hide);
+                }
+            }
+            KeyCode::Char('f' | 'F') => {
+                if let DetailSettingAction::Section(kind) = DetailSettingAction::ALL[selected] {
+                    self.detail_settings.set_section(kind, SectionState::Fold);
+                }
+            }
+            KeyCode::Char('o' | 'O') => {
+                if let DetailSettingAction::Section(kind) = DetailSettingAction::ALL[selected] {
+                    self.detail_settings.set_section(kind, SectionState::Open);
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     pub(super) fn toggle_live(&mut self, pane: crate::bsp::PaneId) {

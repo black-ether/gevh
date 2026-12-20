@@ -1,6 +1,7 @@
 //! Presentation of semantic activities. Raw records stay in expanded metadata.
 use crate::appearance::{Palette, Tone};
 use crate::data::{Answer, Kind as Brick, Status};
+use crate::detail_settings::DetailSettings;
 use crate::session::{
     document,
     semantic::{self, Content, Generic, Role, SemanticActivity},
@@ -206,6 +207,26 @@ impl Body<'_> {
     fn block(&mut self, kind: &document::BlockKind) {
         match kind {
             document::BlockKind::Section(title) => self.section(title, false, false, false),
+            document::BlockKind::Summary(parts) => {
+                let text = parts
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !text.is_empty() {
+                    self.metrics(text);
+                }
+            }
+            document::BlockKind::ExecutionOutcome(parts) => {
+                let text = parts
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !text.is_empty() {
+                    self.metrics(format!("Outcome · {text}"));
+                }
+            }
             document::BlockKind::Metrics(text) => self.metrics(text.clone()),
             document::BlockKind::Field { key, value, .. } => self.field(key, value),
             document::BlockKind::Text(text) => self.plain(text),
@@ -637,6 +658,26 @@ pub(crate) fn content_playback_detail_interactive(
     rate: u32,
     sections: (&BTreeMap<String, bool>, Option<&str>),
 ) -> GroupedDetail {
+    content_playback_detail_with_settings(
+        s,
+        view,
+        palette,
+        player,
+        rate,
+        &DetailSettings::default(),
+        sections,
+    )
+}
+
+pub(crate) fn content_playback_detail_with_settings(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    settings: &DetailSettings,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
         palette,
@@ -650,7 +691,7 @@ pub(crate) fn content_playback_detail_interactive(
         sections: Vec::new(),
     };
     let mut document = document::content(s, view);
-    document.apply_section_expansion(sections.0);
+    document.apply_detail_settings(settings, sections.0);
     body.document(document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -682,6 +723,7 @@ pub(crate) fn grouped_playback_detail(
     (detail.lines, detail.pending)
 }
 
+#[allow(dead_code)]
 pub(crate) fn grouped_playback_detail_interactive(
     s: &Session,
     view: &SemanticActivity<'_>,
@@ -689,6 +731,28 @@ pub(crate) fn grouped_playback_detail_interactive(
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
+    grouped_playback_detail_with_settings(
+        s,
+        view,
+        group,
+        palette,
+        player,
+        rate,
+        &DetailSettings::default(),
+        sections,
+    )
+}
+
+pub(crate) fn grouped_playback_detail_with_settings(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    group: &crate::session::InferenceGroup,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    settings: &DetailSettings,
     sections: (&BTreeMap<String, bool>, Option<&str>),
 ) -> GroupedDetail {
     let mut body = Body {
@@ -704,7 +768,7 @@ pub(crate) fn grouped_playback_detail_interactive(
         sections: Vec::new(),
     };
     let mut document = document::inference(s, group);
-    document.apply_section_expansion(sections.0);
+    document.apply_detail_settings(settings, sections.0);
     body.document(document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -714,6 +778,7 @@ pub(crate) fn grouped_playback_detail_interactive(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn action_playback_detail_interactive(
     s: &Session,
     view: &SemanticActivity<'_>,
@@ -721,6 +786,28 @@ pub(crate) fn action_playback_detail_interactive(
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
+    action_playback_detail_with_settings(
+        s,
+        view,
+        group,
+        palette,
+        player,
+        rate,
+        &DetailSettings::default(),
+        sections,
+    )
+}
+
+pub(crate) fn action_playback_detail_with_settings(
+    s: &Session,
+    view: &SemanticActivity<'_>,
+    group: &crate::session::ActionGroup,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    settings: &DetailSettings,
     sections: (&BTreeMap<String, bool>, Option<&str>),
 ) -> GroupedDetail {
     let mut body = Body {
@@ -736,7 +823,7 @@ pub(crate) fn action_playback_detail_interactive(
         sections: Vec::new(),
     };
     let mut document = document::action(s, group);
-    document.apply_section_expansion(sections.0);
+    document.apply_detail_settings(settings, sections.0);
     body.document(document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -746,12 +833,33 @@ pub(crate) fn action_playback_detail_interactive(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn round_playback_detail_interactive(
     s: &Session,
     round: crate::session::RoundResource<'_>,
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
+    round_playback_detail_with_settings(
+        s,
+        round,
+        palette,
+        player,
+        rate,
+        &DetailSettings::default(),
+        sections,
+    )
+}
+
+pub(crate) fn round_playback_detail_with_settings(
+    s: &Session,
+    round: crate::session::RoundResource<'_>,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    settings: &DetailSettings,
     sections: (&BTreeMap<String, bool>, Option<&str>),
 ) -> GroupedDetail {
     let model = round.model();
@@ -768,7 +876,7 @@ pub(crate) fn round_playback_detail_interactive(
         sections: Vec::new(),
     };
     let mut document = document::round(s, &round);
-    document.apply_section_expansion(sections.0);
+    document.apply_detail_settings(settings, sections.0);
     body.document(document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -927,11 +1035,30 @@ pub(crate) fn round_file(
     None
 }
 
+#[allow(dead_code)]
 pub(crate) fn supplementary_playback_detail_interactive(
     s: &Session,
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
+    sections: (&BTreeMap<String, bool>, Option<&str>),
+) -> GroupedDetail {
+    supplementary_playback_detail_with_settings(
+        s,
+        palette,
+        player,
+        rate,
+        &DetailSettings::default(),
+        sections,
+    )
+}
+
+pub(crate) fn supplementary_playback_detail_with_settings(
+    s: &Session,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    settings: &DetailSettings,
     sections: (&BTreeMap<String, bool>, Option<&str>),
 ) -> GroupedDetail {
     let mut body = Body {
@@ -947,7 +1074,7 @@ pub(crate) fn supplementary_playback_detail_interactive(
         sections: Vec::new(),
     };
     let mut document = document::supplementary(s);
-    document.apply_section_expansion(sections.0);
+    document.apply_detail_settings(settings, sections.0);
     body.document(document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {

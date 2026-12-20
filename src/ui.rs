@@ -132,6 +132,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.show_bottom_bar {
         draw_bottom_bar(frame, app, chunks[5], &mut hits);
     }
+    if app.detail_settings_menu.is_some() {
+        draw_detail_settings_popup(frame, app, &palette, &mut hits);
+    }
     if app.settings_open {
         draw_settings(frame, app, &mut hits);
         hits.file_links.clear();
@@ -2592,6 +2595,285 @@ fn draw_system(f: &mut Frame, app: &App, body: Rect, bg: Color, focused: bool) {
     }
 }
 
+fn draw_detail_settings_popup(
+    frame: &mut Frame,
+    app: &mut App,
+    palette: &Palette,
+    hits: &mut HitRects,
+) {
+    use crate::detail_settings::{DetailSettingAction, SectionKind, SectionState};
+    let Some(menu) = app.detail_settings_menu.clone() else {
+        return;
+    };
+    let screen = frame.area();
+    if screen.width < 20 || screen.height < 6 {
+        return;
+    }
+    let two_columns = screen.width >= 80;
+    let width = if two_columns {
+        screen.width.saturating_sub(2).min(84)
+    } else {
+        screen.width.saturating_sub(2).min(58)
+    };
+    let anchor = hits
+        .detail_settings_buttons
+        .iter()
+        .find(|(pane, _)| *pane == menu.pane)
+        .map(|(_, rect)| *rect);
+    let left_entries: Vec<(Option<DetailSettingAction>, &'static str)> = {
+        let mut entries = vec![(None, "Summary")];
+        for action in DetailSettingAction::ALL[0..4].iter() {
+            entries.push((Some(*action), action.label()));
+        }
+        entries.push((None, "Sections"));
+        for action in DetailSettingAction::ALL[4..15].iter() {
+            entries.push((Some(*action), action.label()));
+        }
+        entries
+    };
+    let right_entries: Vec<(Option<DetailSettingAction>, &'static str)> = {
+        let mut entries = vec![(None, "Command execution")];
+        for action in DetailSettingAction::ALL[15..20].iter() {
+            entries.push((Some(*action), action.label()));
+        }
+        entries.push((None, "Actions"));
+        for action in DetailSettingAction::ALL[20..23].iter() {
+            entries.push((Some(*action), action.label()));
+        }
+        entries
+    };
+
+    let height = if two_columns {
+        screen.height.saturating_sub(2).min(19)
+    } else {
+        screen.height.saturating_sub(2).min(18)
+    };
+    let x = anchor
+        .map(|button| button.x.saturating_sub(width.saturating_sub(4)))
+        .unwrap_or_else(|| screen.x + (screen.width - width) / 2)
+        .max(screen.x)
+        .min(screen.right().saturating_sub(width));
+    let y = anchor
+        .map(|button| button.y + 1)
+        .unwrap_or(screen.y + 1)
+        .min(screen.bottom().saturating_sub(height))
+        .max(screen.y);
+    let popup = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Block::bordered()
+            .title(" Detail settings ")
+            .style(Style::new().fg(Color::White).bg(palette.surface)),
+        popup,
+    );
+    hits.detail_settings_popup = Some(popup);
+    let inner = Rect::new(
+        popup.x + 1,
+        popup.y + 1,
+        popup.width.saturating_sub(2),
+        popup.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let selected = menu
+        .selected
+        .min(DetailSettingAction::ALL.len().saturating_sub(1));
+
+    let setting_row = |app: &App,
+                       action: Option<DetailSettingAction>,
+                       label: &str,
+                       col_width: usize|
+     -> (Line<'static>, Vec<(usize, usize, DetailSettingAction)>) {
+        match action {
+            None => (
+                Line::styled(
+                    format!(" {label}"),
+                    Style::new().fg(palette.accent).add_modifier(Modifier::BOLD),
+                ),
+                Vec::new(),
+            ),
+            Some(DetailSettingAction::Section(kind)) => {
+                let current = app.detail_settings.state(kind);
+                let mut states_text = String::new();
+                let mut option_offsets = Vec::new();
+                let prefix = format!("   {label}");
+                let options: Vec<(String, SectionState)> = SectionState::ALL
+                    .into_iter()
+                    .map(|state| {
+                        let text = if state == current {
+                            format!("[{}]", state.label())
+                        } else {
+                            state.label().to_owned()
+                        };
+                        (text, state)
+                    })
+                    .collect();
+                for (index, (text, state)) in options.iter().enumerate() {
+                    if index > 0 {
+                        states_text.push(' ');
+                    }
+                    option_offsets.push((
+                        UnicodeWidthStr::width(states_text.as_str()),
+                        UnicodeWidthStr::width(text.as_str()),
+                        state,
+                    ));
+                    states_text.push_str(text);
+                }
+                let pad = col_width
+                    .saturating_sub(
+                        UnicodeWidthStr::width(prefix.as_str())
+                            + UnicodeWidthStr::width(states_text.as_str()),
+                    )
+                    .max(1);
+                let base = UnicodeWidthStr::width(prefix.as_str()) + pad;
+                let text = trunc(
+                    &format!("{prefix}{}{states_text}", " ".repeat(pad)),
+                    col_width,
+                );
+                let options = option_offsets
+                    .into_iter()
+                    .filter_map(|(offset, length, state)| {
+                        (base + offset + length <= col_width).then_some((
+                            base + offset,
+                            length,
+                            DetailSettingAction::SetSection(kind, *state),
+                        ))
+                    })
+                    .collect();
+                (Line::from(text), options)
+            }
+            Some(action) => {
+                let value = app.detail_settings.action_value(action);
+                let text = if value.is_empty() {
+                    format!("   {label}")
+                } else {
+                    let prefix = format!("   {label}");
+                    let pad = col_width.saturating_sub(
+                        UnicodeWidthStr::width(prefix.as_str())
+                            + UnicodeWidthStr::width(value.as_str()),
+                    );
+                    format!("{prefix}{}{value}", " ".repeat(pad.max(1)))
+                };
+                (Line::from(trunc(&text, col_width)), Vec::new())
+            }
+        }
+    };
+    if two_columns {
+        let gap = 2u16;
+        let col_width = usize::from(inner.width.saturating_sub(gap) / 2);
+        let left_rect = Rect::new(inner.x, inner.y, col_width as u16, inner.height);
+        let right_rect = Rect::new(
+            inner.x + col_width as u16 + gap,
+            inner.y,
+            inner.width.saturating_sub(col_width as u16 + gap),
+            inner.height,
+        );
+        let mut left_lines = Vec::new();
+        for (row, (action, label)) in left_entries.iter().enumerate().take(inner.height as usize) {
+            let (line, options) = setting_row(app, *action, label, col_width);
+            for (offset, length, option_action) in options {
+                hits.detail_settings_rows.push((
+                    Rect::new(
+                        left_rect.x.saturating_add(offset as u16),
+                        left_rect.y + row as u16,
+                        length as u16,
+                        1,
+                    ),
+                    option_action,
+                ));
+            }
+            if let Some(action) = action {
+                let rect = Rect::new(left_rect.x, left_rect.y + row as u16, left_rect.width, 1);
+                hits.detail_settings_rows.push((rect, *action));
+                if *action == DetailSettingAction::ALL[selected] {
+                    left_lines.push(styled_selected_line(line, palette));
+                    continue;
+                }
+            }
+            left_lines.push(line);
+        }
+        frame.render_widget(Paragraph::new(left_lines), left_rect);
+        let right_width = usize::from(right_rect.width);
+        let mut right_lines = Vec::new();
+        for (row, (action, label)) in right_entries.iter().enumerate() {
+            if row >= inner.height as usize {
+                break;
+            }
+            let (line, options) = setting_row(app, *action, label, right_width);
+            for (offset, length, option_action) in options {
+                hits.detail_settings_rows.push((
+                    Rect::new(
+                        right_rect.x.saturating_add(offset as u16),
+                        right_rect.y + row as u16,
+                        length as u16,
+                        1,
+                    ),
+                    option_action,
+                ));
+            }
+            if let Some(action) = action {
+                let rect = Rect::new(right_rect.x, right_rect.y + row as u16, right_rect.width, 1);
+                hits.detail_settings_rows.push((rect, *action));
+                if *action == DetailSettingAction::ALL[selected] {
+                    right_lines.push(styled_selected_line(line, palette));
+                    continue;
+                }
+            }
+            right_lines.push(line);
+        }
+        if right_lines.len() < inner.height as usize {
+            let hint = " Enter/Space change · ←/→ state · Esc close";
+            right_lines.push(Line::styled(
+                trunc(hint, right_width),
+                Style::new().fg(palette.muted),
+            ));
+        }
+        frame.render_widget(Paragraph::new(right_lines), right_rect);
+    } else {
+        let mut entries: Vec<(Option<DetailSettingAction>, &'static str)> = Vec::new();
+        entries.extend(left_entries);
+        entries.extend(right_entries);
+        let selected_row = entries
+            .iter()
+            .position(|(action, _)| *action == Some(DetailSettingAction::ALL[selected]))
+            .unwrap_or(0);
+        let visible = inner.height as usize;
+        let first = selected_row.saturating_sub(visible.saturating_sub(1));
+        let col_width = usize::from(inner.width);
+        let mut lines = Vec::new();
+        for (row, (action, label)) in entries.iter().enumerate().skip(first).take(visible) {
+            let (line, options) = setting_row(app, *action, label, col_width);
+            for (offset, length, option_action) in options {
+                hits.detail_settings_rows.push((
+                    Rect::new(
+                        inner.x.saturating_add(offset as u16),
+                        inner.y + (row - first) as u16,
+                        length as u16,
+                        1,
+                    ),
+                    option_action,
+                ));
+            }
+            if let Some(action) = action {
+                let rect = Rect::new(inner.x, inner.y + (row - first) as u16, inner.width, 1);
+                hits.detail_settings_rows.push((rect, *action));
+                if *action == DetailSettingAction::ALL[selected] {
+                    lines.push(styled_selected_line(line, palette));
+                    continue;
+                }
+            }
+            lines.push(line);
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+    let _ = SectionKind::Metadata;
+}
+
+fn styled_selected_line(line: Line<'static>, palette: &Palette) -> Line<'static> {
+    line.style(Style::new().fg(palette.background).bg(palette.accent))
+}
+
 /// The `D` tab shows its bound event and scrollable context.
 fn draw_detail_tab(
     f: &mut Frame,
@@ -2617,7 +2899,7 @@ fn draw_detail_tab(
     let detail_live = app.detail_view(pane).is_some_and(|view| view.live);
     let palette = app.theme.palette();
     let placeholder_style = key_style(&palette).fg(Color::Rgb(151, 158, 176));
-    let pin_label = "";
+    let pin_label = "\u{f08d}";
     let pin_width = (pin_label.width() as u16).min(body.width);
     let button = Rect::new(body.right() - pin_width, body.y, pin_width, 1);
     let pin_style = if pinned {
@@ -2633,9 +2915,39 @@ fn draw_detail_tab(
         hits.detail_pin_buttons.push((pane, button));
     }
     let mut actions_end = button.x;
+    let settings_label = "\u{f1de}";
+    let settings_width = settings_label.width() as u16;
+    if settings_width > 0
+        && body.width > pin_width + settings_width
+        && button.x >= body.x + settings_width
+    {
+        let settings_button = Rect::new(
+            button.x.saturating_sub(settings_width),
+            body.y,
+            settings_width,
+            1,
+        );
+        let open = app
+            .detail_settings_menu
+            .as_ref()
+            .is_some_and(|menu| menu.pane == pane);
+        let style = if open {
+            key_style(&palette)
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            key_style(&palette)
+        };
+        hits.detail_settings_buttons.push((pane, settings_button));
+        f.render_widget(
+            Paragraph::new(Span::styled(settings_label, style)),
+            settings_button,
+        );
+        actions_end = settings_button.x;
+    }
     if has_snapshot && body.width >= pin_width + 5 {
         let width = if body.width >= 34 { 6 } else { 4 };
-        let live = Rect::new(button.x - width - 1, body.y, width, 1);
+        let live = Rect::new(actions_end.saturating_sub(width + 1), body.y, width, 1);
         let style = if detail_live {
             key_style(&palette).fg(palette.accent).bold().reversed()
         } else if has_playback || has_live {
@@ -2841,180 +3153,166 @@ fn draw_detail_tab(
             ev.file.clone(),
         )
     };
-    let buf = f.buffer_mut();
-    let mut x = body.x;
-    let y = body.y;
-
-    // Row 1: identity, status, direction, spend, elapsed.
-    let spend = tokens.map_or_else(String::new, |n| {
-        format!(
-            "tokens {}{}  ",
-            short_tokens(n),
-            if n > crate::data::EXPENSIVE_TOKENS {
-                " (!)"
-            } else {
-                ""
-            }
-        )
+    let is_round_target = imported.as_ref().is_some_and(|(s, _)| {
+        !in_context
+            && target_activity
+                .as_deref()
+                .and_then(|id| s.access().round(id))
+                .is_some()
     });
-    let state = if let Some(i) = input {
-        format!("{:?}  ", i.item.evidence)
-    } else if let Some((_, view)) = &imported {
-        use crate::session::semantic::Content;
-        let label = match (&view.content, st) {
-            (Content::Message(_), Status::Unknown) => "recorded",
-            (Content::Model(m), Status::Unknown) if m.response_recorded => "Response recorded",
-            (Content::Tool(t), Status::Unknown) if !t.results.is_empty() => "Result recorded",
-            _ => st_label(st),
-        };
-        format!("{label}  ")
+    let round_header_lines = if is_round_target {
+        imported
+            .as_ref()
+            .and_then(|(s, _)| {
+                target_activity
+                    .as_deref()
+                    .and_then(|id| s.access().round(id))
+                    .map(|round| {
+                        crate::session::document::round_summary_lines(&round, &app.detail_settings)
+                    })
+            })
+            .unwrap_or_default()
     } else {
-        format!("{} {}  ", st_label(st), demo_io)
+        Vec::new()
     };
-    let number = input.map_or_else(
-        || format!("#{id} "),
-        |i| format!("R{:02}·{} ", i.number, i.index + 1),
-    );
-    // In split panes, keep the complete timing together below the fixed rows.
+    let fixed: u16;
     let mut body_timing = None;
-    let mut timing = timing;
-    let title = if imported.is_some() {
-        let available = (body.width as usize).saturating_sub(number.width() + state.width() + 2);
-        if !timing.is_empty() && title.width() + timing.width() > available {
-            body_timing = Some(std::mem::take(&mut timing));
-        }
-        let room = if timing.is_empty() {
-            available + 2 // The two spaces after the status need no room at the right edge.
-        } else {
-            available.saturating_sub(timing.width())
-        };
-        shorten(&title, room.max(10))
-    } else {
-        title
-    };
-    let head = [
-        (number, Style::new().fg(status_color(st)).bold()),
-        (
-            format!("{title}  "),
-            Style::new().fg(Color::Rgb(235, 238, 246)),
-        ),
-        (state, Style::new().fg(status_color(st))),
-        (
-            spend,
-            if tokens.is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS) {
-                Style::new().fg(Color::Rgb(255, 232, 120)).bold()
-            } else {
-                Style::new().fg(Color::Rgb(205, 210, 220))
-            },
-        ),
-        (timing, Style::new().fg(palette.muted)),
-    ];
-    for (text, style) in head {
-        if x >= body.right() {
-            break;
-        }
-        let room = body.right().saturating_sub(x) as usize;
-        x = buf.set_stringn(x, y, &text, room, style.bg(bg)).0;
-    }
-
-    // Row 2: the file link, drawn by hand so it can carry an OSC 8 hyperlink after the frame.
-    let expanded = app
-        .detail_view(pane)
-        .is_some_and(|view| view.viewport.metadata);
-    if body.height >= 3 {
-        let y2 = y + 1;
-        let mut right = body.right();
-        if imported.is_some() || supplementary_target {
-            let key = app.shortcuts.hint(KeyCode::Enter, KeyModifiers::NONE);
-            let toggle = format!("{} Metadata [{}]", if expanded { "▾" } else { "▸" }, key);
-            let width = (toggle.width() as u16).min(body.width);
-            right -= width;
-            let rect = Rect::new(right, y2, width, 1);
-            hits.metadata_buttons.push((pane, rect));
-            buf.set_stringn(
-                right,
-                y2,
-                toggle,
-                width as usize,
-                Style::new().fg(palette.accent).bg(bg),
-            );
-            if file.is_none() && right - body.x >= 26 {
-                buf.set_string(
-                    body.x,
-                    y2,
-                    "j/k scroll · Home/End",
-                    Style::new().fg(palette.muted).bg(bg),
-                );
-            }
-        }
-        if (!imported.is_some() && !supplementary_target) || file.is_some() && right - body.x >= 16
+    if is_round_target {
         {
-            x = buf
-                .set_stringn(
-                    body.x,
-                    y2,
-                    "file ",
-                    body.width as usize,
-                    Style::new().fg(app.theme.palette().muted).bg(bg),
-                )
-                .0;
-            if let Some(path) = &file {
-                let room = right.saturating_sub(x + 2) as usize;
-                if room >= 8 {
-                    let full = path.display().to_string();
-                    let text = shorten(&full, room.min(56));
-                    if text != "…" {
-                        let text_w = UnicodeWidthStr::width(text.as_str()) as u16;
-                        buf.set_stringn(
-                            x + 1,
-                            y2,
-                            "↗",
-                            1,
-                            Style::new().fg(app.theme.palette().link).bg(bg),
-                        );
-                        buf.set_stringn(
-                            x + 2,
-                            y2,
-                            &text,
-                            room,
-                            Style::new()
-                                .fg(app.theme.palette().link)
-                                .bg(bg)
-                                .add_modifier(Modifier::UNDERLINED),
-                        );
-                        hits.file_links.push(crate::app::FileLink {
-                            rect: Rect::new(x + 2, y2, text_w, 1),
-                            url: file_url(&full),
-                            imported_pane: imported.as_ref().map(|_| pane),
-                            text,
-                        });
-                    }
-                } else {
-                    buf.set_stringn(
-                        x,
-                        y2,
-                        "…",
-                        1,
-                        Style::new().fg(app.theme.palette().link).bg(bg),
-                    );
+            let buf = f.buffer_mut();
+            let mut yy = body.y;
+            for (index, line) in round_header_lines.iter().enumerate() {
+                if yy >= body.bottom() {
+                    break;
                 }
+                let style = if index == 0 {
+                    Style::new()
+                        .fg(Color::Rgb(235, 238, 246))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(Color::Rgb(205, 210, 220))
+                };
+                buf.set_stringn(body.x, yy, line, body.width as usize, style.bg(bg));
+                yy += 1;
+            }
+            if file.is_some() && yy < body.bottom() {
+                draw_detail_file_line(
+                    f,
+                    app.theme.palette(),
+                    pane,
+                    body,
+                    yy,
+                    bg,
+                    file.as_ref(),
+                    imported.as_ref().map(|_| pane),
+                    hits,
+                );
+                yy += 1;
+            }
+            fixed = yy.saturating_sub(body.y).min(body.height);
+        }
+    } else {
+        let buf = f.buffer_mut();
+        let mut x = body.x;
+        let y = body.y;
+
+        // Row 1: identity, status, direction, spend, elapsed.
+        let spend = tokens.map_or_else(String::new, |n| {
+            format!(
+                "tokens {}{}  ",
+                short_tokens(n),
+                if n > crate::data::EXPENSIVE_TOKENS {
+                    " (!)"
+                } else {
+                    ""
+                }
+            )
+        });
+        let state = if let Some(i) = input {
+            format!("{:?}  ", i.item.evidence)
+        } else if let Some((_, view)) = &imported {
+            use crate::session::semantic::Content;
+            let label = match (&view.content, st) {
+                (Content::Message(_), Status::Unknown) => "recorded",
+                (Content::Model(m), Status::Unknown) if m.response_recorded => "Response recorded",
+                (Content::Tool(t), Status::Unknown) if !t.results.is_empty() => "Result recorded",
+                _ => st_label(st),
+            };
+            format!("{label}  ")
+        } else {
+            format!("{} {}  ", st_label(st), demo_io)
+        };
+        let number = input.map_or_else(
+            || format!("#{id} "),
+            |i| format!("R{:02}·{} ", i.number, i.index + 1),
+        );
+        // In split panes, keep the complete timing together below the fixed rows.
+        let mut timing = timing;
+        let title = if imported.is_some() {
+            let available =
+                (body.width as usize).saturating_sub(number.width() + state.width() + 2);
+            if !timing.is_empty() && title.width() + timing.width() > available {
+                body_timing = Some(std::mem::take(&mut timing));
+            }
+            let room = if timing.is_empty() {
+                available + 2 // The two spaces after the status need no room at the right edge.
             } else {
-                buf.set_stringn(
-                    x,
+                available.saturating_sub(timing.width())
+            };
+            shorten(&title, room.max(10))
+        } else {
+            title
+        };
+        let head = [
+            (number, Style::new().fg(status_color(st)).bold()),
+            (
+                format!("{title}  "),
+                Style::new().fg(Color::Rgb(235, 238, 246)),
+            ),
+            (state, Style::new().fg(status_color(st))),
+            (
+                spend,
+                if tokens.is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS) {
+                    Style::new().fg(Color::Rgb(255, 232, 120)).bold()
+                } else {
+                    Style::new().fg(Color::Rgb(205, 210, 220))
+                },
+            ),
+            (timing, Style::new().fg(palette.muted)),
+        ];
+        for (text, style) in head {
+            if x >= body.right() {
+                break;
+            }
+            let room = body.right().saturating_sub(x) as usize;
+            x = buf.set_stringn(x, y, &text, room, style.bg(bg)).0;
+        }
+
+        // The file link is drawn by hand so it can carry an OSC 8 hyperlink after the frame.
+        if body.height >= 3 {
+            let y2 = y + 1;
+            let palette = app.theme.palette();
+            if (!imported.is_some() && !supplementary_target) || file.is_some() {
+                draw_detail_file_line(
+                    f,
+                    palette,
+                    pane,
+                    body,
                     y2,
-                    "(none)",
-                    body.width.saturating_sub(x - body.x) as usize,
-                    Style::new().fg(app.theme.palette().muted).bg(bg),
+                    bg,
+                    file.as_ref(),
+                    imported.as_ref().map(|_| pane),
+                    hits,
                 );
             }
         }
+        fixed = if (imported.is_some() || supplementary_target) && body.height < 3 {
+            body.height.saturating_sub(1)
+        } else {
+            2
+        };
     }
-    // Keep identity and actions visible as long content scrolls.
-    let fixed = if (imported.is_some() || supplementary_target) && body.height < 3 {
-        body.height.saturating_sub(1)
-    } else {
-        2
-    };
+    // Keep summary, file link and actions visible as long content scrolls.
     let out = Rect::new(
         body.x,
         body.y + fixed,
@@ -3025,6 +3323,9 @@ fn draw_detail_tab(
         app.detail_view_mut(pane).viewport.fit(0, 0);
         return;
     }
+    let expanded = app
+        .detail_view(pane)
+        .is_some_and(|view| view.viewport.metadata);
     if supplementary_target {
         let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
             app.detail_view_mut(pane).viewport.fit(0, 0);
@@ -3040,22 +3341,33 @@ fn draw_detail_tab(
                 )
             })
             .unwrap_or_default();
-        let (lines, sections, pending) = if expanded {
+        let (mut lines, mut sections, pending) = if expanded {
             (
                 crate::execution::supplementary_metadata(s),
                 Vec::new(),
                 false,
             )
         } else {
-            let rendered = crate::execution::supplementary_playback_detail_interactive(
+            let rendered = crate::execution::supplementary_playback_detail_with_settings(
                 s,
                 &palette,
                 playback_for_detail,
                 app.win.reveal_rate,
+                &app.detail_settings,
                 (&section_expansion, focused_section.as_deref()),
             );
             (rendered.lines, rendered.sections, rendered.pending)
         };
+        if !expanded && app.metadata_section_visible() {
+            append_metadata_section(
+                &mut lines,
+                &mut sections,
+                app,
+                pane,
+                &palette,
+                crate::execution::supplementary_metadata(s),
+            );
+        }
         if pending {
             if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
                 app.playback_frame = Some(
@@ -3114,51 +3426,62 @@ fn draw_detail_tab(
             }
         } else {
             let (mut lines, unfinished) = if let Some(round) = round {
-                let rendered = crate::execution::round_playback_detail_interactive(
+                let mut rendered = crate::execution::round_playback_detail_with_settings(
                     s,
                     round,
                     &palette,
                     playback_for_detail,
                     app.win.reveal_rate,
+                    &app.detail_settings,
                     (&section_expansion, focused_section.as_deref()),
                 );
+                let drop = round_header_lines.len().min(rendered.lines.len());
+                if drop > 0 {
+                    rendered.lines.drain(0..drop);
+                    for section in &mut rendered.sections {
+                        section.line = section.line.saturating_sub(drop);
+                    }
+                }
                 detail_sections = rendered.sections;
                 (rendered.lines, rendered.pending)
             } else {
                 match (action, group) {
                     (Some(action), _) => {
-                        let rendered = crate::execution::action_playback_detail_interactive(
+                        let rendered = crate::execution::action_playback_detail_with_settings(
                             s,
                             &view,
                             action,
                             &palette,
                             playback_for_detail,
                             app.win.reveal_rate,
+                            &app.detail_settings,
                             (&section_expansion, focused_section.as_deref()),
                         );
                         detail_sections = rendered.sections;
                         (rendered.lines, rendered.pending)
                     }
                     (None, Some(group)) => {
-                        let rendered = crate::execution::grouped_playback_detail_interactive(
+                        let rendered = crate::execution::grouped_playback_detail_with_settings(
                             s,
                             &view,
                             group,
                             &palette,
                             playback_for_detail,
                             app.win.reveal_rate,
+                            &app.detail_settings,
                             (&section_expansion, focused_section.as_deref()),
                         );
                         detail_sections = rendered.sections;
                         (rendered.lines, rendered.pending)
                     }
                     (None, None) => {
-                        let rendered = crate::execution::content_playback_detail_interactive(
+                        let rendered = crate::execution::content_playback_detail_with_settings(
                             s,
                             &view,
                             &palette,
                             playback_for_detail,
                             app.win.reveal_rate,
+                            &app.detail_settings,
                             (&section_expansion, focused_section.as_deref()),
                         );
                         detail_sections = rendered.sections;
@@ -3207,34 +3530,62 @@ fn draw_detail_tab(
             }
             lines
         };
-        let wall_count = detail_record.map_or(0, |record| record.projection().wall_ids.len());
-        let progress = if let Some(live) = detail_record.and_then(|record| record.live()) {
-            vec![format!(
-                "Observed · {}/{} · {}s elapsed",
-                index + 1,
-                wall_count,
-                live.seconds
-            )]
-        } else {
-            crate::execution::session_progress(
-                playback_for_detail,
-                s.resolve(view.id).unwrap(),
-                index + 1,
-                wall_count,
-                out.width.saturating_sub(1),
-            )
-        };
-        lines.splice(
-            progress_row..progress_row,
-            progress
-                .into_iter()
-                .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
-        );
+        if in_context {
+            let wall_count = detail_record.map_or(0, |record| record.projection().wall_ids.len());
+            let progress = if let Some(live) = detail_record.and_then(|record| record.live()) {
+                vec![format!(
+                    "Observed · {}/{} · {}s elapsed",
+                    index + 1,
+                    wall_count,
+                    live.seconds
+                )]
+            } else {
+                crate::execution::session_progress(
+                    playback_for_detail,
+                    s.resolve(view.id).unwrap(),
+                    index + 1,
+                    wall_count,
+                    out.width.saturating_sub(1),
+                )
+            };
+            lines.splice(
+                progress_row..progress_row,
+                progress
+                    .into_iter()
+                    .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
+            );
+        }
         if let Some(doc_len) = detail_doc_len {
             let prefix = lines.len().saturating_sub(doc_len);
             for section in &mut detail_sections {
                 section.line += prefix;
             }
+        }
+        if !expanded && app.metadata_section_visible() {
+            let metadata_lines = if let Some(i) = input {
+                crate::execution::input_detail(s, i, &view, &palette, true, playback_for_detail)
+            } else {
+                let activity = s.resolve(view.id).unwrap();
+                if let Some(round) = round {
+                    crate::execution::round_metadata(s, round)
+                } else {
+                    match (action, group) {
+                        (Some(action), _) => crate::execution::action_metadata(s, activity, action),
+                        (None, Some(group)) => {
+                            crate::execution::grouped_metadata(s, activity, group)
+                        }
+                        (None, None) => crate::execution::metadata(s, activity),
+                    }
+                }
+            };
+            append_metadata_section(
+                &mut lines,
+                &mut detail_sections,
+                app,
+                pane,
+                &palette,
+                metadata_lines,
+            );
         }
         if pending {
             if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
@@ -3261,10 +3612,7 @@ fn draw_detail_tab(
             .expect("a resolved demo detail names a live event");
         let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
         lines.push(Line::from(Span::styled(
-            format!(
-                "Model context · {} lines · j/k scroll · Home/End",
-                ev.output.len()
-            ),
+            format!("Model context · {} lines", ev.output.len()),
             Style::new().fg(app.theme.palette().muted).bg(bg),
         )));
         for l in &ev.output {
@@ -3284,6 +3632,112 @@ fn draw_detail_tab(
         hits,
         (lines, &[]),
     );
+}
+
+fn draw_detail_file_line(
+    f: &mut Frame,
+    palette: Palette,
+    pane: crate::bsp::PaneId,
+    area: Rect,
+    y: u16,
+    bg: Color,
+    file: Option<&std::path::PathBuf>,
+    imported_pane: Option<crate::bsp::PaneId>,
+    hits: &mut HitRects,
+) {
+    let buf = f.buffer_mut();
+    let x = buf
+        .set_stringn(
+            area.x,
+            y,
+            "file ",
+            area.width as usize,
+            Style::new().fg(palette.muted).bg(bg),
+        )
+        .0;
+    if let Some(path) = file {
+        let room = area.right().saturating_sub(x + 2) as usize;
+        if room >= 8 {
+            let full = path.display().to_string();
+            let text = shorten(&full, room.min(56));
+            if text != "…" {
+                let text_w = UnicodeWidthStr::width(text.as_str()) as u16;
+                buf.set_stringn(x + 1, y, "↗", 1, Style::new().fg(palette.link).bg(bg));
+                buf.set_stringn(
+                    x + 2,
+                    y,
+                    &text,
+                    room,
+                    Style::new()
+                        .fg(palette.link)
+                        .bg(bg)
+                        .add_modifier(Modifier::UNDERLINED),
+                );
+                hits.file_links.push(crate::app::FileLink {
+                    rect: Rect::new(x + 2, y, text_w, 1),
+                    url: file_url(&full),
+                    imported_pane,
+                    text,
+                });
+            }
+        } else {
+            buf.set_stringn(x, y, "…", 1, Style::new().fg(palette.link).bg(bg));
+        }
+    } else {
+        buf.set_stringn(
+            x,
+            y,
+            "(none)",
+            area.width.saturating_sub(x.saturating_sub(area.x)) as usize,
+            Style::new().fg(palette.muted).bg(bg),
+        );
+    }
+    let _ = pane;
+}
+
+fn append_metadata_section(
+    lines: &mut Vec<Line<'static>>,
+    sections: &mut Vec<crate::execution::DetailSection>,
+    app: &App,
+    pane: crate::bsp::PaneId,
+    palette: &Palette,
+    mut metadata_lines: Vec<Line<'static>>,
+) {
+    use crate::detail_settings::{SectionKind, SectionState};
+    let state = app.detail_settings.state(SectionKind::Metadata);
+    let default_collapsed = state == SectionState::Fold;
+    let expanded = app
+        .detail_view(pane)
+        .and_then(|view| {
+            view.viewport
+                .section_expansion()
+                .get(App::METADATA_SECTION_KEY)
+                .copied()
+        })
+        .unwrap_or(state == SectionState::Open);
+    let _ = default_collapsed;
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    let header_line = lines.len();
+    lines.push(Line::styled(
+        format!("{} Metadata", if expanded { "▾" } else { "▸" }),
+        Style::new().fg(palette.accent).add_modifier(Modifier::BOLD),
+    ));
+    sections.push(crate::execution::DetailSection {
+        key: App::METADATA_SECTION_KEY.to_owned(),
+        line: header_line,
+        collapsed: !expanded,
+    });
+    if expanded {
+        if metadata_lines
+            .first()
+            .is_some_and(|line| line.to_string().trim() == "Metadata")
+        {
+            metadata_lines.remove(0);
+        }
+        lines.extend(metadata_lines);
+    }
 }
 
 fn draw_detail_text(
@@ -3642,50 +4096,23 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         f.render_widget(Paragraph::new(message), area);
         return;
     }
-    let focused_view = app.inspected_view();
     let focused_record = app.inspected_record();
-    let position = if let Some(record) = focused_record {
-        if let Some(live) = record.live() {
-            let harness = record.harness();
-            Some(format!(
-                "{harness} · {} · {} observed · {}s elapsed",
-                live.status,
-                record.projection().wall_ids.len(),
-                live.seconds
-            ))
-        } else {
-            record.snapshot().map(|_| match focused_view {
-                Some(id) => {
-                    let view = app.win.views.get(id);
-                    format!("{}/{}", view.sel.map_or(0, |i| i + 1), app.slots(view))
-                }
-                None => "0/0".to_owned(),
-            })
-        }
-    } else {
-        None
-    };
-    let available = area
-        .right()
-        .saturating_sub(x)
-        .saturating_sub(position.as_ref().map_or(0, |p| p.len() as u16));
+    let has_status = focused_record
+        .and_then(|record| record.snapshot())
+        .is_some();
+    let available = area.right().saturating_sub(x).saturating_sub(4);
     for (field, label, short, tiny) in [
         (BottomField::Provider, "Provider", "Prv", "P"),
         (BottomField::Model, "Model", "Mdl", "M"),
         (BottomField::Profile, "Profile", "Prf", "Pf"),
     ] {
-        let text = if let Some(status) = &position {
+        let text = if has_status {
             let text = match available {
                 44.. => format!("{label}: -- ▾"),
                 32.. => format!("{label} ▾"),
                 22.. => format!("{short} ▾"),
                 _ => format!("{tiny}▾"),
             };
-            if x.saturating_add(text.width() as u16)
-                >= area.right().saturating_sub(status.len() as u16)
-            {
-                break;
-            }
             text
         } else {
             let value = field.options()[app.bottom_values[field as usize]];
@@ -3709,84 +4136,12 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         hits.bottom_buttons.push((field, rect));
         x = rect.right() + 1;
     }
-    if let (Some(record), Some(position)) = (focused_record, position.clone()) {
-        if let Some(s) = record.snapshot() {
-            let adapter = s.source.split_once(':').map_or("session", |(name, _)| name);
-            let count = s.diagnostics.len();
-            let free = area.right().saturating_sub(x);
-            // A Codex recording carries no title metadata of its own; the
-            // conversation title comes from the Codex title index and stays
-            // distinct from recorded metadata in the session model.
-            let title = if s.metadata.title.is_available() {
-                s.metadata.title.clone()
-            } else {
-                app.ws.index_title(record)
-            };
-            let meta = match native_id_label(s) {
-                Some(id) => format!("{id} · {}", display_title(&title)),
-                None => display_title(&title).to_owned(),
-            };
-            // The status text reports the Session wall the focused pane is showing.
-            let mode = app
-                .focused_session_view()
-                .map_or(WallMode::Round, |id| app.win.views.get(id).mode)
-                .label();
-            if let Some(live) = record.live() {
-                let harness = record.harness();
-                let labels = [
-                    fit_status(&format!("{position} · "), &meta, "", free),
-                    fit_status(&format!("{harness} · {} · ", live.status), &meta, "", free),
-                    fit_status(&format!("{} · ", live.status), &meta, "", free),
-                ];
-                let label = labels.iter().flatten().next().cloned().unwrap_or_else(|| {
-                    if position.width() <= usize::from(free) {
-                        position.clone()
-                    } else {
-                        live.status.clone()
-                    }
-                });
-                f.render_widget(
-                    Paragraph::new(label.as_str())
-                        .right_aligned()
-                        .style(Style::new().fg(palette.accent)),
-                    Rect::new(x, area.y, free, 1),
-                );
-                return;
-            }
-            let labels = [
-                fit_status(
-                    &format!("{adapter} · "),
-                    &meta,
-                    &format!(" · {mode} · {position} · read only · {count} diagnostics"),
-                    free,
-                ),
-                fit_status(
-                    &format!("{adapter} · "),
-                    &meta,
-                    &format!(" · {position} · {count} diag"),
-                    free,
-                ),
-                fit_status(
-                    &format!("{adapter} · "),
-                    &meta,
-                    &format!(" {position}"),
-                    free,
-                ),
-                fit_status("", &meta, &format!(" · {position}"), free),
-            ];
-            let label = labels.iter().flatten().next().cloned().or_else(|| {
-                [format!("{adapter} {position}"), position]
-                    .into_iter()
-                    .find(|label| label.width() <= usize::from(free))
-            });
-            if let Some(label) = label {
-                f.render_widget(
-                    Paragraph::new(label.as_str())
-                        .right_aligned()
-                        .style(Style::new().fg(palette.muted)),
-                    Rect::new(x, area.y, free, 1),
-                );
-            }
+    if let (Some(record), Some(snapshot)) =
+        (focused_record, focused_record.and_then(|r| r.snapshot()))
+    {
+        let free = area.right().saturating_sub(x);
+        if free > 0 {
+            draw_session_bottom_status(f, app, record, snapshot, area, x, free, &palette, hits);
         }
     }
     if let Some((field, selected)) = app.bottom_menu {
@@ -3831,12 +4186,190 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     }
 }
 
+#[derive(Clone)]
+struct BottomStatusSegment {
+    text: String,
+    clickable: bool,
+    optional: Option<u8>,
+    title: bool,
+}
+
+fn draw_session_bottom_status(
+    f: &mut Frame,
+    app: &App,
+    record: &crate::app::SessionRecord,
+    snapshot: &crate::session::Session,
+    area: Rect,
+    x: u16,
+    free: u16,
+    palette: &Palette,
+    hits: &mut HitRects,
+) {
+    let adapter = snapshot
+        .source
+        .split_once(':')
+        .map_or("session", |(name, _)| name);
+    let title = if snapshot.metadata.title.is_available() {
+        snapshot.metadata.title.clone()
+    } else {
+        app.ws.index_title(record)
+    };
+    let title_text = display_title(&title);
+    let mode = app
+        .focused_session_view()
+        .map_or(WallMode::Round, |id| app.win.views.get(id).mode)
+        .label();
+    let id = snapshot.native_id().map(crate::session::short_session_id);
+    let clickable_id = id.is_some() && record.recording_path().is_some();
+    let span = snapshot.recorded_span();
+    let start_text = span.map(|span| crate::session::recorded_start_label(span.start));
+    let duration_text = span.and_then(crate::session::recorded_duration_label);
+
+    let mut segments = Vec::new();
+    let mut push = |text: String, clickable: bool, optional: Option<u8>, title: bool| {
+        if !text.is_empty() {
+            segments.push(BottomStatusSegment {
+                text,
+                clickable,
+                optional,
+                title,
+            });
+        }
+    };
+    if let Some(live) = record.live() {
+        push(
+            format!("{}{} · ", adapter, live.status),
+            false,
+            Some(3),
+            false,
+        );
+    } else {
+        push(format!("{adapter} · "), false, Some(6), false);
+    }
+    if let Some(id) = &id {
+        push(id.clone(), clickable_id, None, false);
+        push(" · ".to_owned(), false, None, false);
+        if clickable_id {
+            push("(copy path) · ".to_owned(), false, Some(5), false);
+        }
+    }
+    push(format!("{title_text} · "), false, None, true);
+    push(format!("{mode}"), false, None, false);
+    if let Some(start) = &start_text {
+        push(format!(" · {start}"), false, None, false);
+    }
+    if let Some(duration) = &duration_text {
+        push(format!(" · {duration}"), false, None, false);
+    }
+
+    let width_of = |segments: &[BottomStatusSegment]| -> usize {
+        segments
+            .iter()
+            .map(|segment| UnicodeWidthStr::width(segment.text.as_str()))
+            .sum()
+    };
+    let budget = usize::from(free);
+    // Drop optional decoration in priority order.
+    loop {
+        if width_of(&segments) <= budget {
+            break;
+        }
+        let removable = segments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, segment)| segment.optional.map(|priority| (priority, index)))
+            .max_by_key(|(priority, _)| *priority);
+        let Some((_, index)) = removable else {
+            break;
+        };
+        segments.remove(index);
+    }
+    // Keep identity, title and mode before secondary timing fields.
+    for predicate in [
+        (|segment: &BottomStatusSegment| segment.text.ends_with(" min"))
+            as fn(&BottomStatusSegment) -> bool,
+        |segment: &BottomStatusSegment| {
+            segment.text.starts_with(" · 2")
+                && segment.text.chars().filter(|c| *c == '/').count() == 4
+        },
+    ] {
+        if width_of(&segments) > budget {
+            if let Some(index) = segments.iter().position(predicate) {
+                segments.remove(index);
+            }
+        }
+    }
+    // Trim title to fit rather than hiding identity or mode first.
+    if width_of(&segments) > budget {
+        if let Some(index) = segments.iter().position(|segment| segment.title) {
+            let others: usize =
+                width_of(&segments) - UnicodeWidthStr::width(segments[index].text.as_str());
+            let room = budget.saturating_sub(others);
+            let suffix = " · ";
+            let suffix_w = UnicodeWidthStr::width(suffix);
+            if room <= suffix_w + 1 {
+                segments.remove(index);
+            } else {
+                let available = room - suffix_w;
+                let shown = trunc(title_text, available);
+                segments[index].text = format!("{shown}{suffix}");
+            }
+        }
+    }
+    // A narrow terminal may not have room for every status field.
+    while width_of(&segments) > budget {
+        let removable = segments
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, segment)| !segment.clickable && segment.text != " · ");
+        let Some((index, _)) = removable else {
+            break;
+        };
+        if Some(segments[index].text.as_str()) == id.as_deref() {
+            break;
+        }
+        segments.remove(index);
+    }
+    while segments.last().is_some_and(|segment| segment.text == " · ") {
+        segments.pop();
+    }
+    let total = width_of(&segments);
+    if total > budget {
+        return;
+    }
+    let mut cursor = area.right().saturating_sub(total as u16);
+    for segment in &segments {
+        let width = UnicodeWidthStr::width(segment.text.as_str()) as u16;
+        if cursor < x || cursor.saturating_add(width) > area.right() {
+            break;
+        }
+        let style = if segment.clickable {
+            Style::new()
+                .fg(palette.accent)
+                .bg(palette.background)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::new().fg(palette.muted).bg(palette.background)
+        };
+        if segment.clickable {
+            hits.session_path_buttons
+                .push((record.id(), Rect::new(cursor, area.y, width, 1)));
+        }
+        f.buffer_mut()
+            .set_stringn(cursor, area.y, &segment.text, width as usize, style);
+        cursor = cursor.saturating_add(width);
+    }
+    let _ = area.x;
+}
+
 fn display_title(title: &crate::session::SessionTitle) -> &str {
     title.text().unwrap_or("Untitled")
 }
 
 /// Fit a status label into `free` columns, truncating only its metadata
 /// segment. Returns `None` when the fixed parts leave no useful room.
+#[allow(dead_code)]
 fn fit_status(prefix: &str, meta: &str, suffix: &str, free: u16) -> Option<String> {
     let base = prefix.width() + suffix.width();
     let free = usize::from(free);
@@ -3855,6 +4388,7 @@ fn fit_status(prefix: &str, meta: &str, suffix: &str, free: u16) -> Option<Strin
     Some(format!("{prefix}{shown}{suffix}"))
 }
 
+#[allow(dead_code)]
 fn native_id_label(snapshot: &crate::session::Session) -> Option<String> {
     snapshot.native_id().map(crate::session::short_session_id)
 }
@@ -4222,24 +4756,20 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(84, 22)).unwrap();
         assert_eq!(app.view().slots, 4);
         for (i, title, body) in [
-            (
-                0,
-                "#1 Round 01 · Model inference  Response recorded",
-                "checking",
-            ),
+            (0, "#1 Round 01 · Unavailable", "checking"),
             (
                 1,
-                "#2 Round 02 · Model inference  Response recorded",
-                "Response unavailable",
+                "#2 Round 02 · Unavailable",
+                "Response content unavailable",
             ),
             (
                 2,
-                "#3 Round 03 · Model inference  failed",
+                "#3 Round 03 · Unavailable",
                 "Response content unavailable",
             ),
             (
                 3,
-                "#4 Round 04 · Model inference  done",
+                "#4 Round 04 · Unavailable",
                 "Response content unavailable",
             ),
         ] {
@@ -4247,6 +4777,8 @@ mod tests {
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             let screen = terminal.backend().to_string();
             assert!(screen.contains(title) && screen.contains(body), "{screen}");
+            assert!(!screen.contains("Model inference"), "{screen}");
+            assert!(!screen.contains("Response recorded"), "{screen}");
             if i == 0 {
                 assert!(screen.contains("▾ Progress"), "{screen}");
             }
@@ -4303,10 +4835,8 @@ mod tests {
             app.detail_view_mut(0).viewport.metadata = false;
             let model = draw(&mut app, 0);
             for token in [
-                "Round 01 ·",
-                "Response recorded",
-                "Duration · Unavailable",
-                "Tokens · 7 output · partial",
+                "#1 Round 01 · Unavailable",
+                "7 output · partial",
                 "User",
                 "Question",
                 "Final Answer",
@@ -4314,6 +4844,7 @@ mod tests {
             ] {
                 assert!(model.contains(token), "{model}");
             }
+            assert!(!model.contains("Response recorded"), "{model}");
             assert!(!model.contains("400 ms"));
             assert!(!model.contains("Observed ·"));
             assert!(!model.contains("Sampled through"));
@@ -4335,14 +4866,17 @@ mod tests {
             app.detail_view_mut(0).viewport.metadata = false;
             let only_usage = draw(&mut app, 1);
             for token in [
-                "Round 02 ·",
-                "Response unavailable",
-                "Duration · Unavailable",
-                "Tokens · Unavailable",
+                "#2 Round 02 · Unavailable",
+                "Unavailable",
                 "Response content unavailable",
             ] {
                 assert!(only_usage.contains(token), "{only_usage}");
             }
+            assert!(
+                only_usage.contains("Response unavailable")
+                    || (only_usage.contains("Response") && only_usage.contains("unavailable")),
+                "{only_usage}"
+            );
             assert!(!only_usage.contains('≈'));
             app.detail_view_mut(0).viewport.metadata = true;
             let meta = draw(&mut app, 1);
@@ -4487,9 +5021,11 @@ mod tests {
                 .join("\n")
         };
         let initial = render(&mut app);
-        for token in ["Round 01 · Model inference", "cat ui.rs", "▸ Metadata"] {
+        for token in ["#1 Round 01", "cat ui.rs"] {
             assert!(initial.contains(token), "{initial}");
         }
+        assert!(!initial.contains("Model inference"), "{initial}");
+        assert!(!initial.contains("Metadata"), "{initial}");
         for excluded in ["+changed", "Supplementary", "example output"] {
             assert!(!initial.contains(excluded), "{initial}");
         }
@@ -4524,12 +5060,14 @@ mod tests {
                 .map(|x| terminal.backend().buffer()[(x, 17)].symbol())
                 .collect();
             assert!(!row.contains("Ollama") && !row.contains("p1"));
+            assert!(!row.contains("diagnostics"), "{row}");
+            assert!(!row.contains("read only"), "{row}");
+            assert!(
+                !row.contains(&format!("1/{}", app.wall_ids().len())),
+                "{row}"
+            );
             if width >= 40 {
                 assert_eq!(app.hits.bottom_buttons.len(), 3);
-                assert!(
-                    row.contains(&format!("1/{}", app.wall_ids().len())),
-                    "{row}"
-                );
             }
             if width >= 60 {
                 for name in ["Provider", "Model", "Profile"] {
@@ -4537,7 +5075,12 @@ mod tests {
                 }
             }
             if width == 120 {
-                assert!(row.trim_end().ends_with("0 diagnostics"), "{row}");
+                let span = app.snapshot().unwrap().recorded_span().unwrap();
+                let start = crate::session::recorded_start_label(span.start);
+                let duration = crate::session::recorded_duration_label(span).unwrap();
+                assert!(row.contains(&start), "{row}");
+                assert!(row.contains(&duration), "{row}");
+                assert!(!app.hits.session_path_buttons.is_empty());
                 let screen = terminal.backend().to_string();
                 for name in ["Edit", "Clean", "Restore"] {
                     assert!(screen.contains(name))
@@ -4545,7 +5088,7 @@ mod tests {
                 assert!(!screen.contains("Follow · Execution"));
                 app.bottom_menu = Some((crate::app::BottomField::Provider, 0));
                 terminal.draw(|f| draw(f, &mut app)).unwrap();
-                assert!(terminal.backend().to_string().contains("Read only"));
+                assert!(terminal.backend().to_string().contains("OpenAI"));
                 for code in [KeyCode::Down, KeyCode::Enter] {
                     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 8)
                 }

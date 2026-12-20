@@ -113,7 +113,7 @@ fn imported_inference_slots_follow_and_pin_by_round() {
     assert_eq!(app.view().sel, Some(1));
     let text = body_text(&app, &terminal, detail);
     assert!(
-        text.contains("#2 Round 02") && text.contains("Model inference"),
+        text.contains("#2 Turn 01 · Round 02") && !text.contains("Model inference"),
         "{text}"
     );
     app.toggle_detail_pin(detail);
@@ -126,12 +126,12 @@ fn imported_inference_slots_follow_and_pin_by_round() {
         app.detail_id(detail),
         Some(app.current_target(DetailId::Imported(app.wall_ids()[1].clone())))
     );
-    assert!(body_text(&app, &terminal, detail).contains("#2 Round 02"));
+    assert!(body_text(&app, &terminal, detail).contains("#2 Turn 01 · Round 02"));
     app.toggle_detail_pin(detail);
     frame(&mut app, &mut terminal);
     let text = body_text(&app, &terminal, detail);
     assert!(
-        text.contains("#1 Round 01") && text.contains("Duration · 3 ms"),
+        text.contains("#1 Turn 01 · Round 01") && text.contains("3 ms"),
         "{text}"
     );
     mouse(

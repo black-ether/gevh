@@ -551,7 +551,7 @@ impl App {
         let context = self.default_view_id().map_or(Size::default(), |id| {
             self.win.views.get(id).state(WallMode::Context).size
         });
-        format!(
+        let mut output = format!(
             "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
             self.show_repository_bar, self.theme.label(), self.brick_weight.label(),
@@ -560,7 +560,9 @@ impl App {
             execution.label(), context.label(), colors.profile, colors.thresholds.0,
             self.monitor_gev, self.monitor_codex,
             self.record_terminal_input, self.record_terminal_output,
-        )
+        );
+        self.detail_settings.append_preferences(&mut output);
+        output
     }
 
     pub fn restore_appearance(&mut self, saved: &str) {
@@ -568,6 +570,9 @@ impl App {
 
         let colors = &mut self.session_colors;
         for (key, value) in saved.lines().filter_map(|line| line.split_once('=')) {
+            if self.detail_settings.restore_line(key, value) {
+                continue;
+            }
             let (choice, palette) = match key.trim() {
                 "color_profile" => {
                     colors.profile = match value.trim() {

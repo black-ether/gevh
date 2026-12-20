@@ -15,6 +15,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 
 use crate::data::{self, Event, Question, QuestionSource, Status};
+use crate::detail_settings::{DetailSettings, SectionKind, SectionState};
 use crate::layout::{Flow, Size};
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Repository;
@@ -26,7 +27,7 @@ pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
-use workspace::{
+pub(crate) use workspace::{
     DemoSession, RecordedSession, SessionRecord, SessionSource, StaticSession, Workspace,
 };
 
@@ -180,6 +181,14 @@ pub struct ExportPrompt {
     pub saved: Option<String>,
 }
 
+/// Open Detail settings popup, anchored to one Detail pane's gear control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailSettingsMenu {
+    pub pane: crate::bsp::PaneId,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
 /// Identifies a shell for the lifetime of this workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShellId(u64);
@@ -218,6 +227,10 @@ pub struct HitRects {
     pub(crate) detail_section_buttons: Vec<(crate::bsp::PaneId, Rect, String)>,
     pub metadata_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub detail_pin_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) detail_settings_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) detail_settings_rows: Vec<(Rect, crate::detail_settings::DetailSettingAction)>,
+    pub(crate) detail_settings_popup: Option<Rect>,
+    pub(crate) session_path_buttons: Vec<(SessionId, Rect)>,
     pub(crate) detail_copy_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) export_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
@@ -412,6 +425,10 @@ pub struct App {
     /// Emit OSC 8 hyperlinks after each frame so terminals that support them (Windows Terminal,
     /// kitty, iTerm2, WezTerm) make the link ctrl/cmd-clickable. Off with `--no-osc8`.
     pub osc8: bool,
+    /// Persistent Detail presentation settings shared across Detail views.
+    pub(crate) detail_settings: DetailSettings,
+    /// Open Detail settings popup, when any.
+    pub detail_settings_menu: Option<DetailSettingsMenu>,
 
     // ---- transient input, gesture, menu and frame coordination ----
     timeline_drag: Option<TimelineDrag>,
@@ -428,6 +445,7 @@ pub struct App {
     pub(crate) terminal_selection: Option<crate::selection::TerminalSelection>,
     copy_selection: bool,
     markdown_copy: Option<String>,
+    clipboard_copy: Option<String>,
     pub(crate) feedback: Option<String>,
     pub quit: bool,
     pub confirm_quit: bool,
@@ -840,6 +858,7 @@ impl App {
             terminal_selection: None,
             copy_selection: false,
             markdown_copy: None,
+            clipboard_copy: None,
             feedback: None,
             quit: false,
             confirm_quit: false,
@@ -849,6 +868,8 @@ impl App {
             layout_name: None,
             layout_presets: Vec::new(),
             settings_open: false,
+            detail_settings: DetailSettings::default(),
+            detail_settings_menu: None,
             tab_menu: None,
             tab_menu_tab: None,
             shell_menu: None,
@@ -2036,12 +2057,14 @@ impl App {
         self.markdown_copy.take()
     }
 
+    /// Plain text (for example a recording source path) queued for the next
+    /// clipboard write through the same transport as selection and Markdown.
+    pub fn take_clipboard_copy(&mut self) -> Option<String> {
+        self.clipboard_copy.take()
+    }
+
     pub(crate) fn bottom_options(&self, field: BottomField) -> &'static [&'static str] {
-        if self.pane_imported(self.win.layout.focus()) {
-            &["Read only"]
-        } else {
-            field.options()
-        }
+        field.options()
     }
 
     /// Move the selection in the view that is receiving the key. `pane` names the
@@ -2275,6 +2298,8 @@ mod codex_monitoring_tests;
 mod content_access_tests;
 #[cfg(test)]
 mod detached_tests;
+#[cfg(test)]
+mod detail_settings_tests;
 #[cfg(test)]
 mod detail_tests;
 #[cfg(test)]

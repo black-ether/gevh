@@ -138,6 +138,10 @@ impl App {
             return;
         }
 
+        if self.detail_settings_menu.is_some() && self.handle_detail_settings_key(key) {
+            return;
+        }
+
         use crate::shortcuts::Scope;
 
         if let Some(mut prompt) = self.custom_shell.take() {

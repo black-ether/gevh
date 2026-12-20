@@ -322,20 +322,15 @@ fn execution_detail_copy_respects_metadata_expansion_and_consumes_once() {
     assert!(!collapsed.contains("\nSession · "));
     assert!(!collapsed.starts_with("#1 Model inference"));
     assert!(!collapsed.contains("- Activity ID:"));
-    assert!(collapsed.contains("Duration ·"));
-    assert!(collapsed.contains("Tokens ·"));
+    assert!(collapsed.starts_with("- #1 "));
+    assert!(collapsed.contains(" input · "));
+    assert!(collapsed.contains(" output"));
     assert_eq!(app.feedback.as_deref(), Some("Copied Markdown"));
     // The clipboard payload is consumed once, never copied repeatedly.
     assert!(app.take_markdown_copy().is_none());
 
-    let metadata = app
-        .hits
-        .metadata_buttons
-        .iter()
-        .find(|(pane, _)| *pane == detail)
-        .expect("Metadata toggle")
-        .1;
-    click(&mut app, metadata);
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
     assert!(app.detail_view(detail).unwrap().viewport.metadata);
     let button = app
@@ -383,8 +378,8 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
     assert!(!copied_round_content.contains("Evidence"));
     assert!(!copied_round_content.contains("- Origin:"));
 
-    let metadata = app.hits.metadata_buttons[0].1;
-    click(&mut app, metadata);
+    app.win.layout.set_focus(pane);
+    key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
@@ -446,8 +441,7 @@ fn context_detail_copy_copies_the_selected_occurrence_or_round() {
     assert!(!copied_occurrence_content.contains("- Direction:"));
     assert!(!copied_occurrence_content.contains("- Evidence:"));
 
-    let metadata = app.hits.metadata_buttons[0].1;
-    click(&mut app, metadata);
+    key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
     let button = app.hits.detail_copy_buttons[0].1;
     click(&mut app, button);
@@ -744,14 +738,8 @@ fn detail_copy_respects_metadata_state_for_assistant_markdown_and_commands() {
         assert!(!copied.contains("## Evidence"));
         collapsed.push((round_id.clone(), copied));
 
-        let metadata = app
-            .hits
-            .metadata_buttons
-            .iter()
-            .find(|(pane, _)| *pane == detail)
-            .expect("Metadata toggle")
-            .1;
-        click(&mut app, metadata);
+        app.win.layout.set_focus(detail);
+        key(&mut app, KeyCode::Enter);
         frame(&mut app, &mut terminal);
         let copy = app
             .hits
@@ -802,11 +790,13 @@ fn collapsed_detail_copy_is_the_compact_round_document_without_session_progress(
     click(&mut app, button);
     let copied = app.take_markdown_copy().unwrap();
     assert!(
-        copied.starts_with("- Turn 01 · Round 01 · Response recorded"),
+        copied.starts_with("- #1 Turn 01 · Round 01 · ≈"),
         "{copied}"
     );
-    assert!(copied.contains("\n- Duration · "), "{copied}");
-    assert!(copied.contains("\n- Tokens · "), "{copied}");
+    assert!(
+        copied.contains("\n- 21065 input · 12928 cached input · 121 output"),
+        "{copied}"
+    );
     assert!(!copied.contains("\nSession · "), "{copied}");
     assert!(!copied.contains("- Activity ID:"), "{copied}");
     assert!(!copied.contains("## Evidence"), "{copied}");

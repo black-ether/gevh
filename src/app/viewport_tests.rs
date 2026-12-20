@@ -93,21 +93,15 @@ fn imported_gev_workspace_and_shell() {
         .rect;
     for (kind, x) in [
         (MouseEventKind::Down(MouseButton::Left), area.x),
-        (MouseEventKind::Drag(MouseButton::Left), area.x + 11),
-        (MouseEventKind::Up(MouseButton::Left), area.x + 11),
+        (MouseEventKind::Drag(MouseButton::Left), area.x + 22),
+        (MouseEventKind::Up(MouseButton::Left), area.x + 22),
     ] {
         mouse(&mut app, kind, x, area.y);
         frame(&mut app, &mut terminal);
     }
     assert!(app.take_selection_copy().unwrap().contains("Round"));
-    let toggle = app
-        .hits
-        .metadata_buttons
-        .iter()
-        .find(|(p, _)| *p == detail)
-        .unwrap()
-        .1;
-    click(&mut app, toggle);
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
     let metadata_copy = app.detail_copy_markdown(detail).unwrap();
     assert!(metadata_copy.contains("- Activity ID:"), "{metadata_copy}");

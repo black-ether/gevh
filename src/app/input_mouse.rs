@@ -374,6 +374,51 @@ impl App {
             }
             return;
         }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some(&(pane, _)) =
+                self.hits
+                    .detail_settings_buttons
+                    .iter()
+                    .find(|(pane, rect)| {
+                        rect.contains((m.column, m.row).into())
+                            && self.kind_in(*pane) == pane::Kind::Detail
+                    })
+            {
+                self.toggle_detail_settings(pane);
+                return;
+            }
+        }
+        if let Some(menu) = self.detail_settings_menu.clone() {
+            let point = (m.column, m.row).into();
+            let popup = self.hits.detail_settings_popup;
+            match m.kind {
+                MouseEventKind::ScrollUp => {
+                    if let Some(menu) = self.detail_settings_menu.as_mut() {
+                        menu.selected = menu.selected.saturating_sub(1);
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(menu) = self.detail_settings_menu.as_mut() {
+                        menu.selected = (menu.selected + 1)
+                            .min(crate::detail_settings::DetailSettingAction::ALL.len() - 1);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(_, action)) = self
+                        .hits
+                        .detail_settings_rows
+                        .iter()
+                        .find(|(rect, _)| rect.contains(point))
+                    {
+                        self.activate_detail_setting(menu.pane, action);
+                    } else if popup.is_some_and(|rect| !rect.contains(point)) {
+                        self.detail_settings_menu = None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.handle_terminal_gesture(m) {
             return;
         }
@@ -403,6 +448,15 @@ impl App {
                 self.session_menu = None;
                 self.discover_menu = None;
                 self.playback_control(action);
+                return;
+            }
+            if let Some(&(session, _)) = self
+                .hits
+                .session_path_buttons
+                .iter()
+                .find(|(_, rect)| rect.contains(point))
+            {
+                self.copy_session_recording_path(session);
                 return;
             }
             if let Some((field, _)) = self
@@ -872,6 +926,17 @@ impl App {
                 {
                     self.win.layout.set_focus(pane);
                     self.toggle_detail_pin(pane);
+                    return;
+                }
+                if let Some(&(pane, _)) =
+                    self.hits
+                        .detail_settings_buttons
+                        .iter()
+                        .find(|(pane, rect)| {
+                            rect.contains(point) && self.kind_in(*pane) == pane::Kind::Detail
+                        })
+                {
+                    self.toggle_detail_settings(pane);
                     return;
                 }
                 if let Some(&(pane, _)) =

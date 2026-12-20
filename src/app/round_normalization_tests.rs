@@ -1302,7 +1302,7 @@ fn context_copy_of_unavailable_response_round_keeps_identity_usage_and_availabil
     assert!(!expected.contains("(none)"), "{expected}");
     assert!(expected.contains("Round 02"), "{expected}");
     assert!(
-        expected.contains("Tokens · 9 input · 3 cached input · 1 output"),
+        expected.contains("9 input · 3 cached input · 1 output · partial"),
         "{expected}"
     );
     assert!(expected.contains("Response unavailable"), "{expected}");
@@ -1331,7 +1331,7 @@ fn context_copy_of_unavailable_response_round_keeps_identity_usage_and_availabil
     let copy = app.detail_copy_markdown(detail).unwrap();
     assert!(copy.contains("Round 02"), "{copy}");
     assert!(
-        copy.contains("Tokens · 9 input · 3 cached input · 1 output"),
+        copy.contains("9 input · 3 cached input · 1 output · partial"),
         "{copy}"
     );
     assert!(copy.contains("Response unavailable"), "{copy}");
