@@ -203,7 +203,7 @@ impl std::fmt::Display for ShellId {
 /// ai.outer_rect: the draw pass is the only source of truth for where things are.
 #[derive(Default, Clone)]
 pub struct HitRects {
-    pub(crate) tree: Option<(Rect, [bool; 5])>,
+    pub(crate) tree: Option<(Rect, [bool; 4])>,
     pub(crate) bodies: Vec<(crate::bsp::PaneId, pane::Kind, Rect)>,
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
     pub(crate) timeline_toggle: Option<Rect>,
@@ -410,8 +410,9 @@ pub struct App {
     pub show_top_bar: bool,
     pub show_timeline: bool,
     pub show_bottom_bar: bool,
-    pub show_repository_bar: bool,
     pub show_shortcut_hints: bool,
+    /// One-shot checkout metadata for the top bar; never polled or refreshed.
+    pub(crate) git_repository: Option<Repository>,
     /// Persistent automatic-discovery preferences per harness.
     pub monitor_gev: bool,
     pub monitor_codex: bool,
@@ -890,9 +891,9 @@ impl App {
             brick_weight: crate::appearance::BrickWeight::default(),
             show_top_bar: true,
             show_bottom_bar: true,
-            show_repository_bar: true,
             show_timeline: true,
             show_shortcut_hints: true,
+            git_repository: crate::git_metadata::current_checkout(),
             monitor_gev: true,
             monitor_codex: true,
             record_terminal_input: true,
@@ -2158,26 +2159,11 @@ impl App {
         }
     }
 
-    /// The recorded repository metadata for the inspected Session view, when
-    /// available. Presentation only; the full metadata stays on the snapshot.
-    pub(crate) fn inspected_repository(&self) -> Option<Repository> {
-        self.inspected_record()
-            .map(SessionRecord::repository)
-            .and_then(|repository| repository.repository().cloned())
-    }
-
-    /// Whether the repository row occupies its line: the Show/Hide preference
-    /// is on and the inspected view carries available repository metadata.
-    pub(crate) fn repo_bar_shown(&self) -> bool {
-        self.show_repository_bar && self.inspected_repository().is_some()
-    }
-
-    pub(crate) fn chrome(&self) -> [bool; 5] {
+    pub(crate) fn chrome(&self) -> [bool; 4] {
         [
             self.show_top_bar,
             self.show_shortcut_hints,
             self.playback().is_some() && self.show_timeline,
-            self.repo_bar_shown(),
             self.show_bottom_bar,
         ]
     }

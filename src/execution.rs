@@ -1319,6 +1319,18 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
             }
         }
     }
+    let access = s.access();
+    let provenance = access
+        .execution(&a.id)
+        .map(|execution| execution.recovered_command_provenance())
+        .or_else(|| {
+            access.executions().find_map(|execution| {
+                let lines = execution.recovered_command_provenance_for(&a.id);
+                (!lines.is_empty()).then_some(lines)
+            })
+        })
+        .unwrap_or_default();
+    lines.extend(provenance);
     if let Some(turn) = &a.turn {
         lines.push(format!("Turn {turn}"))
     }

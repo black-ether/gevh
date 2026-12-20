@@ -3300,7 +3300,7 @@ await eval(load('missing'))('second');"#;
         .find("## Recovered native command")
         .expect("recovered section");
     assert!(last_unsupported < recovered, "{body}");
-    assert!(body.contains("expression ownership unresolved"), "{body}");
+    assert!(!body.contains("expression ownership unresolved"), "{body}");
     assert!(body.contains("Process · 43545"), "{body}");
     assert!(body.contains("Yielded · session 43545"), "{body}");
     assert!(!body.contains("Yielded · session 43546"), "{body}");
@@ -3309,6 +3309,22 @@ await eval(load('missing'))('second');"#;
     let metadata = crate::session::round_document_activity(&session, rounds[0]);
     assert!(metadata.contains("redefined helper"), "{metadata}");
     assert!(metadata.contains("Unresolved result · raw"), "{metadata}");
+    assert_eq!(
+        metadata
+            .matches("Recovered commands · invocation-level evidence · Recorded · expression ownership unresolved")
+            .count(),
+        1,
+        "{metadata}"
+    );
+    let metadata_lines = crate::execution::round_metadata(&session, rounds[0])
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        metadata_lines.contains("Recovered commands · invocation-level evidence · Recorded · expression ownership unresolved"),
+        "{metadata_lines}"
+    );
 }
 
 #[test]
@@ -3361,9 +3377,14 @@ fn codex_expression_detail_folds_long_raw_and_keeps_commands_and_metadata() {
     assert!(!body.contains("MEANINGFUL-UNRESOLVED-PAYLOAD"), "{body}");
     assert!(body.contains("## Recovered native command"), "{body}");
     assert!(body.contains("echo recovered actual command"), "{body}");
-    assert!(body.contains("expression ownership unresolved"), "{body}");
+    assert!(!body.contains("expression ownership unresolved"), "{body}");
     assert!(body.contains("Process · 5001"), "{body}");
     assert!(body.contains("Outcome · Exit 1 · Failed"), "{body}");
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(
+        metadata.contains("Recovered command · invocation-level evidence · Recorded · expression ownership unresolved"),
+        "{metadata}"
+    );
 
     let document = crate::session::document::round(&session, &rounds[0]);
     let expression = document

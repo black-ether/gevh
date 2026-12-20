@@ -71,12 +71,31 @@ impl DisplayPolicy {
 fn section_kind_for(category: Category, role: Role) -> SectionKind {
     match category {
         Category::UserInput => SectionKind::UserInput,
-        Category::HarnessInput => SectionKind::HarnessInput,
+        Category::HarnessInput => match role {
+            Role::BaseInstructions => SectionKind::InstructionsBase,
+            Role::System => SectionKind::InstructionsSystem,
+            Role::Developer => SectionKind::InstructionsDeveloper,
+            Role::User => SectionKind::InstructionsInjected,
+            _ => SectionKind::HarnessInput,
+        },
         Category::Thinking => SectionKind::Thinking,
-        Category::Action => SectionKind::Execution,
+        Category::Action => SectionKind::Action,
         Category::ToolResult => SectionKind::ToolResult,
         Category::AgentFeedback if role == Role::FinalAnswer => SectionKind::FinalAnswer,
         Category::AgentFeedback => SectionKind::Progress,
+    }
+}
+
+fn message_section_kind(session: &Session, message: &Message<'_>) -> SectionKind {
+    let text = message_text(message);
+    let category = message_category_for(session, message.role, message.body.line, &text);
+    if category == Category::HarnessInput
+        && message.role == Role::Developer
+        && is_config_text(&text)
+    {
+        SectionKind::InstructionsConfiguration
+    } else {
+        section_kind_for(category, message.role)
     }
 }
 
@@ -148,6 +167,7 @@ pub(crate) enum ExecutionField {
     Duration,
     YieldedSession,
     NativeProcess,
+    ResultStatus,
 }
 
 pub(crate) struct ExecutionPart {
@@ -190,6 +210,7 @@ pub(crate) struct Block {
     pub section_kind: Option<SectionKind>,
     pub section_depth: u8,
     pub exec_tag: Option<ExecutionField>,
+    progress_record: Option<usize>,
 }
 
 pub(crate) struct Document {
@@ -211,6 +232,7 @@ impl Document {
             section_kind: None,
             section_depth: 1,
             exec_tag: None,
+            progress_record: None,
         });
     }
 
@@ -228,6 +250,7 @@ impl Document {
             section_kind: None,
             section_depth: 1,
             exec_tag: None,
+            progress_record: None,
         });
     }
 
@@ -248,6 +271,7 @@ impl Document {
             section_kind: kind,
             section_depth: depth,
             exec_tag: None,
+            progress_record: None,
         });
     }
 
@@ -299,6 +323,53 @@ impl Document {
         }
     }
 
+    fn result_status(&mut self) {
+        self.tag_last(ExecutionField::ResultStatus);
+    }
+
+    fn tag_last_progress_record(&mut self, line: usize) {
+        if let Some(block) = self.blocks.last_mut() {
+            block.progress_record = Some(line);
+        }
+    }
+
+    fn number_progress(&mut self, session: &Session) {
+        let mut lines = BTreeSet::new();
+        for activity in &session.activities {
+            for occurrence in &activity.details {
+                if Session::role(occurrence) == Role::Commentary {
+                    lines.insert(occurrence.line);
+                }
+            }
+            if let Some(round) = &activity.round {
+                for occurrence in round.outputs.iter().chain(round.inputs.iter()) {
+                    if Session::role(occurrence) == Role::Commentary {
+                        lines.insert(occurrence.line);
+                    }
+                }
+            }
+        }
+        let numbers: BTreeMap<usize, usize> = lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, line)| (line, index + 1))
+            .collect();
+        for block in &mut self.blocks {
+            if block.section_kind != Some(SectionKind::Progress) {
+                continue;
+            }
+            let Some(number) = block
+                .progress_record
+                .and_then(|line| numbers.get(&line).copied())
+            else {
+                continue;
+            };
+            if let BlockKind::Section(title) = &mut block.kind {
+                *title = format!("{title} {number}");
+            }
+        }
+    }
+
     fn append(&mut self, document: Document) {
         for block in document.blocks {
             self.blocks.push(Block {
@@ -310,6 +381,7 @@ impl Document {
                 section_kind: block.section_kind,
                 section_depth: block.section_depth,
                 exec_tag: block.exec_tag,
+                progress_record: block.progress_record,
             });
         }
     }
@@ -329,6 +401,7 @@ impl Document {
                     section_kind: None,
                     section_depth: 1,
                     exec_tag: block.exec_tag,
+                    progress_record: None,
                 }),
             }
         }
@@ -357,6 +430,7 @@ impl Document {
             ExecutionField::Duration => settings.execution_duration,
             ExecutionField::YieldedSession => settings.execution_yielded_session,
             ExecutionField::NativeProcess => settings.execution_native_process,
+            ExecutionField::ResultStatus => settings.tool_result_status,
         }
     }
 
@@ -413,7 +487,7 @@ impl Document {
             if is_section {
                 let explicit = block
                     .section_kind
-                    .and_then(|kind| settings.explicit_state(kind));
+                    .and_then(|kind| settings.explicit_state_including_parent(kind));
                 let state = if explicit == Some(SectionState::Hide) {
                     SectionState::Hide
                 } else if let Some(expanded) = expansion.get(&block.section_key) {
@@ -548,6 +622,7 @@ pub(crate) fn content(session: &Session, view: &SemanticActivity<'_>) -> Documen
     if document.blocks.is_empty() {
         document.push(BlockKind::Text("No content recorded".into()), None);
     }
+    document.number_progress(session);
     document.assign_section_keys();
     document
 }
@@ -693,7 +768,7 @@ impl Document {
                     self,
                     message,
                     &title,
-                    section_kind_for(category, message.role),
+                    message_section_kind(session, message),
                     collapsed,
                     message.body.evidence,
                     message.body.line,
@@ -719,13 +794,13 @@ impl Document {
                     .unwrap();
                 self.metrics(format!("{title} · #{}", index + 1), None);
             } else {
-                let (title, category) = output_heading(message);
+                let (title, _) = output_heading(message);
                 let collapsed = false;
                 push_message_block(
                     self,
                     message,
                     &title,
-                    section_kind_for(category, message.role),
+                    message_section_kind(session, message),
                     collapsed,
                     message.body.evidence,
                     message.body.line,
@@ -807,7 +882,7 @@ impl Document {
                 .unwrap_or((1, 0));
             self.section_policy(
                 "Action",
-                SectionKind::Execution,
+                SectionKind::Action,
                 Category::Action,
                 stats,
                 policy,
@@ -869,7 +944,7 @@ impl Document {
             let stats = call.arguments.as_ref().map(data_stats).unwrap_or((1, 0));
             self.section_policy(
                 &title,
-                SectionKind::Execution,
+                SectionKind::Action,
                 Category::Action,
                 stats,
                 policy,
@@ -942,7 +1017,7 @@ impl Document {
         let name = tool.name.filter(|name| !name.is_empty());
         self.push_section_kind(
             "Action · original invocation",
-            Some(SectionKind::Execution),
+            Some(SectionKind::OriginalInvocation),
             1,
             true,
             None,
@@ -1023,7 +1098,7 @@ impl Document {
                 let stats = text_stats(body);
                 self.section_policy(
                     &format!("Action · {operation}"),
-                    SectionKind::Execution,
+                    SectionKind::FileChange,
                     Category::Action,
                     stats,
                     policy,
@@ -1075,7 +1150,7 @@ impl Document {
                     let stats = text_stats(query);
                     self.section_policy(
                         "Action",
-                        SectionKind::Execution,
+                        SectionKind::Action,
                         Category::Action,
                         stats,
                         policy,
@@ -1305,6 +1380,9 @@ fn push_message_block_compact(
     collapsed: bool,
 ) {
     document.push_section_kind(title, Some(kind), 1, collapsed, None);
+    if kind == SectionKind::Progress {
+        document.tag_last_progress_record(message.body.line);
+    }
     let reveal = matches!(
         message.role,
         Role::Commentary | Role::FinalAnswer | Role::Assistant
@@ -1329,6 +1407,9 @@ fn push_message_block(
     raw_role: &str,
 ) {
     document.push_section_kind(title, Some(kind), 1, collapsed, None);
+    if kind == SectionKind::Progress {
+        document.tag_last_progress_record(message.body.line);
+    }
     document.metrics(
         format!("Native role · {raw_role} · Evidence · {evidence:?} · line {line}"),
         None,
@@ -1391,7 +1472,7 @@ fn push_member(
             .last()
             .map(|o| o.role.as_str())
             .unwrap_or_else(|| role_name(message.role));
-        let (title, category, collapsed) = match member.relation {
+        let (title, _category, collapsed) = match member.relation {
             MemberRelation::Output => {
                 let (title, category) = output_heading(message);
                 let collapsed = false;
@@ -1408,7 +1489,7 @@ fn push_member(
             document,
             message,
             &title,
-            section_kind_for(category, message.role),
+            message_section_kind(session, message),
             collapsed,
             member.evidence,
             member.line,
@@ -1595,7 +1676,7 @@ fn push_occurrence_input(
             document,
             message,
             &title,
-            section_kind_for(category, message.role),
+            message_section_kind(session, message),
             collapsed,
             occurrence.evidence,
             occurrence.line,
@@ -1758,6 +1839,7 @@ pub(crate) fn action(session: &Session, group: &ActionGroup) -> Document {
     if document.blocks.is_empty() {
         document.push(BlockKind::Text("No content recorded".into()), None);
     }
+    document.number_progress(session);
     document.assign_section_keys();
     document
 }
@@ -1866,7 +1948,7 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
                     &mut document,
                     message,
                     &title,
-                    section_kind_for(category, message.role),
+                    message_section_kind(session, message),
                     collapsed,
                     message.body.evidence,
                     message.body.line,
@@ -1937,13 +2019,13 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
         if absorbed {
             continue;
         }
-        let (title, category) = output_heading(message);
+        let (title, _) = output_heading(message);
         let raw_role = role_name(message.role);
         push_message_block(
             &mut document,
             message,
             &title,
-            section_kind_for(category, message.role),
+            message_section_kind(session, message),
             false,
             message.body.evidence,
             message.body.line,
@@ -1954,7 +2036,7 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
     if !group.related.is_empty() {
         document.push_section_kind(
             "Action · related",
-            Some(SectionKind::Execution),
+            Some(SectionKind::Action),
             1,
             false,
             None,
@@ -1978,6 +2060,7 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
         }
     }
 
+    document.number_progress(session);
     document.assign_section_keys();
     document
 }
@@ -2133,6 +2216,7 @@ fn render_result(document: &mut Document, result: &OperationResult<'_>) {
         ),
         reveal,
     );
+    document.result_status();
     if let Some(value) = result.value() {
         if let Some(object) = value.as_object() {
             for (key, label) in [
@@ -2273,18 +2357,27 @@ fn render_operation(
             super::operations::OperationKind::Unsupported => "Codex expression",
         }
     };
-    document.push_subsection(
-        &title,
-        Some(
-            if operation.kind() == super::operations::OperationKind::Unsupported {
-                SectionKind::NativeExpression
-            } else {
-                SectionKind::Execution
-            },
-        ),
-        false,
-        None,
-    );
+    let section_kind = if recovered_native {
+        SectionKind::RecoveredCommand
+    } else {
+        match operation.kind() {
+            super::operations::OperationKind::Command => SectionKind::Command,
+            super::operations::OperationKind::Poll => {
+                match operation.poll().map(|poll| poll.kind()) {
+                    Some(PollKind::WriteStdin) => SectionKind::PollWriteStdin,
+                    Some(PollKind::Wait) => SectionKind::PollWait,
+                    None => SectionKind::PollWriteStdin,
+                }
+            }
+            super::operations::OperationKind::Question => SectionKind::Question,
+            super::operations::OperationKind::Approval => SectionKind::Approval,
+            super::operations::OperationKind::Sleep => SectionKind::Sleep,
+            super::operations::OperationKind::Write => SectionKind::Write,
+            super::operations::OperationKind::Generic => SectionKind::Tool,
+            super::operations::OperationKind::Unsupported => SectionKind::NativeExpression,
+        }
+    };
+    document.push_subsection(&title, Some(section_kind), false, None);
     if operation.is_parsed_only()
         && operation.kind() != super::operations::OperationKind::Approval
         && operation.kind() != super::operations::OperationKind::Unsupported
@@ -2340,7 +2433,7 @@ fn render_unsupported_arguments(
     }
     document.push_subsection(
         "Unsupported arguments",
-        Some(SectionKind::NativeExpression),
+        Some(SectionKind::UnsupportedArguments),
         false,
         None,
     );
@@ -2436,6 +2529,7 @@ fn render_command(
     }
     if !rendered_output && !command.is_parsed_only() {
         document.metrics("Result · unavailable in this snapshot".into(), None);
+        document.result_status();
     }
     // Authoritative native status and timing, gated behind result reveal.
     let status = command.status();
@@ -2668,6 +2762,7 @@ fn render_generic(
     }
     if generic.results().is_empty() {
         document.text("Result not recorded", None);
+        document.result_status();
     }
     let mut gate = None;
     for result in generic.results() {
@@ -2891,6 +2986,7 @@ fn render_command_compact(
             "Outcome · unresolved · result unavailable in this snapshot".into(),
             None,
         );
+        document.result_status();
     }
     let status = command.status();
     let mut parts = Vec::new();
@@ -2941,12 +3037,11 @@ fn render_poll_compact(
         PollKind::WriteStdin => "Write stdin",
         PollKind::Wait => "Wait",
     };
-    document.push_subsection(
-        &format!("Poll · {kind}"),
-        Some(SectionKind::Execution),
-        false,
-        None,
-    );
+    let section_kind = match poll.kind() {
+        PollKind::WriteStdin => SectionKind::PollWriteStdin,
+        PollKind::Wait => SectionKind::PollWait,
+    };
+    document.push_subsection(&format!("Poll · {kind}"), Some(section_kind), false, None);
     let mut parts = Vec::new();
     if let Some(session_id) = poll.session_id() {
         parts.push(format!("session {session_id}"));
@@ -2988,7 +3083,7 @@ fn render_question_compact(
     invocation_line: Option<usize>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
-    document.push_subsection("Question", Some(SectionKind::Execution), false, None);
+    document.push_subsection("Question", Some(SectionKind::Question), false, None);
     let multiple = question.questions().len() > 1;
     for (index, item) in question.questions().iter().enumerate() {
         let key = if multiple {
@@ -3041,7 +3136,7 @@ fn render_sleep_compact(
     invocation_line: Option<usize>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
-    document.push_subsection("Sleep", Some(SectionKind::Execution), false, None);
+    document.push_subsection("Sleep", Some(SectionKind::Sleep), false, None);
     if let Some(duration_ms) = sleep.duration_ms() {
         document.metrics(
             format!(
@@ -3089,7 +3184,7 @@ fn render_write_compact(
     let title = write
         .path()
         .map_or_else(|| "Write".to_owned(), |path| format!("Write · {path}"));
-    document.push_subsection(&title, Some(SectionKind::Execution), false, None);
+    document.push_subsection(&title, Some(SectionKind::Write), false, None);
     if write.body().is_empty() {
         document.text("(empty)", text_reveal);
     } else {
@@ -3100,6 +3195,7 @@ fn render_write_compact(
         let text = result_display_text(result);
         merge_gate(&mut gate, result.source_line(), output_units(&text));
         document.gated_metrics("Result · recorded".into(), gate, None);
+        document.result_status();
     }
     gate
 }
@@ -3114,7 +3210,7 @@ fn render_generic_compact(
     let title = generic
         .name()
         .map_or_else(|| "Tool".to_owned(), |name| format!("Tool · {name}"));
-    document.push_subsection(&title, Some(SectionKind::Execution), false, None);
+    document.push_subsection(&title, Some(SectionKind::Tool), false, None);
     if let Some(value) = generic.arguments().value() {
         document.data(&Data::from(value), text_reveal);
     } else if let Some(raw) = generic.raw_arguments() {
@@ -3124,6 +3220,7 @@ fn render_generic_compact(
     }
     if generic.results().is_empty() {
         document.text("Result not recorded", None);
+        document.result_status();
     }
     let mut gate = None;
     for result in generic.results() {
@@ -3141,6 +3238,7 @@ fn render_generic_compact(
         } else {
             document.metrics(summary, text_reveal);
         }
+        document.result_status();
     }
     gate
 }
@@ -3201,25 +3299,6 @@ fn render_execution(
                 .map(|command| (operation.source_line(), command))
         })
         .collect();
-    if !recovered_commands.is_empty() {
-        let first = recovered_commands[0].1.invocation_evidence();
-        let mixed = recovered_commands
-            .iter()
-            .any(|(_, command)| command.invocation_evidence() != first);
-        let noun = if recovered_commands.len() > 1 {
-            "Recovered commands"
-        } else {
-            "Recovered command"
-        };
-        let label = if mixed {
-            format!("{noun} · invocation-level evidence · expression ownership unresolved")
-        } else {
-            format!(
-                "{noun} · invocation-level evidence · {first:?} · expression ownership unresolved"
-            )
-        };
-        document.metrics(label, None);
-    }
     let command_count = parsed_operations
         .iter()
         .filter(|operation| operation.kind() == super::operations::OperationKind::Command)
@@ -3233,7 +3312,7 @@ fn render_execution(
                     if !approval_matches_command(&operations, approval) {
                         document.push_subsection(
                             "Approval",
-                            Some(SectionKind::Execution),
+                            Some(SectionKind::Approval),
                             false,
                             None,
                         );
@@ -3248,7 +3327,7 @@ fn render_execution(
                     if command_count > 1 {
                         document.push_subsection(
                             &format!("Command {command_index}"),
-                            Some(SectionKind::Execution),
+                            Some(SectionKind::Command),
                             false,
                             None,
                         );
@@ -3319,7 +3398,7 @@ fn render_execution(
         } else {
             "Recovered native command".to_owned()
         };
-        document.push_subsection(&title, Some(SectionKind::Execution), false, None);
+        document.push_subsection(&title, Some(SectionKind::RecoveredCommand), false, None);
         if let Some(gate) = render_command_compact(document, command, *source_line, policy) {
             merge_gate(&mut execution_gate, Some(gate.line), gate.units);
         }
@@ -3348,6 +3427,7 @@ fn render_execution(
             execution_gate,
             None,
         );
+        document.result_status();
     }
 }
 
@@ -3416,7 +3496,7 @@ fn render_execution_titled(
     // Original invocation and wrapper text stay collapsed by default.
     document.push_subsection(
         "Original invocation · raw",
-        Some(SectionKind::Execution),
+        Some(SectionKind::OriginalInvocation),
         true,
         None,
     );
@@ -3492,7 +3572,7 @@ fn render_consumed_input(
         let kind = if steering {
             SectionKind::Steering
         } else {
-            section_kind_for(category, message.role)
+            message_section_kind(session, message)
         };
         push_message_block_compact(document, message, &title, kind, collapsed);
     } else {
@@ -3573,7 +3653,7 @@ fn render_output_occurrence(
             document,
             message,
             &title,
-            section_kind_for(category, message.role),
+            message_section_kind(session, message),
             collapsed,
         );
     } else {
@@ -3624,7 +3704,7 @@ fn render_tool_compact(
     let name = tool.name.filter(|name| !name.is_empty());
     if !tool.calls.is_empty() {
         let title = name.map_or_else(|| "Tool".to_owned(), |name| format!("Tool · {name}"));
-        document.push_section_kind(&title, Some(SectionKind::Execution), 1, false, None);
+        document.push_section_kind(&title, Some(SectionKind::Tool), 1, false, None);
         for call in &tool.calls {
             let reveal = Some(RevealSpec {
                 record: call.line,
@@ -3666,6 +3746,7 @@ fn render_tool_compact(
                 format!("{result_title} · {}", parts.join(" · ")),
                 reveal_output(Some(result.line)),
             );
+            document.result_status();
         }
         if !text.is_empty() && text != "(empty)" {
             let stats = text_stats(&text);
@@ -3750,7 +3831,7 @@ fn render_files_compact(
             };
             document.push_section_kind(
                 &format!("File · {operation}"),
-                Some(SectionKind::Execution),
+                Some(SectionKind::FileChange),
                 1,
                 false,
                 None,
@@ -3796,7 +3877,7 @@ fn render_generic_round(document: &mut Document, generic: &Generic<'_>, policy: 
             if let Some(query) = query {
                 document.push_section_kind(
                     "Retrieval",
-                    Some(SectionKind::Execution),
+                    Some(SectionKind::Retrieval),
                     1,
                     false,
                     None,
@@ -3892,7 +3973,7 @@ fn render_compact_content_titled(
                 document,
                 message,
                 &title,
-                section_kind_for(category, message.role),
+                message_section_kind(session, message),
                 collapsed,
             );
         }
@@ -3946,7 +4027,7 @@ fn render_standalone_activity(
             document,
             message,
             &title,
-            section_kind_for(category, message.role),
+            message_section_kind(session, message),
             collapsed,
         );
     } else {
@@ -4076,6 +4157,7 @@ pub(crate) fn supplementary(session: &Session) -> Document {
             render_supplementary_activity(&mut document, session, category, &activity, false);
         }
     }
+    document.number_progress(session);
     document.assign_section_keys();
     document
 }
@@ -4266,6 +4348,7 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
     if !round.has_outputs() {
         document.metrics("Response content unavailable".into(), None);
     }
+    document.number_progress(session);
     document.assign_section_keys();
     document
 }

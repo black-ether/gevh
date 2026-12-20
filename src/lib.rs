@@ -9,6 +9,7 @@ mod context;
 mod data;
 mod detail_settings;
 mod execution;
+mod git_metadata;
 mod layout;
 mod metrics;
 mod pty;

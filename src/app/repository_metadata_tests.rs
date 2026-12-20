@@ -2,7 +2,6 @@
 
 use super::workspace::{Lifecycle, LiveBinding, SessionSummary, StaticSession};
 use super::*;
-use crate::bsp::Dir;
 use crate::session::{
     Repository, RepositoryFileState, RepositoryFileStatus, Session as Snapshot, SessionRepository,
     SessionTitle,
@@ -85,14 +84,6 @@ fn lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
                 .collect::<String>()
         })
         .collect()
-}
-
-fn bottom_row(app: &mut App, width: u16, height: u16) -> String {
-    lines(app, width, height).swap_remove(usize::from(height - 1))
-}
-
-fn repository_row(app: &mut App, width: u16, height: u16) -> String {
-    lines(app, width, height).swap_remove(usize::from(height - 2))
 }
 
 fn frame_text(app: &mut App, width: u16, height: u16) -> String {
@@ -178,11 +169,14 @@ fn enumeration_includes_repository_metadata_and_availability() {
     assert_eq!(cleared_entry.repository.repository(), None);
 }
 
+fn header_row(app: &mut App, width: u16, height: u16) -> String {
+    lines(app, width, height).swap_remove(0)
+}
+
 #[test]
-fn repository_bar_follows_inspected_session_view_not_latest_registration() {
-    let head_a = "aaaa111122223333444455556666777788889999";
-    let head_b = "bbbb111122223333444455556666777788889999";
-    let head_c = "cccc111122223333444455556666777788889999";
+fn top_bar_git_metadata_uses_current_checkout_not_recorded_branch() {
+    let recorded_head = "aaaa111122223333444455556666777788889999";
+    let actual_head = "bbbb111122223333444455556666777788889999";
     let mut app = App::from_session(snapshot_with(
         "aaaa111122223333",
         SessionTitle::Established("Alpha".into()),
@@ -190,236 +184,98 @@ fn repository_bar_follows_inspected_session_view_not_latest_registration() {
             "alpha",
             Some("main"),
             false,
-            Some(head_a),
+            Some(recorded_head),
             RepositoryFileState::Clean,
         )),
     ));
-    let alpha = app.current_session_id();
-    let beta = app.ws.insert_synthetic(static_source(snapshot_with(
-        "bbbb333344445555",
-        SessionTitle::Established("Beta".into()),
-        SessionRepository::Present(repository(
-            "beta",
-            Some("dev"),
-            false,
-            Some(head_b),
-            RepositoryFileState::Modified,
-        )),
-    )));
-    app.sync_session(beta);
-    let gamma = app.ws.insert_synthetic(static_source(snapshot_with(
-        "cccc555566667777",
-        SessionTitle::Established("Gamma".into()),
-        SessionRepository::Present(repository(
-            "gamma",
-            Some("release"),
-            false,
-            Some(head_c),
-            RepositoryFileState::Staged,
-        )),
-    )));
-    app.sync_session(gamma);
-
-    let left = app.win.layout.focus();
-    let right = app.win.layout.split(left, Dir::Horizontal, 0.5).unwrap();
-    app.set_kind_in(right, pane::Kind::Wall);
-    let right_view = app
-        .pane_session_view(right)
-        .expect("the new pane has a Session view");
-    assert!(app.bind_session_view(right_view, beta));
-    assert_eq!(app.ws.default_id(), alpha, "the default target stays alpha");
-
-    app.win.layout.set_focus(left);
-    let row = repository_row(&mut app, 140, 24);
-    assert!(row.contains("alpha · main · aaaa111 · Clean"), "{row}");
-    assert!(!row.contains("beta") && !row.contains("gamma"), "{row}");
-    let bottom = bottom_row(&mut app, 140, 24);
+    app.git_repository = Some(repository(
+        "actual",
+        Some("q3-terminal-recording"),
+        false,
+        Some(actual_head),
+        RepositoryFileState::Modified,
+    ));
+    let header = header_row(&mut app, 160, 24);
     assert!(
-        bottom.contains("…22223333") && bottom.contains("Alpha"),
-        "{bottom}"
+        header.contains("q3-terminal-recording · bbbb111"),
+        "{header}"
     );
-
-    app.win.layout.set_focus(right);
-    let row = repository_row(&mut app, 140, 24);
-    assert!(row.contains("beta · dev · bbbb111 · Modified"), "{row}");
-    assert!(!row.contains("alpha") && !row.contains("gamma"), "{row}");
+    assert!(!header.contains("main · aaaa111"), "{header}");
+    assert!(!header.contains("Modified"), "{header}");
+    assert!(!header.contains("actual ·"), "{header}");
+    let text = frame_text(&mut app, 160, 24);
+    assert!(!text.contains("aaaa111"), "{text}");
 }
 
 #[test]
-fn switching_session_tabs_in_one_pane_updates_repository_bar() {
-    let mut app = App::from_session(snapshot_with(
-        "aaaa111122223333",
-        SessionTitle::Established("Alpha".into()),
-        SessionRepository::Present(repository(
-            "alpha",
-            Some("main"),
-            false,
-            Some("aaaa111122223333444455556666777788889999"),
-            RepositoryFileState::Clean,
-        )),
-    ));
-    let alpha = app.current_session_id();
-    let beta = app.ws.insert_synthetic(static_source(snapshot_with(
-        "bbbb333344445555",
-        SessionTitle::Established("Beta".into()),
-        SessionRepository::Present(repository(
-            "beta",
-            Some("dev"),
-            false,
-            Some("bbbb111122223333444455556666777788889999"),
-            RepositoryFileState::Modified,
-        )),
-    )));
-    app.sync_session(beta);
-    let pane = app.win.layout.focus();
-    let views_before: Vec<SessionViewId> = app.win.views.ids().collect();
-    app.add_session_tab(pane);
-    let beta_view = app
-        .win
-        .views
-        .ids()
-        .find(|id| !views_before.contains(id))
-        .expect("a second Session tab owns a new view");
-    assert!(app.bind_session_view(beta_view, beta));
-    let row = repository_row(&mut app, 140, 24);
-    assert!(row.contains("beta · dev · bbbb111 · Modified"), "{row}");
-    assert!(!row.contains("alpha"), "{row}");
-
-    let first_tab = app
-        .win
-        .tab_strip(pane)
-        .unwrap()
-        .tabs()
-        .iter()
-        .find(|tab| matches!(tab.kind(), TabKind::Session(_)) && tab.session_slot() == 0)
-        .map(|tab| tab.id())
-        .expect("the pane keeps its first Session tab");
-    assert!(app.activate_tab(pane, first_tab));
-    let row = repository_row(&mut app, 140, 24);
-    assert!(row.contains("alpha · main · aaaa111 · Clean"), "{row}");
-    assert!(!row.contains("beta"), "{row}");
-    assert_eq!(app.view_session(beta_view), beta);
-    assert_eq!(app.view_session(app.view_id(pane, Some(0)).unwrap()), alpha);
-}
-
-#[test]
-fn repository_bar_omitted_without_available_metadata_and_reclaimed_on_clear() {
+fn top_bar_git_metadata_is_omitted_when_unavailable_and_keeps_layout() {
     let mut app = App::new();
-    let _ = frame_text(&mut app, 80, 24);
-    assert!(!app.repo_bar_shown());
-    let baseline_height = app.hits.pane_rects[0].1.height;
+    app.git_repository = None;
+    let _ = frame_text(&mut app, 100, 24);
+    let before = app.hits.pane_rects[0].1.height;
+    let header = header_row(&mut app, 100, 24);
+    assert!(header.contains("CPU"), "{header}");
+    assert!(!header.contains("q3-terminal-recording"), "{header}");
+    assert!(!header.contains("no commit"), "{header}");
+    assert_eq!(app.hits.pane_rects[0].1.height, before);
 
-    for source in [SessionRepository::Unavailable, SessionRepository::Cleared] {
-        let mut app = App::from_session(snapshot_with(
-            "aaaa111122223333",
-            SessionTitle::Established("Alpha".into()),
-            source,
-        ));
-        let text = frame_text(&mut app, 80, 24);
-        assert!(!app.repo_bar_shown(), "{text}");
-        assert_eq!(app.hits.pane_rects[0].1.height, baseline_height);
-    }
-
-    let mut app = App::from_session(snapshot_with(
-        "aaaa111122223333",
-        SessionTitle::Established("Alpha".into()),
-        SessionRepository::Present(repository(
-            "alpha",
-            Some("main"),
-            false,
-            Some("aaaa111122223333444455556666777788889999"),
-            RepositoryFileState::Clean,
-        )),
+    let mut with_git = App::new();
+    with_git.git_repository = Some(repository(
+        "alpha",
+        Some("main"),
+        false,
+        Some("aaaa111122223333444455556666777788889999"),
+        RepositoryFileState::Clean,
     ));
-    let row = repository_row(&mut app, 80, 24);
-    assert!(row.contains("alpha · main · aaaa111 · Clean"), "{row}");
-    assert_eq!(app.hits.pane_rects[0].1.height, baseline_height - 1);
-
-    let cleared = snapshot_with(
-        "aaaa111122223333",
-        SessionTitle::Established("Alpha".into()),
-        SessionRepository::Cleared,
-    );
-    let id = app.ws.default_id();
-    app.ws.get_mut(id).unwrap().install_snapshot(cleared);
-    let text = frame_text(&mut app, 80, 24);
-    assert!(!text.contains("alpha · main"), "{text}");
-    assert_eq!(app.hits.pane_rects[0].1.height, baseline_height);
+    let _ = frame_text(&mut with_git, 100, 24);
+    assert_eq!(with_git.hits.pane_rects[0].1.height, before);
 }
 
 #[test]
-fn repository_bar_setting_persists_and_reclaims_row() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+fn top_bar_git_metadata_preserves_detached_unborn_and_narrow_widths() {
+    let head = "1234567890abcdef1234567890abcdef12345678";
+    let mut app = App::new();
+    app.git_repository = Some(repository(
+        "repo-one",
+        None,
+        true,
+        Some(head),
+        RepositoryFileState::Modified,
+    ));
+    let header = header_row(&mut app, 140, 24);
+    assert!(header.contains("detached · 1234567"), "{header}");
+    assert!(!header.contains("repo-one"), "{header}");
 
-    let snapshot = snapshot_with(
-        "aaaa111122223333",
-        SessionTitle::Established("Alpha".into()),
-        SessionRepository::Present(repository(
-            "alpha",
-            Some("main"),
-            false,
-            Some("aaaa111122223333444455556666777788889999"),
-            RepositoryFileState::Clean,
-        )),
-    );
-    let mut app = App::from_session(snapshot.clone());
-    let row = repository_row(&mut app, 100, 24);
-    assert!(row.contains("alpha · main · aaaa111 · Clean"), "{row}");
-    let shown_height = app.hits.pane_rects[0].1.height;
-    assert!(app.show_repository_bar, "default is shown with metadata");
+    app.git_repository = Some(repository(
+        "unborn",
+        Some("main"),
+        false,
+        None,
+        RepositoryFileState::Unavailable,
+    ));
+    let header = header_row(&mut app, 140, 24);
+    assert!(header.contains("main · no commit"), "{header}");
 
-    let press = |app: &mut App, code| {
-        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
-    };
-    press(&mut app, KeyCode::F(12));
-    press(&mut app, KeyCode::Tab);
-    assert!(app.settings_page == SettingsPage::Display);
-    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::draw(frame, &mut app))
-        .unwrap();
-    assert!(terminal.backend().to_string().contains("5 Repository bar"));
-    press(&mut app, KeyCode::Char('5'));
-    assert!(!app.show_repository_bar);
-    press(&mut app, KeyCode::Esc);
-
-    let text = frame_text(&mut app, 100, 24);
-    assert!(!text.contains("alpha · main"), "{text}");
-    assert_eq!(app.hits.pane_rects[0].1.height, shown_height + 1);
-    let bottom = bottom_row(&mut app, 100, 24);
-    assert!(
-        bottom.contains("Provider:") && bottom.starts_with(" text "),
-        "{bottom}"
-    );
-    let prefs = app.appearance_preferences();
-    assert!(prefs.contains("repository=false\n"), "{prefs}");
-
-    let mut restored = App::from_session(snapshot);
-    restored.restore_appearance(&prefs);
-    assert!(!restored.show_repository_bar);
-    let text = frame_text(&mut restored, 100, 24);
-    assert!(!text.contains("alpha · main"), "{text}");
-    assert_eq!(restored.hits.pane_rects[0].1.height, shown_height + 1);
-
-    restored.settings_open = true;
-    restored.settings_page = SettingsPage::Display;
-    restored.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), 24);
-    assert!(restored.show_repository_bar);
-    let row = repository_row(&mut restored, 100, 24);
-    assert!(row.contains("alpha · main · aaaa111 · Clean"), "{row}");
-    assert_eq!(restored.hits.pane_rects[0].1.height, shown_height);
-    assert!(restored
-        .appearance_preferences()
-        .contains("repository=true\n"));
+    app.git_repository = Some(repository(
+        "a-very-long-repository-name",
+        Some("feature/a-very-long-branch-name"),
+        false,
+        Some(head),
+        RepositoryFileState::StagedModified,
+    ));
+    for width in [140, 100, 80, 60, 40] {
+        let header = header_row(&mut app, width, 24);
+        assert!(
+            header.chars().count() <= usize::from(width),
+            "{width}: {header}"
+        );
+        assert!(!header.contains(head), "{width}: {header}");
+    }
 }
 
 #[test]
-fn recorded_playback_and_seeking_update_repository_bar() {
-    let repo = |name: &str,
-                branch: Option<&str>,
-                detached: bool,
-                head: Option<&str>,
-                state: &str| {
+fn recorded_playback_metadata_remains_internal_when_top_bar_is_live() {
+    let repo = |name: &str, branch: Option<&str>, detached: bool, head: Option<&str>| {
         serde_json::json!({
             "working_dir": format!("/work/{name}"),
             "root": format!("/work/{name}"),
@@ -427,22 +283,16 @@ fn recorded_playback_and_seeking_update_repository_bar() {
             "branch": branch,
             "detached": detached,
             "head": head,
-            "file_status": {
-                "state": state,
-                "staged": state == "staged_modified",
-                "unstaged": state == "modified" || state == "staged_modified",
-                "index": if state == "staged_modified" { serde_json::json!("M") } else { serde_json::Value::Null },
-                "worktree": if state == "modified" || state == "staged_modified" { serde_json::json!("M") } else { serde_json::Value::Null },
-            },
+            "file_status": {"state": "clean"},
         })
     };
     let rows = [
-        serde_json::json!({"kind":"session_start","session_id":"repo-ui","ts":"2026-12-17T00:00:00.000Z","repository":repo("alpha", Some("main"), false, Some("aaaa111122223333444455556666777788889999"), "clean")}),
+        serde_json::json!({"kind":"session_start","session_id":"repo-ui","ts":"2026-12-17T00:00:00.000Z","repository":repo("alpha", Some("main"), false, Some("aaaa111122223333444455556666777788889999"))}),
         serde_json::json!({"kind":"turn_start","session_id":"repo-ui","ts":"2026-12-17T00:00:01.000Z","turn_id":1}),
         serde_json::json!({"kind":"request_start","session_id":"repo-ui","ts":"2026-12-17T00:00:02.000Z","request_id":1,"turn_id":1,"payload":"payloads/missing.json"}),
-        serde_json::json!({"kind":"repository_update","session_id":"repo-ui","ts":"2026-12-17T00:00:03.000Z","repository":repo("beta", Some("dev"), false, Some("bbbb111122223333444455556666777788889999"), "modified")}),
+        serde_json::json!({"kind":"repository_update","session_id":"repo-ui","ts":"2026-12-17T00:00:03.000Z","repository":repo("beta", Some("dev"), false, Some("bbbb111122223333444455556666777788889999"))}),
         serde_json::json!({"kind":"repository_update","session_id":"repo-ui","ts":"2026-12-17T00:00:04.000Z","repository":null}),
-        serde_json::json!({"kind":"repository_update","session_id":"repo-ui","ts":"2026-12-17T00:00:05.000Z","repository":repo("gamma", None, true, Some("cccc111122223333444455556666777788889999"), "staged_modified")}),
+        serde_json::json!({"kind":"repository_update","session_id":"repo-ui","ts":"2026-12-17T00:00:05.000Z","repository":repo("gamma", None, true, Some("cccc111122223333444455556666777788889999"))}),
         serde_json::json!({"kind":"session_end","session_id":"repo-ui","ts":"2026-12-17T00:00:06.000Z"}),
     ];
     let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
@@ -451,140 +301,60 @@ fn recorded_playback_and_seeking_update_repository_bar() {
     std::fs::write(&path, &text).unwrap();
 
     let mut app = App::load_recording("gev", &path).unwrap();
-    let row = repository_row(&mut app, 140, 24);
-    assert!(
-        row.contains("gamma · detached · cccc111 · Staged+Modified"),
-        "{row}"
-    );
-    let with_repo_height = app.hits.pane_rects[0].1.height;
-
+    app.git_repository = Some(repository(
+        "actual",
+        Some("live-branch"),
+        false,
+        Some("dddd111122223333444455556666777788889999"),
+        RepositoryFileState::Clean,
+    ));
+    let header = header_row(&mut app, 140, 24);
+    assert!(header.contains("live-branch · dddd111"), "{header}");
     app.seek(Duration::ZERO);
-    let row = repository_row(&mut app, 140, 24);
-    assert!(row.contains("alpha · main · aaaa111 · Clean"), "{row}");
-    let full = app
+    assert_eq!(
+        app.ws
+            .default_session()
+            .repository()
+            .repository()
+            .unwrap()
+            .branch
+            .as_deref(),
+        Some("main")
+    );
+    let header = header_row(&mut app, 140, 24);
+    assert!(header.contains("live-branch · dddd111"), "{header}");
+    assert!(!header.contains("alpha"), "{header}");
+
+    app.seek(Duration::from_millis(3500));
+    let recorded = app
         .ws
         .default_session()
         .repository()
         .repository()
         .unwrap()
         .clone();
-    assert_eq!(
-        full.head.as_deref(),
-        Some("aaaa111122223333444455556666777788889999"),
-        "full commit id stays internal"
-    );
-
-    app.seek(Duration::from_millis(3500));
-    let row = repository_row(&mut app, 140, 24);
-    assert!(row.contains("beta · dev · bbbb111 · Modified"), "{row}");
-
+    assert_eq!(recorded.name.as_deref(), Some("beta"));
+    assert_eq!(recorded.branch.as_deref(), Some("dev"));
     app.seek(Duration::from_millis(4000));
-    let text = frame_text(&mut app, 140, 24);
-    assert!(!text.contains("gamma ·"), "{text}");
-    assert!(!text.contains("beta · dev"), "{text}");
     assert_eq!(
         app.ws.default_session().repository(),
         SessionRepository::Cleared
     );
-    assert_eq!(app.hits.pane_rects[0].1.height, with_repo_height + 1);
-
+    let header = header_row(&mut app, 140, 24);
+    assert!(header.contains("live-branch · dddd111"), "{header}");
     app.seek(Duration::from_millis(5500));
-    let row = repository_row(&mut app, 140, 24);
-    assert!(
-        row.contains("gamma · detached · cccc111 · Staged+Modified"),
-        "{row}"
+    let recorded = app
+        .ws
+        .default_session()
+        .repository()
+        .repository()
+        .unwrap()
+        .clone();
+    assert_eq!(recorded.branch, None);
+    assert!(recorded.detached);
+    assert_eq!(
+        recorded.head.as_deref(),
+        Some("cccc111122223333444455556666777788889999")
     );
-    assert_eq!(app.hits.pane_rects[0].1.height, with_repo_height);
-
-    app.seek(Duration::from_millis(1500));
-    let row = repository_row(&mut app, 140, 24);
-    assert!(row.contains("alpha · main · aaaa111 · Clean"), "{row}");
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn detached_head_missing_commit_and_narrow_width_repository_bar() {
-    let head = "1234567890abcdef1234567890abcdef12345678";
-    let detached = repository(
-        "repo-one",
-        None,
-        true,
-        Some(head),
-        RepositoryFileState::Modified,
-    );
-    let mut app = App::from_session(snapshot_with(
-        "aaaa111122223333",
-        SessionTitle::Established("Alpha".into()),
-        SessionRepository::Present(detached),
-    ));
-    let row = repository_row(&mut app, 120, 24);
-    assert!(
-        row.contains("repo-one · detached · 1234567 · Modified"),
-        "{row}"
-    );
-    assert_eq!(
-        app.snapshot()
-            .unwrap()
-            .metadata
-            .repository
-            .repository()
-            .unwrap()
-            .head
-            .as_deref(),
-        Some(head)
-    );
-
-    let mut app = App::from_session(snapshot_with(
-        "aaaa111122223333",
-        SessionTitle::Established("Alpha".into()),
-        SessionRepository::Present(repository(
-            "unborn",
-            Some("main"),
-            false,
-            None,
-            RepositoryFileState::Unavailable,
-        )),
-    ));
-    let row = repository_row(&mut app, 120, 24);
-    assert!(
-        row.contains("unborn · main · no commit · Status unavailable"),
-        "{row}"
-    );
-
-    let long = repository(
-        "a-very-long-repository-name",
-        Some("feature/a-very-long-branch-name"),
-        false,
-        Some(head),
-        RepositoryFileState::StagedModified,
-    );
-    let mut app = App::from_session(snapshot_with(
-        "aaaa111122223333",
-        SessionTitle::Established("Alpha".into()),
-        SessionRepository::Present(long),
-    ));
-    for width in [120, 80, 60, 40] {
-        let row = repository_row(&mut app, width, 24);
-        assert_eq!(row.chars().count(), usize::from(width), "{width}: {row}");
-        assert!(!row.contains(head), "{width}: {row}");
-        if width == 40 {
-            assert!(row.contains('…'), "{width}: {row}");
-        }
-    }
-    let snapshot = app.snapshot().unwrap();
-    let recorded = snapshot.metadata.repository.repository().unwrap();
-    assert_eq!(
-        recorded.name.as_deref(),
-        Some("a-very-long-repository-name")
-    );
-    assert_eq!(
-        recorded.root.as_deref(),
-        Some("/work/a-very-long-repository-name")
-    );
-    assert_eq!(recorded.head.as_deref(), Some(head));
-    assert_eq!(
-        recorded.file_status.state,
-        RepositoryFileState::StagedModified
-    );
-    assert_eq!(recorded.file_status.state.label(), "Staged+Modified");
 }

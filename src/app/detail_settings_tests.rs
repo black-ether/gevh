@@ -186,8 +186,7 @@ fn session_bottom_bar_uses_recorded_start_and_duration_without_fabrication() {
     let duration = crate::session::recorded_duration_label(span).unwrap();
     assert!(bottom.contains(&start), "{bottom}");
     assert!(bottom.contains(&duration), "{bottom}");
-    assert!(bottom.contains("Round"), "{bottom}");
-    for removed in ["1/42", "read only", "diagnostics"] {
+    for removed in ["1/42", "read only", "diagnostics", "Round", "(copy path)"] {
         assert!(!bottom.contains(removed), "{removed} in {bottom}");
     }
 
@@ -232,7 +231,7 @@ fn session_identifier_copies_recording_path_for_adapters_live_and_no_path() {
         let row: String = (0..160)
             .map(|x| terminal.backend().buffer()[(x, 23)].symbol())
             .collect();
-        assert!(row.contains("(copy path)"), "{row}");
+        assert!(!row.contains("(copy path)"), "{row}");
         click(&mut app, rect);
         assert_eq!(
             app.take_clipboard_copy().as_deref(),
@@ -355,7 +354,10 @@ fn detail_settings_popup_keyboard_mouse_persistence_reset_and_sections() {
         "Native expressions",
         "Previous Context",
         "Metadata",
+        "Instructions · developer",
+        "Poll · Write stdin",
         "Command execution",
+        "Tool result status",
         "Execution status",
         "Exit code",
         "Yielded session",
@@ -637,4 +639,254 @@ fn retained_history_settings_do_not_expand_ordinary_round_contract() {
     for excluded in ["Previous Context", "first question", "first answer"] {
         assert!(!copy.contains(excluded), "{excluded} in {copy}");
     }
+}
+
+#[test]
+fn nested_poll_and_instruction_sections_are_independent() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"poll"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2},"payload":{"type":"custom_tool_call","turn_id":"t1","name":"exec","call_id":"p1","input":"text(await tools.write_stdin({session_id:42,chars:\"\"}));"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"custom_tool_call_output","turn_id":"t1","call_id":"p1","output":"poll output"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"polled"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let mut app = App::from_session(reader.finish());
+    let detail = detail_pane(&mut app);
+    app.view_mut().sel = Some(0);
+    let mut terminal = Terminal::new(TestBackend::new(180, 70)).unwrap();
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Execution · exec"), "{screen}");
+    assert!(screen.contains("Poll · Write stdin"), "{screen}");
+
+    app.detail_settings
+        .set_section(SectionKind::PollWriteStdin, SectionState::Hide);
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(!screen.contains("Poll · Write stdin"), "{screen}");
+    assert!(!screen.contains("Poll status"), "{screen}");
+    assert!(screen.contains("Execution · exec"), "{screen}");
+
+    app.detail_settings
+        .set_section(SectionKind::Execution, SectionState::Hide);
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(!screen.contains("Execution · exec"), "{screen}");
+    assert!(!screen.contains("Poll"), "{screen}");
+}
+
+#[test]
+fn instructions_developer_section_setting_is_independent() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"developer","content":"INITIAL-ROUTINE-INSTRUCTIONS"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2},"payload":{"type":"message","role":"user","content":"question"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":2},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"answer one"}}),
+        json!({"type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+        json!({"type":"response_item","metadata":{"history_sequence":4},"payload":{"type":"message","role":"developer","content":"NEW-HARNESS-INPUT"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":5,"sampled_through_sequence":4},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r2","content":"answer two"}}),
+        json!({"type":"token_usage_record","payload":{"response_id":"r2","usage":{"input_tokens":11,"output_tokens":3}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let session = reader.finish();
+    let round2 = session
+        .access()
+        .rounds()
+        .find(|round| round.number() == 2)
+        .expect("round 2")
+        .id()
+        .to_owned();
+    let mut app = App::from_session(session);
+    let detail = detail_pane(&mut app);
+    let slot = app
+        .wall_ids()
+        .iter()
+        .position(|id| id == &round2)
+        .expect("round 2 wall slot");
+    app.view_mut().sel = Some(slot);
+    let mut terminal = Terminal::new(TestBackend::new(180, 70)).unwrap();
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Instructions · developer"), "{screen}");
+    assert!(screen.contains("answer two"), "{screen}");
+
+    app.detail_settings
+        .set_section(SectionKind::InstructionsDeveloper, SectionState::Open);
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("NEW-HARNESS-INPUT"), "{screen}");
+    assert!(screen.contains("answer two"), "{screen}");
+
+    app.detail_settings
+        .set_section(SectionKind::InstructionsDeveloper, SectionState::Hide);
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(!screen.contains("Instructions · developer"), "{screen}");
+    assert!(!screen.contains("NEW-HARNESS-INPUT"), "{screen}");
+    assert!(screen.contains("answer two"), "{screen}");
+}
+
+#[test]
+fn tool_result_status_is_independent_from_tool_invocation_and_payload() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"apply patch"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2},"payload":{"type":"custom_tool_call","turn_id":"t1","name":"apply_patch","call_id":"p1","input":"*** Begin Patch\n*** Update File: src/a.rs\n+hello\n*** End Patch"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"custom_tool_call_output","turn_id":"t1","call_id":"p1","output":"Success. Updated src/a.rs"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"patched"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let mut app = App::from_session(reader.finish());
+    let detail = detail_pane(&mut app);
+    app.view_mut().sel = Some(0);
+    let mut terminal = Terminal::new(TestBackend::new(180, 70)).unwrap();
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Tool · apply_patch"), "{screen}");
+    assert!(screen.contains("*** Begin Patch"), "{screen}");
+    assert!(screen.contains("Result · recorded"), "{screen}");
+
+    app.detail_settings.tool_result_status = false;
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Tool · apply_patch"), "{screen}");
+    assert!(screen.contains("*** Begin Patch"), "{screen}");
+    assert!(!screen.contains("Result · recorded"), "{screen}");
+    let prefs = app.appearance_preferences();
+    assert!(prefs.contains("detail.tool_result_status=false"), "{prefs}");
+    app.detail_settings.reset();
+    assert!(app.detail_settings.tool_result_status);
+}
+
+#[test]
+fn progress_sections_are_numbered_in_session_order_and_stable_under_settings() {
+    use crate::session::document::{self, BlockKind};
+    let session = crate::session::import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    let mut numbers = Vec::new();
+    for round in &rounds {
+        let document = document::round(&session, round);
+        for block in &document.blocks {
+            if block.section_kind != Some(SectionKind::Progress) {
+                continue;
+            }
+            if let BlockKind::Section(title) = &block.kind {
+                assert!(title.starts_with("Progress "), "{title}");
+                let number = title
+                    .strip_prefix("Progress ")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("unnumbered progress section {title}"));
+                numbers.push((round.number(), number, title.clone()));
+            }
+        }
+    }
+    assert!(numbers.len() >= 2, "{numbers:?}");
+    for (index, (_, number, title)) in numbers.iter().enumerate() {
+        assert_eq!(*number, index + 1, "{numbers:?}");
+        assert_eq!(title, &format!("Progress {}", index + 1));
+    }
+
+    let (round_number, ordinal, title) = numbers[0].clone();
+    let round = rounds
+        .iter()
+        .find(|round| round.number() == round_number)
+        .expect("round with progress");
+    let mut settings = DetailSettings::default();
+    settings.set_section(SectionKind::Progress, SectionState::Fold);
+    let mut document = document::round(&session, round);
+    document.apply_detail_settings(&settings, &std::collections::BTreeMap::new());
+    assert!(document.blocks.iter().any(|block| {
+        matches!(&block.kind, BlockKind::Section(found) if found == &title) && block.collapsed
+    }));
+
+    settings.set_section(SectionKind::Progress, SectionState::Hide);
+    let mut document = document::round(&session, round);
+    document.apply_detail_settings(&settings, &std::collections::BTreeMap::new());
+    assert!(!document.blocks.iter().any(|block| {
+        matches!(&block.kind, BlockKind::Section(found) if found.contains("Progress"))
+    }));
+
+    settings.set_section(SectionKind::Progress, SectionState::Open);
+    let mut document = document::round(&session, round);
+    document.apply_detail_settings(&settings, &std::collections::BTreeMap::new());
+    assert!(document.blocks.iter().any(|block| {
+        matches!(&block.kind, BlockKind::Section(found) if found == &title) && !block.collapsed
+    }));
+    assert_eq!(ordinal, 1);
+}
+
+#[test]
+fn pin_and_settings_buttons_are_separated_with_disjoint_hit_regions() {
+    let session = crate::session::import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut app = App::from_session(session);
+    let detail = detail_pane(&mut app);
+    app.view_mut().sel = Some(0);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    let pin = app
+        .hits
+        .detail_pin_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("pin button")
+        .1;
+    let settings = app
+        .hits
+        .detail_settings_buttons
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .expect("settings button")
+        .1;
+    assert!(!pin.intersects(settings), "{pin:?} {settings:?}");
+    assert!(settings.right() < pin.left(), "{settings:?} {pin:?}");
+    assert_eq!(pin.y, settings.y);
+    assert_eq!(pin.height, 1);
+    assert_eq!(settings.height, 1);
+}
+
+#[test]
+fn bottom_bar_removes_mode_and_glyph_indicator_but_keeps_text_emoji_switch() {
+    let session = crate::session::import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut app = App::from_session(session);
+    let (_terminal, rows) = frame_rows(&mut app, 160, 24);
+    let bottom = rows.last().unwrap();
+    for removed in ["(copy path)", " text ", " emoji ", " · Round"] {
+        assert!(!bottom.contains(removed), "{removed} in {bottom}");
+    }
+    assert!(
+        bottom.contains("id1") && bottom.contains("Untitled"),
+        "{bottom}"
+    );
+
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('e'),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        24,
+    );
+    assert_eq!(app.glyphs, Glyphs::Emoji);
+    let (_terminal, rows) = frame_rows(&mut app, 160, 24);
+    let bottom = rows.last().unwrap();
+    assert!(
+        !bottom.contains(" text ") && !bottom.contains(" emoji "),
+        "{bottom}"
+    );
+    assert!(!bottom.contains(" · Round"), "{bottom}");
 }

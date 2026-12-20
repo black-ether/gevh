@@ -458,6 +458,19 @@ fn write_activity_metadata(
             }
         }
     }
+    let provenance = access
+        .execution(activity.id())
+        .map(|execution| execution.recovered_command_provenance())
+        .or_else(|| {
+            access.executions().find_map(|execution| {
+                let lines = execution.recovered_command_provenance_for(activity.id());
+                (!lines.is_empty()).then_some(lines)
+            })
+        })
+        .unwrap_or_default();
+    for line in provenance {
+        push_line(out, &format!("- {}", one_line(&line)));
+    }
     push_line(out, &format!("- Kind: {:?}", activity.kind()));
     push_line(out, &format!("- Label: {}", one_line(view.label)));
     push_line(

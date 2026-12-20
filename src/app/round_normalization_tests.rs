@@ -813,6 +813,21 @@ fn codex_expression_header_triangle_folds_long_expression_and_keeps_command_and_
     assert!(!screen.contains(marker), "{screen}");
     assert!(!screen.contains("UNRESOLVED_UI_PAYLOAD"), "{screen}");
     assert!(!screen.contains("Unresolved Result"), "{screen}");
+    assert!(
+        !screen.contains("expression ownership unresolved"),
+        "{screen}"
+    );
+    assert!(!screen.contains("invocation-level evidence"), "{screen}");
+    app.detail_view_mut(detail).viewport.metadata = true;
+    frame(&mut app, &mut terminal);
+    let metadata = body_text(&app, &terminal, detail);
+    assert!(
+        metadata.contains("Recovered command · invocation-level evidence · Recorded · expression")
+            && metadata.contains("ownership unresolved"),
+        "{metadata}"
+    );
+    app.detail_view_mut(detail).viewport.metadata = false;
+    frame(&mut app, &mut terminal);
     for header in [
         "Codex expression",
         "Recovered native command",

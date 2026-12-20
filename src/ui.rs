@@ -54,7 +54,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     let timeline = app.playback().is_some() && app.show_timeline;
-    let repository = app.repo_bar_shown();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -62,7 +61,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Constraint::Min(6), // the BSP tree: wall pane + whatever was split off it
             Constraint::Length(u16::from(app.show_shortcut_hints)),
             Constraint::Length(u16::from(timeline)),
-            Constraint::Length(u16::from(repository)),
             Constraint::Length(u16::from(app.show_bottom_bar)),
         ])
         .split(area);
@@ -126,11 +124,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_timeline(frame, app, chunks[3], &mut hits);
         app.playback_frame = app.playback().and_then(|p| p.frame_deadline());
     }
-    if repository {
-        draw_repository_bar(frame, app, chunks[4]);
-    }
     if app.show_bottom_bar {
-        draw_bottom_bar(frame, app, chunks[5], &mut hits);
+        draw_bottom_bar(frame, app, chunks[4], &mut hits);
     }
     if app.detail_settings_menu.is_some() {
         draw_detail_settings_popup(frame, app, &palette, &mut hits);
@@ -733,7 +728,7 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
     });
     let height = screen.height.min(match app.settings_page {
         SettingsPage::Shortcuts => 20,
-        SettingsPage::Display => 9,
+        SettingsPage::Display => 8,
         SettingsPage::Theme => 8,
         SettingsPage::Recording => 8,
         SettingsPage::Session => 15,
@@ -755,7 +750,6 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
                 ("2 Bottom bar", app.show_bottom_bar),
                 ("3 Shortcut hint bar", app.show_shortcut_hints),
                 ("4 Playback timeline", app.show_timeline),
-                ("5 Repository bar", app.show_repository_bar),
             ]
             .into_iter()
             .map(|(label, shown)| {
@@ -1227,10 +1221,38 @@ fn format_rate(bytes: u64, compact: bool) -> String {
     }
 }
 
+fn git_checkout_label(repository: &crate::session::Repository) -> Option<String> {
+    if repository.branch.is_none() && !repository.detached && repository.head.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if repository.branch.is_some() || repository.detached {
+        parts.push(repository.branch_label().to_owned());
+    }
+    if let Some(head) = repository.short_head() {
+        parts.push(head);
+    } else if !parts.is_empty() {
+        parts.push("no commit".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let metrics = app.system_metrics;
     let usage = |value: Option<u8>| value.map_or("—".into(), |value| format!("{value}%"));
+    let palette = app.theme.palette();
+    let git = app.git_repository.as_ref().and_then(git_checkout_label);
+    let git_width = git.as_ref().map_or(0, |text| text.width());
     let width = usize::from(area.width);
+    let reserve = if git_width > 0 && width > git_width + 8 {
+        git_width + 2
+    } else if git_width > 0 && git_width <= width {
+        git_width
+    } else {
+        0
+    };
+    let metrics_width = width.saturating_sub(reserve);
+    let width = metrics_width;
     let indicators = |compact| {
         let rates = |value: Option<(u64, u64)>, first_label, second_label| {
             value.map_or("—".into(), |(first, second)| {
@@ -1272,7 +1294,24 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     } else {
         text.to_owned()
     };
-    f.render_widget(Paragraph::new(trunc(&text, width)), area);
+    let metrics_area = Rect::new(area.x, area.y, metrics_width as u16, area.height);
+    f.render_widget(Paragraph::new(trunc(&text, metrics_width)), metrics_area);
+    if let Some(git) = git {
+        if reserve > 0 {
+            let git_area = Rect::new(
+                area.right().saturating_sub(git_width as u16),
+                area.y,
+                git_width as u16,
+                area.height,
+            );
+            f.render_widget(
+                Paragraph::new(trunc(&git, usize::from(git_area.width)))
+                    .right_aligned()
+                    .style(Style::new().fg(palette.muted)),
+                git_area,
+            );
+        }
+    }
 }
 
 /// Draws the wall of one Session view and records its scrollable content rectangle.
@@ -2601,7 +2640,7 @@ fn draw_detail_settings_popup(
     palette: &Palette,
     hits: &mut HitRects,
 ) {
-    use crate::detail_settings::{DetailSettingAction, SectionKind, SectionState};
+    use crate::detail_settings::{DetailSettingAction, SectionState};
     let Some(menu) = app.detail_settings_menu.clone() else {
         return;
     };
@@ -2611,7 +2650,7 @@ fn draw_detail_settings_popup(
     }
     let two_columns = screen.width >= 80;
     let width = if two_columns {
-        screen.width.saturating_sub(2).min(84)
+        screen.width.saturating_sub(2).min(104)
     } else {
         screen.width.saturating_sub(2).min(58)
     };
@@ -2620,31 +2659,41 @@ fn draw_detail_settings_popup(
         .iter()
         .find(|(pane, _)| *pane == menu.pane)
         .map(|(_, rect)| *rect);
+    let all = &DetailSettingAction::ALL;
     let left_entries: Vec<(Option<DetailSettingAction>, &'static str)> = {
         let mut entries = vec![(None, "Summary")];
-        for action in DetailSettingAction::ALL[0..4].iter() {
+        for action in all[0..4].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries.push((None, "Sections"));
-        for action in DetailSettingAction::ALL[4..15].iter() {
+        for action in all[4..18].iter() {
+            entries.push((Some(*action), action.label()));
+        }
+        entries.push((None, "Actions"));
+        for action in all[18..21].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries
     };
     let right_entries: Vec<(Option<DetailSettingAction>, &'static str)> = {
-        let mut entries = vec![(None, "Command execution")];
-        for action in DetailSettingAction::ALL[15..20].iter() {
+        let mut entries = vec![(None, "Instructions")];
+        for action in all[21..26].iter() {
             entries.push((Some(*action), action.label()));
         }
-        entries.push((None, "Actions"));
-        for action in DetailSettingAction::ALL[20..23].iter() {
+        entries.push((None, "Execution operations"));
+        for action in all[26..37].iter() {
+            entries.push((Some(*action), action.label()));
+        }
+        entries.push((None, "Command execution"));
+        for action in all[37..43].iter() {
             entries.push((Some(*action), action.label()));
         }
         entries
     };
 
+    let max_entries = left_entries.len().max(right_entries.len()) as u16;
     let height = if two_columns {
-        screen.height.saturating_sub(2).min(19)
+        screen.height.saturating_sub(2).min(max_entries + 2)
     } else {
         screen.height.saturating_sub(2).min(18)
     };
@@ -2679,6 +2728,7 @@ fn draw_detail_settings_popup(
     let selected = menu
         .selected
         .min(DetailSettingAction::ALL.len().saturating_sub(1));
+    let selected_action = DetailSettingAction::ALL[selected];
 
     let setting_row = |app: &App,
                        action: Option<DetailSettingAction>,
@@ -2769,14 +2819,31 @@ fn draw_detail_settings_popup(
             inner.width.saturating_sub(col_width as u16 + gap),
             inner.height,
         );
+        let visible = inner.height as usize;
+        let left_selected = left_entries
+            .iter()
+            .position(|(action, _)| *action == Some(selected_action));
+        let right_selected = right_entries
+            .iter()
+            .position(|(action, _)| *action == Some(selected_action));
+        let left_first =
+            left_selected.map_or(0, |row| row.saturating_sub(visible.saturating_sub(1)));
+        let right_first =
+            right_selected.map_or(0, |row| row.saturating_sub(visible.saturating_sub(1)));
         let mut left_lines = Vec::new();
-        for (row, (action, label)) in left_entries.iter().enumerate().take(inner.height as usize) {
+        for (row, (action, label)) in left_entries
+            .iter()
+            .enumerate()
+            .skip(left_first)
+            .take(visible)
+        {
+            let screen_row = row - left_first;
             let (line, options) = setting_row(app, *action, label, col_width);
             for (offset, length, option_action) in options {
                 hits.detail_settings_rows.push((
                     Rect::new(
                         left_rect.x.saturating_add(offset as u16),
-                        left_rect.y + row as u16,
+                        left_rect.y + screen_row as u16,
                         length as u16,
                         1,
                     ),
@@ -2784,9 +2851,14 @@ fn draw_detail_settings_popup(
                 ));
             }
             if let Some(action) = action {
-                let rect = Rect::new(left_rect.x, left_rect.y + row as u16, left_rect.width, 1);
+                let rect = Rect::new(
+                    left_rect.x,
+                    left_rect.y + screen_row as u16,
+                    left_rect.width,
+                    1,
+                );
                 hits.detail_settings_rows.push((rect, *action));
-                if *action == DetailSettingAction::ALL[selected] {
+                if *action == selected_action {
                     left_lines.push(styled_selected_line(line, palette));
                     continue;
                 }
@@ -2796,16 +2868,19 @@ fn draw_detail_settings_popup(
         frame.render_widget(Paragraph::new(left_lines), left_rect);
         let right_width = usize::from(right_rect.width);
         let mut right_lines = Vec::new();
-        for (row, (action, label)) in right_entries.iter().enumerate() {
-            if row >= inner.height as usize {
-                break;
-            }
+        for (row, (action, label)) in right_entries
+            .iter()
+            .enumerate()
+            .skip(right_first)
+            .take(visible)
+        {
+            let screen_row = row - right_first;
             let (line, options) = setting_row(app, *action, label, right_width);
             for (offset, length, option_action) in options {
                 hits.detail_settings_rows.push((
                     Rect::new(
                         right_rect.x.saturating_add(offset as u16),
-                        right_rect.y + row as u16,
+                        right_rect.y + screen_row as u16,
                         length as u16,
                         1,
                     ),
@@ -2813,16 +2888,21 @@ fn draw_detail_settings_popup(
                 ));
             }
             if let Some(action) = action {
-                let rect = Rect::new(right_rect.x, right_rect.y + row as u16, right_rect.width, 1);
+                let rect = Rect::new(
+                    right_rect.x,
+                    right_rect.y + screen_row as u16,
+                    right_rect.width,
+                    1,
+                );
                 hits.detail_settings_rows.push((rect, *action));
-                if *action == DetailSettingAction::ALL[selected] {
+                if *action == selected_action {
                     right_lines.push(styled_selected_line(line, palette));
                     continue;
                 }
             }
             right_lines.push(line);
         }
-        if right_lines.len() < inner.height as usize {
+        if right_lines.len() < visible {
             let hint = " Enter/Space change · ←/→ state · Esc close";
             right_lines.push(Line::styled(
                 trunc(hint, right_width),
@@ -2836,19 +2916,20 @@ fn draw_detail_settings_popup(
         entries.extend(right_entries);
         let selected_row = entries
             .iter()
-            .position(|(action, _)| *action == Some(DetailSettingAction::ALL[selected]))
+            .position(|(action, _)| *action == Some(selected_action))
             .unwrap_or(0);
         let visible = inner.height as usize;
         let first = selected_row.saturating_sub(visible.saturating_sub(1));
         let col_width = usize::from(inner.width);
         let mut lines = Vec::new();
         for (row, (action, label)) in entries.iter().enumerate().skip(first).take(visible) {
+            let screen_row = row - first;
             let (line, options) = setting_row(app, *action, label, col_width);
             for (offset, length, option_action) in options {
                 hits.detail_settings_rows.push((
                     Rect::new(
                         inner.x.saturating_add(offset as u16),
-                        inner.y + (row - first) as u16,
+                        inner.y + screen_row as u16,
                         length as u16,
                         1,
                     ),
@@ -2856,9 +2937,9 @@ fn draw_detail_settings_popup(
                 ));
             }
             if let Some(action) = action {
-                let rect = Rect::new(inner.x, inner.y + (row - first) as u16, inner.width, 1);
+                let rect = Rect::new(inner.x, inner.y + screen_row as u16, inner.width, 1);
                 hits.detail_settings_rows.push((rect, *action));
-                if *action == DetailSettingAction::ALL[selected] {
+                if *action == selected_action {
                     lines.push(styled_selected_line(line, palette));
                     continue;
                 }
@@ -2867,7 +2948,6 @@ fn draw_detail_settings_popup(
         }
         frame.render_widget(Paragraph::new(lines), inner);
     }
-    let _ = SectionKind::Metadata;
 }
 
 fn styled_selected_line(line: Line<'static>, palette: &Palette) -> Line<'static> {
@@ -2917,12 +2997,13 @@ fn draw_detail_tab(
     let mut actions_end = button.x;
     let settings_label = "\u{f1de}";
     let settings_width = settings_label.width() as u16;
+    const HEADER_BUTTON_GAP: u16 = 2;
     if settings_width > 0
-        && body.width > pin_width + settings_width
-        && button.x >= body.x + settings_width
+        && body.width > pin_width + HEADER_BUTTON_GAP + settings_width
+        && button.x >= body.x + HEADER_BUTTON_GAP + settings_width
     {
         let settings_button = Rect::new(
-            button.x.saturating_sub(settings_width),
+            button.x.saturating_sub(HEADER_BUTTON_GAP + settings_width),
             body.y,
             settings_width,
             1,
@@ -4014,56 +4095,6 @@ fn draw_timeline(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     );
 }
 
-fn draw_repository_bar(f: &mut Frame, app: &App, area: Rect) {
-    let Some(repository) = app.inspected_repository() else {
-        return;
-    };
-    // Codex records only session-start Git facts; gev records repository
-    // metadata that is explicitly updated during the session.
-    let session_start = app
-        .inspected_record()
-        .is_some_and(|record| record.harness().eq_ignore_ascii_case("codex"));
-    let palette = app.theme.palette();
-    let text = repository_bar_text(&repository, usize::from(area.width), session_start);
-    f.render_widget(
-        Paragraph::new(text).style(Style::new().fg(palette.muted)),
-        area,
-    );
-}
-
-/// Compact recorded repository row. gev shows `name · branch · short-head ·
-/// status`; Codex shows only the branch and commit it recorded, labelled `at
-/// session start` because those values are never refreshed. The values are the
-/// recorded snapshot only and never imply the repository's current on-disk
-/// state; narrow widths truncate the presentation only.
-fn repository_bar_text(
-    repository: &crate::session::Repository,
-    width: usize,
-    session_start: bool,
-) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(name) = &repository.name {
-        parts.push(name.clone());
-    }
-    if !session_start || repository.branch.is_some() || repository.detached {
-        parts.push(repository.branch_label().to_owned());
-    }
-    match repository.short_head() {
-        Some(head) => parts.push(head),
-        None if !session_start => parts.push("no commit".to_owned()),
-        None => {}
-    }
-    if session_start {
-        parts.push("at session start".to_owned());
-    } else {
-        parts.push(repository.file_status.state.label().to_owned());
-    }
-    trunc(&parts.join(" · "), width)
-}
-
 fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     use crate::app::BottomField;
     let palette = app.theme.palette();
@@ -4079,15 +4110,7 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         );
         return;
     }
-    let glyphs = match app.glyphs {
-        Glyphs::Text => " text ",
-        Glyphs::Emoji => " emoji ",
-    };
-    f.render_widget(
-        Paragraph::new(glyphs).style(Style::new().fg(palette.muted)),
-        area,
-    );
-    let mut x = area.x + glyphs.len() as u16;
+    let mut x = area.x;
     let mut area = area;
     if app.playback().is_some() && !app.show_timeline {
         area.width -= timeline_toggle(f, app, area, hits).width;
@@ -4215,10 +4238,6 @@ fn draw_session_bottom_status(
         app.ws.index_title(record)
     };
     let title_text = display_title(&title);
-    let mode = app
-        .focused_session_view()
-        .map_or(WallMode::Round, |id| app.win.views.get(id).mode)
-        .label();
     let id = snapshot.native_id().map(crate::session::short_session_id);
     let clickable_id = id.is_some() && record.recording_path().is_some();
     let span = snapshot.recorded_span();
@@ -4249,12 +4268,8 @@ fn draw_session_bottom_status(
     if let Some(id) = &id {
         push(id.clone(), clickable_id, None, false);
         push(" · ".to_owned(), false, None, false);
-        if clickable_id {
-            push("(copy path) · ".to_owned(), false, Some(5), false);
-        }
     }
-    push(format!("{title_text} · "), false, None, true);
-    push(format!("{mode}"), false, None, false);
+    push(title_text.to_owned(), false, None, true);
     if let Some(start) = &start_text {
         push(format!(" · {start}"), false, None, false);
     }
@@ -4299,13 +4314,20 @@ fn draw_session_bottom_status(
             }
         }
     }
-    // Trim title to fit rather than hiding identity or mode first.
+    // Trim title to fit rather than hiding identity first.
     if width_of(&segments) > budget {
         if let Some(index) = segments.iter().position(|segment| segment.title) {
             let others: usize =
                 width_of(&segments) - UnicodeWidthStr::width(segments[index].text.as_str());
             let room = budget.saturating_sub(others);
-            let suffix = " · ";
+            let suffix = if segments
+                .get(index + 1)
+                .is_some_and(|segment| segment.text.starts_with(" · "))
+            {
+                " · "
+            } else {
+                ""
+            };
             let suffix_w = UnicodeWidthStr::width(suffix);
             if room <= suffix_w + 1 {
                 segments.remove(index);
@@ -4333,6 +4355,11 @@ fn draw_session_bottom_status(
     }
     while segments.last().is_some_and(|segment| segment.text == " · ") {
         segments.pop();
+    }
+    if let Some(last) = segments.last_mut() {
+        if !last.clickable && last.text.ends_with(" · ") {
+            last.text.truncate(last.text.len() - 3);
+        }
     }
     let total = width_of(&segments);
     if total > budget {
@@ -5136,7 +5163,11 @@ mod tests {
             let text: String = (0..width)
                 .map(|x| terminal.backend().buffer()[(x, 11)].symbol())
                 .collect();
-            assert!(text.starts_with(" text "));
+            assert!(
+                !text.contains(" text ") && !text.contains(" emoji "),
+                "{text}"
+            );
+            assert!(!text.trim().is_empty(), "{text}");
             for value in ["Ollama", "--", "p1"] {
                 assert!(text.contains(value), "{text}");
             }
@@ -5380,6 +5411,7 @@ mod tests {
     fn narrow_screen_shows_metrics_above_the_wall_and_glyph_mode_below() {
         let mut app = App::new();
         app.glyphs = Glyphs::Emoji;
+        app.git_repository = None;
         app.system_metrics = crate::metrics::Metrics {
             cpu: Some(100),
             ram: Some(100),
@@ -5399,7 +5431,8 @@ mod tests {
             row(&terminal, 0).split("🗔").next().unwrap().trim(),
             "CPU100% RAM100% Disk R8W4/s Net ↓2↑1…"
         );
-        assert!(row(&terminal, 11).starts_with(" emoji "));
+        assert!(!row(&terminal, 11).contains(" emoji "));
+        assert!(!row(&terminal, 11).trim().is_empty());
 
         terminal.resize(Rect::new(0, 0, 100, 12)).unwrap();
         terminal.backend_mut().resize(100, 12);
@@ -5416,6 +5449,6 @@ mod tests {
         app.system_metrics = crate::metrics::Metrics::default();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(!row(&terminal, 0).contains("GPU"));
-        assert!(row(&terminal, 11).starts_with(" text "));
+        assert!(!row(&terminal, 11).contains(" text "));
     }
 }

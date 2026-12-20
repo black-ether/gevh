@@ -552,9 +552,9 @@ impl App {
             self.win.views.get(id).state(WallMode::Context).size
         });
         let mut output = format!(
-            "top={}\nbottom={}\ntimeline={}\nhints={}\nrepository={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\n",
+            "top={}\nbottom={}\ntimeline={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
-            self.show_repository_bar, self.theme.label(), self.brick_weight.label(),
+            self.theme.label(), self.brick_weight.label(),
             colors.background.label(), colors.input.label(), colors.output.label(),
             colors.request.label(), colors.answer.label(), colors.selection.label(),
             execution.label(), context.label(), colors.profile, colors.thresholds.0,
@@ -617,7 +617,8 @@ impl App {
                     continue;
                 }
                 "repository" => {
-                    self.show_repository_bar = value.parse().unwrap_or(self.show_repository_bar);
+                    // Legacy repository-bar preference; the separate row was
+                    // replaced by top-bar checkout metadata.
                     continue;
                 }
                 "monitor_gev" => {

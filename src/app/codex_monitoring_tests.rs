@@ -1168,22 +1168,15 @@ fn codex_recorded_metadata_reaches_summary_presentation_and_index_title() {
     assert_eq!(summary.working_dir.as_deref(), Some("/work/alpha"));
     assert_eq!(summary.repository, SessionRepository::Present(repository));
 
-    // Presentation: bottom bar shows the index title, and the repository row
-    // shows only recorded fields labelled as session start.
+    // Presentation: bottom bar shows the index title; recorded session-start
+    // metadata stays on the snapshot instead of replacing live top-bar Git info.
     let rows = buffer_rows(&mut app, 160, 24);
     let bottom = &rows[23];
     assert!(bottom.contains("Indexed talk"), "{bottom}");
     assert!(!bottom.contains("Untitled"), "{bottom}");
-    let repository_row = &rows[22];
-    assert!(
-        repository_row.contains("main · abcdef1 · at session start"),
-        "{repository_row}"
-    );
-    assert!(!repository_row.contains("unknown"), "{repository_row}");
-    assert!(
-        !repository_row.contains("Status unavailable"),
-        "{repository_row}"
-    );
+    let top = &rows[0];
+    assert!(!top.contains("main · abcdef1"), "{top}");
+    assert!(!top.contains("at session start"), "{top}");
 
     // Discover reuses the same index title for the active retained session,
     // keeping the index source distinct from recorded metadata.

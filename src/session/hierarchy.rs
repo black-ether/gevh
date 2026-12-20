@@ -713,6 +713,48 @@ impl<'a> ExecutionResource<'a> {
     pub fn operation_count(&self) -> usize {
         self.operations().count()
     }
+    /// Provenance notice for recovered invocation-level native commands.
+    pub(crate) fn recovered_command_provenance(&self) -> Vec<String> {
+        self.recovered_provenance(None)
+    }
+    pub(crate) fn recovered_command_provenance_for(&self, activity_id: &str) -> Vec<String> {
+        self.recovered_provenance(Some(activity_id))
+    }
+    fn recovered_provenance(&self, activity_id: Option<&str>) -> Vec<String> {
+        let recovered: Vec<Evidence> = self
+            .operations()
+            .filter_map(|operation| {
+                let command = operation.command()?;
+                if !command.is_recovered_native() {
+                    return None;
+                }
+                if let Some(id) = activity_id {
+                    let matches_native = command.native().is_some_and(|native| native.id() == id);
+                    let matches_invocation = command.invocation().id() == id;
+                    if !matches_native && !matches_invocation {
+                        return None;
+                    }
+                }
+                Some(command.invocation_evidence())
+            })
+            .collect();
+        let Some(&first) = recovered.first() else {
+            return Vec::new();
+        };
+        let mixed = recovered.iter().any(|evidence| *evidence != first);
+        let noun = if recovered.len() > 1 {
+            "Recovered commands"
+        } else {
+            "Recovered command"
+        };
+        vec![if mixed {
+            format!("{noun} · invocation-level evidence · expression ownership unresolved")
+        } else {
+            format!(
+                "{noun} · invocation-level evidence · {first:?} · expression ownership unresolved"
+            )
+        }]
+    }
     /// Recorded results whose operation ownership could not be established.
     pub fn unresolved_results(&self) -> Vec<super::operations::OperationResult<'a>> {
         self.projected()

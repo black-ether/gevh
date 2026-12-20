@@ -11,29 +11,67 @@ pub(crate) enum SectionKind {
     UserInput,
     Steering,
     HarnessInput,
+    InstructionsBase,
+    InstructionsSystem,
+    InstructionsConfiguration,
+    InstructionsDeveloper,
+    InstructionsInjected,
     Thinking,
     Progress,
     Execution,
+    Action,
+    FileChange,
+    Retrieval,
+    Tool,
     ToolResult,
     FinalAnswer,
     NativeExpression,
+    UnsupportedArguments,
     PreviousContext,
     Metadata,
+    Command,
+    RecoveredCommand,
+    PollWriteStdin,
+    PollWait,
+    Question,
+    Approval,
+    Sleep,
+    Write,
+    OriginalInvocation,
 }
 
 impl SectionKind {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::UserInput,
         Self::Steering,
         Self::HarnessInput,
+        Self::InstructionsBase,
+        Self::InstructionsSystem,
+        Self::InstructionsConfiguration,
+        Self::InstructionsDeveloper,
+        Self::InstructionsInjected,
         Self::Thinking,
         Self::Progress,
         Self::Execution,
+        Self::Action,
+        Self::FileChange,
+        Self::Retrieval,
+        Self::Tool,
         Self::ToolResult,
         Self::FinalAnswer,
         Self::NativeExpression,
+        Self::UnsupportedArguments,
         Self::PreviousContext,
         Self::Metadata,
+        Self::Command,
+        Self::RecoveredCommand,
+        Self::PollWriteStdin,
+        Self::PollWait,
+        Self::Question,
+        Self::Approval,
+        Self::Sleep,
+        Self::Write,
+        Self::OriginalInvocation,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -41,14 +79,33 @@ impl SectionKind {
             Self::UserInput => "User Input",
             Self::Steering => "Steering",
             Self::HarnessInput => "Harness Input",
+            Self::InstructionsBase => "Instructions · base",
+            Self::InstructionsSystem => "Instructions · system",
+            Self::InstructionsConfiguration => "Instructions · configuration",
+            Self::InstructionsDeveloper => "Instructions · developer",
+            Self::InstructionsInjected => "Instructions · injected",
             Self::Thinking => "Thinking",
             Self::Progress => "Progress",
             Self::Execution => "Execution",
+            Self::Action => "Action",
+            Self::FileChange => "File change",
+            Self::Retrieval => "Retrieval",
+            Self::Tool => "Tool",
             Self::ToolResult => "Tool Result",
             Self::FinalAnswer => "Final Answer",
             Self::NativeExpression => "Native expressions",
+            Self::UnsupportedArguments => "Unsupported arguments",
             Self::PreviousContext => "Previous Context",
             Self::Metadata => "Metadata",
+            Self::Command => "Command",
+            Self::RecoveredCommand => "Recovered command",
+            Self::PollWriteStdin => "Poll · Write stdin",
+            Self::PollWait => "Poll · Wait",
+            Self::Question => "Question",
+            Self::Approval => "Approval",
+            Self::Sleep => "Sleep",
+            Self::Write => "Write",
+            Self::OriginalInvocation => "Original invocation",
         }
     }
 
@@ -57,14 +114,33 @@ impl SectionKind {
             Self::UserInput => "user_input",
             Self::Steering => "steering",
             Self::HarnessInput => "harness_input",
+            Self::InstructionsBase => "instructions_base",
+            Self::InstructionsSystem => "instructions_system",
+            Self::InstructionsConfiguration => "instructions_configuration",
+            Self::InstructionsDeveloper => "instructions_developer",
+            Self::InstructionsInjected => "instructions_injected",
             Self::Thinking => "thinking",
             Self::Progress => "progress",
             Self::Execution => "execution",
+            Self::Action => "action",
+            Self::FileChange => "file_change",
+            Self::Retrieval => "retrieval",
+            Self::Tool => "tool",
             Self::ToolResult => "tool_result",
             Self::FinalAnswer => "final_answer",
             Self::NativeExpression => "native_expression",
+            Self::UnsupportedArguments => "unsupported_arguments",
             Self::PreviousContext => "previous_context",
             Self::Metadata => "metadata",
+            Self::Command => "command",
+            Self::RecoveredCommand => "recovered_command",
+            Self::PollWriteStdin => "poll_write_stdin",
+            Self::PollWait => "poll_wait",
+            Self::Question => "question",
+            Self::Approval => "approval",
+            Self::Sleep => "sleep",
+            Self::Write => "write",
+            Self::OriginalInvocation => "original_invocation",
         }
     }
 
@@ -72,6 +148,33 @@ impl SectionKind {
         Self::ALL
             .into_iter()
             .find(|kind| kind.config_name() == name)
+    }
+
+    /// Legacy or broad section categories still govern their more specific
+    /// descendants when no child-specific override exists.
+    pub(crate) fn parent(self) -> Option<Self> {
+        match self {
+            Self::InstructionsBase
+            | Self::InstructionsSystem
+            | Self::InstructionsConfiguration
+            | Self::InstructionsDeveloper
+            | Self::InstructionsInjected => Some(Self::HarnessInput),
+            Self::UnsupportedArguments => Some(Self::NativeExpression),
+            Self::Action
+            | Self::FileChange
+            | Self::Retrieval
+            | Self::Tool
+            | Self::Command
+            | Self::RecoveredCommand
+            | Self::PollWriteStdin
+            | Self::PollWait
+            | Self::Question
+            | Self::Approval
+            | Self::Sleep
+            | Self::Write
+            | Self::OriginalInvocation => Some(Self::Execution),
+            _ => None,
+        }
     }
 
     /// Compact default shown by the settings popup. Documents with no explicit
@@ -82,12 +185,31 @@ impl SectionKind {
             | Self::Steering
             | Self::Progress
             | Self::Execution
-            | Self::FinalAnswer => SectionState::Open,
+            | Self::Action
+            | Self::FileChange
+            | Self::Retrieval
+            | Self::Tool
+            | Self::FinalAnswer
+            | Self::Command
+            | Self::RecoveredCommand
+            | Self::PollWriteStdin
+            | Self::PollWait
+            | Self::Question
+            | Self::Approval
+            | Self::Sleep
+            | Self::Write
+            | Self::UnsupportedArguments => SectionState::Open,
             Self::HarnessInput
+            | Self::InstructionsBase
+            | Self::InstructionsSystem
+            | Self::InstructionsConfiguration
+            | Self::InstructionsDeveloper
+            | Self::InstructionsInjected
             | Self::Thinking
             | Self::ToolResult
             | Self::NativeExpression
-            | Self::PreviousContext => SectionState::Fold,
+            | Self::PreviousContext
+            | Self::OriginalInvocation => SectionState::Fold,
             Self::Metadata => SectionState::Hide,
         }
     }
@@ -156,6 +278,7 @@ pub(crate) enum DetailSettingAction {
     ExecutionDuration,
     ExecutionYieldedSession,
     ExecutionNativeProcess,
+    ToolResultStatus,
     ResetDefaults,
     OriginalEvidence,
     CopyMetadata,
@@ -164,7 +287,7 @@ pub(crate) enum DetailSettingAction {
 }
 
 impl DetailSettingAction {
-    pub(crate) const ALL: [Self; 23] = [
+    pub(crate) const ALL: [Self; 43] = [
         Self::SummaryIdentity,
         Self::SummaryDuration,
         Self::SummaryTokens,
@@ -175,19 +298,39 @@ impl DetailSettingAction {
         Self::Section(SectionKind::Thinking),
         Self::Section(SectionKind::Progress),
         Self::Section(SectionKind::Execution),
+        Self::Section(SectionKind::Action),
+        Self::Section(SectionKind::FileChange),
+        Self::Section(SectionKind::Retrieval),
         Self::Section(SectionKind::ToolResult),
         Self::Section(SectionKind::FinalAnswer),
         Self::Section(SectionKind::NativeExpression),
         Self::Section(SectionKind::PreviousContext),
         Self::Section(SectionKind::Metadata),
+        Self::ResetDefaults,
+        Self::OriginalEvidence,
+        Self::CopyMetadata,
+        Self::Section(SectionKind::InstructionsBase),
+        Self::Section(SectionKind::InstructionsSystem),
+        Self::Section(SectionKind::InstructionsConfiguration),
+        Self::Section(SectionKind::InstructionsDeveloper),
+        Self::Section(SectionKind::InstructionsInjected),
+        Self::Section(SectionKind::Command),
+        Self::Section(SectionKind::RecoveredCommand),
+        Self::Section(SectionKind::PollWriteStdin),
+        Self::Section(SectionKind::PollWait),
+        Self::Section(SectionKind::Question),
+        Self::Section(SectionKind::Approval),
+        Self::Section(SectionKind::Sleep),
+        Self::Section(SectionKind::Write),
+        Self::Section(SectionKind::Tool),
+        Self::Section(SectionKind::UnsupportedArguments),
+        Self::Section(SectionKind::OriginalInvocation),
         Self::ExecutionStatus,
         Self::ExecutionExitCode,
         Self::ExecutionDuration,
         Self::ExecutionYieldedSession,
         Self::ExecutionNativeProcess,
-        Self::ResetDefaults,
-        Self::OriginalEvidence,
-        Self::CopyMetadata,
+        Self::ToolResultStatus,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -202,6 +345,7 @@ impl DetailSettingAction {
             Self::ExecutionDuration => "Duration",
             Self::ExecutionYieldedSession => "Yielded session",
             Self::ExecutionNativeProcess => "Native process identity",
+            Self::ToolResultStatus => "Tool result status",
             Self::ResetDefaults => "Reset defaults",
             Self::OriginalEvidence => "View original evidence",
             Self::CopyMetadata => "Copy metadata",
@@ -221,6 +365,7 @@ pub(crate) struct DetailSettings {
     pub execution_duration: bool,
     pub execution_yielded_session: bool,
     pub execution_native_process: bool,
+    pub tool_result_status: bool,
     /// Explicit persisted section overrides. Absence preserves the compact
     /// content-sensitive default produced by the semantic document.
     sections: BTreeMap<SectionKind, SectionState>,
@@ -238,6 +383,7 @@ impl Default for DetailSettings {
             execution_duration: true,
             execution_yielded_session: true,
             execution_native_process: true,
+            tool_result_status: true,
             sections: BTreeMap::new(),
         }
     }
@@ -245,14 +391,26 @@ impl Default for DetailSettings {
 
 impl DetailSettings {
     pub(crate) fn state(&self, kind: SectionKind) -> SectionState {
-        self.sections
-            .get(&kind)
-            .copied()
+        self.explicit_state_including_parent(kind)
             .unwrap_or_else(|| kind.default_state())
     }
 
     pub(crate) fn explicit_state(&self, kind: SectionKind) -> Option<SectionState> {
         self.sections.get(&kind).copied()
+    }
+
+    pub(crate) fn explicit_state_including_parent(
+        &self,
+        kind: SectionKind,
+    ) -> Option<SectionState> {
+        let mut current = Some(kind);
+        while let Some(candidate) = current {
+            if let Some(state) = self.explicit_state(candidate) {
+                return Some(state);
+            }
+            current = candidate.parent();
+        }
+        None
     }
 
     pub(crate) fn set_section(&mut self, kind: SectionKind, state: SectionState) {
@@ -284,6 +442,9 @@ impl DetailSettings {
             DetailSettingAction::ExecutionNativeProcess => {
                 self.execution_native_process = !self.execution_native_process
             }
+            DetailSettingAction::ToolResultStatus => {
+                self.tool_result_status = !self.tool_result_status
+            }
             _ => return false,
         }
         true
@@ -311,6 +472,7 @@ impl DetailSettings {
             DetailSettingAction::ExecutionDuration => on_off(self.execution_duration),
             DetailSettingAction::ExecutionYieldedSession => on_off(self.execution_yielded_session),
             DetailSettingAction::ExecutionNativeProcess => on_off(self.execution_native_process),
+            DetailSettingAction::ToolResultStatus => on_off(self.tool_result_status),
             DetailSettingAction::ResetDefaults
             | DetailSettingAction::OriginalEvidence
             | DetailSettingAction::CopyMetadata => String::new(),
@@ -361,6 +523,7 @@ impl DetailSettings {
             "detail.execution_native_process={}",
             self.execution_native_process
         );
+        let _ = writeln!(out, "detail.tool_result_status={}", self.tool_result_status);
         for (kind, state) in &self.sections {
             let _ = writeln!(
                 out,
@@ -404,6 +567,9 @@ impl DetailSettings {
                 self.execution_native_process =
                     value.parse().unwrap_or(self.execution_native_process)
             }
+            "detail.tool_result_status" => {
+                self.tool_result_status = value.parse().unwrap_or(self.tool_result_status)
+            }
             _ => {
                 let Some(name) = key.strip_prefix("detail.section.") else {
                     return false;
@@ -439,10 +605,13 @@ mod tests {
         assert_eq!(settings.state(SectionKind::Metadata), SectionState::Hide);
         assert!(!settings.summary_response_status);
         assert!(settings.execution_native_process);
+        assert!(settings.tool_result_status);
         settings.summary_identity = false;
         settings.execution_status = false;
+        settings.tool_result_status = false;
         settings.set_section(SectionKind::UserInput, SectionState::Hide);
         settings.set_section(SectionKind::ToolResult, SectionState::Open);
+        settings.set_section(SectionKind::InstructionsDeveloper, SectionState::Hide);
         let mut out = String::new();
         settings.append_preferences(&mut out);
         let mut restored = DetailSettings::default();
@@ -454,5 +623,25 @@ mod tests {
         assert_eq!(restored, DetailSettings::default());
         assert_eq!(restored.state(SectionKind::UserInput), SectionState::Open);
         assert_eq!(restored.explicit_state(SectionKind::UserInput), None);
+    }
+
+    #[test]
+    fn legacy_section_preferences_govern_specific_sections() {
+        let mut settings = DetailSettings::default();
+        assert!(settings.restore_line("detail.section.harness_input", "Hide"));
+        assert!(settings.restore_line("detail.section.execution", "Fold"));
+        assert_eq!(
+            settings.state(SectionKind::InstructionsDeveloper),
+            SectionState::Hide
+        );
+        assert_eq!(
+            settings.state(SectionKind::PollWriteStdin),
+            SectionState::Fold
+        );
+        settings.set_section(SectionKind::PollWriteStdin, SectionState::Open);
+        assert_eq!(
+            settings.explicit_state_including_parent(SectionKind::PollWriteStdin),
+            Some(SectionState::Open)
+        );
     }
 }
