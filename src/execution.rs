@@ -131,7 +131,7 @@ impl Body<'_> {
         }
     }
 
-    fn section(&mut self, title: &str, focused: bool) {
+    fn section(&mut self, title: &str, focused: bool, foldable: bool, collapsed: bool) {
         if !self.lines.is_empty() {
             self.lines.push(Line::default());
         }
@@ -139,22 +139,13 @@ impl Body<'_> {
         if focused {
             style = style.add_modifier(Modifier::REVERSED);
         }
-        self.lines
-            .push(Line::styled(format!("──── {} ────", clean(title)), style));
-    }
-
-    fn section_collapsed(&mut self, title: &str, focused: bool) {
-        if !self.lines.is_empty() {
-            self.lines.push(Line::default());
-        }
-        let mut style = Style::new().fg(self.palette.accent).bold();
-        if focused {
-            style = style.add_modifier(Modifier::REVERSED);
-        }
-        self.lines.push(Line::styled(
-            format!("──── {} · collapsed ────", clean(title)),
-            style,
-        ));
+        let title = clean(title);
+        let text = if foldable {
+            format!("{} {title}", if collapsed { "▸" } else { "▾" })
+        } else {
+            title
+        };
+        self.lines.push(Line::styled(text, style));
     }
     fn plain(&mut self, t: &str) {
         self.lines.extend(
@@ -214,7 +205,7 @@ impl Body<'_> {
 
     fn block(&mut self, kind: &document::BlockKind) {
         match kind {
-            document::BlockKind::Section(title) => self.section(title, false),
+            document::BlockKind::Section(title) => self.section(title, false, false, false),
             document::BlockKind::Metrics(text) => self.metrics(text.clone()),
             document::BlockKind::Field { key, value, .. } => self.field(key, value),
             document::BlockKind::Text(text) => self.plain(text),
@@ -247,12 +238,9 @@ impl Body<'_> {
                 collapsed = document.blocks[index].collapsed;
                 let focused =
                     !key.is_empty() && self.focused_section.as_deref() == Some(key.as_str());
-                if collapsed {
-                    self.section_collapsed(&title, focused);
-                } else {
-                    self.section(&title, focused);
-                }
-                if !key.is_empty() {
+                let foldable = !key.is_empty();
+                self.section(&title, focused, foldable, collapsed);
+                if foldable {
                     self.sections.push(DetailSection {
                         key,
                         line: self.lines.len() - 1,
@@ -1197,6 +1185,13 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
     }
     lines.push(format!("Source {}", s.source));
     lines.push(format!("Activity ID {}", a.id));
+    if let Some(index) = s.semantic_projection().activity_index(&a.id) {
+        if let Some(execution) = s.semantic_projection().execution(index) {
+            for reason in execution.unsupported_reasons() {
+                lines.push(format!("Codex expression · {reason}"));
+            }
+        }
+    }
     if let Some(turn) = &a.turn {
         lines.push(format!("Turn {turn}"))
     }
@@ -1308,6 +1303,30 @@ mod tests {
         .map(|line| line.to_string())
         .collect()
     }
+    #[test]
+    fn detail_section_headers_use_triangles_only_for_foldable_sections() {
+        let palette = crate::appearance::Theme::default().palette();
+        let mut body = Body {
+            lines: vec![],
+            palette: &palette,
+            reveal: None,
+            focused_section: None,
+            sections: Vec::new(),
+        };
+        body.section("Folded", false, true, true);
+        body.section("Unfolded", false, true, false);
+        body.section("Heading", false, false, false);
+        let texts: Vec<String> = body.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(texts, ["▸ Folded", "", "▾ Unfolded", "", "Heading"]);
+        for line in &body.lines {
+            assert!(!line.to_string().contains('─'), "{}", line);
+        }
+        assert_eq!(unicode_width::UnicodeWidthStr::width("▸"), 1);
+        assert_eq!(unicode_width::UnicodeWidthStr::width("▾"), 1);
+        assert_eq!(body.lines[0].style.fg, Some(palette.accent));
+        assert!(body.lines[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
     #[test]
     fn imported_targets_must_be_local_regular_files() {
         let root = std::env::current_dir().unwrap();
@@ -1627,8 +1646,8 @@ mod tests {
             let text = detail(&s, tool).join("\n");
             assert!(
                 text.contains("Child Command")
-                    && text.contains("──── Action · example_tool ────")
-                    && text.contains("──── Tool Result ────")
+                    && text.contains("▾ Action · example_tool")
+                    && text.contains("Tool Result")
             );
         }
     }
@@ -1708,7 +1727,7 @@ mod tests {
         // The lengthy Codex Tool Result is collapsed by default in Detail; the
         // complete semantic content remains available through full Markdown.
         let collapsed = primary(&s, 0);
-        assert!(collapsed.contains("Tool Result · collapsed"), "{collapsed}");
+        assert!(collapsed.contains("▸ Tool Result"), "{collapsed}");
         let text = s.markdown().activity_content(&s.activities[0].id).unwrap();
         assert!(text.contains(script));
         assert!(text.contains("## Action · exec"), "{text}");
@@ -1754,12 +1773,11 @@ mod tests {
         assert!(primary(&s, 1).contains("$ git -c \"a b\""));
         assert!(primary(&s, 1).ends_with("(empty)"));
         let text = primary(&s, 2);
-        assert!(text.contains(
-            "──── Action · Move ────\nPath  src/ui.rs\nDestination  src/new.rs\none\ntwo"
-        ));
-        assert!(text.contains(
-            "──── Tool Result · output ────\n(empty)\n\n──── Tool Result · error output ────\nwarning"
-        ));
+        assert!(
+            text.contains("▾ Action · Move\nPath  src/ui.rs\nDestination  src/new.rs\none\ntwo")
+        );
+        assert!(text
+            .contains("▾ Tool Result · output\n(empty)\n\n▾ Tool Result · error output\nwarning"));
         assert_eq!(
             file(&s, &s.activities[2]),
             workspace_file("src/ui.rs", None)
@@ -1772,7 +1790,7 @@ mod tests {
         let first = primary(&s, 0);
         assert!(first.contains("Model  fixture") && first.contains("Question: retrieve fixture"));
         let retrieval = primary(&s, 1);
-        assert!(retrieval.starts_with("──── Action ────\nNEED: lines 2-2\n\n──── Tool Result ────"));
+        assert!(retrieval.starts_with("▾ Action\nNEED: lines 2-2\n\n▾ Tool Result"));
         assert!(retrieval.contains("fixture data"));
         let next = primary(&s, 2);
         assert!(!next.contains("Question: retrieve fixture"));

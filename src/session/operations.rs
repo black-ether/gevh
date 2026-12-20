@@ -3884,6 +3884,16 @@ impl ProjectedExecution {
     pub(crate) fn status(&self) -> Status {
         self.status
     }
+
+    pub(crate) fn unsupported_reasons(&self) -> Vec<&'static str> {
+        self.operations
+            .iter()
+            .filter_map(|operation| match operation {
+                ProjectedOperation::Unsupported(unsupported) => Some(unsupported.reason),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 struct ProjectedParsedOutput {

@@ -4248,7 +4248,7 @@ mod tests {
             let screen = terminal.backend().to_string();
             assert!(screen.contains(title) && screen.contains(body), "{screen}");
             if i == 0 {
-                assert!(screen.contains("──── Progress ────"), "{screen}");
+                assert!(screen.contains("▾ Progress"), "{screen}");
             }
             assert!(!screen.contains(" read") && !screen.contains(" write"));
         }
@@ -4412,9 +4412,9 @@ mod tests {
                 .collect::<Vec<_>>();
             let screen = rows.join("\n");
             assert!(screen.contains("Round 01 ·"), "{screen}");
-            assert!(screen.contains("Unsupported expression"), "{screen}");
+            assert!(screen.contains("Codex expression"), "{screen}");
             assert!(screen.contains("text(await run())"), "{screen}");
-            assert!(screen.contains("Unresolved Result"), "{screen}");
+            assert!(!screen.contains("Unresolved Result"), "{screen}");
             assert!(!screen.contains("first"), "{screen}");
             assert!(!screen.contains("second"), "{screen}");
             assert!(!screen.contains("Supplementary"), "{screen}");

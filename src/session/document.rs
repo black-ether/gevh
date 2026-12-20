@@ -1972,28 +1972,10 @@ fn render_operation(
             super::operations::OperationKind::Sleep => "Sleep",
             super::operations::OperationKind::Write => "Write",
             super::operations::OperationKind::Generic => "Generic tool",
-            super::operations::OperationKind::Unsupported => "Unsupported expression",
+            super::operations::OperationKind::Unsupported => "Codex expression",
         }
     };
-    document.push_section(
-        &format!("Operation {} · {title}", operation.index() + 1),
-        false,
-        None,
-    );
-    document.metrics(
-        format!(
-            "Evidence · {:?} · invocation {}",
-            operation.invocation_evidence(),
-            operation.invocation_id()
-        ),
-        None,
-    );
-    if recovered_native {
-        document.metrics(
-            "Invocation-level native evidence · expression ownership unresolved".into(),
-            None,
-        );
-    }
+    document.push_section(&title, false, None);
     if operation.is_parsed_only()
         && operation.kind() != super::operations::OperationKind::Approval
         && operation.kind() != super::operations::OperationKind::Unsupported
@@ -2016,15 +1998,7 @@ fn render_operation(
     } else if let Some(generic) = operation.generic() {
         render_generic(document, generic, invocation_line)
     } else if let Some(unsupported) = operation.unsupported() {
-        document.metrics(format!("Unsupported · {}", unsupported.reason()), None);
         document.code("text", unsupported.raw(), text_reveal);
-        document.metrics(
-            format!(
-                "Unsupported evidence · {:?} · no result assigned",
-                unsupported.invocation_evidence()
-            ),
-            None,
-        );
         None
     } else {
         None
@@ -2895,6 +2869,25 @@ fn render_execution(
                 .map(|command| (operation.source_line(), command))
         })
         .collect();
+    if !recovered_commands.is_empty() {
+        let first = recovered_commands[0].1.invocation_evidence();
+        let mixed = recovered_commands
+            .iter()
+            .any(|(_, command)| command.invocation_evidence() != first);
+        let noun = if recovered_commands.len() > 1 {
+            "Recovered commands"
+        } else {
+            "Recovered command"
+        };
+        let label = if mixed {
+            format!("{noun} · invocation-level evidence · expression ownership unresolved")
+        } else {
+            format!(
+                "{noun} · invocation-level evidence · {first:?} · expression ownership unresolved"
+            )
+        };
+        document.metrics(label, None);
+    }
     let command_count = parsed_operations
         .iter()
         .filter(|operation| operation.kind() == super::operations::OperationKind::Command)
@@ -2960,8 +2953,9 @@ fn render_execution(
             }
             super::operations::OperationKind::Unsupported => {
                 if let Some(unsupported) = operation.unsupported() {
-                    document.push_section("Unsupported expression", false, None);
-                    document.metrics(format!("Unsupported · {}", unsupported.reason()), None);
+                    let stats = text_stats(unsupported.raw());
+                    let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+                    document.push_section("Codex expression", collapsed, None);
                     document.code("text", unsupported.raw(), text_reveal);
                 }
                 None
@@ -2979,28 +2973,9 @@ fn render_execution(
             "Recovered native command".to_owned()
         };
         document.push_section(&title, false, None);
-        document.metrics(
-            format!(
-                "Invocation association · {:?} · expression ownership unresolved",
-                command.invocation_evidence()
-            ),
-            None,
-        );
         if let Some(gate) = render_command_compact(document, command, *source_line, policy) {
             merge_gate(&mut execution_gate, Some(gate.line), gate.units);
         }
-    }
-    for result in execution.unresolved_results() {
-        document.push_section("Unresolved Result", false, None);
-        document.metrics(
-            "Not assigned to any parsed operation · payload available in Metadata".into(),
-            None,
-        );
-        merge_gate(
-            &mut execution_gate,
-            result.source_line(),
-            output_units(&result_display_text(&result)),
-        );
     }
     if operations.is_empty() {
         document.gated_metrics(
@@ -3084,16 +3059,6 @@ fn render_execution_titled(
         if let Some(gate) = render_operation(document, session, operation) {
             merge_gate(&mut execution_gate, Some(gate.line), gate.units);
         }
-    }
-    for result in execution.unresolved_results() {
-        document.push_section("Unresolved Result", false, None);
-        document.metrics("Not assigned to any parsed operation".into(), None);
-        render_result(document, &result);
-        merge_gate(
-            &mut execution_gate,
-            result.source_line(),
-            output_units(&result_display_text(&result)),
-        );
     }
     document.gated_metrics(
         format!("Execution status · {}", status_name(status)),

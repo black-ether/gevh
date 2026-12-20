@@ -3287,18 +3287,14 @@ await eval(load('missing'))('second');"#;
     assert_eq!(execution.unresolved_results().len(), 1);
 
     let body = round_body(&session, rounds[0]);
-    assert_eq!(
-        body.matches("## Unsupported expression").count(),
-        2,
-        "{body}"
-    );
+    assert_eq!(body.matches("## Codex expression").count(), 2, "{body}");
     assert_eq!(
         body.matches("## Recovered native command").count(),
         2,
         "{body}"
     );
     let last_unsupported = body
-        .rfind("## Unsupported expression")
+        .rfind("## Codex expression")
         .expect("unsupported section");
     let recovered = body
         .find("## Recovered native command")
@@ -3308,6 +3304,184 @@ await eval(load('missing'))('second');"#;
     assert!(body.contains("Process · 43545"), "{body}");
     assert!(body.contains("Yielded · session 43545"), "{body}");
     assert!(!body.contains("Yielded · session 43546"), "{body}");
+    assert!(!body.contains("## Unresolved Result"), "{body}");
+    assert!(!body.contains("redefined helper"), "{body}");
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(metadata.contains("redefined helper"), "{metadata}");
+    assert!(metadata.contains("Unresolved result · raw"), "{metadata}");
+}
+
+#[test]
+fn codex_expression_detail_folds_long_raw_and_keeps_commands_and_metadata() {
+    let marker = "LONG_EXPRESSION_MARKER";
+    let long_input = format!(
+        "await eval(load('missing'))('{marker}{}');",
+        "x".repeat(300)
+    );
+    let rows = vec![
+        user(1, "run long expression"),
+        custom_call_row(2, "call-long", &long_input),
+        custom_output_row(
+            3,
+            "call-long",
+            exec_output(vec![input_text("MEANINGFUL-UNRESOLVED-PAYLOAD")]),
+        ),
+        owned_command_row(
+            4,
+            "native-long",
+            "echo recovered actual command",
+            "C:/repo",
+            Some(5001),
+            "call-long",
+            2050,
+            2250,
+            "failed",
+            1,
+            "native output",
+        ),
+        usage("response-long", 10, 2),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    assert_eq!(rounds.len(), 1);
+    let raw_expression = rounds[0]
+        .executions()
+        .next()
+        .expect("execution")
+        .operations()
+        .find_map(|operation| operation.unsupported().map(|op| op.raw().to_owned()))
+        .expect("unsupported expression");
+
+    let body = round_body(&session, rounds[0]);
+    assert!(body.contains("## Execution · exec"), "{body}");
+    assert!(!body.contains(marker), "{body}");
+    assert!(!body.contains("redefined helper"), "{body}");
+    assert!(!body.contains("## Unresolved Result"), "{body}");
+    assert!(!body.contains("MEANINGFUL-UNRESOLVED-PAYLOAD"), "{body}");
+    assert!(body.contains("## Recovered native command"), "{body}");
+    assert!(body.contains("echo recovered actual command"), "{body}");
+    assert!(body.contains("expression ownership unresolved"), "{body}");
+    assert!(body.contains("Process · 5001"), "{body}");
+    assert!(body.contains("Outcome · Exit 1 · Failed"), "{body}");
+
+    let document = crate::session::document::round(&session, &rounds[0]);
+    let expression = document
+        .blocks
+        .iter()
+        .find_map(|block| match &block.kind {
+            crate::session::document::BlockKind::Section(title) if title == "Codex expression" => {
+                Some((block.section_key.clone(), block.collapsed))
+            }
+            _ => None,
+        })
+        .expect("codex expression section");
+    assert!(expression.1, "long expression is folded by default");
+    let mut expansion = std::collections::BTreeMap::new();
+    expansion.insert(expression.0, true);
+    let expanded = crate::session::round_content_with_expansion(&session, rounds[0], &expansion);
+    assert!(expanded.contains("## Codex expression"), "{expanded}");
+    assert!(expanded.contains(&raw_expression), "{expanded}");
+    assert!(
+        expanded.contains("echo recovered actual command"),
+        "{expanded}"
+    );
+
+    let metadata = crate::session::round_document_activity(&session, rounds[0]);
+    assert!(
+        metadata.contains("redefined helper is not a recognized literal pattern"),
+        "{metadata}"
+    );
+    assert!(metadata.contains(marker), "{metadata}");
+    assert!(
+        metadata.contains("MEANINGFUL-UNRESOLVED-PAYLOAD"),
+        "{metadata}"
+    );
+    let metadata_screen = crate::execution::round_metadata(&session, rounds[0])
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        metadata_screen
+            .contains("Codex expression · redefined helper is not a recognized literal pattern"),
+        "{metadata_screen}"
+    );
+}
+
+#[test]
+fn codex_expression_detail_combines_recognized_expression_with_its_command() {
+    let rows = vec![
+        user(1, "run recognized"),
+        custom_call_row(
+            2,
+            "call-recognized",
+            r#"text(await tools.exec_command({cmd:"echo recognized"}));"#,
+        ),
+        custom_output_row(
+            3,
+            "call-recognized",
+            exec_output(vec![chunk_text(json!({
+                "chunk_id": "c1",
+                "wall_time_seconds": 0.1,
+                "exit_code": 0,
+                "output": "recognized output"
+            }))]),
+        ),
+        owned_command_row(
+            4,
+            "native-recognized",
+            "echo recognized",
+            "C:/repo",
+            Some(6001),
+            "call-recognized",
+            2050,
+            2150,
+            "completed",
+            0,
+            "recognized output",
+        ),
+        usage("response-recognized", 10, 2),
+    ];
+    let session = codex_rows(&rows);
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    let execution = rounds[0].executions().next().expect("execution");
+    let command = execution
+        .operations()
+        .find_map(|operation| operation.command().cloned())
+        .expect("command");
+    assert!(!command.is_recovered_native());
+    assert!(command.native().is_some());
+
+    let body = round_body(&session, rounds[0]);
+    assert!(body.contains("## Execution · exec"), "{body}");
+    assert!(body.contains("echo recognized"), "{body}");
+    assert_eq!(body.matches("echo recognized").count(), 1, "{body}");
+    assert!(!body.contains("text(await tools.exec_command"), "{body}");
+    assert!(!body.contains("## Codex expression"), "{body}");
+    assert!(!body.contains("## Recovered native command"), "{body}");
+    assert!(!body.contains("## Command 1"), "{body}");
+}
+
+#[test]
+fn codex_expression_without_recovered_command_remains_visible_without_notice() {
+    let session = exec_session(
+        "await eval(load('missing'))('no native command');",
+        exec_output(vec![input_text("payload only")]),
+    );
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    let body = round_body(&session, rounds[0]);
+    assert!(body.contains("## Codex expression"), "{body}");
+    assert!(
+        body.contains("eval(load('missing'))('no native command')"),
+        "{body}"
+    );
+    assert!(!body.contains("## Recovered native command"), "{body}");
+    assert!(!body.contains("## Unresolved Result"), "{body}");
+    assert!(!body.contains("payload available in Metadata"), "{body}");
+    assert!(!body.contains("Not interpreted"), "{body}");
 }
 
 #[test]

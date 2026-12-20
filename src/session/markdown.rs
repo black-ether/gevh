@@ -446,6 +446,17 @@ fn write_activity_metadata(
         out,
         &format!("- Activity ID: {}", inline_code(activity.id())),
     );
+    if let Some(index) = access
+        .session()
+        .semantic_projection()
+        .activity_index(activity.id())
+    {
+        if let Some(execution) = access.session().semantic_projection().execution(index) {
+            for reason in execution.unsupported_reasons() {
+                push_line(out, &format!("- Codex expression: {}", inline_code(reason)));
+            }
+        }
+    }
     push_line(out, &format!("- Kind: {:?}", activity.kind()));
     push_line(out, &format!("- Label: {}", one_line(view.label)));
     push_line(
@@ -953,6 +964,26 @@ pub(crate) fn supplementary_document(session: &Session) -> String {
             ),
         );
         write_activity_metadata(&mut out, &access, activity, &view, false);
+        if let Some(execution) = access
+            .executions()
+            .find(|execution| execution.id() == activity.id())
+        {
+            let unresolved = execution.unresolved_results();
+            if !unresolved.is_empty() {
+                heading(&mut out, 3, "Unresolved result · raw");
+                for result in unresolved {
+                    if let Some(value) = result.value() {
+                        write_fenced(
+                            &mut out,
+                            &serde_json::to_string_pretty(value).unwrap_or_default(),
+                            "json",
+                        );
+                    } else if let Some(text) = result.text() {
+                        write_fenced(&mut out, text, "text");
+                    }
+                }
+            }
+        }
     }
     out
 }

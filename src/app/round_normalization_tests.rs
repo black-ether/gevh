@@ -287,8 +287,8 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     let mut terminal = Terminal::new(TestBackend::new(200, 100)).unwrap();
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("Result · collapsed"), "{screen}");
-    assert!(screen.contains("Thinking · collapsed"), "{screen}");
+    assert!(screen.contains("▸ Result"), "{screen}");
+    assert!(screen.contains("▸ Thinking"), "{screen}");
     assert!(screen.contains("Steering"), "{screen}");
     assert!(!screen.contains("tool row 0"), "{screen}");
     assert!(!screen.contains("thinking row 0"), "{screen}");
@@ -299,8 +299,9 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("tool row 0"), "{screen}");
-    assert!(!screen.contains("Result · collapsed"), "{screen}");
-    assert!(screen.contains("Thinking · collapsed"), "{screen}");
+    assert!(!screen.contains("▸ Result"), "{screen}");
+    assert!(screen.contains("▾ Result"), "{screen}");
+    assert!(screen.contains("▸ Thinking"), "{screen}");
     assert!(!screen.contains("thinking row 0"), "{screen}");
 
     // A second section expands independently.
@@ -309,7 +310,8 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("tool row 0"), "{screen}");
     assert!(screen.contains("thinking row 0"), "{screen}");
-    assert!(!screen.contains("Thinking · collapsed"), "{screen}");
+    assert!(!screen.contains("▸ Thinking"), "{screen}");
+    assert!(screen.contains("▾ Thinking"), "{screen}");
 
     // Collapsing the first section leaves the second expanded.
     click_section(&mut app, detail, "Result");
@@ -317,7 +319,7 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     let screen = body_text(&app, &terminal, detail);
     assert!(!screen.contains("tool row 0"), "{screen}");
     assert!(screen.contains("thinking row 0"), "{screen}");
-    assert!(screen.contains("Result · collapsed"), "{screen}");
+    assert!(screen.contains("▸ Result"), "{screen}");
 
     // A default-expanded section collapses and restores independently as well.
     click_section(&mut app, detail, "Steering");
@@ -423,7 +425,7 @@ fn grouped_detail_sections_are_keyboard_accessible_and_per_view() {
     frame(&mut app, &mut terminal);
     let title = focused.split('\u{1f}').next().unwrap();
     assert!(
-        !body_text(&app, &terminal, left).contains(&format!("{title} · collapsed")),
+        !body_text(&app, &terminal, left).contains(&format!("▸ {title}")),
         "{}",
         body_text(&app, &terminal, left)
     );
@@ -435,7 +437,7 @@ fn grouped_detail_sections_are_keyboard_accessible_and_per_view() {
     key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
     assert!(
-        !body_text(&app, &terminal, left).contains(&format!("{title} · collapsed")),
+        !body_text(&app, &terminal, left).contains(&format!("▸ {title}")),
         "{}",
         body_text(&app, &terminal, left)
     );
@@ -546,12 +548,12 @@ fn grouped_detail_header_mouse_click_uses_rendered_rows() {
         .map(|(_, rect)| *rect)
         .unwrap();
     let screen = body_text(&app, &terminal, detail);
-    let before_collapsed = screen.matches("Result · collapsed").count();
+    let before_collapsed = screen.matches("▸ Result").count();
     assert_eq!(before_collapsed, 1);
     let rows: Vec<&str> = screen.lines().collect();
     let row = rows
         .iter()
-        .position(|line| line.contains("Result · collapsed"))
+        .position(|line| line.contains("▸ Result"))
         .expect("result header row");
     let (rect, key) = app
         .hits
@@ -575,7 +577,7 @@ fn grouped_detail_header_mouse_click_uses_rendered_rows() {
     );
     assert_eq!(
         body_text(&app, &terminal, detail)
-            .matches("Result · collapsed")
+            .matches("▸ Result")
             .count(),
         before_collapsed - 1
     );
@@ -658,10 +660,7 @@ fn keyboard_section_focus_scrolls_into_view_when_detail_is_short() {
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     let title = focused.split('\u{1f}').next().unwrap();
-    assert!(
-        !screen.contains(&format!("{title} · collapsed")),
-        "{screen}"
-    );
+    assert!(!screen.contains(&format!("▸ {title}")), "{screen}");
 }
 
 fn standalone_tool_session() -> crate::session::Session {
@@ -715,19 +714,17 @@ fn standalone_brick_detail_sections_toggle_mouse_keyboard_and_copy() {
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("Execution · exec"), "{screen}");
+    assert!(screen.contains("▾ Codex expression"), "{screen}");
     assert!(screen.contains("await run()"), "{screen}");
     assert_eq!(screen.matches("await run()").count(), 1, "{screen}");
 
-    click_section(&mut app, detail, "Unsupported expression");
+    click_section(&mut app, detail, "Codex expression");
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(
-        screen.contains("Unsupported expression · collapsed"),
-        "{screen}"
-    );
+    assert!(screen.contains("▸ Codex expression"), "{screen}");
     let markdown = detail_copy(&mut app, detail);
     assert!(!markdown.contains("await run()"), "{markdown}");
-    click_section(&mut app, detail, "Unsupported expression");
+    click_section(&mut app, detail, "Codex expression");
     frame(&mut app, &mut terminal);
     let markdown = detail_copy(&mut app, detail);
     assert!(markdown.contains("await run()"), "{markdown}");
@@ -737,6 +734,184 @@ fn standalone_brick_detail_sections_toggle_mouse_keyboard_and_copy() {
     let metadata = detail_copy(&mut app, detail);
     assert!(metadata.contains("- Activity ID:"), "{metadata}");
     assert!(metadata.contains("await run()"), "{metadata}");
+}
+
+#[test]
+fn codex_expression_header_triangle_folds_long_expression_and_keeps_command_and_metadata() {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let marker = "LONG_UI_EXPRESSION_MARKER";
+    let long = format!(
+        "await eval(load('missing'))('{marker}{}');",
+        "x".repeat(300)
+    );
+    let mut reader =
+        Ingestor::new("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in [
+        json!({
+            "timestamp": "2026-01-01T00:00:02.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "call-ui",
+                "status": "completed",
+                "input": long
+            }
+        }),
+        json!({
+            "timestamp": "2026-01-01T00:00:03.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call-ui",
+                "output": [
+                    {"type": "input_text", "text": "Script completed\nWall time 0.5 seconds\nOutput:\n"},
+                    {"type": "input_text", "text": "UNRESOLVED_UI_PAYLOAD"}
+                ]
+            }
+        }),
+        json!({
+            "timestamp": "2026-01-01T00:00:04.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "started_at_ms": 1767225602050_u64,
+                "completed_at_ms": 1767225602250_u64,
+                "item": {
+                    "id": "native-ui",
+                    "type": "CommandExecution",
+                    "command": ["pwsh", "-Command", "echo recovered ui"],
+                    "cwd": "C:/repo",
+                    "source": "unified_exec",
+                    "status": "failed",
+                    "exit_code": 1,
+                    "aggregated_output": "native ui output",
+                    "durationMs": 200,
+                    "parent_call_id": "call-ui",
+                    "process_id": 7001
+                }
+            }
+        }),
+    ] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let mut app = App::from_session(reader.finish());
+    let wall = app.win.layout.focus();
+    let detail = split_detail(&mut app);
+    let view = app.view_id(wall, None).unwrap();
+    app.win.views.get_mut(view).sel = Some(0);
+    let mut terminal = Terminal::new(TestBackend::new(180, 80)).unwrap();
+    frame(&mut app, &mut terminal);
+
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("▸ Codex expression"), "{screen}");
+    assert!(screen.contains("▾ Recovered native command"), "{screen}");
+    assert!(screen.contains("echo recovered ui"), "{screen}");
+    assert!(screen.contains("Process · 7001"), "{screen}");
+    assert!(screen.contains("Outcome · Exit 1 · Failed"), "{screen}");
+    assert!(!screen.contains(marker), "{screen}");
+    assert!(!screen.contains("UNRESOLVED_UI_PAYLOAD"), "{screen}");
+    assert!(!screen.contains("Unresolved Result"), "{screen}");
+    for header in [
+        "Codex expression",
+        "Recovered native command",
+        "Execution · exec",
+    ] {
+        let line = screen
+            .lines()
+            .find(|line| line.contains(header))
+            .unwrap_or_else(|| panic!("missing {header} in {screen}"));
+        assert!(!line.contains('─'), "dash header: {line}");
+    }
+
+    // Mouse disclosure toggles the folded long expression while the recovered
+    // command remains visible.
+    click_section(&mut app, detail, "Codex expression");
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("▾ Codex expression"), "{screen}");
+    assert!(screen.contains(marker), "{screen}");
+    assert!(screen.contains("echo recovered ui"), "{screen}");
+    let expanded_copy = detail_copy(&mut app, detail);
+    assert!(expanded_copy.contains(marker), "{expanded_copy}");
+    assert!(
+        expanded_copy.contains("echo recovered ui"),
+        "{expanded_copy}"
+    );
+    assert!(
+        !expanded_copy.contains("redefined helper"),
+        "{expanded_copy}"
+    );
+    assert!(
+        !expanded_copy.contains("UNRESOLVED_UI_PAYLOAD"),
+        "{expanded_copy}"
+    );
+
+    click_section(&mut app, detail, "Codex expression");
+    frame(&mut app, &mut terminal);
+    let collapsed_copy = detail_copy(&mut app, detail);
+    assert!(!collapsed_copy.contains(marker), "{collapsed_copy}");
+    assert!(
+        collapsed_copy.contains("echo recovered ui"),
+        "{collapsed_copy}"
+    );
+
+    // Existing keyboard disclosure controls toggle the same expression header.
+    app.win.layout.set_focus(detail);
+    frame(&mut app, &mut terminal);
+    let mut focused = None;
+    for _ in 0..10 {
+        focused = app
+            .detail_view(detail)
+            .and_then(|view| view.viewport.focused_section())
+            .map(str::to_owned);
+        if focused
+            .as_deref()
+            .is_some_and(|key| key.starts_with("Codex expression\u{1f}"))
+        {
+            break;
+        }
+        key(&mut app, KeyCode::Tab);
+        frame(&mut app, &mut terminal);
+    }
+    assert!(
+        focused
+            .as_deref()
+            .is_some_and(|key| key.starts_with("Codex expression\u{1f}")),
+        "{focused:?}"
+    );
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(
+        body_text(&app, &terminal, detail).contains("▾ Codex expression"),
+        "{}",
+        body_text(&app, &terminal, detail)
+    );
+    assert!(
+        body_text(&app, &terminal, detail).contains(marker),
+        "{}",
+        body_text(&app, &terminal, detail)
+    );
+    key(&mut app, KeyCode::Char(' '));
+    frame(&mut app, &mut terminal);
+    assert!(
+        body_text(&app, &terminal, detail).contains("▸ Codex expression"),
+        "{}",
+        body_text(&app, &terminal, detail)
+    );
+
+    // Metadata retains the parser reason, original expression and unresolved payload.
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    let metadata = detail_copy(&mut app, detail);
+    assert!(metadata.contains("- Activity ID:"), "{metadata}");
+    assert!(
+        metadata.contains("redefined helper is not a recognized literal pattern"),
+        "{metadata}"
+    );
+    assert!(metadata.contains(marker), "{metadata}");
+    assert!(metadata.contains("UNRESOLVED_UI_PAYLOAD"), "{metadata}");
 }
 
 fn multi_turn_tool_session() -> crate::session::Session {
@@ -793,7 +968,7 @@ fn retained_history_stays_out_of_round_detail_and_remains_in_context() {
     assert!(!screen.contains("Previous Context"), "{screen}");
     assert!(screen.contains("answer two"), "{screen}");
     assert!(!screen.contains("Native role"), "{screen}");
-    assert!(screen.contains("Result · collapsed"), "{screen}");
+    assert!(screen.contains("▸ Result"), "{screen}");
     assert!(!screen.contains("question one"), "{screen}");
     assert!(!screen.contains("answer one"), "{screen}");
     assert!(!screen.contains("question two"), "{screen}");

@@ -419,7 +419,7 @@ fn compact_round_presentation_collapses_long_results_and_keeps_evidence_accessib
         screen.contains("Outcome · Exit 0 · Completed · ≈500 ms"),
         "{screen}"
     );
-    assert!(!screen.contains("Result · collapsed"), "{screen}");
+    assert!(!screen.contains("▸ Result"), "{screen}");
     assert!(!screen.contains("long-result-row-00"), "{screen}");
 
     let ordinary = app.detail_copy_markdown(detail).unwrap();
