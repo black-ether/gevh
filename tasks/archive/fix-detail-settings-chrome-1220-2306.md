@@ -2,14 +2,14 @@
 
 Agent: pi (DeepSeek-V4.1-Flash-1214)
 Started: 2026-12-20 23:06:08 +0800
-Completed: 2026-12-20 23:35:00 +0800
+Completed: 2026-12-20 23:37:00 +0800
 
 Baseline: `40f7eee3912a938876ed1fcc04f8fd06059292cd` on `q3-terminal-recording`.
 
 ## Report
 
 - Outcome: done. All requested corrections are implemented and verified; item 8 was investigated only and its behavior was not changed.
-- Implementation SHA: `pending first commit` (closing archive commit follows; local only, not pushed or merged).
+- Implementation SHA: `7f1efbb73a5d985a42eb53a972991343bf0a9c55` (closing archive commit follows; local only, not pushed or merged).
 - What changed:
   - Detail header controls: Pin (`\u{f08d}`) and Settings (`\u{f1de}`) keep the same header-row alignment, glyphs and actions, with a blank column added between them; their 1x1 hit regions are disjoint.
   - Section visibility: semantic `SectionKind` identities now cover primary sections plus instruction roles (`Instructions · base/system/configuration/developer/injected`) and nested operations (`Command`, `Recovered command`, `Poll · Write stdin`, `Poll · Wait`, `Question`, `Approval`, `Sleep`, `Write`, `Tool`, `Unsupported arguments`, `Original invocation`, action/file/retrieval categories). Legacy `harness_input`/`execution`/`native_expression` preferences still govern their descendants when no specific override exists. Popup rows are grouped (Sections, Instructions, Execution operations, Command execution, Actions), scroll when needed, persist/reset with `detail.section.*`, and temporary per-view disclosure remains unchanged. Hiding Poll removes only the Poll subtree; the parent Execution header/content remains.
