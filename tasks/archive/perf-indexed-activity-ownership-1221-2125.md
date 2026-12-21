@@ -2,7 +2,7 @@
 
 - Agent: pi (DeepSeek-V4.1-Flash-1214 / moyu)
 - Started: 2026-12-21 21:25:42 +0800
-- Completed: 2026-12-21 21:48:30 +0800
+- Completed: 2026-12-21 21:48:12 +0800
 
 ## Current report
 
@@ -32,7 +32,7 @@ Outcome: done.
 ### 1. Implementation SHA
 
 - Accepted baseline: `edec12fe43b58307e69749a2a19fcb78f4ad4f32` (repository HEAD before task was docs commit `5dbedf1`; source identical).
-- Implementation commit: this task's implementation commit (reported in the final reply and closing task-record update).
+- Implementation commit: `8e48fdb80ee3d61820ca38b198b7aea5047c5f2c` (closing task-record archive commit follows).
 - Local only; no push or merge.
 
 ### 2. Ownership predicates and dependency findings
