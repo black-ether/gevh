@@ -15,7 +15,7 @@ pub(crate) enum MemberRelation {
 }
 
 /// One activity absorbed into an inference brick.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GroupMember {
     pub id: String,
     pub relation: MemberRelation,
@@ -24,7 +24,7 @@ pub(crate) struct GroupMember {
 }
 
 /// A directly linked activity that remains a standalone brick.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RelatedActivity {
     pub id: String,
     pub kind: Kind,
@@ -34,7 +34,7 @@ pub(crate) struct RelatedActivity {
 }
 
 /// One model round's grouped presentation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InferenceGroup {
     pub model: String,
     pub members: Vec<GroupMember>,
@@ -42,7 +42,7 @@ pub(crate) struct InferenceGroup {
 }
 
 /// One reliable one-to-one tool invocation and observed shell execution.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ActionGroup {
     pub tool: String,
     pub command: String,
@@ -51,7 +51,7 @@ pub(crate) struct ActionGroup {
 
 /// Derived Execution-wall projection. `slots` resolves every original activity
 /// identity to its owning brick slot, including absorbed activities.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[allow(dead_code)]
 pub(crate) struct WallProjection {
     pub bricks: Vec<String>,
@@ -608,24 +608,50 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
         }
     }
 
+    // Reverse indexes for group construction. Each is built once over the
+    // canonical execution order and borrows canonical ownership; final
+    // self/ownership/link and slot checks preserve the accepted predicates.
+    let mut members_by_model: HashMap<&str, Vec<(usize, &ActivityOwner)>> = HashMap::new();
+    for &activity_index in order {
+        let activity = &session.activities[activity_index];
+        if let Some(owner) = owners.get(&activity.id) {
+            members_by_model
+                .entry(owner.model.as_str())
+                .or_default()
+                .push((activity_index, owner));
+        }
+    }
+    let mut related_by_parent: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &activity_index in order {
+        let activity = &session.activities[activity_index];
+        for link in &activity.links {
+            let parent = match link {
+                Link::Parent { parent, .. } | Link::RequestedBy(parent) => parent,
+                _ => continue,
+            };
+            let candidates = related_by_parent.entry(parent.as_str()).or_default();
+            if candidates.last() != Some(&activity_index) {
+                candidates.push(activity_index);
+            }
+        }
+    }
     let mut groups = BTreeMap::new();
     for brick in bricks.iter() {
-        let Some(model) = session.resolve(brick) else {
+        let Some(model_index) = projection.activity_index(brick) else {
             continue;
         };
+        let model = &session.activities[model_index];
         if model.round.is_none() {
             continue;
         }
-        let mut members = Vec::new();
-        for &activity_index in order {
+        let member_candidates = members_by_model
+            .get(model.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut members = Vec::with_capacity(member_candidates.len());
+        for &(activity_index, owner) in member_candidates {
             let activity = &session.activities[activity_index];
             if activity.id == model.id {
-                continue;
-            }
-            let Some(owner) = owners.get(&activity.id) else {
-                continue;
-            };
-            if owner.model != model.id {
                 continue;
             }
             members.push(GroupMember {
@@ -635,7 +661,11 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
                 line: owner.line,
             });
         }
-        let related = order
+        let related_candidates = related_by_parent
+            .get(model.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let related = related_candidates
             .iter()
             .filter_map(|&activity_index| {
                 let activity = &session.activities[activity_index];
@@ -653,7 +683,9 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
                 if !linked {
                     return None;
                 }
-                let view = session.semantic_activity(&activity.id)?;
+                let view = projection
+                    .activity_index(&activity.id)
+                    .map(|index| session.project_activity(&session.activities[index]))?;
                 Some(RelatedActivity {
                     id: activity.id.clone(),
                     kind: activity.kind.clone(),
@@ -925,6 +957,558 @@ mod tests {
             format!("{:?}", reference_wall_projection(&finished)),
             "finished fixture"
         );
+    }
+
+    fn assert_wall_matches_reference(session: &Session, label: &str) -> WallProjection {
+        let actual = wall_projection(session);
+        let expected = reference_wall_projection(session);
+        assert_eq!(actual, expected, "{label}");
+        actual
+    }
+
+    #[test]
+    fn wall_groups_index_multiple_members_and_multi_group_relations() {
+        let key_a = ownership_occurrence(10, "user", None, Some("key-a"), Evidence::Recorded);
+        let key_b = ownership_occurrence(11, "user", None, Some("key-b"), Evidence::Recorded);
+        let key_c = ownership_occurrence(12, "user", None, Some("key-c"), Evidence::Recorded);
+        let activities = vec![
+            ownership_activity(
+                "user-a",
+                Some("t1"),
+                Kind::User,
+                vec![key_a.clone()],
+                vec![],
+                vec![ownership_obs(10, "message")],
+            ),
+            ownership_activity(
+                "user-b",
+                Some("t1"),
+                Kind::User,
+                vec![key_b.clone()],
+                vec![],
+                vec![ownership_obs(11, "message")],
+            ),
+            ownership_activity(
+                "user-c",
+                Some("t1"),
+                Kind::User,
+                vec![key_c.clone()],
+                vec![],
+                vec![ownership_obs(12, "message")],
+            ),
+            ownership_activity(
+                "answer",
+                Some("t1"),
+                Kind::Assistant,
+                vec![ownership_occurrence(
+                    13,
+                    "assistant",
+                    None,
+                    Some("answer"),
+                    Evidence::Recorded,
+                )],
+                vec![Link::Parent {
+                    parent: "m1".into(),
+                    evidence: Evidence::Inferred,
+                }],
+                vec![ownership_obs(13, "message")],
+            ),
+            ownership_activity(
+                "related-both",
+                Some("t2"),
+                Kind::Retrieval,
+                vec![ownership_occurrence(
+                    14,
+                    "tool",
+                    None,
+                    Some("related"),
+                    Evidence::Recorded,
+                )],
+                vec![
+                    Link::Parent {
+                        parent: "m1".into(),
+                        evidence: Evidence::Recorded,
+                    },
+                    Link::Parent {
+                        parent: "m2".into(),
+                        evidence: Evidence::Inferred,
+                    },
+                    Link::RequestedBy("m1".into()),
+                    Link::RequestedBy("m1".into()),
+                ],
+                vec![ownership_obs(14, "retrieval")],
+            ),
+            ownership_activity(
+                "related-missing",
+                Some("t2"),
+                Kind::Retrieval,
+                vec![ownership_occurrence(
+                    15,
+                    "tool",
+                    None,
+                    Some("related-missing"),
+                    Evidence::Recorded,
+                )],
+                vec![
+                    Link::Parent {
+                        parent: "ghost-model".into(),
+                        evidence: Evidence::Recorded,
+                    },
+                    Link::RequestedBy("ghost-model".into()),
+                    Link::UnresolvedThread("ghost-thread".into()),
+                ],
+                vec![ownership_obs(15, "retrieval")],
+            ),
+            ownership_model("m1", Some("t1"), vec![key_a.clone(), key_b.clone()], 100),
+            ownership_model("m2", Some("t1"), vec![key_c.clone()], 110),
+        ];
+        let session = ownership_session(activities);
+        let wall = assert_wall_matches_reference(&session, "multiple members and relations");
+        let m1 = wall.group("m1").unwrap();
+        let m1_members: Vec<(&str, MemberRelation)> = m1
+            .members
+            .iter()
+            .map(|member| (member.id.as_str(), member.relation))
+            .collect();
+        assert_eq!(
+            m1_members,
+            vec![
+                ("user-a", MemberRelation::Input),
+                ("user-b", MemberRelation::Input),
+                ("answer", MemberRelation::Output),
+            ]
+        );
+        assert_eq!(m1.members[2].evidence, Evidence::Inferred);
+        assert_eq!(
+            m1.related
+                .iter()
+                .map(|related| related.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["related-both"]
+        );
+        assert_eq!(m1.related[0].label, "Retrieval");
+        assert_eq!(m1.related[0].slot, wall.slot_of("related-both").unwrap());
+        let m2 = wall.group("m2").unwrap();
+        assert_eq!(
+            m2.members
+                .iter()
+                .map(|member| member.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user-c"]
+        );
+        assert_eq!(
+            m2.related
+                .iter()
+                .map(|related| related.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["related-both"]
+        );
+        assert!(wall.groups.values().all(|group| group
+            .related
+            .iter()
+            .all(|related| related.id != "related-missing")));
+    }
+
+    #[test]
+    fn wall_groups_index_duplicate_missing_and_ambiguous_identities() {
+        let duplicate_key =
+            ownership_occurrence(10, "user", None, Some("duplicate"), Evidence::Recorded);
+        let ambiguous_key =
+            ownership_occurrence(20, "user", None, Some("ambiguous"), Evidence::Recorded);
+        let activities = vec![
+            ownership_activity(
+                "dup-member",
+                Some("t1"),
+                Kind::User,
+                vec![duplicate_key.clone()],
+                vec![],
+                vec![ownership_obs(10, "message")],
+            ),
+            ownership_activity(
+                "dup-member",
+                Some("t1"),
+                Kind::User,
+                vec![ownership_occurrence(
+                    11,
+                    "user",
+                    None,
+                    Some("duplicate-other"),
+                    Evidence::Recorded,
+                )],
+                vec![],
+                vec![ownership_obs(11, "message")],
+            ),
+            ownership_activity(
+                "dup-brick",
+                Some("t1"),
+                Kind::Retrieval,
+                vec![ownership_occurrence(
+                    12,
+                    "tool",
+                    None,
+                    Some("brick-1"),
+                    Evidence::Recorded,
+                )],
+                vec![],
+                vec![ownership_obs(12, "retrieval")],
+            ),
+            ownership_activity(
+                "dup-brick",
+                Some("t1"),
+                Kind::Retrieval,
+                vec![ownership_occurrence(
+                    13,
+                    "tool",
+                    None,
+                    Some("brick-2"),
+                    Evidence::Recorded,
+                )],
+                vec![],
+                vec![ownership_obs(13, "retrieval")],
+            ),
+            ownership_activity(
+                "ambiguous-a",
+                Some("t1"),
+                Kind::User,
+                vec![ambiguous_key.clone()],
+                vec![Link::Parent {
+                    parent: "m1".into(),
+                    evidence: Evidence::Inferred,
+                }],
+                vec![ownership_obs(20, "message")],
+            ),
+            ownership_activity(
+                "ambiguous-b",
+                Some("t1"),
+                Kind::User,
+                vec![ambiguous_key.clone()],
+                vec![],
+                vec![ownership_obs(21, "message")],
+            ),
+            ownership_activity(
+                "unresolved-parent",
+                Some("t1"),
+                Kind::Retrieval,
+                vec![ownership_occurrence(
+                    22,
+                    "tool",
+                    None,
+                    Some("unresolved"),
+                    Evidence::Recorded,
+                )],
+                vec![
+                    Link::Parent {
+                        parent: "missing".into(),
+                        evidence: Evidence::Unavailable,
+                    },
+                    Link::RequestedBy("missing".into()),
+                ],
+                vec![ownership_obs(22, "retrieval")],
+            ),
+            ownership_model(
+                "m1",
+                Some("t1"),
+                vec![duplicate_key.clone(), ambiguous_key.clone()],
+                100,
+            ),
+        ];
+        let session = ownership_session(activities);
+        let ownership = assert_ownership_matches_reference(&session, "duplicate identities");
+        assert!(!ownership.owners.contains_key("ambiguous-a"));
+        assert!(!ownership.owners.contains_key("ambiguous-b"));
+        assert!(ownership.ambiguous.contains("ambiguous-a"));
+        assert!(ownership.ambiguous.contains("ambiguous-b"));
+        let wall = assert_wall_matches_reference(&session, "duplicate/missing/ambiguous");
+        assert_eq!(
+            wall.group("m1")
+                .unwrap()
+                .members
+                .iter()
+                .map(|member| member.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dup-member", "dup-member"]
+        );
+        assert_eq!(
+            wall.group("m1")
+                .unwrap()
+                .related
+                .iter()
+                .map(|related| related.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ambiguous-a"]
+        );
+        assert_eq!(
+            wall.bricks
+                .iter()
+                .filter(|brick| brick.as_str() == "dup-brick")
+                .count(),
+            2
+        );
+        assert!(wall.slot_of("dup-brick").is_some());
+        assert!(wall.slot_of("unresolved-parent").is_some());
+        assert!(wall.groups.values().all(|group| group
+            .related
+            .iter()
+            .all(|related| related.id != "unresolved-parent")));
+    }
+
+    #[test]
+    fn wall_groups_index_cross_turn_historical_and_compaction() {
+        let original = ownership_occurrence(
+            1,
+            "user",
+            Some("same-id"),
+            Some("original"),
+            Evidence::Recorded,
+        );
+        let replacement = ownership_occurrence(
+            25,
+            "user",
+            Some("same-id"),
+            Some("replacement"),
+            Evidence::HashVerified,
+        );
+        let activities = vec![
+            ownership_activity(
+                "old-user",
+                Some("t1"),
+                Kind::User,
+                vec![original.clone()],
+                vec![],
+                vec![ownership_obs(1, "message")],
+            ),
+            ownership_activity(
+                "old-answer",
+                Some("t1"),
+                Kind::Assistant,
+                vec![ownership_occurrence(
+                    2,
+                    "assistant",
+                    None,
+                    Some("old-answer"),
+                    Evidence::Recorded,
+                )],
+                vec![Link::Parent {
+                    parent: "pre".into(),
+                    evidence: Evidence::Recorded,
+                }],
+                vec![ownership_obs(2, "message")],
+            ),
+            ownership_model("pre", Some("t1"), vec![original.clone()], 3),
+            ownership_activity(
+                "compaction",
+                Some("t1"),
+                Kind::Compaction,
+                vec![ownership_occurrence(
+                    12,
+                    "compacted",
+                    None,
+                    Some("compaction"),
+                    Evidence::Unavailable,
+                )],
+                vec![
+                    Link::ReplacesWindow("window-old".into()),
+                    Link::Parent {
+                        parent: "post".into(),
+                        evidence: Evidence::Inferred,
+                    },
+                ],
+                vec![ownership_obs(12, "compacted")],
+            ),
+            ownership_activity(
+                "replacement-user",
+                Some("t2"),
+                Kind::User,
+                vec![replacement.clone()],
+                vec![],
+                vec![ownership_obs(25, "message")],
+            ),
+            ownership_activity(
+                "cross-related",
+                Some("t2"),
+                Kind::Retrieval,
+                vec![ownership_occurrence(
+                    30,
+                    "tool",
+                    None,
+                    Some("cross-related"),
+                    Evidence::Recorded,
+                )],
+                vec![
+                    Link::Parent {
+                        parent: "pre".into(),
+                        evidence: Evidence::Inferred,
+                    },
+                    Link::RequestedBy("post".into()),
+                    Link::UnresolvedThread("ghost-thread".into()),
+                ],
+                vec![ownership_obs(30, "retrieval")],
+            ),
+            ownership_model(
+                "post",
+                Some("t2"),
+                vec![replacement.clone(), original.clone()],
+                40,
+            ),
+        ];
+        let session = ownership_session(activities);
+        let wall = assert_wall_matches_reference(&session, "cross-turn/historical/compaction");
+        let pre = wall.group("pre").unwrap();
+        assert_eq!(
+            pre.members
+                .iter()
+                .map(|member| (member.id.as_str(), member.evidence))
+                .collect::<Vec<_>>(),
+            vec![
+                ("old-user", Evidence::Recorded),
+                ("old-answer", Evidence::Recorded),
+            ]
+        );
+        assert_eq!(
+            pre.related
+                .iter()
+                .map(|related| related.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cross-related"]
+        );
+        let post = wall.group("post").unwrap();
+        assert_eq!(
+            post.members
+                .iter()
+                .map(|member| (member.id.as_str(), member.evidence))
+                .collect::<Vec<_>>(),
+            vec![("replacement-user", Evidence::HashVerified)]
+        );
+        assert_eq!(
+            post.related
+                .iter()
+                .map(|related| related.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["compaction", "cross-related"]
+        );
+        assert_eq!(post.related[0].label, "Context compaction");
+        assert_eq!(post.related[1].label, "Retrieval");
+        // Retained history is not reabsorbed by the later round, and the same
+        // relation keeps its explicit/inferred link evidence via projection.
+        assert!(!post.members.iter().any(|member| member.id == "old-user"));
+        for file in ["window.jsonl", "context-window.jsonl"] {
+            let session = load("codex", file);
+            assert_wall_matches_reference(&session, file);
+        }
+    }
+
+    #[test]
+    fn wall_groups_index_action_correlation_and_partial_late_evidence() {
+        let mut rows = vec![
+            exec_call(1000, "call-a", "Get-Date -Format o"),
+            command_row(
+                2500,
+                "exec-a",
+                "Get-Date -Format o",
+                1050,
+                2600,
+                "failed",
+                1,
+                "clock output",
+            ),
+            exec_result(2700, "call-a", "4242"),
+        ];
+        rows[1]["payload"]["item"]["process_id"] = json!("4242");
+        let finished = codex_rows(&rows);
+        let wall = assert_wall_matches_reference(&finished, "finished correlated action");
+        let tool_id = finished
+            .activities
+            .iter()
+            .find(|activity| activity.kind == Kind::Tool)
+            .unwrap()
+            .id
+            .clone();
+        let command_id = finished
+            .activities
+            .iter()
+            .find(|activity| activity.kind == Kind::Command)
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(wall.actions.len(), 1);
+        assert_eq!(wall.action(&tool_id).unwrap().command, command_id);
+        assert_eq!(wall.action(&tool_id).unwrap().evidence, Evidence::Recorded);
+        assert_eq!(wall.slot_of(&tool_id), wall.slot_of(&command_id));
+
+        let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            reader.push(format!("{row}\n").as_bytes());
+            let snapshot = reader.snapshot();
+            let partial = assert_wall_matches_reference(
+                snapshot,
+                &format!("partial correlated action row {index}"),
+            );
+            if index == 1 {
+                assert_eq!(
+                    partial.action(&tool_id).unwrap().evidence,
+                    Evidence::Inferred
+                );
+            }
+            if index == 2 {
+                assert_eq!(
+                    partial.action(&tool_id).unwrap().evidence,
+                    Evidence::Recorded
+                );
+            }
+        }
+        let live = reader.finish();
+        assert_eq!(
+            assert_wall_matches_reference(&live, "finished partial correlated action"),
+            wall
+        );
+    }
+
+    #[test]
+    fn wall_groups_index_matches_reference_across_playback_reveal_boundaries() {
+        use crate::session::playback::{Playback, PlaybackAction};
+        for file in ["context-window.jsonl", "window.jsonl"] {
+            let path = Path::new("tests/fixtures").join(file);
+            let (mut playback, finalized) = Playback::load("codex", &path).unwrap();
+            let mut finalized = Some(finalized);
+            let expected_final = assert_wall_matches_reference(
+                finalized.as_ref().unwrap(),
+                &format!("{file} finalized load"),
+            );
+            let total = playback.total().unwrap().0;
+            playback.control(
+                PlaybackAction::Toggle,
+                std::time::Instant::now(),
+                &mut finalized,
+            );
+            let mut checked = 0usize;
+            for fraction in [0usize, 10, 25, 50, 75, 95] {
+                let target = total.mul_f64(fraction as f64 / 100.0);
+                playback.seek(target, &mut finalized);
+                if let Some(snapshot) = playback.open() {
+                    let wall = assert_wall_matches_reference(
+                        snapshot,
+                        &format!("{file} reveal {fraction}%"),
+                    );
+                    for brick in &wall.bricks {
+                        assert!(
+                            wall.slot_of(brick).is_some_and(|slot| {
+                                slot < wall.bricks.len() && wall.bricks[slot] == *brick
+                            }),
+                            "{file} {fraction}% missing slot for {brick}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked >= 3, "{file}: checked {checked} playback prefixes");
+            playback.seek(total, &mut finalized);
+            let final_session = finalized.as_ref().expect("playback finalized");
+            let final_wall =
+                assert_wall_matches_reference(final_session, &format!("{file} playback final"));
+            assert_eq!(final_wall, expected_final);
+            let offline = load("codex", file);
+            assert_eq!(final_wall, assert_wall_matches_reference(&offline, file));
+        }
     }
 
     fn codex_rows(rows: &[Value]) -> Session {
