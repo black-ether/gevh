@@ -2279,16 +2279,16 @@ impl App {
             .or_else(|| self.focused_session_view())
     }
 
-    /// The record the focused pane's inspected Session view displays, falling
-    /// back to the workspace's default inspection target when no Session view
-    /// resolves.
+    /// The record the focused pane's inspected Session view displays. When the
+    /// focused pane has no Session view, fall back only to another open Session
+    /// view — never to the workspace's default inspection record, which can
+    /// outlive a closed view and show stale session metadata.
     pub(crate) fn inspected_record(&self) -> Option<&SessionRecord> {
         match self.inspected_view() {
             Some(view) => self.view_record(view),
             None => self
-                .ws
-                .default_session_id()
-                .and_then(|session| self.ws.get(session)),
+                .default_view_id()
+                .and_then(|view| self.view_record(view)),
         }
     }
 

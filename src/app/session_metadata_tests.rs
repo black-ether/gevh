@@ -262,6 +262,99 @@ fn switching_session_tabs_in_one_pane_changes_status_metadata() {
 }
 
 #[test]
+fn closing_the_final_session_view_clears_stale_bottom_status_and_copy_target() {
+    use crate::app::test_support::click;
+    use crate::bsp::Dir;
+    let mut app = App::from_session(snapshot(
+        "aaaa111122223333",
+        SessionTitle::Established("Alpha".into()),
+    ));
+    let pane = app.win.layout.focus();
+    let row = bottom_row(&mut app, 160, 24);
+    assert!(row.contains("…22223333") && row.contains("Alpha"), "{row}");
+    assert_eq!(app.hits.session_path_buttons.len(), 1);
+    let copy_rect = app.hits.session_path_buttons[0].1;
+    click(&mut app, copy_rect);
+    assert!(app.take_clipboard_copy().is_some());
+    app.feedback = None;
+
+    // Closing the active Session tab keeps the fallback Detail tab open, but
+    // the pane no longer represents any session.
+    app.close_focused_tab();
+    assert_eq!(app.kind_in(pane), pane::Kind::Detail);
+    assert!(app.inspected_record().is_none());
+    let row = bottom_row(&mut app, 160, 24);
+    assert!(!row.contains("…22223333"), "{row}");
+    assert!(!row.contains("Alpha"), "{row}");
+    assert!(row.contains("Ollama") || row.contains("Provider"), "{row}");
+    assert!(app.hits.session_path_buttons.is_empty());
+    click(&mut app, copy_rect);
+    assert!(app.take_clipboard_copy().is_none());
+
+    // A second pane still showing another session remains the represented
+    // active session after closing an unrelated view.
+    let mut app = App::from_session(snapshot(
+        "aaaa111122223333",
+        SessionTitle::Established("Alpha".into()),
+    ));
+    let alpha = app.current_session_id();
+    let left = app.win.layout.focus();
+    let right = app.win.layout.split(left, Dir::Horizontal, 0.5).unwrap();
+    app.set_kind_in(right, pane::Kind::Wall);
+    let right_view = app.pane_session_view(right).unwrap();
+    let beta = app.ws.insert_synthetic(static_source(snapshot(
+        "bbbb333344445555",
+        SessionTitle::Established("Beta".into()),
+    )));
+    app.sync_session(beta);
+    assert!(app.bind_session_view(right_view, beta));
+    app.win.layout.set_focus(right);
+    let row = bottom_row(&mut app, 160, 24);
+    assert!(row.contains("…44445555") && row.contains("Beta"), "{row}");
+    assert!(app.remove_session_record(alpha));
+    let row = bottom_row(&mut app, 160, 24);
+    assert!(row.contains("…44445555") && row.contains("Beta"), "{row}");
+    assert!(!row.contains("Alpha"), "{row}");
+}
+
+#[test]
+fn empty_session_view_and_completed_open_recording_bottom_status() {
+    let mut app = App::from_session(snapshot(
+        "aaaa111122223333",
+        SessionTitle::Established("Alpha".into()),
+    ));
+    let pane = app.win.layout.focus();
+    for kind in [pane::Kind::Detail, pane::Kind::Answer, pane::Kind::System] {
+        if let Some(tab) = app.tab_id_for_kind(pane, kind) {
+            app.remove_tab(pane, tab);
+        }
+    }
+    app.set_kind_in(pane, pane::Kind::Wall);
+    app.close_focused_tab();
+    assert_eq!(app.view_session_binding(app.pane_session_view(pane).unwrap()), None);
+    let row = bottom_row(&mut app, 160, 24);
+    assert!(!row.contains("…22223333"), "{row}");
+    assert!(!row.contains("Alpha"), "{row}");
+    assert!(row.contains("Ollama") || row.contains("Provider"), "{row}");
+
+    let mut app = App::new();
+    let ended = app.ws.insert_synthetic(live_source(
+        1,
+        Lifecycle::Ended,
+        snapshot(
+            "ended1234567890",
+            SessionTitle::Established("Finished talk".into()),
+        ),
+    ));
+    let view = app.view().id();
+    assert!(app.bind_session_view(view, ended));
+    let row = bottom_row(&mut app, 160, 24);
+    assert!(row.contains("…34567890"), "{row}");
+    assert!(row.contains("Finished talk"), "{row}");
+    assert!(row.contains("Waiting for recording"), "{row}");
+}
+
+#[test]
 fn live_session_status_shows_metadata_and_neutral_missing_title() {
     let mut app = App::new();
     let live = app.ws.insert_synthetic(live_source(
