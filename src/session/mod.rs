@@ -1,6 +1,8 @@
 mod access;
 mod codex;
 #[cfg(test)]
+mod codex_tests;
+#[cfg(test)]
 mod content_tests;
 pub(crate) mod document;
 pub(crate) mod flow;
@@ -299,6 +301,13 @@ impl Ingestor {
 
     pub fn snapshot(&self) -> &Session {
         &self.session
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_eager_reconciliation(&mut self, eager: bool) {
+        if let Some(state) = &mut self.codex {
+            state.set_eager_reconciliation(eager);
+        }
     }
 
     pub fn finish(mut self) -> Session {

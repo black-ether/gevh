@@ -12,6 +12,9 @@ pub struct State {
     base_instructions: Option<usize>,
     messages: std::collections::BTreeMap<(String, String), MessageMatch>,
     commands: Vec<usize>,
+    reconcile_dirty: bool,
+    #[cfg(test)]
+    eager: bool,
 }
 
 #[derive(Default)]
@@ -1091,6 +1094,7 @@ impl State {
                 };
                 let end = matches!(event, "task_complete" | "turn_aborted");
                 let turn = id(&p["turn_id"]);
+                let previous_turn = self.turn.clone();
                 let closes_current = end && (turn.is_none() || turn == self.turn);
                 if closes_current || (!end && turn != self.turn) {
                     self.current = None
@@ -1104,6 +1108,9 @@ impl State {
                     self.turn = None
                 } else if !end {
                     self.turn = turn
+                }
+                if self.turn != previous_turn {
+                    self.reconcile_dirty = true;
                 }
             }
             "event_msg" if k == "item_completed" => {
@@ -1214,6 +1221,7 @@ impl State {
                     a.links.push(Link::UnresolvedThread(thread))
                 }
                 if is_command {
+                    self.reconcile_dirty = true;
                     if let Some(index) = s.activities.iter().position(|a| a.id == activity_id) {
                         if !self.commands.contains(&index) {
                             self.commands.push(index);
@@ -1231,6 +1239,9 @@ impl State {
                 let mut historical =
                     window.is_some() && self.window.is_some() && window != self.window;
                 if self.window.is_none() && self.compaction == 0 {
+                    if window.is_some() {
+                        self.reconcile_dirty = true;
+                    }
                     self.window = window;
                 }
                 let mut o = item(s, n, p);
@@ -1319,6 +1330,7 @@ impl State {
                         }
                     };
                     s.activities[i].details.push(o.clone());
+                    self.reconcile_dirty = true;
                     tool = Some(i);
                 }
                 if call || k == "reasoning" || (k == "message" && p["role"] == "assistant") {
@@ -1380,6 +1392,7 @@ impl State {
                 self.round(s, row, obs("token_usage_record"), None);
             }
             "compacted" => {
+                self.reconcile_dirty = true;
                 self.current = None;
                 if let Some(old) = id(&p["previous_window_id"]) {
                     for a in s
@@ -1419,9 +1432,18 @@ impl State {
             "event_msg" if matches!(k, "token_count" | "thread_settings_applied") => (),
             other => s.diagnostics.push((n, format!("unknown {other}/{k}"))),
         }
-        if !self.commands.is_empty() {
+        #[cfg(test)]
+        let reconcile = self.eager || self.reconcile_dirty;
+        #[cfg(not(test))]
+        let reconcile = self.reconcile_dirty;
+        self.reconcile_dirty = false;
+        if reconcile && !self.commands.is_empty() {
             self.reconcile_commands(s);
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn set_eager_reconciliation(&mut self, eager: bool) {
+        self.eager = eager;
     }
     pub fn finish(&mut self, s: &mut Session) {
         if !self.commands.is_empty() {
