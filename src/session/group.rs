@@ -247,16 +247,17 @@ pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> Acti
 }
 
 pub(crate) fn wall_projection(session: &Session) -> WallProjection {
-    let order = session.execution_order();
-    let ownership = activity_ownership(session, &order);
-    let owners = ownership.owners;
+    let projection = session.semantic_projection();
+    let order = &projection.execution_order;
+    let owners = &projection.ownership.owners;
 
     // A tool invocation and its observed shell execution are one Action brick
     // only when both sides have exactly one reliable partner and the recorded
     // shell command is present. One-to-many and ambiguous links stay separate.
     let mut command_parents: BTreeMap<String, Vec<(String, Evidence)>> = BTreeMap::new();
     let mut tool_commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for activity in &order {
+    for &activity_index in order {
+        let activity = &session.activities[activity_index];
         if activity.kind != Kind::Command {
             continue;
         }
@@ -309,7 +310,8 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
     }
 
     let mut bricks = Vec::new();
-    for activity in &order {
+    for &activity_index in order {
+        let activity = &session.activities[activity_index];
         if let Some(owner) = owners.get(&activity.id) {
             if owner.model != activity.id {
                 continue;
@@ -326,7 +328,7 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
     let mut slots = BTreeMap::new();
     for (slot, brick) in bricks.iter().enumerate() {
         slots.insert(brick.clone(), slot);
-        for (activity_id, owner) in &owners {
+        for (activity_id, owner) in owners {
             if &owner.model == brick && activity_id != brick {
                 slots.insert(activity_id.clone(), slot);
             }
@@ -364,7 +366,8 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
             continue;
         }
         let mut members = Vec::new();
-        for activity in &order {
+        for &activity_index in order {
+            let activity = &session.activities[activity_index];
             if activity.id == model.id {
                 continue;
             }
@@ -383,7 +386,8 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
         }
         let related = order
             .iter()
-            .filter_map(|activity| {
+            .filter_map(|&activity_index| {
+                let activity = &session.activities[activity_index];
                 if activity.id == model.id
                     || owners
                         .get(&activity.id)
@@ -436,6 +440,235 @@ mod tests {
 
     fn load(adapter: &str, file: &str) -> Session {
         import(adapter, &Path::new("tests/fixtures").join(file)).unwrap()
+    }
+
+    fn reference_wall_projection(session: &Session) -> WallProjection {
+        let order = session.execution_order();
+        let ownership = activity_ownership(session, &order);
+        let owners = ownership.owners;
+        let mut command_parents: BTreeMap<String, Vec<(String, Evidence)>> = BTreeMap::new();
+        let mut tool_commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for activity in &order {
+            if activity.kind != Kind::Command {
+                continue;
+            }
+            let has_command = session.semantic_activity(&activity.id).is_some_and(
+                |view| matches!(view.content, Content::Shell(ref shell) if shell.command.is_some()),
+            );
+            if !has_command {
+                continue;
+            }
+            let mut parents: Vec<(String, Evidence)> = Vec::new();
+            for link in &activity.links {
+                if let Link::Parent { parent, evidence } = link {
+                    if let Some(tool) = session.resolve(parent) {
+                        if tool.kind == Kind::Tool
+                            && !turn_conflict(activity.turn.as_deref(), tool.turn.as_deref())
+                            && !parents.iter().any(|(id, _)| id == parent)
+                        {
+                            parents.push((parent.clone(), *evidence));
+                        }
+                    }
+                }
+            }
+            if parents.len() != 1 {
+                continue;
+            }
+            let (tool, evidence) = &parents[0];
+            command_parents.insert(activity.id.clone(), vec![(tool.clone(), *evidence)]);
+            tool_commands
+                .entry(tool.clone())
+                .or_default()
+                .push(activity.id.clone());
+        }
+        let mut action_owners: BTreeMap<String, String> = BTreeMap::new();
+        let mut action_evidence: BTreeMap<String, Evidence> = BTreeMap::new();
+        for (tool, commands) in &tool_commands {
+            if commands.len() != 1 {
+                continue;
+            }
+            let command = &commands[0];
+            if command_parents
+                .get(command)
+                .is_none_or(|parents| parents.len() != 1 || parents[0].0 != *tool)
+            {
+                continue;
+            }
+            action_owners.insert(command.clone(), tool.clone());
+            if let Some(parents) = command_parents.get(command) {
+                action_evidence.insert(tool.clone(), parents[0].1);
+            }
+        }
+        let mut bricks = Vec::new();
+        for activity in &order {
+            if let Some(owner) = owners.get(&activity.id) {
+                if owner.model != activity.id {
+                    continue;
+                }
+            }
+            if let Some(owner) = action_owners.get(&activity.id) {
+                if owner != &activity.id {
+                    continue;
+                }
+            }
+            bricks.push(activity.id.clone());
+        }
+        let mut slots = BTreeMap::new();
+        for (slot, brick) in bricks.iter().enumerate() {
+            slots.insert(brick.clone(), slot);
+            for (activity_id, owner) in &owners {
+                if &owner.model == brick && activity_id != brick {
+                    slots.insert(activity_id.clone(), slot);
+                }
+            }
+            for (command_id, tool_id) in &action_owners {
+                if tool_id == brick {
+                    slots.insert(command_id.clone(), slot);
+                }
+            }
+        }
+        let mut actions = BTreeMap::new();
+        for (command, tool) in &action_owners {
+            if bricks.iter().any(|brick| brick == tool) {
+                actions.insert(
+                    tool.clone(),
+                    ActionGroup {
+                        tool: tool.clone(),
+                        command: command.clone(),
+                        evidence: action_evidence
+                            .get(tool)
+                            .copied()
+                            .unwrap_or(Evidence::Unavailable),
+                    },
+                );
+            }
+        }
+        let mut groups = BTreeMap::new();
+        for brick in bricks.iter() {
+            let Some(model) = session.resolve(brick) else {
+                continue;
+            };
+            if model.round.is_none() {
+                continue;
+            }
+            let mut members = Vec::new();
+            for activity in &order {
+                if activity.id == model.id {
+                    continue;
+                }
+                let Some(owner) = owners.get(&activity.id) else {
+                    continue;
+                };
+                if owner.model != model.id {
+                    continue;
+                }
+                members.push(GroupMember {
+                    id: activity.id.clone(),
+                    relation: owner.relation,
+                    evidence: owner.evidence,
+                    line: owner.line,
+                });
+            }
+            let related = order
+                .iter()
+                .filter_map(|activity| {
+                    if activity.id == model.id
+                        || owners
+                            .get(&activity.id)
+                            .is_some_and(|owner| owner.model == model.id)
+                    {
+                        return None;
+                    }
+                    let linked = activity.links.iter().any(|link| match link {
+                        Link::Parent { parent, .. } | Link::RequestedBy(parent) => {
+                            parent == &model.id
+                        }
+                        _ => false,
+                    });
+                    if !linked {
+                        return None;
+                    }
+                    let view = session.semantic_activity(&activity.id)?;
+                    Some(RelatedActivity {
+                        id: activity.id.clone(),
+                        kind: activity.kind.clone(),
+                        label: view.label.to_owned(),
+                        status: semantic::status(activity),
+                        slot: *slots.get(&activity.id)?,
+                    })
+                })
+                .collect();
+            groups.insert(
+                model.id.clone(),
+                InferenceGroup {
+                    model: model.id.clone(),
+                    members,
+                    related,
+                },
+            );
+        }
+        WallProjection {
+            bricks,
+            groups,
+            actions,
+            slots,
+        }
+    }
+
+    #[test]
+    fn wall_projection_matches_direct_ownership_reference() {
+        for (adapter, file) in [
+            ("codex", "codex.jsonl"),
+            ("codex", "greeting-codex.jsonl"),
+            ("codex", "window.jsonl"),
+            ("codex", "context-window.jsonl"),
+            ("gev", "gev/direct/events.jsonl"),
+            ("gev", "gev/need/events.jsonl"),
+        ] {
+            let session = load(adapter, file);
+            let actual = wall_projection(&session);
+            let expected = reference_wall_projection(&session);
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "finalized fixture {file}"
+            );
+            let projection = session.semantic_projection();
+            let direct = activity_ownership(&session, &session.execution_order());
+            assert_eq!(
+                format!("{:?}", projection.ownership),
+                format!("{direct:?}"),
+                "canonical ownership fixture {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn wall_projection_matches_reference_across_unfinished_snapshots() {
+        let path = Path::new("tests/fixtures/codex.jsonl");
+        let bytes = std::fs::read(path).unwrap();
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
+        let mut reader = Ingestor::new("codex", path).unwrap();
+        for (index, line) in lines.iter().enumerate() {
+            reader.push(line);
+            if index % 37 == 0 || index + 1 == lines.len() {
+                let snapshot = reader.snapshot();
+                let actual = wall_projection(snapshot);
+                let expected = reference_wall_projection(snapshot);
+                assert_eq!(
+                    format!("{actual:?}"),
+                    format!("{expected:?}"),
+                    "unfinished line {}",
+                    index + 1
+                );
+            }
+        }
+        let finished = reader.finish();
+        assert_eq!(
+            format!("{:?}", wall_projection(&finished)),
+            format!("{:?}", reference_wall_projection(&finished)),
+            "finished fixture"
+        );
     }
 
     fn codex_rows(rows: &[Value]) -> Session {

@@ -132,6 +132,7 @@ pub(crate) struct SemanticProjection {
     pub(crate) executions: Vec<ProjectedExecution>,
     pub(crate) execution_by_activity: Vec<Option<usize>>,
     pub(crate) usage: super::hierarchy::UsageSummary,
+    pub(crate) ownership: group::ActivityOwnership,
     progress_numbers: BTreeMap<usize, usize>,
 }
 
@@ -1428,6 +1429,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         executions,
         execution_by_activity,
         usage,
+        ownership,
         progress_numbers,
     }
 }
