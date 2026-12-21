@@ -384,7 +384,11 @@ impl App {
         } else if matches!(
             m.kind,
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-        ) {
+        ) && !self
+            .selection
+            .as_ref()
+            .is_some_and(crate::selection::Selection::is_detail)
+        {
             self.clear_rendered_selection();
         }
         if self.settings_open
@@ -1107,8 +1111,26 @@ impl App {
                     if let Some(area) = self.hits.text_areas.iter().copied().find(|area| {
                         area.rect.contains(position) && self.kind_in(area.pane) == area.kind
                     }) {
-                        self.selection =
-                            Some(crate::selection::Selection::new(area, (m.column, m.row)));
+                        let point = (m.column, m.row);
+                        let detail = (area.kind == pane::Kind::Detail)
+                            .then(|| {
+                                self.hits.detail_surfaces.iter().rev().find_map(|surface| {
+                                    (surface.pane == area.pane && surface.kind == area.kind)
+                                        .then(|| {
+                                            surface
+                                                .position_at(area, point)
+                                                .map(|position| (surface.key.clone(), position))
+                                        })
+                                        .flatten()
+                                })
+                            })
+                            .flatten();
+                        self.selection = Some(match detail {
+                            Some((key, position)) => {
+                                crate::selection::Selection::new_detail(area, key, position)
+                            }
+                            None => crate::selection::Selection::new(area, point),
+                        });
                     }
                 }
             }
@@ -1150,6 +1172,17 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragging && selection.is_detail())
+                {
+                    let point = self.detail_selection_position((m.column, m.row));
+                    if let (Some(point), Some(selection)) = (point, self.selection.as_mut()) {
+                        selection.extend_detail(point);
+                    }
+                    return;
+                }
                 if let Some(selection) = &mut self.selection {
                     if selection.dragging {
                         selection.extend((m.column, m.row));
@@ -1210,12 +1243,31 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(selection) = self
+                let detail_point = self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragging && selection.is_detail())
+                    .then(|| self.detail_selection_position((m.column, m.row)))
+                    .flatten();
+                let had_dragging = self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragging);
+                let finished = if let Some(selection) = self
                     .selection
                     .as_mut()
                     .filter(|selection| selection.dragging)
                 {
-                    if selection.finish((m.column, m.row)) {
+                    if selection.is_detail() {
+                        selection.finish_detail(detail_point)
+                    } else {
+                        selection.finish((m.column, m.row))
+                    }
+                } else {
+                    false
+                };
+                if had_dragging {
+                    if finished {
                         self.copy_selection = true;
                     } else {
                         self.clear_text_selection();

@@ -331,27 +331,44 @@ fn empty_session_view_and_completed_open_recording_bottom_status() {
     }
     app.set_kind_in(pane, pane::Kind::Wall);
     app.close_focused_tab();
-    assert_eq!(app.view_session_binding(app.pane_session_view(pane).unwrap()), None);
+    assert_eq!(
+        app.view_session_binding(app.pane_session_view(pane).unwrap()),
+        None
+    );
     let row = bottom_row(&mut app, 160, 24);
     assert!(!row.contains("…22223333"), "{row}");
     assert!(!row.contains("Alpha"), "{row}");
     assert!(row.contains("Ollama") || row.contains("Provider"), "{row}");
 
+    // Waiting placeholders have nothing loaded or detected yet: the status
+    // section stays empty instead of showing "Waiting for recording".
     let mut app = App::new();
-    let ended = app.ws.insert_synthetic(live_source(
-        1,
-        Lifecycle::Ended,
-        snapshot(
-            "ended1234567890",
-            SessionTitle::Established("Finished talk".into()),
-        ),
+    let waiting = app
+        .ws
+        .insert_synthetic(live_source(7, Lifecycle::Waiting, Snapshot::default()));
+    let view = app.view().id();
+    assert!(app.bind_session_view(view, waiting));
+    let row = bottom_row(&mut app, 160, 24);
+    assert!(!row.contains("Waiting for recording"), "{row}");
+    assert!(!row.contains("···"), "{row}");
+
+    // A completed recording that is still open keeps its metadata.
+    let mut app = App::new();
+    let mut binding = LiveBinding::waiting(ShellId(1), "gev");
+    binding.state = Lifecycle::Ended;
+    binding.status = "Session ended".into();
+    binding.installed = Some(snapshot(
+        "ended1234567890",
+        SessionTitle::Established("Finished talk".into()),
     ));
+    let ended = app.ws.insert_synthetic(SessionSource::Live(binding));
     let view = app.view().id();
     assert!(app.bind_session_view(view, ended));
     let row = bottom_row(&mut app, 160, 24);
     assert!(row.contains("…34567890"), "{row}");
     assert!(row.contains("Finished talk"), "{row}");
-    assert!(row.contains("Waiting for recording"), "{row}");
+    assert!(row.contains("Session ended"), "{row}");
+    assert!(!row.contains("Waiting for recording"), "{row}");
 }
 
 #[test]

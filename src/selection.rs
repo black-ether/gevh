@@ -1,10 +1,16 @@
-//! Visible text-selection ranges over rendered cells. Ranges are validated
-//! against the current frame's glyphs, wide glyphs select as a unit, and text
-//! is extracted without pane chrome or scrollbar gutters.
+//! Text-selection ranges over rendered cells and Detail documents.
+//!
+//! Terminal and generic rendered selections stay screen-cell ranges validated
+//! against the current frame. Detail selections are anchored to stable document
+//! positions (session-qualified place, logical line and character offset) so
+//! scrolling never invalidates them; only a changed document key does.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 use unicode_width::UnicodeWidthStr;
 
+use crate::session::flow::FlowPlace;
 use crate::{app::pane::Kind, app::ShellId, bsp::PaneId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +37,98 @@ impl TextArea {
             _ => x.clamp(self.rect.x, right),
         };
         (row, col)
+    }
+}
+
+/// Identity of the Detail document a selection belongs to. Any change to the
+/// session, snapshot revision, target/target mode, disclosure state, settings or
+/// wrap width replaces the document and invalidates the selection.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DetailDocKey {
+    pub session: crate::app::SessionId,
+    pub revision: u64,
+    pub flow: bool,
+    pub width: u16,
+    pub target: Option<crate::app::DetailTarget>,
+    pub settings: crate::detail_settings::DetailSettings,
+    pub metadata: bool,
+    pub expansion: BTreeMap<String, bool>,
+    pub reveals: BTreeSet<String>,
+}
+
+/// A stable position inside a Detail document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DocPosition {
+    pub place: Option<FlowPlace>,
+    pub order: usize,
+    pub line: usize,
+    pub char: usize,
+}
+
+impl DocPosition {
+    pub(crate) fn key(&self) -> (usize, usize, usize) {
+        (self.order, self.line, self.char)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DetailSurfaceCell {
+    pub x: u16,
+    pub width: u16,
+    pub char: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DetailSurfaceRow {
+    pub y: u16,
+    pub place: Option<FlowPlace>,
+    pub order: usize,
+    pub line: usize,
+    pub cells: Vec<DetailSurfaceCell>,
+}
+
+/// Bounded visible-row mapping for one Detail text area in the last frame.
+/// Ordinary Detail also carries its current logical lines for on-demand copy;
+/// Flow keeps only the visible rows and resolves off-screen text from the cache.
+#[derive(Clone)]
+pub(crate) struct DetailSurface {
+    pub pane: PaneId,
+    pub kind: Kind,
+    pub key: DetailDocKey,
+    pub rows: Vec<DetailSurfaceRow>,
+    pub logical_lines: Option<Vec<String>>,
+}
+
+impl DetailSurface {
+    pub(crate) fn position_at(&self, area: TextArea, point: (u16, u16)) -> Option<DocPosition> {
+        let (row_y, x) = area.clamp(point);
+        let row = self
+            .rows
+            .iter()
+            .min_by_key(|row| (row.y.abs_diff(row_y), row.y))?;
+        let char = if row.cells.is_empty() {
+            0
+        } else {
+            let mut chosen = row.cells.last().map_or(0, |cell| cell.char);
+            for cell in &row.cells {
+                let end = cell.x.saturating_add(cell.width.max(1));
+                if x < cell.x {
+                    chosen = cell.char;
+                    break;
+                }
+                if x >= cell.x && x < end {
+                    chosen = cell.char;
+                    break;
+                }
+            }
+            chosen
+        };
+        Some(DocPosition {
+            place: row.place.clone(),
+            order: row.order,
+            line: row.line,
+            char,
+        })
     }
 }
 
@@ -61,10 +159,25 @@ impl TerminalSelection {
 pub(crate) struct Selection {
     pub area: TextArea,
     pub dragging: bool,
-    anchor: (u16, u16),
-    end: Option<(u16, u16)>,
-    cells: Option<Vec<String>>,
+    mode: SelectionMode,
+}
+
+enum SelectionMode {
+    Rendered {
+        anchor: (u16, u16),
+        end: Option<(u16, u16)>,
+        cells: Option<Vec<String>>,
+        text: String,
+    },
+    Detail(DetailSelection),
+}
+
+struct DetailSelection {
+    key: DetailDocKey,
+    anchor: DocPosition,
+    end: Option<DocPosition>,
     text: String,
+    text_dirty: bool,
 }
 
 impl Selection {
@@ -72,58 +185,143 @@ impl Selection {
         Self {
             area,
             dragging: true,
-            anchor: area.clamp(point),
-            end: None,
-            cells: None,
-            text: String::new(),
+            mode: SelectionMode::Rendered {
+                anchor: area.clamp(point),
+                end: None,
+                cells: None,
+                text: String::new(),
+            },
+        }
+    }
+
+    pub fn new_detail(area: TextArea, key: DetailDocKey, point: DocPosition) -> Self {
+        Self {
+            area,
+            dragging: true,
+            mode: SelectionMode::Detail(DetailSelection {
+                key,
+                anchor: point,
+                end: None,
+                text: String::new(),
+                text_dirty: true,
+            }),
         }
     }
 
     pub fn extend(&mut self, point: (u16, u16)) {
-        self.end = Some(self.area.clamp(point));
+        if let SelectionMode::Rendered { anchor, end, .. } = &mut self.mode {
+            let _ = anchor;
+            *end = Some(self.area.clamp(point));
+        }
+    }
+
+    pub fn extend_detail(&mut self, point: DocPosition) {
+        if let SelectionMode::Detail(detail) = &mut self.mode {
+            detail.end = Some(point);
+            detail.text_dirty = true;
+        }
     }
 
     pub fn finish(&mut self, point: (u16, u16)) -> bool {
         self.dragging = false;
-        if self.end.is_some() {
-            self.extend(point);
+        if let SelectionMode::Rendered { end, .. } = &mut self.mode {
+            if end.is_some() {
+                *end = Some(self.area.clamp(point));
+            }
+        }
+        self.is_active()
+    }
+
+    pub fn finish_detail(&mut self, point: Option<DocPosition>) -> bool {
+        self.dragging = false;
+        if let (Some(point), SelectionMode::Detail(detail)) = (point, &mut self.mode) {
+            detail.end = Some(point);
+            detail.text_dirty = true;
         }
         self.is_active()
     }
 
     pub fn is_active(&self) -> bool {
-        self.end.is_some_and(|end| end != self.anchor)
+        match &self.mode {
+            SelectionMode::Rendered { anchor, end, .. } => end.is_some_and(|end| end != *anchor),
+            SelectionMode::Detail(detail) => {
+                detail.end.as_ref().is_some_and(|end| end != &detail.anchor)
+            }
+        }
+    }
+
+    pub fn is_detail(&self) -> bool {
+        matches!(self.mode, SelectionMode::Detail(_))
+    }
+
+    pub fn detail_parts(&self) -> Option<(&DetailDocKey, &DocPosition, Option<&DocPosition>)> {
+        match &self.mode {
+            SelectionMode::Detail(detail) => {
+                Some((&detail.key, &detail.anchor, detail.end.as_ref()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn detail_needs_text(&self) -> bool {
+        match &self.mode {
+            SelectionMode::Detail(detail) => detail.text_dirty,
+            _ => false,
+        }
+    }
+
+    pub fn set_detail_text(&mut self, key: &DetailDocKey, text: String) {
+        if let SelectionMode::Detail(detail) = &mut self.mode {
+            if &detail.key == key {
+                detail.text = text;
+                detail.text_dirty = false;
+            }
+        }
     }
 
     pub fn text(&self) -> Option<&str> {
-        (!self.text.is_empty()).then_some(&self.text)
+        let text = match &self.mode {
+            SelectionMode::Rendered { text, .. } => text,
+            SelectionMode::Detail(detail) => &detail.text,
+        };
+        (!text.is_empty()).then_some(text)
     }
 
-    /// Compare unhighlighted glyphs before reusing a range. Cursor and palette changes
-    /// can repaint the same text without invalidating it.
+    /// Compare unhighlighted glyphs before reusing a rendered range.
+    /// Cursor and palette changes can repaint the same text without invalidating it.
     pub fn render(&mut self, buf: &mut Buffer) -> bool {
+        let SelectionMode::Rendered {
+            anchor,
+            end,
+            cells,
+            text,
+        } = &mut self.mode
+        else {
+            return false;
+        };
         let rect = self.area.rect;
+        let anchor = *anchor;
         let symbols =
             (rect.y..rect.bottom()).flat_map(|y| (rect.x..self.area.right(y)).map(move |x| (x, y)));
         let symbols = symbols.map(|point| buf[point].symbol());
-        if let Some(cells) = &self.cells {
+        if let Some(cells) = cells.as_ref() {
             if !symbols.eq(cells.iter().map(String::as_str)) {
                 return false;
             }
         } else {
-            self.cells = Some(symbols.map(str::to_owned).collect());
+            *cells = Some(symbols.map(str::to_owned).collect());
         }
 
-        self.text.clear();
-        let Some(end) = self.end.filter(|&end| end != self.anchor) else {
+        text.clear();
+        let Some(end) = (*end).filter(|&end| end != anchor) else {
             return true;
         };
-        let (first, last) = (self.anchor.min(end), self.anchor.max(end));
+        let (first, last) = (anchor.min(end), anchor.max(end));
         for y in first.0..=last.0 {
             if y != first.0 {
-                self.text.push('\n');
+                text.push('\n');
             }
-            let start = self.text.len();
+            let start = text.len();
             let right = self.area.right(y);
             let mut x = rect.x;
             while x < right {
@@ -131,16 +329,106 @@ impl Selection {
                 let width = symbol.width().max(1).min(usize::from(right - x)) as u16;
                 // A hit on either half of a wide glyph selects the whole glyph.
                 if (y, x + width - 1) >= first && (y, x) <= last {
-                    self.text.push_str(symbol);
+                    text.push_str(symbol);
                     buf[(x, y)].modifier.insert(Modifier::REVERSED);
                 }
                 x += width;
             }
-            self.text
-                .truncate(start + self.text[start..].trim_end_matches(' ').len());
+            text.truncate(start + text[start..].trim_end_matches(' ').len());
         }
         true
     }
+
+    /// Validate a Detail selection against the current surface and highlight its
+    /// visible document range. Off-screen selected content is not touched.
+    pub fn render_detail(&mut self, buf: &mut Buffer, surface: &DetailSurface) -> bool {
+        let SelectionMode::Detail(detail) = &self.mode else {
+            return false;
+        };
+        if detail.key != surface.key {
+            return false;
+        }
+        let Some(mut end) = detail.end.clone() else {
+            return true;
+        };
+        let mut start = detail.anchor.clone();
+        if end.key() < start.key() {
+            std::mem::swap(&mut start, &mut end);
+        }
+        for row in &surface.rows {
+            for cell in &row.cells {
+                let key = (row.order, row.line, cell.char);
+                if key >= start.key() && key <= end.key() {
+                    if let Some(cell) = buf.cell_mut((cell.x, row.y)) {
+                        cell.modifier.insert(Modifier::REVERSED);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Extract one document line range as logical-line pieces. Character positions
+/// are inclusive; trailing display spaces are trimmed as before.
+pub(crate) fn extract_line_range(
+    lines: &[String],
+    start_line: usize,
+    start_char: Option<usize>,
+    end_line: usize,
+    end_char: Option<usize>,
+) -> Vec<String> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let last = lines.len() - 1;
+    let start_line = start_line.min(last);
+    let end_line = end_line.min(last).max(start_line);
+    let mut out = Vec::with_capacity(end_line - start_line + 1);
+    for index in start_line..=end_line {
+        let chars: Vec<char> = lines[index].chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let lo = if index == start_line {
+            start_char.unwrap_or(0).min(chars.len() - 1)
+        } else {
+            0
+        };
+        let hi = if index == end_line {
+            end_char.unwrap_or(chars.len() - 1).min(chars.len() - 1)
+        } else {
+            chars.len() - 1
+        };
+        let piece: String = if lo <= hi {
+            chars[lo..=hi].iter().collect()
+        } else {
+            String::new()
+        };
+        out.push(piece.trim_end_matches(' ').to_owned());
+    }
+    out
+}
+
+pub(crate) fn selected_text_from_lines(
+    lines: &[String],
+    start: &DocPosition,
+    end: &DocPosition,
+) -> String {
+    let (start, end) = if end.key() < start.key() {
+        (end, start)
+    } else {
+        (start, end)
+    };
+    extract_line_range(
+        lines,
+        start.line,
+        Some(start.char),
+        end.line,
+        Some(end.char),
+    )
+    .join("\n")
 }
 
 #[cfg(test)]
@@ -177,5 +465,30 @@ mod tests {
             buffer[(3, 1)].set_symbol("字");
             assert!(!selection.render(&mut buffer));
         }
+    }
+
+    #[test]
+    fn document_range_extraction_orders_endpoints_and_trims_trailing_spaces() {
+        let lines = vec![
+            "first  line  ".to_owned(),
+            "middle".to_owned(),
+            "last target".to_owned(),
+        ];
+        let start = DocPosition {
+            place: None,
+            order: 0,
+            line: 2,
+            char: 10,
+        };
+        let end = DocPosition {
+            place: None,
+            order: 0,
+            line: 0,
+            char: 0,
+        };
+        assert_eq!(
+            selected_text_from_lines(&lines, &start, &end),
+            "first  line\nmiddle\nlast target"
+        );
     }
 }

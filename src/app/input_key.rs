@@ -89,6 +89,22 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent, viewport_h: u16) {
         self.feedback = None;
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(crate::selection::Selection::is_detail)
+        {
+            if !self.detail_selection_current() {
+                self.clear_text_selection();
+            } else if self
+                .selection
+                .as_ref()
+                .is_some_and(crate::selection::Selection::detail_needs_text)
+            {
+                let surfaces = self.hits.detail_surfaces.clone();
+                self.resolve_detail_selection_text(&surfaces);
+            }
+        }
         let rendered_active = self
             .selection
             .as_ref()
@@ -107,7 +123,26 @@ impl App {
             self.copy_selection = true;
             return;
         }
-        self.clear_text_selection();
+        let preserve_detail_scroll = key.modifiers.is_empty()
+            && matches!(
+                key.code,
+                KeyCode::Char('j')
+                    | KeyCode::Char('k')
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            )
+            && {
+                let pane = self.win.layout.focus();
+                self.kind_in(pane) == pane::Kind::Detail
+                    && self.selection.as_ref().is_some_and(|selection| {
+                        selection.is_detail() && selection.area.pane == pane
+                    })
+            };
+        if !preserve_detail_scroll {
+            self.clear_text_selection();
+        }
         if had_selection
             && !self.kind_is_shell()
             && key.code == KeyCode::Esc

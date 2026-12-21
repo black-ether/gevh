@@ -550,6 +550,184 @@ impl App {
         self.detail_source_session()
     }
 
+    /// Stable identity of the document currently drawn by one Detail pane.
+    pub(crate) fn detail_document_key(
+        &self,
+        pane: crate::bsp::PaneId,
+        flow: bool,
+        width: u16,
+        target: Option<DetailTarget>,
+    ) -> Option<crate::selection::DetailDocKey> {
+        let session = self.detail_session(pane)?;
+        let record = self.ws.get(session)?;
+        let view = self.detail_view(pane)?;
+        Some(crate::selection::DetailDocKey {
+            session,
+            revision: record.snapshot_revision(),
+            flow,
+            width,
+            target: if flow { None } else { target },
+            settings: self.detail_settings.clone(),
+            metadata: view.viewport.metadata,
+            expansion: view.viewport.section_expansion().clone(),
+            reveals: view.viewport.section_reveals().clone(),
+        })
+    }
+
+    /// Verify a Detail selection still belongs to the pane's current document.
+    pub(crate) fn detail_selection_current(&self) -> bool {
+        let Some((pane, key)) = self.selection.as_ref().and_then(|selection| {
+            selection
+                .is_detail()
+                .then(|| {
+                    selection
+                        .detail_parts()
+                        .map(|(key, _, _)| (selection.area.pane, key.clone()))
+                })
+                .flatten()
+        }) else {
+            return true;
+        };
+        let Some(view) = self.detail_view(pane) else {
+            return false;
+        };
+        let metadata = view.viewport.metadata;
+        let flow = self.detail_flow_active(pane) && !metadata;
+        let target = if flow { None } else { self.detail_id(pane) };
+        self.detail_document_key(pane, flow, key.width, target)
+            .is_some_and(|current| current == key)
+    }
+
+    fn extract_flow_detail_selection_text(
+        &self,
+        pane: crate::bsp::PaneId,
+        key: &crate::selection::DetailDocKey,
+        anchor: &crate::selection::DocPosition,
+        end: &crate::selection::DocPosition,
+    ) -> Option<String> {
+        let session = self.detail_session(pane)?;
+        if session != key.session {
+            return None;
+        }
+        let record = self.ws.get(session)?;
+        let snapshot = record.snapshot()?;
+        if record.snapshot_revision() != key.revision {
+            return None;
+        }
+        let tab = self.detail_tab_id(pane)?;
+        let detail = self.win.details.get(&tab)?;
+        let expansion = detail.viewport.section_expansion().clone();
+        let reveals = detail.viewport.section_reveals().clone();
+        let focused = detail.viewport.focused_section().map(str::to_owned);
+        let palette = self.theme.palette();
+        let session_key = session.to_string();
+        let input = crate::execution::FlowContext {
+            session: snapshot,
+            session_key: &session_key,
+            revision: key.revision,
+            settings: &self.detail_settings,
+            expansion: &expansion,
+            reveals: &reveals,
+            focused: focused.as_deref(),
+            palette: &palette,
+            player: record.playback(),
+            rate: self.win.reveal_rate,
+        };
+        let (start, end) = if end.key() < anchor.key() {
+            (end, anchor)
+        } else {
+            (anchor, end)
+        };
+        let start_place = start.place.clone().unwrap_or(FlowPlace::Session);
+        let end_place = end.place.clone().unwrap_or(FlowPlace::Session);
+        let start_idx = crate::session::flow::place_index(snapshot, &start_place)?;
+        let end_idx = crate::session::flow::place_index(snapshot, &end_place)?;
+        let mut pieces = Vec::new();
+        for index in start_idx..=end_idx {
+            let place = crate::session::flow::place_at(snapshot, index)?;
+            let lines = detail.flow.cache.selection_lines(&input, &place)?;
+            let (start_line, start_char) = if index == start_idx {
+                (start.line, Some(start.char))
+            } else {
+                (0, None)
+            };
+            let (end_line, end_char) = if index == end_idx {
+                (end.line, Some(end.char))
+            } else {
+                (lines.len().saturating_sub(1), None)
+            };
+            pieces.extend(crate::selection::extract_line_range(
+                &lines, start_line, start_char, end_line, end_char,
+            ));
+        }
+        Some(pieces.join("\n"))
+    }
+
+    pub(crate) fn detail_selection_position(
+        &self,
+        point: (u16, u16),
+    ) -> Option<crate::selection::DocPosition> {
+        let selection = self.selection.as_ref()?;
+        let (key, _, _) = selection.detail_parts()?;
+        let area = selection.area;
+        self.hits
+            .detail_surfaces
+            .iter()
+            .rev()
+            .find(|surface| {
+                surface.pane == area.pane && surface.kind == area.kind && &surface.key == key
+            })
+            .and_then(|surface| surface.position_at(area, point))
+    }
+
+    /// Resolve a dirty document-anchored selection to its full logical text.
+    /// Ordinary Detail reads the current surface lines; Flow builds only the
+    /// selected places on demand, never the whole session during scrolling.
+    pub(crate) fn resolve_detail_selection_text(
+        &mut self,
+        surfaces: &[crate::selection::DetailSurface],
+    ) {
+        let Some((pane, key, anchor, end)) = self.selection.as_ref().and_then(|selection| {
+            if !selection.is_detail() {
+                return None;
+            }
+            let (key, anchor, end) = selection.detail_parts()?;
+            Some((
+                selection.area.pane,
+                key.clone(),
+                anchor.clone(),
+                end.cloned(),
+            ))
+        }) else {
+            return;
+        };
+        let Some(end) = end else {
+            return;
+        };
+        if anchor == end {
+            if let Some(selection) = self.selection.as_mut() {
+                selection.set_detail_text(&key, String::new());
+            }
+            return;
+        }
+        let text = if key.flow {
+            self.extract_flow_detail_selection_text(pane, &key, &anchor, &end)
+        } else {
+            surfaces
+                .iter()
+                .find(|surface| {
+                    surface.pane == pane && surface.kind == pane::Kind::Detail && surface.key == key
+                })
+                .and_then(|surface| surface.logical_lines.as_ref())
+                .map(|lines| crate::selection::selected_text_from_lines(lines, &anchor, &end))
+        };
+        if let Some(text) = text {
+            if let Some(selection) = self.selection.as_mut() {
+                selection.set_detail_text(&key, text);
+            }
+        }
+    }
+
     /// Whether the continuous Round Detail presentation applies to this pane.
     /// It stays off in Context mode, for pinned panes, and without a snapshot.
     pub(crate) fn detail_flow_active(&self, pane: crate::bsp::PaneId) -> bool {
@@ -767,6 +945,7 @@ impl App {
         };
         let reveal_rate = self.win.reveal_rate;
         let mut selection_update: Option<Option<usize>> = None;
+        let mut clear_detail_selection = false;
         let mut frame_deadline = None;
         {
             let record = self.ws.get(session).expect("checked above");
@@ -813,6 +992,7 @@ impl App {
                     flow.live_follow = true;
                 }
             } else if flow.wall_selection_seen != Some(external_selection.clone()) {
+                clear_detail_selection = true;
                 flow.wall_selection_seen = Some(external_selection.clone());
                 let selected_round =
                     external_selection
@@ -1022,6 +1202,14 @@ impl App {
             if prepared.pending {
                 frame_deadline = player.and_then(|player| player.frame_deadline());
             }
+        }
+        if clear_detail_selection
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.is_detail() && selection.area.pane == pane)
+        {
+            self.clear_text_selection();
         }
         if let Some(slot) = selection_update {
             if let Some(view_id) = self.default_view_id() {

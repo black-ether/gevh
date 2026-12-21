@@ -938,3 +938,218 @@ fn flow_measure_external_recording() {
         start.elapsed().as_micros()
     );
 }
+
+fn detail_row_with(
+    app: &App,
+    terminal: &Terminal<TestBackend>,
+    pane: crate::bsp::PaneId,
+    needle: &str,
+) -> Option<u16> {
+    let area = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|area| area.pane == pane)?
+        .rect;
+    let buffer = terminal.backend().buffer();
+    (area.top()..area.bottom()).find(|&y| {
+        let row: String = (area.left()..area.right())
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        row.contains(needle)
+    })
+}
+
+#[test]
+fn flow_selection_spans_scrolled_rounds_and_survives_keyboard_scroll() {
+    let (mut app, detail) = flow_app("codex.jsonl", Some(0));
+    let mut terminal = Terminal::new(TestBackend::new(180, 22)).unwrap();
+    frame(&mut app, &mut terminal);
+    let area = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|area| area.pane == detail)
+        .unwrap()
+        .rect;
+    let anchor_y =
+        detail_row_with(&app, &terminal, detail, "Round 01").expect("round 1 heading is visible");
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        anchor_y,
+    );
+    let initial_round = app.detail_view(detail).unwrap().flow.active_round.clone();
+    for _ in 0..120 {
+        mouse(&mut app, MouseEventKind::ScrollDown, area.x + 1, area.y + 1);
+        frame(&mut app, &mut terminal);
+        if app.detail_view(detail).unwrap().flow.active_round != initial_round {
+            break;
+        }
+    }
+    assert_ne!(
+        app.detail_view(detail).unwrap().flow.active_round,
+        initial_round,
+        "wheel scrolling should cross a round boundary"
+    );
+    let target_y = detail_row_with(&app, &terminal, detail, "Round 02")
+        .unwrap_or(area.y + 3)
+        .max(area.y + 1);
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + 24,
+        target_y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        area.x + 24,
+        target_y,
+    );
+    frame(&mut app, &mut terminal);
+    let copied = app.take_selection_copy().unwrap().to_owned();
+    assert!(copied.contains("Round 01"), "{copied}");
+    assert!(copied.contains("Round 02"), "{copied}");
+    assert!(
+        copied.lines().count() >= 10,
+        "selection must include off-screen lines across the boundary: {copied}"
+    );
+    assert_eq!(app.selection.as_ref().unwrap().area.pane, detail);
+
+    // Keyboard scrolling keeps the document selection, including across rounds.
+    app.win.layout.set_focus(detail);
+    key(&mut app, KeyCode::PageDown);
+    frame(&mut app, &mut terminal);
+    assert!(app
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.is_active()));
+
+    // An explicit selection of another round replaces the Flow document focus
+    // and safely invalidates the stale chosen range.
+    app.flow_resync_selection();
+    app.view_mut().sel = Some(1);
+    frame(&mut app, &mut terminal);
+    assert!(app.selection.is_none());
+    assert!(app.take_selection_copy().is_none());
+}
+
+#[test]
+fn flow_pinned_and_following_detail_selections_stay_independent() {
+    let (mut app, detail_a) = flow_app("codex.jsonl", Some(0));
+    let detail_b = app
+        .win
+        .layout
+        .split(detail_a, crate::bsp::Dir::Vertical, 0.5)
+        .unwrap();
+    app.set_kind_in(detail_b, PaneKind::Detail);
+    let mut terminal = Terminal::new(TestBackend::new(220, 42)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.win.layout.set_focus(detail_a);
+    app.toggle_detail_pin(detail_a);
+    frame(&mut app, &mut terminal);
+    assert!(app.detail_view(detail_a).unwrap().pinned.is_some());
+    let area_a = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|area| area.pane == detail_a)
+        .unwrap()
+        .rect;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area_a.x,
+        area_a.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area_a.x + 30,
+        area_a.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        area_a.x + 30,
+        area_a.y,
+    );
+    frame(&mut app, &mut terminal);
+    let copied_a = app.take_selection_copy().unwrap().to_owned();
+    assert!(!copied_a.is_empty());
+
+    // Scrolling the following pane does not clear or reassign the pinned pane's
+    // selection.
+    let area_b = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|area| area.pane == detail_b)
+        .unwrap()
+        .rect;
+    for _ in 0..3 {
+        mouse(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            area_b.x + 1,
+            area_b.y + 1,
+        );
+        frame(&mut app, &mut terminal);
+    }
+    assert_eq!(app.selection.as_ref().unwrap().area.pane, detail_a);
+
+    // External wall selection changes the following pane's round, not the
+    // pinned pane's document or its selection.
+    app.flow_resync_selection();
+    app.view_mut().sel = Some(1);
+    frame(&mut app, &mut terminal);
+    assert!(body_text(&app, &terminal, detail_a).contains("Round 01"));
+    assert!(body_text(&app, &terminal, detail_b).contains("Round 02"));
+    assert_eq!(app.selection.as_ref().unwrap().area.pane, detail_a);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 2);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.take_selection_copy(), Some(copied_a.as_str()));
+
+    // Starting a new selection in the following pane replaces the previous one
+    // and stays isolated there.
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area_b.x,
+        area_b.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area_b.x + 25,
+        area_b.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        area_b.x + 25,
+        area_b.y,
+    );
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.selection.as_ref().unwrap().area.pane, detail_b);
+    let copied_b = app.take_selection_copy().unwrap().to_owned();
+    assert_ne!(copied_b, copied_a);
+
+    // Scrolling the pinned pane leaves the following pane's selection alone.
+    app.win.layout.set_focus(detail_a);
+    for _ in 0..2 {
+        mouse(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            area_a.x + 1,
+            area_a.y + 1,
+        );
+        frame(&mut app, &mut terminal);
+    }
+    assert_eq!(app.selection.as_ref().unwrap().area.pane, detail_b);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 2);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.take_selection_copy(), Some(copied_b.as_str()));
+}

@@ -1781,6 +1781,18 @@ impl SessionRecord {
 
     /// The installed snapshot every caller means by "the session", if it has one.
     /// The demo session is model data rather than an installed snapshot.
+    /// Whether the bottom-bar session status has a loaded or detected session
+    /// to describe. A waiting placeholder, a loading/failed/cancelled record and
+    /// the synthetic demo have no session metadata to show.
+    pub(crate) fn bottom_status_available(&self) -> bool {
+        if self.snapshot().is_none() || self.loading().is_some() {
+            return false;
+        }
+        !self
+            .live()
+            .is_some_and(|live| live.state == Lifecycle::Waiting)
+    }
+
     pub(crate) fn snapshot(&self) -> Option<&Snapshot> {
         match &self.source {
             SessionSource::Demo(_) => None,

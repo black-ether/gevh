@@ -586,44 +586,66 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
         hits.file_links.clear();
     }
+    let mut clear_selection = false;
     if let Some(selection) = &mut app.selection {
-        if app.settings_open
+        let blocked = app.settings_open
             || app.tab_menu.is_some()
             || app.layout_menu.is_some()
             || app.layout_name.is_some()
             || app.custom_shell.is_some()
             || app.confirm_quit
-            || !hits.text_areas.contains(&selection.area)
-            || !selection.render(frame.buffer_mut())
-        {
-            app.clear_text_selection();
-        } else if selection.is_active() && app.osc8 {
-            // main reprints OSC 8 links outside ratatui. Carry the selection styling
-            // into that pass so it does not overwrite a highlight crossing a link.
-            for link in &mut hits.file_links {
-                let buf = frame.buffer_mut();
-                let mut text = String::new();
-                let mut reversed = false;
-                let mut x = link.rect.x;
-                while x < link.rect.right() {
-                    let cell = &buf[(x, link.rect.y)];
-                    let next = cell.modifier.contains(Modifier::REVERSED);
-                    if next != reversed {
-                        text.push_str(if next { "\x1b[7m" } else { "\x1b[27m" });
-                        reversed = next;
+            || !hits.text_areas.contains(&selection.area);
+        if blocked {
+            clear_selection = true;
+        } else {
+            let valid = if selection.is_detail() {
+                hits.detail_surfaces
+                    .iter()
+                    .rev()
+                    .find(|surface| {
+                        surface.pane == selection.area.pane && surface.kind == selection.area.kind
+                    })
+                    .is_some_and(|surface| selection.render_detail(frame.buffer_mut(), surface))
+            } else {
+                selection.render(frame.buffer_mut())
+            };
+            if !valid {
+                clear_selection = true;
+            } else if selection.is_active() && app.osc8 {
+                // main reprints OSC 8 links outside ratatui. Carry the selection styling
+                // into that pass so it does not overwrite a highlight crossing a link.
+                for link in &mut hits.file_links {
+                    let buf = frame.buffer_mut();
+                    let mut text = String::new();
+                    let mut reversed = false;
+                    let mut x = link.rect.x;
+                    while x < link.rect.right() {
+                        let cell = &buf[(x, link.rect.y)];
+                        let next = cell.modifier.contains(Modifier::REVERSED);
+                        if next != reversed {
+                            text.push_str(if next { "\x1b[7m" } else { "\x1b[27m" });
+                            reversed = next;
+                        }
+                        let symbol = cell.symbol();
+                        text.push_str(symbol);
+                        x += symbol.width().max(1) as u16;
                     }
-                    let symbol = cell.symbol();
-                    text.push_str(symbol);
-                    x += symbol.width().max(1) as u16;
-                }
-                if reversed {
-                    text.push_str("\x1b[27m");
-                }
-                if text.contains('\x1b') {
-                    link.text = text;
+                    if reversed {
+                        text.push_str("\x1b[27m");
+                    }
+                    if text.contains('\x1b') {
+                        link.text = text;
+                    }
                 }
             }
         }
+    }
+    if clear_selection {
+        app.clear_text_selection();
+    } else if app.selection.as_ref().is_some_and(|selection| {
+        selection.is_detail() && selection.detail_needs_text() && !selection.dragging
+    }) {
+        app.resolve_detail_selection_text(&hits.detail_surfaces);
     }
     app.sync_terminal_selection(&hits);
     app.hits = hits;
@@ -3841,6 +3863,10 @@ fn draw_detail_content(
         app.detail_view_mut(pane).viewport.fit(0, 0);
         return;
     }
+    let fixed_lines: Vec<String> = (body.y..out.y)
+        .map(|y| capture_buffer_row(f.buffer_mut(), body.x, body.right(), y))
+        .collect();
+    let selection_doc_key = app.detail_document_key(pane, false, out.width, app.detail_id(pane));
     if supplementary_target {
         let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
             app.detail_view_mut(pane).viewport.fit(0, 0);
@@ -3904,6 +3930,9 @@ fn draw_detail_content(
             bg,
             hits,
             (lines, maps, &sections, &highlights),
+            selection_doc_key.clone(),
+            fixed_lines.clone(),
+            body,
         );
         return;
     }
@@ -4176,6 +4205,9 @@ fn draw_detail_content(
             bg,
             hits,
             (lines, maps, &detail_sections, &highlights),
+            selection_doc_key.clone(),
+            fixed_lines.clone(),
+            body,
         );
         return;
     }
@@ -4206,6 +4238,9 @@ fn draw_detail_content(
         bg,
         hits,
         (lines, maps, &[], &highlights),
+        selection_doc_key,
+        fixed_lines,
+        body,
     );
 }
 
@@ -4218,6 +4253,11 @@ fn draw_flow_detail(
     palette: &Palette,
     hits: &mut HitRects,
 ) {
+    let doc_key = app.detail_document_key(pane, true, out.width, None);
+    let snapshot = app
+        .detail_session(pane)
+        .and_then(|session| app.ws.get(session))
+        .and_then(|record| record.snapshot());
     let Some(tab) = app.detail_tab_id(pane) else {
         return;
     };
@@ -4249,7 +4289,7 @@ fn draw_flow_detail(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(window.lines.len());
     for (index, line) in window.lines.iter().enumerate() {
         let entry = window.maps.get(index);
-        let Some((place, line_map)) = entry else {
+        let Some((place, _, line_map)) = entry else {
             lines.push(line.clone());
             continue;
         };
@@ -4280,6 +4320,74 @@ fn draw_flow_detail(
         .style(Style::new().bg(bg));
     let scroll = window.scroll_rows.min(usize::from(u16::MAX)) as u16;
     f.render_widget(paragraph.scroll((scroll, 0)), out);
+    if let Some(mut key) = doc_key {
+        key.width = out.width;
+        let layouts: Vec<Vec<crate::execution::WrappedRow>> = window
+            .lines
+            .iter()
+            .map(|line| crate::execution::wrapped_rows(line, out.width))
+            .collect();
+        let heights: Vec<usize> = layouts.iter().map(Vec::len).collect();
+        let starts: Vec<usize> = heights
+            .iter()
+            .scan(0usize, |total, &height| {
+                let start = *total;
+                *total += height;
+                Some(start)
+            })
+            .collect();
+        let content_rows: usize = heights.iter().sum();
+        let mut rows = Vec::new();
+        if out.width > 0 && !window.lines.is_empty() {
+            for y in out.y..out.bottom() {
+                let abs = window.scroll_rows.saturating_add(usize::from(y - out.y));
+                if abs >= content_rows {
+                    continue;
+                }
+                let index = starts
+                    .partition_point(|&start| start <= abs)
+                    .saturating_sub(1);
+                if index >= window.lines.len()
+                    || abs < starts[index]
+                    || abs >= starts[index] + heights[index]
+                {
+                    continue;
+                }
+                let local = abs - starts[index];
+                let Some(row) = layouts[index].get(local) else {
+                    continue;
+                };
+                let Some((place, line_index, _)) = window.maps.get(index) else {
+                    continue;
+                };
+                let order = snapshot
+                    .and_then(|session| crate::session::flow::place_index(session, place))
+                    .unwrap_or(0);
+                rows.push(crate::selection::DetailSurfaceRow {
+                    y,
+                    place: Some(place.clone()),
+                    order,
+                    line: *line_index,
+                    cells: row
+                        .cells
+                        .iter()
+                        .map(|cell| crate::selection::DetailSurfaceCell {
+                            x: out.x.saturating_add(cell.x),
+                            width: cell.width,
+                            char: cell.char_start,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        hits.detail_surfaces.push(crate::selection::DetailSurface {
+            pane,
+            kind: crate::app::pane::Kind::Detail,
+            key,
+            rows,
+            logical_lines: None,
+        });
+    }
 }
 
 fn draw_detail_file_line(
@@ -4427,6 +4535,9 @@ fn draw_detail_text(
         &[crate::execution::DetailSection],
         &crate::execution::DocHighlights,
     ),
+    mut doc_key: Option<crate::selection::DetailDocKey>,
+    fixed_lines: Vec<String>,
+    content: Rect,
 ) {
     let (current_style, secondary_style) = search_highlight_styles(&palette);
     crate::execution::apply_line_highlights(
@@ -4561,6 +4672,116 @@ fn draw_detail_text(
         });
     }
     f.render_widget(p.scroll((scroll, 0)), out);
+    if let Some(key) = doc_key.as_mut() {
+        key.width = out.width;
+        let fixed_count = fixed_lines.len();
+        let mut logical_lines = fixed_lines.clone();
+        logical_lines.extend(lines.iter().map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        }));
+        let mut rows = Vec::new();
+        for (index, text) in fixed_lines.iter().enumerate() {
+            let y = content.y.saturating_add(index as u16);
+            if y >= content.bottom() {
+                break;
+            }
+            rows.push(crate::selection::DetailSurfaceRow {
+                y,
+                place: None,
+                order: 0,
+                line: index,
+                cells: fixed_line_cells(text, content.x),
+            });
+        }
+        if out.width > 0 && !lines.is_empty() {
+            let surface_heights: Vec<usize> = lines
+                .iter()
+                .map(|line| crate::execution::wrapped_rows(line, out.width).len())
+                .collect();
+            let surface_starts: Vec<usize> = surface_heights
+                .iter()
+                .scan(0usize, |total, &height| {
+                    let start = *total;
+                    *total += height;
+                    Some(start)
+                })
+                .collect();
+            let scroll = usize::from(scroll);
+            for y in out.y..out.bottom() {
+                let abs = scroll.saturating_add(usize::from(y - out.y));
+                let index = surface_starts
+                    .partition_point(|&start| start <= abs)
+                    .saturating_sub(1);
+                if index >= lines.len()
+                    || surface_starts.get(index).is_none_or(|&start| abs < start)
+                    || surface_heights
+                        .get(index)
+                        .is_none_or(|&height| abs >= surface_starts[index] + height)
+                {
+                    continue;
+                }
+                let local = abs - surface_starts[index];
+                let wrapped = crate::execution::wrapped_rows(&lines[index], out.width);
+                let Some(row) = wrapped.get(local) else {
+                    continue;
+                };
+                rows.push(crate::selection::DetailSurfaceRow {
+                    y,
+                    place: None,
+                    order: 0,
+                    line: fixed_count + index,
+                    cells: row
+                        .cells
+                        .iter()
+                        .map(|cell| crate::selection::DetailSurfaceCell {
+                            x: out.x.saturating_add(cell.x),
+                            width: cell.width,
+                            char: cell.char_start,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        hits.detail_surfaces.push(crate::selection::DetailSurface {
+            pane,
+            kind: crate::app::pane::Kind::Detail,
+            key: key.clone(),
+            rows,
+            logical_lines: Some(logical_lines),
+        });
+    }
+}
+
+fn capture_buffer_row(buffer: &ratatui::buffer::Buffer, x0: u16, right: u16, y: u16) -> String {
+    let mut x = x0;
+    let mut out = String::new();
+    while x < right {
+        let symbol = buffer[(x, y)].symbol();
+        out.push_str(symbol);
+        let width = UnicodeWidthStr::width(symbol).max(1) as u16;
+        x = x.saturating_add(width.min(right - x));
+    }
+    out.trim_end_matches(' ').to_owned()
+}
+
+fn fixed_line_cells(text: &str, x0: u16) -> Vec<crate::selection::DetailSurfaceCell> {
+    let mut cells = Vec::new();
+    let mut x = 0u16;
+    let mut char_index = 0usize;
+    for symbol in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+        let width = UnicodeWidthStr::width(symbol).max(1) as u16;
+        cells.push(crate::selection::DetailSurfaceCell {
+            x: x0.saturating_add(x),
+            width,
+            char: char_index,
+        });
+        x = x.saturating_add(width);
+        char_index += symbol.chars().count();
+    }
+    cells
 }
 
 fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
@@ -4755,7 +4976,9 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         f.render_widget(Paragraph::new(message), area);
         return;
     }
-    let focused_record = app.inspected_record();
+    let focused_record = app
+        .inspected_record()
+        .filter(|record| record.bottom_status_available());
     let has_status = focused_record
         .and_then(|record| record.snapshot())
         .is_some();

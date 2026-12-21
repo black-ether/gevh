@@ -569,7 +569,7 @@ fn text_selection_yields_to_controls_and_shift_drag() {
 }
 
 #[test]
-fn text_selection_invalidates_before_copy_after_view_changes() {
+fn text_selection_survives_scroll_and_invalidates_after_view_changes() {
     let mut app = app_with_events(4);
     let (origin, _) = two_panes(&mut app, Kind::Detail);
     let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
@@ -602,7 +602,13 @@ fn text_selection_invalidates_before_copy_after_view_changes() {
     };
     let rect = select(&mut app, &mut terminal);
     mouse(&mut app, MouseEventKind::ScrollDown, rect.x, rect.y);
-    assert!(app.selection.is_none());
+    frame(&mut app, &mut terminal);
+    assert!(
+        app.selection
+            .as_ref()
+            .is_some_and(|selection| selection.is_active()),
+        "scrolling a Detail selection must preserve it"
+    );
 
     select(&mut app, &mut terminal);
     app.view_mut().sel = Some(1);
@@ -785,4 +791,262 @@ fn session_navigation_uses_the_receiving_pane_width() {
     assert_eq!(app.win.views.get(right_view).flow.width, right_body.width);
     assert_eq!(app.win.views.get(right_view).sel, None);
     assert_eq!(app.win.views.get(left_view).sel, Some(expected));
+}
+
+fn reversed_cells_in(terminal: &Terminal<TestBackend>, area: Rect) -> usize {
+    let buffer = terminal.backend().buffer();
+    (area.top()..area.bottom())
+        .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            buffer[(x, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        })
+        .count()
+}
+
+#[test]
+fn detail_selection_survives_scroll_restores_highlight_and_copies_offscreen() {
+    let mut app = app_with_events(2);
+    let pane = app.win.layout.focus();
+    app.set_kind_in(pane, Kind::Detail);
+    let mut terminal = Terminal::new(TestBackend::new(100, 22)).unwrap();
+    frame(&mut app, &mut terminal);
+    let area = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|area| area.pane == pane)
+        .unwrap()
+        .rect;
+    let body_y = area.y + 2;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        body_y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + 14,
+        body_y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        area.x + 14,
+        body_y,
+    );
+    frame(&mut app, &mut terminal);
+    let selected = app.take_selection_copy().unwrap().to_owned();
+    assert!(selected.contains("Model context"), "{selected}");
+    assert!(reversed_cells_in(&terminal, area) > 0);
+
+    for _ in 0..8 {
+        mouse(&mut app, MouseEventKind::ScrollDown, area.x + 1, area.y + 1);
+        frame(&mut app, &mut terminal);
+    }
+    assert!(
+        app.selection
+            .as_ref()
+            .is_some_and(|selection| selection.is_active()),
+        "mouse-wheel scrolling must keep the selection"
+    );
+    assert!(!body_text(&app, &terminal, pane).contains("Model context"));
+    assert_eq!(
+        reversed_cells_in(&terminal, area),
+        0,
+        "off-screen selected text is not highlighted in unrelated cells"
+    );
+    for _ in 0..8 {
+        mouse(&mut app, MouseEventKind::ScrollUp, area.x + 1, area.y + 1);
+        frame(&mut app, &mut terminal);
+    }
+    assert!(body_text(&app, &terminal, pane).contains("Model context"));
+    assert!(
+        reversed_cells_in(&terminal, area) > 0,
+        "scrolling back restores the visible highlight"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 2);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.take_selection_copy(), Some(selected.as_str()));
+
+    // Keyboard scrolling also preserves the selection.
+    key(&mut app, KeyCode::PageDown);
+    frame(&mut app, &mut terminal);
+    assert!(
+        app.selection
+            .as_ref()
+            .is_some_and(|selection| selection.is_active()),
+        "keyboard scrolling must keep the selection"
+    );
+}
+
+#[test]
+fn detail_mouse_drag_extends_across_scrolled_content_and_wrapped_text() {
+    let mut app = app_with_events(2);
+    let pane = app.win.layout.focus();
+    app.set_kind_in(pane, Kind::Detail);
+    let mut terminal = Terminal::new(TestBackend::new(58, 20)).unwrap();
+    frame(&mut app, &mut terminal);
+    let area = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|area| area.pane == pane)
+        .unwrap()
+        .rect;
+    let first_body_row = area.y + 2;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        first_body_row,
+    );
+    for _ in 0..5 {
+        mouse(&mut app, MouseEventKind::ScrollDown, area.x + 1, area.y + 1);
+        frame(&mut app, &mut terminal);
+    }
+    let target_row = area.y + area.height - 3;
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + 20,
+        target_row,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        area.x + 20,
+        target_row,
+    );
+    frame(&mut app, &mut terminal);
+    let copied = app.take_selection_copy().unwrap().to_owned();
+    assert!(copied.contains("Model context"), "{copied}");
+    assert!(
+        copied.contains("with wrapping at narrow widths"),
+        "{copied}"
+    );
+    assert!(
+        copied.lines().count() >= 10,
+        "range must include off-screen lines: {copied}"
+    );
+    assert_eq!(app.selection.as_ref().unwrap().area.pane, pane);
+}
+
+#[test]
+fn detail_selection_invalidates_on_document_replacement() {
+    let mut app = recording("codex.jsonl");
+    let pane = app.win.layout.focus();
+    let detail = app.win.layout.split(pane, Dir::Horizontal, 0.6).unwrap();
+    app.set_kind_in(detail, Kind::Detail);
+    let view = app.default_view_id().unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+    let select = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+        frame(app, terminal);
+        let area = app
+            .hits
+            .text_areas
+            .iter()
+            .find(|area| area.pane == detail)
+            .unwrap()
+            .rect;
+        mouse(app, MouseEventKind::Down(MouseButton::Left), area.x, area.y);
+        mouse(
+            app,
+            MouseEventKind::Drag(MouseButton::Left),
+            area.x + 18,
+            area.y,
+        );
+        mouse(
+            app,
+            MouseEventKind::Up(MouseButton::Left),
+            area.x + 18,
+            area.y,
+        );
+        frame(app, terminal);
+        assert!(app
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.is_active()));
+    };
+
+    select(&mut app, &mut terminal);
+    app.detail_settings.summary_identity = !app.detail_settings.summary_identity;
+    frame(&mut app, &mut terminal);
+    assert!(app.selection.is_none());
+    assert!(app.take_selection_copy().is_none());
+
+    select(&mut app, &mut terminal);
+    app.toggle_metadata(detail);
+    frame(&mut app, &mut terminal);
+    assert!(app.selection.is_none());
+    assert!(app.take_selection_copy().is_none());
+    app.toggle_metadata(detail);
+    frame(&mut app, &mut terminal);
+
+    select(&mut app, &mut terminal);
+    let session = app.current_session_id();
+    app.sync_session(session);
+    frame(&mut app, &mut terminal);
+    assert!(
+        app.selection.is_none(),
+        "live revision invalidates selection"
+    );
+    assert!(app.take_selection_copy().is_none());
+
+    select(&mut app, &mut terminal);
+    let beta = app
+        .ws
+        .insert_synthetic(SessionSource::Static(StaticSession {
+            snapshot: imported_session(),
+        }));
+    app.sync_session(beta);
+    assert!(app.bind_session_view(view, beta));
+    frame(&mut app, &mut terminal);
+    assert!(
+        app.selection.is_none(),
+        "switching session invalidates selection"
+    );
+    assert!(app.take_selection_copy().is_none());
+
+    // Selecting another round changes the ordinary document key.
+    let mut app = recording("codex.jsonl");
+    let detail = app.win.layout.split(0, Dir::Horizontal, 0.6).unwrap();
+    app.set_kind_in(detail, Kind::Detail);
+    app.view_mut().sel = Some(0);
+    let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    let area = app
+        .hits
+        .text_areas
+        .iter()
+        .find(|area| area.pane == detail)
+        .unwrap()
+        .rect;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        area.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + 18,
+        area.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        area.x + 18,
+        area.y,
+    );
+    frame(&mut app, &mut terminal);
+    assert!(app.selection.is_some());
+    app.view_mut().sel = Some(1);
+    frame(&mut app, &mut terminal);
+    assert!(app.selection.is_none());
+    assert!(app.take_selection_copy().is_none());
 }

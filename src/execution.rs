@@ -267,11 +267,25 @@ pub(crate) fn apply_line_highlights(
     }
 }
 
-/// Locate the visual row of a character index inside one wrapped line,
-/// matching ratatui's Paragraph WordWrapper behavior with `trim: false`.
-pub(crate) fn wrapped_row_for_char(line: &Line<'static>, width: u16, target: usize) -> usize {
+#[derive(Clone, Debug)]
+pub(crate) struct WrappedCell {
+    pub x: u16,
+    pub width: u16,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WrappedRow {
+    pub cells: Vec<WrappedCell>,
+}
+
+/// Lay out one logical line into visual wrapped rows, matching ratatui's
+/// Paragraph WordWrapper behavior with `trim: false`. Used by search and
+/// document-anchored Detail selection.
+pub(crate) fn wrapped_rows(line: &Line<'static>, width: u16) -> Vec<WrappedRow> {
     if width == 0 {
-        return 0;
+        return vec![WrappedRow::default()];
     }
     #[derive(Clone)]
     struct G {
@@ -363,8 +377,40 @@ pub(crate) fn wrapped_row_for_char(line: &Line<'static>, width: u16, target: usi
     } else if rows.is_empty() {
         rows.push(Vec::new());
     }
+    rows.into_iter()
+        .map(|row| {
+            let mut x = 0u16;
+            let cells = row
+                .into_iter()
+                .map(|g| {
+                    let cell = WrappedCell {
+                        x,
+                        width: g.width,
+                        char_start: g.start,
+                        char_end: g.end,
+                    };
+                    x = x.saturating_add(g.width);
+                    cell
+                })
+                .collect();
+            WrappedRow { cells }
+        })
+        .collect()
+}
+
+/// Locate the visual row of a character index inside one wrapped line,
+/// matching ratatui's Paragraph WordWrapper behavior with `trim: false`.
+pub(crate) fn wrapped_row_for_char(line: &Line<'static>, width: u16, target: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let rows = wrapped_rows(line, width);
     rows.iter()
-        .position(|row| row.iter().any(|g| target >= g.start && target < g.end))
+        .position(|row| {
+            row.cells
+                .iter()
+                .any(|g| target >= g.char_start && target < g.char_end)
+        })
         .unwrap_or_else(|| rows.len().saturating_sub(1))
 }
 
@@ -454,7 +500,8 @@ pub(crate) struct FlowSectionHit {
 /// documents. It holds only the lines needed to paint the viewport.
 pub(crate) struct FlowWindow {
     pub(crate) lines: Vec<Line<'static>>,
-    pub(crate) maps: Vec<(FlowPlace, LineMap)>,
+    /// (place, local logical line index in that place's document, source map)
+    pub(crate) maps: Vec<(FlowPlace, usize, LineMap)>,
     pub(crate) scroll_rows: usize,
     pub(crate) sections: Vec<FlowSectionHit>,
 }
@@ -622,6 +669,29 @@ impl FlowCache {
 
     pub(crate) fn sections(&self) -> Vec<(String, bool)> {
         self.sections.clone()
+    }
+
+    /// Build one place's logical lines on demand for off-screen selection copy.
+    /// This never materializes the whole session and is only called when a
+    /// document-anchored selection resolves its text.
+    pub(crate) fn selection_lines(
+        &self,
+        input: &FlowContext<'_>,
+        place: &FlowPlace,
+    ) -> Option<Vec<String>> {
+        let built = Self::build_doc(input, place)?;
+        Some(
+            built
+                .lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect()
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn window(&self) -> Option<&FlowWindow> {
@@ -916,7 +986,7 @@ impl FlowCache {
         start_offset: usize,
     ) -> FlowPrepared {
         let mut lines: Vec<Line<'static>> = Vec::new();
-        let mut maps: Vec<(FlowPlace, LineMap)> = Vec::new();
+        let mut maps: Vec<(FlowPlace, usize, LineMap)> = Vec::new();
         let mut section_hits: Vec<FlowSectionHit> = Vec::new();
         let mut all_sections: Vec<(String, bool)> = Vec::new();
         let mut included: Vec<FlowPlace> = Vec::new();
@@ -993,6 +1063,7 @@ impl FlowCache {
                             lines.push(document.lines[line].clone());
                             maps.push((
                                 place.clone(),
+                                line,
                                 document
                                     .maps
                                     .get(line)
@@ -1050,6 +1121,7 @@ impl FlowCache {
                             lines.push(document.lines[line].clone());
                             maps.push((
                                 place.clone(),
+                                line,
                                 document
                                     .maps
                                     .get(line)

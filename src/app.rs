@@ -217,6 +217,7 @@ pub struct HitRects {
     pub(crate) tree: Option<(Rect, [bool; 4])>,
     pub(crate) bodies: Vec<(crate::bsp::PaneId, pane::Kind, Rect)>,
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
+    pub(crate) detail_surfaces: Vec<crate::selection::DetailSurface>,
     pub(crate) timeline_toggle: Option<Rect>,
     pub(crate) timeline_track: Option<Rect>,
     pub(crate) playback_buttons: Vec<(PlaybackAction, Rect)>,
@@ -2167,6 +2168,24 @@ impl App {
     pub fn take_selection_copy(&mut self) -> Option<&str> {
         if !std::mem::take(&mut self.copy_selection) {
             return None;
+        }
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(crate::selection::Selection::is_detail)
+        {
+            if !self.detail_selection_current() {
+                self.clear_text_selection();
+                return None;
+            }
+            if self
+                .selection
+                .as_ref()
+                .is_some_and(crate::selection::Selection::detail_needs_text)
+            {
+                let surfaces = self.hits.detail_surfaces.clone();
+                self.resolve_detail_selection_text(&surfaces);
+            }
         }
         if let Some(selection) = self.selection.as_ref() {
             return selection.text();
