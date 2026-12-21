@@ -10,7 +10,7 @@ use super::{
     Activity, ConsumptionAttribution, Evidence, Kind, Link, Observation, Occurrence, Session,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -332,6 +332,7 @@ fn occurrence_belongs_to_other_turn(
     })
 }
 
+#[cfg(test)]
 fn same_membership(a: &Occurrence, b: &Occurrence) -> bool {
     if a.reference.is_some() || b.reference.is_some() {
         a.reference == b.reference && a.line == b.line && a.role == b.role
@@ -343,6 +344,7 @@ fn same_membership(a: &Occurrence, b: &Occurrence) -> bool {
     }
 }
 
+#[cfg(test)]
 fn same_retained_occurrence(session: &Session, a: &Occurrence, b: &Occurrence) -> bool {
     if same_membership(a, b) {
         return true;
@@ -358,6 +360,97 @@ fn same_retained_occurrence(session: &Session, a: &Occurrence, b: &Occurrence) -
         && a.role == b.role
         && a.content_id.is_some()
         && a.content_id == b.content_id
+}
+
+/// Borrowed `same_membership` key. Reference-bearing occurrences match only
+/// reference-bearing occurrences with the same reference/line/role; otherwise
+/// only content-bearing occurrence matches with the same content ID/line/role.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MembershipKey<'a> {
+    Reference {
+        reference: &'a str,
+        line: usize,
+        role: &'a str,
+    },
+    Content {
+        content_id: &'a str,
+        line: usize,
+        role: &'a str,
+    },
+}
+
+fn membership_key(occurrence: &Occurrence) -> Option<MembershipKey<'_>> {
+    if let Some(reference) = occurrence.reference.as_deref() {
+        Some(MembershipKey::Reference {
+            reference,
+            line: occurrence.line,
+            role: occurrence.role.as_str(),
+        })
+    } else {
+        occurrence
+            .content_id
+            .as_deref()
+            .map(|content_id| MembershipKey::Content {
+                content_id,
+                line: occurrence.line,
+                role: occurrence.role.as_str(),
+            })
+    }
+}
+
+/// Borrowed key for the gev retained-history rule: identical messages with the
+/// same role and content ID are retained across request snapshots, excluding
+/// tool results and outputs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RetainedOccurrenceKey<'a> {
+    role: &'a str,
+    content_id: &'a str,
+}
+
+fn retained_occurrence_key(
+    occurrence: &Occurrence,
+    gev: bool,
+) -> Option<RetainedOccurrenceKey<'_>> {
+    if !gev || occurrence.role.ends_with("_output") || occurrence.role == "result" {
+        return None;
+    }
+    occurrence
+        .content_id
+        .as_deref()
+        .map(|content_id| RetainedOccurrenceKey {
+            role: occurrence.role.as_str(),
+            content_id,
+        })
+}
+
+struct SeenOccurrences<'a> {
+    membership: HashSet<MembershipKey<'a>>,
+    retained: HashSet<RetainedOccurrenceKey<'a>>,
+}
+
+impl<'a> SeenOccurrences<'a> {
+    fn new() -> Self {
+        Self {
+            membership: HashSet::new(),
+            retained: HashSet::new(),
+        }
+    }
+
+    fn contains(&self, occurrence: &Occurrence, gev: bool) -> bool {
+        if membership_key(occurrence).is_some_and(|key| self.membership.contains(&key)) {
+            return true;
+        }
+        retained_occurrence_key(occurrence, gev).is_some_and(|key| self.retained.contains(&key))
+    }
+
+    fn insert(&mut self, occurrence: &'a Occurrence, gev: bool) {
+        if let Some(key) = membership_key(occurrence) {
+            self.membership.insert(key);
+        }
+        if let Some(key) = retained_occurrence_key(occurrence, gev) {
+            self.retained.insert(key);
+        }
+    }
 }
 
 fn add_consumption(
@@ -392,6 +485,7 @@ fn build_consumption(
     Vec<Vec<ConsumedInputProjection>>,
     BTreeMap<usize, Vec<ResultConsumptionProjection>>,
 ) {
+    let gev = session.source.starts_with("gev:");
     let mut results: Vec<ResultRef<'_>> = Vec::new();
     let mut results_by_producer: Vec<Vec<usize>> = vec![Vec::new(); round_activity_indices.len()];
     for &execution_index in execution_order {
@@ -426,12 +520,24 @@ fn build_consumption(
         }
     }
 
+    let mut results_by_key: HashMap<MembershipKey<'_>, Vec<usize>> = HashMap::new();
+    for (result_index, result) in results.iter().enumerate() {
+        if let Some(key) = membership_key(result.occurrence) {
+            results_by_key.entry(key).or_default().push(result_index);
+        }
+    }
+    // Stable line order preserves the prior per-usage-round filter-then-sort
+    // order (ties retain result index order).
+    for producer_results in &mut results_by_producer {
+        producer_results.sort_by_key(|&result_index| results[result_index].occurrence.line);
+    }
+
     let mut consumed_by_round: Vec<Vec<ConsumedInputProjection>> =
         vec![Vec::new(); round_activity_indices.len()];
     let mut result_consumptions: BTreeMap<usize, Vec<ResultConsumptionProjection>> =
         BTreeMap::new();
     let mut consumed_results: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut seen: Vec<Occurrence> = Vec::new();
+    let mut seen = SeenOccurrences::new();
 
     for round_index in 0..round_activity_indices.len() {
         let activity = &session.activities[round_activity_indices[round_index]];
@@ -439,19 +545,14 @@ fn build_consumption(
         let mut consumed: Vec<ConsumedInputProjection> = Vec::new();
         if !round.inputs.is_empty() {
             for (input_index, occurrence) in round.inputs.iter().enumerate() {
-                if seen
-                    .iter()
-                    .any(|prior| same_retained_occurrence(session, prior, occurrence))
-                {
+                if seen.contains(occurrence, gev) {
                     continue;
                 }
                 if occurrence.role.ends_with("_output") {
-                    let matches: Vec<usize> = results
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, result)| same_membership(result.occurrence, occurrence))
-                        .map(|(index, _)| index)
-                        .collect();
+                    let matches: &[usize] = membership_key(occurrence)
+                        .and_then(|key| results_by_key.get(&key))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
                     if !matches.is_empty() {
                         if matches
                             .iter()
@@ -512,7 +613,7 @@ fn build_consumption(
                                 attribution: ConsumptionAttribution::Recorded,
                                 origin_execution_activity_index: None,
                             });
-                            for result_index in matches {
+                            for &result_index in matches {
                                 let result = &results[result_index];
                                 add_consumption(
                                     &mut result_consumptions,
@@ -549,7 +650,7 @@ fn build_consumption(
                 .map(|record| record.line)
                 .min();
             if let (Some(usage_line), Some(producer)) = (usage_line, round_index.checked_sub(1)) {
-                let mut candidates: Vec<usize> = results_by_producer[producer]
+                let candidates: Vec<usize> = results_by_producer[producer]
                     .iter()
                     .copied()
                     .filter(|&result_index| {
@@ -557,19 +658,17 @@ fn build_consumption(
                             && !consumed_results.contains_key(&result_index)
                     })
                     .collect();
-                candidates.sort_by_key(|&result_index| results[result_index].occurrence.line);
                 let mut groups: Vec<Vec<usize>> = Vec::new();
+                let mut group_by_key: HashMap<MembershipKey<'_>, usize> = HashMap::new();
                 for result_index in candidates {
-                    if let Some(group) = groups.iter_mut().find(|group| {
-                        same_membership(
-                            results[group[0]].occurrence,
-                            results[result_index].occurrence,
-                        )
-                    }) {
-                        group.push(result_index);
-                    } else {
-                        groups.push(vec![result_index]);
+                    if let Some(key) = membership_key(results[result_index].occurrence) {
+                        if let Some(&group_index) = group_by_key.get(&key) {
+                            groups[group_index].push(result_index);
+                            continue;
+                        }
+                        group_by_key.insert(key, groups.len());
                     }
+                    groups.push(vec![result_index]);
                 }
                 for group in groups {
                     if group.len() == 1 {
@@ -613,7 +712,7 @@ fn build_consumption(
         }
         consumed_by_round[round_index].extend(consumed);
         for occurrence in round.inputs.iter().chain(round.outputs.iter()) {
-            seen.push(occurrence.clone());
+            seen.insert(occurrence, gev);
         }
     }
     (consumed_by_round, result_consumptions)
@@ -1332,3 +1431,6 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         progress_numbers,
     }
 }
+
+#[cfg(test)]
+mod tests;
