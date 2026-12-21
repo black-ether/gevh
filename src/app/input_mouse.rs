@@ -329,6 +329,27 @@ impl App {
             self.export_prompt = None;
             return;
         }
+        if let Some(menu) = self.export_menu {
+            if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                let point = (m.column, m.row).into();
+                if let Some(&(_, kind)) = self
+                    .hits
+                    .export_menu_rows
+                    .iter()
+                    .find(|(rect, _)| rect.contains(point))
+                {
+                    let pane = menu.pane;
+                    self.open_export_prompt_kind(pane, kind);
+                } else if self
+                    .hits
+                    .export_menu
+                    .is_some_and(|rect| !rect.contains(point))
+                {
+                    self.export_menu = None;
+                }
+            }
+            return;
+        }
         if self.child_gesture(m) {
             return;
         }
@@ -864,7 +885,7 @@ impl App {
                         )
                 }) {
                     self.win.layout.set_focus(owner);
-                    self.open_export_prompt(owner);
+                    self.open_export_menu(owner);
                     return;
                 }
                 if let Some(&(pane, _, size)) = self

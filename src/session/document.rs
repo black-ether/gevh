@@ -467,6 +467,25 @@ impl Document {
         settings: &DetailSettings,
         expansion: &BTreeMap<String, bool>,
     ) {
+        self.apply_detail_settings_mode(settings, expansion, false);
+    }
+
+    /// Apply settings while retaining folded subtrees in the block stream.
+    /// Transcript serialization preserves this content inside HTML details.
+    pub(crate) fn apply_detail_settings_preserving_fold(
+        &mut self,
+        settings: &DetailSettings,
+        expansion: &BTreeMap<String, bool>,
+    ) {
+        self.apply_detail_settings_mode(settings, expansion, true);
+    }
+
+    fn apply_detail_settings_mode(
+        &mut self,
+        settings: &DetailSettings,
+        expansion: &BTreeMap<String, bool>,
+        preserve_fold: bool,
+    ) {
         let old = std::mem::take(&mut self.blocks);
         let mut filtered = Vec::with_capacity(old.len());
         for mut block in old {
@@ -537,7 +556,9 @@ impl Document {
                     }
                     SectionState::Fold => {
                         block.collapsed = true;
-                        skip_depth = Some(block.section_depth);
+                        if !preserve_fold {
+                            skip_depth = Some(block.section_depth);
+                        }
                         true
                     }
                     SectionState::Open => {

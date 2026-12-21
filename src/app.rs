@@ -175,10 +175,18 @@ pub struct CustomShell {
 /// Path prompt and feedback state for exporting one session as Markdown.
 pub struct ExportPrompt {
     pub session: SessionId,
+    pub kind: crate::export::SessionExportKind,
     pub input: PromptInput,
     pub error: Option<String>,
     /// The actual saved path after a successful write.
     pub saved: Option<String>,
+}
+
+/// Open export-kind picker for one Session view pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportMenu {
+    pub pane: crate::bsp::PaneId,
+    pub selected: usize,
 }
 
 /// Open Detail settings popup, anchored to one Detail pane's gear control.
@@ -233,6 +241,8 @@ pub struct HitRects {
     pub(crate) session_path_buttons: Vec<(SessionId, Rect)>,
     pub(crate) detail_copy_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) export_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) export_menu: Option<Rect>,
+    pub(crate) export_menu_rows: Vec<(Rect, crate::export::SessionExportKind)>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
     /// (stable tab id, owning pane, rect) for each tab drawn last frame.
     pub tabs: Vec<(TabId, crate::bsp::PaneId, Rect)>,
@@ -467,6 +477,7 @@ pub struct App {
     pub discover_menu: Option<DiscoverMenu>,
     pub custom_shell: Option<CustomShell>,
     pub(crate) export_prompt: Option<ExportPrompt>,
+    pub export_menu: Option<ExportMenu>,
     pub settings_page: SettingsPage,
     pub(crate) storage_page: storage::StoragePageState,
     pub(crate) storage_roots_override: Option<crate::storage::StorageRoots>,
@@ -879,6 +890,7 @@ impl App {
             discover_menu: None,
             custom_shell: None,
             export_prompt: None,
+            export_menu: None,
             settings_page: SettingsPage::default(),
             storage_page: storage::StoragePageState::default(),
             storage_roots_override: None,

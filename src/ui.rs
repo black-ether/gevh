@@ -485,6 +485,60 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_export_prompt(frame, prompt, &palette);
         hits.file_links.clear();
     }
+    if let Some(menu) = app.export_menu {
+        let width = 24.min(area.width);
+        let height = 4.min(area.height);
+        let anchor = hits
+            .export_buttons
+            .iter()
+            .find(|(pane, _)| *pane == menu.pane)
+            .map(|(_, rect)| *rect);
+        let x = anchor
+            .map_or(area.right().saturating_sub(width), |rect| {
+                rect.x.min(area.right().saturating_sub(width))
+            })
+            .max(area.x);
+        let y = anchor
+            .map_or(area.y + 1, |rect| {
+                (rect.y + 1).min(area.bottom().saturating_sub(height))
+            })
+            .max(area.y);
+        let popup = Rect::new(x, y, width, height);
+        let kinds = [
+            crate::export::SessionExportKind::Transcript,
+            crate::export::SessionExportKind::Evidence,
+        ];
+        let rows = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let line = Line::from(format!(" {}", kind.label()));
+                if index == menu.selected.min(kinds.len() - 1) {
+                    line.style(Style::new().fg(palette.background).bg(palette.accent))
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(rows)
+                .block(Block::bordered().title(" Export "))
+                .style(Style::new().fg(Color::White).bg(palette.surface)),
+            popup,
+        );
+        hits.export_menu = Some(popup);
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let y = popup.y + 1 + index as u16;
+            if y < popup.bottom().saturating_sub(1) {
+                hits.export_menu_rows.push((
+                    Rect::new(popup.x + 1, y, popup.width.saturating_sub(2), 1),
+                    kind,
+                ));
+            }
+        }
+        hits.file_links.clear();
+    }
     if app.confirm_quit {
         draw_quit_confirmation(frame, app);
     }
@@ -648,12 +702,16 @@ fn draw_path_prompt(
 
 fn draw_export_prompt(frame: &mut Frame, prompt: &crate::app::ExportPrompt, palette: &Palette) {
     if prompt.saved.is_none() {
+        let title = match prompt.kind {
+            crate::export::SessionExportKind::Transcript => " Export transcript Markdown ",
+            crate::export::SessionExportKind::Evidence => " Export complete evidence Markdown ",
+        };
         draw_path_prompt(
             frame,
             &prompt.input,
             prompt.error.as_deref(),
             palette,
-            " Export session Markdown ",
+            title,
         );
         return;
     }

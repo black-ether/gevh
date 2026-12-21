@@ -141,6 +141,10 @@ impl App {
             return;
         }
 
+        if self.export_menu.is_some() && self.handle_export_menu_key(key) {
+            return;
+        }
+
         use crate::shortcuts::Scope;
 
         if let Some(mut prompt) = self.custom_shell.take() {

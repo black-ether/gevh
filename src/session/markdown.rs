@@ -9,12 +9,14 @@ use super::access::{
 use super::document::{self, BlockKind, Document};
 use super::group::{ActionGroup, InferenceGroup, MemberRelation};
 use super::semantic::{self, Content, ResponseTiming, SemanticActivity};
+use super::TurnResource;
 use super::{
-    Evidence, Link, Occurrence, Session, SessionMetadata, SessionRepository, SessionTitle,
+    Evidence, Link, Observation, Occurrence, Session, SessionMetadata, SessionRepository,
+    SessionTitle, TurnState, UsageSummary,
 };
 use crate::detail_settings::DetailSettings;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Markdown formatter over one authoritative session snapshot.
@@ -183,6 +185,12 @@ impl<'a> MarkdownSerializer<'a> {
         let mut out = String::new();
         write_occurrence_content(&mut out, &self.access, occurrence, 2);
         Some(out)
+    }
+
+    /// Readable full-session transcript composed sequentially from the shared
+    /// semantic resources and Detail document builders with default settings.
+    pub fn transcript(&self) -> String {
+        transcript_with_settings(self.access.session(), &DetailSettings::default())
     }
 }
 
@@ -836,56 +844,389 @@ fn write_document(out: &mut String, document: &Document, level: usize, include_c
         if collapsed && !include_collapsed {
             continue;
         }
-        match &block.kind {
-            BlockKind::Section(_) => unreachable!(),
-            BlockKind::Summary(parts) => {
-                let text = parts
-                    .iter()
-                    .map(|part| part.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                if !text.is_empty() {
-                    push_line(out, &format!("- {}", one_line(&text)));
-                }
+        write_block(out, &block.kind);
+    }
+}
+
+fn write_block(out: &mut String, kind: &BlockKind) {
+    match kind {
+        BlockKind::Section(_) => unreachable!(),
+        BlockKind::Summary(parts) => {
+            let text = parts
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !text.is_empty() {
+                push_line(out, &format!("- {}", one_line(&text)));
             }
-            BlockKind::ExecutionOutcome(parts) => {
-                let text = parts
-                    .iter()
-                    .map(|part| part.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                if !text.is_empty() {
-                    push_line(out, &format!("- Outcome · {}", one_line(&text)));
-                }
+        }
+        BlockKind::ExecutionOutcome(parts) => {
+            let text = parts
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !text.is_empty() {
+                push_line(out, &format!("- Outcome · {}", one_line(&text)));
             }
-            BlockKind::Metrics(text) => push_line(out, &format!("- {}", one_line(text))),
-            BlockKind::Field { key, value, code } => {
-                if let Some(language) = code {
-                    push_line(out, &format!("- {}:", inline_code(key)));
-                    out.push('\n');
-                    write_fenced(out, value, language);
-                } else if value.contains('\n') {
-                    push_line(out, &format!("- {}:", inline_code(key)));
-                    out.push('\n');
-                    write_text_block(out, value);
-                } else {
-                    push_line(out, &format!("- {}: {}", inline_code(key), value));
-                }
+        }
+        BlockKind::Metrics(text) => push_line(out, &format!("- {}", one_line(text))),
+        BlockKind::Field { key, value, code } => {
+            if let Some(language) = code {
+                push_line(out, &format!("- {}:", inline_code(key)));
+                out.push('\n');
+                write_fenced(out, value, language);
+            } else if value.contains('\n') {
+                push_line(out, &format!("- {}:", inline_code(key)));
+                out.push('\n');
+                write_text_block(out, value);
+            } else {
+                push_line(out, &format!("- {}: {}", inline_code(key), value));
             }
-            BlockKind::Text(text) => {
-                if !text.is_empty() {
-                    write_text_block(out, text);
-                }
+        }
+        BlockKind::Text(text) => {
+            if !text.is_empty() {
+                write_text_block(out, text);
             }
-            BlockKind::Message { parts, .. } => {
-                let text = parts.join("\n");
-                write_text_block(out, &text);
-            }
-            BlockKind::Command { language, script } => write_fenced(out, script, language),
-            BlockKind::Code { language, text } => write_fenced(out, text, language),
-            BlockKind::Diff(diff) => write_fenced(out, diff, "diff"),
+        }
+        BlockKind::Message { parts, .. } => {
+            let text = parts.join("\n");
+            write_text_block(out, &text);
+        }
+        BlockKind::Command { language, script } => write_fenced(out, script, language),
+        BlockKind::Code { language, text } => write_fenced(out, text, language),
+        BlockKind::Diff(diff) => write_fenced(out, diff, "diff"),
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
         }
     }
+    out
+}
+
+fn open_details(out: &mut String, title: &str) {
+    ensure_blank(out);
+    out.push_str("<details>\n<summary>");
+    out.push_str(&escape_html(&one_line(title)));
+    out.push_str("</summary>\n\n");
+}
+
+fn close_details(out: &mut String) {
+    ensure_blank(out);
+    out.push_str("</details>\n\n");
+}
+
+/// Serialize a transcript document with depth-aware headings and folded
+/// sections preserved inside HTML `<details>`. A folded parent stays open until
+/// a section at its depth or shallower begins, so children never escape it.
+fn write_transcript_document(out: &mut String, document: &Document, level: usize) {
+    let mut folded: Vec<u8> = Vec::new();
+    for block in &document.blocks {
+        if let BlockKind::Section(title) = &block.kind {
+            while folded
+                .last()
+                .is_some_and(|depth| block.section_depth <= *depth)
+            {
+                folded.pop();
+                close_details(out);
+            }
+            let depth = usize::from(block.section_depth.saturating_sub(1));
+            heading(out, level + depth, title);
+            if block.collapsed {
+                open_details(out, title);
+                folded.push(block.section_depth);
+            }
+            continue;
+        }
+        write_block(out, &block.kind);
+    }
+    while folded.pop().is_some() {
+        close_details(out);
+    }
+}
+
+fn harness_label(source: &str) -> String {
+    match source.split_once(':').map_or("", |(adapter, _)| adapter) {
+        "" => "Unavailable".into(),
+        "codex" => "Codex".into(),
+        "gev" => "gev".into(),
+        other => other.into(),
+    }
+}
+
+fn recorded_values(session: &Session, keys: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut push = |observation: &Observation| {
+        for key in keys {
+            let Some(value) = observation
+                .native
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            if !values.iter().any(|existing| existing == value) {
+                values.push(value.to_owned());
+            }
+        }
+    };
+    for observation in &session.records {
+        push(observation);
+    }
+    for observation in session.turns.values().flatten() {
+        push(observation);
+    }
+    for activity in &session.activities {
+        for observation in &activity.records {
+            push(observation);
+        }
+    }
+    values
+}
+
+fn recorded_values_text(values: &[String]) -> String {
+    if values.is_empty() {
+        "Unavailable".into()
+    } else {
+        values
+            .iter()
+            .map(|value| inline_code(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn usage_summary_text(summary: &UsageSummary) -> String {
+    if !summary.is_available() {
+        return "Unavailable".into();
+    }
+    let parts: Vec<_> = [
+        ("input", summary.input),
+        ("output", summary.output),
+        ("cached input", summary.cached_input),
+        ("cache write", summary.cache_write),
+        ("reasoning", summary.reasoning),
+        ("total", summary.total),
+    ]
+    .into_iter()
+    .filter_map(|(label, count)| count.map(|count| format!("{count} {label}")))
+    .collect();
+    if parts.is_empty() {
+        return "Unavailable".into();
+    }
+    let mut text = parts.join(" · ");
+    if summary.partial {
+        text.push_str(" · partial");
+    }
+    text
+}
+
+fn write_transcript_header(out: &mut String, session: &Session) {
+    let access = session.access();
+    let info = access.info();
+    let title = match &info.metadata.title {
+        SessionTitle::Established(title) if !title.trim().is_empty() => Some(title.trim()),
+        _ => None,
+    };
+    heading(out, 1, title.unwrap_or("Session"));
+    push_line(
+        out,
+        &format!(
+            "- Title: {}",
+            one_line(&session_title(&info.metadata.title))
+        ),
+    );
+    if let Some(id) = info.session_id {
+        push_line(out, &format!("- Session ID: {}", inline_code(id)));
+    }
+    if let Some(id) = info.thread_id {
+        push_line(out, &format!("- Thread ID: {}", inline_code(id)));
+    }
+    if info.session_id.is_none() && info.thread_id.is_none() {
+        push_line(out, "- Session ID: Unavailable");
+    }
+    push_line(out, &format!("- Harness: {}", harness_label(&info.source)));
+    let span = session.recorded_span();
+    let started = span
+        .map(|span| {
+            format!(
+                "{} UTC",
+                observed(span.start.to_offset(time::UtcOffset::UTC), true)
+            )
+        })
+        .unwrap_or_else(|| "Unavailable".into());
+    push_line(out, &format!("- Started: {started}"));
+    let duration = span
+        .and_then(super::recorded_duration_label)
+        .unwrap_or_else(|| "Unavailable".into());
+    push_line(out, &format!("- Duration: {duration}"));
+    let working_dir = info.metadata.working_dir.clone().or_else(|| {
+        info.metadata
+            .repository
+            .repository()
+            .and_then(|repository| repository.working_dir.clone())
+    });
+    push_line(
+        out,
+        &format!(
+            "- Working directory: {}",
+            working_dir
+                .map(|value| inline_code(&value))
+                .unwrap_or_else(|| "Unavailable".into())
+        ),
+    );
+    let models = recorded_values(session, &["model"]);
+    push_line(out, &format!("- Model: {}", recorded_values_text(&models)));
+    let efforts = recorded_values(session, &["effort", "reasoning_effort"]);
+    if !efforts.is_empty() {
+        push_line(
+            out,
+            &format!("- Reasoning effort: {}", recorded_values_text(&efforts)),
+        );
+    }
+    let versions = recorded_values(session, &["cli_version", "gev_version"]);
+    if !versions.is_empty() {
+        push_line(
+            out,
+            &format!("- Harness version: {}", recorded_values_text(&versions)),
+        );
+    }
+    let usage = access.usage_summary();
+    push_line(out, &format!("- Tokens: {}", usage_summary_text(&usage)));
+    out.push('\n');
+}
+
+fn turn_state_label(state: TurnState) -> &'static str {
+    match state {
+        TurnState::Completed => "Completed",
+        TurnState::Failed => "Failed",
+        TurnState::Interrupted => "Interrupted",
+        TurnState::Open => "Open",
+    }
+}
+
+fn write_transcript_turn(out: &mut String, turn: &TurnResource<'_>) {
+    let counts = turn.counts();
+    let mut title = format!(
+        "Turn {:02} · {}",
+        turn.number(),
+        turn_state_label(turn.state())
+    );
+    title.push_str(&format!(
+        " · {} {}",
+        counts.rounds,
+        if counts.rounds == 1 {
+            "round"
+        } else {
+            "rounds"
+        }
+    ));
+    if counts.executions > 0 {
+        title.push_str(&format!(
+            " · {} {}",
+            counts.executions,
+            if counts.executions == 1 {
+                "execution"
+            } else {
+                "executions"
+            }
+        ));
+    }
+    heading(out, 2, &title);
+    if let Some(usage) = turn.usage() {
+        push_line(out, &format!("- Tokens: {}", usage_summary_text(&usage)));
+        out.push('\n');
+    }
+}
+
+fn write_transcript_round(
+    out: &mut String,
+    session: &Session,
+    round: RoundResource<'_>,
+    settings: &DetailSettings,
+) {
+    let label = document::presentation_label(session, &round.model().semantic());
+    heading(
+        out,
+        3,
+        &format!("Round {:02} · {}", round.number(), one_line(&label)),
+    );
+    let mut document = document::round(session, &round);
+    document.apply_detail_settings_preserving_fold(settings, &BTreeMap::new());
+    write_transcript_document(out, &document, 4);
+}
+
+fn write_transcript_fallback(out: &mut String, session: &Session, settings: &DetailSettings) {
+    let mut covered = BTreeSet::new();
+    for (_, activity) in document::supplementary_activities(session) {
+        covered.insert(activity.id().to_owned());
+        if let Some(execution) = session.access().execution(activity.id()) {
+            for command in execution.commands() {
+                covered.insert(command.id().to_owned());
+            }
+        }
+    }
+    let wall = super::wall_projection(session);
+    for id in &wall.bricks {
+        if covered.contains(id) {
+            continue;
+        }
+        let Some(view) = session.semantic_activity(id) else {
+            continue;
+        };
+        heading(out, 2, &document::presentation_label(session, &view));
+        let mut document = if let Some(action) = wall.action(id) {
+            document::action(session, action)
+        } else if let Some(group) = wall.group(id) {
+            document::inference(session, group)
+        } else {
+            document::content(session, &view)
+        };
+        document.apply_detail_settings_preserving_fold(settings, &BTreeMap::new());
+        write_transcript_document(out, &document, 3);
+    }
+}
+
+/// Readable full-session Markdown transcript composed sequentially from the
+/// existing session overview and Round documents. Uses one snapshot, keeps at
+/// most one Round document at a time, and never invokes terminal rendering or
+/// Flow state. Forensic Metadata sections are not appended.
+pub(crate) fn transcript_with_settings(session: &Session, settings: &DetailSettings) -> String {
+    let mut out = String::new();
+    write_transcript_header(&mut out, session);
+    let mut overview = document::session_overview(session);
+    overview.apply_detail_settings_preserving_fold(settings, &BTreeMap::new());
+    write_transcript_document(&mut out, &overview, 2);
+    let access = session.access();
+    let mut emitted = BTreeSet::new();
+    for turn in access.turns() {
+        write_transcript_turn(&mut out, &turn);
+        for round in turn.rounds() {
+            if emitted.insert(round.id().to_owned()) {
+                write_transcript_round(&mut out, session, round, settings);
+            }
+        }
+    }
+    for round in access.rounds() {
+        if emitted.insert(round.id().to_owned()) {
+            write_transcript_round(&mut out, session, round, settings);
+        }
+    }
+    if access.info().round_count == 0 {
+        write_transcript_fallback(&mut out, session, settings);
+    }
+    out
 }
 
 /// Markdown for one activity's expanded semantic sections using the Detail

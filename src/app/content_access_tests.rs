@@ -931,8 +931,19 @@ fn export_control_writes_complete_execution_markdown_under_presentation_filterin
     let path = dir.join("full-session.md");
 
     click(&mut app, button);
+    assert!(app.export_menu.is_some(), "export menu should open");
+    frame(&mut app, &mut terminal);
+    let evidence = app
+        .hits
+        .export_menu_rows
+        .iter()
+        .find(|(_, kind)| *kind == crate::export::SessionExportKind::Evidence)
+        .expect("Complete evidence export action")
+        .0;
+    click(&mut app, evidence);
     let prompt = app.export_prompt.as_ref().expect("export path prompt");
     assert!(prompt.saved.is_none() && prompt.error.is_none());
+    assert_eq!(prompt.kind, crate::export::SessionExportKind::Evidence);
     assert!(
         prompt
             .input
@@ -1002,6 +1013,130 @@ fn export_control_writes_complete_execution_markdown_under_presentation_filterin
 }
 
 #[test]
+fn transcript_export_ui_action_uses_current_settings_and_writes_distinct_file() {
+    let mut app = App::from_session(load("codex", "codex.jsonl"));
+    let id = app.current_session_id();
+    app.detail_settings
+        .set_section(SectionKind::Progress, SectionState::Hide);
+    let mut terminal = Terminal::new(TestBackend::new(120, 18)).unwrap();
+    frame(&mut app, &mut terminal);
+    let button = app
+        .hits
+        .export_buttons
+        .iter()
+        .find(|(pane, _)| *pane == app.win.layout.focus())
+        .expect("Session Export control")
+        .1;
+    let dir = temp_export_dir("transcript-control");
+    let path = dir.join("transcript.md");
+    click(&mut app, button);
+    frame(&mut app, &mut terminal);
+    let transcript_row = app
+        .hits
+        .export_menu_rows
+        .iter()
+        .find(|(_, kind)| *kind == crate::export::SessionExportKind::Transcript)
+        .expect("Transcript export action")
+        .0;
+    click(&mut app, transcript_row);
+    let prompt = app.export_prompt.as_ref().expect("transcript path prompt");
+    assert_eq!(prompt.kind, crate::export::SessionExportKind::Transcript);
+    let default = prompt.input.text.iter().collect::<String>();
+    assert!(default.ends_with("-transcript.md"), "{default}");
+    {
+        let prompt = app.export_prompt.as_mut().unwrap();
+        let text: Vec<char> = path.to_string_lossy().chars().collect();
+        prompt.input.cursor = text.len();
+        prompt.input.text = text;
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 18);
+    let prompt = app.export_prompt.as_ref().unwrap();
+    assert_eq!(
+        prompt.saved.as_deref(),
+        Some(path.to_string_lossy().as_ref())
+    );
+    let written = std::fs::read_to_string(&path).unwrap();
+    let expected = crate::session::transcript_with_settings(
+        app.snapshot().expect("installed snapshot"),
+        &app.detail_settings,
+    );
+    assert_eq!(written, expected);
+    assert!(!written.contains("Progress 1"), "{written}");
+    assert!(written.contains("### Round 01"));
+    assert!(!written.contains("\n## Metadata"));
+    assert_ne!(
+        written,
+        app.ws.session_access(id).unwrap().markdown_execution()
+    );
+    assert!(app
+        .write_session_transcript_export(id, &path.to_string_lossy())
+        .is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transcript_export_live_snapshot_is_coherent_and_isolated() {
+    let partial = load("gev", "gev/need/events.jsonl");
+    let full = load("codex", "codex.jsonl");
+    let mut app = App::new();
+    let live_id = app.ws.insert_synthetic(live_snapshot(partial.clone()));
+    let dir = temp_export_dir("transcript-live");
+    let first_path = dir.join("first.md");
+    let second_path = dir.join("second.md");
+    app.write_session_transcript_export(live_id, &first_path.to_string_lossy())
+        .unwrap();
+    let first = std::fs::read_to_string(&first_path).unwrap();
+    assert_eq!(
+        first,
+        crate::session::transcript_with_settings(&partial, &app.detail_settings)
+    );
+    assert!(first.contains("fixture answer"));
+    assert!(!first.contains("sample output 24"));
+
+    app.ws
+        .get_mut(live_id)
+        .unwrap()
+        .install_snapshot(full.clone());
+    let missing = dir.join("missing").join("transcript.md");
+    assert!(app
+        .write_session_transcript_export(live_id, &missing.to_string_lossy())
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&first_path).unwrap(), first);
+
+    app.write_session_transcript_export(live_id, &second_path.to_string_lossy())
+        .unwrap();
+    let second = std::fs::read_to_string(&second_path).unwrap();
+    assert_eq!(
+        second,
+        crate::session::transcript_with_settings(&full, &app.detail_settings)
+    );
+    assert!(second.contains("sample output 24"));
+    assert!(!second.contains("fixture answer"));
+    assert_eq!(std::fs::read_to_string(&first_path).unwrap(), first);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transcript_export_is_complete_independently_of_playback_position() {
+    let path = std::path::Path::new("tests/fixtures/codex.jsonl");
+    let mut app = App::load_recording("codex", path).unwrap();
+    let id = app.current_session_id();
+    app.seek(std::time::Duration::ZERO);
+    assert!(app.snapshot().unwrap().access().info().round_count < 42);
+    let full = crate::session::import("codex", path).unwrap();
+    let expected = crate::session::transcript_with_settings(&full, &app.detail_settings);
+    let dir = temp_export_dir("transcript-playback");
+    let output = dir.join("complete.md");
+    app.write_session_transcript_export(id, &output.to_string_lossy())
+        .unwrap();
+    let written = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(written, expected);
+    assert!(written.contains("### Round 42"));
+    assert!(written.contains("example 302"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn export_filename_sanitization_and_default_derivation() {
     use super::export::sanitize_export_filename;
     assert_eq!(
@@ -1030,6 +1165,13 @@ fn export_filename_sanitization_and_default_derivation() {
         .default_export_filename(app.current_session_id())
         .unwrap();
     assert_eq!(name, "gev-CON.md");
+    let transcript = app
+        .default_export_filename_kind(
+            app.current_session_id(),
+            crate::export::SessionExportKind::Transcript,
+        )
+        .unwrap();
+    assert_eq!(transcript, "gev-CON-transcript.md");
 }
 
 #[test]

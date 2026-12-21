@@ -25,6 +25,8 @@ struct Options {
     no_osc8: bool,
     source: Option<(String, std::path::PathBuf)>,
     watch_codex: bool,
+    export_transcript: bool,
+    output: Option<std::path::PathBuf>,
 }
 
 impl Options {
@@ -35,6 +37,10 @@ impl Options {
                 Some("--stress" | "-s") => options.stress = true,
                 Some("--no-osc8") => options.no_osc8 = true,
                 Some("--watch-codex") => options.watch_codex = true,
+                Some("--export-transcript") => options.export_transcript = true,
+                Some("--output" | "-o") if options.output.is_none() => {
+                    options.output = Some(args.next().ok_or("expected --output FILE")?.into())
+                }
                 Some("--gev") if options.gev.is_none() => {
                     options.gev = Some(args.next().ok_or("expected --gev FILE")?.into())
                 }
@@ -54,6 +60,12 @@ impl Options {
         }
         if options.stress && options.source.is_some() {
             return Err("--stress cannot be combined with --session");
+        }
+        if options.export_transcript && options.source.is_none() {
+            return Err("--export-transcript requires --session codex|gev FILE");
+        }
+        if options.output.is_some() && !options.export_transcript {
+            return Err("--output requires --export-transcript");
         }
         Ok(options)
     }
@@ -90,9 +102,17 @@ fn session_arguments_and_sources() {
         "--session other file",
         "--session gev file --stress",
         "--session gev a --session gev b",
+        "--export-transcript",
+        "--session codex tests/fixtures/codex.jsonl --output out.md",
+        "--session codex tests/fixtures/codex.jsonl --export-transcript --output",
     ] {
         assert!(parse(invalid).is_err());
     }
+    assert!(
+        parse("--session codex tests/fixtures/codex.jsonl --export-transcript --output out.md")
+            .unwrap()
+            .export_transcript
+    );
     for invalid in [
         "--session gev tests/fixtures",
         "--session codex tests/fixtures/absent.jsonl",
@@ -125,13 +145,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n\n\
+             --export-transcript writes a Markdown transcript without starting the TUI.\n\
+             --output FILE sets the output path; otherwise a filename is derived from\n\
+             the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
              Headless render bench: cargo run --release --bin bench"
         );
         return Ok(());
     }
     let options = Options::parse(std::env::args_os().skip(1))?;
+    if options.export_transcript {
+        let (adapter, path) = options
+            .source
+            .as_ref()
+            .ok_or("--export-transcript requires --session codex|gev FILE")?;
+        if !path.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a local session file",
+            )
+            .into());
+        }
+        let session = gevh::session::import(adapter, path)?;
+        let destination = match &options.output {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => gevh::export::default_session_export_filename(
+                &session,
+                gevh::export::SessionExportKind::Transcript,
+            ),
+        };
+        let markdown = session.markdown().transcript();
+        let saved = gevh::export::write_new_markdown(&destination, &markdown)?;
+        println!("wrote {} ({} bytes)", saved.display(), markdown.len());
+        return Ok(());
+    }
     let session = options.load()?;
     let imported = session.is_some();
     // Fail with a sentence rather than a panic when stdout is not a terminal (e.g. piped).

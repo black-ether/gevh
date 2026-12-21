@@ -1,82 +1,57 @@
-//! Complete chronological Execution Markdown export by workspace session identity.
+//! Session Markdown export paths shared by the TUI prompt and CLI.
 //!
 //! Serialization happens only when an export is requested. The session is
 //! resolved through the workspace and written with create-new semantics so an
-//! existing file is never overwritten silently.
+//! existing file is never overwritten silently. Transcript export uses one
+//! complete installed snapshot independently of playback position and Detail
+//! pane disclosure state; evidence export remains the comprehensive
+//! chronological serialization.
 
 use super::*;
-use crate::session::SessionTitle;
-use std::io::{self, Write};
+use crate::export::SessionExportKind;
 use std::path::PathBuf;
 
-/// Sanitize one filename stem for the supported desktop platforms. The result
-/// contains no path separators or Windows-forbidden characters, never ends in
-/// a dot or space, and avoids reserved Windows device names.
-pub(crate) fn sanitize_export_filename(stem: &str) -> String {
-    const MAX_CHARS: usize = 100;
-    let mut out = String::new();
-    for ch in stem.trim().chars() {
-        if out.chars().count() >= MAX_CHARS {
-            break;
-        }
-        let mapped = if ch.is_control()
-            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        {
-            '_'
-        } else {
-            ch
-        };
-        out.push(mapped);
-    }
-    let mut cleaned = out.trim().trim_matches(['.', ' ', '\t']).to_owned();
-    if cleaned.is_empty() {
-        cleaned = "session".into();
-    }
-    let base = cleaned
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
-    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (base.len() == 4
-            && (base.starts_with("COM") || base.starts_with("LPT"))
-            && base.as_bytes()[3].is_ascii_digit());
-    if reserved {
-        cleaned.insert(0, '_');
-    }
-    cleaned
-}
+#[cfg(test)]
+pub(crate) use crate::export::sanitize_export_filename;
 
 impl App {
-    /// Default export filename derived from the session title when established,
-    /// else its native identity, else its workspace identity.
+    /// Default evidence export filename, preserving the existing filename.
+    #[allow(dead_code)]
     pub(crate) fn default_export_filename(&self, session: SessionId) -> Option<String> {
+        self.default_export_filename_kind(session, SessionExportKind::Evidence)
+    }
+
+    /// Default export filename for one export kind derived from the session
+    /// title when established, else its native identity, else workspace id.
+    pub(crate) fn default_export_filename_kind(
+        &self,
+        session: SessionId,
+        kind: SessionExportKind,
+    ) -> Option<String> {
         let summary = self.ws.session_summary(session)?;
-        let identity = match &summary.title {
-            SessionTitle::Established(title) if !title.trim().is_empty() => title.trim().to_owned(),
-            _ => summary
-                .native_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("session-{}", summary.id)),
-        };
-        let harness = summary.harness.trim();
-        let harness = if harness.is_empty() {
-            "session"
-        } else {
-            harness
-        };
-        Some(format!(
-            "{}.md",
-            sanitize_export_filename(&format!("{harness}-{identity}"))
+        let fallback = format!("session-{}", summary.id);
+        Some(crate::export::default_export_filename(
+            &summary.harness,
+            &summary.title,
+            summary.native_id.as_deref(),
+            Some(&fallback),
+            kind,
         ))
     }
 
     /// Open the export path prompt for the Session view displayed in `pane`.
+    /// Kept as the Complete evidence action for existing callers.
+    #[allow(dead_code)]
     pub(crate) fn open_export_prompt(&mut self, pane: crate::bsp::PaneId) -> bool {
+        self.open_export_prompt_kind(pane, SessionExportKind::Evidence)
+    }
+
+    /// Open the export path prompt for one explicit export kind.
+    pub(crate) fn open_export_prompt_kind(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        kind: SessionExportKind,
+    ) -> bool {
         let session = self
             .session_view(pane)
             .and_then(|view| self.win.views.get(view).session);
@@ -89,10 +64,12 @@ impl App {
             return false;
         }
         let filename = self
-            .default_export_filename(session)
+            .default_export_filename_kind(session, kind)
             .unwrap_or_else(|| "session.md".into());
+        self.export_menu = None;
         self.export_prompt = Some(ExportPrompt {
             session,
+            kind,
             input: PromptInput {
                 text: filename.chars().collect(),
                 cursor: filename.chars().count(),
@@ -104,46 +81,125 @@ impl App {
         true
     }
 
-    /// The actual `create_new` write path, shared by the prompt and tests.
+    /// Open the two-action export picker for the Session view in `pane`.
+    pub(crate) fn open_export_menu(&mut self, pane: crate::bsp::PaneId) -> bool {
+        if self.export_menu.is_some_and(|menu| menu.pane == pane) {
+            self.export_menu = None;
+            return true;
+        }
+        let session = self
+            .session_view(pane)
+            .and_then(|view| self.win.views.get(view).session);
+        let Some(session) = session else {
+            self.feedback = Some("Export unavailable · no session selected".into());
+            return false;
+        };
+        if self.ws.session_access(session).is_none() {
+            self.feedback = Some("Export unavailable · no recorded session".into());
+            return false;
+        }
+        self.export_prompt = None;
+        self.export_menu = Some(ExportMenu { pane, selected: 0 });
+        self.feedback = None;
+        true
+    }
+
+    pub(crate) fn handle_export_menu_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = self.export_menu else {
+            return false;
+        };
+        const KINDS: [SessionExportKind; 2] =
+            [SessionExportKind::Transcript, SessionExportKind::Evidence];
+        match key.code {
+            KeyCode::Esc => self.export_menu = None,
+            KeyCode::Up => {
+                if let Some(menu) = self.export_menu.as_mut() {
+                    menu.selected = menu.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if let Some(menu) = self.export_menu.as_mut() {
+                    menu.selected = (menu.selected + 1).min(KINDS.len() - 1);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let kind = KINDS[menu.selected.min(KINDS.len() - 1)];
+                self.open_export_prompt_kind(menu.pane, kind);
+            }
+            KeyCode::Char('t' | 'T') => {
+                self.open_export_prompt_kind(menu.pane, SessionExportKind::Transcript);
+            }
+            KeyCode::Char('e' | 'E') => {
+                self.open_export_prompt_kind(menu.pane, SessionExportKind::Evidence);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn transcript_markdown(&self, session: SessionId) -> Result<String, String> {
+        let record = self
+            .ws
+            .get(session)
+            .ok_or_else(|| "Session has no recorded content to export.".to_owned())?;
+        if let Some(snapshot) = record.installed_snapshot() {
+            return Ok(crate::session::transcript_with_settings(
+                snapshot,
+                &self.detail_settings,
+            ));
+        }
+        // During playback of a recorded session the open prefix replaces the
+        // installed snapshot. Transcript export must still cover the complete
+        // recording, so re-read that immutable source into one snapshot.
+        if record.playback().is_some() {
+            if let Some(path) = record.recording_path() {
+                let adapter = record.harness();
+                let snapshot = crate::session::import(&adapter, path)
+                    .map_err(|error| format!("Cannot read recording: {error}"))?;
+                return Ok(crate::session::transcript_with_settings(
+                    &snapshot,
+                    &self.detail_settings,
+                ));
+            }
+        }
+        Err("Session has no recorded content to export.".into())
+    }
+
+    /// The actual create-new write path shared by the prompt and tests.
+    #[allow(dead_code)]
     pub(crate) fn write_session_export(
         &self,
         session: SessionId,
         destination: &str,
     ) -> Result<PathBuf, String> {
-        let destination = destination.trim();
-        let destination = destination
-            .strip_prefix('"')
-            .and_then(|path| path.strip_suffix('"'))
-            .unwrap_or(destination);
-        if destination.is_empty() {
-            return Err("Enter an export path.".into());
-        }
-        let markdown = self
-            .ws
-            .session_access(session)
-            .ok_or_else(|| "Session has no recorded content to export.".to_owned())?
-            .markdown_execution();
-        let path = std::path::absolute(destination)
-            .map_err(|error| format!("Invalid export path: {error}"))?;
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(format!("{} already exists.", path.display()));
-            }
-            Err(error) => {
-                return Err(format!("Cannot create {}: {error}", path.display()));
-            }
+        self.write_session_export_kind(session, destination, SessionExportKind::Evidence)
+    }
+
+    /// Write one session transcript with current persisted Detail settings.
+    #[allow(dead_code)]
+    pub(crate) fn write_session_transcript_export(
+        &self,
+        session: SessionId,
+        destination: &str,
+    ) -> Result<PathBuf, String> {
+        self.write_session_export_kind(session, destination, SessionExportKind::Transcript)
+    }
+
+    pub(crate) fn write_session_export_kind(
+        &self,
+        session: SessionId,
+        destination: &str,
+        kind: SessionExportKind,
+    ) -> Result<PathBuf, String> {
+        let markdown = match kind {
+            SessionExportKind::Transcript => self.transcript_markdown(session)?,
+            SessionExportKind::Evidence => self
+                .ws
+                .session_access(session)
+                .ok_or_else(|| "Session has no recorded content to export.".to_owned())?
+                .markdown_execution(),
         };
-        if let Err(error) = file.write_all(markdown.as_bytes()) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(format!("Cannot write {}: {error}", path.display()));
-        }
-        Ok(path)
+        crate::export::write_new_markdown(destination, &markdown)
     }
 
     pub(crate) fn submit_export_prompt(&mut self, mut prompt: ExportPrompt) {
@@ -152,7 +208,7 @@ impl App {
             return;
         }
         let destination: String = prompt.input.text.iter().collect();
-        match self.write_session_export(prompt.session, &destination) {
+        match self.write_session_export_kind(prompt.session, &destination, prompt.kind) {
             Ok(path) => {
                 let saved = path.display().to_string();
                 prompt.error = None;
