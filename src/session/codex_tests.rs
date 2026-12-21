@@ -819,6 +819,243 @@ fn round_window_adoption_after_compaction_revokes_inferred_command_parent() {
     assert_eq!(command_parent(&gated_session), None);
 }
 
+fn custom_tool_call(call_id: &str, input: &str, offset: u64, turn: Option<&str>) -> Value {
+    let mut payload = serde_json::json!({
+        "type": "custom_tool_call",
+        "name": "exec",
+        "call_id": call_id,
+        "input": input,
+    });
+    if let Some(turn) = turn {
+        payload["turn_id"] = serde_json::json!(turn);
+    }
+    serde_json::json!({
+        "type": "response_item",
+        "timestamp": timestamp(offset),
+        "metadata": {},
+        "payload": payload,
+    })
+}
+
+fn completion_row_with_process(
+    id: &str,
+    started: u64,
+    command: Option<&str>,
+    output: &str,
+    turn: Option<&str>,
+    window: Option<&str>,
+    process: Option<&str>,
+) -> Value {
+    let mut row = completion_row(id, started, command, output, turn, window);
+    if let Some(process) = process {
+        row["payload"]["item"]["process_id"] = serde_json::json!(process);
+    }
+    row
+}
+
+fn indexed_script_rows() -> Vec<Value> {
+    let mut rows = vec![
+        tool_call("call-raw", "echo raw", 0, Some("t1")),
+        completion_row("cmd-raw", 100, Some("echo raw"), "", Some("t1"), None),
+        custom_tool_call("call-js", "await eval(`echo alpha\\n`)", 200, Some("t1")),
+        completion_row("cmd-js", 300, Some("echo alpha\n"), "", Some("t1"), None),
+        custom_tool_call("call-tmpl", "eval(`echo ${name} done`)", 400, Some("t1")),
+        completion_row("cmd-tmpl", 500, Some("echo beta done"), "", Some("t1"), None),
+        custom_tool_call("call-long", "eval(`0123456789abcdef`)", 600, Some("t1")),
+        completion_row(
+            "cmd-long",
+            700,
+            Some("run 0123456789abcdef now"),
+            "",
+            Some("t1"),
+            None,
+        ),
+        custom_tool_call("call-wrap", "eval(`hello inner`)", 800, Some("t1")),
+        completion_row(
+            "cmd-wrap",
+            900,
+            Some("@'\nhello inner\n'@"),
+            "",
+            Some("t1"),
+            None,
+        ),
+        tool_call(
+            "call-argv",
+            r#"{"command":["bash","-c","echo argv"]}"#,
+            1000,
+            Some("t1"),
+        ),
+        completion_row("cmd-argv", 1100, Some("echo argv"), "", Some("t1"), None),
+        custom_tool_call("call-unsup", "await eval(`\\u{ZZ}`)", 1200, Some("t1")),
+        completion_row(
+            "cmd-unsup",
+            1300,
+            Some("script-not-present"),
+            "",
+            Some("t1"),
+            None,
+        ),
+        tool_call("call-out1", r#"{"cmd":"other1"}"#, 2000, Some("t1")),
+        tool_output("call-out1", r#"{"text":"nested-output-match"}"#, 2050),
+        completion_row(
+            "cmd-out1",
+            2100,
+            Some("unrelated-one"),
+            "nested-output-match",
+            Some("t1"),
+            None,
+        ),
+        tool_call("call-out2", r#"{"cmd":"other2"}"#, 2200, Some("t1")),
+        tool_output(
+            "call-out2",
+            r#"["ignored",{"output":"array-output-match"}]"#,
+            2300,
+        ),
+        completion_row(
+            "cmd-out2",
+            2400,
+            Some("unrelated-two"),
+            "array-output-match",
+            Some("t1"),
+            None,
+        ),
+    ];
+    rows.extend(unrelated_rows());
+    rows
+}
+
+#[test]
+fn eager_and_optimized_match_for_indexed_script_and_output_evidence() {
+    assert_rows_match(&indexed_script_rows(), "indexed-script-output", false);
+    assert_rows_match(&indexed_script_rows(), "indexed-script-output-partial", true);
+}
+
+fn repeated_identity_rows() -> Vec<Value> {
+    let mut rows = vec![
+        custom_tool_call("call-dup-a", "eval(`echo dup`)", 4000, Some("t1")),
+        custom_tool_call("call-dup-b", "eval(`echo dup`)", 4100, Some("t1")),
+        completion_row("cmd-dup", 4200, Some("echo dup"), "", Some("t1"), None),
+        tool_call("call-active-early", r#"{"cmd":"early"}"#, 3000, Some("t1")),
+        tool_call("call-active-late", r#"{"cmd":"late"}"#, 3050, Some("t1")),
+        tool_output("call-active-early", "active-output", 3100),
+        completion_row(
+            "cmd-active",
+            3200,
+            Some("active-script"),
+            "active-output",
+            Some("t1"),
+            None,
+        ),
+        tool_output("call-active-late", "active-output", 3300),
+        tool_output(
+            "call-proc-a",
+            r#"{"session_id":"9001"}"#,
+            5050,
+        ),
+        tool_call("call-proc-a", r#"{"cmd":"one"}"#, 5000, Some("t1")),
+        tool_call("call-proc-b", r#"{"cmd":"two"}"#, 5100, Some("t1")),
+        tool_output("call-proc-b", "9001", 5150),
+        completion_row_with_process(
+            "cmd-proc-ambig",
+            5200,
+            Some("pcmd"),
+            "",
+            Some("t1"),
+            None,
+            Some("9001"),
+        ),
+        tool_call("call-proc-c", r#"{"cmd":"three"}"#, 5300, Some("t1")),
+        tool_output(
+            "call-proc-c",
+            r#"{"session_id":"9002"}"#,
+            5350,
+        ),
+        completion_row_with_process(
+            "cmd-proc-unique",
+            5400,
+            Some("qcmd"),
+            "",
+            Some("t1"),
+            None,
+            Some("9002"),
+        ),
+        completion_row_with_process(
+            "cmd-proc-missing",
+            5500,
+            Some("zcmd"),
+            "",
+            Some("t1"),
+            None,
+            Some("9999"),
+        ),
+        custom_tool_call("call-replace", "eval(`replace-script`)", 5900, Some("t1")),
+        tool_output(
+            "call-replace",
+            r#"{"session_id":"7777"}"#,
+            5950,
+        ),
+        completion_row(
+            "cmd-replace",
+            6000,
+            Some("replace-script"),
+            "",
+            Some("t1"),
+            None,
+        ),
+        completion_row_with_process(
+            "cmd-replace",
+            6100,
+            Some("new-script"),
+            "",
+            Some("t1"),
+            None,
+            Some("7777"),
+        ),
+        tool_call("call-tie", "tie-script", 7000, Some("t1")),
+        completion_row("cmd-tie", 7000, Some("tie-script"), "", Some("t1"), None),
+        tool_call(
+            "call-shared-a",
+            r#"{"cmd":"shared-a"}"#,
+            8000,
+            Some("t1"),
+        ),
+        tool_call(
+            "call-shared-b",
+            r#"{"cmd":"shared-b"}"#,
+            8100,
+            Some("t1"),
+        ),
+        completion_row(
+            "cmd-shared-ambig",
+            8200,
+            Some("shared-script"),
+            "shared-output",
+            Some("t1"),
+            None,
+        ),
+        tool_output("call-shared-a", "shared-output", 8300),
+        tool_output("call-shared-b", "shared-output", 8400),
+        tool_call("call-shared-c", r#"{"cmd":"shared-c"}"#, 9000, Some("t1")),
+        tool_output("call-shared-c", "shared-output", 9050),
+        completion_row(
+            "cmd-shared-unique",
+            9100,
+            Some("shared-script-two"),
+            "shared-output",
+            Some("t1"),
+            None,
+        ),
+    ];
+    rows.extend(unrelated_rows());
+    rows
+}
+
+#[test]
+fn eager_and_optimized_match_for_repeated_and_conflicting_candidates() {
+    assert_rows_match(&repeated_identity_rows(), "repeated-identities", false);
+    assert_rows_match(&repeated_identity_rows(), "repeated-identities-partial", true);
+}
+
 #[test]
 fn eager_and_optimized_match_for_trailing_partial_line_finalization() {
     let mut eager = comparison_stream(true);

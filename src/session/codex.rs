@@ -13,6 +13,10 @@ pub struct State {
     messages: std::collections::BTreeMap<(String, String), MessageMatch>,
     commands: Vec<usize>,
     reconcile_dirty: bool,
+    // Derived per-tool/command evidence is valid until its append-only
+    // records/details lengths change; referenced content entries are immutable.
+    cached_tools: Vec<Option<CachedTool>>,
+    cached_commands: Vec<Option<CachedCommand>>,
     #[cfg(test)]
     eager: bool,
 }
@@ -134,6 +138,7 @@ fn occurrence_value<'a>(s: &'a Session, o: &'a Occurrence) -> Option<&'a Value> 
     o.content_id.as_deref().and_then(|id| s.content.get(id))
 }
 
+#[cfg(test)]
 fn value_strings(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => out.push(s.clone()),
@@ -155,6 +160,7 @@ fn value_strings(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+#[cfg(test)]
 fn occurrence_texts(s: &Session, o: &Occurrence) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(value) = occurrence_value(s, o) {
@@ -163,6 +169,7 @@ fn occurrence_texts(s: &Session, o: &Occurrence) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
 fn result_texts(s: &Session, a: &Activity) -> Vec<String> {
     let mut out = Vec::new();
     for o in a.details.iter().filter(|o| o.role.ends_with("_output")) {
@@ -222,6 +229,7 @@ fn occurrence_time_ms(a: &Activity, o: &Occurrence) -> Option<u64> {
         })
 }
 
+#[cfg(test)]
 fn terminal_times(s: &Session, tools: &[usize]) -> BTreeMap<usize, u64> {
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
     for &idx in tools {
@@ -265,6 +273,7 @@ fn terminal_times(s: &Session, tools: &[usize]) -> BTreeMap<usize, u64> {
     terminal
 }
 
+#[cfg(test)]
 fn argument_command_matches(v: &Value, script: &str) -> bool {
     let same = |value: &Value| match value {
         Value::String(s) => s == script,
@@ -480,6 +489,7 @@ fn script_variants(script: &str) -> Vec<&str> {
     variants
 }
 
+#[cfg(test)]
 fn tool_input_matches_script(input: &str, script: &str) -> bool {
     if input == script {
         return true;
@@ -504,6 +514,7 @@ fn tool_input_matches_script(input: &str, script: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 fn tool_call_matches_script(s: &Session, a: &Activity, script: &str) -> bool {
     if script.is_empty() {
         return false;
@@ -539,6 +550,7 @@ fn tool_call_matches_script(s: &Session, a: &Activity, script: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 fn text_matches_output(text: &str, output: &str) -> bool {
     if text == output {
         return true;
@@ -549,6 +561,7 @@ fn text_matches_output(text: &str, output: &str) -> bool {
     value_matches_output(&parsed, output)
 }
 
+#[cfg(test)]
 fn value_matches_output(value: &Value, output: &str) -> bool {
     match value {
         Value::String(text) => text_matches_output(text, output),
@@ -565,6 +578,7 @@ fn value_matches_output(value: &Value, output: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn result_contains_output(s: &Session, a: &Activity, output: &str) -> bool {
     if output.is_empty() {
         return false;
@@ -619,6 +633,342 @@ fn tool_session_ids(s: &Session, a: &Activity) -> BTreeSet<String> {
     out
 }
 
+struct CachedString {
+    text: String,
+    hash: u64,
+}
+
+impl CachedString {
+    fn new(text: String) -> Self {
+        let hash = value_hash(&text);
+        Self { text, hash }
+    }
+}
+
+struct CachedOutputDetail {
+    running_cells: Vec<String>,
+    ts: Option<u64>,
+}
+
+struct CachedTool {
+    details_len: usize,
+    records_len: usize,
+    line: usize,
+    call_ms: Option<u64>,
+    wait: bool,
+    wait_cell: Option<String>,
+    session_ids: Vec<String>,
+    output_details: Vec<CachedOutputDetail>,
+    output_strings: Vec<CachedString>,
+    argument_input_strings: Vec<CachedString>,
+    literals: Vec<CachedString>,
+    templates: Vec<usize>,
+    first_output_line: Option<usize>,
+}
+
+struct CachedCommand {
+    records_len: usize,
+    details_len: usize,
+    line: usize,
+    start: Option<u64>,
+    window: Option<String>,
+    process: Option<String>,
+    output: Option<CachedString>,
+    script: Option<CachedString>,
+    script_variants: Vec<CachedString>,
+}
+
+struct PreparedTool<'a> {
+    idx: usize,
+    line: usize,
+    call_ms: Option<u64>,
+    terminal: Option<u64>,
+    turn: Option<&'a str>,
+    wait: bool,
+    wait_cell: Option<&'a str>,
+    output_details: &'a [CachedOutputDetail],
+    first_output_line: Option<usize>,
+}
+
+fn value_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn visit_value_strings<'v, F: FnMut(&str)>(value: &'v Value, f: &mut F) {
+    match value {
+        Value::String(s) => f(s),
+        Value::Array(items) => {
+            for item in items {
+                visit_value_strings(item, f);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                f(text);
+            } else if let Some(text) = map.get("output").and_then(Value::as_str) {
+                f(text);
+            } else if let Some(text) = map.get("content").and_then(Value::as_str) {
+                f(text);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn visit_argument_scripts<F: FnMut(&str)>(value: &Value, f: &mut F) {
+    for key in ["cmd", "command", "script", "code"] {
+        if let Some(value) = value.get(key) {
+            match value {
+                Value::String(s) => f(s),
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            f(s);
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+fn visit_output_candidates<F: FnMut(&str)>(value: &Value, f: &mut F) {
+    match value {
+        Value::String(text) => visit_output_text_candidates(text, f),
+        Value::Array(items) => {
+            for item in items {
+                visit_output_candidates(item, f);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(text) = map.get("output").and_then(Value::as_str) {
+                f(text);
+            }
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                visit_output_text_candidates(text, f);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn visit_output_text_candidates<F: FnMut(&str)>(text: &str, f: &mut F) {
+    f(text);
+    if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+        visit_output_candidates(&parsed, f);
+    }
+}
+
+fn trim_cow<'a>(cow: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+    match cow {
+        std::borrow::Cow::Borrowed(s) => {
+            std::borrow::Cow::Borrowed(s.trim_end_matches(['\r', '\n']))
+        }
+        std::borrow::Cow::Owned(mut s) => {
+            let len = s.trim_end_matches(['\r', '\n']).len();
+            s.truncate(len);
+            std::borrow::Cow::Owned(s)
+        }
+    }
+}
+
+fn terminal_end(terminal: &mut BTreeMap<usize, u64>, pos: usize, ts: u64) {
+    terminal
+        .entry(pos)
+        .and_modify(|current| *current = (*current).min(ts))
+        .or_insert(ts);
+}
+
+// Tool activities are append-only and content entries are immutable, so this
+// derived evidence can be reused across reconciliation passes until the
+// activity's records or details length changes.
+fn prepare_tool_cache(s: &Session, idx: usize) -> CachedTool {
+    let activity = &s.activities[idx];
+    let wait = is_wait_tool(s, activity);
+    let wait_cell = if wait {
+        wait_cell_id(s, activity)
+    } else {
+        None
+    };
+    let call_ms = activity
+        .records
+        .iter()
+        .filter(|r| matches!(r.event.as_str(), "function_call" | "custom_tool_call"))
+        .filter_map(observation_ms)
+        .min()
+        .or_else(|| activity_time_ms(activity));
+    let line = activity
+        .records
+        .iter()
+        .map(|r| r.line)
+        .min()
+        .unwrap_or(usize::MAX);
+    let first_output_line = activity
+        .records
+        .iter()
+        .filter(|r| r.event.ends_with("_output"))
+        .map(|r| r.line)
+        .min();
+    let session_ids: Vec<String> = if wait {
+        Vec::new()
+    } else {
+        tool_session_ids(s, activity).into_iter().collect()
+    };
+    let mut output_details = Vec::new();
+    let mut output_strings = Vec::new();
+    for o in activity
+        .details
+        .iter()
+        .filter(|o| o.role.ends_with("_output"))
+    {
+        let mut running_cells = Vec::new();
+        if let Some(value) = occurrence_value(s, o) {
+            visit_value_strings(value, &mut |text| {
+                if let Some(cell) = running_cell_id(text) {
+                    running_cells.push(cell);
+                }
+            });
+        }
+        let ts = occurrence_time_ms(activity, o);
+        output_details.push(CachedOutputDetail { running_cells, ts });
+        if !wait {
+            if let Some(value) = occurrence_value(s, o) {
+                visit_output_candidates(value, &mut |text| {
+                    output_strings.push(text.to_owned());
+                });
+            }
+        }
+    }
+    output_strings.sort();
+    output_strings.dedup();
+    let mut argument_input_strings = Vec::new();
+    let mut literals = Vec::new();
+    if !wait {
+        for o in activity.details.iter().filter(|o| {
+            matches!(o.role.as_str(), "function_call" | "custom_tool_call")
+        }) {
+            let Some(value) = occurrence_value(s, o) else {
+                continue;
+            };
+            if let Some(args) = value.get("arguments") {
+                if let Some(raw) = args.as_str() {
+                    argument_input_strings.push(raw.to_owned());
+                    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                        visit_argument_scripts(&parsed, &mut |script| {
+                            argument_input_strings.push(script.to_owned());
+                        });
+                    }
+                } else {
+                    visit_argument_scripts(args, &mut |script| {
+                        argument_input_strings.push(script.to_owned());
+                    });
+                }
+            }
+            if let Some(input) = value.get("input").and_then(Value::as_str) {
+                argument_input_strings.push(input.to_owned());
+                for literal in quoted_literals(input) {
+                    let literal = trim_cow(literal);
+                    literals.push(literal.into_owned());
+                }
+            }
+        }
+    }
+    argument_input_strings.sort();
+    argument_input_strings.dedup();
+    literals.sort();
+    literals.dedup();
+    let output_strings = output_strings
+        .into_iter()
+        .map(CachedString::new)
+        .collect();
+    let argument_input_strings = argument_input_strings
+        .into_iter()
+        .map(CachedString::new)
+        .collect();
+    let literals: Vec<CachedString> = literals.into_iter().map(CachedString::new).collect();
+    let templates = literals
+        .iter()
+        .enumerate()
+        .filter(|(_, literal)| literal.text.contains("${"))
+        .map(|(index, _)| index)
+        .collect();
+    CachedTool {
+        details_len: activity.details.len(),
+        records_len: activity.records.len(),
+        line,
+        call_ms,
+        wait,
+        wait_cell,
+        session_ids,
+        output_details,
+        output_strings,
+        argument_input_strings,
+        literals,
+        templates,
+        first_output_line,
+    }
+}
+
+// Same append-only invalidation contract as tool evidence. Links are not
+// cached because recorded links gate reconciliation and inferred links change.
+fn prepare_command_cache(s: &Session, index: usize) -> CachedCommand {
+    let activity = &s.activities[index];
+    let start = command_start_ms(activity);
+    let window = activity
+        .records
+        .iter()
+        .find_map(|r| r.native.get("window_id").and_then(id));
+    let process = activity
+        .records
+        .iter()
+        .rev()
+        .find_map(|r| r.native.get("process_id").and_then(id));
+    let output = activity
+        .details
+        .last()
+        .and_then(|o| occurrence_value(s, o))
+        .and_then(|v| v["output"].as_str())
+        .filter(|output| !output.is_empty())
+        .map(|output| CachedString::new(output.to_owned()));
+    let script = activity
+        .details
+        .last()
+        .and_then(|o| occurrence_value(s, o))
+        .and_then(super::semantic::command_script)
+        .map(|script| CachedString::new(script.to_owned()));
+    let mut prepared_variants = Vec::new();
+    if let Some(script) = &script {
+        let variants = script_variants(script.text.as_str());
+        let mut stripped: Vec<&str> = Vec::with_capacity(variants.len());
+        for variant in variants {
+            let candidate = variant.trim_end_matches(['\r', '\n']);
+            if !candidate.is_empty() && !stripped.contains(&candidate) {
+                stripped.push(candidate);
+            }
+        }
+        prepared_variants = stripped
+            .into_iter()
+            .map(|candidate| CachedString::new(candidate.to_owned()))
+            .collect();
+    }
+    CachedCommand {
+        records_len: activity.records.len(),
+        details_len: activity.details.len(),
+        line: activity.records[0].line,
+        start,
+        window,
+        process,
+        output,
+        script,
+        script_variants: prepared_variants,
+    }
+}
+
+#[cfg(test)]
 struct ToolCandidate {
     idx: usize,
     id: String,
@@ -662,12 +1012,344 @@ fn lookup(
 }
 
 impl State {
+    #[cfg(test)]
     fn command_script_value<'a>(&self, s: &'a Session, a: &'a Activity) -> Option<&'a str> {
         let value = a.details.last().and_then(|o| occurrence_value(s, o))?;
         super::semantic::command_script(value)
     }
 
     fn reconcile_commands(&mut self, s: &mut Session) {
+        if self.commands.is_empty() {
+            return;
+        }
+        let tool_indices: Vec<usize> = s
+            .activities
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind == Kind::Tool)
+            .map(|(index, _)| index)
+            .collect();
+        if tool_indices.is_empty() {
+            return;
+        }
+        if self.cached_tools.len() < s.activities.len() {
+            self.cached_tools
+                .resize_with(s.activities.len(), || None);
+        }
+        if self.cached_commands.len() < s.activities.len() {
+            self.cached_commands
+                .resize_with(s.activities.len(), || None);
+        }
+        for &idx in &tool_indices {
+            let activity = &s.activities[idx];
+            let stale = self.cached_tools[idx].as_ref().is_none_or(|cached| {
+                cached.details_len != activity.details.len()
+                    || cached.records_len != activity.records.len()
+            });
+            if stale {
+                self.cached_tools[idx] = Some(prepare_tool_cache(s, idx));
+            } else {
+            }
+        }
+        for &idx in &self.commands {
+            let activity = &s.activities[idx];
+            let stale = self.cached_commands[idx].as_ref().is_none_or(|cached| {
+                cached.details_len != activity.details.len()
+                    || cached.records_len != activity.records.len()
+            });
+            if stale {
+                self.cached_commands[idx] = Some(prepare_command_cache(s, idx));
+            }
+        }
+        let cache = &self.cached_tools;
+        let command_cache = &self.cached_commands;
+        let mut updates: Vec<(usize, Option<(usize, Evidence)>)> = Vec::new();
+        {
+            use std::collections::HashMap;
+            let mut tools: Vec<PreparedTool<'_>> = Vec::with_capacity(tool_indices.len());
+            let mut process_index: HashMap<&str, Vec<usize>> = HashMap::new();
+            let mut output_index: HashMap<u64, Vec<(usize, &str)>> = HashMap::new();
+            let mut input_exact_index: HashMap<u64, Vec<(usize, &str)>> = HashMap::new();
+            let mut literal_exact_index: HashMap<u64, Vec<(usize, &str)>> = HashMap::new();
+            let mut script_long_literals: HashMap<[u8; 8], Vec<(&str, usize)>> = HashMap::new();
+            let mut long_prefixes = [0u64; 1024];
+            let mut script_templates: Vec<(&str, usize)> = Vec::new();
+            let mut turn_index: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+            let mut owners: BTreeMap<String, usize> = BTreeMap::new();
+            for &idx in &tool_indices {
+                let cached = cache[idx].as_ref().expect("prepared tool cache");
+                let activity = &s.activities[idx];
+                let pos = tools.len();
+                let turn = activity.turn.as_deref();
+                if !cached.wait {
+                    turn_index.entry(turn).or_default().push(pos);
+                    for session in &cached.session_ids {
+                        process_index.entry(session.as_str()).or_default().push(pos);
+                    }
+                    for detail in &cached.output_details {
+                        for cell in &detail.running_cells {
+                            owners.entry(cell.clone()).or_insert(pos);
+                        }
+                    }
+                    for text in &cached.output_strings {
+                        output_index
+                            .entry(text.hash)
+                            .or_default()
+                            .push((pos, text.text.as_str()));
+                    }
+                    for text in &cached.argument_input_strings {
+                        input_exact_index
+                            .entry(text.hash)
+                            .or_default()
+                            .push((pos, text.text.as_str()));
+                    }
+                    for literal in &cached.literals {
+                        let text = literal.text.as_str();
+                        literal_exact_index
+                            .entry(literal.hash)
+                            .or_default()
+                            .push((pos, text));
+                        if text.len() >= 16 {
+                            let bytes = text.as_bytes();
+                            let mut key = [0u8; 8];
+                            key.copy_from_slice(&bytes[..8]);
+                            script_long_literals.entry(key).or_default().push((text, pos));
+                            let prefix = ((bytes[0] as usize) << 8) | bytes[1] as usize;
+                            long_prefixes[prefix >> 6] |= 1u64 << (prefix & 63);
+                        }
+                    }
+                    for &template_index in &cached.templates {
+                        let text = cached.literals[template_index].text.as_str();
+                        script_templates.push((text, pos));
+                    }
+                }
+                tools.push(PreparedTool {
+                    idx,
+                    line: cached.line,
+                    call_ms: cached.call_ms,
+                    terminal: None,
+                    turn,
+                    wait: cached.wait,
+                    wait_cell: cached.wait_cell.as_deref(),
+                    output_details: &cached.output_details,
+                    first_output_line: cached.first_output_line,
+                });
+            }
+            let mut terminal: BTreeMap<usize, u64> = BTreeMap::new();
+            for pos in 0..tools.len() {
+                let wait_cell = tools[pos].wait_cell;
+                for detail in tools[pos].output_details {
+                    let running = !detail.running_cells.is_empty();
+                    let Some(ts) = detail.ts else {
+                        continue;
+                    };
+                    if let Some(cell) = wait_cell {
+                        if !running {
+                            if let Some(&owner) = owners.get(cell) {
+                                terminal_end(&mut terminal, owner, ts);
+                            }
+                        }
+                    } else if !running {
+                        terminal_end(&mut terminal, pos, ts);
+                    }
+                }
+            }
+            for (pos, tool) in tools.iter_mut().enumerate() {
+                tool.terminal = terminal.get(&pos).copied();
+            }
+            for &index in &self.commands {
+                let command = &s.activities[index];
+                if command.links.iter().any(|link| {
+                    matches!(
+                        link,
+                        Link::Parent {
+                            evidence: Evidence::Recorded,
+                            ..
+                        }
+                    )
+                }) {
+                    continue;
+                }
+                let prepared_command = command_cache[index]
+                    .as_ref()
+                    .expect("prepared command cache");
+                let Some(start) = prepared_command.start else {
+                    updates.push((index, None));
+                    continue;
+                };
+                let historical = prepared_command
+                    .window
+                    .as_deref()
+                    .is_some_and(|w| self.window.as_deref().is_some_and(|current| current != w));
+                if historical {
+                    updates.push((index, None));
+                    continue;
+                }
+                let compatible = |tool: &PreparedTool<'_>| -> bool {
+                    !tool.wait
+                        && tool.line > self.compaction
+                        && tool.turn.is_none_or(|turn| {
+                            command.turn.as_deref().is_none_or(|c| c == turn)
+                        })
+                        && tool.call_ms.is_some_and(|call| call <= start)
+                };
+                let active = |tool: &PreparedTool<'_>| {
+                    tool.call_ms.is_some_and(|call| call <= start)
+                        && tool.terminal.is_none_or(|end| end >= start)
+                };
+                let mut chosen: Option<(usize, Evidence)> = None;
+                if let Some(process) = prepared_command.process.as_deref() {
+                    if let Some(candidates) = process_index.get(process) {
+                        let mut matches = Vec::new();
+                        for &pos in candidates {
+                            let tool = &tools[pos];
+                            if compatible(tool) {
+                                matches.push(pos);
+                            }
+                        }
+                        if matches.len() == 1 {
+                            chosen = Some((tools[matches[0]].idx, Evidence::Recorded));
+                        }
+                    }
+                }
+                if chosen.is_none() {
+                    if let Some(output) = &prepared_command.output {
+                        let mut matches = Vec::new();
+                        if let Some(candidates) = output_index.get(&output.hash) {
+                            for &(pos, text) in candidates {
+                                if text != output.text || !compatible(&tools[pos]) {
+                                    continue;
+                                }
+                                matches.push(pos);
+                            }
+                        }
+                        let candidates: Vec<usize> = if matches.len() <= 1 {
+                            matches
+                        } else {
+                            matches
+                                .into_iter()
+                                .filter(|&pos| active(&tools[pos]))
+                                .collect()
+                        };
+                        if candidates.len() == 1 {
+                            chosen = Some((tools[candidates[0]].idx, Evidence::Inferred));
+                        }
+                    }
+                }
+                let script_present = prepared_command.script.is_some();
+                if chosen.is_none() {
+                    if let Some(script) = &prepared_command.script {
+                        if !script.text.is_empty() {
+                            let mut candidate_positions: Vec<usize> = Vec::new();
+                            if let Some(candidates) = input_exact_index.get(&script.hash) {
+                                for &(pos, text) in candidates {
+                                    if text == script.text {
+                                        candidate_positions.push(pos);
+                                    }
+                                }
+                            }
+                            for variant in &prepared_command.script_variants {
+                                if let Some(candidates) = literal_exact_index.get(&variant.hash) {
+                                    for &(pos, text) in candidates {
+                                        if text == variant.text {
+                                            candidate_positions.push(pos);
+                                        }
+                                    }
+                                }
+                            }
+                            for variant in &prepared_command.script_variants {
+                                let candidate = variant.text.as_str();
+                                for (template, pos) in &script_templates {
+                                    if template_matches(template, candidate) {
+                                        candidate_positions.push(*pos);
+                                    }
+                                }
+                                if candidate.len() >= 16 {
+                                    let bytes = candidate.as_bytes();
+                                    for start in 0..=bytes.len() - 8 {
+                                        let prefix =
+                                            ((bytes[start] as usize) << 8) | bytes[start + 1] as usize;
+                                        if long_prefixes[prefix >> 6] & (1u64 << (prefix & 63))
+                                            == 0
+                                        {
+                                            continue;
+                                        }
+                                        let mut key = [0u8; 8];
+                                        key.copy_from_slice(&bytes[start..start + 8]);
+                                        if let Some(entries) = script_long_literals.get(&key) {
+                                            for (literal, pos) in entries {
+                                                if bytes[start..].starts_with(literal.as_bytes()) {
+                                                    candidate_positions.push(*pos);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !candidate_positions.is_empty() {
+                                candidate_positions.sort_unstable();
+                                candidate_positions.dedup();
+                            }
+                            let mut matches = Vec::new();
+                            for pos in candidate_positions {
+                                let tool = &tools[pos];
+                                if compatible(tool) {
+                                    matches.push(pos);
+                                }
+                            }
+                            let candidates: Vec<usize> = if matches.len() <= 1 {
+                                matches
+                            } else {
+                                matches
+                                    .into_iter()
+                                    .filter(|&pos| active(&tools[pos]))
+                                    .collect()
+                            };
+                            if candidates.len() == 1 {
+                                chosen = Some((tools[candidates[0]].idx, Evidence::Inferred));
+                            }
+                        }
+                    }
+                }
+                if chosen.is_none() && !script_present {
+                    let scope = command.turn.as_deref().or(self.turn.as_deref());
+                    let command_line = prepared_command.line;
+                    let mut matches = Vec::new();
+                    if let Some(candidates) = turn_index.get(&scope) {
+                        for &pos in candidates {
+                            let tool = &tools[pos];
+                            if tool.line <= command_line
+                                && tool.line > self.compaction
+                                && tool
+                                    .first_output_line
+                                    .is_none_or(|line| line > command_line)
+                            {
+                                matches.push(pos);
+                            }
+                        }
+                    }
+                    if matches.len() == 1 {
+                        chosen = Some((tools[matches[0]].idx, Evidence::Inferred));
+                    }
+                }
+                updates.push((index, chosen));
+            }
+        }
+        for (index, chosen) in updates {
+            let chosen = chosen
+                .map(|(parent_idx, evidence)| (s.activities[parent_idx].id.clone(), evidence));
+            let command = &mut s.activities[index];
+            command
+                .links
+                .retain(|link| !matches!(link, Link::Parent { .. }));
+            if let Some((parent, evidence)) = chosen {
+                command.links.push(Link::Parent { parent, evidence });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn reconcile_commands_exhaustive(&mut self, s: &mut Session) {
         if self.commands.is_empty() {
             return;
         }
@@ -766,7 +1448,9 @@ impl State {
                 let matches: Vec<_> = compatible
                     .iter()
                     .copied()
-                    .filter(|tool| tool.session_ids.contains(&process))
+                    .filter(|tool| {
+                        tool.session_ids.contains(&process)
+                    })
                     .collect();
                 if matches.len() == 1 {
                     chosen = Some((matches[0].id.clone(), Evidence::Recorded));
@@ -783,7 +1467,9 @@ impl State {
                     let matches: Vec<_> = compatible
                         .iter()
                         .copied()
-                        .filter(|tool| result_contains_output(s, &s.activities[tool.idx], output))
+                        .filter(|tool| {
+                            result_contains_output(s, &s.activities[tool.idx], output)
+                        })
                         .collect();
                     let candidates = if matches.len() <= 1 {
                         matches
@@ -801,7 +1487,9 @@ impl State {
                     let matches: Vec<_> = compatible
                         .iter()
                         .copied()
-                        .filter(|tool| tool_call_matches_script(s, &s.activities[tool.idx], script))
+                        .filter(|tool| {
+                            tool_call_matches_script(s, &s.activities[tool.idx], script)
+                        })
                         .collect();
                     let candidates: Vec<_> = if matches.len() <= 1 {
                         matches
@@ -1436,8 +2124,13 @@ impl State {
             other => s.diagnostics.push((n, format!("unknown {other}/{k}"))),
         }
         #[cfg(test)]
-        let reconcile = self.eager || self.reconcile_dirty;
-        #[cfg(not(test))]
+        if self.eager {
+            self.reconcile_dirty = false;
+            if !self.commands.is_empty() {
+                self.reconcile_commands_exhaustive(s);
+            }
+            return;
+        }
         let reconcile = self.reconcile_dirty;
         self.reconcile_dirty = false;
         if reconcile && !self.commands.is_empty() {
@@ -1450,6 +2143,17 @@ impl State {
     }
     pub fn finish(&mut self, s: &mut Session) {
         if !self.commands.is_empty() {
+            #[cfg(test)]
+            let eager = self.eager;
+            #[cfg(test)]
+            if eager {
+                self.reconcile_commands_exhaustive(s);
+            }
+            #[cfg(test)]
+            if !eager {
+                self.reconcile_commands(s);
+            }
+            #[cfg(not(test))]
             self.reconcile_commands(s);
         }
         for a in &mut s.activities {
