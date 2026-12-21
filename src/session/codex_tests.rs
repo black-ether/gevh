@@ -667,6 +667,20 @@ fn tool_output(call_id: &str, output: &str, offset: u64) -> Value {
     })
 }
 
+fn tool_output_with_turn(call_id: &str, output: &str, offset: u64, turn: &str) -> Value {
+    serde_json::json!({
+        "type": "response_item",
+        "timestamp": timestamp(offset),
+        "metadata": {},
+        "payload": {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output,
+            "turn_id": turn,
+        },
+    })
+}
+
 fn completion_row(
     id: &str,
     started: u64,
@@ -859,6 +873,20 @@ fn command_parent(session: &Session) -> Option<(String, Evidence)> {
         })
 }
 
+fn command_parents(session: &Session) -> Vec<Option<(String, Evidence)>> {
+    session
+        .activities
+        .iter()
+        .filter(|activity| activity.kind == Kind::Command)
+        .map(|activity| {
+            activity.links.iter().find_map(|link| match link {
+                Link::Parent { parent, evidence } => Some((parent.clone(), *evidence)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
 fn tool_activity_id(session: &Session) -> String {
     session
         .activities
@@ -867,6 +895,15 @@ fn tool_activity_id(session: &Session) -> String {
         .unwrap()
         .id
         .clone()
+}
+
+fn tool_activity_ids(session: &Session) -> Vec<String> {
+    session
+        .activities
+        .iter()
+        .filter(|activity| activity.kind == Kind::Tool)
+        .map(|activity| activity.id.clone())
+        .collect()
 }
 
 #[test]
@@ -1224,6 +1261,197 @@ fn eager_and_optimized_match_for_trailing_partial_line_finalization() {
     assert!(eager_fp == optimized_fp, "partial line finalization mismatch");
 }
 
+fn completed_explicit_parent_row(
+    id: &str,
+    started: u64,
+    command: &str,
+    output: &str,
+    turn: &str,
+    process: &str,
+    parent_call_id: &str,
+) -> Value {
+    let mut row = completion_row_with_process(
+        id,
+        started,
+        Some(command),
+        output,
+        Some(turn),
+        None,
+        Some(process),
+    );
+    row["payload"]["item"]["parent_call_id"] = serde_json::json!(parent_call_id);
+    row
+}
+
+fn e1_window_adoption_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        tool_output("call-a", r#"{"session_id":"9001"}"#, 50),
+        completion_row_with_process(
+            "cmd-alpha",
+            100,
+            Some("alpha"),
+            "",
+            Some("t1"),
+            Some("w1"),
+            Some("9001"),
+        ),
+        serde_json::json!({
+            "type": "token_usage_record",
+            "timestamp": timestamp(150),
+            "payload": {"window_id": "w2", "usage": {"input_tokens": 1}},
+        }),
+    ]
+}
+
+fn e1_compaction_window_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        tool_output("call-a", r#"{"session_id":"9001"}"#, 50),
+        completion_row_with_process(
+            "cmd-alpha",
+            100,
+            Some("alpha"),
+            "",
+            Some("t1"),
+            Some("w1"),
+            Some("9001"),
+        ),
+        serde_json::json!({
+            "type": "compacted",
+            "timestamp": timestamp(150),
+            "payload": {
+                "previous_window_id": "w1",
+                "window_id": "w2",
+                "replacement_history": [],
+            },
+        }),
+    ]
+}
+
+fn e1_late_ambiguous_process_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        tool_output("call-a", r#"{"session_id":"9001"}"#, 50),
+        completion_row_with_process(
+            "cmd-alpha",
+            100,
+            Some("alpha"),
+            "",
+            Some("t1"),
+            None,
+            Some("9001"),
+        ),
+        tool_call("call-b", r#"{"cmd":"beta"}"#, 90, Some("t1")),
+        tool_output("call-b", r#"{"session_id":"9001"}"#, 120),
+    ]
+}
+
+fn inferred_then_recorded_then_ambiguous_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        completion_row_with_process(
+            "cmd-alpha",
+            100,
+            Some("alpha"),
+            "",
+            Some("t1"),
+            None,
+            Some("9001"),
+        ),
+        tool_output("call-a", r#"{"session_id":"9001"}"#, 150),
+        tool_call("call-b", r#"{"cmd":"beta"}"#, 90, Some("t1")),
+        tool_output("call-b", r#"{"session_id":"9001"}"#, 200),
+    ]
+}
+
+fn late_process_unique_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        completion_row_with_process(
+            "cmd-late",
+            100,
+            Some("unmatched-script"),
+            "",
+            Some("t1"),
+            None,
+            Some("9001"),
+        ),
+        tool_output("call-a", r#"{"session_id":"9001"}"#, 150),
+    ]
+}
+
+fn explicit_recorded_parent_precedence_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-explicit", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        tool_call("call-process", r#"{"cmd":"beta"}"#, 10, Some("t1")),
+        tool_output("call-process", r#"{"session_id":"9001"}"#, 50),
+        completed_explicit_parent_row(
+            "cmd-explicit",
+            100,
+            "unmatched-script",
+            "",
+            "t1",
+            "9001",
+            "call-explicit",
+        ),
+    ]
+}
+
+fn reused_call_id_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-reused", r#"{"cmd":"one"}"#, 0, Some("t1")),
+        tool_output_with_turn("call-reused", r#"{"session_id":"9001"}"#, 50, "t1"),
+        tool_call("call-reused", r#"{"cmd":"two"}"#, 60, Some("t2")),
+        tool_output_with_turn("call-reused", r#"{"session_id":"9002"}"#, 70, "t2"),
+        completion_row_with_process(
+            "cmd-reused",
+            100,
+            Some("unmatched-script"),
+            "",
+            Some("t2"),
+            None,
+            Some("9002"),
+        ),
+    ]
+}
+
+fn multiple_commands_same_tool_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-shared", r#"{"cmd":"one"}"#, 0, Some("t1")),
+        tool_output("call-shared", r#"{"session_id":"9001"}"#, 50),
+        completion_row_with_process(
+            "cmd-first",
+            100,
+            Some("script-one"),
+            "",
+            Some("t1"),
+            None,
+            Some("9001"),
+        ),
+        completion_row_with_process(
+            "cmd-second",
+            200,
+            Some("script-two"),
+            "",
+            Some("t1"),
+            None,
+            Some("9001"),
+        ),
+    ]
+}
+
+fn finalized_ingestion_pair(rows: &[Value]) -> (Session, Session) {
+    let mut incremental = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut hybrid = deferred_reader();
+    for row in rows {
+        let line = format!("{row}\n");
+        incremental.push(line.as_bytes());
+        hybrid.push(line.as_bytes());
+    }
+    (incremental.finish(), hybrid.finish())
+}
+
 fn deferred_reader() -> Ingestor {
     let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
     reader.set_policy(IngestionPolicy::CompleteRecording);
@@ -1326,6 +1554,139 @@ fn deferred_ingestion_finalizes_trailing_partial_line() {
         full_fingerprint(&deferred),
         "trailing partial line finalization mismatch"
     );
+}
+
+#[test]
+fn hybrid_e1_window_adoption_retains_process_recorded_parent() {
+    let rows = e1_window_adoption_rows();
+    assert_deferred_matches_incremental(&rows, "e1-window-adoption", false);
+    let (incremental, hybrid) = finalized_ingestion_pair(&rows);
+    let tool = tool_activity_id(&incremental);
+    let expected = Some((tool, Evidence::Recorded));
+    assert_eq!(command_parent(&incremental), expected);
+    assert_eq!(command_parent(&hybrid), expected);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
+}
+
+#[test]
+fn hybrid_e1_compaction_window_retains_process_recorded_parent() {
+    let rows = e1_compaction_window_rows();
+    assert_deferred_matches_incremental(&rows, "e1-compaction-window", false);
+    let (incremental, hybrid) = finalized_ingestion_pair(&rows);
+    let tool = tool_activity_id(&incremental);
+    let expected = Some((tool, Evidence::Recorded));
+    assert_eq!(command_parent(&incremental), expected);
+    assert_eq!(command_parent(&hybrid), expected);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
+}
+
+#[test]
+fn hybrid_e1_late_ambiguity_retains_process_recorded_parent() {
+    let rows = e1_late_ambiguous_process_rows();
+    assert_deferred_matches_incremental(&rows, "e1-late-ambiguity", false);
+    let (incremental, hybrid) = finalized_ingestion_pair(&rows);
+    let tool = tool_activity_id(&incremental);
+    let expected = Some((tool, Evidence::Recorded));
+    assert_eq!(command_parent(&incremental), expected);
+    assert_eq!(command_parent(&hybrid), expected);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
+}
+
+#[test]
+fn hybrid_inferred_upgrades_to_recorded_then_survives_ambiguity() {
+    let rows = inferred_then_recorded_then_ambiguous_rows();
+    let mut incremental =
+        Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut hybrid = deferred_reader();
+    for (index, row) in rows.iter().enumerate() {
+        let line = format!("{row}\n");
+        incremental.push(line.as_bytes());
+        hybrid.push(line.as_bytes());
+        if index == 0 {
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = hybrid.snapshot();
+            }))
+            .is_err());
+        }
+        if index == 1 {
+            let tool = tool_activity_id(incremental.snapshot());
+            assert_eq!(
+                command_parent(incremental.snapshot()),
+                Some((tool, Evidence::Inferred))
+            );
+        }
+        if index == 2 {
+            let tool = tool_activity_id(incremental.snapshot());
+            assert_eq!(
+                command_parent(incremental.snapshot()),
+                Some((tool, Evidence::Recorded))
+            );
+        }
+        if index == 4 {
+            let tool = tool_activity_id(incremental.snapshot());
+            let expected = Some((tool, Evidence::Recorded));
+            assert_eq!(command_parent(incremental.snapshot()), expected);
+        }
+    }
+    let incremental = incremental.finish();
+    let hybrid = hybrid.finish();
+    let tool = tool_activity_id(&incremental);
+    let expected = Some((tool, Evidence::Recorded));
+    assert_eq!(command_parent(&incremental), expected);
+    assert_eq!(command_parent(&hybrid), expected);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
+}
+
+#[test]
+fn hybrid_late_process_evidence_becomes_unique_recorded() {
+    let rows = late_process_unique_rows();
+    assert_deferred_matches_incremental(&rows, "late-process-unique", false);
+    let (incremental, hybrid) = finalized_ingestion_pair(&rows);
+    let tool = tool_activity_id(&incremental);
+    let expected = Some((tool, Evidence::Recorded));
+    assert_eq!(command_parent(&incremental), expected);
+    assert_eq!(command_parent(&hybrid), expected);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
+}
+
+#[test]
+fn hybrid_explicit_recorded_parent_takes_precedence() {
+    let rows = explicit_recorded_parent_precedence_rows();
+    assert_deferred_matches_incremental(&rows, "explicit-recorded-precedence", false);
+    let (incremental, hybrid) = finalized_ingestion_pair(&rows);
+    let tools = tool_activity_ids(&incremental);
+    let expected = Some((tools[0].clone(), Evidence::Recorded));
+    assert_eq!(command_parent(&incremental), expected);
+    assert_eq!(command_parent(&hybrid), expected);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
+}
+
+#[test]
+fn hybrid_reused_call_ids_match_incremental_process_identity() {
+    let rows = reused_call_id_rows();
+    assert_deferred_matches_incremental(&rows, "reused-call-id", false);
+    let (incremental, hybrid) = finalized_ingestion_pair(&rows);
+    let tools = tool_activity_ids(&incremental);
+    assert_eq!(tools.len(), 2);
+    let expected = Some((tools[1].clone(), Evidence::Recorded));
+    assert_eq!(command_parent(&incremental), expected);
+    assert_eq!(command_parent(&hybrid), expected);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
+}
+
+#[test]
+fn hybrid_multiple_commands_match_same_process_tool() {
+    let rows = multiple_commands_same_tool_rows();
+    assert_deferred_matches_incremental(&rows, "multiple-commands-same-tool", false);
+    let (incremental, hybrid) = finalized_ingestion_pair(&rows);
+    let tool = tool_activity_id(&incremental);
+    let expected = Some((tool, Evidence::Recorded));
+    let incremental_parents = command_parents(&incremental);
+    let hybrid_parents = command_parents(&hybrid);
+    assert_eq!(incremental_parents.len(), 2);
+    assert_eq!(incremental_parents, vec![expected.clone(), expected.clone()]);
+    assert_eq!(hybrid_parents, incremental_parents);
+    assert_eq!(full_fingerprint(&incremental), full_fingerprint(&hybrid));
 }
 
 fn usage_window_rows() -> Vec<Value> {

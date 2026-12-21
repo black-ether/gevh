@@ -690,6 +690,12 @@ struct PreparedTool<'a> {
     first_output_line: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandReconciliation {
+    ProcessRecorded,
+    Full,
+}
+
 fn value_hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1019,9 +1025,18 @@ impl State {
     }
 
     fn reconcile_commands(&mut self, s: &mut Session) {
+        self.reconcile_commands_mode(s, CommandReconciliation::Full);
+    }
+
+    fn reconcile_recorded_process(&mut self, s: &mut Session) {
+        self.reconcile_commands_mode(s, CommandReconciliation::ProcessRecorded);
+    }
+
+    fn reconcile_commands_mode(&mut self, s: &mut Session, mode: CommandReconciliation) {
         if self.commands.is_empty() {
             return;
         }
+        let full = mode == CommandReconciliation::Full;
         let tool_indices: Vec<usize> = s
             .activities
             .iter()
@@ -1082,45 +1097,47 @@ impl State {
                 let pos = tools.len();
                 let turn = activity.turn.as_deref();
                 if !cached.wait {
-                    turn_index.entry(turn).or_default().push(pos);
                     for session in &cached.session_ids {
                         process_index.entry(session.as_str()).or_default().push(pos);
                     }
-                    for detail in &cached.output_details {
-                        for cell in &detail.running_cells {
-                            owners.entry(cell.clone()).or_insert(pos);
+                    if full {
+                        turn_index.entry(turn).or_default().push(pos);
+                        for detail in &cached.output_details {
+                            for cell in &detail.running_cells {
+                                owners.entry(cell.clone()).or_insert(pos);
+                            }
                         }
-                    }
-                    for text in &cached.output_strings {
-                        output_index
-                            .entry(text.hash)
-                            .or_default()
-                            .push((pos, text.text.as_str()));
-                    }
-                    for text in &cached.argument_input_strings {
-                        input_exact_index
-                            .entry(text.hash)
-                            .or_default()
-                            .push((pos, text.text.as_str()));
-                    }
-                    for literal in &cached.literals {
-                        let text = literal.text.as_str();
-                        literal_exact_index
-                            .entry(literal.hash)
-                            .or_default()
-                            .push((pos, text));
-                        if text.len() >= 16 {
-                            let bytes = text.as_bytes();
-                            let mut key = [0u8; 8];
-                            key.copy_from_slice(&bytes[..8]);
-                            script_long_literals.entry(key).or_default().push((text, pos));
-                            let prefix = ((bytes[0] as usize) << 8) | bytes[1] as usize;
-                            long_prefixes[prefix >> 6] |= 1u64 << (prefix & 63);
+                        for text in &cached.output_strings {
+                            output_index
+                                .entry(text.hash)
+                                .or_default()
+                                .push((pos, text.text.as_str()));
                         }
-                    }
-                    for &template_index in &cached.templates {
-                        let text = cached.literals[template_index].text.as_str();
-                        script_templates.push((text, pos));
+                        for text in &cached.argument_input_strings {
+                            input_exact_index
+                                .entry(text.hash)
+                                .or_default()
+                                .push((pos, text.text.as_str()));
+                        }
+                        for literal in &cached.literals {
+                            let text = literal.text.as_str();
+                            literal_exact_index
+                                .entry(literal.hash)
+                                .or_default()
+                                .push((pos, text));
+                            if text.len() >= 16 {
+                                let bytes = text.as_bytes();
+                                let mut key = [0u8; 8];
+                                key.copy_from_slice(&bytes[..8]);
+                                script_long_literals.entry(key).or_default().push((text, pos));
+                                let prefix = ((bytes[0] as usize) << 8) | bytes[1] as usize;
+                                long_prefixes[prefix >> 6] |= 1u64 << (prefix & 63);
+                            }
+                        }
+                        for &template_index in &cached.templates {
+                            let text = cached.literals[template_index].text.as_str();
+                            script_templates.push((text, pos));
+                        }
                     }
                 }
                 tools.push(PreparedTool {
@@ -1135,27 +1152,29 @@ impl State {
                     first_output_line: cached.first_output_line,
                 });
             }
-            let mut terminal: BTreeMap<usize, u64> = BTreeMap::new();
-            for pos in 0..tools.len() {
-                let wait_cell = tools[pos].wait_cell;
-                for detail in tools[pos].output_details {
-                    let running = !detail.running_cells.is_empty();
-                    let Some(ts) = detail.ts else {
-                        continue;
-                    };
-                    if let Some(cell) = wait_cell {
-                        if !running {
-                            if let Some(&owner) = owners.get(cell) {
-                                terminal_end(&mut terminal, owner, ts);
+            if full {
+                let mut terminal: BTreeMap<usize, u64> = BTreeMap::new();
+                for pos in 0..tools.len() {
+                    let wait_cell = tools[pos].wait_cell;
+                    for detail in tools[pos].output_details {
+                        let running = !detail.running_cells.is_empty();
+                        let Some(ts) = detail.ts else {
+                            continue;
+                        };
+                        if let Some(cell) = wait_cell {
+                            if !running {
+                                if let Some(&owner) = owners.get(cell) {
+                                    terminal_end(&mut terminal, owner, ts);
+                                }
                             }
+                        } else if !running {
+                            terminal_end(&mut terminal, pos, ts);
                         }
-                    } else if !running {
-                        terminal_end(&mut terminal, pos, ts);
                     }
                 }
-            }
-            for (pos, tool) in tools.iter_mut().enumerate() {
-                tool.terminal = terminal.get(&pos).copied();
+                for (pos, tool) in tools.iter_mut().enumerate() {
+                    tool.terminal = terminal.get(&pos).copied();
+                }
             }
             for &index in &self.commands {
                 let command = &s.activities[index];
@@ -1174,7 +1193,9 @@ impl State {
                     .as_ref()
                     .expect("prepared command cache");
                 let Some(start) = prepared_command.start else {
-                    updates.push((index, None));
+                    if full {
+                        updates.push((index, None));
+                    }
                     continue;
                 };
                 let historical = prepared_command
@@ -1182,7 +1203,9 @@ impl State {
                     .as_deref()
                     .is_some_and(|w| self.window.as_deref().is_some_and(|current| current != w));
                 if historical {
-                    updates.push((index, None));
+                    if full {
+                        updates.push((index, None));
+                    }
                     continue;
                 }
                 let compatible = |tool: &PreparedTool<'_>| -> bool {
@@ -1212,7 +1235,7 @@ impl State {
                         }
                     }
                 }
-                if chosen.is_none() {
+                if full && chosen.is_none() {
                     if let Some(output) = &prepared_command.output {
                         let mut matches = Vec::new();
                         if let Some(candidates) = output_index.get(&output.hash) {
@@ -1237,7 +1260,7 @@ impl State {
                     }
                 }
                 let script_present = prepared_command.script.is_some();
-                if chosen.is_none() {
+                if full && chosen.is_none() {
                     if let Some(script) = &prepared_command.script {
                         if !script.text.is_empty() {
                             let mut candidate_positions: Vec<usize> = Vec::new();
@@ -1311,7 +1334,7 @@ impl State {
                         }
                     }
                 }
-                if chosen.is_none() && !script_present {
+                if full && chosen.is_none() && !script_present {
                     let scope = command.turn.as_deref().or(self.turn.as_deref());
                     let command_line = prepared_command.line;
                     let mut matches = Vec::new();
@@ -1332,7 +1355,9 @@ impl State {
                         chosen = Some((tools[matches[0]].idx, Evidence::Inferred));
                     }
                 }
-                updates.push((index, chosen));
+                if full || chosen.is_some() {
+                    updates.push((index, chosen));
+                }
             }
         }
         for (index, chosen) in updates {
@@ -2133,8 +2158,11 @@ impl State {
         }
         let reconcile = self.reconcile_dirty;
         self.reconcile_dirty = false;
-        if reconcile && !self.commands.is_empty() && policy == IngestionPolicy::Incremental {
-            self.reconcile_commands(s);
+        if reconcile && !self.commands.is_empty() {
+            match policy {
+                IngestionPolicy::Incremental => self.reconcile_commands(s),
+                IngestionPolicy::CompleteRecording => self.reconcile_recorded_process(s),
+            }
         }
     }
     #[cfg(test)]
