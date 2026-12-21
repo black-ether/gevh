@@ -2,7 +2,7 @@
 
 - Agent: Pi (DeepSeek-V4.1-Flash-1214)
 - Started: 2026-12-21 22:32 +0800
-- Completed: 2026-12-21 23:02 +0800
+- Completed: 2026-12-21 23:02:40 +0800
 
 ## Current report
 
@@ -30,7 +30,7 @@ Outcome: done.
 ### 1. Implementation SHA
 
 - Accepted baseline: `b5b9a1d0f7a11c51684a3a3817bdce6e1dbe928f` (source implementation `8e48fdb80ee3d61820ca38b198b7aea5047c5f2c`).
-- Implementation commit: this task's implementation commit (reported in the final reply and closing task-record update).
+- Implementation commit: `814583dc730397c59250553e9b954879a08f6272` (closing task-record archive commit follows).
 - Local only; no push or merge.
 
 ### 2. Relationship predicates and dependency findings
