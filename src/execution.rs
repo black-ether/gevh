@@ -4,6 +4,7 @@ use crate::data::{Answer, Kind as Brick, Status};
 use crate::detail_settings::{DetailSettings, SectionKind, SectionState};
 use crate::session::{
     document,
+    flow::{self, FlowPlace},
     semantic::{self, Content, Generic, Role, SemanticActivity},
     Activity, Evidence, Link, Occurrence, Session,
 };
@@ -117,13 +118,6 @@ pub(crate) struct GroupedDetail {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FlowAppliedKey {
-    composition_serial: u64,
-    settings: DetailSettings,
-    expansion: BTreeMap<String, bool>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
 struct FlowRevealKey {
     open: bool,
     playing: bool,
@@ -131,43 +125,88 @@ struct FlowRevealKey {
     rate: u32,
 }
 
+/// Borrowed inputs shared by all bounded Flow document preparations in one
+/// draw. It never owns or clones the session snapshot.
+pub(crate) struct FlowContext<'a> {
+    pub(crate) session: &'a Session,
+    pub(crate) session_key: &'a str,
+    pub(crate) revision: u64,
+    pub(crate) settings: &'a DetailSettings,
+    pub(crate) expansion: &'a BTreeMap<String, bool>,
+    pub(crate) focused: Option<&'a str>,
+    pub(crate) palette: &'a Palette,
+    pub(crate) player: Option<&'a crate::session::playback::Playback>,
+    pub(crate) rate: u32,
+}
+
+impl FlowContext<'_> {
+    fn reveal_key(&self) -> Option<FlowRevealKey> {
+        self.player.map(|player| FlowRevealKey {
+            open: player.open().is_some(),
+            playing: player.playing(),
+            elapsed_ns: player.elapsed().as_nanos(),
+            rate: self.rate,
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
-struct FlowRenderKey {
-    applied_serial: u64,
-    focused_section: Option<String>,
+struct FlowDocKey {
+    resource: FlowPlace,
+    revision: u64,
+    settings: DetailSettings,
+    focused: Option<String>,
+    expansion: BTreeMap<String, bool>,
     reveal: Option<FlowRevealKey>,
 }
 
-pub(crate) struct FlowRendered {
-    pub(crate) lines: Vec<Line<'static>>,
-    pub(crate) sections: Vec<DetailSection>,
-    pub(crate) anchors: Vec<(String, usize)>,
-    pub(crate) pending: bool,
-    pub(crate) serial: u64,
+struct FlowDoc {
+    key: FlowDocKey,
+    lines: Vec<Line<'static>>,
+    sections: Vec<DetailSection>,
+    pending: bool,
+    layout_width: Option<u16>,
+    heights: Vec<usize>,
+    starts: Vec<usize>,
+    content_rows: usize,
 }
 
-pub(crate) struct FlowLayout {
+struct FlowBuiltDoc {
+    lines: Vec<Line<'static>>,
+    sections: Vec<DetailSection>,
+    pending: bool,
+}
+
+pub(crate) struct FlowSectionHit {
+    pub(crate) key: String,
+    pub(crate) row: usize,
+    pub(crate) height: usize,
+}
+
+/// Visible draw window assembled from the current and neighboring per-resource
+/// documents. It holds only the lines needed to paint the viewport.
+pub(crate) struct FlowWindow {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) scroll_rows: usize,
+    pub(crate) sections: Vec<FlowSectionHit>,
+}
+
+pub(crate) struct FlowPrepared {
     pub(crate) serial: u64,
-    pub(crate) width: u16,
-    pub(crate) heights: Vec<usize>,
-    pub(crate) starts: Vec<usize>,
-    pub(crate) content_rows: usize,
-    pub(crate) anchors: Vec<(String, usize)>,
+    pub(crate) active_round: Option<String>,
+    pub(crate) pending: bool,
+    pub(crate) underfilled: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct FlowCache {
-    composition_key: Option<(String, u64)>,
-    composition: Option<crate::session::flow::FlowComposition>,
-    composition_serial: u64,
-    applied_key: Option<FlowAppliedKey>,
-    applied: Option<document::Document>,
-    applied_serial: u64,
-    render_key: Option<FlowRenderKey>,
-    rendered: Option<FlowRendered>,
-    layouts: Vec<FlowLayout>,
-    last_layout_width: u16,
+    session_key: Option<String>,
+    docs: Vec<FlowDoc>,
+    window: Option<FlowWindow>,
+    sections: Vec<(String, bool)>,
     next_serial: u64,
+    change_serial: u64,
+    last_prepare_round_docs: usize,
 }
 
 fn flow_metadata_section_key(anchor: &str) -> String {
@@ -258,116 +297,94 @@ pub(crate) fn session_metadata(session: &Session) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn layout_flow_doc(doc: &mut FlowDoc, width: u16) -> bool {
+    if doc.layout_width == Some(width) {
+        return false;
+    }
+    let heights: Vec<usize> = if width == 0 {
+        vec![0; doc.lines.len()]
+    } else {
+        doc.lines
+            .iter()
+            .map(|line| {
+                Paragraph::new(line.clone())
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .line_count(width)
+            })
+            .collect()
+    };
+    let mut starts = Vec::with_capacity(heights.len());
+    let mut total = 0usize;
+    for height in &heights {
+        starts.push(total);
+        total += *height;
+    }
+    doc.heights = heights;
+    doc.starts = starts;
+    doc.content_rows = total;
+    doc.layout_width = Some(width);
+    true
+}
+
 impl FlowCache {
+    pub(crate) fn clear(&mut self) {
+        self.session_key = None;
+        self.docs.clear();
+        self.window = None;
+        self.sections.clear();
+        self.last_prepare_round_docs = 0;
+    }
+
+    pub(crate) fn begin_prepare(&mut self) {
+        self.last_prepare_round_docs = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_prepare_round_docs(&self) -> usize {
+        self.last_prepare_round_docs
+    }
+
     pub(crate) fn sections(&self) -> Vec<(String, bool)> {
-        self.rendered
-            .as_ref()
-            .map(|rendered| {
-                rendered
-                    .sections
-                    .iter()
-                    .map(|section| (section.key.clone(), section.collapsed))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.sections.clone()
     }
 
-    pub(crate) fn session_anchor(&self) -> Option<String> {
-        self.composition
-            .as_ref()
-            .map(|composition| composition.session_anchor.clone())
+    pub(crate) fn window(&self) -> Option<&FlowWindow> {
+        self.window.as_ref()
     }
 
-    pub(crate) fn round_anchors(&self) -> Vec<(String, String)> {
-        self.composition
-            .as_ref()
-            .map(|composition| {
-                composition
-                    .rounds
-                    .iter()
-                    .map(|round| (round.anchor.clone(), round.round_id.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn advance_serial(&mut self) -> u64 {
+        self.next_serial += 1;
+        self.change_serial = self.next_serial;
+        self.change_serial
     }
 
-    pub(crate) fn rendered_data(&self) -> Option<&FlowRendered> {
-        self.rendered.as_ref()
-    }
-
-    pub(crate) fn layout_data(&self) -> Option<&FlowLayout> {
-        let rendered = self.rendered.as_ref()?;
-        self.layouts
-            .iter()
-            .find(|layout| {
-                layout.serial == rendered.serial && layout.width == self.last_layout_width
-            })
-            .or_else(|| self.layouts.last())
-    }
-
-    pub(crate) fn focused_section_span(&self, key: &str) -> Option<(usize, usize)> {
-        let rendered = self.rendered.as_ref()?;
-        let layout = self
-            .layouts
-            .iter()
-            .find(|layout| {
-                layout.serial == rendered.serial && layout.width == self.last_layout_width
-            })
-            .or_else(|| self.layouts.last())?;
-        let section = rendered
-            .sections
-            .iter()
-            .find(|section| section.key == key)?;
-        let start = *layout.starts.get(section.line)?;
-        let height = *layout.heights.get(section.line)?;
-        if height == 0 {
-            return None;
-        }
-        let follow_lines = if section.collapsed { 1 } else { 2 };
-        let follow: usize = layout
-            .heights
-            .iter()
-            .skip(section.line + 1)
-            .take(follow_lines)
-            .sum();
-        Some((start, height + follow))
-    }
-
-    fn build_applied(
-        composition: &crate::session::flow::FlowComposition,
-        session: &Session,
-        settings: &DetailSettings,
-        expansion: &BTreeMap<String, bool>,
-    ) -> document::Document {
-        let metadata_visible = settings.state(SectionKind::Metadata) != SectionState::Hide;
-        let mut applied = document::Document {
-            blocks: Vec::new(),
-            anchors: Vec::new(),
+    fn build_doc(input: &FlowContext<'_>, place: &FlowPlace) -> Option<FlowBuiltDoc> {
+        let anchor = place.anchor(input.session_key);
+        let mut document = match place {
+            FlowPlace::Session => {
+                let mut document = document::session_overview(input.session);
+                document.namespace_section_keys(&anchor);
+                document
+            }
+            FlowPlace::Round(id) => {
+                let round = input.session.access().round(id)?;
+                let mut document = document::round(input.session, &round);
+                document.namespace_section_keys(&anchor);
+                document
+            }
         };
-        applied.set_anchor(composition.session_anchor.clone());
-        applied.append_document(composition.session_document.clone());
-        if metadata_visible {
-            let key = flow_metadata_section_key(&composition.session_anchor);
-            let expanded = flow_metadata_expanded(settings, expansion, &key);
+        if input.settings.state(SectionKind::Metadata) != SectionState::Hide {
+            let key = flow_metadata_section_key(&anchor);
+            let expanded = flow_metadata_expanded(input.settings, input.expansion, &key);
             let lines = if expanded {
-                session_metadata_lines(session)
-            } else {
-                Vec::new()
-            };
-            applied.push_metadata_section("Metadata", key, !expanded, &lines);
-        }
-        for round in &composition.rounds {
-            applied.set_anchor(round.anchor.clone());
-            applied.append_document(round.document.clone());
-            if metadata_visible {
-                let key = flow_metadata_section_key(&round.anchor);
-                let expanded = flow_metadata_expanded(settings, expansion, &key);
-                let lines = if expanded {
-                    session
+                match place {
+                    FlowPlace::Session => session_metadata_lines(input.session),
+                    FlowPlace::Round(id) => input
+                        .session
                         .access()
-                        .round(&round.round_id)
+                        .round(id)
                         .map(|round| {
-                            let mut lines: Vec<String> = round_metadata(session, round)
+                            let mut lines: Vec<String> = round_metadata(input.session, round)
                                 .into_iter()
                                 .map(|line| line.to_string())
                                 .collect();
@@ -376,165 +393,377 @@ impl FlowCache {
                             }
                             lines
                         })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                applied.push_metadata_section("Metadata", key, !expanded, &lines);
+                        .unwrap_or_default(),
+                }
+            } else {
+                Vec::new()
+            };
+            document.push_metadata_section("Metadata", key, !expanded, &lines);
+        }
+        document.apply_detail_settings(input.settings, input.expansion);
+        let mut body = Body {
+            lines: Vec::new(),
+            palette: input.palette,
+            reveal: input.player.map(|player| Reveal {
+                player,
+                rate: input.rate,
+                pending: false,
+                activity: None,
+                session: Some(input.session),
+            }),
+            focused_section: input.focused.map(str::to_owned),
+            sections: Vec::new(),
+        };
+        body.document(&document);
+        let pending = body.reveal.as_ref().is_some_and(|reveal| reveal.pending);
+        Some(FlowBuiltDoc {
+            lines: body.lines,
+            sections: body.sections,
+            pending,
+        })
+    }
+
+    fn ensure_doc(
+        &mut self,
+        input: &FlowContext<'_>,
+        place: &FlowPlace,
+        width: u16,
+    ) -> Option<usize> {
+        if let FlowPlace::Round(id) = place {
+            if input.session.access().round(id).is_none() {
+                return None;
             }
         }
-        applied.apply_detail_settings(settings, expansion);
-        applied
-    }
-
-    pub(crate) fn rendered(
-        &mut self,
-        session: &Session,
-        session_key: &str,
-        revision: u64,
-        settings: &DetailSettings,
-        expansion: &BTreeMap<String, bool>,
-        focused: Option<&str>,
-        palette: &Palette,
-        player: Option<&crate::session::playback::Playback>,
-        rate: u32,
-    ) -> &FlowRendered {
-        let composition_key = (session_key.to_owned(), revision);
-        if self.composition_key.as_ref() != Some(&composition_key) {
-            self.next_serial += 1;
-            self.composition_serial = self.next_serial;
-            self.composition = Some(crate::session::flow::FlowComposition::build(
-                session,
-                session_key,
-            ));
-            self.composition_key = Some(composition_key);
-            self.applied_key = None;
-            self.applied = None;
-            self.render_key = None;
-            self.rendered = None;
-            self.layouts.clear();
+        if self.session_key.as_deref() != Some(input.session_key) {
+            self.clear();
+            self.session_key = Some(input.session_key.to_owned());
         }
-        let applied_key = FlowAppliedKey {
-            composition_serial: self.composition_serial,
-            settings: settings.clone(),
-            expansion: expansion.clone(),
+        let anchor = place.anchor(input.session_key);
+        let prefix = format!("{anchor}\x1e");
+        let local_expansion = input
+            .expansion
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, expanded)| (key.clone(), *expanded))
+            .collect::<BTreeMap<_, _>>();
+        let focused = input
+            .focused
+            .filter(|key| key.starts_with(&prefix))
+            .map(str::to_owned);
+        let key = FlowDocKey {
+            resource: place.clone(),
+            revision: input.revision,
+            settings: input.settings.clone(),
+            focused,
+            expansion: local_expansion,
+            reveal: input.reveal_key(),
         };
-        if self.applied_key.as_ref() != Some(&applied_key) {
-            self.next_serial += 1;
-            self.applied_serial = self.next_serial;
-            self.applied = Some(Self::build_applied(
-                self.composition
-                    .as_ref()
-                    .expect("flow composition prepared"),
-                session,
-                settings,
-                expansion,
-            ));
-            self.applied_key = Some(applied_key);
-            self.render_key = None;
-            self.rendered = None;
-            self.layouts.clear();
-        }
-        let reveal_key = player.map(|player| FlowRevealKey {
-            open: player.open().is_some(),
-            playing: player.playing(),
-            elapsed_ns: player.elapsed().as_nanos(),
-            rate,
-        });
-        let render_key = FlowRenderKey {
-            applied_serial: self.applied_serial,
-            focused_section: focused.map(str::to_owned),
-            reveal: reveal_key,
-        };
-        if self.render_key.as_ref() != Some(&render_key) {
-            let mut body = Body {
-                lines: vec![],
-                palette,
-                reveal: player.map(|player| Reveal {
-                    player,
-                    rate,
-                    pending: false,
-                    activity: None,
-                    session: Some(session),
-                }),
-                focused_section: focused.map(str::to_owned),
-                sections: Vec::new(),
+        let existing = self
+            .docs
+            .iter()
+            .position(|document| document.key.resource == *place);
+        if let Some(index) = existing {
+            if self.docs[index].key == key {
+                if layout_flow_doc(&mut self.docs[index], width) {
+                    self.advance_serial();
+                }
+                return Some(index);
+            }
+            let built = Self::build_doc(input, place)?;
+            if matches!(place, FlowPlace::Round(_)) {
+                self.last_prepare_round_docs += 1;
+            }
+            let mut document = FlowDoc {
+                key,
+                lines: built.lines,
+                sections: built.sections,
+                pending: built.pending,
+                layout_width: None,
+                heights: Vec::new(),
+                starts: Vec::new(),
+                content_rows: 0,
             };
-            let anchors = body.document(self.applied.as_ref().expect("flow document prepared"));
-            let pending = body.reveal.as_ref().is_some_and(|reveal| reveal.pending);
-            self.next_serial += 1;
-            let serial = self.next_serial;
-            self.rendered = Some(FlowRendered {
-                lines: body.lines,
-                sections: body.sections,
-                anchors,
-                pending,
-                serial,
-            });
-            self.render_key = Some(render_key);
-            self.layouts.clear();
+            layout_flow_doc(&mut document, width);
+            self.docs[index] = document;
+            self.advance_serial();
+            return Some(index);
         }
-        self.rendered.as_ref().expect("flow render prepared")
+        let built = Self::build_doc(input, place)?;
+        if matches!(place, FlowPlace::Round(_)) {
+            self.last_prepare_round_docs += 1;
+        }
+        let mut document = FlowDoc {
+            key,
+            lines: built.lines,
+            sections: built.sections,
+            pending: built.pending,
+            layout_width: None,
+            heights: Vec::new(),
+            starts: Vec::new(),
+            content_rows: 0,
+        };
+        layout_flow_doc(&mut document, width);
+        self.docs.push(document);
+        self.advance_serial();
+        Some(self.docs.len() - 1)
     }
 
-    pub(crate) fn layout(&mut self, width: u16) -> &FlowLayout {
-        let rendered = self.rendered.as_ref().expect("flow render prepared");
-        let serial = rendered.serial;
-        if let Some(index) = self
-            .layouts
-            .iter()
-            .position(|layout| layout.serial == serial && layout.width == width)
-        {
-            self.last_layout_width = width;
-            return &self.layouts[index];
+    pub(crate) fn place_content_rows(
+        &mut self,
+        input: &FlowContext<'_>,
+        place: &FlowPlace,
+        width: u16,
+    ) -> Option<usize> {
+        let index = self.ensure_doc(input, place, width)?;
+        Some(self.docs[index].content_rows)
+    }
+
+    /// Top row whose viewport ends at the last document's final row. Walks
+    /// backwards only as far as needed to fill the visible height.
+    pub(crate) fn bottom_position(
+        &mut self,
+        input: &FlowContext<'_>,
+        width: u16,
+        height: u16,
+    ) -> (FlowPlace, usize) {
+        let mut place = flow::last_place(input.session);
+        let mut remaining = usize::from(height).max(1);
+        loop {
+            let rows = self.place_content_rows(input, &place, width).unwrap_or(0);
+            if rows >= remaining {
+                return (place, rows - remaining);
+            }
+            remaining = remaining.saturating_sub(rows);
+            match flow::previous_place(input.session, &place) {
+                Some(previous) => place = previous,
+                None => return (FlowPlace::Session, 0),
+            }
         }
-        let heights: Vec<usize> = if width == 0 {
-            rendered.lines.iter().map(|_| 0).collect()
-        } else {
-            rendered
-                .lines
-                .iter()
-                .map(|line| {
-                    Paragraph::new(line.clone())
-                        .wrap(ratatui::widgets::Wrap { trim: false })
-                        .line_count(width)
-                })
-                .collect()
-        };
-        let mut starts = Vec::with_capacity(heights.len());
-        let mut total = 0usize;
-        for height in &heights {
-            starts.push(total);
-            total += *height;
-        }
-        let content_rows = if width == 0 {
-            0
-        } else {
-            Paragraph::new(rendered.lines.clone())
-                .wrap(ratatui::widgets::Wrap { trim: false })
-                .line_count(width)
-        };
-        let anchors = rendered
-            .anchors
+    }
+
+    pub(crate) fn section_target(
+        &mut self,
+        input: &FlowContext<'_>,
+        key: &str,
+        width: u16,
+        height: u16,
+        current_place: &FlowPlace,
+        current_offset: usize,
+    ) -> Option<(FlowPlace, usize)> {
+        let index = self
+            .docs
             .iter()
-            .map(|(key, line)| {
-                let row = starts.get(*line).copied().unwrap_or(content_rows);
-                (key.clone(), row)
-            })
-            .collect();
-        let rendered_serial = rendered.serial;
-        self.layouts
-            .retain(|layout| layout.serial == rendered_serial);
-        self.layouts.push(FlowLayout {
-            serial: rendered_serial,
-            width,
-            heights,
-            starts,
-            content_rows,
-            anchors,
+            .position(|document| document.sections.iter().any(|section| section.key == key))?;
+        let resource = self.docs[index].key.resource.clone();
+        let index = if self.docs[index].layout_width == Some(width) {
+            index
+        } else {
+            self.ensure_doc(input, &resource, width)?
+        };
+        let document = self.docs.get(index)?;
+        let section = document
+            .sections
+            .iter()
+            .find(|section| section.key == key)?;
+        let start = *document.starts.get(section.line)?;
+        let height_rows = *document.heights.get(section.line)?;
+        if height_rows == 0 {
+            return None;
+        }
+        let follow_lines = if section.collapsed { 1 } else { 2 };
+        let follow: usize = document
+            .heights
+            .iter()
+            .skip(section.line + 1)
+            .take(follow_lines)
+            .sum();
+        let span = height_rows + follow;
+        let place = document.key.resource.clone();
+        let offset = if &place == current_place {
+            let current = current_offset;
+            let viewport = usize::from(height);
+            if start < current {
+                start
+            } else if start.saturating_add(span) > current.saturating_add(viewport) {
+                start.saturating_add(span).saturating_sub(viewport)
+            } else {
+                current
+            }
+        } else {
+            start
+        };
+        Some((place, offset))
+    }
+
+    pub(crate) fn prepare_window(
+        &mut self,
+        input: &FlowContext<'_>,
+        width: u16,
+        height: u16,
+        start_place: &FlowPlace,
+        start_offset: usize,
+    ) -> FlowPrepared {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut section_hits: Vec<FlowSectionHit> = Vec::new();
+        let mut all_sections: Vec<(String, bool)> = Vec::new();
+        let mut included: Vec<FlowPlace> = Vec::new();
+        let mut pending = false;
+        let mut place = start_place.clone();
+        let mut offset = start_offset;
+        let mut first = true;
+        let mut rows_from_top = 0usize;
+        let mut scroll_rows = 0usize;
+        let mut effective_place = start_place.clone();
+        let mut effective_offset = start_offset;
+        let mut active_round = None;
+        let viewport = usize::from(height);
+
+        loop {
+            let Some(index) = self.ensure_doc(input, &place, width) else {
+                break;
+            };
+            let doc_rows = self.docs[index].content_rows;
+            if first {
+                if doc_rows == 0 || offset >= doc_rows {
+                    if let Some(next) = flow::next_place(input.session, &place) {
+                        place = next;
+                        offset = 0;
+                        continue;
+                    }
+                    if doc_rows == 0 {
+                        effective_place = place.clone();
+                        effective_offset = 0;
+                        active_round = place.round_id().map(str::to_owned);
+                        included.push(place.clone());
+                        break;
+                    }
+                    offset = doc_rows.saturating_sub(1);
+                }
+                effective_place = place.clone();
+                effective_offset = offset;
+                active_round = place.round_id().map(str::to_owned);
+                let limit = offset.saturating_add(viewport);
+                let base = -(offset as isize);
+                {
+                    let document = &self.docs[index];
+                    included.push(place.clone());
+                    for section in &document.sections {
+                        all_sections.push((section.key.clone(), section.collapsed));
+                        let Some(&start) = document.starts.get(section.line) else {
+                            continue;
+                        };
+                        let Some(&line_height) = document.heights.get(section.line) else {
+                            continue;
+                        };
+                        if line_height == 0 {
+                            continue;
+                        }
+                        let screen = base + start as isize;
+                        let top = screen.max(0) as usize;
+                        let bottom = (screen + line_height as isize).min(height as isize);
+                        if bottom > top as isize {
+                            section_hits.push(FlowSectionHit {
+                                key: section.key.clone(),
+                                row: top,
+                                height: (bottom - top as isize) as usize,
+                            });
+                        }
+                    }
+                    let mut line_index = document.starts.partition_point(|&start| start <= offset);
+                    line_index = line_index.saturating_sub(1);
+                    line_index = line_index.min(document.lines.len().saturating_sub(1));
+                    if !document.lines.is_empty() {
+                        let first_start = document.starts[line_index];
+                        scroll_rows = offset.saturating_sub(first_start);
+                        let mut line = line_index;
+                        while line < document.lines.len() && document.starts[line] < limit {
+                            lines.push(document.lines[line].clone());
+                            line += 1;
+                        }
+                    } else {
+                        scroll_rows = 0;
+                    }
+                    pending |= document.pending;
+                }
+                rows_from_top = doc_rows.saturating_sub(offset);
+            } else {
+                if doc_rows == 0 {
+                    if let Some(next) = flow::next_place(input.session, &place) {
+                        place = next;
+                        offset = 0;
+                        continue;
+                    }
+                    break;
+                }
+                {
+                    let document = &self.docs[index];
+                    included.push(place.clone());
+                    let base = rows_from_top as isize;
+                    for section in &document.sections {
+                        all_sections.push((section.key.clone(), section.collapsed));
+                        let Some(&start) = document.starts.get(section.line) else {
+                            continue;
+                        };
+                        let Some(&line_height) = document.heights.get(section.line) else {
+                            continue;
+                        };
+                        if line_height == 0 {
+                            continue;
+                        }
+                        let screen = base + start as isize;
+                        let top = screen.max(0) as usize;
+                        let bottom = (screen + line_height as isize).min(height as isize);
+                        if bottom > top as isize {
+                            section_hits.push(FlowSectionHit {
+                                key: section.key.clone(),
+                                row: top,
+                                height: (bottom - top as isize) as usize,
+                            });
+                        }
+                    }
+                    if rows_from_top < viewport {
+                        let mut line = 0usize;
+                        while line < document.lines.len()
+                            && rows_from_top + document.starts[line] < viewport
+                        {
+                            lines.push(document.lines[line].clone());
+                            line += 1;
+                        }
+                    }
+                    pending |= document.pending;
+                }
+                rows_from_top = rows_from_top.saturating_add(doc_rows);
+            }
+
+            if rows_from_top >= viewport {
+                break;
+            }
+            first = false;
+            match flow::next_place(input.session, &place) {
+                Some(next) => {
+                    place = next;
+                    offset = 0;
+                }
+                None => break,
+            }
+        }
+
+        let has_above = effective_place != FlowPlace::Session || effective_offset > 0;
+        let underfilled = rows_from_top < viewport && has_above;
+        self.docs
+            .retain(|document| included.contains(&document.key.resource));
+        self.sections = all_sections;
+        self.window = Some(FlowWindow {
+            lines,
+            scroll_rows,
+            sections: section_hits,
         });
-        self.last_layout_width = width;
-        self.layouts.last().expect("layout built")
+        FlowPrepared {
+            serial: self.change_serial,
+            active_round,
+            pending,
+            underfilled,
+        }
     }
 }
 
@@ -671,42 +900,11 @@ impl Body<'_> {
         }
     }
 
-    fn record_anchors(
-        anchors: &[document::DocumentAnchor],
-        anchor_index: &mut usize,
-        anchor_lines: &mut Vec<(String, usize)>,
-        block: usize,
-        line: usize,
-    ) {
-        while *anchor_index < anchors.len() && anchors[*anchor_index].block <= block {
-            if anchors[*anchor_index].block == block {
-                anchor_lines.push((anchors[*anchor_index].key.clone(), line));
-            }
-            *anchor_index += 1;
-        }
-    }
-
-    fn document(&mut self, document: &document::Document) -> Vec<(String, usize)> {
-        let mut anchors = document.anchors.clone();
-        anchors.sort_by_key(|anchor| anchor.block);
-        let anchor_starts: std::collections::BTreeSet<usize> =
-            anchors.iter().map(|anchor| anchor.block).collect();
-        let mut anchor_index = 0usize;
-        let mut anchor_lines = Vec::new();
+    fn document(&mut self, document: &document::Document) {
         let mut index = 0usize;
         let mut collapsed = false;
         let mut last_reveal: Option<(usize, Unit, bool)> = None;
         while index < document.blocks.len() {
-            Self::record_anchors(
-                &anchors,
-                &mut anchor_index,
-                &mut anchor_lines,
-                index,
-                self.lines.len(),
-            );
-            if collapsed && anchor_starts.contains(&index) {
-                collapsed = false;
-            }
             if let document::BlockKind::Section(title) = &document.blocks[index].kind {
                 let title = title.clone();
                 let key = document.blocks[index].section_key.clone();
@@ -759,13 +957,6 @@ impl Body<'_> {
                 && !matches!(document.blocks[index].kind, document::BlockKind::Section(_))
                 && document.blocks[index].reveal == Some(spec)
             {
-                Self::record_anchors(
-                    &anchors,
-                    &mut anchor_index,
-                    &mut anchor_lines,
-                    index,
-                    self.lines.len(),
-                );
                 self.block(&document.blocks[index].kind);
                 index += 1;
             }
@@ -777,11 +968,6 @@ impl Body<'_> {
             let complete = self.animate(start, spec.record, unit);
             last_reveal = Some((spec.record, unit, complete));
         }
-        while anchor_index < anchors.len() {
-            anchor_lines.push((anchors[anchor_index].key.clone(), self.lines.len()));
-            anchor_index += 1;
-        }
-        anchor_lines
     }
 }
 

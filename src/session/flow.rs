@@ -1,11 +1,10 @@
-//! Structured composition for continuous Detail Flow mode.
+//! Bounded Flow navigation identity over existing per-resource Detail documents.
 //!
-//! The composition reuses the accepted semantic projection and existing Round
-//! document builders. It owns only the ordering, stable session-qualified
-//! anchors and section-key namespacing; rendering, disclosure and settings
-//! remain in the shared document renderer.
+//! Flow composes presentation only at draw time from the visible per-round
+//! documents. It owns stable session-qualified anchors, resource ordering and
+//! section-key namespacing; parsing, semantic projection, document builders and
+//! disclosure settings remain in their existing owners.
 
-use super::document::{self, Document};
 use super::Session;
 
 /// Stable document anchor of the neutral session-level beginning document.
@@ -18,38 +17,106 @@ pub(crate) fn round_anchor(session_key: &str, round_id: &str) -> String {
     format!("flow:{session_key}:round:{round_id}")
 }
 
-pub(crate) struct FlowRoundDocument {
-    pub(crate) anchor: String,
-    pub(crate) round_id: String,
-    pub(crate) document: Document,
+/// Stable resource identity for a Flow viewport position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FlowPlace {
+    Session,
+    Round(String),
 }
 
-pub(crate) struct FlowComposition {
-    pub(crate) session_anchor: String,
-    pub(crate) session_document: Document,
-    pub(crate) rounds: Vec<FlowRoundDocument>,
+impl Default for FlowPlace {
+    fn default() -> Self {
+        Self::Session
+    }
 }
 
-impl FlowComposition {
-    pub(crate) fn build(session: &Session, session_key: &str) -> Self {
-        let session_anchor = session_anchor(session_key);
-        let mut session_document = document::session_overview(session);
-        session_document.namespace_section_keys(&session_anchor);
-        let mut rounds = Vec::new();
-        for round in session.access().rounds() {
-            let anchor = round_anchor(session_key, round.id());
-            let mut document = document::round(session, &round);
-            document.namespace_section_keys(&anchor);
-            rounds.push(FlowRoundDocument {
-                anchor,
-                round_id: round.id().to_owned(),
-                document,
-            });
+impl FlowPlace {
+    pub(crate) fn anchor(&self, session_key: &str) -> String {
+        match self {
+            Self::Session => session_anchor(session_key),
+            Self::Round(id) => round_anchor(session_key, id),
         }
-        Self {
-            session_anchor,
-            session_document,
-            rounds,
+    }
+
+    pub(crate) fn round_id(&self) -> Option<&str> {
+        match self {
+            Self::Session => None,
+            Self::Round(id) => Some(id),
         }
+    }
+}
+
+fn round_count(session: &Session) -> usize {
+    session.semantic_projection().rounds.len()
+}
+
+fn round_activity_index(session: &Session, round_index: usize) -> Option<usize> {
+    session
+        .semantic_projection()
+        .rounds
+        .get(round_index)
+        .map(|round| round.activity_index)
+}
+
+fn round_id_at(session: &Session, round_index: usize) -> Option<&str> {
+    let activity_index = round_activity_index(session, round_index)?;
+    session
+        .activities
+        .get(activity_index)
+        .map(|activity| activity.id.as_str())
+}
+
+fn round_index_of(session: &Session, round_id: &str) -> Option<usize> {
+    let projection = session.semantic_projection();
+    let activity_index = projection.activity_index(round_id)?;
+    projection
+        .round_by_activity
+        .get(activity_index)
+        .copied()
+        .flatten()
+        .filter(|&index| index < projection.rounds.len())
+}
+
+/// A Flow place by zero-based position: 0 is the session overview, 1..N are
+/// rounds in authoritative order. Does not construct any document.
+pub(crate) fn place_at(session: &Session, index: usize) -> Option<FlowPlace> {
+    if index == 0 {
+        Some(FlowPlace::Session)
+    } else {
+        round_id_at(session, index - 1).map(|id| FlowPlace::Round(id.to_owned()))
+    }
+}
+
+/// Validate a place against the current snapshot and return its position.
+pub(crate) fn place_index(session: &Session, place: &FlowPlace) -> Option<usize> {
+    match place {
+        FlowPlace::Session => Some(0),
+        FlowPlace::Round(id) => round_index_of(session, id).map(|index| index + 1),
+    }
+}
+
+pub(crate) fn next_place(session: &Session, place: &FlowPlace) -> Option<FlowPlace> {
+    let index = place_index(session, place)?;
+    let next = index + 1;
+    if next > round_count(session) {
+        None
+    } else {
+        place_at(session, next)
+    }
+}
+
+pub(crate) fn previous_place(session: &Session, place: &FlowPlace) -> Option<FlowPlace> {
+    let index = place_index(session, place)?;
+    index
+        .checked_sub(1)
+        .and_then(|previous| place_at(session, previous))
+}
+
+pub(crate) fn last_place(session: &Session) -> FlowPlace {
+    let count = round_count(session);
+    if count == 0 {
+        FlowPlace::Session
+    } else {
+        place_at(session, count).unwrap_or_default()
     }
 }

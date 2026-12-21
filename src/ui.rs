@@ -3743,9 +3743,9 @@ fn draw_flow_detail(
     f: &mut Frame,
     app: &mut App,
     pane: crate::bsp::PaneId,
-    mut out: Rect,
+    out: Rect,
     bg: Color,
-    palette: &Palette,
+    _palette: &Palette,
     hits: &mut HitRects,
 ) {
     let Some(tab) = app.detail_tab_id(pane) else {
@@ -3754,63 +3754,27 @@ fn draw_flow_detail(
     let Some(detail) = app.win.details.get_mut(&tab) else {
         return;
     };
-    let crate::app::DetailView { viewport, flow, .. } = detail;
-    let Some(rendered) = flow.cache.rendered_data() else {
+    let crate::app::DetailView { flow, .. } = detail;
+    let Some(window) = flow.cache.window() else {
         return;
     };
-    let Some(layout) = flow.cache.layout_data() else {
+    if out.width == 0 || out.height == 0 {
         return;
-    };
-    let show_bar = layout.width < out.width && out.width > 1;
-    if show_bar {
-        out.width -= 1;
     }
-    let max_scroll = layout
-        .content_rows
-        .saturating_sub(usize::from(out.height))
-        .min(usize::from(u16::MAX));
-    let scroll = viewport.fit(out.height, max_scroll);
-    let max_scroll = max_scroll as u16;
-    if !rendered.sections.is_empty() && out.width > 0 && out.height > 0 {
-        let scroll_row = usize::from(scroll);
-        let visible_end = scroll_row + usize::from(out.height);
-        for section in &rendered.sections {
-            let Some(&start) = layout.starts.get(section.line) else {
-                continue;
-            };
-            let Some(&height) = layout.heights.get(section.line) else {
-                continue;
-            };
-            if height == 0 {
-                continue;
-            }
-            let end = start + height;
-            let visible_start = start.max(scroll_row);
-            let visible_end = end.min(visible_end);
-            if visible_start < visible_end {
-                let y = out.y + (visible_start - scroll_row) as u16;
-                let height = (visible_end - visible_start) as u16;
-                hits.detail_section_buttons.push((
-                    pane,
-                    Rect::new(out.x, y, out.width, height),
-                    section.key.clone(),
-                ));
-            }
+    for section in &window.sections {
+        if section.row < usize::from(out.height) && section.height > 0 {
+            let height = section.height.min(usize::from(out.height) - section.row) as u16;
+            hits.detail_section_buttons.push((
+                pane,
+                Rect::new(out.x, out.y + section.row as u16, out.width, height.max(1)),
+                section.key.clone(),
+            ));
         }
     }
-    if show_bar && max_scroll > 0 {
-        let track = Rect::new(out.right(), out.y, 1, out.height);
-        let thumb = draw_scrollbar(f, track, max_scroll, scroll, *palette, bg);
-        hits.detail_scrollbars.push(Scrollbar {
-            pane,
-            track,
-            thumb,
-            max_scroll,
-        });
-    }
-    let paragraph = Paragraph::new(rendered.lines.as_slice())
+    let paragraph = Paragraph::new(window.lines.as_slice())
         .wrap(Wrap { trim: false })
         .style(Style::new().bg(bg));
+    let scroll = window.scroll_rows.min(usize::from(u16::MAX)) as u16;
     f.render_widget(paragraph.scroll((scroll, 0)), out);
 }
 

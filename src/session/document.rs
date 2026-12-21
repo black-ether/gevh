@@ -217,31 +217,14 @@ pub(crate) struct Block {
     progress_record: Option<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DocumentAnchor {
-    pub key: String,
-    pub block: usize,
-}
-
 #[derive(Clone)]
 pub(crate) struct Document {
     pub blocks: Vec<Block>,
-    pub anchors: Vec<DocumentAnchor>,
 }
 
 impl Document {
     fn new() -> Self {
-        Self {
-            blocks: Vec::new(),
-            anchors: Vec::new(),
-        }
-    }
-
-    pub(crate) fn set_anchor(&mut self, key: impl Into<String>) {
-        self.anchors.push(DocumentAnchor {
-            key: key.into(),
-            block: self.blocks.len(),
-        });
+        Self { blocks: Vec::new() }
     }
 
     pub(crate) fn push_metadata_section(
@@ -425,18 +408,7 @@ impl Document {
         }
     }
 
-    pub(crate) fn append_document(&mut self, document: Document) {
-        self.append(document);
-    }
-
     fn append(&mut self, document: Document) {
-        let offset = self.blocks.len();
-        for anchor in document.anchors {
-            self.anchors.push(DocumentAnchor {
-                key: anchor.key,
-                block: offset + anchor.block,
-            });
-        }
         for block in document.blocks {
             self.blocks.push(Block {
                 kind: block.kind,
@@ -460,13 +432,6 @@ impl Document {
     }
 
     fn append_flat(&mut self, document: Document) {
-        let offset = self.blocks.len();
-        for anchor in document.anchors {
-            self.anchors.push(DocumentAnchor {
-                key: anchor.key,
-                block: offset + anchor.block,
-            });
-        }
         for block in document.blocks {
             match block.kind {
                 BlockKind::Section(title) => {
@@ -522,10 +487,8 @@ impl Document {
         expansion: &BTreeMap<String, bool>,
     ) {
         let old = std::mem::take(&mut self.blocks);
-        let anchors = std::mem::take(&mut self.anchors);
-        let anchor_starts: BTreeSet<usize> = anchors.iter().map(|anchor| anchor.block).collect();
         let mut filtered = Vec::with_capacity(old.len());
-        for (old_index, mut block) in old.into_iter().enumerate() {
+        for mut block in old {
             match &mut block.kind {
                 BlockKind::Summary(parts) => {
                     parts.retain(|part| match part.field {
@@ -553,24 +516,15 @@ impl Document {
             {
                 continue;
             }
-            filtered.push((old_index, block));
+            filtered.push(block);
         }
 
-        let old_len = filtered
-            .iter()
-            .map(|(index, _)| *index)
-            .max()
-            .map_or(0, |max| max + 1);
-        let max_old = old_len;
         let mut result = Vec::with_capacity(filtered.len());
-        let mut index_map = vec![usize::MAX; max_old + 1];
         let mut skip_depth: Option<u8> = None;
-        for (old_index, mut block) in filtered {
+        for mut block in filtered {
             let is_section = matches!(block.kind, BlockKind::Section(_));
             if let Some(depth) = skip_depth {
-                if anchor_starts.contains(&old_index) {
-                    skip_depth = None;
-                } else if !is_section || block.section_depth > depth {
+                if !is_section || block.section_depth > depth {
                     continue;
                 } else {
                     skip_depth = None;
@@ -614,29 +568,10 @@ impl Document {
                 true
             };
             if keep {
-                if old_index < index_map.len() {
-                    index_map[old_index] = result.len();
-                }
                 result.push(block);
             }
         }
         self.blocks = result;
-        let final_len = self.blocks.len();
-        self.anchors = anchors
-            .into_iter()
-            .map(|mut anchor| {
-                let mut mapped = final_len;
-                let scan_from = anchor.block.min(max_old);
-                for old_index in scan_from..max_old {
-                    if index_map[old_index] != usize::MAX {
-                        mapped = index_map[old_index];
-                        break;
-                    }
-                }
-                anchor.block = mapped;
-                anchor
-            })
-            .collect();
     }
 }
 

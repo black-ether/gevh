@@ -278,3 +278,47 @@ fn the_wall_pane_can_be_closed_when_it_is_not_the_last() {
         "the wall's strip went with its pane"
     );
 }
+
+#[test]
+fn closing_final_session_tab_keeps_pane_and_reuses_empty_session_presentation() {
+    let session =
+        crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+            .unwrap();
+    let mut app = App::from_session(session);
+    let pane = app.win.layout.focus();
+    for kind in [pane::Kind::Answer, pane::Kind::System, pane::Kind::Detail] {
+        if let Some(tab) = app.tab_id_for_kind(pane, kind) {
+            app.remove_tab(pane, tab);
+        }
+    }
+    let view = app.pane_session_view(pane).unwrap();
+    let session_id = app.view_session(view);
+    app.win.layout.set_focus(pane);
+    app.set_kind_in(pane, pane::Kind::Wall);
+    assert!(app.can_close_focused_tab());
+    app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
+    assert_eq!(app.win.layout.pane_count(), 1);
+    assert!(!app.quit && !app.confirm_quit);
+    assert!(app.tab_is_open(pane, pane::Kind::Wall));
+    assert_eq!(app.view_session_binding(view), None);
+    assert!(app.ws.get(session_id).is_none());
+    assert!(!app.can_close_focused_tab());
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let text: String = (0..24)
+        .map(|y| {
+            (0..80)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("No active sessions"), "{text}");
+
+    app.close_focused_pane();
+    assert!(app.confirm_quit);
+    assert!(!app.quit);
+}

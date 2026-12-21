@@ -680,3 +680,226 @@ fn parsed_compact_command_outcome_respects_execution_settings() {
     assert!(!screen.contains("Outcome ·"), "{screen}");
     assert!(screen.contains("echo parsed"), "{screen}");
 }
+
+fn many_round_session(count: usize) -> crate::session::Session {
+    use crate::session::Ingestor;
+    use serde_json::json;
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for index in 1..=count {
+        let stamp = format!("2026-01-01T00:00:{:02}.000Z", index % 60);
+        let answer = (0..16)
+            .map(|line| format!("answer {index} line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for row in [
+            json!({"timestamp":stamp,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"timestamp":stamp,"type":"response_item","metadata":{"history_sequence":index * 4 - 3},"payload":{"type":"message","role":"user","content":format!("question {index}")}}),
+            json!({"timestamp":stamp,"type":"response_item","metadata":{"history_sequence":index * 4 - 2,"sampled_through_sequence":index * 4 - 3},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":format!("r{index}"),"content":answer}}),
+            json!({"timestamp":stamp,"type":"token_usage_record","payload":{"turn_id":"t1","response_id":format!("r{index}"),"usage":{"input_tokens":10,"output_tokens":2}}}),
+        ] {
+            reader.push(format!("{row}\n").as_bytes());
+        }
+    }
+    reader.finish()
+}
+
+#[test]
+fn flow_continuous_navigation_supports_backward_and_forward_round_crossings() {
+    let (mut app, detail) = flow_app("codex.jsonl", Some(1));
+    let mut terminal = Terminal::new(TestBackend::new(180, 24)).unwrap();
+    frame(&mut app, &mut terminal);
+    assert!(body_text(&app, &terminal, detail).contains("Round 02"));
+    let start = app.view().sel;
+    for _ in 0..200 {
+        app.prepare_detail(detail).viewport.scroll_by(-3);
+        frame(&mut app, &mut terminal);
+        if app.view().sel != start {
+            break;
+        }
+    }
+    assert_eq!(
+        app.view().sel,
+        Some(0),
+        "backward scroll crosses into round 1"
+    );
+    assert_eq!(
+        app.detail_view(detail).unwrap().flow.active_round,
+        Some(app.wall_ids()[0].clone())
+    );
+
+    let start = app.view().sel;
+    for _ in 0..200 {
+        app.prepare_detail(detail).viewport.scroll_by(3);
+        frame(&mut app, &mut terminal);
+        if app.view().sel != start {
+            break;
+        }
+    }
+    assert_eq!(
+        app.view().sel,
+        Some(1),
+        "forward scroll crosses into round 2"
+    );
+    let selected = app.view().sel;
+    let scroll = app.detail_view(detail).unwrap().viewport.scroll;
+    for _ in 0..3 {
+        frame(&mut app, &mut terminal);
+        assert_eq!(app.view().sel, selected);
+        assert_eq!(app.detail_view(detail).unwrap().viewport.scroll, scroll);
+    }
+}
+
+#[test]
+fn flow_bounded_rendering_and_direct_jumps_do_not_depend_on_preceding_rounds() {
+    let session = many_round_session(30);
+    let mut app = App::from_session(session);
+    app.detail_settings.flow = true;
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(180, 30)).unwrap();
+    let slots = app.wall_ids().len();
+    assert_eq!(slots, 30);
+
+    for (slot, expected) in [(5usize, "Round 06"), (slots - 1, "Round 30")] {
+        app.view_mut().sel = Some(slot);
+        frame(&mut app, &mut terminal);
+        let constructed = app
+            .detail_view(detail)
+            .unwrap()
+            .flow
+            .cache
+            .last_prepare_round_docs();
+        assert!(
+            constructed <= 4,
+            "slot {slot} constructed {constructed} round documents"
+        );
+        let screen = body_text(&app, &terminal, detail);
+        assert!(screen.contains(expected), "slot {slot}: {screen}");
+        if slot == 5 {
+            assert!(!screen.contains("Round 01"), "{screen}");
+        }
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            app.detail_view(detail)
+                .unwrap()
+                .flow
+                .cache
+                .last_prepare_round_docs(),
+            0,
+            "idle redraw reuses cached per-round documents"
+        );
+    }
+
+    // Folding one visible section rebuilds only its own Round document.
+    app.view_mut().sel = Some(slots / 2);
+    frame(&mut app, &mut terminal);
+    let header = app
+        .hits
+        .detail_section_buttons
+        .iter()
+        .find(|(pane, _, _)| *pane == detail)
+        .map(|(_, rect, _)| *rect)
+        .expect("visible section header");
+    click(&mut app, header);
+    frame(&mut app, &mut terminal);
+    let rebuilt = app
+        .detail_view(detail)
+        .unwrap()
+        .flow
+        .cache
+        .last_prepare_round_docs();
+    assert!(
+        rebuilt <= 2,
+        "one section change rebuilt {rebuilt} round documents"
+    );
+}
+
+#[test]
+fn flow_measure_external_recording() {
+    let Ok(path) = std::env::var("GEVH_FLOW_MEASURE") else {
+        return;
+    };
+    let session = crate::session::import("codex", Path::new(&path)).unwrap();
+    let mut app = App::from_session(session);
+    app.detail_settings.flow = true;
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(180, 40)).unwrap();
+    app.view_mut().sel = Some(0);
+    frame(&mut app, &mut terminal);
+    let pane = app
+        .hits
+        .pane_rects
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .map(|(_, rect)| *rect)
+        .expect("detail pane rect");
+    let width = pane.width.saturating_sub(2);
+    let height = pane.height.saturating_sub(4);
+    let palette = app.theme.palette();
+    let slots = app.wall_ids().len();
+    assert!(slots > 0);
+    println!("MEASURE path={path} rounds={slots} size={width}x{height}");
+
+    for (label, slot) in [("begin", 0usize), ("middle", slots / 2), ("end", slots - 1)] {
+        app.view_mut().sel = Some(slot);
+        app.detail_view_mut(detail).flow.reset_navigation();
+        let start = std::time::Instant::now();
+        let prepared = app.prepare_flow_draw(detail, width, height, &palette);
+        let prepare = start.elapsed();
+        assert!(prepared);
+        let docs = app
+            .detail_view(detail)
+            .unwrap()
+            .flow
+            .cache
+            .last_prepare_round_docs();
+        let start = std::time::Instant::now();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let redraw = start.elapsed();
+        let start = std::time::Instant::now();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let idle = start.elapsed();
+        let idle_docs = app
+            .detail_view(detail)
+            .unwrap()
+            .flow
+            .cache
+            .last_prepare_round_docs();
+        app.prepare_detail(detail).viewport.scroll_by(6);
+        let start = std::time::Instant::now();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let scroll = start.elapsed();
+        let scroll_docs = app
+            .detail_view(detail)
+            .unwrap()
+            .flow
+            .cache
+            .last_prepare_round_docs();
+        println!(
+            "MEASURE {label} slot={slot} prepare_us={} prepare_docs={docs} redraw_us={} idle_us={} idle_docs={idle_docs} scroll_us={} scroll_docs={scroll_docs}",
+            prepare.as_micros(),
+            redraw.as_micros(),
+            idle.as_micros(),
+            scroll.as_micros(),
+        );
+    }
+    app.detail_settings.flow = false;
+    app.view_mut().sel = Some(slots / 2);
+    app.prepare_detail(detail);
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let start = std::time::Instant::now();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    println!(
+        "MEASURE flow_disabled_middle redraw_us={}",
+        start.elapsed().as_micros()
+    );
+}

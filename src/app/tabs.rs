@@ -123,9 +123,15 @@ impl App {
     }
 
     pub fn can_close_focused_tab(&self) -> bool {
+        let pane = self.win.layout.focus();
         let kind = self.kind();
-        self.open_tabs(self.win.layout.focus())
-            .any(|tab| tab != kind)
+        if self.open_tabs(pane).any(|tab| tab != kind) {
+            return true;
+        }
+        matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_))
+            && self
+                .session_view(pane)
+                .is_some_and(|view| self.win.views.get(view).session.is_some())
     }
 
     fn supports_tab_in(&self, pane: crate::bsp::PaneId, kind: pane::Kind) -> bool {
@@ -703,6 +709,33 @@ impl App {
         };
         let kind = self.kind();
         let Some(fallback) = self.open_tabs(pane).find(|&tab| tab != kind) else {
+            let TabKind::Session(view) = active.kind() else {
+                return;
+            };
+            let Some(session) = self.win.views.get(view).session else {
+                return;
+            };
+            // Closing the final tab in the pane leaves the containing pane and
+            // reuses the existing empty Session presentation. An explicit close
+            // is manual, so automatic discovery does not adopt this view.
+            self.clear_session_view_binding(view);
+            self.win.views.get_mut(view).automatic = false;
+            let other_view = self
+                .win
+                .tabs
+                .values()
+                .flat_map(|strip| strip.tabs().iter())
+                .any(|tab| match tab.kind() {
+                    TabKind::Session(other) if other != view => {
+                        self.win.views.get(other).session == Some(session)
+                    }
+                    _ => false,
+                });
+            if !other_view {
+                self.remove_session_record(session);
+            }
+            self.sync_session_views();
+            self.hits = HitRects::default();
             return;
         };
         self.set_kind_in(pane, fallback);

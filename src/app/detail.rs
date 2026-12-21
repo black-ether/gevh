@@ -11,6 +11,7 @@
 //! placeholder clears only pins qualified to the retired placeholder.
 
 use super::*;
+use crate::session::flow::FlowPlace;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +54,9 @@ pub(crate) struct TextViewport {
     pub(super) scroll: u16,
     pub(super) page: u16,
     pub(super) max_scroll: u16,
+    flow_delta: i32,
+    flow_home: bool,
+    flow_end: bool,
 }
 
 impl TextViewport {
@@ -78,10 +82,24 @@ impl TextViewport {
     }
 
     pub(super) fn scroll_by(&mut self, rows: i16) {
+        self.flow_delta = self.flow_delta.saturating_add(i32::from(rows));
         self.scroll = self.scroll.saturating_add_signed(rows).min(self.max_scroll);
     }
 
     pub(super) fn handle_scroll_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('j') => self.flow_delta = self.flow_delta.saturating_add(1),
+            KeyCode::Char('k') => self.flow_delta = self.flow_delta.saturating_sub(1),
+            KeyCode::PageUp => {
+                self.flow_delta = self.flow_delta.saturating_sub(i32::from(self.page))
+            }
+            KeyCode::PageDown => {
+                self.flow_delta = self.flow_delta.saturating_add(i32::from(self.page))
+            }
+            KeyCode::Home => self.flow_home = true,
+            KeyCode::End => self.flow_end = true,
+            _ => return false,
+        }
         self.scroll = match code {
             KeyCode::Char('j') => self.scroll.saturating_add(1),
             KeyCode::Char('k') => self.scroll.saturating_sub(1),
@@ -93,6 +111,20 @@ impl TextViewport {
         }
         .min(self.max_scroll);
         true
+    }
+
+    pub(super) fn take_flow_scroll(&mut self) -> (i32, bool, bool) {
+        let request = (self.flow_delta, self.flow_home, self.flow_end);
+        self.flow_delta = 0;
+        self.flow_home = false;
+        self.flow_end = false;
+        request
+    }
+
+    pub(super) fn clear_flow_scroll(&mut self) {
+        self.flow_delta = 0;
+        self.flow_home = false;
+        self.flow_end = false;
     }
 
     pub(crate) fn section_expansion(&self) -> &BTreeMap<String, bool> {
@@ -146,11 +178,13 @@ pub(crate) struct FlowPane {
     pub(crate) live_target: Option<String>,
     /// Last external wall selection observed for selection-driven jumps.
     pub(crate) wall_selection_seen: Option<Option<DetailTarget>>,
-    /// Pending jump to a document anchor (from external wall selection or a
+    /// Pending jump to a stable resource (from external wall selection or a
     /// live target change).
     pub(crate) pending_jump: Option<FlowJump>,
-    /// Logical viewport anchor used across layout invalidation.
-    pub(crate) anchor: Option<(String, usize)>,
+    /// Stable top resource and local wrapped-row position inside it.
+    pub(crate) place: FlowPlace,
+    pub(crate) offset: usize,
+    pub(crate) exposed_scroll: u16,
     pub(crate) live_follow: bool,
     pub(crate) last_render_serial: u64,
     pub(crate) last_layout_width: u16,
@@ -159,8 +193,7 @@ pub(crate) struct FlowPane {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FlowJump {
-    pub(crate) anchor: String,
-    pub(crate) round: Option<String>,
+    pub(crate) place: FlowPlace,
 }
 
 impl FlowPane {
@@ -170,11 +203,92 @@ impl FlowPane {
         self.live_target = None;
         self.wall_selection_seen = None;
         self.pending_jump = None;
-        self.anchor = None;
+        self.place = FlowPlace::Session;
+        self.offset = 0;
+        self.exposed_scroll = 0;
         self.last_render_serial = 0;
         self.last_layout_width = 0;
         self.live_follow = true;
+        self.cache.clear();
     }
+}
+
+fn flow_scroll_position(
+    cache: &mut crate::execution::FlowCache,
+    input: &crate::execution::FlowContext<'_>,
+    session: &crate::session::Session,
+    place: &FlowPlace,
+    offset: usize,
+    delta: i32,
+    width: u16,
+) -> (FlowPlace, usize) {
+    use crate::session::flow;
+    let mut place = place.clone();
+    let mut offset = offset;
+    if offset > u16::MAX as usize {
+        offset = u16::MAX as usize;
+    }
+    if delta > 0 {
+        let mut remaining = delta as usize;
+        let mut guard = 0usize;
+        while remaining > 0 && guard < 10_000 {
+            guard += 1;
+            let rows = cache.place_content_rows(input, &place, width).unwrap_or(0);
+            let next = flow::next_place(session, &place);
+            if rows == 0 {
+                if let Some(next) = next {
+                    place = next;
+                    offset = 0;
+                    continue;
+                }
+                break;
+            }
+            if offset <= rows && remaining <= rows - offset {
+                offset += remaining;
+                remaining = 0;
+                if offset == rows && next.is_none() {
+                    offset = rows.saturating_sub(1);
+                }
+            } else {
+                let consume = rows.saturating_sub(offset);
+                remaining = remaining.saturating_sub(consume);
+                if let Some(next) = next {
+                    place = next;
+                    offset = 0;
+                } else {
+                    offset = rows.saturating_sub(1);
+                    remaining = 0;
+                }
+            }
+        }
+    } else if delta < 0 {
+        let mut remaining = (-delta) as usize;
+        let mut guard = 0usize;
+        while remaining > 0 && guard < 10_000 {
+            guard += 1;
+            if offset >= remaining {
+                offset -= remaining;
+                remaining = 0;
+            } else {
+                remaining -= offset;
+                match flow::previous_place(session, &place) {
+                    Some(previous) => {
+                        let rows = cache
+                            .place_content_rows(input, &previous, width)
+                            .unwrap_or(0);
+                        place = previous;
+                        offset = rows;
+                    }
+                    None => {
+                        place = FlowPlace::Session;
+                        offset = 0;
+                        remaining = 0;
+                    }
+                }
+            }
+        }
+    }
+    (place, offset)
 }
 
 #[derive(Default)]
@@ -565,17 +679,16 @@ impl App {
         }
     }
 
-    fn flow_anchor_for_round(session: SessionId, round: Option<&str>) -> String {
-        round.map_or_else(
-            || crate::session::flow::session_anchor(&session.to_string()),
-            |round| crate::session::flow::round_anchor(&session.to_string(), round),
-        )
+    fn flow_place_for_round(round: Option<&str>) -> FlowPlace {
+        round.map_or(FlowPlace::Session, |round| {
+            FlowPlace::Round(round.to_owned())
+        })
     }
 
-    /// Prepare one visible Flow pane's cached composition/layout, selection
-    /// synchronization and viewport anchor. Returns false when Flow is not the
-    /// active presentation for this pane (Context, pinned, hidden Metadata or
-    /// no snapshot).
+    /// Prepare one visible Flow pane's bounded visible-document window,
+    /// selection synchronization and stable resource/local viewport position.
+    /// Returns false when Flow is not the active presentation for this pane
+    /// (Context, pinned, hidden Metadata or no snapshot).
     pub(crate) fn prepare_flow_draw(
         &mut self,
         pane: crate::bsp::PaneId,
@@ -635,8 +748,7 @@ impl App {
                     flow.live_target = live_round.clone();
                     flow.active_round = live_round.clone();
                     flow.pending_jump = Some(FlowJump {
-                        anchor: Self::flow_anchor_for_round(session, live_round.as_deref()),
-                        round: live_round.clone(),
+                        place: Self::flow_place_for_round(live_round.as_deref()),
                     });
                 } else {
                     let selected_round =
@@ -652,16 +764,14 @@ impl App {
                             });
                     flow.wall_selection_seen = Some(external_selection.clone());
                     flow.pending_jump = Some(FlowJump {
-                        anchor: Self::flow_anchor_for_round(session, selected_round.as_deref()),
-                        round: selected_round,
+                        place: Self::flow_place_for_round(selected_round.as_deref()),
                     });
                 }
             } else if live {
                 if flow.live_target != live_round {
                     flow.live_target = live_round.clone();
                     flow.pending_jump = Some(FlowJump {
-                        anchor: Self::flow_anchor_for_round(session, live_round.as_deref()),
-                        round: live_round.clone(),
+                        place: Self::flow_place_for_round(live_round.as_deref()),
                     });
                     flow.live_follow = true;
                 }
@@ -679,8 +789,7 @@ impl App {
                             _ => None,
                         });
                 flow.pending_jump = Some(FlowJump {
-                    anchor: Self::flow_anchor_for_round(session, selected_round.as_deref()),
-                    round: selected_round,
+                    place: Self::flow_place_for_round(selected_round.as_deref()),
                 });
             }
 
@@ -688,104 +797,128 @@ impl App {
             let focused = viewport.focused_section().map(str::to_owned);
             let player = record.playback();
             let previous_serial = flow.last_render_serial;
-            let previous_width = flow.last_layout_width;
-            let (render_serial, pending) = {
-                let rendered = flow.cache.rendered(
-                    snapshot,
-                    &session_key,
-                    revision,
-                    settings,
-                    &expansion,
-                    focused.as_deref(),
-                    palette,
-                    player,
-                    reveal_rate,
-                );
-                (rendered.serial, rendered.pending)
+            let (delta, home, end) = viewport.take_flow_scroll();
+            let direct = if delta == 0 && !home && !end && viewport.scroll != flow.exposed_scroll {
+                Some(viewport.scroll)
+            } else {
+                None
             };
-            if pending {
-                frame_deadline = player.and_then(|player| player.frame_deadline());
+            let pending_jump = flow.pending_jump.take();
+            let had_pending = pending_jump.is_some();
+            if crate::session::flow::place_index(snapshot, &flow.place).is_none() {
+                flow.place = FlowPlace::Session;
+                flow.offset = 0;
             }
-            let content_rows_full = flow.cache.layout(width).content_rows;
-            let show_bar = content_rows_full > usize::from(height) && width > 1;
-            let layout_width = if show_bar { width - 1 } else { width };
-            let (anchors, content_rows, layout_width_used) = {
-                let layout = flow.cache.layout(layout_width);
-                (layout.anchors.clone(), layout.content_rows, layout.width)
+            let input = crate::execution::FlowContext {
+                session: snapshot,
+                session_key: &session_key,
+                revision,
+                settings,
+                expansion: &expansion,
+                focused: focused.as_deref(),
+                palette,
+                player,
+                rate: reveal_rate,
             };
-            let max_scroll = content_rows
-                .saturating_sub(usize::from(height))
-                .min(usize::from(u16::MAX)) as u16;
-            viewport.page = height;
-            viewport.max_scroll = max_scroll;
-            let invalidation = previous_serial != 0
-                && (previous_serial != render_serial || previous_width != layout_width_used);
-            let had_pending = flow.pending_jump.is_some();
-            if let Some(jump) = flow.pending_jump.take() {
-                let row = anchors
-                    .iter()
-                    .find(|(key, _)| *key == jump.anchor)
-                    .map_or(0, |(_, row)| *row);
-                viewport.scroll = row.min(usize::from(u16::MAX)) as u16;
-                flow.active_round = jump.round;
+            flow.cache.begin_prepare();
+            let mut align_bottom = end;
+            let mut jump_applied = false;
+            if let Some(jump) = pending_jump {
+                flow.place = if crate::session::flow::place_index(snapshot, &jump.place).is_some() {
+                    jump.place
+                } else {
+                    FlowPlace::Session
+                };
+                flow.offset = 0;
+                flow.active_round = flow.place.round_id().map(str::to_owned);
                 viewport.reveal_focused_section = false;
-            } else if live && flow.live_follow && (invalidation || had_pending) {
-                viewport.scroll = max_scroll;
-            } else if invalidation {
-                if let Some((anchor_key, offset)) = flow.anchor.clone() {
-                    if let Some((_, row)) = anchors.iter().find(|(key, _)| *key == anchor_key) {
-                        viewport.scroll =
-                            row.saturating_add(offset).min(usize::from(max_scroll)) as u16;
+                jump_applied = true;
+            } else if home {
+                flow.place = FlowPlace::Session;
+                flow.offset = 0;
+            } else if delta != 0 {
+                let place = flow.place.clone();
+                let (next_place, next_offset) = flow_scroll_position(
+                    &mut flow.cache,
+                    &input,
+                    snapshot,
+                    &place,
+                    flow.offset,
+                    delta,
+                    width,
+                );
+                flow.place = next_place;
+                flow.offset = next_offset;
+            } else if let Some(value) = direct {
+                if value == u16::MAX {
+                    align_bottom = true;
+                } else {
+                    let delta = i32::from(value) - i32::from(flow.exposed_scroll);
+                    if delta != 0 {
+                        let place = flow.place.clone();
+                        let (next_place, next_offset) = flow_scroll_position(
+                            &mut flow.cache,
+                            &input,
+                            snapshot,
+                            &place,
+                            flow.offset,
+                            delta,
+                            width,
+                        );
+                        flow.place = next_place;
+                        flow.offset = next_offset;
                     }
                 }
             }
-            viewport.scroll = viewport.scroll.min(max_scroll);
+            let mut prepared =
+                flow.cache
+                    .prepare_window(&input, width, height, &flow.place, flow.offset);
+            let invalidation = previous_serial != 0 && previous_serial != prepared.serial;
+            let live_bottom = live && flow.live_follow && !jump_applied && invalidation;
+            if align_bottom || live_bottom || prepared.underfilled {
+                let (place, offset) = flow.cache.bottom_position(&input, width, height);
+                flow.place = place;
+                flow.offset = offset;
+                prepared =
+                    flow.cache
+                        .prepare_window(&input, width, height, &flow.place, flow.offset);
+            }
             if viewport.reveal_focused_section {
                 viewport.reveal_focused_section = false;
-                if let Some(key) = viewport.focused_section.clone() {
-                    if let Some((start, span_height)) = flow.cache.focused_section_span(&key) {
-                        let current = usize::from(viewport.scroll);
-                        let viewport_height = usize::from(height);
-                        let max = usize::from(max_scroll);
-                        if start < current {
-                            viewport.scroll = start.min(max) as u16;
-                        } else if start.saturating_add(span_height)
-                            > current.saturating_add(viewport_height)
-                        {
-                            let desired = start
-                                .saturating_add(span_height)
-                                .saturating_sub(viewport_height);
-                            viewport.scroll = desired.min(max) as u16;
-                        }
+                if let Some(key) = focused.as_deref() {
+                    if let Some((place, offset)) = flow.cache.section_target(
+                        &input,
+                        key,
+                        width,
+                        height,
+                        &flow.place,
+                        flow.offset,
+                    ) {
+                        flow.place = place;
+                        flow.offset = offset;
+                        prepared = flow.cache.prepare_window(
+                            &input,
+                            width,
+                            height,
+                            &flow.place,
+                            flow.offset,
+                        );
                     }
                 }
             }
-            viewport.scroll = viewport.scroll.min(max_scroll);
-
-            let top = usize::from(viewport.scroll);
-            let session_anchor = flow.cache.session_anchor().unwrap_or_default();
-            let round_anchors = flow.cache.round_anchors();
-            let mut active: Option<(String, String, usize)> = None;
-            for (anchor, round) in &round_anchors {
-                if let Some((_, row)) = anchors.iter().find(|(key, _)| key == anchor) {
-                    if *row <= top {
-                        active = Some((anchor.clone(), round.clone(), *row));
-                    }
-                }
-            }
-            let active_round = active.as_ref().map(|(_, round, _)| round.clone());
+            let active_round = prepared.active_round.clone();
             let active_changed = flow.active_round != active_round;
             if active_changed {
-                flow.active_round = active_round.clone();
+                flow.active_round = active_round;
             }
             if !live && active_changed && !had_pending {
-                let target = match &active_round {
+                let target = match &flow.active_round {
                     Some(round) => DetailTarget::new(session, DetailId::Imported(round.clone())),
                     None => DetailTarget::new(session, DetailId::Supplementary),
                 };
                 flow.wall_selection_seen = Some(Some(target));
                 selection_update = Some(
-                    active_round
+                    flow.active_round
                         .as_ref()
                         .and_then(|round| record.projection().brick_slot(round)),
                 );
@@ -799,12 +932,15 @@ impl App {
                 None => DetailTarget::new(session, DetailId::Supplementary),
             };
             viewport.event = Some(target);
-            flow.anchor = Some(match &active {
-                Some((anchor, _, row)) => (anchor.clone(), top.saturating_sub(*row)),
-                None => (session_anchor, top),
-            });
-            flow.last_render_serial = render_serial;
-            flow.last_layout_width = layout_width_used;
+            viewport.page = height;
+            viewport.max_scroll = u16::MAX;
+            flow.exposed_scroll = flow.offset.min(usize::from(u16::MAX)) as u16;
+            viewport.scroll = flow.exposed_scroll;
+            flow.last_render_serial = prepared.serial;
+            flow.last_layout_width = width;
+            if prepared.pending {
+                frame_deadline = player.and_then(|player| player.frame_deadline());
+            }
         }
         if let Some(slot) = selection_update {
             if let Some(view_id) = self.default_view_id() {
@@ -861,10 +997,14 @@ impl App {
         let tab = self.ensure_detail_tab(pane);
         let view = self.win.details.entry(tab).or_default();
         if flow_setting && view.pinned.is_none() {
+            if !view.flow.initialized {
+                view.viewport.clear_flow_scroll();
+            }
             view.viewport.set_event_without_reset(event);
         } else {
             let was_flow = view.flow.initialized;
             view.flow.reset_navigation();
+            view.viewport.clear_flow_scroll();
             if was_flow {
                 view.viewport = TextViewport::default();
             }

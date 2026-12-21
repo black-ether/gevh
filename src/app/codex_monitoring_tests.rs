@@ -1444,3 +1444,69 @@ fn disabling_codex_monitoring_stops_new_discovery_and_keeps_existing_readers() {
     drop(app);
     cleanup(&root);
 }
+
+#[test]
+fn closing_final_external_session_tab_does_not_kill_harness_or_rebind_on_discovery() {
+    let root = temp_root("close-final-external");
+    let mut app = App::new();
+    app.watch_codex(root.to_path_buf());
+    app.tick();
+    let path = rollout_path(&root, "2026", "12", "17", "rollout-close.jsonl");
+    std::fs::write(
+        &path,
+        codex_recording("thread-close", Some("session-close")),
+    )
+    .unwrap();
+    until(&mut app, |app| {
+        record_for_thread(app, "thread-close").is_some_and(|id| following(app, id))
+    });
+    let id = record_for_thread(&app, "thread-close").unwrap();
+    let pane = app.win.layout.focus();
+    for kind in [pane::Kind::Detail, pane::Kind::Answer, pane::Kind::System] {
+        if let Some(tab) = app.tab_id_for_kind(pane, kind) {
+            app.remove_tab(pane, tab);
+        }
+    }
+    let view = app.pane_session_view(pane).unwrap();
+    assert_eq!(app.view_session(view), id);
+    app.win.layout.set_focus(pane);
+    app.set_kind_in(pane, pane::Kind::Wall);
+    assert!(app.can_close_focused_tab());
+    app.close_focused_tab();
+    assert_eq!(app.win.layout.pane_count(), 1);
+    assert!(!app.quit && !app.confirm_quit);
+    assert_eq!(app.view_session_binding(view), None);
+    assert!(app.ws.get(id).is_none());
+    assert!(app.ws.is_removed_recording(&path));
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let text: String = (0..24)
+        .map(|y| {
+            (0..100)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("No active sessions"), "{text}");
+
+    // The external rollout keeps growing; closing the view does not terminate it
+    // and automatic discovery must not immediately recreate the closed session.
+    append(
+        &path,
+        &format!("{}{}", task_started("turn-2"), task_complete("turn-2")),
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..4 {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(record_for_thread(&app, "thread-close"), None);
+    assert_eq!(app.view_session_binding(view), None);
+    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    drop(app);
+    cleanup(&root);
+}
