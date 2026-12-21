@@ -5,7 +5,7 @@
 
 use super::semantic::{self, Content, Status};
 use super::{Activity, Evidence, Kind, Link, Occurrence, Session};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// How an absorbed activity belongs to its inference brick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +81,7 @@ impl WallProjection {
 }
 
 /// Ownership record used by both the shared hierarchy and the wall projection.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ActivityOwner {
     pub model: String,
     pub relation: MemberRelation,
@@ -89,7 +89,7 @@ pub(crate) struct ActivityOwner {
     pub line: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ActivityOwnership {
     pub owners: BTreeMap<String, ActivityOwner>,
     pub ambiguous: BTreeSet<String>,
@@ -172,13 +172,269 @@ fn output_owner(
     (Some((parent, evidence, line)), false)
 }
 
-pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> ActivityOwnership {
-    // activity id -> owning model, relation, membership evidence and line
-    let mut owners: BTreeMap<String, ActivityOwner> = BTreeMap::new();
+#[derive(Clone, Copy)]
+struct DenseOwner {
+    model_slot: usize,
+    relation: MemberRelation,
+    evidence: Evidence,
+    line: usize,
+}
 
-    let mut ambiguous: BTreeSet<String> = BTreeSet::new();
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DetailOccurrenceKey<'a> {
+    line: usize,
+    role: &'a str,
+    reference: &'a str,
+}
+
+struct MergedCandidates<'a> {
+    detail: &'a [usize],
+    folded: &'a [usize],
+    detail_pos: usize,
+    folded_pos: usize,
+}
+
+impl<'a> MergedCandidates<'a> {
+    fn new(detail: &'a [usize], folded: &'a [usize]) -> Self {
+        Self {
+            detail,
+            folded,
+            detail_pos: 0,
+            folded_pos: 0,
+        }
+    }
+}
+
+impl Iterator for MergedCandidates<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let detail = self.detail.get(self.detail_pos).copied();
+        let folded = self.folded.get(self.folded_pos).copied();
+        match (detail, folded) {
+            (None, None) => None,
+            (Some(detail), None) => {
+                self.detail_pos += 1;
+                Some(detail)
+            }
+            (None, Some(folded)) => {
+                self.folded_pos += 1;
+                Some(folded)
+            }
+            (Some(detail), Some(folded)) if detail < folded => {
+                self.detail_pos += 1;
+                Some(detail)
+            }
+            (Some(detail), Some(folded)) if folded < detail => {
+                self.folded_pos += 1;
+                Some(folded)
+            }
+            (Some(detail), Some(_)) => {
+                self.detail_pos += 1;
+                self.folded_pos += 1;
+                Some(detail)
+            }
+        }
+    }
+}
+
+pub(crate) fn activity_ownership<'a>(
+    session: &'a Session,
+    order: &[&'a Activity],
+) -> ActivityOwnership {
+    // Dense membership state keyed by activity identity slot. Activity IDs are
+    // unique in normal sessions; sharing a slot preserves the accepted
+    // ID-keyed map/set semantics even if a caller constructs duplicates.
+    let mut slot_by_id: HashMap<&'a str, usize> = HashMap::new();
+    let mut slot_ids: Vec<&'a str> = Vec::new();
+    for activity in session.activities.iter().chain(order.iter().copied()) {
+        let id = activity.id.as_str();
+        if !slot_by_id.contains_key(id) {
+            let slot = slot_ids.len();
+            slot_by_id.insert(id, slot);
+            slot_ids.push(id);
+        }
+    }
+    let order_slots: Vec<usize> = order
+        .iter()
+        .map(|activity| slot_by_id[activity.id.as_str()])
+        .collect();
+    let mut owner_state: Vec<Option<DenseOwner>> = vec![None; slot_ids.len()];
+    let mut ambiguous_state: Vec<bool> = vec![false; slot_ids.len()];
     // Producing relationships take precedence. A previous response sampled as a
     // later input stays owned by the inference that produced it.
+    for (order_index, activity) in order.iter().enumerate() {
+        let slot = order_slots[order_index];
+        let (owner, contradiction) = output_owner(session, activity);
+        if contradiction {
+            ambiguous_state[slot] = true;
+        }
+        if let Some((model, evidence, line)) = owner {
+            let model_slot = slot_by_id[model.as_str()];
+            owner_state[slot] = Some(DenseOwner {
+                model_slot,
+                relation: MemberRelation::Output,
+                evidence,
+                line,
+            });
+        }
+    }
+
+    // Instructions and user messages belong to the earliest reliably matching
+    // inference input occurrence in the same turn. Index every candidate that
+    // can satisfy owns_input: exact (line, role, reference) details and folded
+    // base-instruction message lines. Buckets stay in candidate order.
+    let candidates: Vec<&Activity> = order
+        .iter()
+        .copied()
+        .filter(|a| matches!(a.kind, Kind::Instruction | Kind::User))
+        .collect();
+    let candidate_slots: Vec<usize> = candidates
+        .iter()
+        .map(|activity| slot_by_id[activity.id.as_str()])
+        .collect();
+    let mut detail_index: HashMap<DetailOccurrenceKey<'a>, Vec<usize>> = HashMap::new();
+    let mut folded_instruction_index: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (candidate_index, &activity) in candidates.iter().enumerate() {
+        for detail in &activity.details {
+            let Some(reference) = detail.reference.as_deref() else {
+                continue;
+            };
+            let key = DetailOccurrenceKey {
+                line: detail.line,
+                role: detail.role.as_str(),
+                reference,
+            };
+            let entries = detail_index.entry(key).or_default();
+            if entries.last() != Some(&candidate_index) {
+                entries.push(candidate_index);
+            }
+        }
+        if activity.kind == Kind::Instruction {
+            for record in &activity.records {
+                if record.event == "message" {
+                    let entries = folded_instruction_index.entry(record.line).or_default();
+                    if entries.last() != Some(&candidate_index) {
+                        entries.push(candidate_index);
+                    }
+                }
+            }
+        }
+    }
+    for (order_index, &model) in order.iter().enumerate() {
+        let Some(round) = model.round.as_ref() else {
+            continue;
+        };
+        let model_slot = order_slots[order_index];
+        for occurrence in &round.inputs {
+            let Some(reference) = occurrence.reference.as_deref() else {
+                continue;
+            };
+            let detail_matches = detail_index
+                .get(&DetailOccurrenceKey {
+                    line: occurrence.line,
+                    role: occurrence.role.as_str(),
+                    reference,
+                })
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let folded_matches = folded_instruction_index
+                .get(&occurrence.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if detail_matches.is_empty() && folded_matches.is_empty() {
+                continue;
+            }
+
+            let mut first: Option<usize> = None;
+            let mut multiple = false;
+            for candidate_index in MergedCandidates::new(detail_matches, folded_matches) {
+                let slot = candidate_slots[candidate_index];
+                if owner_state[slot].is_some() || ambiguous_state[slot] {
+                    continue;
+                }
+                let candidate = candidates[candidate_index];
+                if turn_conflict(candidate.turn.as_deref(), model.turn.as_deref()) {
+                    continue;
+                }
+                if !owns_input(candidate, occurrence) {
+                    continue;
+                }
+                if first.is_some() {
+                    multiple = true;
+                    break;
+                }
+                first = Some(candidate_index);
+            }
+
+            if multiple {
+                // Two independent activities claim the same recorded input.
+                // Neither may be folded into the brick without guessing.
+                for candidate_index in MergedCandidates::new(detail_matches, folded_matches) {
+                    let slot = candidate_slots[candidate_index];
+                    if owner_state[slot].is_some() {
+                        continue;
+                    }
+                    let candidate = candidates[candidate_index];
+                    if turn_conflict(candidate.turn.as_deref(), model.turn.as_deref()) {
+                        continue;
+                    }
+                    if owns_input(candidate, occurrence) {
+                        ambiguous_state[slot] = true;
+                    }
+                }
+                continue;
+            }
+
+            let Some(candidate_index) = first else {
+                continue;
+            };
+            let slot = candidate_slots[candidate_index];
+            if ambiguous_state[slot] || owner_state[slot].is_some() {
+                continue;
+            }
+            owner_state[slot] = Some(DenseOwner {
+                model_slot,
+                relation: MemberRelation::Input,
+                evidence: occurrence.evidence,
+                line: occurrence.line,
+            });
+        }
+    }
+
+    let mut owners: BTreeMap<String, ActivityOwner> = BTreeMap::new();
+    for (slot, owner) in owner_state.into_iter().enumerate() {
+        if let Some(owner) = owner {
+            owners.insert(
+                slot_ids[slot].to_owned(),
+                ActivityOwner {
+                    model: slot_ids[owner.model_slot].to_owned(),
+                    relation: owner.relation,
+                    evidence: owner.evidence,
+                    line: owner.line,
+                },
+            );
+        }
+    }
+    let mut ambiguous: BTreeSet<String> = BTreeSet::new();
+    for (slot, is_ambiguous) in ambiguous_state.into_iter().enumerate() {
+        if is_ambiguous {
+            ambiguous.insert(slot_ids[slot].to_owned());
+        }
+    }
+    ActivityOwnership { owners, ambiguous }
+}
+
+/// Accepted exhaustive ownership algorithm retained as an independent
+/// reference for equivalence tests. It deliberately uses the original linear
+/// candidate scans and string-keyed membership state.
+#[cfg(test)]
+pub(crate) fn reference_activity_ownership(
+    session: &Session,
+    order: &[&Activity],
+) -> ActivityOwnership {
+    let mut owners: BTreeMap<String, ActivityOwner> = BTreeMap::new();
+    let mut ambiguous: BTreeSet<String> = BTreeSet::new();
     for activity in order {
         let (owner, contradiction) = output_owner(session, activity);
         if contradiction {
@@ -197,9 +453,6 @@ pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> Acti
         }
     }
 
-    // Instructions and user messages belong to the earliest reliably matching
-    // inference input occurrence in the same turn. Unmatched or ambiguous ones
-    // remain standalone; cross-turn sampling never transfers ownership.
     let candidates: Vec<&Activity> = order
         .iter()
         .copied()
@@ -218,8 +471,6 @@ pub(crate) fn activity_ownership(session: &Session, order: &[&Activity]) -> Acti
                 continue;
             };
             if matches.next().is_some() {
-                // Two independent activities claim the same recorded input.
-                // Neither may be folded into the brick without guessing.
                 for candidate in candidates.iter().copied().filter(|a| {
                     !owners.contains_key(&a.id)
                         && !turn_conflict(a.turn.as_deref(), model.turn.as_deref())
@@ -434,7 +685,7 @@ pub(crate) fn wall_projection(session: &Session) -> WallProjection {
 mod tests {
     use super::*;
     use crate::session::document::{self, BlockKind};
-    use crate::session::{grouped_activity, grouped_content, import, Ingestor, Observation};
+    use crate::session::{grouped_activity, grouped_content, import, Ingestor, Observation, Round};
     use serde_json::{json, Value};
     use std::path::Path;
 
@@ -444,7 +695,7 @@ mod tests {
 
     fn reference_wall_projection(session: &Session) -> WallProjection {
         let order = session.execution_order();
-        let ownership = activity_ownership(session, &order);
+        let ownership = reference_activity_ownership(session, &order);
         let owners = ownership.owners;
         let mut command_parents: BTreeMap<String, Vec<(String, Evidence)>> = BTreeMap::new();
         let mut tool_commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -634,10 +885,15 @@ mod tests {
                 "finalized fixture {file}"
             );
             let projection = session.semantic_projection();
-            let direct = activity_ownership(&session, &session.execution_order());
+            let order = session.execution_order();
+            let direct = activity_ownership(&session, &order);
+            let reference = reference_activity_ownership(&session, &order);
             assert_eq!(
-                format!("{:?}", projection.ownership),
-                format!("{direct:?}"),
+                direct, reference,
+                "optimized/reference ownership fixture {file}"
+            );
+            assert_eq!(
+                projection.ownership, reference,
                 "canonical ownership fixture {file}"
             );
         }
@@ -2075,5 +2331,757 @@ mod tests {
             .unwrap();
         assert_eq!(wall.slot_of(&exec.id), wall.slot_of(&command.id));
         assert_ne!(wall.slot_of(&wait.id), wall.slot_of(&exec.id));
+    }
+
+    fn ownership_obs(line: usize, event: &str) -> Observation {
+        Observation {
+            line,
+            ordinal: None,
+            event: event.into(),
+            observed_at: None,
+            duration_ms: None,
+            native: BTreeMap::new(),
+        }
+    }
+
+    fn ownership_occurrence(
+        line: usize,
+        role: &str,
+        content_id: Option<&str>,
+        reference: Option<&str>,
+        evidence: Evidence,
+    ) -> Occurrence {
+        Occurrence {
+            line,
+            role: role.into(),
+            content_id: content_id.map(str::to_owned),
+            evidence,
+            phase: None,
+            status: None,
+            reference: reference.map(str::to_owned),
+        }
+    }
+
+    fn ownership_activity(
+        id: &str,
+        turn: Option<&str>,
+        kind: Kind,
+        details: Vec<Occurrence>,
+        links: Vec<Link>,
+        records: Vec<Observation>,
+    ) -> Activity {
+        let round = (kind == Kind::Model).then(Round::default);
+        Activity {
+            id: id.into(),
+            turn: turn.map(str::to_owned),
+            kind,
+            records,
+            message_completion: None,
+            links,
+            details,
+            gaps: vec![],
+            round,
+        }
+    }
+
+    fn ownership_model(
+        id: &str,
+        turn: Option<&str>,
+        inputs: Vec<Occurrence>,
+        line: usize,
+    ) -> Activity {
+        let mut model = ownership_activity(
+            id,
+            turn,
+            Kind::Model,
+            vec![],
+            vec![],
+            vec![ownership_obs(line, "request_end")],
+        );
+        model.round.as_mut().unwrap().inputs = inputs;
+        model
+    }
+
+    fn ownership_session(activities: Vec<Activity>) -> Session {
+        Session {
+            activities,
+            ..Default::default()
+        }
+    }
+
+    fn assert_ownership_matches_reference(session: &Session, label: &str) -> ActivityOwnership {
+        let order = session.execution_order();
+        let actual = activity_ownership(session, &order);
+        let expected = reference_activity_ownership(session, &order);
+        assert_eq!(actual, expected, "{label}");
+        actual
+    }
+
+    #[test]
+    fn indexed_ownership_matches_reference_across_fixtures_and_prefixes() {
+        for (adapter, file) in [
+            ("codex", "codex.jsonl"),
+            ("codex", "greeting-codex.jsonl"),
+            ("codex", "window.jsonl"),
+            ("codex", "context-window.jsonl"),
+            ("gev", "gev/direct/events.jsonl"),
+            ("gev", "gev/need/events.jsonl"),
+            ("gev", "broken.jsonl"),
+        ] {
+            let path = Path::new("tests/fixtures").join(file);
+            let session = import(adapter, &path).unwrap();
+            let outcome = assert_ownership_matches_reference(&session, &format!("final {file}"));
+            let projection = session.semantic_projection();
+            assert_eq!(projection.ownership, outcome, "projection {file}");
+            assert_eq!(
+                format!("{:?}", wall_projection(&session)),
+                format!("{:?}", reference_wall_projection(&session)),
+                "wall {file}"
+            );
+        }
+
+        let path = Path::new("tests/fixtures/codex.jsonl");
+        let bytes = std::fs::read(path).unwrap();
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
+        let mut reader = Ingestor::new("codex", path).unwrap();
+        for (index, line) in lines.iter().enumerate() {
+            reader.push(line);
+            if index > 0 {
+                assert!(
+                    !reader.snapshot().has_semantic_projection(),
+                    "record {} must invalidate cached projection",
+                    index + 1
+                );
+            }
+            if index % 29 == 0 || index + 1 == lines.len() {
+                let snapshot = reader.snapshot();
+                let outcome = assert_ownership_matches_reference(
+                    snapshot,
+                    &format!("codex prefix {}", index + 1),
+                );
+                assert_eq!(snapshot.semantic_projection().ownership, outcome);
+                assert!(snapshot.has_semantic_projection());
+            }
+        }
+        let finished = reader.finish();
+        let outcome = assert_ownership_matches_reference(&finished, "codex finished");
+        assert_eq!(finished.semantic_projection().ownership, outcome);
+    }
+
+    #[test]
+    fn ownership_repeated_content_and_missing_occurrence_identity() {
+        let same_content = Some("same-content-id");
+        let r1 = ownership_occurrence(1, "user", same_content, Some("hist:1"), Evidence::Recorded);
+        let r2 = ownership_occurrence(2, "user", same_content, Some("hist:2"), Evidence::Recorded);
+        let duplicate_key = ownership_occurrence(
+            5,
+            "user",
+            same_content,
+            Some("hist:dup"),
+            Evidence::Recorded,
+        );
+        let missing_reference =
+            ownership_occurrence(4, "user", same_content, None, Evidence::Unavailable);
+        let activities = vec![
+            ownership_activity(
+                "user-1",
+                Some("t1"),
+                Kind::User,
+                vec![r1.clone()],
+                vec![],
+                vec![ownership_obs(1, "message")],
+            ),
+            ownership_activity(
+                "user-2",
+                Some("t1"),
+                Kind::User,
+                vec![r2.clone()],
+                vec![],
+                vec![ownership_obs(2, "message")],
+            ),
+            ownership_activity(
+                "user-missing",
+                Some("t1"),
+                Kind::User,
+                vec![missing_reference.clone()],
+                vec![],
+                vec![ownership_obs(4, "message")],
+            ),
+            ownership_activity(
+                "user-duplicate-details",
+                Some("t1"),
+                Kind::User,
+                vec![duplicate_key.clone(), duplicate_key.clone()],
+                vec![],
+                vec![ownership_obs(5, "message")],
+            ),
+            ownership_model("round-1", Some("t1"), vec![r1.clone()], 10),
+            ownership_model("round-2", Some("t1"), vec![r2.clone()], 20),
+            ownership_model(
+                "round-3",
+                Some("t1"),
+                vec![duplicate_key.clone(), missing_reference.clone(), r1.clone()],
+                30,
+            ),
+        ];
+        let session = ownership_session(activities);
+        let ownership = assert_ownership_matches_reference(&session, "repeated content");
+        assert_eq!(ownership.owners["user-1"].model, "round-1");
+        assert_eq!(ownership.owners["user-2"].model, "round-2");
+        assert_eq!(ownership.owners["user-duplicate-details"].model, "round-3");
+        assert!(!ownership.owners.contains_key("user-missing"));
+        assert!(ownership.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn ownership_multiple_candidates_order_and_prior_decisions() {
+        let key_a = ownership_occurrence(10, "user", None, Some("key-a"), Evidence::Recorded);
+        let key_both = ownership_occurrence(30, "user", None, Some("both"), Evidence::Recorded);
+        let ambiguous_key =
+            ownership_occurrence(40, "user", None, Some("ambiguous"), Evidence::Recorded);
+        let solo_key = ownership_occurrence(50, "user", None, Some("solo"), Evidence::Recorded);
+        let duplicate_id_key =
+            ownership_occurrence(70, "user", None, Some("dup-id"), Evidence::Recorded);
+        let pre_ambiguous =
+            ownership_occurrence(90, "user", None, Some("pre-ambiguous"), Evidence::Recorded);
+        let mixed_key = ownership_occurrence(80, "user", None, Some("mixed"), Evidence::Recorded);
+        let activities = vec![
+            ownership_activity(
+                "c0",
+                None,
+                Kind::User,
+                vec![key_a.clone(), key_both.clone()],
+                vec![],
+                vec![ownership_obs(10, "message")],
+            ),
+            ownership_activity(
+                "c1",
+                None,
+                Kind::User,
+                vec![key_both.clone()],
+                vec![],
+                vec![ownership_obs(11, "message")],
+            ),
+            ownership_activity(
+                "c2",
+                None,
+                Kind::User,
+                vec![ambiguous_key.clone()],
+                vec![],
+                vec![ownership_obs(12, "message")],
+            ),
+            ownership_activity(
+                "c3",
+                None,
+                Kind::User,
+                vec![ambiguous_key.clone()],
+                vec![],
+                vec![ownership_obs(13, "message")],
+            ),
+            ownership_activity(
+                "c4",
+                None,
+                Kind::User,
+                vec![ambiguous_key.clone(), solo_key.clone()],
+                vec![],
+                vec![ownership_obs(14, "message")],
+            ),
+            ownership_activity(
+                "unassociated",
+                None,
+                Kind::User,
+                vec![ownership_occurrence(
+                    60,
+                    "user",
+                    None,
+                    Some("unused"),
+                    Evidence::Recorded,
+                )],
+                vec![],
+                vec![ownership_obs(15, "message")],
+            ),
+            ownership_activity(
+                "dup",
+                None,
+                Kind::User,
+                vec![duplicate_id_key.clone()],
+                vec![],
+                vec![ownership_obs(16, "message")],
+            ),
+            ownership_activity(
+                "dup",
+                None,
+                Kind::User,
+                vec![duplicate_id_key.clone()],
+                vec![],
+                vec![ownership_obs(17, "message")],
+            ),
+            ownership_activity(
+                "c6",
+                None,
+                Kind::User,
+                vec![pre_ambiguous.clone(), mixed_key.clone()],
+                vec![],
+                vec![ownership_obs(18, "message")],
+            ),
+            ownership_activity(
+                "c6b",
+                None,
+                Kind::User,
+                vec![pre_ambiguous.clone()],
+                vec![],
+                vec![ownership_obs(19, "message")],
+            ),
+            ownership_activity(
+                "c7",
+                None,
+                Kind::User,
+                vec![mixed_key.clone()],
+                vec![],
+                vec![ownership_obs(20, "message")],
+            ),
+            ownership_model("m1", None, vec![key_a.clone()], 100),
+            ownership_model("m2", None, vec![key_both.clone()], 110),
+            ownership_model("m3", None, vec![ambiguous_key.clone()], 120),
+            ownership_model("m4", None, vec![solo_key.clone()], 130),
+            ownership_model("m5", None, vec![duplicate_id_key.clone()], 140),
+            ownership_model("m6", None, vec![pre_ambiguous.clone()], 150),
+            ownership_model("m7", None, vec![mixed_key.clone()], 160),
+        ];
+        let session = ownership_session(activities);
+        let ownership = assert_ownership_matches_reference(&session, "multiple candidates");
+        assert_eq!(ownership.owners["c0"].model, "m1");
+        assert_eq!(ownership.owners["c1"].model, "m2");
+        assert!(!ownership.owners.contains_key("c2"));
+        assert!(!ownership.owners.contains_key("c3"));
+        assert!(!ownership.owners.contains_key("c4"));
+        assert!(!ownership.owners.contains_key("unassociated"));
+        assert!(!ownership.owners.contains_key("dup"));
+        assert!(!ownership.owners.contains_key("c6"));
+        assert_eq!(ownership.owners["c7"].model, "m7");
+        for id in ["c2", "c3", "c4", "dup", "c6", "c6b"] {
+            assert!(ownership.ambiguous.contains(id), "missing ambiguous {id}");
+        }
+    }
+
+    #[test]
+    fn ownership_explicit_and_inferred_relationships() {
+        let m1 = ownership_model("m1", Some("t1"), vec![], 1);
+        let m2 = ownership_model("m2", Some("t1"), vec![], 2);
+        let nonround = ownership_activity(
+            "nonround",
+            Some("t1"),
+            Kind::Assistant,
+            vec![ownership_occurrence(
+                50,
+                "assistant",
+                None,
+                Some("nr"),
+                Evidence::Recorded,
+            )],
+            vec![],
+            vec![ownership_obs(3, "message")],
+        );
+        let out1 = ownership_activity(
+            "out1",
+            Some("t1"),
+            Kind::Assistant,
+            vec![ownership_occurrence(
+                100,
+                "assistant",
+                None,
+                Some("out1"),
+                Evidence::Recorded,
+            )],
+            vec![Link::Parent {
+                parent: "m1".into(),
+                evidence: Evidence::Inferred,
+            }],
+            vec![ownership_obs(100, "message")],
+        );
+        let out2 = ownership_activity(
+            "out2",
+            Some("t1"),
+            Kind::Assistant,
+            vec![ownership_occurrence(
+                101,
+                "assistant",
+                None,
+                Some("out2"),
+                Evidence::Recorded,
+            )],
+            vec![
+                Link::Parent {
+                    parent: "m1".into(),
+                    evidence: Evidence::Recorded,
+                },
+                Link::Parent {
+                    parent: "m1".into(),
+                    evidence: Evidence::Inferred,
+                },
+            ],
+            vec![ownership_obs(101, "message")],
+        );
+        let out3 = ownership_activity(
+            "out3",
+            Some("t1"),
+            Kind::Assistant,
+            vec![ownership_occurrence(
+                102,
+                "assistant",
+                None,
+                Some("out3"),
+                Evidence::Recorded,
+            )],
+            vec![
+                Link::Parent {
+                    parent: "m1".into(),
+                    evidence: Evidence::Recorded,
+                },
+                Link::Parent {
+                    parent: "m2".into(),
+                    evidence: Evidence::Inferred,
+                },
+            ],
+            vec![ownership_obs(102, "message")],
+        );
+        let out4 = ownership_activity(
+            "out4",
+            Some("t2"),
+            Kind::Assistant,
+            vec![ownership_occurrence(
+                103,
+                "assistant",
+                None,
+                Some("out4"),
+                Evidence::Recorded,
+            )],
+            vec![Link::Parent {
+                parent: "m1".into(),
+                evidence: Evidence::Recorded,
+            }],
+            vec![ownership_obs(103, "message")],
+        );
+        let out5 = ownership_activity(
+            "out5",
+            Some("t1"),
+            Kind::Assistant,
+            vec![ownership_occurrence(
+                104,
+                "assistant",
+                None,
+                Some("out5"),
+                Evidence::Recorded,
+            )],
+            vec![Link::Parent {
+                parent: "nonround".into(),
+                evidence: Evidence::Recorded,
+            }],
+            vec![ownership_obs(104, "message")],
+        );
+        let out6 = ownership_activity(
+            "out6",
+            Some("t1"),
+            Kind::Assistant,
+            vec![],
+            vec![Link::Parent {
+                parent: "m1".into(),
+                evidence: Evidence::HashVerified,
+            }],
+            vec![ownership_obs(120, "message")],
+        );
+        let folded = ownership_occurrence(
+            200,
+            "developer",
+            None,
+            Some("fold:1"),
+            Evidence::HashVerified,
+        );
+        let folded_missing_reference = ownership_occurrence(
+            200,
+            "developer",
+            Some("fold-content"),
+            None,
+            Evidence::Unavailable,
+        );
+        let instruction = ownership_activity(
+            "instruction",
+            Some("t1"),
+            Kind::Instruction,
+            vec![],
+            vec![],
+            vec![ownership_obs(200, "message")],
+        );
+        let m3 = ownership_model(
+            "m3",
+            Some("t1"),
+            vec![folded.clone(), folded_missing_reference.clone()],
+            300,
+        );
+        let session = ownership_session(vec![
+            m1,
+            m2,
+            nonround,
+            out1,
+            out2,
+            out3,
+            out4,
+            out5,
+            out6,
+            instruction,
+            m3,
+        ]);
+        let ownership = assert_ownership_matches_reference(&session, "explicit/inferred");
+        let out1_owner = &ownership.owners["out1"];
+        assert_eq!(out1_owner.model, "m1");
+        assert_eq!(out1_owner.relation, MemberRelation::Output);
+        assert_eq!(out1_owner.evidence, Evidence::Inferred);
+        assert_eq!(out1_owner.line, 100);
+        assert_eq!(ownership.owners["out2"].evidence, Evidence::Recorded);
+        assert_eq!(ownership.owners["out6"].line, 120);
+        assert_eq!(ownership.owners["out6"].evidence, Evidence::HashVerified);
+        assert!(ownership.ambiguous.contains("out3"));
+        assert!(ownership.ambiguous.contains("out4"));
+        assert!(!ownership.owners.contains_key("out3"));
+        assert!(!ownership.owners.contains_key("out4"));
+        assert!(!ownership.owners.contains_key("out5"));
+        let input_owner = &ownership.owners["instruction"];
+        assert_eq!(input_owner.model, "m3");
+        assert_eq!(input_owner.relation, MemberRelation::Input);
+        assert_eq!(input_owner.evidence, Evidence::HashVerified);
+        assert_eq!(input_owner.line, 200);
+    }
+
+    #[test]
+    fn ownership_turn_scope_and_cross_round_claims() {
+        let key1 = ownership_occurrence(10, "user", None, Some("cross-1"), Evidence::Recorded);
+        let key2 = ownership_occurrence(11, "user", None, Some("cross-2"), Evidence::Recorded);
+        let key3 = ownership_occurrence(12, "user", None, Some("cross-3"), Evidence::Recorded);
+        let key4 = ownership_occurrence(13, "user", None, Some("cross-4"), Evidence::Recorded);
+        let key5 = ownership_occurrence(14, "user", None, Some("cross-5"), Evidence::Recorded);
+        let activities = vec![
+            ownership_activity(
+                "wildcard",
+                None,
+                Kind::User,
+                vec![key1.clone()],
+                vec![],
+                vec![ownership_obs(10, "message")],
+            ),
+            ownership_activity(
+                "turn-t2",
+                Some("t2"),
+                Kind::User,
+                vec![key2.clone()],
+                vec![],
+                vec![ownership_obs(11, "message")],
+            ),
+            ownership_activity(
+                "wildcard-none",
+                None,
+                Kind::User,
+                vec![key3.clone()],
+                vec![],
+                vec![ownership_obs(12, "message")],
+            ),
+            ownership_activity(
+                "turn-t1",
+                Some("t1"),
+                Kind::User,
+                vec![key4.clone()],
+                vec![],
+                vec![ownership_obs(13, "message")],
+            ),
+            ownership_activity(
+                "turn-t2b",
+                Some("t2"),
+                Kind::User,
+                vec![key5.clone()],
+                vec![],
+                vec![ownership_obs(14, "message")],
+            ),
+            ownership_model("m1", Some("t1"), vec![key1.clone()], 100),
+            ownership_model("m2", Some("t2"), vec![key1.clone()], 110),
+            ownership_model("m3", Some("t1"), vec![key2.clone()], 120),
+            ownership_model("m4", Some("t2"), vec![key2.clone()], 130),
+            ownership_model("m5", None, vec![key3.clone()], 140),
+            ownership_model("m6", Some("t1"), vec![key4.clone()], 150),
+            ownership_model("m7", None, vec![key4.clone()], 160),
+            ownership_model("m8", None, vec![key5.clone()], 170),
+        ];
+        let session = ownership_session(activities);
+        let ownership = assert_ownership_matches_reference(&session, "turn scope");
+        assert_eq!(ownership.owners["wildcard"].model, "m1");
+        assert_eq!(ownership.owners["wildcard-none"].model, "m5");
+        assert_eq!(ownership.owners["turn-t1"].model, "m6");
+        assert_eq!(ownership.owners["turn-t2"].model, "m4");
+        assert_eq!(ownership.owners["turn-t2b"].model, "m8");
+        assert!(ownership.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn ownership_compaction_and_retained_context() {
+        let original = ownership_occurrence(
+            1,
+            "user",
+            Some("same-id"),
+            Some("orig:1"),
+            Evidence::Recorded,
+        );
+        let replacement = ownership_occurrence(
+            25,
+            "user",
+            Some("same-id"),
+            Some("replacement:2"),
+            Evidence::Recorded,
+        );
+        let replacement_later = ownership_occurrence(
+            26,
+            "user",
+            Some("same-id"),
+            Some("replacement:3"),
+            Evidence::HashVerified,
+        );
+        let activities = vec![
+            ownership_activity(
+                "old-user",
+                Some("t1"),
+                Kind::User,
+                vec![original.clone()],
+                vec![],
+                vec![ownership_obs(1, "message")],
+            ),
+            ownership_model("pre-compaction", Some("t1"), vec![original.clone()], 10),
+            ownership_activity(
+                "compaction",
+                Some("t1"),
+                Kind::Compaction,
+                vec![],
+                vec![Link::ReplacesWindow("original".into())],
+                vec![ownership_obs(20, "compacted")],
+            ),
+            ownership_activity(
+                "replacement-user",
+                Some("t1"),
+                Kind::User,
+                vec![replacement.clone(), replacement_later.clone()],
+                vec![],
+                vec![ownership_obs(25, "message")],
+            ),
+            ownership_model(
+                "post-compaction",
+                Some("t1"),
+                vec![
+                    replacement.clone(),
+                    original.clone(),
+                    replacement_later.clone(),
+                ],
+                30,
+            ),
+        ];
+        let session = ownership_session(activities);
+        let ownership = assert_ownership_matches_reference(&session, "compaction context");
+        assert_eq!(ownership.owners["old-user"].model, "pre-compaction");
+        assert!(!ownership.owners.contains_key("pre-compaction"));
+        assert_eq!(
+            ownership.owners["replacement-user"].model,
+            "post-compaction"
+        );
+        assert_eq!(ownership.owners["replacement-user"].line, 25);
+        assert!(!ownership.owners.contains_key("compaction"));
+        assert!(ownership.ambiguous.is_empty());
+
+        for file in ["window.jsonl", "context-window.jsonl"] {
+            let session = load("codex", file);
+            let ownership = assert_ownership_matches_reference(&session, file);
+            assert_eq!(session.semantic_projection().ownership, ownership);
+        }
+    }
+
+    #[test]
+    fn ownership_late_evidence_and_snapshot_revision_invalidation() {
+        let occurrence = ownership_occurrence(
+            1,
+            "user",
+            Some("content"),
+            Some("late:1"),
+            Evidence::Recorded,
+        );
+        let mut session = ownership_session(vec![ownership_activity(
+            "user",
+            Some("t1"),
+            Kind::User,
+            vec![occurrence.clone()],
+            vec![],
+            vec![ownership_obs(1, "message")],
+        )]);
+        let initial = assert_ownership_matches_reference(&session, "before late model");
+        assert!(initial.owners.is_empty() && initial.ambiguous.is_empty());
+        assert!(session.semantic_projection().ownership.owners.is_empty());
+        assert!(session.has_semantic_projection());
+
+        session.activities.push(ownership_model(
+            "model",
+            Some("t1"),
+            vec![occurrence.clone()],
+            10,
+        ));
+        session.invalidate_semantic_projection();
+        assert!(!session.has_semantic_projection());
+        let late = assert_ownership_matches_reference(&session, "after late model");
+        assert_eq!(late.owners["user"].model, "model");
+        assert_eq!(session.semantic_projection().ownership, late);
+        assert!(session.has_semantic_projection());
+
+        let mut cloned = session.clone();
+        assert!(!cloned.has_semantic_projection());
+        assert_eq!(cloned.semantic_projection().ownership, late);
+        cloned.activities.push(ownership_activity(
+            "competing-user",
+            Some("t1"),
+            Kind::User,
+            vec![occurrence],
+            vec![],
+            vec![ownership_obs(2, "message")],
+        ));
+        cloned.invalidate_semantic_projection();
+        let revised = assert_ownership_matches_reference(&cloned, "cloned revision");
+        assert!(!revised.owners.contains_key("user"));
+        assert!(revised.ambiguous.contains("user"));
+        assert!(revised.ambiguous.contains("competing-user"));
+        assert_eq!(cloned.semantic_projection().ownership, revised);
+    }
+
+    #[test]
+    fn ownership_partial_ingestion_chunks_and_finalized_snapshots() {
+        for (adapter, file) in [
+            ("codex", "greeting-codex.jsonl"),
+            ("codex", "window.jsonl"),
+            ("codex", "context-window.jsonl"),
+            ("gev", "gev/direct/events.jsonl"),
+            ("gev", "gev/need/events.jsonl"),
+        ] {
+            let path = Path::new("tests/fixtures").join(file);
+            let bytes = std::fs::read(&path).unwrap();
+            let mut reader = Ingestor::new(adapter, &path).unwrap();
+            for (chunk_index, chunk) in bytes.chunks(7).enumerate() {
+                reader.push(chunk);
+                let snapshot = reader.snapshot();
+                assert_ownership_matches_reference(
+                    snapshot,
+                    &format!("{file} chunk {chunk_index}"),
+                );
+                if chunk_index % 23 == 0 {
+                    let outcome = assert_ownership_matches_reference(
+                        snapshot,
+                        &format!("{file} cached chunk {chunk_index}"),
+                    );
+                    assert_eq!(snapshot.semantic_projection().ownership, outcome);
+                }
+            }
+            let finished = reader.finish();
+            let outcome = assert_ownership_matches_reference(&finished, &format!("{file} finish"));
+            assert_eq!(finished.semantic_projection().ownership, outcome);
+        }
     }
 }

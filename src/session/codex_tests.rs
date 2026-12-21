@@ -155,6 +155,7 @@ fn fingerprint(session: &Session) -> String {
     }
 
     let projection = projection::build(session);
+    writeln!(out, "ownership={:?}", projection.ownership).unwrap();
     let execution_order: Vec<(&str, usize)> = projection
         .execution_order
         .iter()
