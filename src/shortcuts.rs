@@ -213,6 +213,7 @@ impl Shortcuts {
             (Global, "Toggle pane zoom", Char('z'), A),
             (Global, "Show Session", Char('g'), C),
             (Global, "Show details", Char('d'), C),
+            (Global, "Search session", Char('f'), C),
             (Global, "Next tab", Right, C),
             (Global, "Previous tab", Left, C),
             (Global, "Focus pane left", Left, C.union(A)),

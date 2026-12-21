@@ -13,7 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 mod reveal;
@@ -133,6 +133,7 @@ pub(crate) struct FlowContext<'a> {
     pub(crate) revision: u64,
     pub(crate) settings: &'a DetailSettings,
     pub(crate) expansion: &'a BTreeMap<String, bool>,
+    pub(crate) reveals: &'a BTreeSet<String>,
     pub(crate) focused: Option<&'a str>,
     pub(crate) palette: &'a Palette,
     pub(crate) player: Option<&'a crate::session::playback::Playback>,
@@ -157,6 +158,7 @@ struct FlowDocKey {
     settings: DetailSettings,
     focused: Option<String>,
     expansion: BTreeMap<String, bool>,
+    section_reveals: BTreeSet<String>,
     reveal: Option<FlowRevealKey>,
     palette: Palette,
 }
@@ -345,6 +347,14 @@ impl FlowCache {
         self.last_prepare_round_docs
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_places(&self) -> Vec<FlowPlace> {
+        self.docs
+            .iter()
+            .map(|doc| doc.key.resource.clone())
+            .collect()
+    }
+
     pub(crate) fn sections(&self) -> Vec<(String, bool)> {
         self.sections.clone()
     }
@@ -401,7 +411,7 @@ impl FlowCache {
             };
             document.push_metadata_section("Metadata", key, !expanded, &lines);
         }
-        document.apply_detail_settings(input.settings, input.expansion);
+        document.apply_detail_settings_with_reveals(input.settings, input.expansion, input.reveals);
         let mut body = Body {
             lines: Vec::new(),
             palette: input.palette,
@@ -451,12 +461,19 @@ impl FlowCache {
             .focused
             .filter(|key| key.starts_with(&prefix))
             .map(str::to_owned);
+        let local_reveals = input
+            .reveals
+            .iter()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let key = FlowDocKey {
             resource: place.clone(),
             revision: input.revision,
             settings: input.settings.clone(),
             focused,
             expansion: local_expansion,
+            section_reveals: local_reveals,
             reveal: input.reveal_key(),
             palette: *input.palette,
         };
@@ -767,6 +784,31 @@ impl FlowCache {
             underfilled,
         }
     }
+}
+
+/// Whether the playback reveal for one record/unit group has produced all
+/// `units` of content. Static snapshots count as complete.
+pub(crate) fn reveal_complete(
+    session: &Session,
+    player: &crate::session::playback::Playback,
+    rate: u32,
+    record: usize,
+    unit: document::RevealUnit,
+    units: usize,
+) -> bool {
+    let reveal = Reveal {
+        player,
+        rate,
+        pending: false,
+        activity: None,
+        session: Some(session),
+    };
+    let unit = match unit {
+        document::RevealUnit::Text => Unit::Text,
+        document::RevealUnit::Output => Unit::Output,
+        document::RevealUnit::Lines => Unit::Lines,
+    };
+    reveal.complete(record, unit, units)
 }
 
 struct Body<'a> {
@@ -1299,8 +1341,15 @@ pub(crate) fn playback_detail(
     rate: u32,
 ) -> (Vec<Line<'static>>, bool) {
     let expansion = BTreeMap::new();
-    let detail =
-        content_playback_detail_interactive(s, view, palette, player, rate, (&expansion, None));
+    let reveals = BTreeSet::new();
+    let detail = content_playback_detail_interactive(
+        s,
+        view,
+        palette,
+        player,
+        rate,
+        (&expansion, &reveals, None),
+    );
     (detail.lines, detail.pending)
 }
 
@@ -1310,7 +1359,7 @@ pub(crate) fn content_playback_detail_interactive(
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     content_playback_detail_with_settings(
         s,
@@ -1330,7 +1379,7 @@ pub(crate) fn content_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -1342,11 +1391,11 @@ pub(crate) fn content_playback_detail_with_settings(
             activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
             session: None,
         }),
-        focused_section: sections.1.map(str::to_owned),
+        focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::content(s, view);
-    document.apply_detail_settings(settings, sections.0);
+    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -1366,6 +1415,7 @@ pub(crate) fn grouped_playback_detail(
     rate: u32,
 ) -> (Vec<Line<'static>>, bool) {
     let expansion = BTreeMap::new();
+    let reveals = BTreeSet::new();
     let detail = grouped_playback_detail_interactive(
         s,
         view,
@@ -1373,7 +1423,7 @@ pub(crate) fn grouped_playback_detail(
         palette,
         player,
         rate,
-        (&expansion, None),
+        (&expansion, &reveals, None),
     );
     (detail.lines, detail.pending)
 }
@@ -1386,7 +1436,7 @@ pub(crate) fn grouped_playback_detail_interactive(
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     grouped_playback_detail_with_settings(
         s,
@@ -1408,7 +1458,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -1420,11 +1470,11 @@ pub(crate) fn grouped_playback_detail_with_settings(
             activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
             session: None,
         }),
-        focused_section: sections.1.map(str::to_owned),
+        focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::inference(s, group);
-    document.apply_detail_settings(settings, sections.0);
+    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -1442,7 +1492,7 @@ pub(crate) fn action_playback_detail_interactive(
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     action_playback_detail_with_settings(
         s,
@@ -1464,7 +1514,7 @@ pub(crate) fn action_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -1476,11 +1526,11 @@ pub(crate) fn action_playback_detail_with_settings(
             activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
             session: None,
         }),
-        focused_section: sections.1.map(str::to_owned),
+        focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::action(s, group);
-    document.apply_detail_settings(settings, sections.0);
+    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -1499,7 +1549,7 @@ pub(crate) fn round_detail_with_header(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> (Vec<String>, GroupedDetail) {
     let model = round.model();
     let mut body = Body {
@@ -1512,11 +1562,11 @@ pub(crate) fn round_detail_with_header(
             activity: Some(model.activity()),
             session: None,
         }),
-        focused_section: sections.1.map(str::to_owned),
+        focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::round(s, &round);
-    document.apply_detail_settings(settings, sections.0);
+    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
     let header = document.summary_lines();
     body.document(&document);
     let drop = header.len().min(body.lines.len());
@@ -1692,7 +1742,7 @@ pub(crate) fn supplementary_playback_detail_interactive(
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     supplementary_playback_detail_with_settings(
         s,
@@ -1710,7 +1760,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -1722,11 +1772,11 @@ pub(crate) fn supplementary_playback_detail_with_settings(
             activity: None,
             session: None,
         }),
-        focused_section: sections.1.map(str::to_owned),
+        focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
     };
     let mut document = document::supplementary(s);
-    document.apply_detail_settings(settings, sections.0);
+    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {

@@ -145,6 +145,10 @@ impl App {
             return;
         }
 
+        if self.session_search.is_some() && self.handle_session_search_key(key) {
+            return;
+        }
+
         use crate::shortcuts::Scope;
 
         if let Some(mut prompt) = self.custom_shell.take() {
@@ -539,6 +543,10 @@ impl App {
             }
             KeyCode::Char('d') if ctrl => {
                 self.set_kind(pane::Kind::Detail);
+                return;
+            }
+            KeyCode::Char('f') if ctrl => {
+                self.open_session_search();
                 return;
             }
             KeyCode::Right if ctrl => {

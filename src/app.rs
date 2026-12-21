@@ -23,6 +23,7 @@ use crate::session_view::{SessionView, SessionViewId, Views, WallMode};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
+pub(crate) use search::SearchResult;
 pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
@@ -243,6 +244,8 @@ pub struct HitRects {
     pub(crate) export_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) export_menu: Option<Rect>,
     pub(crate) export_menu_rows: Vec<(Rect, crate::export::SessionExportKind)>,
+    pub(crate) session_search: Option<Rect>,
+    pub(crate) session_search_rows: Vec<(Rect, usize)>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
     /// (stable tab id, owning pane, rect) for each tab drawn last frame.
     pub tabs: Vec<(TabId, crate::bsp::PaneId, Rect)>,
@@ -307,14 +310,14 @@ pub struct FileLink {
     pub text: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PromptInput {
     pub text: Vec<char>,
     pub cursor: usize,
 }
 
 impl PromptInput {
-    fn edit(&mut self, key: KeyEvent) {
+    pub(crate) fn edit(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char(c)
                 if !key
@@ -350,7 +353,7 @@ impl PromptInput {
         }
     }
 
-    fn paste(&mut self, text: &str) {
+    pub(crate) fn paste(&mut self, text: &str) {
         let chars = text.chars().filter_map(|c| match c {
             '\n' | '\r' | '\t' => Some(' '),
             c if c.is_control() => None,
@@ -478,6 +481,7 @@ pub struct App {
     pub custom_shell: Option<CustomShell>,
     pub(crate) export_prompt: Option<ExportPrompt>,
     pub export_menu: Option<ExportMenu>,
+    pub(crate) session_search: Option<search::SessionSearchState>,
     pub settings_page: SettingsPage,
     pub(crate) storage_page: storage::StoragePageState,
     pub(crate) storage_roots_override: Option<crate::storage::StorageRoots>,
@@ -891,6 +895,7 @@ impl App {
             custom_shell: None,
             export_prompt: None,
             export_menu: None,
+            session_search: None,
             settings_page: SettingsPage::default(),
             storage_page: storage::StoragePageState::default(),
             storage_roots_override: None,
@@ -1533,6 +1538,26 @@ impl App {
             .get_mut(session)
             .expect("the record exists")
             .reproject();
+        if let Some(search) = self.session_search.as_ref() {
+            if search.session == session {
+                let revision = self
+                    .ws
+                    .get(session)
+                    .map(SessionRecord::snapshot_revision)
+                    .unwrap_or(u64::MAX);
+                if search.revision != revision
+                    && (search.submitted.is_some() || !search.results.is_empty())
+                {
+                    if let Some(search) = self.session_search.as_mut() {
+                        search.submitted = None;
+                        search.results.clear();
+                        search.selected = 0;
+                        search.scroll = 0;
+                        search.stale = true;
+                    }
+                }
+            }
+        }
         let (exec_slots, context_slots) = {
             let record = self.ws.get(session).expect("the record exists");
             (
@@ -2108,6 +2133,15 @@ impl App {
 
     pub fn handle_paste(&mut self, text: &str) {
         self.clear_text_selection();
+        if let Some(search) = &mut self.session_search {
+            search.input.paste(text);
+            search.submitted = None;
+            search.results.clear();
+            search.selected = 0;
+            search.scroll = 0;
+            search.stale = false;
+            return;
+        }
         if let Some(prompt) = &mut self.layout_name {
             prompt.input.paste(text);
             return;
@@ -2272,6 +2306,7 @@ mod input_mouse;
 mod panes;
 mod persist;
 mod playback;
+mod search;
 mod sessions;
 mod storage;
 mod tab_strip;
@@ -2326,6 +2361,8 @@ mod retention_tests;
 mod round_detail_tests;
 #[cfg(test)]
 mod round_normalization_tests;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod session_history_tests;
 #[cfg(test)]

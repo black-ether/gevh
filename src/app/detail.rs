@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::session::flow::FlowPlace;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DetailId {
@@ -48,6 +48,7 @@ pub(crate) struct TextViewport {
     pub(crate) metadata: bool,
     content_scroll: u16,
     section_expansion: BTreeMap<String, bool>,
+    section_reveals: BTreeSet<String>,
     focused_section: Option<String>,
     reveal_focused_section: bool,
     pub(super) event: Option<DetailTarget>,
@@ -131,6 +132,26 @@ impl TextViewport {
         &self.section_expansion
     }
 
+    pub(crate) fn section_reveals(&self) -> &BTreeSet<String> {
+        &self.section_reveals
+    }
+
+    /// Temporarily open and reveal a section path (ancestors through target),
+    /// focusing the last section without changing global presentation settings.
+    pub(crate) fn focus_section_path(&mut self, path: &[String]) {
+        for key in path {
+            self.section_expansion.insert(key.clone(), true);
+            self.section_reveals.insert(key.clone());
+        }
+        if let Some(key) = path.last() {
+            self.focused_section = Some(key.clone());
+            self.reveal_focused_section = true;
+        } else {
+            self.focused_section = None;
+            self.reveal_focused_section = false;
+        }
+    }
+
     pub(crate) fn focused_section(&self) -> Option<&str> {
         self.focused_section.as_deref()
     }
@@ -164,6 +185,9 @@ impl TextViewport {
             self.section_expansion.remove(key);
         } else {
             self.section_expansion.insert(key.to_owned(), expanded);
+        }
+        if !expanded {
+            self.section_reveals.remove(key);
         }
     }
 }
@@ -794,6 +818,7 @@ impl App {
             }
 
             let expansion = viewport.section_expansion().clone();
+            let reveals = viewport.section_reveals().clone();
             let focused = viewport.focused_section().map(str::to_owned);
             let player = record.playback();
             let previous_serial = flow.last_render_serial;
@@ -815,6 +840,7 @@ impl App {
                 revision,
                 settings,
                 expansion: &expansion,
+                reveals: &reveals,
                 focused: focused.as_deref(),
                 palette,
                 player,
@@ -831,7 +857,6 @@ impl App {
                 };
                 flow.offset = 0;
                 flow.active_round = flow.place.round_id().map(str::to_owned);
-                viewport.reveal_focused_section = false;
                 jump_applied = true;
             } else if home {
                 flow.place = FlowPlace::Session;
@@ -1100,9 +1125,17 @@ impl App {
             return Vec::new();
         };
         let mut sections = Vec::new();
+        let reveals = self
+            .detail_view(pane)
+            .map(|view| view.viewport.section_reveals().clone())
+            .unwrap_or_default();
         if matches!(target.id, DetailId::Supplementary) {
             let mut document = crate::session::document::supplementary(snapshot);
-            document.apply_detail_settings(&self.detail_settings, &BTreeMap::new());
+            document.apply_detail_settings_with_reveals(
+                &self.detail_settings,
+                &BTreeMap::new(),
+                &reveals,
+            );
             sections.extend(
                 document
                     .blocks
@@ -1131,7 +1164,11 @@ impl App {
                 };
                 crate::session::document::content(snapshot, &view)
             };
-            document.apply_detail_settings(&self.detail_settings, &BTreeMap::new());
+            document.apply_detail_settings_with_reveals(
+                &self.detail_settings,
+                &BTreeMap::new(),
+                &reveals,
+            );
             sections.extend(
                 document
                     .blocks

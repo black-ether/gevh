@@ -23,6 +23,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.poll_quit_retention();
     app.settle_zoom();
     app.ensure_layout_strips();
+    app.invalidate_stale_session_search();
     let area = frame.area();
     let palette = app.theme.palette();
     frame
@@ -44,6 +45,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         if let Some(prompt) = &app.export_prompt {
             draw_export_prompt(frame, prompt, &palette);
+        }
+        if app.session_search.is_some() {
+            draw_session_search_popup(frame, app, &palette, &mut hits);
         }
         if app.confirm_quit {
             draw_quit_confirmation(frame, app);
@@ -485,6 +489,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_export_prompt(frame, prompt, &palette);
         hits.file_links.clear();
     }
+    if app.session_search.is_some() {
+        draw_session_search_popup(frame, app, &palette, &mut hits);
+        hits.file_links.clear();
+    }
     if let Some(menu) = app.export_menu {
         let width = 24.min(area.width);
         let height = 4.min(area.height);
@@ -743,6 +751,150 @@ Enter/Esc to close"
             .wrap(Wrap { trim: false }),
         popup,
     );
+}
+
+fn draw_session_search_popup(
+    frame: &mut Frame,
+    app: &mut App,
+    palette: &Palette,
+    hits: &mut HitRects,
+) {
+    let Some(search) = app.session_search.as_ref() else {
+        return;
+    };
+    let screen = frame.area();
+    if screen.width < 36 || screen.height < 8 {
+        return;
+    }
+    let width = screen.width.saturating_sub(4).min(100).max(36);
+    let height = screen.height.saturating_sub(2).min(20).max(8);
+    let popup = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let style = Style::new().fg(Color::White).bg(palette.surface);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Block::bordered().title(" Search session ").style(style),
+        popup,
+    );
+    hits.session_search = Some(popup);
+    let inner = Rect::new(
+        popup.x + 1,
+        popup.y + 1,
+        popup.width.saturating_sub(2),
+        popup.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+    let query: String = search.input.text.iter().collect();
+    let query_span = if query.is_empty() {
+        Span::styled("Type to search", Style::new().fg(palette.muted))
+    } else {
+        Span::styled(query.clone(), Style::new().fg(Color::White))
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("Query › ", Style::new().fg(palette.accent).bold()),
+            query_span,
+        ])),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let status = if search.stale {
+        "Session changed · press Enter to search again".to_owned()
+    } else if let Some(_) = &search.submitted {
+        if search.results.is_empty() {
+            "0 matches".to_owned()
+        } else {
+            format!(
+                "{} match{} · {}/{}",
+                search.results.len(),
+                if search.results.len() == 1 { "" } else { "es" },
+                search.selected.min(search.results.len() - 1) + 1,
+                search.results.len()
+            )
+        }
+    } else if query.trim().is_empty() {
+        "Enter a query, then Enter to search".to_owned()
+    } else {
+        "Enter to search".to_owned()
+    };
+    frame.render_widget(
+        Paragraph::new(status).style(Style::new().fg(palette.muted)),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+    let footer_height = u16::from(inner.height >= 4);
+    let results_y = inner.y + 2;
+    let results_end = inner.bottom().saturating_sub(footer_height);
+    let rows = results_end.saturating_sub(results_y) as usize;
+    if rows > 0 && !search.results.is_empty() {
+        let first = if search.selected < search.scroll {
+            search.selected
+        } else if search.selected >= search.scroll.saturating_add(rows) {
+            search.selected + 1 - rows
+        } else {
+            search.scroll
+        };
+        for offset in 0..rows {
+            let index = first + offset;
+            let Some(result) = search.results.get(index) else {
+                break;
+            };
+            let rect = Rect::new(inner.x, results_y + offset as u16, inner.width, 1);
+            let line = search_result_line(result, index == search.selected, palette);
+            frame.render_widget(Paragraph::new(line), rect);
+            hits.session_search_rows.push((rect, index));
+        }
+    }
+    if footer_height > 0 {
+        frame.render_widget(
+            Paragraph::new(" Enter search/select · Up/Down results · Esc close")
+                .style(Style::new().fg(palette.muted)),
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        );
+    }
+}
+
+fn search_result_line(
+    result: &crate::app::SearchResult,
+    selected: bool,
+    palette: &Palette,
+) -> Line<'static> {
+    let base = if selected {
+        Style::new().fg(Color::White).bg(palette.raised)
+    } else {
+        Style::new().fg(Color::Rgb(220, 224, 235))
+    };
+    let prefix = if selected { "› " } else { "  " };
+    let label = format!("{} · {} · ", result.identifier(), result.section_label);
+    let chars: Vec<char> = result.snippet.chars().collect();
+    let start = result.highlight.0.min(chars.len());
+    let end = result.highlight.1.max(start).min(chars.len());
+    let before: String = chars[..start].iter().collect();
+    let matched: String = chars[start..end].iter().collect();
+    let after: String = chars[end..].iter().collect();
+    let highlight = Style::new()
+        .fg(palette.background)
+        .bg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = vec![
+        Span::styled(
+            prefix,
+            Style::new()
+                .fg(palette.accent)
+                .bg(base.bg.unwrap_or(palette.surface)),
+        ),
+        Span::styled(label, base.fg(palette.muted)),
+        Span::styled(before, base),
+    ];
+    if !matched.is_empty() {
+        spans.push(Span::styled(matched, highlight));
+    }
+    spans.push(Span::styled(after, base));
+    Line::from(spans).style(base)
 }
 
 fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
@@ -3332,11 +3484,12 @@ fn draw_detail_tab(
                         } else {
                             let playback_for_detail =
                                 detail_record.and_then(|record| record.playback());
-                            let (section_expansion, focused_section) = app
+                            let (section_expansion, section_reveals, focused_section) = app
                                 .detail_view(pane)
                                 .map(|view| {
                                     (
                                         view.viewport.section_expansion().clone(),
+                                        view.viewport.section_reveals().clone(),
                                         view.viewport.focused_section().map(str::to_owned),
                                     )
                                 })
@@ -3348,7 +3501,11 @@ fn draw_detail_tab(
                                 playback_for_detail,
                                 app.win.reveal_rate,
                                 &app.detail_settings,
-                                (&section_expansion, focused_section.as_deref()),
+                                (
+                                    &section_expansion,
+                                    &section_reveals,
+                                    focused_section.as_deref(),
+                                ),
                             );
                             (header, Some(rendered))
                         }
@@ -3525,11 +3682,12 @@ fn draw_detail_tab(
             return;
         };
         let playback_for_detail = detail_record.and_then(|record| record.playback());
-        let (section_expansion, focused_section) = app
+        let (section_expansion, section_reveals, focused_section) = app
             .detail_view(pane)
             .map(|view| {
                 (
                     view.viewport.section_expansion().clone(),
+                    view.viewport.section_reveals().clone(),
                     view.viewport.focused_section().map(str::to_owned),
                 )
             })
@@ -3547,7 +3705,11 @@ fn draw_detail_tab(
                 playback_for_detail,
                 app.win.reveal_rate,
                 &app.detail_settings,
-                (&section_expansion, focused_section.as_deref()),
+                (
+                    &section_expansion,
+                    &section_reveals,
+                    focused_section.as_deref(),
+                ),
             );
             (rendered.lines, rendered.sections, rendered.pending)
         };
@@ -3581,11 +3743,12 @@ fn draw_detail_tab(
         let playback_for_detail = detail_record.and_then(|record| record.playback());
         let action = detail_record.and_then(|record| record.projection().wall.action(view.id));
         let group = detail_record.and_then(|record| record.projection().group(view.id));
-        let (section_expansion, focused_section) = app
+        let (section_expansion, section_reveals, focused_section) = app
             .detail_view(pane)
             .map(|view| {
                 (
                     view.viewport.section_expansion().clone(),
+                    view.viewport.section_reveals().clone(),
                     view.viewport.focused_section().map(str::to_owned),
                 )
             })
@@ -3622,7 +3785,11 @@ fn draw_detail_tab(
                         playback_for_detail,
                         app.win.reveal_rate,
                         &app.detail_settings,
-                        (&section_expansion, focused_section.as_deref()),
+                        (
+                            &section_expansion,
+                            &section_reveals,
+                            focused_section.as_deref(),
+                        ),
                     )
                     .1
                 });
@@ -3639,7 +3806,11 @@ fn draw_detail_tab(
                             playback_for_detail,
                             app.win.reveal_rate,
                             &app.detail_settings,
-                            (&section_expansion, focused_section.as_deref()),
+                            (
+                                &section_expansion,
+                                &section_reveals,
+                                focused_section.as_deref(),
+                            ),
                         );
                         detail_sections = rendered.sections;
                         (rendered.lines, rendered.pending)
@@ -3653,7 +3824,11 @@ fn draw_detail_tab(
                             playback_for_detail,
                             app.win.reveal_rate,
                             &app.detail_settings,
-                            (&section_expansion, focused_section.as_deref()),
+                            (
+                                &section_expansion,
+                                &section_reveals,
+                                focused_section.as_deref(),
+                            ),
                         );
                         detail_sections = rendered.sections;
                         (rendered.lines, rendered.pending)
@@ -3666,7 +3841,11 @@ fn draw_detail_tab(
                             playback_for_detail,
                             app.win.reveal_rate,
                             &app.detail_settings,
-                            (&section_expansion, focused_section.as_deref()),
+                            (
+                                &section_expansion,
+                                &section_reveals,
+                                focused_section.as_deref(),
+                            ),
                         );
                         detail_sections = rendered.sections;
                         (rendered.lines, rendered.pending)

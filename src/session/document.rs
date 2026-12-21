@@ -467,7 +467,18 @@ impl Document {
         settings: &DetailSettings,
         expansion: &BTreeMap<String, bool>,
     ) {
-        self.apply_detail_settings_mode(settings, expansion, false);
+        self.apply_detail_settings_with_reveals(settings, expansion, &BTreeSet::new());
+    }
+
+    /// Apply settings with temporary per-section reveals that also expose
+    /// sections globally configured hidden (used for search result landing).
+    pub(crate) fn apply_detail_settings_with_reveals(
+        &mut self,
+        settings: &DetailSettings,
+        expansion: &BTreeMap<String, bool>,
+        reveals: &BTreeSet<String>,
+    ) {
+        self.apply_detail_settings_mode(settings, expansion, reveals, false);
     }
 
     /// Apply settings while retaining folded subtrees in the block stream.
@@ -477,13 +488,14 @@ impl Document {
         settings: &DetailSettings,
         expansion: &BTreeMap<String, bool>,
     ) {
-        self.apply_detail_settings_mode(settings, expansion, true);
+        self.apply_detail_settings_mode(settings, expansion, &BTreeSet::new(), true);
     }
 
     fn apply_detail_settings_mode(
         &mut self,
         settings: &DetailSettings,
         expansion: &BTreeMap<String, bool>,
+        reveals: &BTreeSet<String>,
         preserve_fold: bool,
     ) {
         let old = std::mem::take(&mut self.blocks);
@@ -534,7 +546,9 @@ impl Document {
                 let explicit = block
                     .section_kind
                     .and_then(|kind| settings.explicit_state_including_parent(kind));
-                let state = if explicit == Some(SectionState::Hide) {
+                let state = if reveals.contains(&block.section_key) {
+                    SectionState::Open
+                } else if explicit == Some(SectionState::Hide) {
                     SectionState::Hide
                 } else if let Some(expanded) = expansion.get(&block.section_key) {
                     if *expanded {

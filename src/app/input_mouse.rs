@@ -329,6 +329,10 @@ impl App {
             self.export_prompt = None;
             return;
         }
+        if self.session_search.is_some() {
+            self.handle_session_search_mouse(m);
+            return;
+        }
         if let Some(menu) = self.export_menu {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 let point = (m.column, m.row).into();
