@@ -158,6 +158,7 @@ struct FlowDocKey {
     focused: Option<String>,
     expansion: BTreeMap<String, bool>,
     reveal: Option<FlowRevealKey>,
+    palette: Palette,
 }
 
 struct FlowDoc {
@@ -457,6 +458,7 @@ impl FlowCache {
             focused,
             expansion: local_expansion,
             reveal: input.reveal_key(),
+            palette: *input.palette,
         };
         let existing = self
             .docs
@@ -1488,27 +1490,9 @@ pub(crate) fn action_playback_detail_with_settings(
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn round_playback_detail_interactive(
-    s: &Session,
-    round: crate::session::RoundResource<'_>,
-    palette: &Palette,
-    player: Option<&crate::session::playback::Playback>,
-    rate: u32,
-    sections: (&BTreeMap<String, bool>, Option<&str>),
-) -> GroupedDetail {
-    round_playback_detail_with_settings(
-        s,
-        round,
-        palette,
-        player,
-        rate,
-        &DetailSettings::default(),
-        sections,
-    )
-}
-
-pub(crate) fn round_playback_detail_with_settings(
+/// Build one Round Detail document once, returning its compact fixed header
+/// lines and the interactive body with that header already removed.
+pub(crate) fn round_detail_with_header(
     s: &Session,
     round: crate::session::RoundResource<'_>,
     palette: &Palette,
@@ -1516,7 +1500,7 @@ pub(crate) fn round_playback_detail_with_settings(
     rate: u32,
     settings: &DetailSettings,
     sections: (&BTreeMap<String, bool>, Option<&str>),
-) -> GroupedDetail {
+) -> (Vec<String>, GroupedDetail) {
     let model = round.model();
     let mut body = Body {
         lines: vec![],
@@ -1533,13 +1517,24 @@ pub(crate) fn round_playback_detail_with_settings(
     };
     let mut document = document::round(s, &round);
     document.apply_detail_settings(settings, sections.0);
+    let header = document.summary_lines();
     body.document(&document);
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    GroupedDetail {
-        lines: body.lines,
-        pending,
-        sections: body.sections,
+    let drop = header.len().min(body.lines.len());
+    if drop > 0 {
+        body.lines.drain(0..drop);
+        for section in &mut body.sections {
+            section.line = section.line.saturating_sub(drop);
+        }
     }
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    (
+        header,
+        GroupedDetail {
+            lines: body.lines,
+            pending,
+            sections: body.sections,
+        },
+    )
 }
 
 fn full_usage_text(usage: &semantic::Tokens) -> String {

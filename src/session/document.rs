@@ -372,33 +372,14 @@ impl Document {
     }
 
     fn number_progress(&mut self, session: &Session) {
-        let mut lines = BTreeSet::new();
-        for activity in &session.activities {
-            for occurrence in &activity.details {
-                if Session::role(occurrence) == Role::Commentary {
-                    lines.insert(occurrence.line);
-                }
-            }
-            if let Some(round) = &activity.round {
-                for occurrence in round.outputs.iter().chain(round.inputs.iter()) {
-                    if Session::role(occurrence) == Role::Commentary {
-                        lines.insert(occurrence.line);
-                    }
-                }
-            }
-        }
-        let numbers: BTreeMap<usize, usize> = lines
-            .into_iter()
-            .enumerate()
-            .map(|(index, line)| (line, index + 1))
-            .collect();
+        let projection = session.semantic_projection();
         for block in &mut self.blocks {
             if block.section_kind != Some(SectionKind::Progress) {
                 continue;
             }
             let Some(number) = block
                 .progress_record
-                .and_then(|line| numbers.get(&line).copied())
+                .and_then(|line| projection.progress_number(line))
             else {
                 continue;
             };
@@ -4284,6 +4265,26 @@ fn push_round_header(document: &mut Document, round: &RoundResource<'_>) {
     );
 }
 
+impl Document {
+    /// Compact summary lines after presentation settings are applied.
+    pub(crate) fn summary_lines(&self) -> Vec<String> {
+        self.blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Summary(parts) => {
+                    let text = parts
+                        .iter()
+                        .map(|part| part.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    (!text.is_empty()).then_some(text)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// Compact header lines after presentation settings are applied.
 pub(crate) fn round_summary_lines(
     round: &RoundResource<'_>,
@@ -4292,21 +4293,7 @@ pub(crate) fn round_summary_lines(
     let mut document = Document::new();
     push_round_header(&mut document, round);
     document.apply_detail_settings(settings, &BTreeMap::new());
-    document
-        .blocks
-        .iter()
-        .filter_map(|block| match &block.kind {
-            BlockKind::Summary(parts) => {
-                let text = parts
-                    .iter()
-                    .map(|part| part.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                (!text.is_empty()).then_some(text)
-            }
-            _ => None,
-        })
-        .collect()
+    document.summary_lines()
 }
 
 /// Compact header used when a valid round has no context occurrences to list.

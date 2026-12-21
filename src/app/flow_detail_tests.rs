@@ -814,6 +814,41 @@ fn flow_bounded_rendering_and_direct_jumps_do_not_depend_on_preceding_rounds() {
 }
 
 #[test]
+fn flow_theme_change_refreshes_cached_document_colours() {
+    let (mut app, detail) = flow_app("codex.jsonl", Some(0));
+    let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
+    frame(&mut app, &mut terminal);
+    let pane = app
+        .hits
+        .pane_rects
+        .iter()
+        .find(|(pane, _)| *pane == detail)
+        .map(|(_, rect)| *rect)
+        .expect("detail pane");
+    let has_color = |terminal: &Terminal<TestBackend>, color| {
+        let buffer = terminal.backend().buffer();
+        (pane.y..pane.bottom()).any(|y| (pane.x..pane.right()).any(|x| buffer[(x, y)].fg == color))
+    };
+    let old_accent = app.theme.palette().accent;
+    assert!(
+        has_color(&terminal, old_accent),
+        "Flow rendered without accent"
+    );
+    app.theme = app.theme.next();
+    let new_accent = app.theme.palette().accent;
+    assert_ne!(new_accent, old_accent);
+    frame(&mut app, &mut terminal);
+    assert!(
+        has_color(&terminal, new_accent),
+        "Flow cache kept the old palette after a theme change"
+    );
+    assert!(
+        !has_color(&terminal, old_accent),
+        "Flow cache retained old accent colour"
+    );
+}
+
+#[test]
 fn flow_measure_external_recording() {
     let Ok(path) = std::env::var("GEVH_FLOW_MEASURE") else {
         return;

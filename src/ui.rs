@@ -3245,6 +3245,9 @@ fn draw_detail_tab(
             ev.file.clone(),
         )
     };
+    let expanded = app
+        .detail_view(pane)
+        .is_some_and(|view| view.viewport.metadata);
     let is_round_target = imported.as_ref().is_some_and(|(s, _)| {
         !in_context
             && target_activity
@@ -3252,7 +3255,7 @@ fn draw_detail_tab(
                 .and_then(|id| s.access().round(id))
                 .is_some()
     });
-    let round_header_lines = if is_round_target {
+    let (round_header_lines, mut prepared_round) = if is_round_target {
         imported
             .as_ref()
             .and_then(|(s, _)| {
@@ -3260,12 +3263,42 @@ fn draw_detail_tab(
                     .as_deref()
                     .and_then(|id| s.access().round(id))
                     .map(|round| {
-                        crate::session::document::round_summary_lines(&round, &app.detail_settings)
+                        if expanded {
+                            (
+                                crate::session::document::round_summary_lines(
+                                    &round,
+                                    &app.detail_settings,
+                                ),
+                                None,
+                            )
+                        } else {
+                            let playback_for_detail =
+                                detail_record.and_then(|record| record.playback());
+                            let (section_expansion, focused_section) = app
+                                .detail_view(pane)
+                                .map(|view| {
+                                    (
+                                        view.viewport.section_expansion().clone(),
+                                        view.viewport.focused_section().map(str::to_owned),
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let (header, rendered) = crate::execution::round_detail_with_header(
+                                s,
+                                round,
+                                &palette,
+                                playback_for_detail,
+                                app.win.reveal_rate,
+                                &app.detail_settings,
+                                (&section_expansion, focused_section.as_deref()),
+                            );
+                            (header, Some(rendered))
+                        }
                     })
             })
             .unwrap_or_default()
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let fixed: u16;
     let mut body_timing = None;
@@ -3428,9 +3461,6 @@ fn draw_detail_tab(
         app.detail_view_mut(pane).viewport.fit(0, 0);
         return;
     }
-    let expanded = app
-        .detail_view(pane)
-        .is_some_and(|view| view.viewport.metadata);
     if supplementary_target {
         let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
             app.detail_view_mut(pane).viewport.fit(0, 0);
@@ -3464,14 +3494,9 @@ fn draw_detail_tab(
             (rendered.lines, rendered.sections, rendered.pending)
         };
         if !expanded && app.metadata_section_visible() {
-            append_metadata_section(
-                &mut lines,
-                &mut sections,
-                app,
-                pane,
-                &palette,
-                crate::execution::supplementary_metadata(s),
-            );
+            append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
+                crate::execution::supplementary_metadata(s)
+            });
         }
         if pending {
             if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
@@ -3531,22 +3556,18 @@ fn draw_detail_tab(
             }
         } else {
             let (mut lines, unfinished) = if let Some(round) = round {
-                let mut rendered = crate::execution::round_playback_detail_with_settings(
-                    s,
-                    round,
-                    &palette,
-                    playback_for_detail,
-                    app.win.reveal_rate,
-                    &app.detail_settings,
-                    (&section_expansion, focused_section.as_deref()),
-                );
-                let drop = round_header_lines.len().min(rendered.lines.len());
-                if drop > 0 {
-                    rendered.lines.drain(0..drop);
-                    for section in &mut rendered.sections {
-                        section.line = section.line.saturating_sub(drop);
-                    }
-                }
+                let rendered = prepared_round.take().unwrap_or_else(|| {
+                    crate::execution::round_detail_with_header(
+                        s,
+                        round,
+                        &palette,
+                        playback_for_detail,
+                        app.win.reveal_rate,
+                        &app.detail_settings,
+                        (&section_expansion, focused_section.as_deref()),
+                    )
+                    .1
+                });
                 detail_sections = rendered.sections;
                 (rendered.lines, rendered.pending)
             } else {
@@ -3667,29 +3688,39 @@ fn draw_detail_tab(
             }
         }
         if !expanded && app.metadata_section_visible() {
-            let metadata_lines = if let Some(i) = input {
-                crate::execution::input_detail(s, i, &view, &palette, true, playback_for_detail)
-            } else {
-                let activity = s.resolve(view.id).unwrap();
-                if let Some(round) = round {
-                    crate::execution::round_metadata(s, round)
-                } else {
-                    match (action, group) {
-                        (Some(action), _) => crate::execution::action_metadata(s, activity, action),
-                        (None, Some(group)) => {
-                            crate::execution::grouped_metadata(s, activity, group)
-                        }
-                        (None, None) => crate::execution::metadata(s, activity),
-                    }
-                }
-            };
             append_metadata_section(
                 &mut lines,
                 &mut detail_sections,
                 app,
                 pane,
                 &palette,
-                metadata_lines,
+                || {
+                    if let Some(i) = input {
+                        crate::execution::input_detail(
+                            s,
+                            i,
+                            &view,
+                            &palette,
+                            true,
+                            playback_for_detail,
+                        )
+                    } else {
+                        let activity = s.resolve(view.id).unwrap();
+                        if let Some(round) = round {
+                            crate::execution::round_metadata(s, round)
+                        } else {
+                            match (action, group) {
+                                (Some(action), _) => {
+                                    crate::execution::action_metadata(s, activity, action)
+                                }
+                                (None, Some(group)) => {
+                                    crate::execution::grouped_metadata(s, activity, group)
+                                }
+                                (None, None) => crate::execution::metadata(s, activity),
+                            }
+                        }
+                    }
+                },
             );
         }
         if pending {
@@ -3845,7 +3876,7 @@ fn append_metadata_section(
     app: &App,
     pane: crate::bsp::PaneId,
     palette: &Palette,
-    mut metadata_lines: Vec<Line<'static>>,
+    metadata: impl FnOnce() -> Vec<Line<'static>>,
 ) {
     use crate::detail_settings::{SectionKind, SectionState};
     let state = app.detail_settings.state(SectionKind::Metadata);
@@ -3874,6 +3905,7 @@ fn append_metadata_section(
         collapsed: !expanded,
     });
     if expanded {
+        let mut metadata_lines = metadata();
         if metadata_lines
             .first()
             .is_some_and(|line| line.to_string().trim() == "Metadata")
@@ -5513,5 +5545,42 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(!row(&terminal, 0).contains("GPU"));
         assert!(!row(&terminal, 11).contains(" text "));
+    }
+
+    #[test]
+    fn collapsed_metadata_section_does_not_construct_metadata_lines() {
+        use crate::detail_settings::{SectionKind, SectionState};
+        let mut app = App::new();
+        let pane = app.win.layout.focus();
+        let palette = app.theme.palette();
+        app.detail_settings
+            .set_section(SectionKind::Metadata, SectionState::Fold);
+        let mut lines = vec![Line::raw("body")];
+        let mut sections = Vec::new();
+        append_metadata_section(&mut lines, &mut sections, &app, pane, &palette, || {
+            panic!("collapsed metadata section constructed its body lines")
+        });
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].collapsed);
+        assert!(lines
+            .iter()
+            .any(|line| line.to_string().contains("▸ Metadata")));
+
+        app.detail_settings
+            .set_section(SectionKind::Metadata, SectionState::Open);
+        let mut lines = Vec::new();
+        let mut sections = Vec::new();
+        append_metadata_section(&mut lines, &mut sections, &app, pane, &palette, || {
+            vec![Line::raw("Metadata"), Line::raw("Response ID")]
+        });
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>(),
+            vec!["▾ Metadata".to_owned(), "Response ID".to_owned()]
+        );
+        assert_eq!(sections.len(), 1);
+        assert!(!sections[0].collapsed);
     }
 }

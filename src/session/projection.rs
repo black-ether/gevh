@@ -132,6 +132,7 @@ pub(crate) struct SemanticProjection {
     pub(crate) executions: Vec<ProjectedExecution>,
     pub(crate) execution_by_activity: Vec<Option<usize>>,
     pub(crate) usage: super::hierarchy::UsageSummary,
+    progress_numbers: BTreeMap<usize, usize>,
 }
 
 impl SemanticProjection {
@@ -150,6 +151,9 @@ impl SemanticProjection {
     }
     pub(crate) fn association(&self, activity_index: usize) -> &AssociationProjection {
         &self.associations[activity_index]
+    }
+    pub(crate) fn progress_number(&self, line: usize) -> Option<usize> {
+        self.progress_numbers.get(&line).copied()
     }
 }
 
@@ -1289,6 +1293,26 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
             .iter()
             .filter_map(|round| session.activities[round.activity_index].round.as_ref()),
     );
+    let mut progress_lines = BTreeSet::new();
+    for activity in &session.activities {
+        for occurrence in &activity.details {
+            if Session::role(occurrence) == Role::Commentary {
+                progress_lines.insert(occurrence.line);
+            }
+        }
+        if let Some(round) = &activity.round {
+            for occurrence in round.outputs.iter().chain(round.inputs.iter()) {
+                if Session::role(occurrence) == Role::Commentary {
+                    progress_lines.insert(occurrence.line);
+                }
+            }
+        }
+    }
+    let progress_numbers = progress_lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| (line, index + 1))
+        .collect();
     SemanticProjection {
         execution_order,
         activity_by_id,
@@ -1305,5 +1329,6 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         executions,
         execution_by_activity,
         usage,
+        progress_numbers,
     }
 }

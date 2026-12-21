@@ -831,6 +831,86 @@ fn progress_sections_are_numbered_in_session_order_and_stable_under_settings() {
     assert_eq!(ordinal, 1);
 }
 
+fn progress_numbers(session: &crate::session::Session) -> Vec<usize> {
+    use crate::session::document::{self, BlockKind};
+    let access = session.access();
+    let rounds: Vec<_> = access.rounds().collect();
+    let mut numbers = Vec::new();
+    for round in &rounds {
+        let document = document::round(session, round);
+        for block in &document.blocks {
+            if block.section_kind != Some(SectionKind::Progress) {
+                continue;
+            }
+            let BlockKind::Section(title) = &block.kind else {
+                continue;
+            };
+            let number = title
+                .strip_prefix("Progress ")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_else(|| panic!("unnumbered progress section {title}"));
+            numbers.push(number);
+        }
+    }
+    numbers
+}
+
+#[test]
+fn progress_numbering_stays_stable_across_playback_and_live_growth() {
+    let path = Path::new("tests/fixtures/codex.jsonl");
+    let full = crate::session::import("codex", path).unwrap();
+    let full_numbers = progress_numbers(&full);
+    assert!(full_numbers.len() >= 2, "{full_numbers:?}");
+    assert_eq!(
+        full_numbers,
+        (1..=full_numbers.len()).collect::<Vec<_>>(),
+        "{full_numbers:?}"
+    );
+
+    // Playback exposes a prefix of the recording; numbering must match the
+    // session-wide order and extend as later records are revealed.
+    let (mut playback, loaded) = crate::session::playback::Playback::load("codex", path).unwrap();
+    assert_eq!(progress_numbers(&loaded), full_numbers);
+    let mut finalized = None;
+    playback.seek(std::time::Duration::from_secs(40), &mut finalized);
+    let prefix = playback.open().expect("mid-recording snapshot");
+    let prefix_numbers = progress_numbers(prefix);
+    assert!(
+        !prefix_numbers.is_empty(),
+        "expected progress before seek point"
+    );
+    assert!(prefix_numbers.len() < full_numbers.len());
+    assert_eq!(prefix_numbers, full_numbers[..prefix_numbers.len()]);
+    playback.seek(std::time::Duration::MAX, &mut finalized);
+    let complete = finalized.as_ref().or_else(|| playback.open()).unwrap();
+    assert_eq!(progress_numbers(complete), full_numbers);
+
+    // Live growth appends records incrementally; existing progress numbers
+    // must remain a stable prefix of the later snapshot's numbering.
+    let mut reader = crate::session::Ingestor::new("codex", path).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let mut live_prefix: Option<Vec<usize>> = None;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        reader.push(line);
+        let numbers = progress_numbers(reader.snapshot());
+        if numbers.is_empty() {
+            continue;
+        }
+        if let Some(previous) = &live_prefix {
+            assert_eq!(
+                numbers.get(..previous.len()),
+                Some(previous.as_slice()),
+                "live growth renumbered progress: {previous:?} -> {numbers:?}"
+            );
+        }
+        live_prefix = Some(numbers);
+    }
+    let live_numbers = progress_numbers(&reader.finish());
+    assert_eq!(live_numbers, full_numbers);
+    let prefix = live_prefix.expect("progress appears before EOF");
+    assert_eq!(prefix, full_numbers[..prefix.len()]);
+}
+
 #[test]
 fn pin_and_settings_buttons_are_separated_with_disjoint_hit_regions() {
     let session = crate::session::import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();

@@ -9,7 +9,7 @@ pub enum Theme {
     Plum,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub background: Color,
     pub surface: Color,
