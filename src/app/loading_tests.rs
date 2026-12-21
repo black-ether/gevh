@@ -417,6 +417,121 @@ fn recording_growth_during_loading_is_outside_captured_boundary_and_follow_track
 }
 
 #[test]
+fn recorded_to_live_follow_publishes_incremental_command_links_on_growth() {
+    use crate::session::{Evidence, Kind, Link};
+    let dir = crate::temp::TestDir::new("recorded-to-live");
+    let path = dir.join("recording.jsonl");
+    let t0 = 1_767_225_600_000u64;
+    let rows = vec![
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": t0.to_string(),
+            "metadata": {},
+            "payload": {
+                "type": "function_call",
+                "name": "exec",
+                "call_id": "call-a",
+                "arguments": "{\"cmd\":\"one\"}",
+                "turn_id": "t1",
+            },
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": (t0 + 10).to_string(),
+            "metadata": {},
+            "payload": {
+                "type": "function_call",
+                "name": "exec",
+                "call_id": "call-b",
+                "arguments": "{\"cmd\":\"two\"}",
+                "turn_id": "t1",
+            },
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": (t0 + 100).to_string(),
+            "payload": {
+                "type": "item_completed",
+                "started_at_ms": t0 + 100,
+                "completed_at_ms": t0 + 150,
+                "turn_id": "t1",
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "cmd-late",
+                    "command": "unmatched-script",
+                    "cwd": "C:/repo",
+                    "aggregated_output": "shared-late",
+                    "status": "completed",
+                    "exit_code": 0,
+                },
+            },
+        }),
+    ];
+    let mut text = String::new();
+    for row in &rows {
+        text.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(&path, text).unwrap();
+    let parent = |snapshot: &crate::session::Session| {
+        snapshot
+            .activities
+            .iter()
+            .filter(|activity| activity.kind == Kind::Command)
+            .flat_map(|activity| activity.links.iter())
+            .find_map(|link| match link {
+                Link::Parent { parent, evidence } => Some((parent.clone(), *evidence)),
+                _ => None,
+            })
+    };
+    let mut app = App::load_recording("codex", &path).unwrap();
+    let id = app.ws.default_session_id().unwrap();
+    assert_eq!(parent(app.ws.get(id).unwrap().snapshot().unwrap()), None);
+    let tool_id = app
+        .ws
+        .get(id)
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .activities
+        .iter()
+        .find(|activity| activity.kind == Kind::Tool)
+        .unwrap()
+        .id
+        .clone();
+    assert!(app
+        .ws
+        .follow_existing_live(id, path.clone(), "codex")
+        .unwrap());
+    let late = serde_json::json!({
+        "type": "response_item",
+        "timestamp": (t0 + 200).to_string(),
+        "metadata": {},
+        "payload": {
+            "type": "function_call_output",
+            "call_id": "call-a",
+            "output": "shared-late",
+        },
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, format!("{late}\n").as_bytes()).unwrap();
+    drop(file);
+    let expected = Some((tool_id, Evidence::Inferred));
+    wait_until(&mut app, |app| {
+        app.ws.get(id).is_some_and(|record| {
+            record
+                .snapshot()
+                .is_some_and(|snapshot| parent(snapshot) == expected)
+        })
+    });
+    let record = app.ws.get(id).unwrap();
+    assert!(record.live().unwrap().reader.is_some());
+    assert_eq!(parent(record.snapshot().unwrap()), expected);
+}
+
+#[test]
 fn truncation_during_capture_fails_with_actionable_error() {
     let (_dir, path) = temp_copy("load-truncate", &fixture("codex.jsonl"));
     let cancel = AtomicBool::new(false);

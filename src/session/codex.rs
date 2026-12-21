@@ -1715,7 +1715,7 @@ impl State {
         }
         Some(i)
     }
-    pub fn read(&mut self, s: &mut Session, n: usize, row: &Value) {
+    pub fn read(&mut self, s: &mut Session, n: usize, row: &Value, policy: IngestionPolicy) {
         let p = &row["payload"];
         let k = p["type"].as_str().unwrap_or("");
         let obs = |event: &str| observe(n, row, p, event);
@@ -2133,7 +2133,7 @@ impl State {
         }
         let reconcile = self.reconcile_dirty;
         self.reconcile_dirty = false;
-        if reconcile && !self.commands.is_empty() {
+        if reconcile && !self.commands.is_empty() && policy == IngestionPolicy::Incremental {
             self.reconcile_commands(s);
         }
     }

@@ -1,5 +1,5 @@
 //! Timed delivery of a fixed capture. Only Ingestor interprets the records.
-use super::{gev, Ingestor, Session, Value};
+use super::{gev, IngestionPolicy, Ingestor, Session, Value};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -161,6 +161,7 @@ impl Playback {
         bytes: Vec<u8>,
         mut control: Option<(&AtomicBool, u64, &mut dyn FnMut(LoadProgress))>,
     ) -> Result<(Self, Session), LoadError> {
+        reader.set_policy(IngestionPolicy::CompleteRecording);
         let mut records = Vec::new();
         let mut sidecars = BTreeMap::new();
         let mut previous = None;
@@ -320,6 +321,8 @@ impl Playback {
     }
 
     fn rewind(&mut self, finalized: &mut Option<Session>) {
+        // Playback prefixes expose intermediate snapshots, so reconstruction
+        // always uses the incremental default policy.
         let mut reader = Ingestor::at_path(&self.adapter, self.path.clone()).unwrap();
         reader.sidecars = Some(self.sidecars.clone());
         self.reader = Some(reader);

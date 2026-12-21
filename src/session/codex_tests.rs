@@ -343,6 +343,98 @@ fn fingerprint(session: &Session) -> String {
     out
 }
 
+fn section_digest(out: &mut String, name: &str, bytes: &[u8]) {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(hash.len() * 2);
+    for byte in hash {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    writeln!(out, "{name}={}:{hex}", bytes.len()).unwrap();
+}
+
+fn full_fingerprint(session: &Session) -> String {
+    let mut out = String::new();
+    section_digest(&mut out, "base", fingerprint(session).as_bytes());
+    section_digest(
+        &mut out,
+        "raw_records",
+        &serde_json::to_vec(&session.raw_records).expect("serialize raw records"),
+    );
+    section_digest(
+        &mut out,
+        "wall",
+        format!("{:?}", wall_projection(session)).as_bytes(),
+    );
+    let context = crate::context::Context::new(session);
+    let mut context_state = String::new();
+    writeln!(
+        context_state,
+        "count={} references={:?}",
+        context.count, context.references
+    )
+    .unwrap();
+    for (index, row) in context.rows.iter().enumerate() {
+        writeln!(
+            context_state,
+            "row[{index}](id={:?},start={},dot={})",
+            row.id, row.start, row.dot
+        )
+        .unwrap();
+        for slot in row.start..=row.dot {
+            if let Some(input) = context.input(session, slot) {
+                writeln!(
+                    context_state,
+                    "input[{slot}](number={},index={},model={:?},line={},role={:?},origin={:?},prior={:?})",
+                    input.number,
+                    input.index,
+                    input.model.id,
+                    input.item.line,
+                    input.item.role,
+                    input.origin,
+                    input.prior,
+                )
+                .unwrap();
+            } else {
+                writeln!(context_state, "dot[{slot}]").unwrap();
+            }
+        }
+    }
+    section_digest(&mut out, "context", context_state.as_bytes());
+    let access = session.access();
+    section_digest(
+        &mut out,
+        "transcript",
+        session.markdown().transcript().as_bytes(),
+    );
+    section_digest(
+        &mut out,
+        "execution_document",
+        access.markdown_execution().as_bytes(),
+    );
+    let rounds: Vec<&str> = access.rounds().map(|round| round.id()).collect();
+    let samples: Vec<&str> = if rounds.len() <= 3 {
+        rounds
+    } else {
+        vec![
+            rounds[0],
+            rounds[rounds.len() / 2],
+            rounds[rounds.len() - 1],
+        ]
+    };
+    let mut round_documents = String::new();
+    for id in samples {
+        writeln!(
+            round_documents,
+            "round[{id}]={}",
+            access.markdown_context_round(id).unwrap_or_default()
+        )
+        .unwrap();
+    }
+    section_digest(&mut out, "round_detail_samples", round_documents.as_bytes());
+    out
+}
+
 fn fixture_paths() -> Vec<(&'static str, &'static str)> {
     vec![
         ("codex", "tests/fixtures/codex.jsonl"),
@@ -421,6 +513,59 @@ fn q4p2_fingerprint_probe() {
     write_fingerprints(Path::new(&out_dir), Path::new(&reference_dir));
 }
 
+#[test]
+#[ignore = "requires GEVH_Q4P6_FINGERPRINT_OUT and GEVH_Q4P6_REFERENCE_DIR"]
+fn q4p6_fingerprint_probe() {
+    let out_dir = PathBuf::from(
+        std::env::var_os("GEVH_Q4P6_FINGERPRINT_OUT").expect("GEVH_Q4P6_FINGERPRINT_OUT"),
+    );
+    let reference_dir = PathBuf::from(
+        std::env::var_os("GEVH_Q4P6_REFERENCE_DIR").expect("GEVH_Q4P6_REFERENCE_DIR"),
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+    for (name, path) in fixture_paths() {
+        let adapter = if name.starts_with("gev") {
+            "gev"
+        } else {
+            "codex"
+        };
+        let session = import(adapter, Path::new(path)).unwrap();
+        std::fs::write(
+            out_dir.join(format!("fixture-{name}.txt")),
+            full_fingerprint(&session),
+        )
+        .unwrap();
+    }
+    for (name, file) in [
+        ("reference-45-round", "reference-45-round.jsonl"),
+        ("session-946aaba0d8bc", "session-946aaba0d8bc.jsonl"),
+        ("reference-large-5afd", "reference-large-5afd.jsonl"),
+        ("prefix-25", "prefix-25.jsonl"),
+        ("prefix-50", "prefix-50.jsonl"),
+        ("prefix-75", "prefix-75.jsonl"),
+        ("prefix-100", "prefix-100.jsonl"),
+    ] {
+        let path = reference_dir.join(file);
+        let session = import("codex", &path).unwrap();
+        std::fs::write(
+            out_dir.join(format!("{name}.txt")),
+            full_fingerprint(&session),
+        )
+        .unwrap();
+    }
+    if let Some(prefix_dir) = std::env::var_os("GEVH_Q4P6_PREFIX_535_DIR") {
+        let prefix_dir = PathBuf::from(prefix_dir);
+        for percent in [10, 25, 50, 75] {
+            let path = prefix_dir.join(format!("large-{percent}.jsonl"));
+            let session = import("codex", &path).unwrap();
+            std::fs::write(
+                out_dir.join(format!("large-prefix-{percent}.txt")),
+                full_fingerprint(&session),
+            )
+            .unwrap();
+        }
+    }
+}
 
 fn comparison_stream(eager: bool) -> Ingestor {
     let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
@@ -1077,6 +1222,255 @@ fn eager_and_optimized_match_for_trailing_partial_line_finalization() {
     let eager_fp = fingerprint(&eager.finish());
     let optimized_fp = fingerprint(&optimized.finish());
     assert!(eager_fp == optimized_fp, "partial line finalization mismatch");
+}
+
+fn deferred_reader() -> Ingestor {
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    reader.set_policy(IngestionPolicy::CompleteRecording);
+    reader
+}
+
+fn assert_deferred_matches_incremental(rows: &[Value], label: &str, partial: bool) {
+    let mut incremental = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut deferred = deferred_reader();
+    for (index, row) in rows.iter().enumerate() {
+        let line = format!("{row}\n");
+        if partial {
+            for chunk in line.as_bytes().chunks(5) {
+                incremental.push(chunk);
+                deferred.push(chunk);
+            }
+        } else {
+            incremental.push(line.as_bytes());
+            deferred.push(line.as_bytes());
+        }
+        if index == 0 {
+            let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = deferred.snapshot();
+            }));
+            assert!(
+                guarded.is_err(),
+                "complete ingestion exposed an intermediate snapshot at {label}"
+            );
+        }
+    }
+    let incremental = incremental.finish();
+    let deferred = deferred.finish();
+    assert_eq!(
+        full_fingerprint(&incremental),
+        full_fingerprint(&deferred),
+        "deferred/incremental mismatch at {label}"
+    );
+}
+
+#[test]
+fn deferred_and_incremental_match_on_fixtures() {
+    for file in [
+        "codex.jsonl",
+        "greeting-codex.jsonl",
+        "window.jsonl",
+        "context-window.jsonl",
+    ] {
+        let rows = fixture_rows(file);
+        assert_deferred_matches_incremental(&rows, file, false);
+    }
+}
+
+#[test]
+fn deferred_and_incremental_match_repeated_identities_and_scripts() {
+    assert_deferred_matches_incremental(&repeated_identity_rows(), "repeated-identities", false);
+    assert_deferred_matches_incremental(&indexed_script_rows(), "indexed-scripts", false);
+}
+
+#[test]
+fn deferred_and_incremental_match_late_results_and_turn_transitions() {
+    assert_deferred_matches_incremental(&lifecycle_rows(), "late-results", false);
+    assert_deferred_matches_incremental(&turn_fallback_rows(), "turn-fallback", false);
+    let rows = usage_window_rows();
+    assert_deferred_matches_incremental(&rows, "usage-window", false);
+    let rows = round_window_rows();
+    assert_deferred_matches_incremental(&rows, "compaction-window", false);
+}
+
+#[test]
+fn deferred_and_incremental_match_compaction_and_partial_records() {
+    let rows = compaction_rows();
+    assert_deferred_matches_incremental(&rows, "compaction", false);
+    assert_deferred_matches_incremental(&rows, "compaction-partial", true);
+}
+
+#[test]
+fn deferred_ingestion_finalizes_trailing_partial_line() {
+    let rows = lifecycle_rows();
+    let mut incremental = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut deferred = deferred_reader();
+    for row in &rows {
+        let line = format!("{row}\n");
+        incremental.push(line.as_bytes());
+        deferred.push(line.as_bytes());
+    }
+    let trailing = format!("{}", rows[0]);
+    let (head, tail) = trailing.split_at(trailing.len() / 2);
+    incremental.push(head.as_bytes());
+    deferred.push(head.as_bytes());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = deferred.snapshot();
+    }))
+    .is_err());
+    incremental.push(tail.as_bytes());
+    deferred.push(tail.as_bytes());
+    let incremental = incremental.finish();
+    let deferred = deferred.finish();
+    assert_eq!(
+        full_fingerprint(&incremental),
+        full_fingerprint(&deferred),
+        "trailing partial line finalization mismatch"
+    );
+}
+
+fn usage_window_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        completion_row("cmd-alpha", 100, Some("alpha"), "", Some("t1"), Some("w1")),
+        serde_json::json!({
+            "type": "token_usage_record",
+            "timestamp": timestamp(150),
+            "payload": {"window_id": "w2", "usage": {"input_tokens": 1}},
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": timestamp(200),
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": 1}},
+            },
+        }),
+    ]
+}
+
+fn round_window_rows() -> Vec<Value> {
+    vec![
+        serde_json::json!({
+            "type": "compacted",
+            "timestamp": timestamp(0),
+            "payload": {"previous_window_id": "w0", "replacement_history": []},
+        }),
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 100, Some("t1")),
+        completion_row("cmd-alpha", 200, Some("alpha"), "", Some("t1"), Some("w1")),
+        serde_json::json!({
+            "type": "token_usage_record",
+            "timestamp": timestamp(250),
+            "payload": {"window_id": "w2", "usage": {"input_tokens": 1}},
+        }),
+    ]
+}
+
+fn late_result_link_rows() -> Vec<Value> {
+    vec![
+        tool_call("call-a", r#"{"cmd":"one"}"#, 0, Some("t1")),
+        tool_call("call-b", r#"{"cmd":"two"}"#, 10, Some("t1")),
+        completion_row(
+            "cmd-late",
+            100,
+            Some("unmatched-script"),
+            "shared-late",
+            Some("t1"),
+            None,
+        ),
+        tool_output("call-a", "shared-late", 200),
+        tool_output("call-b", "shared-late", 210),
+    ]
+}
+
+#[test]
+fn default_incremental_snapshots_track_late_result_associations() {
+    let rows = late_result_link_rows();
+    let mut live = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let mut deferred = deferred_reader();
+    for row in &rows[..3] {
+        let line = format!("{row}\n");
+        live.push(line.as_bytes());
+        deferred.push(line.as_bytes());
+    }
+    assert_eq!(command_parent(live.snapshot()), None);
+    let first_tool = tool_activity_id(live.snapshot());
+
+    live.push(format!("{}\n", rows[3]).as_bytes());
+    deferred.push(format!("{}\n", rows[3]).as_bytes());
+    assert_eq!(
+        command_parent(live.snapshot()),
+        Some((first_tool, Evidence::Inferred)),
+        "late result must attach an intermediate inferred parent"
+    );
+
+    live.push(format!("{}\n", rows[4]).as_bytes());
+    deferred.push(format!("{}\n", rows[4]).as_bytes());
+    assert_eq!(
+        command_parent(live.snapshot()),
+        None,
+        "competing late result must revoke the intermediate inferred parent"
+    );
+
+    let live = live.finish();
+    let deferred = deferred.finish();
+    assert_eq!(full_fingerprint(&live), full_fingerprint(&deferred));
+}
+
+#[test]
+fn default_ingestion_policy_is_incremental_with_command_links() {
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let rows = vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        completion_row("cmd-alpha", 100, Some("alpha"), "", Some("t1"), None),
+    ];
+    for row in &rows {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    assert_eq!(
+        command_parent(reader.snapshot()),
+        Some((tool_activity_id(reader.snapshot()), Evidence::Inferred))
+    );
+}
+
+#[test]
+#[ignore = "requires GEVH_Q4P6_REFERENCE_DIR; deferred/incremental reference equivalence"]
+fn q4p6_deferred_matches_incremental_on_references() {
+    let reference_dir = PathBuf::from(
+        std::env::var_os("GEVH_Q4P6_REFERENCE_DIR").expect("GEVH_Q4P6_REFERENCE_DIR"),
+    );
+    let mut files: Vec<PathBuf> = [
+        "reference-45-round.jsonl",
+        "session-946aaba0d8bc.jsonl",
+        "reference-large-5afd.jsonl",
+        "prefix-25.jsonl",
+        "prefix-50.jsonl",
+        "prefix-75.jsonl",
+        "prefix-100.jsonl",
+    ]
+    .into_iter()
+    .map(|file| reference_dir.join(file))
+    .collect();
+    if let Some(prefix_dir) = std::env::var_os("GEVH_Q4P6_PREFIX_535_DIR") {
+        let prefix_dir = PathBuf::from(prefix_dir);
+        for percent in [10, 25, 50, 75] {
+            files.push(prefix_dir.join(format!("large-{percent}.jsonl")));
+        }
+    }
+    for path in files {
+        let bytes = std::fs::read(&path).unwrap();
+        let mut incremental = Ingestor::new("codex", &path).unwrap();
+        incremental.push(&bytes);
+        let incremental = incremental.finish();
+        let mut deferred = Ingestor::new_complete("codex", &path).unwrap();
+        deferred.push(&bytes);
+        let deferred = deferred.finish();
+        assert_eq!(
+            full_fingerprint(&incremental),
+            full_fingerprint(&deferred),
+            "deferred/incremental mismatch at {}",
+            path.display()
+        );
+    }
 }
 
 #[test]

@@ -208,6 +208,18 @@ pub(crate) fn recorded_duration_label(span: RecordedSpan) -> Option<String> {
     Some(format!("{minutes:.1} min"))
 }
 
+/// Snapshot-correctness contract of an ingestion stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum IngestionPolicy {
+    /// Every push leaves a semantically complete intermediate snapshot for
+    /// live readers and playback prefix reconstruction. This is the default.
+    #[default]
+    Incremental,
+    /// The whole input is consumed before `finish` publishes the only
+    /// snapshot, so inferred command reconciliation runs once at finalization.
+    CompleteRecording,
+}
+
 /// A single append-only JSONL stream. Only finish treats EOF as permanent.
 pub struct Ingestor {
     session: Session,
@@ -216,15 +228,29 @@ pub struct Ingestor {
     sidecars: Option<playback::Sidecars>,
     tail: Vec<u8>,
     line: usize,
+    policy: IngestionPolicy,
 }
 
 impl Ingestor {
     /// The existing source path scopes IDs and locates gev sidecars.
+    /// New streams are incremental so every `snapshot` is semantically complete.
     pub fn new(adapter: &str, path: &Path) -> io::Result<Self> {
-        Self::at_path(adapter, path.canonicalize()?)
+        Self::with_policy(adapter, path.canonicalize()?, IngestionPolicy::Incremental)
+    }
+
+    pub(crate) fn new_complete(adapter: &str, path: &Path) -> io::Result<Self> {
+        Self::with_policy(
+            adapter,
+            path.canonicalize()?,
+            IngestionPolicy::CompleteRecording,
+        )
     }
 
     fn at_path(adapter: &str, path: PathBuf) -> io::Result<Self> {
+        Self::with_policy(adapter, path, IngestionPolicy::Incremental)
+    }
+
+    fn with_policy(adapter: &str, path: PathBuf, policy: IngestionPolicy) -> io::Result<Self> {
         let codex = match adapter {
             "codex" => Some(codex::State::default()),
             "gev" => None,
@@ -245,7 +271,16 @@ impl Ingestor {
             sidecars: None,
             tail: vec![],
             line: 0,
+            policy,
         })
+    }
+
+    pub(crate) fn set_policy(&mut self, policy: IngestionPolicy) {
+        assert!(
+            self.line == 0 && self.tail.is_empty(),
+            "ingestion policy must be selected before records are consumed"
+        );
+        self.policy = policy;
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -285,7 +320,7 @@ impl Ingestor {
                         }
                         gev::read(s, payload, n, &row);
                     }
-                    Some(state) => state.read(s, n, &row),
+                    Some(state) => state.read(s, n, &row, self.policy),
                 }
                 if row["type"] != "world_state" {
                     s.raw_records.insert(n, row);
@@ -300,6 +335,11 @@ impl Ingestor {
     }
 
     pub fn snapshot(&self) -> &Session {
+        assert_eq!(
+            self.policy,
+            IngestionPolicy::Incremental,
+            "complete recorded ingestion does not publish intermediate snapshots; call finish()"
+        );
         &self.session
     }
 
@@ -325,7 +365,7 @@ impl Ingestor {
 }
 
 pub fn import(adapter: &str, path: &Path) -> io::Result<Session> {
-    let mut reader = Ingestor::new(adapter, path)?;
+    let mut reader = Ingestor::new_complete(adapter, path)?;
     let mut file = File::open(path)?;
     let mut buf = [0; 16384];
     loop {

@@ -1,5 +1,5 @@
 use super::{PlaybackAction::*, *};
-use crate::session::{import, Kind};
+use crate::session::{import, Evidence, Kind, Link};
 
 fn fixture(name: &str) -> (Playback, Option<Session>) {
     let (p, s) = Playback::load("codex", &Path::new("tests/fixtures").join(name)).unwrap();
@@ -595,4 +595,108 @@ fn playback_and_seeking_follow_codex_cwd_updates_with_session_start_git() {
     p.seek(Duration::from_millis(500), &mut finalized);
     check(&p, "/work/alpha");
     assert!(finalized.is_none());
+}
+
+fn command_parent(session: &Session) -> Option<(String, Evidence)> {
+    session
+        .activities
+        .iter()
+        .filter(|activity| activity.kind == Kind::Command)
+        .flat_map(|activity| activity.links.iter())
+        .find_map(|link| match link {
+            Link::Parent { parent, evidence } => Some((parent.clone(), *evidence)),
+            _ => None,
+        })
+}
+
+#[test]
+fn playback_seek_and_resume_prefixes_reconcile_command_links() {
+    let t0 = 1_767_225_600_000u64;
+    let rows = vec![
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": t0.to_string(),
+            "metadata": {},
+            "payload": {
+                "type": "function_call",
+                "name": "exec",
+                "call_id": "call-a",
+                "arguments": "{\"cmd\":\"alpha\"}",
+                "turn_id": "t1",
+            },
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": (t0 + 100).to_string(),
+            "payload": {
+                "type": "item_completed",
+                "started_at_ms": t0 + 100,
+                "completed_at_ms": t0 + 150,
+                "turn_id": "t1",
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "cmd-alpha",
+                    "command": "alpha",
+                    "cwd": "C:/repo",
+                    "aggregated_output": "",
+                    "status": "completed",
+                    "exit_code": 0,
+                },
+            },
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": (t0 + 300).to_string(),
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": 1}},
+            },
+        }),
+    ];
+    let bytes: Vec<u8> = rows
+        .iter()
+        .flat_map(|row| format!("{row}\n").into_bytes())
+        .collect();
+    let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let (mut p, finalized) = Playback::prepare("codex", reader, bytes.clone());
+    let tool_id = finalized
+        .activities
+        .iter()
+        .find(|activity| activity.kind == Kind::Tool)
+        .unwrap()
+        .id
+        .clone();
+    let expected = Some((tool_id, Evidence::Inferred));
+    assert_eq!(command_parent(&finalized), expected);
+    let mut finalized = Some(finalized);
+
+    let mut reference = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let split: usize = rows[..2].iter().map(|row| format!("{row}\n").len()).sum();
+    reference.push(&bytes[..split]);
+    assert_eq!(command_parent(reference.snapshot()), expected);
+
+    let completion_at = p.records[1].at;
+    p.seek(completion_at, &mut finalized);
+    let open = p.open().expect("completion prefix remains open");
+    assert_eq!(command_parent(open), expected);
+    assert_eq!(
+        serde_json::to_vec(open).unwrap(),
+        serde_json::to_vec(reference.snapshot()).unwrap()
+    );
+
+    p.seek(Duration::ZERO, &mut finalized);
+    let open = p.open().expect("initial prefix remains open");
+    assert!(open
+        .activities
+        .iter()
+        .all(|activity| activity.kind != Kind::Command));
+    assert_eq!(command_parent(open), None);
+
+    p.seek(completion_at, &mut finalized);
+    let open = p.open().expect("resumed prefix remains open");
+    assert_eq!(command_parent(open), expected);
+
+    p.seek(p.total().unwrap().0, &mut finalized);
+    assert!(finalized.is_some());
+    assert_eq!(command_parent(finalized.as_ref().unwrap()), expected);
 }
