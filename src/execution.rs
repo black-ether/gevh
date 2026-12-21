@@ -113,8 +113,270 @@ pub(crate) struct DetailSection {
 
 pub(crate) struct GroupedDetail {
     pub lines: Vec<Line<'static>>,
+    pub maps: Vec<LineMap>,
     pub pending: bool,
     pub sections: Vec<DetailSection>,
+}
+
+/// Minimal positional mapping for one rendered line: which source document
+/// block it came from, and which character of that block each displayed
+/// character maps to. Synthetic characters (section markers, labels) map to
+/// `None`. This is transient presentation state and is never serialized.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LineMap {
+    pub(crate) block: usize,
+    pub(crate) source: Vec<Option<usize>>,
+}
+
+impl LineMap {
+    pub(crate) fn synthetic() -> Self {
+        Self {
+            block: usize::MAX,
+            source: Vec::new(),
+        }
+    }
+
+    fn mapped(block: usize, source: Vec<Option<usize>>) -> Self {
+        Self { block, source }
+    }
+
+    fn sync_len(&mut self, chars: usize) {
+        if self.source.len() > chars {
+            self.source.truncate(chars);
+        } else if self.source.len() < chars {
+            self.source.resize(chars, None);
+        }
+    }
+}
+
+/// A search match interval in a source block, in character offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HighlightInterval {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) current: bool,
+}
+
+/// Highlight intervals for one rendered document, grouped by source block.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DocHighlights {
+    pub(crate) blocks: BTreeMap<usize, Vec<HighlightInterval>>,
+}
+
+impl DocHighlights {
+    pub(crate) fn insert(&mut self, block: usize, interval: HighlightInterval) {
+        self.blocks.entry(block).or_default().push(interval);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub(crate) fn spans(&self, block: usize) -> Option<&[HighlightInterval]> {
+        self.blocks.get(&block).map(Vec::as_slice)
+    }
+}
+
+/// Exact search match target passed from navigation to the next draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchTarget {
+    pub(crate) block_index: usize,
+    pub(crate) match_offset: usize,
+    pub(crate) match_len: usize,
+    pub(crate) place: Option<FlowPlace>,
+}
+
+/// Locate the rendered line and displayed character index for a source block
+/// match. Returns `None` when the block or offset is not rendered in this view.
+pub(crate) fn locate_match(maps: &[LineMap], target: &MatchTarget) -> Option<(usize, usize)> {
+    let end = target.match_offset.saturating_add(target.match_len.max(1));
+    for (line_index, map) in maps.iter().enumerate() {
+        if map.block != target.block_index {
+            continue;
+        }
+        for (char_index, source) in map.source.iter().enumerate() {
+            if source.is_some_and(|offset| offset >= target.match_offset && offset < end) {
+                return Some((line_index, char_index));
+            }
+        }
+    }
+    None
+}
+
+/// Apply transient highlight styles to rendered lines using the positional
+/// map. Layout text is unchanged; only matched character spans are restyled.
+pub(crate) fn apply_line_highlights(
+    lines: &mut [Line<'static>],
+    maps: &[LineMap],
+    highlights: &DocHighlights,
+    current: Style,
+    secondary: Style,
+) {
+    if highlights.is_empty() {
+        return;
+    }
+    for (line, map) in lines.iter_mut().zip(maps.iter()) {
+        let Some(spans) = highlights.spans(map.block) else {
+            continue;
+        };
+        if spans.is_empty() {
+            continue;
+        }
+        let mut char_index = 0usize;
+        let mut new_spans: Vec<Span<'static>> = Vec::new();
+        let mut changed = false;
+        for span in &line.spans {
+            let mut buf = String::new();
+            let mut buf_style: Option<Style> = None;
+            for ch in span.content.chars() {
+                let source = map.source.get(char_index).copied().flatten();
+                let mut style = span.style;
+                if let Some(source) = source {
+                    let mut current_hit = false;
+                    let mut any_hit = false;
+                    for interval in spans {
+                        if source >= interval.start && source < interval.end {
+                            any_hit = true;
+                            if interval.current {
+                                current_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if any_hit {
+                        style = style.patch(if current_hit { current } else { secondary });
+                    }
+                }
+                if buf_style != Some(style) {
+                    if !buf.is_empty() {
+                        new_spans.push(Span::styled(std::mem::take(&mut buf), buf_style.unwrap()));
+                    }
+                    buf_style = Some(style);
+                    changed |= style != span.style;
+                }
+                buf.push(ch);
+                char_index += 1;
+            }
+            if !buf.is_empty() {
+                new_spans.push(Span::styled(buf, buf_style.unwrap_or(span.style)));
+            }
+        }
+        if changed {
+            *line = Line::from(new_spans).style(line.style);
+        }
+    }
+}
+
+/// Locate the visual row of a character index inside one wrapped line,
+/// matching ratatui's Paragraph WordWrapper behavior with `trim: false`.
+pub(crate) fn wrapped_row_for_char(line: &Line<'static>, width: u16, target: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    #[derive(Clone)]
+    struct G {
+        start: usize,
+        end: usize,
+        width: u16,
+        whitespace: bool,
+    }
+    let mut graphemes: Vec<G> = Vec::new();
+    let mut char_index = 0usize;
+    for span in &line.spans {
+        for symbol in
+            unicode_segmentation::UnicodeSegmentation::graphemes(span.content.as_ref(), true)
+        {
+            let chars = symbol.chars().count();
+            let width = symbol_width(symbol);
+            let whitespace = symbol == "\u{200b}"
+                || (symbol.chars().all(char::is_whitespace) && symbol != "\u{00a0}");
+            graphemes.push(G {
+                start: char_index,
+                end: char_index + chars,
+                width,
+                whitespace,
+            });
+            char_index += chars;
+        }
+    }
+    let max = width;
+    let mut rows: Vec<Vec<G>> = Vec::new();
+    let mut pending_line: Vec<G> = Vec::new();
+    let mut pending_word: Vec<G> = Vec::new();
+    let mut pending_whitespace: std::collections::VecDeque<G> = std::collections::VecDeque::new();
+    let mut line_width = 0u16;
+    let mut word_width = 0u16;
+    let mut whitespace_width = 0u16;
+    let mut non_whitespace_previous = false;
+    for g in graphemes {
+        let symbol_width = g.width;
+        if symbol_width > max {
+            continue;
+        }
+        let is_whitespace = g.whitespace;
+        let word_found = non_whitespace_previous && is_whitespace;
+        let untrimmed_overflow =
+            pending_line.is_empty() && word_width + whitespace_width + symbol_width > max;
+        if word_found || untrimmed_overflow {
+            if !pending_line.is_empty() {
+                pending_line.extend(pending_whitespace.drain(..));
+                line_width += whitespace_width;
+            }
+            pending_line.append(&mut pending_word);
+            line_width += word_width;
+            pending_whitespace.clear();
+            whitespace_width = 0;
+            word_width = 0;
+        }
+        let line_full = line_width >= max;
+        let pending_word_overflow =
+            symbol_width > 0 && line_width + whitespace_width + word_width >= max;
+        if line_full || pending_word_overflow {
+            let mut remaining_width = max.saturating_sub(line_width);
+            rows.push(std::mem::take(&mut pending_line));
+            line_width = 0;
+            while let Some(front) = pending_whitespace.front() {
+                if front.width > remaining_width {
+                    break;
+                }
+                whitespace_width -= front.width;
+                remaining_width -= front.width;
+                pending_whitespace.pop_front();
+            }
+            if is_whitespace && pending_whitespace.is_empty() {
+                continue;
+            }
+        }
+        if is_whitespace {
+            whitespace_width += symbol_width;
+            pending_whitespace.push_back(g);
+        } else {
+            word_width += symbol_width;
+            pending_word.push(g);
+        }
+        non_whitespace_previous = !is_whitespace;
+    }
+    pending_line.extend(pending_whitespace.drain(..));
+    pending_line.append(&mut pending_word);
+    if !pending_line.is_empty() {
+        rows.push(pending_line);
+    } else if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+    rows.iter()
+        .position(|row| row.iter().any(|g| target >= g.start && target < g.end))
+        .unwrap_or_else(|| rows.len().saturating_sub(1))
+}
+
+fn symbol_width(symbol: &str) -> u16 {
+    let mut width = unicode_width::UnicodeWidthStr::width(symbol) as u16;
+    width = width.saturating_add(
+        symbol
+            .chars()
+            .filter(|c| matches!(*c, '\u{FF9E}' | '\u{FF9F}'))
+            .count() as u16,
+    );
+    width
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -166,6 +428,7 @@ struct FlowDocKey {
 struct FlowDoc {
     key: FlowDocKey,
     lines: Vec<Line<'static>>,
+    maps: Vec<LineMap>,
     sections: Vec<DetailSection>,
     pending: bool,
     layout_width: Option<u16>,
@@ -176,6 +439,7 @@ struct FlowDoc {
 
 struct FlowBuiltDoc {
     lines: Vec<Line<'static>>,
+    maps: Vec<LineMap>,
     sections: Vec<DetailSection>,
     pending: bool,
 }
@@ -190,6 +454,7 @@ pub(crate) struct FlowSectionHit {
 /// documents. It holds only the lines needed to paint the viewport.
 pub(crate) struct FlowWindow {
     pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) maps: Vec<(FlowPlace, LineMap)>,
     pub(crate) scroll_rows: usize,
     pub(crate) sections: Vec<FlowSectionHit>,
 }
@@ -414,6 +679,7 @@ impl FlowCache {
         document.apply_detail_settings_with_reveals(input.settings, input.expansion, input.reveals);
         let mut body = Body {
             lines: Vec::new(),
+            maps: Vec::new(),
             palette: input.palette,
             reveal: input.player.map(|player| Reveal {
                 player,
@@ -424,11 +690,13 @@ impl FlowCache {
             }),
             focused_section: input.focused.map(str::to_owned),
             sections: Vec::new(),
+            current_block: usize::MAX,
         };
         body.document(&document);
         let pending = body.reveal.as_ref().is_some_and(|reveal| reveal.pending);
         Some(FlowBuiltDoc {
             lines: body.lines,
+            maps: body.maps,
             sections: body.sections,
             pending,
         })
@@ -495,6 +763,7 @@ impl FlowCache {
             let mut document = FlowDoc {
                 key,
                 lines: built.lines,
+                maps: built.maps,
                 sections: built.sections,
                 pending: built.pending,
                 layout_width: None,
@@ -514,6 +783,7 @@ impl FlowCache {
         let mut document = FlowDoc {
             key,
             lines: built.lines,
+            maps: built.maps,
             sections: built.sections,
             pending: built.pending,
             layout_width: None,
@@ -614,6 +884,29 @@ impl FlowCache {
         Some((place, offset))
     }
 
+    /// Absolute visual row of an exact search match in one cached Flow place.
+    pub(crate) fn match_row(
+        &mut self,
+        input: &FlowContext<'_>,
+        place: &FlowPlace,
+        target: &MatchTarget,
+        width: u16,
+    ) -> Option<usize> {
+        let index = self
+            .docs
+            .iter()
+            .position(|document| document.key.resource == *place)
+            .or_else(|| self.ensure_doc(input, place, width))?;
+        if self.docs[index].layout_width != Some(width) {
+            self.ensure_doc(input, place, width)?;
+        }
+        let document = self.docs.get(index)?;
+        let (line_index, char_index) = locate_match(&document.maps, target)?;
+        let line = document.lines.get(line_index)?;
+        let start = *document.starts.get(line_index)?;
+        Some(start + wrapped_row_for_char(line, width, char_index))
+    }
+
     pub(crate) fn prepare_window(
         &mut self,
         input: &FlowContext<'_>,
@@ -623,6 +916,7 @@ impl FlowCache {
         start_offset: usize,
     ) -> FlowPrepared {
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut maps: Vec<(FlowPlace, LineMap)> = Vec::new();
         let mut section_hits: Vec<FlowSectionHit> = Vec::new();
         let mut all_sections: Vec<(String, bool)> = Vec::new();
         let mut included: Vec<FlowPlace> = Vec::new();
@@ -697,6 +991,14 @@ impl FlowCache {
                         let mut line = line_index;
                         while line < document.lines.len() && document.starts[line] < limit {
                             lines.push(document.lines[line].clone());
+                            maps.push((
+                                place.clone(),
+                                document
+                                    .maps
+                                    .get(line)
+                                    .cloned()
+                                    .unwrap_or_else(LineMap::synthetic),
+                            ));
                             line += 1;
                         }
                     } else {
@@ -746,6 +1048,14 @@ impl FlowCache {
                             && rows_from_top + document.starts[line] < viewport
                         {
                             lines.push(document.lines[line].clone());
+                            maps.push((
+                                place.clone(),
+                                document
+                                    .maps
+                                    .get(line)
+                                    .cloned()
+                                    .unwrap_or_else(LineMap::synthetic),
+                            ));
                             line += 1;
                         }
                     }
@@ -774,6 +1084,7 @@ impl FlowCache {
         self.sections = all_sections;
         self.window = Some(FlowWindow {
             lines,
+            maps,
             scroll_rows,
             sections: section_hits,
         });
@@ -811,67 +1122,197 @@ pub(crate) fn reveal_complete(
     reveal.complete(record, unit, units)
 }
 
+fn source_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut char_start = 0usize;
+    for (index, ch) in text.char_indices() {
+        if ch == '\n' {
+            let end = if index > start && text.as_bytes().get(index - 1) == Some(&b'\r') {
+                index - 1
+            } else {
+                index
+            };
+            out.push((char_start, &text[start..end]));
+            char_start += text[start..index].chars().count() + 1;
+            start = index + 1;
+        }
+    }
+    if start < text.len() {
+        out.push((char_start, &text[start..]));
+    }
+    out
+}
+
+fn clean_mapped(text: &str, base: usize) -> (String, Vec<Option<usize>>) {
+    let mut out = String::new();
+    let mut map = Vec::new();
+    for (index, ch) in text.chars().enumerate() {
+        let source = base + index;
+        if ch == '\t' {
+            for _ in 0..4 {
+                out.push(' ');
+                map.push(Some(source));
+            }
+        } else if ch.is_control() {
+            continue;
+        } else {
+            out.push(ch);
+            map.push(Some(source));
+        }
+    }
+    (out, map)
+}
+
+fn line_char_count(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| span.content.chars().count())
+        .sum()
+}
+
+fn map_rendered_lines_to_source(
+    lines: &[Line<'static>],
+    source: &str,
+    block: usize,
+) -> Vec<LineMap> {
+    let source_chars: Vec<char> = source.chars().collect();
+    let mut source_pos = 0usize;
+    let mut maps = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut map = Vec::with_capacity(line_char_count(line));
+        for span in &line.spans {
+            for ch in span.content.chars() {
+                let found = if ch.is_whitespace() {
+                    (source_pos..source_chars.len())
+                        .find(|&index| source_chars[index].is_whitespace())
+                } else {
+                    (source_pos..source_chars.len()).find(|&index| source_chars[index] == ch)
+                };
+                if let Some(index) = found {
+                    map.push(Some(index));
+                    source_pos = index + 1;
+                } else {
+                    map.push(None);
+                }
+            }
+        }
+        maps.push(LineMap::mapped(block, map));
+    }
+    maps
+}
+
 struct Body<'a> {
     lines: Vec<Line<'static>>,
+    maps: Vec<LineMap>,
     palette: &'a Palette,
     reveal: Option<Reveal<'a>>,
     focused_section: Option<String>,
     sections: Vec<DetailSection>,
+    current_block: usize,
 }
 
 impl Body<'_> {
     fn animate(&mut self, start: usize, record: usize, unit: Unit) -> bool {
-        if let Some(reveal) = &mut self.reveal {
+        let complete = if let Some(reveal) = &mut self.reveal {
             reveal.apply(&mut self.lines, start, record, unit)
         } else {
             true
+        };
+        self.maps.truncate(self.lines.len());
+        for (line, map) in self.lines.iter().zip(self.maps.iter_mut()).skip(start) {
+            map.sync_len(line_char_count(line));
         }
+        complete
+    }
+
+    fn push_line(&mut self, line: Line<'static>, source: Vec<Option<usize>>) {
+        self.maps.push(LineMap::mapped(self.current_block, source));
+        self.lines.push(line);
+    }
+
+    fn push_synthetic(&mut self, line: Line<'static>) {
+        self.maps.push(LineMap::synthetic());
+        self.lines.push(line);
     }
 
     fn section(&mut self, title: &str, focused: bool, foldable: bool, collapsed: bool) {
         if !self.lines.is_empty() {
-            self.lines.push(Line::default());
+            self.push_synthetic(Line::default());
         }
         let mut style = Style::new().fg(self.palette.accent).bold();
         if focused {
             style = style.add_modifier(Modifier::REVERSED);
         }
-        let title = clean(title);
-        let text = if foldable {
-            format!("{} {title}", if collapsed { "▸" } else { "▾" })
-        } else {
-            title
-        };
-        self.lines.push(Line::styled(text, style));
+        let (cleaned, title_map) = clean_mapped(title, 0);
+        let mut text = String::new();
+        let mut map = Vec::new();
+        if foldable {
+            text.push(if collapsed { '▸' } else { '▾' });
+            text.push(' ');
+            map.push(None);
+            map.push(None);
+        }
+        text.push_str(&cleaned);
+        map.extend(title_map);
+        self.push_line(Line::styled(text, style), map);
     }
-    fn plain(&mut self, t: &str) {
-        self.lines.extend(
-            t.lines()
-                .map(|l| Line::styled(clean(l), Style::new().fg(Color::Rgb(198, 204, 218)))),
-        );
-    }
-    fn field(&mut self, key: &str, value: &str) {
-        let label = Span::styled(
-            format!("{}  ", clean(key)),
-            Style::new().fg(self.palette.muted),
-        );
-        if value.contains('\n') {
-            self.lines.push(Line::from(label));
-            self.plain(value);
-        } else {
-            self.lines
-                .push(Line::from(vec![label, Span::raw(clean(value))]));
+
+    fn plain_with_base(&mut self, text: &str, base: usize) {
+        for (offset, line) in source_lines(text) {
+            let (cleaned, map) = clean_mapped(line, base + offset);
+            self.push_line(
+                Line::styled(cleaned, Style::new().fg(Color::Rgb(198, 204, 218))),
+                map,
+            );
         }
     }
 
-    fn metrics(&mut self, text: String) {
-        self.lines.push(Line::styled(
-            clean(&text),
-            Style::new().fg(self.palette.muted),
-        ));
+    fn plain(&mut self, text: &str) {
+        self.plain_with_base(text, 0);
     }
 
-    fn message(&mut self, role: Role, parts: &[String]) {
+    fn field(&mut self, key: &str, value: &str) {
+        let key_len = key.chars().count();
+        let (clean_key, key_map) = clean_mapped(key, 0);
+        let label = Span::styled(
+            format!("{clean_key}  "),
+            Style::new().fg(self.palette.muted),
+        );
+        if value.contains('\n') {
+            let mut map = key_map;
+            map.push(None);
+            map.push(None);
+            self.push_line(Line::from(label), map);
+            self.plain_with_base(value, key_len + 1);
+        } else {
+            let (clean_value, value_map) = clean_mapped(value, key_len + 2);
+            let mut map = key_map;
+            map.push(Some(key_len));
+            map.push(Some(key_len + 1));
+            map.extend(value_map);
+            self.push_line(Line::from(vec![label, Span::raw(clean_value)]), map);
+        }
+    }
+
+    fn metrics_mapped(&mut self, source: &str, prefix: &str) {
+        let (cleaned, source_map) = clean_mapped(source, 0);
+        let mut text = String::new();
+        let mut map = Vec::new();
+        if !prefix.is_empty() {
+            text.push_str(prefix);
+            map.extend(std::iter::repeat_n(None, prefix.chars().count()));
+        }
+        text.push_str(&cleaned);
+        map.extend(source_map);
+        self.push_line(Line::styled(text, Style::new().fg(self.palette.muted)), map);
+    }
+
+    fn metrics(&mut self, text: String) {
+        self.metrics_mapped(&text, "");
+    }
+
+    fn message(&mut self, role: Role, parts: &[String], source: &str) {
         if matches!(role, Role::FinalAnswer | Role::Assistant) {
             let md = parts
                 .join("\n")
@@ -879,28 +1320,40 @@ impl Body<'_> {
                 .map(clean)
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.lines
-                .extend(crate::answer::render(&Answer::Markdown(md)));
+            let rendered = crate::answer::render(&Answer::Markdown(md));
+            let maps = map_rendered_lines_to_source(&rendered, source, self.current_block);
+            for (line, map) in rendered.into_iter().zip(maps) {
+                self.maps.push(map);
+                self.lines.push(line);
+            }
         } else {
+            let mut base = 0usize;
             for part in parts {
-                self.plain(part);
+                self.plain_with_base(part, base);
+                base += part.chars().count() + 1;
             }
         }
     }
 
     fn command(&mut self, cmd: &str) {
-        for (i, line) in cmd.lines().enumerate() {
-            self.lines.push(Line::from(vec![
-                Span::styled(
-                    if i == 0 { "$ " } else { "  " },
-                    Style::new().fg(self.palette.accent),
-                ),
-                Span::styled(clean(line), Style::new().bold()),
-            ]));
+        for (index, (line_start, line)) in source_lines(cmd).into_iter().enumerate() {
+            let prefix = if index == 0 { "$ " } else { "  " };
+            let (cleaned, mut line_map) = clean_mapped(line, line_start);
+            let mut combined = vec![None, None];
+            combined.append(&mut line_map);
+            self.push_line(
+                Line::from(vec![
+                    Span::styled(prefix, Style::new().fg(self.palette.accent)),
+                    Span::styled(cleaned, Style::new().bold()),
+                ]),
+                combined,
+            );
         }
     }
 
-    fn block(&mut self, kind: &document::BlockKind) {
+    fn block(&mut self, kind: &document::BlockKind, origin: usize) {
+        self.current_block = origin;
+        let source = document::block_text(kind);
         match kind {
             document::BlockKind::Section(title) => self.section(title, false, false, false),
             document::BlockKind::Summary(parts) => {
@@ -920,25 +1373,28 @@ impl Body<'_> {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 if !text.is_empty() {
-                    self.metrics(format!("Outcome · {text}"));
+                    self.metrics_mapped(&text, "Outcome · ");
                 }
             }
             document::BlockKind::Metrics(text) => self.metrics(text.clone()),
             document::BlockKind::Field { key, value, .. } => self.field(key, value),
             document::BlockKind::Text(text) => self.plain(text),
-            document::BlockKind::Message { role, parts } => self.message(*role, parts),
+            document::BlockKind::Message { role, parts } => {
+                let source = source.unwrap_or_default();
+                self.message(*role, parts, &source);
+            }
             document::BlockKind::Command { script, .. } => self.command(script),
             document::BlockKind::Code { text, .. } => self.plain(text),
             document::BlockKind::Diff(diff) => {
-                for line in diff.lines() {
+                for (offset, line) in source_lines(diff) {
                     let color = match line.chars().next() {
                         Some('+') => Color::Rgb(125, 219, 155),
                         Some('-') => Color::Rgb(255, 145, 145),
                         Some('@') => self.palette.accent,
                         _ => Color::Rgb(198, 204, 218),
                     };
-                    self.lines
-                        .push(Line::styled(clean(line), Style::new().fg(color)));
+                    let (cleaned, map) = clean_mapped(line, offset);
+                    self.push_line(Line::styled(cleaned, Style::new().fg(color)), map);
                 }
             }
         }
@@ -953,6 +1409,7 @@ impl Body<'_> {
                 let title = title.clone();
                 let key = document.blocks[index].section_key.clone();
                 collapsed = document.blocks[index].collapsed;
+                self.current_block = document.blocks[index].origin;
                 let focused =
                     !key.is_empty() && self.focused_section.as_deref() == Some(key.as_str());
                 let foldable = !key.is_empty();
@@ -987,12 +1444,14 @@ impl Body<'_> {
                         continue;
                     }
                 }
-                self.block(&document.blocks[index].kind);
+                let origin = document.blocks[index].origin;
+                self.block(&document.blocks[index].kind, origin);
                 index += 1;
                 continue;
             }
             let Some(spec) = document.blocks[index].reveal else {
-                self.block(&document.blocks[index].kind);
+                let origin = document.blocks[index].origin;
+                self.block(&document.blocks[index].kind, origin);
                 index += 1;
                 continue;
             };
@@ -1001,7 +1460,8 @@ impl Body<'_> {
                 && !matches!(document.blocks[index].kind, document::BlockKind::Section(_))
                 && document.blocks[index].reveal == Some(spec)
             {
-                self.block(&document.blocks[index].kind);
+                let origin = document.blocks[index].origin;
+                self.block(&document.blocks[index].kind, origin);
                 index += 1;
             }
             let unit = match spec.unit {
@@ -1383,6 +1843,7 @@ pub(crate) fn content_playback_detail_with_settings(
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
+        maps: Vec::new(),
         palette,
         reveal: player.map(|player| Reveal {
             player,
@@ -1393,6 +1854,7 @@ pub(crate) fn content_playback_detail_with_settings(
         }),
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
+        current_block: usize::MAX,
     };
     let mut document = document::content(s, view);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -1400,6 +1862,7 @@ pub(crate) fn content_playback_detail_with_settings(
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
+        maps: body.maps,
         pending,
         sections: body.sections,
     }
@@ -1462,6 +1925,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
+        maps: Vec::new(),
         palette,
         reveal: player.map(|player| Reveal {
             player,
@@ -1472,6 +1936,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
         }),
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
+        current_block: usize::MAX,
     };
     let mut document = document::inference(s, group);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -1479,6 +1944,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
+        maps: body.maps,
         pending,
         sections: body.sections,
     }
@@ -1518,6 +1984,7 @@ pub(crate) fn action_playback_detail_with_settings(
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
+        maps: Vec::new(),
         palette,
         reveal: player.map(|player| Reveal {
             player,
@@ -1528,6 +1995,7 @@ pub(crate) fn action_playback_detail_with_settings(
         }),
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
+        current_block: usize::MAX,
     };
     let mut document = document::action(s, group);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -1535,6 +2003,7 @@ pub(crate) fn action_playback_detail_with_settings(
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
+        maps: body.maps,
         pending,
         sections: body.sections,
     }
@@ -1554,6 +2023,7 @@ pub(crate) fn round_detail_with_header(
     let model = round.model();
     let mut body = Body {
         lines: vec![],
+        maps: Vec::new(),
         palette,
         reveal: player.map(|player| Reveal {
             player,
@@ -1564,6 +2034,7 @@ pub(crate) fn round_detail_with_header(
         }),
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
+        current_block: usize::MAX,
     };
     let mut document = document::round(s, &round);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -1572,6 +2043,7 @@ pub(crate) fn round_detail_with_header(
     let drop = header.len().min(body.lines.len());
     if drop > 0 {
         body.lines.drain(0..drop);
+        body.maps.drain(0..drop.min(body.maps.len()));
         for section in &mut body.sections {
             section.line = section.line.saturating_sub(drop);
         }
@@ -1581,6 +2053,7 @@ pub(crate) fn round_detail_with_header(
         header,
         GroupedDetail {
             lines: body.lines,
+            maps: body.maps,
             pending,
             sections: body.sections,
         },
@@ -1764,6 +2237,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
+        maps: Vec::new(),
         palette,
         reveal: player.map(|player| Reveal {
             player,
@@ -1774,6 +2248,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
         }),
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
+        current_block: usize::MAX,
     };
     let mut document = document::supplementary(s);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -1781,6 +2256,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
         lines: body.lines,
+        maps: body.maps,
         sections: body.sections,
         pending,
     }
@@ -1895,10 +2371,12 @@ pub(crate) fn input_detail(
     let round = input.model.round.as_ref().unwrap();
     let mut body = Body {
         lines: vec![],
+        maps: Vec::new(),
         palette,
         reveal: None,
         focused_section: None,
         sections: Vec::new(),
+        current_block: usize::MAX,
     };
     body.metrics(format!(
         "Round {:02} · input {} · {} · line {}",
@@ -2150,10 +2628,12 @@ mod tests {
         let palette = crate::appearance::Theme::default().palette();
         let mut body = Body {
             lines: vec![],
+            maps: Vec::new(),
             palette: &palette,
             reveal: None,
             focused_section: None,
             sections: Vec::new(),
+            current_block: usize::MAX,
         };
         body.section("Folded", false, true, true);
         body.section("Unfolded", false, true, false);

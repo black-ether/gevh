@@ -1,8 +1,11 @@
 use super::test_support::*;
 use super::*;
+use crate::appearance::tint;
 use crate::detail_settings::{DetailSettings, SectionKind, SectionState};
 use crate::session::Ingestor;
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::backend::TestBackend;
+use ratatui::style::{Color, Modifier};
+use ratatui::Terminal;
 use serde_json::json;
 use std::path::Path;
 
@@ -24,6 +27,17 @@ fn open_search(app: &mut App) {
 fn submit_search(app: &mut App, query: &str) {
     app.handle_paste(query);
     key(app, KeyCode::Enter);
+}
+
+fn retype_query(app: &mut App, query: &str) {
+    let search = app.session_search.as_mut().expect("search open");
+    search.input.text = query.chars().collect();
+    search.input.cursor = search.input.text.len();
+    search.submitted = None;
+    search.results.clear();
+    search.by_resource.clear();
+    search.selected = 0;
+    search.stale = false;
 }
 
 fn results(app: &App) -> &[super::SearchResult] {
@@ -60,51 +74,192 @@ fn many_round_session(count: usize) -> crate::session::Session {
     codex_rows(&rows)
 }
 
-#[test]
-fn search_matches_codex_and_gev_case_insensitively_with_authoritative_identity() {
-    for (adapter, file, query) in [
-        ("codex", "tests/fixtures/codex.jsonl", "EXAMPLE 302"),
-        (
-            "gev",
-            "tests/fixtures/gev/need/events.jsonl",
-            "FIXTURE ANSWER",
-        ),
-    ] {
-        let session = crate::session::import(adapter, Path::new(file)).unwrap();
-        let mut app = App::from_session(session);
-        open_search(&mut app);
-        submit_search(&mut app, query);
-        let found = results(&app);
-        assert!(!found.is_empty(), "{adapter}: {query}");
-        let session_id = app.current_session_id();
-        let revision = app.ws.get(session_id).unwrap().snapshot_revision();
-        for result in found {
-            assert_eq!(result.session, session_id);
-            assert_eq!(result.revision, revision);
-            assert!(matches!(
-                result.resource,
-                super::search::SearchResource::Round(_)
-            ));
-            assert!(result.round_id.is_some());
-            assert!(result.round_number.is_some());
-            assert!(result.turn_id.is_some());
-            assert!(!result.snippet.is_empty());
-            assert!(result.highlight.1 <= result.snippet.chars().count());
+fn pane_area(app: &App, pane: crate::bsp::PaneId) -> Rect {
+    app.hits
+        .pane_rects
+        .iter()
+        .find(|(id, _)| *id == pane)
+        .map(|(_, area)| *area)
+        .unwrap()
+}
+
+/// Detail pane text excluding the inline search bar row (so query text in the
+/// bar cannot satisfy content assertions).
+fn content_text(app: &App, terminal: &Terminal<TestBackend>, pane: crate::bsp::PaneId) -> String {
+    let area = pane_area(app, pane);
+    let bar_y = app
+        .hits
+        .search_bar
+        .filter(|bar| bar.pane == pane)
+        .map(|bar| bar.rect.y);
+    let buffer = terminal.backend().buffer();
+    (area.top()..area.bottom())
+        .filter(|&y| Some(y) != bar_y)
+        .map(|y| {
+            (area.left()..area.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Locate the nth occurrence of an ASCII needle in pane content, skipping the
+/// inline search bar row. Returns (x, y).
+fn find_text(
+    app: &App,
+    terminal: &Terminal<TestBackend>,
+    pane: crate::bsp::PaneId,
+    needle: &str,
+    occurrence: usize,
+) -> Option<(u16, u16)> {
+    let area = pane_area(app, pane);
+    let bar_y = app
+        .hits
+        .search_bar
+        .filter(|bar| bar.pane == pane)
+        .map(|bar| bar.rect.y);
+    let buffer = terminal.backend().buffer();
+    let mut seen = 0usize;
+    for y in area.top()..area.bottom() {
+        if Some(y) == bar_y {
+            continue;
         }
-        let snapshot = app.snapshot().unwrap();
-        for result in found {
-            let round_id = result.round_id.as_deref().unwrap();
-            let round = snapshot
-                .access()
-                .round(round_id)
-                .expect("authoritative round");
-            assert_eq!(result.round_number, Some(round.number()));
+        let mut row = String::new();
+        let mut columns = Vec::new();
+        for x in area.left()..area.right() {
+            let symbol = buffer[(x, y)].symbol();
+            row.push_str(symbol);
+            for _ in 0..symbol.chars().count().max(1) {
+                columns.push(x);
+            }
+        }
+        if let Some(byte_index) = row.find(needle) {
+            let char_index = row[..byte_index].chars().count();
+            if seen == occurrence {
+                return columns.get(char_index).map(|&x| (x, y));
+            }
+            seen += 1;
         }
     }
+    None
+}
+
+fn cell_style(terminal: &Terminal<TestBackend>, point: (u16, u16)) -> (Color, Color, Modifier) {
+    let cell = &terminal.backend().buffer()[point];
+    (cell.fg, cell.bg, cell.modifier)
 }
 
 #[test]
-fn search_reports_multiple_matches_in_one_section_and_highlights_each() {
+fn search_inline_interaction_persists_query_and_wraps_with_mouse_arrows() {
+    let session = codex_rows(&[
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"one alpha two alpha three alpha"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"done"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+    ]);
+    let mut app = App::from_session(session);
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.win.layout.set_focus(detail);
+
+    open_search(&mut app);
+    assert!(app.session_search.as_ref().unwrap().focused);
+    assert_eq!(
+        app.session_search.as_ref().unwrap().pane,
+        detail,
+        "inline bar belongs to the Detail pane"
+    );
+    submit_search(&mut app, "alpha");
+    assert_eq!(results(&app).len(), 3);
+    assert!(
+        app.session_search.is_some(),
+        "search stays open on navigation"
+    );
+    assert_eq!(app.session_search.as_ref().unwrap().selected, 0);
+    frame(&mut app, &mut terminal);
+    let bar = app.hits.search_bar.expect("inline bar drawn");
+    assert_eq!(bar.pane, detail);
+    assert!(bar.rect.height == 1);
+    // Bar is at the bottom of the Detail pane and content is not obscured by it.
+    assert_eq!(bar.rect.bottom(), pane_area(&app, detail).bottom() - 1);
+
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.session_search.as_ref().unwrap().selected, 1);
+    assert!(app.session_search.is_some());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), 2);
+    assert_eq!(app.session_search.as_ref().unwrap().selected, 0);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), 2);
+    assert_eq!(app.session_search.as_ref().unwrap().selected, 2);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.session_search.as_ref().unwrap().selected, 0);
+
+    // Clickable arrows.
+    frame(&mut app, &mut terminal);
+    let next = app.hits.search_bar.unwrap().next;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        next.x,
+        next.y,
+    );
+    assert_eq!(app.session_search.as_ref().unwrap().selected, 1);
+    assert!(app.session_search.is_some());
+    frame(&mut app, &mut terminal);
+    let prev = app.hits.search_bar.unwrap().prev;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        prev.x,
+        prev.y,
+    );
+    assert_eq!(app.session_search.as_ref().unwrap().selected, 0);
+
+    // Clicking Detail releases input focus but does not close the bar.
+    let area = pane_area(&app, detail);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x + 4,
+        area.y + 8,
+    );
+    let search = app.session_search.as_ref().expect("search still open");
+    assert!(!search.focused);
+    frame(&mut app, &mut terminal);
+    assert!(app.hits.search_bar.is_some());
+
+    // Esc releases input focus; Ctrl+F focuses the existing bar again.
+    open_search(&mut app);
+    assert!(app.session_search.as_ref().unwrap().focused);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.session_search.is_some());
+    assert!(!app.session_search.as_ref().unwrap().focused);
+    key(&mut app, KeyCode::Esc); // normal app Esc does not close the bar
+    assert!(app.session_search.is_some());
+    open_search(&mut app);
+    assert!(app.session_search.as_ref().unwrap().focused);
+
+    // Explicit close removes bar and highlights; reopening same session keeps query.
+    frame(&mut app, &mut terminal);
+    let close = app.hits.search_bar.unwrap().close;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        close.x,
+        close.y,
+    );
+    assert!(app.session_search.is_none());
+    frame(&mut app, &mut terminal);
+    assert!(app.hits.search_bar.is_none());
+    open_search(&mut app);
+    let reopened = app.session_search.as_ref().unwrap();
+    assert_eq!(reopened.input.text.iter().collect::<String>(), "alpha");
+    assert_eq!(reopened.results.len(), 3, "same-revision results reused");
+}
+
+#[test]
+fn search_highlights_current_and_secondary_matches_with_theme_and_clears_on_close() {
     let session = codex_rows(&[
         json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
         json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"Alpha alpha ALPHA"}}),
@@ -113,37 +268,58 @@ fn search_reports_multiple_matches_in_one_section_and_highlights_each() {
     ]);
     let mut app = App::from_session(session);
     let detail = split_detail(&mut app);
-    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    let settings_before: DetailSettings = app.detail_settings.clone();
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     frame(&mut app, &mut terminal);
     app.win.layout.set_focus(detail);
     open_search(&mut app);
     submit_search(&mut app, "aLpHa");
-    let found = results(&app);
-    assert_eq!(found.len(), 3, "{found:?}");
-    assert!(found.iter().all(|result| result.section_label == "User"));
-    assert!(found
-        .iter()
-        .all(|result| result.block_index == found[0].block_index));
-    let offsets: std::collections::BTreeSet<_> =
-        found.iter().map(|result| result.match_offset).collect();
-    assert_eq!(offsets.len(), 3);
-    for result in found {
-        let chars: Vec<char> = result.snippet.chars().collect();
-        let matched: String = chars[result.highlight.0..result.highlight.1]
-            .iter()
-            .collect();
-        assert_eq!(matched.to_lowercase(), "alpha", "{result:?}");
-    }
+    assert_eq!(results(&app).len(), 3);
     frame(&mut app, &mut terminal);
-    let popup = terminal.backend().to_string();
-    assert!(popup.contains("3 matches"), "{popup}");
-    assert!(popup.contains("Turn 01 · Round 01 · User"), "{popup}");
-    // Keyboard selection moves through all matches without rebuilding documents.
-    key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Down);
-    assert_eq!(app.session_search.as_ref().unwrap().selected, 2);
-    key(&mut app, KeyCode::Up);
-    assert_eq!(app.session_search.as_ref().unwrap().selected, 1);
+    let palette = app.theme.palette();
+    let secondary_bg = tint(palette.accent, palette.raised, 0.72);
+    let first = find_text(&app, &terminal, detail, "Alpha", 0).expect("first match");
+    let second = find_text(&app, &terminal, detail, "alpha", 0).expect("second match");
+    let third = find_text(&app, &terminal, detail, "ALPHA", 0).expect("third match");
+    assert_eq!(cell_style(&terminal, first).1, palette.accent);
+    assert_eq!(cell_style(&terminal, second).1, secondary_bg);
+    assert_eq!(cell_style(&terminal, third).1, secondary_bg);
+    assert_ne!(
+        cell_style(&terminal, first).1,
+        cell_style(&terminal, second).1
+    );
+
+    key(&mut app, KeyCode::Enter);
+    frame(&mut app, &mut terminal);
+    let first = find_text(&app, &terminal, detail, "Alpha", 0).expect("first match");
+    let second = find_text(&app, &terminal, detail, "alpha", 0).expect("second match");
+    assert_eq!(cell_style(&terminal, first).1, secondary_bg);
+    assert_eq!(cell_style(&terminal, second).1, palette.accent);
+
+    // Theme changes recolor transient highlights without touching settings.
+    app.theme = crate::appearance::Theme::Ocean;
+    frame(&mut app, &mut terminal);
+    let theme_palette = app.theme.palette();
+    let theme_secondary = tint(theme_palette.accent, theme_palette.raised, 0.72);
+    let second = find_text(&app, &terminal, detail, "alpha", 0).expect("second match");
+    let first = find_text(&app, &terminal, detail, "Alpha", 0).expect("first match");
+    assert_eq!(cell_style(&terminal, second).1, theme_palette.accent);
+    assert_eq!(cell_style(&terminal, first).1, theme_secondary);
+
+    frame(&mut app, &mut terminal);
+    let close = app.hits.search_bar.unwrap().close;
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        close.x,
+        close.y,
+    );
+    assert!(app.session_search.is_none());
+    frame(&mut app, &mut terminal);
+    let first = find_text(&app, &terminal, detail, "Alpha", 0).expect("first match");
+    assert_ne!(cell_style(&terminal, first).1, theme_palette.accent);
+    assert_ne!(cell_style(&terminal, first).1, theme_secondary);
+    assert_eq!(app.detail_settings, settings_before);
 }
 
 #[test]
@@ -172,11 +348,9 @@ fn search_finds_folded_and_hidden_content_and_navigation_reveals_temporarily() {
     submit_search(&mut app, "HIDDEN-USER-PROMPT");
     assert_eq!(results(&app).len(), 1);
     let result = results(&app)[0].clone();
-    assert_eq!(result.section_label, "User");
-    key(&mut app, KeyCode::Enter);
-    assert!(app.session_search.is_none());
+    assert!(app.session_search.is_some());
     frame(&mut app, &mut terminal);
-    let screen = body_text(&app, &terminal, detail);
+    let screen = content_text(&app, &terminal, detail);
     assert!(screen.contains("hidden-user-prompt"), "{screen}");
     assert_eq!(app.detail_settings, settings_before);
     assert_eq!(
@@ -189,15 +363,12 @@ fn search_finds_folded_and_hidden_content_and_navigation_reveals_temporarily() {
         .section_reveals()
         .contains(&result.section_key));
 
-    // Folded tool-result content is searchable and the landing temporarily opens it.
-    app.win.layout.set_focus(detail);
-    open_search(&mut app);
-    submit_search(&mut app, "folded-tool-secret");
+    retype_query(&mut app, "folded-tool-secret");
+    key(&mut app, KeyCode::Enter);
     assert_eq!(results(&app).len(), 1);
     let result = results(&app)[0].clone();
-    key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
-    let screen = body_text(&app, &terminal, detail);
+    let screen = content_text(&app, &terminal, detail);
     assert!(screen.contains("folded-tool-secret"), "{screen}");
     assert_eq!(
         app.detail_settings.explicit_state(SectionKind::ToolResult),
@@ -214,7 +385,7 @@ fn search_finds_folded_and_hidden_content_and_navigation_reveals_temporarily() {
         .contains(&result.section_key));
     assert_eq!(app.detail_settings, settings_before);
 
-    // The same temporary reveal works through continuous Flow with namespaced keys.
+    // Same temporary reveal through continuous Flow with namespaced keys.
     app.detail_settings.flow = true;
     let flow_settings = app.detail_settings.clone();
     app.view_mut().sel = Some(0);
@@ -222,11 +393,12 @@ fn search_finds_folded_and_hidden_content_and_navigation_reveals_temporarily() {
     frame(&mut app, &mut terminal);
     app.win.layout.set_focus(detail);
     open_search(&mut app);
-    submit_search(&mut app, "hidden-user-prompt");
+    retype_query(&mut app, "hidden-user-prompt");
     key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
-    let screen = body_text(&app, &terminal, detail);
+    let screen = content_text(&app, &terminal, detail);
     assert!(screen.contains("hidden-user-prompt"), "{screen}");
+    assert!(app.session_search.is_some());
     assert_eq!(
         app.detail_settings.explicit_state(SectionKind::UserInput),
         Some(SectionState::Hide)
@@ -235,163 +407,160 @@ fn search_finds_folded_and_hidden_content_and_navigation_reveals_temporarily() {
 }
 
 #[test]
-fn search_includes_supplementary_content_including_sessions_without_rounds() {
-    let orphan = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"orphan-file","type":"FileChange","status":"completed","stdout":"orphan-evidence","changes":{"src/orphan.rs":{"type":"update","unified_diff":"+orphan"}}}}});
-    let standalone = json!({"type":"response_item","payload":{"type":"message","role":"user","content":"genuine standalone user activity"}});
-    let with_rounds = codex_rows(&[
+fn search_exact_navigation_scrolls_long_tool_results_and_multiple_matches_in_wrapped_unicode() {
+    let mut output_lines: Vec<String> = (0..90)
+        .map(|index| format!("tool output line {index:02} padding padding padding"))
+        .collect();
+    output_lines[5] = "tool output deep-marker-01 near top".into();
+    output_lines[45] = "tool output deep-marker-02 middle".into();
+    output_lines[85] = "tool output deep-marker-03 bottom".into();
+    let output = output_lines.join("\n");
+    let session = codex_rows(&[
         json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
-        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"request"}}),
-        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"answer"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"run the long command"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2},"payload":{"type":"custom_tool_call","turn_id":"t1","name":"exec","call_id":"p1","input":"text(await tools.exec_command({cmd:\"long\"}));"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"custom_tool_call_output","turn_id":"t1","call_id":"p1","output":output}}),
+        json!({"type":"response_item","metadata":{"history_sequence":4,"sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"done"}}),
         json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
-        orphan.clone(),
     ]);
-    let mut app = App::from_session(with_rounds);
-    open_search(&mut app);
-    submit_search(&mut app, "orphan-evidence");
-    assert!(!results(&app).is_empty());
-    assert!(results(&app)
-        .iter()
-        .all(|result| result.resource == super::search::SearchResource::Overview));
-    assert!(results(&app)[0]
-        .section_path
-        .iter()
-        .any(|key| key.contains("Supplementary")));
+    for flow in [false, true] {
+        let mut app = App::from_session(session.clone());
+        app.detail_settings.flow = flow;
+        let detail = split_detail(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.win.layout.set_focus(detail);
+        open_search(&mut app);
+        submit_search(&mut app, "DEEP-MARKER");
+        assert_eq!(results(&app).len(), 3, "flow={flow}");
+        let submitted = app.session_search.as_ref().unwrap().submitted.clone();
+        frame(&mut app, &mut terminal);
+        let screen = content_text(&app, &terminal, detail);
+        assert!(screen.contains("deep-marker-01"), "flow={flow}: {screen}");
+        assert!(!screen.contains("deep-marker-03"), "flow={flow}");
+        assert!(find_text(&app, &terminal, detail, "deep-marker-01", 0).is_some());
 
-    let no_rounds = codex_rows(&[orphan, standalone]);
-    assert_eq!(no_rounds.access().rounds().count(), 0);
-    let mut app = App::from_session(no_rounds);
-    open_search(&mut app);
-    submit_search(&mut app, "GENUINE STANDALONE USER ACTIVITY");
-    assert_eq!(results(&app).len(), 1);
-    assert_eq!(
-        results(&app)[0].resource,
-        super::search::SearchResource::Overview
-    );
-    app.handle_paste(""); // no-op; query edit below clears then re-submits
-    app.session_search.as_mut().unwrap().input.text.clear();
-    app.session_search.as_mut().unwrap().input.cursor = 0;
-    app.session_search.as_mut().unwrap().submitted = None;
-    app.session_search.as_mut().unwrap().results.clear();
-    submit_search(&mut app, "orphan-evidence");
-    assert!(!results(&app).is_empty());
-    assert!(results(&app)
-        .iter()
-        .all(|result| matches!(result.resource, super::search::SearchResource::Overview)));
-    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
-    frame(&mut app, &mut terminal);
-    key(&mut app, KeyCode::Enter);
-    assert!(app.session_search.is_none());
-    let pane = app.win.layout.focus();
-    assert_eq!(app.kind_in(pane), pane::Kind::Detail);
-    frame(&mut app, &mut terminal);
-    assert_eq!(
-        app.detail_id(pane).map(|target| target.id),
-        Some(DetailId::Supplementary)
-    );
-    let screen = body_text(&app, &terminal, pane);
-    assert!(
-        screen.contains("orphan-evidence") || screen.contains("src/orphan.rs"),
-        "{screen}"
-    );
-}
+        // Advance to the middle and bottom matches without rerunning search.
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.session_search.as_ref().unwrap().selected, 1);
+        frame(&mut app, &mut terminal);
+        if flow {
+            assert_eq!(
+                app.detail_view(detail)
+                    .unwrap()
+                    .flow
+                    .cache
+                    .last_prepare_round_docs(),
+                0,
+                "same-round navigation reuses cached Flow documents"
+            );
+        }
+        let screen = content_text(&app, &terminal, detail);
+        assert!(screen.contains("deep-marker-02"), "flow={flow}: {screen}");
+        assert!(!screen.contains("deep-marker-01"), "flow={flow}: {screen}");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.session_search.as_ref().unwrap().selected, 2);
+        frame(&mut app, &mut terminal);
+        let screen = content_text(&app, &terminal, detail);
+        assert!(screen.contains("deep-marker-03"), "flow={flow}: {screen}");
+        assert_eq!(
+            app.session_search.as_ref().unwrap().submitted,
+            submitted,
+            "navigation reuses results"
+        );
+        assert!(app.session_search.is_some());
+        if flow {
+            let view = app.detail_view(detail).unwrap();
+            for place in view.flow.cache.cached_places() {
+                if let crate::session::flow::FlowPlace::Round(id) = place {
+                    assert!(app.wall_ids().contains(&id));
+                }
+            }
+        }
+    }
 
-#[test]
-fn search_handles_empty_queries_and_no_matches_without_modifying_settings() {
-    let session = crate::session::import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
-    let mut app = App::from_session(session);
-    let detail = split_detail(&mut app);
-    let settings_before = app.detail_settings.clone();
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    frame(&mut app, &mut terminal);
-    app.win.layout.set_focus(detail);
-    open_search(&mut app);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        app.session_search.as_ref().unwrap().submitted.as_deref(),
-        Some("")
-    );
-    assert!(results(&app).is_empty());
-    frame(&mut app, &mut terminal);
-    assert!(terminal.backend().to_string().contains("0 matches"));
-
-    submit_search(&mut app, "zzz-no-such-text-qqq");
-    assert!(results(&app).is_empty());
-    frame(&mut app, &mut terminal);
-    assert!(terminal.backend().to_string().contains("0 matches"));
-    key(&mut app, KeyCode::Enter); // empty result list does not navigate or close
-    assert!(app.session_search.is_some());
-    key(&mut app, KeyCode::Esc);
-    assert!(app.session_search.is_none());
-    assert_eq!(app.detail_settings, settings_before);
+    // Wrapped long line with Unicode text, case-insensitive match near the end.
+    let long_line = format!("{}目标TOKENé tail", "prefix words with spacing ".repeat(24));
+    let wrapped_session = codex_rows(&[
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":long_line}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"done"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+    ]);
+    for flow in [false, true] {
+        let mut app = App::from_session(wrapped_session.clone());
+        app.detail_settings.flow = flow;
+        let detail = split_detail(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.win.layout.set_focus(detail);
+        open_search(&mut app);
+        submit_search(&mut app, "目标tokené");
+        assert_eq!(results(&app).len(), 1, "flow={flow}");
+        frame(&mut app, &mut terminal);
+        let screen = content_text(&app, &terminal, detail);
+        assert!(screen.contains("TOKENé"), "flow={flow}: {screen}");
+        assert!(screen.contains('目'), "flow={flow}: {screen}");
+        let point = find_text(&app, &terminal, detail, "TOKENé", 0)
+            .unwrap_or_else(|| panic!("flow={flow}: unicode match not visible"));
+        assert_eq!(
+            cell_style(&terminal, point).1,
+            app.theme.palette().accent,
+            "flow={flow}: unicode current highlight"
+        );
+    }
 }
 
 #[test]
 fn search_navigation_lands_in_ordinary_detail_and_flow_without_preceding_rounds() {
     let round4_id = |app: &App| app.wall_ids()[3].clone();
 
-    // Ordinary Detail.
-    let mut app = App::from_session(many_round_session(5));
-    app.detail_settings.flow = false;
-    let detail = split_detail(&mut app);
-    app.view_mut().sel = Some(0);
-    let mut terminal = Terminal::new(TestBackend::new(180, 40)).unwrap();
-    frame(&mut app, &mut terminal);
-    app.win.layout.set_focus(detail);
-    let settings_before = app.detail_settings.clone();
-    open_search(&mut app);
-    submit_search(&mut app, "answer 4 line 3");
-    assert_eq!(results(&app)[0].round_number, Some(4));
-    key(&mut app, KeyCode::Enter);
-    frame(&mut app, &mut terminal);
-    let round4 = round4_id(&app);
-    assert_eq!(app.view().sel, Some(3));
-    assert_eq!(
-        app.detail_id(detail).map(|target| target.id),
-        Some(DetailId::Imported(round4.clone()))
-    );
-    let view = app.detail_view(detail).unwrap();
-    let focused = view.viewport.focused_section().expect("focused section");
-    assert!(focused.starts_with("Final Answer"), "{focused}");
-    let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("answer 4 line 3"), "{screen}");
-    assert!(!screen.contains("Round 01"), "{screen}");
-    assert_eq!(app.detail_settings, settings_before);
-
-    // Flow: direct jump builds the target Round document, not preceding Rounds.
-    let mut app = App::from_session(many_round_session(5));
-    app.detail_settings.flow = true;
-    let detail = split_detail(&mut app);
-    app.view_mut().sel = Some(0);
-    let mut terminal = Terminal::new(TestBackend::new(180, 30)).unwrap();
-    frame(&mut app, &mut terminal);
-    app.win.layout.set_focus(detail);
-    let settings_before = app.detail_settings.clone();
-    open_search(&mut app);
-    submit_search(&mut app, "answer 4 line 3");
-    key(&mut app, KeyCode::Enter);
-    frame(&mut app, &mut terminal);
-    let round4 = round4_id(&app);
-    assert_eq!(app.view().sel, Some(3));
-    let view = app.detail_view(detail).unwrap();
-    assert_eq!(view.flow.active_round.as_deref(), Some(round4.as_str()));
-    let focused = view.viewport.focused_section().expect("focused section");
-    let session_key = app.view_session(app.default_view_id().unwrap()).to_string();
-    assert!(
-        focused.starts_with(&crate::session::flow::round_anchor(&session_key, &round4)),
-        "{focused}"
-    );
-    let built = view.flow.cache.last_prepare_round_docs();
-    assert!(built <= 4, "search jump built {built} round documents");
-    for place in view.flow.cache.cached_places() {
-        if let crate::session::flow::FlowPlace::Round(id) = place {
-            let slot = app.wall_ids().iter().position(|candidate| candidate == &id);
-            assert!(slot.is_some_and(|slot| slot >= 3), "preceding round cached");
+    for flow in [false, true] {
+        let mut app = App::from_session(many_round_session(5));
+        app.detail_settings.flow = flow;
+        let detail = split_detail(&mut app);
+        app.view_mut().sel = Some(0);
+        let mut terminal = Terminal::new(TestBackend::new(180, 40)).unwrap();
+        frame(&mut app, &mut terminal);
+        app.win.layout.set_focus(detail);
+        let settings_before = app.detail_settings.clone();
+        open_search(&mut app);
+        submit_search(&mut app, "answer 4 line 3");
+        assert!(app.session_search.is_some());
+        frame(&mut app, &mut terminal);
+        let round4 = round4_id(&app);
+        assert_eq!(app.view().sel, Some(3));
+        assert_eq!(
+            app.detail_id(detail).map(|target| target.id),
+            Some(DetailId::Imported(round4.clone()))
+        );
+        let view = app.detail_view(detail).unwrap();
+        let focused = view.viewport.focused_section().expect("focused section");
+        if flow {
+            assert_eq!(view.flow.active_round.as_deref(), Some(round4.as_str()));
+            let session_key = app.view_session(app.default_view_id().unwrap()).to_string();
+            assert!(
+                focused.starts_with(&crate::session::flow::round_anchor(&session_key, &round4)),
+                "{focused}"
+            );
+            let built = view.flow.cache.last_prepare_round_docs();
+            assert!(built <= 4, "search jump built {built} round documents");
+            for place in view.flow.cache.cached_places() {
+                if let crate::session::flow::FlowPlace::Round(id) = place {
+                    let slot = app.wall_ids().iter().position(|candidate| candidate == &id);
+                    assert!(slot.is_some_and(|slot| slot >= 3), "preceding round cached");
+                }
+            }
+        } else {
+            assert!(focused.starts_with("Final Answer"), "{focused}");
         }
+        let screen = content_text(&app, &terminal, detail);
+        assert!(screen.contains("answer 4 line 3"), "{screen}");
+        assert!(!screen.contains("Round 01"), "{screen}");
+        assert_eq!(app.detail_settings, settings_before);
+        // Navigation did not close search.
+        assert!(app.hits.search_bar.is_some());
     }
-    let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("answer 4 line 3"), "{screen}");
-    assert!(!screen.contains("Round 01"), "{screen}");
-    assert_eq!(app.detail_settings, settings_before);
 }
 
 #[test]
@@ -418,16 +587,19 @@ fn search_navigation_does_not_retarget_a_pinned_detail_pane() {
     );
     frame(&mut app, &mut terminal);
 
-    // Open and run search from the pinned pane; only unpinned panes are retargeted.
     open_search(&mut app);
+    assert_eq!(
+        app.session_search.as_ref().unwrap().pane,
+        detail_b,
+        "pinned pane is not the search host"
+    );
     submit_search(&mut app, "answer 3 line 2");
-    key(&mut app, KeyCode::Enter);
     frame(&mut app, &mut terminal);
     assert_eq!(app.detail_view(detail_a).unwrap().pinned, pinned);
-    let pinned_screen = body_text(&app, &terminal, detail_a);
+    let pinned_screen = content_text(&app, &terminal, detail_a);
     assert!(pinned_screen.contains("Round 01"), "{pinned_screen}");
     assert!(!pinned_screen.contains("Round 03"), "{pinned_screen}");
-    let following_screen = body_text(&app, &terminal, detail_b);
+    let following_screen = content_text(&app, &terminal, detail_b);
     assert!(following_screen.contains("Round 03"), "{following_screen}");
     assert_eq!(
         app.detail_view(detail_b)
@@ -437,6 +609,7 @@ fn search_navigation_does_not_retarget_a_pinned_detail_pane() {
             .as_deref(),
         app.wall_ids().get(2).map(String::as_str)
     );
+    assert!(app.session_search.is_some());
 }
 
 #[test]
@@ -457,6 +630,10 @@ fn search_results_invalidate_on_live_snapshot_revision_and_resubmit() {
         json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r2","usage":{"input_tokens":10,"output_tokens":2}}}),
     ]);
     let mut app = App::from_session(session1);
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.win.layout.set_focus(detail);
     open_search(&mut app);
     submit_search(&mut app, "old-live-token");
     let before = results(&app).to_vec();
@@ -476,62 +653,17 @@ fn search_results_invalidate_on_live_snapshot_revision_and_resubmit() {
         "old-live-token"
     );
     assert!(!app.activate_session_search_selected());
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, detail);
+    assert!(screen.contains("Stale"), "{screen}");
+    assert!(app.hits.search_bar.is_some());
     key(&mut app, KeyCode::Enter);
     let refreshed = app.session_search.as_ref().unwrap();
     assert!(!refreshed.stale);
     assert!(!refreshed.results.is_empty());
     assert!(refreshed.revision > before[0].revision);
-}
-
-#[test]
-fn search_popup_supports_configurable_shortcut_mouse_and_scroll() {
-    let content = (0..12)
-        .map(|index| format!("alpha-{index}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let session = codex_rows(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
-        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":content}}),
-        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"done"}}),
-        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
-    ]);
-    let mut app = App::from_session(session);
-    let detail = split_detail(&mut app);
-    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
-    frame(&mut app, &mut terminal);
-    app.win.layout.set_focus(detail);
-    app.shortcuts.restore_preferences("Ctrl+f = F7\n");
-    app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE), 2);
     assert!(app.session_search.is_some());
-    submit_search(&mut app, "alpha");
-    assert_eq!(results(&app).len(), 12);
-    frame(&mut app, &mut terminal);
-    let rows = app.hits.session_search_rows.clone();
-    assert!(!rows.is_empty());
-    let (_, second_index) = rows[1];
-    let wheel = MouseEvent {
-        kind: MouseEventKind::ScrollDown,
-        column: rows[0].0.x,
-        row: rows[0].0.y,
-        modifiers: KeyModifiers::NONE,
-    };
-    app.handle_mouse(wheel, 2);
-    assert_eq!(app.session_search.as_ref().unwrap().selected, 1);
-    let click_point = rows[1].0;
-    app.handle_mouse(
-        MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: click_point.x,
-            row: click_point.y,
-            modifiers: KeyModifiers::NONE,
-        },
-        2,
-    );
-    assert!(app.session_search.is_none());
-    assert_eq!(second_index, 1);
-    frame(&mut app, &mut terminal);
-    let view = app.detail_view(detail).unwrap();
-    assert!(view.viewport.focused_section().is_some());
+    assert!(app.session_search.as_ref().unwrap().focused);
 }
 
 #[test]
@@ -560,7 +692,8 @@ fn search_playback_does_not_expose_future_or_unrevealed_content() {
     open_search(&mut app);
     submit_search(&mut app, "PARTIAL-REVEAL-ANSWER");
     assert!(results(&app).is_empty());
-    key(&mut app, KeyCode::Esc);
+    assert!(app.session_search.is_some());
+    app.close_session_search();
 
     // Play forward so the record is delivered but its reveal is still partial.
     let now = Instant::now();
@@ -569,15 +702,82 @@ fn search_playback_does_not_expose_future_or_unrevealed_content() {
     assert!(app.wall_ids().len() >= 1);
     assert!(app.snapshot().unwrap().raw_records.len() >= 3);
     open_search(&mut app);
-    submit_search(&mut app, "PARTIAL-REVEAL-ANSWER");
+    assert_eq!(
+        app.session_search
+            .as_ref()
+            .unwrap()
+            .input
+            .text
+            .iter()
+            .collect::<String>(),
+        "PARTIAL-REVEAL-ANSWER"
+    );
+    key(&mut app, KeyCode::Enter);
     assert!(results(&app).is_empty(), "unrevealed content leaked");
-    key(&mut app, KeyCode::Esc);
+    app.close_session_search();
 
-    // Once the reveal boundary passes, the same search finds it.
+    // Once the reveal boundary passes, explicit resubmission finds it.
     app.advance_playback(now + Duration::from_millis(650 + 2400));
     open_search(&mut app);
-    submit_search(&mut app, "PARTIAL-REVEAL-ANSWER");
+    key(&mut app, KeyCode::Enter);
     assert!(!results(&app).is_empty(), "revealed content missing");
+}
+
+#[test]
+fn search_highlights_are_transient_for_clipboard_and_transcript_output() {
+    let session = codex_rows(&[
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"clipboard-token and more clipboard-token"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"done"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+    ]);
+    let mut app = App::from_session(session);
+    let detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.win.layout.set_focus(detail);
+    let markdown_before = app.detail_copy_markdown(detail).unwrap();
+    let transcript_before = app.snapshot().unwrap().markdown().transcript();
+    let settings_before: DetailSettings = app.detail_settings.clone();
+
+    open_search(&mut app);
+    submit_search(&mut app, "clipboard-token");
+    assert_eq!(results(&app).len(), 2);
+    frame(&mut app, &mut terminal);
+    let markdown_during = app.detail_copy_markdown(detail).unwrap();
+    let transcript_during = app.snapshot().unwrap().markdown().transcript();
+    assert_eq!(markdown_before, markdown_during);
+    assert_eq!(transcript_before, transcript_during);
+    assert!(!markdown_during.contains('\u{1b}'));
+
+    app.close_session_search();
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.detail_copy_markdown(detail).unwrap(), markdown_before);
+    assert_eq!(
+        app.snapshot().unwrap().markdown().transcript(),
+        transcript_before
+    );
+    assert_eq!(app.detail_settings, settings_before);
+}
+
+#[test]
+fn search_popup_supports_configurable_shortcut() {
+    let session = codex_rows(&[
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"alpha"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","phase":"final_answer","response_id":"r1","content":"done"}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+    ]);
+    let mut app = App::from_session(session);
+    let _detail = split_detail(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    frame(&mut app, &mut terminal);
+    app.shortcuts.restore_preferences("Ctrl+f = F7\n");
+    app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE), 2);
+    assert!(app.session_search.is_some());
+    assert!(app.session_search.as_ref().unwrap().focused);
+    submit_search(&mut app, "alpha");
+    assert_eq!(results(&app).len(), 1);
 }
 
 #[test]

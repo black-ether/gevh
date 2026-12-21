@@ -1,4 +1,5 @@
-//! Session-wide search over the existing structured documents.
+//! Session-wide search over the existing structured documents and its inline
+//! Detail interaction state.
 //!
 //! Search iterates the session overview and each Round document (or the
 //! existing no-Round fallbacks), builds one document at a time, scans its
@@ -8,14 +9,13 @@
 //! block and matching text position.
 
 use super::*;
+use crate::execution::{DocHighlights, HighlightInterval, MatchTarget};
 use crate::session::document::{self, BlockKind, Document, RevealUnit};
 use crate::session::flow::{self, FlowPlace};
 use crate::session::{Session, TurnResource};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-const SEARCH_PAGE: usize = 8;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SearchResource {
     Overview,
     Round(String),
@@ -39,12 +39,15 @@ pub(crate) struct SearchResult {
     pub(crate) block_index: usize,
     /// Matching start position as a character offset in the block text.
     pub(crate) match_offset: usize,
+    /// Matching length in characters from the block text.
+    pub(crate) match_len: usize,
     pub(crate) snippet: String,
     /// Character offsets of the highlighted match within `snippet`.
     pub(crate) highlight: (usize, usize),
 }
 
 impl SearchResult {
+    #[allow(dead_code)]
     pub(crate) fn identifier(&self) -> String {
         match &self.resource {
             SearchResource::Overview => "Session".into(),
@@ -71,9 +74,32 @@ pub(crate) struct SessionSearchState {
     pub(crate) input: PromptInput,
     pub(crate) submitted: Option<String>,
     pub(crate) results: Vec<SearchResult>,
+    pub(crate) by_resource: BTreeMap<SearchResource, Vec<usize>>,
     pub(crate) selected: usize,
-    pub(crate) scroll: usize,
     pub(crate) stale: bool,
+    /// Input focus. The bar remains visible when this is false.
+    pub(crate) focused: bool,
+    /// Detail pane hosting the inline bar.
+    pub(crate) pane: crate::bsp::PaneId,
+}
+
+impl SessionSearchState {
+    fn rebuild_resource_index(&mut self) {
+        self.by_resource.clear();
+        for (index, result) in self.results.iter().enumerate() {
+            self.by_resource
+                .entry(result.resource.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+
+    fn clear_results(&mut self) {
+        self.submitted = None;
+        self.results.clear();
+        self.by_resource.clear();
+        self.selected = 0;
+    }
 }
 
 #[derive(Clone)]
@@ -128,32 +154,7 @@ impl ResourceMeta {
 }
 
 fn block_text(kind: &BlockKind) -> Option<String> {
-    let text = match kind {
-        BlockKind::Section(title) => title.clone(),
-        BlockKind::Summary(parts) => parts
-            .iter()
-            .map(|part| part.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" · "),
-        BlockKind::ExecutionOutcome(parts) => parts
-            .iter()
-            .map(|part| part.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" · "),
-        BlockKind::Metrics(text) | BlockKind::Text(text) => text.clone(),
-        BlockKind::Field { key, value, .. } => {
-            if value.contains('\n') {
-                format!("{key}\n{value}")
-            } else {
-                format!("{key}  {value}")
-            }
-        }
-        BlockKind::Message { parts, .. } => parts.join("\n"),
-        BlockKind::Command { script, .. } => script.clone(),
-        BlockKind::Code { text, .. } => text.clone(),
-        BlockKind::Diff(diff) => diff.clone(),
-    };
-    (!text.is_empty()).then_some(text)
+    document::block_text(kind)
 }
 
 fn reveal_units(kind: &BlockKind, unit: RevealUnit) -> usize {
@@ -362,6 +363,7 @@ fn scan_document(
                 section_path: section_path.clone(),
                 block_index,
                 match_offset: text[..start].chars().count(),
+                match_len: text[start..end].chars().count(),
                 snippet,
                 highlight,
             });
@@ -500,33 +502,129 @@ impl App {
             .or_else(|| self.ws.default_session_id())
     }
 
+    pub(crate) fn detail_pane_pinned(&self, pane: crate::bsp::PaneId) -> bool {
+        self.detail_tab_id(pane).is_some_and(|tab| {
+            self.win
+                .details
+                .get(&tab)
+                .is_some_and(|view| view.pinned.is_some())
+        })
+    }
+
+    fn search_host_pane(&mut self, session: SessionId) -> Option<crate::bsp::PaneId> {
+        let focused = self.win.layout.focus();
+        let panes: Vec<crate::bsp::PaneId> = self
+            .win
+            .layout
+            .panes(ratatui::layout::Rect::default())
+            .into_iter()
+            .map(|pane| pane.id)
+            .collect();
+        let host =
+            if self.kind_in(focused) == pane::Kind::Detail && !self.detail_pane_pinned(focused) {
+                focused
+            } else if let Some(&pane) = panes.iter().find(|&&pane| {
+                self.kind_in(pane) == pane::Kind::Detail
+                    && !self.detail_pane_pinned(pane)
+                    && self.detail_session(pane) == Some(session)
+            }) {
+                pane
+            } else if let Some(&pane) = panes.iter().find(|&&pane| {
+                self.kind_in(pane) == pane::Kind::Detail && !self.detail_pane_pinned(pane)
+            }) {
+                pane
+            } else {
+                let pane = if self.detail_pane_pinned(focused) {
+                    panes
+                        .iter()
+                        .copied()
+                        .find(|&pane| !self.detail_pane_pinned(pane))
+                        .unwrap_or(focused)
+                } else {
+                    focused
+                };
+                self.set_kind_in(pane, pane::Kind::Detail);
+                pane
+            };
+        if host != focused {
+            self.win.layout.set_focus(host);
+        }
+        Some(host)
+    }
+
     pub(crate) fn open_session_search(&mut self) -> bool {
+        self.invalidate_stale_session_search();
         let Some(session) = self.search_target_session() else {
             self.feedback = Some("Search unavailable · no session selected".into());
             return false;
         };
-        let Some(record) = self.ws.get(session) else {
+        let Some(revision) = self
+            .ws
+            .get(session)
+            .filter(|record| record.snapshot().is_some())
+            .map(SessionRecord::snapshot_revision)
+        else {
             self.feedback = Some("Search unavailable · no recorded session".into());
             return false;
         };
-        if record.snapshot().is_none() {
-            self.feedback = Some("Search unavailable · no recorded session".into());
+        let Some(pane) = self.search_host_pane(session) else {
+            self.feedback = Some("Search unavailable · no Detail pane".into());
             return false;
+        };
+        if let Some(existing) = self.session_search.as_mut() {
+            if existing.session == session {
+                existing.focused = true;
+                existing.pane = pane;
+                self.feedback = None;
+                self.clear_text_selection();
+                return true;
+            }
         }
-        let revision = record.snapshot_revision();
-        self.session_search = Some(SessionSearchState {
-            session,
-            revision,
-            input: PromptInput::default(),
-            submitted: None,
-            results: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            stale: false,
-        });
+        if let Some(old) = self.session_search.take() {
+            self.closed_searches.insert(old.session, old);
+        }
+        if let Some(mut saved) = self.closed_searches.remove(&session) {
+            saved.focused = true;
+            saved.pane = pane;
+            if saved.revision != revision {
+                if saved.submitted.is_some() || !saved.results.is_empty() {
+                    saved.clear_results();
+                    saved.stale = true;
+                }
+                saved.revision = revision;
+            }
+            saved.input.cursor = saved.input.cursor.min(saved.input.text.len());
+            self.session_search = Some(saved);
+        } else {
+            self.session_search = Some(SessionSearchState {
+                session,
+                revision,
+                input: PromptInput::default(),
+                submitted: None,
+                results: Vec::new(),
+                by_resource: BTreeMap::new(),
+                selected: 0,
+                stale: false,
+                focused: true,
+                pane,
+            });
+        }
         self.feedback = None;
         self.clear_text_selection();
         true
+    }
+
+    pub(crate) fn close_session_search(&mut self) {
+        if let Some(mut state) = self.session_search.take() {
+            state.focused = false;
+            self.closed_searches.insert(state.session, state);
+        }
+    }
+
+    pub(crate) fn search_bar_pane(&self) -> Option<crate::bsp::PaneId> {
+        let search = self.session_search.as_ref()?;
+        (self.kind_in(search.pane) == pane::Kind::Detail && !self.detail_pane_pinned(search.pane))
+            .then_some(search.pane)
     }
 
     /// Invalidate result metadata after the session snapshot revision changed.
@@ -541,10 +639,7 @@ impl App {
         if stale {
             if let Some(search) = self.session_search.as_mut() {
                 if search.submitted.is_some() || !search.results.is_empty() {
-                    search.submitted = None;
-                    search.results.clear();
-                    search.selected = 0;
-                    search.scroll = 0;
+                    search.clear_results();
                     search.stale = true;
                 }
             }
@@ -572,152 +667,154 @@ impl App {
             .playback()
             .map(|player| (player, self.win.reveal_rate));
         let results = search_session(session, revision, snapshot, &query, reveal);
-        if let Some(search) = self.session_search.as_mut() {
+        let first = if let Some(search) = self.session_search.as_mut() {
             search.revision = revision;
             search.submitted = Some(query);
             search.results = results;
+            search.rebuild_resource_index();
             search.selected = 0;
-            search.scroll = 0;
             search.stale = false;
+            search.results.first().cloned()
+        } else {
+            None
+        };
+        if let Some(result) = first {
+            self.navigate_to_search_result(result);
         }
     }
 
+    pub(crate) fn search_step(&mut self, forward: bool) -> bool {
+        self.invalidate_stale_session_search();
+        let result = {
+            let Some(search) = self.session_search.as_mut() else {
+                return false;
+            };
+            if search.submitted.is_none() || search.results.is_empty() {
+                return false;
+            }
+            let len = search.results.len();
+            search.selected = if forward {
+                (search.selected + 1) % len
+            } else {
+                (search.selected + len - 1) % len
+            };
+            search.results[search.selected].clone()
+        };
+        self.navigate_to_search_result(result);
+        true
+    }
+
     pub(crate) fn handle_session_search_key(&mut self, key: KeyEvent) -> bool {
-        if self.session_search.is_none() {
+        let Some(focused) = self.session_search.as_ref().map(|search| search.focused) else {
+            return false;
+        };
+        if !focused {
             return false;
         }
         self.invalidate_stale_session_search();
+        if self.session_search.is_none() {
+            return true;
+        }
+        if key.code == KeyCode::Esc {
+            if let Some(search) = self.session_search.as_mut() {
+                search.focused = false;
+            }
+            return true;
+        }
+        if key.code == KeyCode::Enter {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.search_step(false);
+            } else {
+                let unsubmitted = self
+                    .session_search
+                    .as_ref()
+                    .is_none_or(|search| search.submitted.is_none() || search.results.is_empty());
+                if unsubmitted {
+                    self.run_session_search();
+                } else {
+                    self.search_step(true);
+                }
+            }
+            return true;
+        }
+        if key.code == KeyCode::Up {
+            self.search_step(false);
+            return true;
+        }
+        if key.code == KeyCode::Down {
+            self.search_step(true);
+            return true;
+        }
         let Some(search) = self.session_search.as_mut() else {
             return true;
         };
-        let has_results = search.submitted.is_some() && !search.results.is_empty();
-        match key.code {
-            KeyCode::Esc => {
-                self.session_search = None;
-                return true;
-            }
-            KeyCode::Enter => {
-                if search.submitted.is_none() {
-                    self.run_session_search();
-                } else if !search.results.is_empty() {
-                    self.activate_session_search_selected();
-                }
-                return true;
-            }
-            KeyCode::Up if has_results => {
-                search.selected = search.selected.saturating_sub(1);
-                search.scroll = search.scroll.min(search.selected);
-                return true;
-            }
-            KeyCode::Down if has_results => {
-                search.selected = (search.selected + 1).min(search.results.len() - 1);
-                if search.selected >= search.scroll.saturating_add(SEARCH_PAGE) {
-                    search.scroll = search.selected + 1 - SEARCH_PAGE;
-                }
-                return true;
-            }
-            KeyCode::PageUp if has_results => {
-                search.selected = search.selected.saturating_sub(SEARCH_PAGE);
-                search.scroll = search.scroll.min(search.selected);
-                return true;
-            }
-            KeyCode::PageDown if has_results => {
-                search.selected = (search.selected + SEARCH_PAGE).min(search.results.len() - 1);
-                if search.selected >= search.scroll.saturating_add(SEARCH_PAGE) {
-                    search.scroll = search.selected + 1 - SEARCH_PAGE;
-                }
-                return true;
-            }
-            KeyCode::Tab if has_results => {
-                search.selected = (search.selected + 1).min(search.results.len() - 1);
-                if search.selected >= search.scroll.saturating_add(SEARCH_PAGE) {
-                    search.scroll = search.selected + 1 - SEARCH_PAGE;
-                }
-                return true;
-            }
-            KeyCode::BackTab if has_results => {
-                search.selected = search.selected.saturating_sub(1);
-                search.scroll = search.scroll.min(search.selected);
-                return true;
-            }
-            _ => {}
-        }
         let before = search.input.text.clone();
         search.input.edit(key);
         if before != search.input.text {
-            search.submitted = None;
-            search.results.clear();
-            search.selected = 0;
-            search.scroll = 0;
+            search.clear_results();
             search.stale = false;
         }
         true
     }
 
-    pub(crate) fn handle_session_search_mouse(&mut self, m: MouseEvent) {
+    /// Handle inline bar controls. Returns true when the event was consumed by
+    /// the bar; clicks elsewhere only release input focus and continue normally.
+    pub(crate) fn handle_session_search_mouse(&mut self, m: MouseEvent) -> bool {
         if self.session_search.is_none() {
-            return;
+            return false;
         }
-        self.invalidate_stale_session_search();
-        match m.kind {
-            MouseEventKind::ScrollUp => {
+        let point: ratatui::layout::Position = (m.column, m.row).into();
+        if let Some(bar) = self.hits.search_bar {
+            if bar.rect.contains(point) {
                 if let Some(search) = self.session_search.as_mut() {
-                    search.selected = search.selected.saturating_sub(1);
-                    search.scroll = search.scroll.min(search.selected);
+                    search.focused = true;
+                    search.pane = bar.pane;
                 }
-            }
-            MouseEventKind::ScrollDown => {
-                if let Some(search) = self.session_search.as_mut() {
-                    if !search.results.is_empty() {
-                        search.selected =
-                            (search.selected + 1).min(search.results.len().saturating_sub(1));
-                        if search.selected >= search.scroll.saturating_add(SEARCH_PAGE) {
-                            search.scroll = search.selected + 1 - SEARCH_PAGE;
+                self.win.layout.set_focus(bar.pane);
+                match m.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if bar.close.contains(point) {
+                            self.close_session_search();
+                        } else if bar.prev.contains(point) {
+                            self.search_step(false);
+                        } else if bar.next.contains(point) {
+                            self.search_step(true);
+                        } else if bar.query.contains(point) {
+                            // The bar already took input focus above.
                         }
+                        return true;
                     }
+                    MouseEventKind::ScrollUp => {
+                        self.search_step(false);
+                        return true;
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.search_step(true);
+                        return true;
+                    }
+                    _ => return true,
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) => {
-                let point = (m.column, m.row).into();
-                let row = self
-                    .hits
-                    .session_search_rows
-                    .iter()
-                    .find(|(rect, _)| rect.contains(point))
-                    .map(|(_, index)| *index);
-                if let Some(index) = row {
-                    let valid = self
-                        .session_search
-                        .as_ref()
-                        .is_some_and(|search| index < search.results.len());
-                    if valid {
-                        if let Some(search) = self.session_search.as_mut() {
-                            search.selected = index;
-                        }
-                        self.activate_session_search_selected();
-                    }
-                } else if self
-                    .hits
-                    .session_search
-                    .is_some_and(|rect| !rect.contains(point))
-                {
-                    self.session_search = None;
-                }
-            }
-            _ => {}
         }
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            if let Some(search) = self.session_search.as_mut() {
+                search.focused = false;
+            }
+        }
+        false
     }
 
+    #[allow(dead_code)]
     pub(crate) fn activate_session_search_selected(&mut self) -> bool {
         self.invalidate_stale_session_search();
-        let Some(search) = self.session_search.as_ref() else {
-            return false;
-        };
-        let Some(result) = (if search.stale {
-            None
-        } else {
-            search.results.get(search.selected).cloned()
-        }) else {
+        let result = self.session_search.as_ref().and_then(|search| {
+            if search.stale {
+                None
+            } else {
+                search.results.get(search.selected).cloned()
+            }
+        });
+        let Some(result) = result else {
             return false;
         };
         let valid = self.ws.get(result.session).is_some_and(|record| {
@@ -727,9 +824,72 @@ impl App {
             self.invalidate_stale_session_search();
             return false;
         }
-        self.session_search = None;
         self.navigate_to_search_result(result);
         true
+    }
+
+    pub(crate) fn search_highlights_for(&self, resource: &SearchResource) -> DocHighlights {
+        let mut highlights = DocHighlights::default();
+        let Some(search) = self.session_search.as_ref() else {
+            return highlights;
+        };
+        if search.stale || search.submitted.is_none() {
+            return highlights;
+        }
+        let Some(indices) = search.by_resource.get(resource) else {
+            return highlights;
+        };
+        for &index in indices {
+            let Some(result) = search.results.get(index) else {
+                continue;
+            };
+            if result.revision != search.revision {
+                continue;
+            }
+            highlights.insert(
+                result.block_index,
+                HighlightInterval {
+                    start: result.match_offset,
+                    end: result.match_offset.saturating_add(result.match_len.max(1)),
+                    current: index == search.selected,
+                },
+            );
+        }
+        highlights
+    }
+
+    pub(crate) fn flow_search_highlights(&self, place: &FlowPlace) -> DocHighlights {
+        match place {
+            FlowPlace::Session => self.search_highlights_for(&SearchResource::Overview),
+            FlowPlace::Round(id) => self.search_highlights_for(&SearchResource::Round(id.clone())),
+        }
+    }
+
+    pub(crate) fn detail_search_highlights(&self, pane: crate::bsp::PaneId) -> DocHighlights {
+        if self.detail_pane_pinned(pane) {
+            return DocHighlights::default();
+        }
+        let Some(target) = self.detail_id(pane) else {
+            return DocHighlights::default();
+        };
+        let Some(record) = self.ws.get(target.session) else {
+            return DocHighlights::default();
+        };
+        let Some(snapshot) = record.snapshot() else {
+            return DocHighlights::default();
+        };
+        let resource = match &target.id {
+            DetailId::Supplementary => SearchResource::Overview,
+            DetailId::Imported(id) => {
+                if !self.detail_mode().is_context() && snapshot.access().round(id).is_some() {
+                    SearchResource::Round(id.clone())
+                } else {
+                    SearchResource::Activity(id.clone())
+                }
+            }
+            DetailId::Demo(_) | DetailId::Input { .. } => return DocHighlights::default(),
+        };
+        self.search_highlights_for(&resource)
     }
 
     fn navigate_to_search_result(&mut self, result: SearchResult) {
@@ -777,30 +937,29 @@ impl App {
             .into_iter()
             .map(|pane| pane.id)
             .collect();
-        let is_pinned = |app: &App, pane: crate::bsp::PaneId| {
-            app.detail_tab_id(pane).is_some_and(|tab| {
-                app.win
-                    .details
-                    .get(&tab)
-                    .is_some_and(|view| view.pinned.is_some())
-            })
-        };
         let mut targets: Vec<crate::bsp::PaneId> = panes
             .iter()
             .copied()
-            .filter(|&pane| app_kind_is_detail(self.kind_in(pane)) && !is_pinned(self, pane))
+            .filter(|&pane| {
+                self.kind_in(pane) == pane::Kind::Detail && !self.detail_pane_pinned(pane)
+            })
             .collect();
         if matches!(
             self.kind_in(focused_pane),
             pane::Kind::Wall | pane::Kind::SessionTab(_)
-        ) && !is_pinned(self, focused_pane)
+        ) && !self.detail_pane_pinned(focused_pane)
         {
             self.set_kind_in(focused_pane, pane::Kind::Detail);
             if !targets.contains(&focused_pane) {
                 targets.push(focused_pane);
             }
         }
-
+        let target = MatchTarget {
+            block_index: result.block_index,
+            match_offset: result.match_offset,
+            match_len: result.match_len,
+            place: place.clone(),
+        };
         for pane in targets {
             let flow_active = self.detail_flow_active(pane);
             let _ = self.prepare_detail(pane);
@@ -816,14 +975,13 @@ impl App {
             view.live = false;
             if flow_active {
                 if let Some(place) = place.clone() {
-                    view.flow.pending_jump = Some(super::detail::FlowJump { place });
+                    if !view.flow.initialized || view.flow.place != place {
+                        view.flow.pending_jump = Some(super::detail::FlowJump { place });
+                    }
                 }
             }
+            view.viewport.search_match = Some(target.clone());
             view.viewport.focus_section_path(&keys);
         }
     }
-}
-
-fn app_kind_is_detail(kind: pane::Kind) -> bool {
-    kind == pane::Kind::Detail
 }

@@ -46,9 +46,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if let Some(prompt) = &app.export_prompt {
             draw_export_prompt(frame, prompt, &palette);
         }
-        if app.session_search.is_some() {
-            draw_session_search_popup(frame, app, &palette, &mut hits);
-        }
         if app.confirm_quit {
             draw_quit_confirmation(frame, app);
         }
@@ -490,7 +487,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         hits.file_links.clear();
     }
     if app.session_search.is_some() {
-        draw_session_search_popup(frame, app, &palette, &mut hits);
         hits.file_links.clear();
     }
     if let Some(menu) = app.export_menu {
@@ -751,150 +747,6 @@ Enter/Esc to close"
             .wrap(Wrap { trim: false }),
         popup,
     );
-}
-
-fn draw_session_search_popup(
-    frame: &mut Frame,
-    app: &mut App,
-    palette: &Palette,
-    hits: &mut HitRects,
-) {
-    let Some(search) = app.session_search.as_ref() else {
-        return;
-    };
-    let screen = frame.area();
-    if screen.width < 36 || screen.height < 8 {
-        return;
-    }
-    let width = screen.width.saturating_sub(4).min(100).max(36);
-    let height = screen.height.saturating_sub(2).min(20).max(8);
-    let popup = Rect::new(
-        screen.x + (screen.width - width) / 2,
-        screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    );
-    let style = Style::new().fg(Color::White).bg(palette.surface);
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Block::bordered().title(" Search session ").style(style),
-        popup,
-    );
-    hits.session_search = Some(popup);
-    let inner = Rect::new(
-        popup.x + 1,
-        popup.y + 1,
-        popup.width.saturating_sub(2),
-        popup.height.saturating_sub(2),
-    );
-    if inner.width == 0 || inner.height < 2 {
-        return;
-    }
-    let query: String = search.input.text.iter().collect();
-    let query_span = if query.is_empty() {
-        Span::styled("Type to search", Style::new().fg(palette.muted))
-    } else {
-        Span::styled(query.clone(), Style::new().fg(Color::White))
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Query › ", Style::new().fg(palette.accent).bold()),
-            query_span,
-        ])),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
-    let status = if search.stale {
-        "Session changed · press Enter to search again".to_owned()
-    } else if let Some(_) = &search.submitted {
-        if search.results.is_empty() {
-            "0 matches".to_owned()
-        } else {
-            format!(
-                "{} match{} · {}/{}",
-                search.results.len(),
-                if search.results.len() == 1 { "" } else { "es" },
-                search.selected.min(search.results.len() - 1) + 1,
-                search.results.len()
-            )
-        }
-    } else if query.trim().is_empty() {
-        "Enter a query, then Enter to search".to_owned()
-    } else {
-        "Enter to search".to_owned()
-    };
-    frame.render_widget(
-        Paragraph::new(status).style(Style::new().fg(palette.muted)),
-        Rect::new(inner.x, inner.y + 1, inner.width, 1),
-    );
-    let footer_height = u16::from(inner.height >= 4);
-    let results_y = inner.y + 2;
-    let results_end = inner.bottom().saturating_sub(footer_height);
-    let rows = results_end.saturating_sub(results_y) as usize;
-    if rows > 0 && !search.results.is_empty() {
-        let first = if search.selected < search.scroll {
-            search.selected
-        } else if search.selected >= search.scroll.saturating_add(rows) {
-            search.selected + 1 - rows
-        } else {
-            search.scroll
-        };
-        for offset in 0..rows {
-            let index = first + offset;
-            let Some(result) = search.results.get(index) else {
-                break;
-            };
-            let rect = Rect::new(inner.x, results_y + offset as u16, inner.width, 1);
-            let line = search_result_line(result, index == search.selected, palette);
-            frame.render_widget(Paragraph::new(line), rect);
-            hits.session_search_rows.push((rect, index));
-        }
-    }
-    if footer_height > 0 {
-        frame.render_widget(
-            Paragraph::new(" Enter search/select · Up/Down results · Esc close")
-                .style(Style::new().fg(palette.muted)),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-        );
-    }
-}
-
-fn search_result_line(
-    result: &crate::app::SearchResult,
-    selected: bool,
-    palette: &Palette,
-) -> Line<'static> {
-    let base = if selected {
-        Style::new().fg(Color::White).bg(palette.raised)
-    } else {
-        Style::new().fg(Color::Rgb(220, 224, 235))
-    };
-    let prefix = if selected { "› " } else { "  " };
-    let label = format!("{} · {} · ", result.identifier(), result.section_label);
-    let chars: Vec<char> = result.snippet.chars().collect();
-    let start = result.highlight.0.min(chars.len());
-    let end = result.highlight.1.max(start).min(chars.len());
-    let before: String = chars[..start].iter().collect();
-    let matched: String = chars[start..end].iter().collect();
-    let after: String = chars[end..].iter().collect();
-    let highlight = Style::new()
-        .fg(palette.background)
-        .bg(palette.accent)
-        .add_modifier(Modifier::BOLD);
-    let mut spans = vec![
-        Span::styled(
-            prefix,
-            Style::new()
-                .fg(palette.accent)
-                .bg(base.bg.unwrap_or(palette.surface)),
-        ),
-        Span::styled(label, base.fg(palette.muted)),
-        Span::styled(before, base),
-    ];
-    if !matched.is_empty() {
-        spans.push(Span::styled(matched, highlight));
-    }
-    spans.push(Span::styled(after, base));
-    Line::from(spans).style(base)
 }
 
 fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
@@ -2663,7 +2515,18 @@ fn draw_pane(
     }
     hits.bodies.push((id, kind, body));
     let content = match kind {
-        Kind::Detail => Rect::new(body.x, body.y + 1, body.width, body.height - 1),
+        Kind::Detail => {
+            let mut rect = Rect::new(
+                body.x,
+                body.y + 1,
+                body.width,
+                body.height.saturating_sub(1),
+            );
+            if app.search_bar_pane() == Some(id) && rect.height > 0 {
+                rect.height = rect.height.saturating_sub(1);
+            }
+            rect
+        }
         Kind::System => Rect::new(body.x + 2, body.y, body.width - 2, 1),
         Kind::Shell(_) => Rect::new(body.x, body.y, body.width - 1, body.height),
         _ => body,
@@ -3168,6 +3031,180 @@ fn styled_selected_line(line: Line<'static>, palette: &Palette) -> Line<'static>
 
 /// The `D` tab shows its bound event and scrollable context.
 fn draw_detail_tab(
+    f: &mut Frame,
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    body: Rect,
+    bg: Color,
+    hits: &mut HitRects,
+) {
+    if app.search_bar_pane() != Some(pane) || body.height < 2 {
+        draw_detail_content(f, app, pane, body, bg, hits);
+        return;
+    }
+    let content = Rect::new(body.x, body.y, body.width, body.height - 1);
+    let bar = Rect::new(body.x, content.bottom(), body.width, 1);
+    draw_detail_content(f, app, pane, content, bg, hits);
+    let palette = app.theme.palette();
+    draw_inline_search_bar(f, app, pane, bar, &palette, hits);
+}
+
+fn draw_inline_search_bar(
+    f: &mut Frame,
+    app: &App,
+    pane: crate::bsp::PaneId,
+    rect: Rect,
+    palette: &Palette,
+    hits: &mut HitRects,
+) {
+    let Some(search) = app.session_search.as_ref() else {
+        return;
+    };
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let base = Style::new().fg(Color::White).bg(palette.surface);
+    f.render_widget(
+        Paragraph::new(" ".repeat(rect.width as usize)).style(base),
+        rect,
+    );
+    let y = rect.y;
+    let mut right = rect.right();
+    let mut take = |width: u16| -> Rect {
+        if right.saturating_sub(width) >= rect.x {
+            let slot = Rect::new(right - width, y, width, 1);
+            right -= width;
+            slot
+        } else {
+            Rect::new(rect.x, y, 0, 1)
+        }
+    };
+    let close = take(3);
+    let next = take(3);
+    let prev = take(3);
+    let controls_right = right;
+    let query_text: String = search.input.text.iter().collect();
+    let status = if search.stale {
+        "Stale · Enter to re-search".to_owned()
+    } else if search.submitted.is_some() {
+        if search.results.is_empty() {
+            "0 matches".to_owned()
+        } else {
+            format!(
+                "{}/{}",
+                search.selected.min(search.results.len() - 1) + 1,
+                search.results.len()
+            )
+        }
+    } else if query_text.trim().is_empty() {
+        String::new()
+    } else {
+        "Enter to search".to_owned()
+    };
+    let status_width = if status.is_empty() {
+        0
+    } else {
+        (UnicodeWidthStr::width(status.as_str()) as u16 + 2)
+            .min(controls_right.saturating_sub(rect.x + 8))
+    };
+    let status_rect = Rect::new(controls_right - status_width, y, status_width, 1);
+    let query_rect = Rect::new(rect.x, y, status_rect.x.saturating_sub(rect.x), 1);
+    let field = Rect::new(
+        query_rect.x + 1,
+        query_rect.y,
+        query_rect.width.saturating_sub(2),
+        1,
+    );
+    let focused = search.focused;
+    let query_style = if focused {
+        Style::new().fg(Color::White).bg(palette.surface)
+    } else {
+        Style::new()
+            .fg(Color::Rgb(200, 205, 220))
+            .bg(palette.surface)
+    };
+    if !query_text.is_empty() || focused {
+        let caret = search.input.cursor.min(search.input.text.len());
+        let field_width = usize::from(field.width);
+        let mut offset = 0usize;
+        let before = search.input.text[..caret]
+            .iter()
+            .rev()
+            .take_while(|c| {
+                let next = offset + c.width().unwrap_or(0);
+                if field_width > 0 && next > field_width {
+                    return false;
+                }
+                offset = next;
+                true
+            })
+            .count();
+        let visible: String = search.input.text[caret - before..].iter().collect();
+        f.render_widget(Paragraph::new(visible).style(query_style), field);
+        if focused && field.width > 0 {
+            let cursor_x = field.x + (offset as u16).min(field.width.saturating_sub(1));
+            f.set_cursor_position((cursor_x, field.y));
+        }
+    } else if field.width > 0 {
+        f.render_widget(
+            Paragraph::new("Type to search")
+                .style(Style::new().fg(palette.muted).bg(palette.surface)),
+            field,
+        );
+    }
+    if status_width > 0 && !status.is_empty() {
+        f.render_widget(
+            Paragraph::new(format!(" {status}")).style(
+                Style::new()
+                    .fg(if search.stale {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    })
+                    .bg(palette.surface),
+            ),
+            status_rect,
+        );
+    }
+    for (button, label, active) in [
+        (
+            prev,
+            " ↑ ",
+            search.submitted.is_some() && !search.results.is_empty(),
+        ),
+        (
+            next,
+            " ↓ ",
+            search.submitted.is_some() && !search.results.is_empty(),
+        ),
+        (close, " ✕ ", true),
+    ] {
+        if button.width > 0 {
+            f.render_widget(
+                Paragraph::new(label).style(
+                    Style::new()
+                        .fg(if active {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        })
+                        .bg(palette.surface),
+                ),
+                button,
+            );
+        }
+    }
+    hits.search_bar = Some(crate::app::SearchBarHits {
+        pane,
+        rect,
+        query: query_rect,
+        prev,
+        next,
+        close,
+    });
+}
+
+fn draw_detail_content(
     f: &mut Frame,
     app: &mut App,
     pane: crate::bsp::PaneId,
@@ -3692,12 +3729,10 @@ fn draw_detail_tab(
                 )
             })
             .unwrap_or_default();
-        let (mut lines, mut sections, pending) = if expanded {
-            (
-                crate::execution::supplementary_metadata(s),
-                Vec::new(),
-                false,
-            )
+        let (mut lines, mut maps, mut sections, pending) = if expanded {
+            let lines = crate::execution::supplementary_metadata(s);
+            let maps = synthetic_maps(lines.len());
+            (lines, maps, Vec::new(), false)
         } else {
             let rendered = crate::execution::supplementary_playback_detail_with_settings(
                 s,
@@ -3711,12 +3746,18 @@ fn draw_detail_tab(
                     focused_section.as_deref(),
                 ),
             );
-            (rendered.lines, rendered.sections, rendered.pending)
+            (
+                rendered.lines,
+                rendered.maps,
+                rendered.sections,
+                rendered.pending,
+            )
         };
         if !expanded && app.metadata_section_visible() {
             append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
                 crate::execution::supplementary_metadata(s)
             });
+            pad_maps(&mut maps, lines.len());
         }
         if pending {
             if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
@@ -3726,6 +3767,7 @@ fn draw_detail_tab(
                 );
             }
         }
+        let highlights = app.detail_search_highlights(pane);
         draw_detail_text(
             f,
             (&mut app.detail_view_mut(pane).viewport, palette),
@@ -3733,7 +3775,7 @@ fn draw_detail_tab(
             out,
             bg,
             hits,
-            (lines, &sections),
+            (lines, maps, &sections, &highlights),
         );
         return;
     }
@@ -3762,11 +3804,20 @@ fn draw_detail_tab(
                     .and_then(|id| s.access().round(id))
             })
             .flatten();
-        let mut lines = if let Some(i) = input {
-            crate::execution::input_detail(s, i, &view, &palette, expanded, playback_for_detail)
+        let (mut lines, mut maps) = if let Some(i) = input {
+            let lines = crate::execution::input_detail(
+                s,
+                i,
+                &view,
+                &palette,
+                expanded,
+                playback_for_detail,
+            );
+            let maps = synthetic_maps(lines.len());
+            (lines, maps)
         } else if expanded {
             let activity = s.resolve(view.id).unwrap();
-            if let Some(round) = round {
+            let lines = if let Some(round) = round {
                 crate::execution::round_metadata(s, round)
             } else {
                 match (action, group) {
@@ -3774,9 +3825,11 @@ fn draw_detail_tab(
                     (None, Some(group)) => crate::execution::grouped_metadata(s, activity, group),
                     (None, None) => crate::execution::metadata(s, activity),
                 }
-            }
+            };
+            let maps = synthetic_maps(lines.len());
+            (lines, maps)
         } else {
-            let (mut lines, unfinished) = if let Some(round) = round {
+            let (mut lines, mut maps, unfinished) = if let Some(round) = round {
                 let rendered = prepared_round.take().unwrap_or_else(|| {
                     crate::execution::round_detail_with_header(
                         s,
@@ -3794,7 +3847,7 @@ fn draw_detail_tab(
                     .1
                 });
                 detail_sections = rendered.sections;
-                (rendered.lines, rendered.pending)
+                (rendered.lines, rendered.maps, rendered.pending)
             } else {
                 match (action, group) {
                     (Some(action), _) => {
@@ -3813,7 +3866,7 @@ fn draw_detail_tab(
                             ),
                         );
                         detail_sections = rendered.sections;
-                        (rendered.lines, rendered.pending)
+                        (rendered.lines, rendered.maps, rendered.pending)
                     }
                     (None, Some(group)) => {
                         let rendered = crate::execution::grouped_playback_detail_with_settings(
@@ -3831,7 +3884,7 @@ fn draw_detail_tab(
                             ),
                         );
                         detail_sections = rendered.sections;
-                        (rendered.lines, rendered.pending)
+                        (rendered.lines, rendered.maps, rendered.pending)
                     }
                     (None, None) => {
                         let rendered = crate::execution::content_playback_detail_with_settings(
@@ -3848,7 +3901,7 @@ fn draw_detail_tab(
                             ),
                         );
                         detail_sections = rendered.sections;
-                        (rendered.lines, rendered.pending)
+                        (rendered.lines, rendered.maps, rendered.pending)
                     }
                 }
             };
@@ -3861,7 +3914,7 @@ fn draw_detail_tab(
                         .copied()
                         .unwrap_or(0)
                         + 1;
-                    let summary =
+                    let summary: Vec<Line> =
                         std::iter::once(format!("Round {n:02} · {} inputs", round.inputs.len()))
                             .chain(
                                 round
@@ -3869,12 +3922,17 @@ fn draw_detail_tab(
                                     .iter()
                                     .map(|g| format!("Coverage · {}", crate::execution::clean(g))),
                             )
-                            .map(|t| Line::styled(t, Style::new().fg(palette.muted)));
+                            .map(|t| Line::styled(t, Style::new().fg(palette.muted)))
+                            .collect();
+                    let count = summary.len();
                     lines.splice(0..0, summary);
+                    let mut padding = synthetic_maps(count);
+                    maps.splice(0..0, padding.drain(..));
                 }
             }
             if let Some(metrics) = body_timing {
                 lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
+                maps.insert(0, crate::execution::LineMap::synthetic());
             }
             if !in_context && round.is_none() {
                 let color = app
@@ -3883,15 +3941,22 @@ fn draw_detail_tab(
                     .color(crate::execution::heat_duration(&view));
                 let rows = crate::execution::execution_timing(&view);
                 progress_row = rows.len();
-                let timing = rows.into_iter().enumerate().map(|(i, line)| {
-                    Line::styled(
-                        line,
-                        Style::new().fg(if i == 0 { color } else { palette.muted }),
-                    )
-                });
+                let timing: Vec<Line> = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, line)| {
+                        Line::styled(
+                            line,
+                            Style::new().fg(if i == 0 { color } else { palette.muted }),
+                        )
+                    })
+                    .collect();
+                let count = timing.len();
                 lines.splice(0..0, timing);
+                let mut padding = synthetic_maps(count);
+                maps.splice(0..0, padding.drain(..));
             }
-            lines
+            (lines, maps)
         };
         if in_context {
             let wall_count = detail_record.map_or(0, |record| record.projection().wall_ids.len());
@@ -3911,11 +3976,16 @@ fn draw_detail_tab(
                     out.width.saturating_sub(1),
                 )
             };
-            lines.splice(
-                progress_row..progress_row,
-                progress
-                    .into_iter()
-                    .map(|line| Line::styled(line, Style::new().fg(palette.muted))),
+            let progress: Vec<Line> = progress
+                .into_iter()
+                .map(|line| Line::styled(line, Style::new().fg(palette.muted)))
+                .collect();
+            let count = progress.len();
+            lines.splice(progress_row..progress_row, progress);
+            let mut padding = synthetic_maps(count);
+            maps.splice(
+                progress_row..progress_row.min(maps.len()),
+                padding.drain(..),
             );
         }
         if let Some(doc_len) = detail_doc_len {
@@ -3959,6 +4029,7 @@ fn draw_detail_tab(
                     }
                 },
             );
+            pad_maps(&mut maps, lines.len());
         }
         if pending {
             if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
@@ -3968,6 +4039,7 @@ fn draw_detail_tab(
                 );
             }
         }
+        let highlights = app.detail_search_highlights(pane);
         draw_detail_text(
             f,
             (&mut app.detail_view_mut(pane).viewport, palette),
@@ -3975,7 +4047,7 @@ fn draw_detail_tab(
             out,
             bg,
             hits,
-            (lines, &detail_sections),
+            (lines, maps, &detail_sections, &highlights),
         );
         return;
     }
@@ -3996,6 +4068,8 @@ fn draw_detail_tab(
         }
         lines
     };
+    let maps = synthetic_maps(lines.len());
+    let highlights = crate::execution::DocHighlights::default();
     draw_detail_text(
         f,
         (&mut app.detail_view_mut(pane).viewport, palette),
@@ -4003,7 +4077,7 @@ fn draw_detail_tab(
         out,
         bg,
         hits,
-        (lines, &[]),
+        (lines, maps, &[], &highlights),
     );
 }
 
@@ -4013,13 +4087,13 @@ fn draw_flow_detail(
     pane: crate::bsp::PaneId,
     out: Rect,
     bg: Color,
-    _palette: &Palette,
+    palette: &Palette,
     hits: &mut HitRects,
 ) {
     let Some(tab) = app.detail_tab_id(pane) else {
         return;
     };
-    let Some(detail) = app.win.details.get_mut(&tab) else {
+    let Some(detail) = app.win.details.get(&tab) else {
         return;
     };
     let crate::app::DetailView { flow, .. } = detail;
@@ -4039,7 +4113,41 @@ fn draw_flow_detail(
             ));
         }
     }
-    let paragraph = Paragraph::new(window.lines.as_slice())
+    let (current_style, secondary_style) = search_highlight_styles(palette);
+    let mut cache: Vec<(
+        crate::session::flow::FlowPlace,
+        crate::execution::DocHighlights,
+    )> = Vec::new();
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(window.lines.len());
+    for (index, line) in window.lines.iter().enumerate() {
+        let entry = window.maps.get(index);
+        let Some((place, line_map)) = entry else {
+            lines.push(line.clone());
+            continue;
+        };
+        let cache_index = if let Some(position) = cache.iter().position(|(known, _)| known == place)
+        {
+            position
+        } else {
+            cache.push((place.clone(), app.flow_search_highlights(place)));
+            cache.len() - 1
+        };
+        let highlights = &cache[cache_index].1;
+        if highlights.is_empty() {
+            lines.push(line.clone());
+        } else {
+            let mut one = [line.clone()];
+            crate::execution::apply_line_highlights(
+                &mut one,
+                std::slice::from_ref(line_map),
+                highlights,
+                current_style,
+                secondary_style,
+            );
+            lines.push(one.into_iter().next().unwrap());
+        }
+    }
+    let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .style(Style::new().bg(bg));
     let scroll = window.scroll_rows.min(usize::from(u16::MAX)) as u16;
@@ -4153,6 +4261,31 @@ fn append_metadata_section(
     }
 }
 
+fn synthetic_maps(count: usize) -> Vec<crate::execution::LineMap> {
+    (0..count)
+        .map(|_| crate::execution::LineMap::synthetic())
+        .collect()
+}
+
+fn pad_maps(maps: &mut Vec<crate::execution::LineMap>, len: usize) {
+    while maps.len() < len {
+        maps.push(crate::execution::LineMap::synthetic());
+    }
+    maps.truncate(len);
+}
+
+fn search_highlight_styles(palette: &Palette) -> (Style, Style) {
+    let current = Style::new()
+        .fg(palette.background)
+        .bg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+    let secondary = Style::new()
+        .fg(palette.accent)
+        .bg(tint(palette.accent, palette.raised, 0.72))
+        .add_modifier(Modifier::UNDERLINED);
+    (current, secondary)
+}
+
 fn draw_detail_text(
     f: &mut Frame,
     (viewport_state, palette): (&mut crate::app::TextViewport, Palette),
@@ -4160,14 +4293,27 @@ fn draw_detail_text(
     mut out: Rect,
     bg: Color,
     hits: &mut HitRects,
-    (lines, sections): (Vec<Line>, &[crate::execution::DetailSection]),
+    (mut lines, maps, sections, highlights): (
+        Vec<Line<'static>>,
+        Vec<crate::execution::LineMap>,
+        &[crate::execution::DetailSection],
+        &crate::execution::DocHighlights,
+    ),
 ) {
-    let height_lines = if sections.is_empty() {
+    let (current_style, secondary_style) = search_highlight_styles(&palette);
+    crate::execution::apply_line_highlights(
+        &mut lines,
+        &maps,
+        highlights,
+        current_style,
+        secondary_style,
+    );
+    let height_lines = if sections.is_empty() && viewport_state.search_match.is_none() {
         Vec::new()
     } else {
         lines.clone()
     };
-    let p = Paragraph::new(lines)
+    let p = Paragraph::new(lines.clone())
         .wrap(Wrap { trim: false })
         .style(Style::new().bg(bg));
     let viewport = usize::from(out.height);
@@ -4179,7 +4325,7 @@ fn draw_detail_text(
     }
     let max_scroll = content_height.saturating_sub(viewport);
     viewport_state.fit(out.height, max_scroll);
-    let heights: Vec<usize> = if !sections.is_empty() && out.width > 0 && out.height > 0 {
+    let heights: Vec<usize> = if !height_lines.is_empty() && out.width > 0 && out.height > 0 {
         height_lines
             .iter()
             .map(|line| {
@@ -4191,6 +4337,14 @@ fn draw_detail_text(
     } else {
         Vec::new()
     };
+    let heights_start: Vec<usize> = heights
+        .iter()
+        .scan(0usize, |total, &height| {
+            let start = *total;
+            *total += height;
+            Some(start)
+        })
+        .collect();
     let focused_span = viewport_state.focused_section().and_then(|key| {
         let section = sections.iter().find(|section| section.key == key)?;
         let height = heights.get(section.line).copied()?;
@@ -4209,16 +4363,38 @@ fn draw_detail_text(
             height + follow,
         ))
     });
-    let scroll = viewport_state.reveal_section(focused_span, usize::from(out.height));
+    let search_target = viewport_state.search_match.take();
+    let mut desired_search_scroll = None;
+    if let Some(target) = search_target.as_ref() {
+        if let Some((line_index, char_index)) = crate::execution::locate_match(&maps, target) {
+            if let (Some(&start), Some(&_height)) =
+                (heights_start.get(line_index), heights.get(line_index))
+            {
+                let row = start
+                    + crate::execution::wrapped_row_for_char(
+                        &height_lines[line_index],
+                        out.width,
+                        char_index,
+                    );
+                let current = usize::from(viewport_state.scroll_value()).min(max_scroll);
+                let visible_end = current.saturating_add(viewport);
+                if row < current || row >= visible_end {
+                    desired_search_scroll =
+                        Some(row.saturating_sub((viewport / 3).max(1)).min(max_scroll));
+                } else {
+                    desired_search_scroll = Some(current);
+                }
+            }
+        }
+    }
+    let scroll = if let Some(desired) = desired_search_scroll {
+        viewport_state.set_scroll(desired.min(max_scroll).min(usize::from(u16::MAX)) as u16);
+        viewport_state.clear_reveal_focused();
+        viewport_state.scroll_value()
+    } else {
+        viewport_state.reveal_section(focused_span, viewport)
+    };
     if !sections.is_empty() && out.width > 0 && out.height > 0 {
-        let heights_start: Vec<usize> = heights
-            .iter()
-            .scan(0usize, |total, &height| {
-                let start = *total;
-                *total += height;
-                Some(start)
-            })
-            .collect();
         let scroll = usize::from(scroll);
         let visible_end = scroll + usize::from(out.height);
         for section in sections {

@@ -51,6 +51,7 @@ pub(crate) struct TextViewport {
     section_reveals: BTreeSet<String>,
     focused_section: Option<String>,
     reveal_focused_section: bool,
+    pub(crate) search_match: Option<crate::execution::MatchTarget>,
     pub(super) event: Option<DetailTarget>,
     pub(super) scroll: u16,
     pub(super) page: u16,
@@ -150,6 +151,18 @@ impl TextViewport {
             self.focused_section = None;
             self.reveal_focused_section = false;
         }
+    }
+
+    pub(crate) fn clear_reveal_focused(&mut self) {
+        self.reveal_focused_section = false;
+    }
+
+    pub(crate) fn scroll_value(&self) -> u16 {
+        self.scroll
+    }
+
+    pub(crate) fn set_scroll(&mut self, value: u16) {
+        self.scroll = value.min(self.max_scroll);
     }
 
     pub(crate) fn focused_section(&self) -> Option<&str> {
@@ -908,7 +921,50 @@ impl App {
                     flow.cache
                         .prepare_window(&input, width, height, &flow.place, flow.offset);
             }
-            if viewport.reveal_focused_section {
+            let mut search_applied = false;
+            if let Some(target) = viewport.search_match.take() {
+                if let Some(place) = target.place.clone() {
+                    if flow.place != place {
+                        flow.place = place.clone();
+                        flow.offset = 0;
+                        prepared = flow.cache.prepare_window(
+                            &input,
+                            width,
+                            height,
+                            &flow.place,
+                            flow.offset,
+                        );
+                    }
+                    if let Some(row) = flow.cache.match_row(&input, &place, &target, width) {
+                        let viewport_rows = usize::from(height);
+                        let current = flow.offset;
+                        let offset =
+                            if row < current || row >= current.saturating_add(viewport_rows) {
+                                let rows = flow
+                                    .cache
+                                    .place_content_rows(&input, &place, width)
+                                    .unwrap_or(0);
+                                row.saturating_sub((viewport_rows / 3).max(1))
+                                    .min(rows.saturating_sub(1))
+                            } else {
+                                current
+                            };
+                        flow.place = place;
+                        flow.offset = offset;
+                        prepared = flow.cache.prepare_window(
+                            &input,
+                            width,
+                            height,
+                            &flow.place,
+                            flow.offset,
+                        );
+                        search_applied = true;
+                    }
+                }
+            }
+            if search_applied {
+                viewport.reveal_focused_section = false;
+            } else if viewport.reveal_focused_section {
                 viewport.reveal_focused_section = false;
                 if let Some(key) = focused.as_deref() {
                     if let Some((place, offset)) = flow.cache.section_target(

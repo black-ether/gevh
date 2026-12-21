@@ -145,11 +145,24 @@ impl App {
             return;
         }
 
-        if self.session_search.is_some() && self.handle_session_search_key(key) {
+        use crate::shortcuts::Scope;
+
+        if self.session_search.is_some()
+            && self
+                .shortcuts
+                .resolve(key, Scope::Global)
+                .is_some_and(|resolved| {
+                    resolved.code == KeyCode::Char('f')
+                        && resolved.modifiers.contains(KeyModifiers::CONTROL)
+                })
+        {
+            self.open_session_search();
             return;
         }
 
-        use crate::shortcuts::Scope;
+        if self.session_search.is_some() && self.handle_session_search_key(key) {
+            return;
+        }
 
         if let Some(mut prompt) = self.custom_shell.take() {
             match key.code {

@@ -215,6 +215,8 @@ pub(crate) struct Block {
     pub section_depth: u8,
     pub exec_tag: Option<ExecutionField>,
     progress_record: Option<usize>,
+    /// Original position in the unfiltered document block stream.
+    pub(crate) origin: usize,
 }
 
 #[derive(Clone)]
@@ -244,6 +246,7 @@ impl Document {
             section_depth: 1,
             exec_tag: None,
             progress_record: None,
+            origin: usize::MAX,
         });
         if !collapsed {
             for line in lines {
@@ -271,6 +274,7 @@ impl Document {
             section_depth: 1,
             exec_tag: None,
             progress_record: None,
+            origin: usize::MAX,
         });
     }
 
@@ -289,6 +293,7 @@ impl Document {
             section_depth: 1,
             exec_tag: None,
             progress_record: None,
+            origin: usize::MAX,
         });
     }
 
@@ -310,6 +315,7 @@ impl Document {
             section_depth: depth,
             exec_tag: None,
             progress_record: None,
+            origin: usize::MAX,
         });
     }
 
@@ -401,6 +407,7 @@ impl Document {
                 section_depth: block.section_depth,
                 exec_tag: block.exec_tag,
                 progress_record: block.progress_record,
+                origin: block.origin,
             });
         }
     }
@@ -428,6 +435,7 @@ impl Document {
                     section_depth: 1,
                     exec_tag: block.exec_tag,
                     progress_record: None,
+                    origin: block.origin,
                 }),
             }
         }
@@ -500,7 +508,10 @@ impl Document {
     ) {
         let old = std::mem::take(&mut self.blocks);
         let mut filtered = Vec::with_capacity(old.len());
-        for mut block in old {
+        for (origin, mut block) in old.into_iter().enumerate() {
+            if block.origin == usize::MAX {
+                block.origin = origin;
+            }
             match &mut block.kind {
                 BlockKind::Summary(parts) => {
                     parts.retain(|part| match part.field {
@@ -589,6 +600,36 @@ impl Document {
         }
         self.blocks = result;
     }
+}
+
+/// Text representation of a block used for search matching and highlight offsets.
+pub(crate) fn block_text(kind: &BlockKind) -> Option<String> {
+    let text = match kind {
+        BlockKind::Section(title) => title.clone(),
+        BlockKind::Summary(parts) => parts
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · "),
+        BlockKind::ExecutionOutcome(parts) => parts
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · "),
+        BlockKind::Metrics(text) | BlockKind::Text(text) => text.clone(),
+        BlockKind::Field { key, value, .. } => {
+            if value.contains('\n') {
+                format!("{key}\n{value}")
+            } else {
+                format!("{key}  {value}")
+            }
+        }
+        BlockKind::Message { parts, .. } => parts.join("\n"),
+        BlockKind::Command { script, .. } => script.clone(),
+        BlockKind::Code { text, .. } => text.clone(),
+        BlockKind::Diff(diff) => diff.clone(),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 /// Presentation label for a semantic activity using recording evidence.

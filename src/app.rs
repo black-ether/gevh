@@ -23,6 +23,7 @@ use crate::session_view::{SessionView, SessionViewId, Views, WallMode};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
+#[allow(unused_imports)]
 pub(crate) use search::SearchResult;
 pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
@@ -244,8 +245,7 @@ pub struct HitRects {
     pub(crate) export_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) export_menu: Option<Rect>,
     pub(crate) export_menu_rows: Vec<(Rect, crate::export::SessionExportKind)>,
-    pub(crate) session_search: Option<Rect>,
-    pub(crate) session_search_rows: Vec<(Rect, usize)>,
+    pub(crate) search_bar: Option<SearchBarHits>,
     pub shell_scrollbars: Vec<(ShellId, Scrollbar)>,
     /// (stable tab id, owning pane, rect) for each tab drawn last frame.
     pub tabs: Vec<(TabId, crate::bsp::PaneId, Rect)>,
@@ -281,6 +281,16 @@ pub struct DiscoverHits {
     pub inspect: Option<Rect>,
     pub follow: Option<Rect>,
     pub refresh: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchBarHits {
+    pub(crate) pane: crate::bsp::PaneId,
+    pub(crate) rect: Rect,
+    pub(crate) query: Rect,
+    pub(crate) prev: Rect,
+    pub(crate) next: Rect,
+    pub(crate) close: Rect,
 }
 
 #[derive(Clone, Copy)]
@@ -482,6 +492,7 @@ pub struct App {
     pub(crate) export_prompt: Option<ExportPrompt>,
     pub export_menu: Option<ExportMenu>,
     pub(crate) session_search: Option<search::SessionSearchState>,
+    pub(crate) closed_searches: std::collections::BTreeMap<SessionId, search::SessionSearchState>,
     pub settings_page: SettingsPage,
     pub(crate) storage_page: storage::StoragePageState,
     pub(crate) storage_roots_override: Option<crate::storage::StorageRoots>,
@@ -896,6 +907,7 @@ impl App {
             export_prompt: None,
             export_menu: None,
             session_search: None,
+            closed_searches: std::collections::BTreeMap::new(),
             settings_page: SettingsPage::default(),
             storage_page: storage::StoragePageState::default(),
             storage_roots_override: None,
@@ -1551,8 +1563,8 @@ impl App {
                     if let Some(search) = self.session_search.as_mut() {
                         search.submitted = None;
                         search.results.clear();
+                        search.by_resource.clear();
                         search.selected = 0;
-                        search.scroll = 0;
                         search.stale = true;
                     }
                 }
@@ -2133,12 +2145,12 @@ impl App {
 
     pub fn handle_paste(&mut self, text: &str) {
         self.clear_text_selection();
-        if let Some(search) = &mut self.session_search {
+        if let Some(search) = self.session_search.as_mut().filter(|search| search.focused) {
             search.input.paste(text);
             search.submitted = None;
             search.results.clear();
+            search.by_resource.clear();
             search.selected = 0;
-            search.scroll = 0;
             search.stale = false;
             return;
         }
