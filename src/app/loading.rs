@@ -66,6 +66,8 @@ struct Job {
     started: bool,
     #[cfg(test)]
     gate: Option<Arc<LoadGate>>,
+    #[cfg(test)]
+    panic_stage: Option<LoadGateStage>,
 }
 
 pub(crate) struct SessionLoader {
@@ -77,6 +79,10 @@ pub(crate) struct SessionLoader {
     active: usize,
     #[cfg(test)]
     next_gate: Option<Arc<LoadGate>>,
+    #[cfg(test)]
+    next_panic_stage: Option<LoadGateStage>,
+    #[cfg(test)]
+    fail_next_spawn: bool,
 }
 
 impl Default for SessionLoader {
@@ -91,6 +97,10 @@ impl Default for SessionLoader {
             active: 0,
             #[cfg(test)]
             next_gate: None,
+            #[cfg(test)]
+            next_panic_stage: None,
+            #[cfg(test)]
+            fail_next_spawn: false,
         }
     }
 }
@@ -117,6 +127,8 @@ impl SessionLoader {
     ) {
         #[cfg(test)]
         let gate = self.next_gate.take();
+        #[cfg(test)]
+        let panic_stage = self.next_panic_stage.take();
         self.jobs.insert(
             request,
             Job {
@@ -129,6 +141,8 @@ impl SessionLoader {
                 started: false,
                 #[cfg(test)]
                 gate,
+                #[cfg(test)]
+                panic_stage,
             },
         );
         self.queue.push_back(request);
@@ -163,27 +177,48 @@ impl SessionLoader {
             let gate = job.gate.clone();
             #[cfg(not(test))]
             let gate = ();
+            #[cfg(test)]
+            let panic_stage = job.panic_stage;
+            #[cfg(not(test))]
+            let panic_stage = ();
             let tx = self.tx.clone();
             job.started = true;
             self.active += 1;
-            let spawned = thread::Builder::new()
-                .name("session-load".into())
-                .spawn(move || {
-                    worker(
-                        request,
-                        session,
-                        adapter,
-                        path,
-                        cancel,
-                        done.clone(),
-                        gate,
-                        tx,
-                    );
-                    done.store(true, Ordering::Release);
-                });
+            #[cfg(test)]
+            let spawned = if std::mem::take(&mut self.fail_next_spawn) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected session loading worker spawn failure",
+                ))
+            } else {
+                spawn_session_worker(
+                    request,
+                    session,
+                    adapter,
+                    path,
+                    cancel,
+                    done,
+                    gate,
+                    panic_stage,
+                    tx,
+                )
+            };
+            #[cfg(not(test))]
+            let spawned = spawn_session_worker(
+                request,
+                session,
+                adapter,
+                path,
+                cancel,
+                done,
+                gate,
+                panic_stage,
+                tx,
+            );
             if let Err(error) = spawned {
                 self.active = self.active.saturating_sub(1);
                 if let Some(job) = self.jobs.get_mut(&request) {
+                    job.started = false;
                     job.done.store(true, Ordering::Release);
                 }
                 let _ = self.tx.send(LoaderEvent::Finished {
@@ -284,6 +319,16 @@ impl SessionLoader {
     }
 
     #[cfg(test)]
+    pub(crate) fn arm_panic(&mut self, stage: LoadGateStage) {
+        self.next_panic_stage = Some(stage);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_spawn_failure(&mut self) {
+        self.fail_next_spawn = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn tokens(&self, session: SessionId) -> Option<(Arc<AtomicBool>, Arc<AtomicBool>)> {
         self.jobs
             .values()
@@ -296,6 +341,11 @@ impl SessionLoader {
 type WorkerGate = Option<Arc<LoadGate>>;
 #[cfg(not(test))]
 type WorkerGate = ();
+
+#[cfg(test)]
+type WorkerPanic = Option<LoadGateStage>;
+#[cfg(not(test))]
+type WorkerPanic = ();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadGateStage {
@@ -315,16 +365,97 @@ fn gate_pause(gate: &WorkerGate, stage: LoadGateStage) {
 #[cfg(not(test))]
 fn gate_pause(_gate: &WorkerGate, _stage: LoadGateStage) {}
 
+#[cfg(test)]
+fn panic_injected(stage: LoadGateStage, panic_stage: WorkerPanic) {
+    if panic_stage == Some(stage) {
+        panic!("injected session loading worker panic at {stage:?}");
+    }
+}
+
+#[cfg(not(test))]
+fn panic_injected(_stage: LoadGateStage, _panic_stage: WorkerPanic) {}
+
+fn panic_failure_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let detail = if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        String::new()
+    };
+    let mut cleaned = String::new();
+    for ch in detail.chars() {
+        if cleaned.len() >= 200 {
+            cleaned.push('…');
+            break;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !cleaned.is_empty() && !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "session loading worker panicked; recording was not installed".into()
+    } else {
+        format!("session loading worker panicked: {cleaned}; recording was not installed")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_session_worker(
+    request: u64,
+    session: SessionId,
+    adapter: String,
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    gate: WorkerGate,
+    panic_stage: WorkerPanic,
+    tx: Sender<LoaderEvent>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("session-load".into())
+        .spawn(move || {
+            let worker_tx = tx.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker(
+                    request,
+                    session,
+                    adapter,
+                    path,
+                    cancel,
+                    gate,
+                    panic_stage,
+                    worker_tx,
+                )
+            }));
+            let result = match outcome {
+                Ok(result) => result,
+                Err(payload) => LoadResult::Failed(panic_failure_message(payload)),
+            };
+            let _ = tx.send(LoaderEvent::Finished {
+                request,
+                session,
+                result,
+            });
+            done.store(true, Ordering::Release);
+        })
+}
+
 fn worker(
     request: u64,
     session: SessionId,
     adapter: String,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
-    _done: Arc<AtomicBool>,
     gate: WorkerGate,
+    panic_stage: WorkerPanic,
     tx: Sender<LoaderEvent>,
-) {
+) -> LoadResult {
     let mut last_progress = Instant::now() - PROGRESS_INTERVAL;
     let mut send_progress = |phase: LoadPhase, force: bool| {
         let now = Instant::now();
@@ -339,12 +470,7 @@ fn worker(
         });
     };
     if cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(LoaderEvent::Finished {
-            request,
-            session,
-            result: LoadResult::Cancelled,
-        });
-        return;
+        return LoadResult::Cancelled;
     }
     send_progress(
         LoadPhase::Reading {
@@ -371,72 +497,38 @@ fn worker(
             ),
         });
     if cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(LoaderEvent::Finished {
-            request,
-            session,
-            result: LoadResult::Cancelled,
-        });
-        return;
+        return LoadResult::Cancelled;
     }
     let (playback, snapshot) = match loaded {
         Ok(loaded) => loaded,
-        Err(LoadError::Cancelled) => {
-            let _ = tx.send(LoaderEvent::Finished {
-                request,
-                session,
-                result: LoadResult::Cancelled,
-            });
-            return;
-        }
+        Err(LoadError::Cancelled) => return LoadResult::Cancelled,
         Err(LoadError::Io(error)) => {
-            let _ = tx.send(LoaderEvent::Finished {
-                request,
-                session,
-                result: LoadResult::Failed(format!("{}: {error}", path.display())),
-            });
-            return;
+            return LoadResult::Failed(format!("{}: {error}", path.display()));
         }
     };
     if snapshot.activities.is_empty() {
-        let _ = tx.send(LoaderEvent::Finished {
-            request,
-            session,
-            result: LoadResult::Failed(format!(
-                "no {adapter} activities found ({} diagnostics), check the file and adapter",
-                snapshot.diagnostics.len()
-            )),
-        });
-        return;
+        return LoadResult::Failed(format!(
+            "no {adapter} activities found ({} diagnostics), check the file and adapter",
+            snapshot.diagnostics.len()
+        ));
     }
     send_progress(LoadPhase::PreparingProjection, true);
     gate_pause(&gate, LoadGateStage::BeforeProjection);
+    panic_injected(LoadGateStage::BeforeProjection, panic_stage);
     if cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(LoaderEvent::Finished {
-            request,
-            session,
-            result: LoadResult::Cancelled,
-        });
-        return;
+        return LoadResult::Cancelled;
     }
     let projection = Projection::build(&snapshot);
     if cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(LoaderEvent::Finished {
-            request,
-            session,
-            result: LoadResult::Cancelled,
-        });
-        return;
+        return LoadResult::Cancelled;
     }
     gate_pause(&gate, LoadGateStage::BeforeResult);
-    let _ = tx.send(LoaderEvent::Finished {
-        request,
-        session,
-        result: LoadResult::Ready(PreparedRecording {
-            playback,
-            snapshot,
-            projection,
-        }),
-    });
+    panic_injected(LoadGateStage::BeforeResult, panic_stage);
+    LoadResult::Ready(PreparedRecording {
+        playback,
+        snapshot,
+        projection,
+    })
 }
 
 #[cfg(test)]

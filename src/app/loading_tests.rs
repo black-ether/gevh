@@ -1,6 +1,6 @@
 //! Non-blocking recorded-session loading regressions.
 
-use super::loading::{LoadGate, LoadGateStage, LoadPhase};
+use super::loading::{LoadGate, LoadGateStage, LoadPhase, LoadResult, LoaderEvent, SessionLoader};
 use super::*;
 use crate::session::playback::LoadError;
 use crate::session::playback::{LoadProgress, Playback};
@@ -489,6 +489,383 @@ fn background_worker_concurrency_is_bounded_and_queue_drains() {
         std::thread::yield_now();
     }
     assert_eq!(loader.active_workers(), 0);
+}
+
+#[test]
+fn preparation_panic_transitions_request_to_failed_and_releases_slot() {
+    let fixture = fixture("codex.jsonl");
+    let mut app = App::new();
+    app.loader.arm_panic(LoadGateStage::BeforeProjection);
+    let id = start(&mut app, "codex", &fixture);
+    let request = app.ws.get(id).unwrap().loading().unwrap().request;
+    wait_idle(&mut app);
+    let record = app.ws.get(id).unwrap();
+    let loading = record.loading().expect("panicked loading record remains");
+    assert_eq!(loading.request, request);
+    assert!(!loading.is_active());
+    match &loading.phase {
+        LoadPhase::Failed(message) => {
+            assert!(message.contains("panicked"), "{message}");
+            assert!(message.contains("injected"), "{message}");
+        }
+        phase => panic!("expected Failed, got {phase:?}"),
+    }
+    assert!(record.snapshot().is_none());
+    assert_eq!(app.active_loading_workers(), 0);
+    assert_eq!(app.loading_job_count(), 0);
+    let text = frame_text(&mut app, 140, 30);
+    assert!(text.contains("Failed to load session"), "{text}");
+    assert!(
+        text.contains("Check the recording file and adapter"),
+        "{text}"
+    );
+}
+
+#[test]
+fn two_panicking_workers_do_not_permanently_exhaust_loader() {
+    let fixture_a = fixture("codex.jsonl");
+    let fixture_b = fixture("greeting-codex.jsonl");
+    let fixture_c = fixture("window.jsonl");
+    let mut loader = SessionLoader::default();
+    let gate_a = Arc::new(LoadGate::new(LoadGateStage::BeforeProjection));
+    let gate_b = Arc::new(LoadGate::new(LoadGateStage::BeforeProjection));
+    loader.arm_gate(gate_a.clone());
+    loader.arm_panic(LoadGateStage::BeforeProjection);
+    let request_a = loader.reserve_request();
+    let session_a = SessionId::from_test(1);
+    loader.submit(request_a, session_a, "codex".into(), fixture_a);
+    loader.arm_gate(gate_b.clone());
+    loader.arm_panic(LoadGateStage::BeforeProjection);
+    let request_b = loader.reserve_request();
+    let session_b = SessionId::from_test(2);
+    loader.submit(request_b, session_b, "codex".into(), fixture_b);
+    assert_eq!(loader.active_workers(), 2);
+    gate_a.wait_reached();
+    gate_b.wait_reached();
+    gate_a.release();
+    gate_b.release();
+    let mut failed = Vec::new();
+    let start = Instant::now();
+    while failed.len() < 2 {
+        for event in loader.poll() {
+            if let LoaderEvent::Finished {
+                request,
+                result: LoadResult::Failed(_),
+                ..
+            } = event
+            {
+                failed.push(request);
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "panicking workers did not terminate"
+        );
+        std::thread::yield_now();
+    }
+    assert!(failed.contains(&request_a), "{failed:?}");
+    assert!(failed.contains(&request_b), "{failed:?}");
+    assert_eq!(loader.active_workers(), 0);
+
+    let request_c = loader.reserve_request();
+    let session_c = SessionId::from_test(3);
+    loader.submit(request_c, session_c, "codex".into(), fixture_c);
+    assert_eq!(loader.active_workers(), 1);
+    let mut c_ready = false;
+    let start = Instant::now();
+    while loader.job_count() > 0 {
+        for event in loader.poll() {
+            if let LoaderEvent::Finished {
+                request,
+                result: LoadResult::Ready(_),
+                ..
+            } = event
+            {
+                if request == request_c {
+                    c_ready = true;
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "loader did not recover after panics"
+        );
+        std::thread::yield_now();
+    }
+    assert!(c_ready);
+    assert_eq!(loader.active_workers(), 0);
+}
+
+#[test]
+fn queued_work_proceeds_after_worker_panic() {
+    let fixture_a = fixture("codex.jsonl");
+    let fixture_b = fixture("greeting-codex.jsonl");
+    let fixture_c = fixture("window.jsonl");
+    let mut loader = SessionLoader::default();
+    let gate_a = Arc::new(LoadGate::new(LoadGateStage::BeforeProjection));
+    let gate_b = Arc::new(LoadGate::new(LoadGateStage::BeforeProjection));
+    loader.arm_gate(gate_a.clone());
+    loader.arm_panic(LoadGateStage::BeforeProjection);
+    let request_a = loader.reserve_request();
+    loader.submit(
+        request_a,
+        SessionId::from_test(1),
+        "codex".into(),
+        fixture_a,
+    );
+    loader.arm_gate(gate_b.clone());
+    let request_b = loader.reserve_request();
+    loader.submit(
+        request_b,
+        SessionId::from_test(2),
+        "codex".into(),
+        fixture_b,
+    );
+    let request_c = loader.reserve_request();
+    loader.submit(
+        request_c,
+        SessionId::from_test(3),
+        "codex".into(),
+        fixture_c,
+    );
+    assert_eq!(loader.active_workers(), 2);
+    assert_eq!(loader.job_count(), 3);
+    gate_a.wait_reached();
+    gate_b.wait_reached();
+    gate_a.release();
+
+    let mut a_failed = false;
+    let mut c_ready = false;
+    let start = Instant::now();
+    while !c_ready {
+        for event in loader.poll() {
+            match event {
+                LoaderEvent::Finished {
+                    request,
+                    result: LoadResult::Failed(_),
+                    ..
+                } if request == request_a => a_failed = true,
+                LoaderEvent::Finished {
+                    request,
+                    result: LoadResult::Ready(_),
+                    ..
+                } if request == request_c => c_ready = true,
+                _ => {}
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "queued job did not proceed after panic"
+        );
+        std::thread::yield_now();
+    }
+    assert!(a_failed);
+    assert!(c_ready);
+    assert_eq!(loader.active_workers(), 1);
+    gate_b.release();
+    let start = Instant::now();
+    while loader.job_count() > 0 {
+        let _ = loader.poll();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "loader did not drain"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(loader.active_workers(), 0);
+}
+
+#[test]
+fn failed_request_can_be_retried_successfully() {
+    let fixture = fixture("codex.jsonl");
+    let mut app = App::new();
+    app.loader.arm_panic(LoadGateStage::BeforeProjection);
+    let id = start(&mut app, "codex", &fixture);
+    let first_request = app.ws.get(id).unwrap().loading().unwrap().request;
+    wait_idle(&mut app);
+    assert!(matches!(
+        app.ws
+            .get(id)
+            .and_then(SessionRecord::loading)
+            .map(|loading| &loading.phase),
+        Some(LoadPhase::Failed(_))
+    ));
+    assert!(app.ws.get(id).unwrap().snapshot().is_none());
+
+    let same_id = start(&mut app, "codex", &fixture);
+    assert_eq!(same_id, id);
+    let second_request = app.ws.get(id).unwrap().loading().unwrap().request;
+    assert_ne!(first_request, second_request);
+    wait_idle(&mut app);
+    let record = app.ws.get(id).unwrap();
+    assert!(record.snapshot().is_some());
+    assert!(record.loading().is_none());
+    assert_eq!(app.active_loading_workers(), 0);
+    assert_eq!(app.loading_job_count(), 0);
+}
+
+#[test]
+fn spawn_failure_does_not_undercount_or_exceed_worker_bound() {
+    let fixture_a = fixture("codex.jsonl");
+    let fixture_b = fixture("greeting-codex.jsonl");
+    let fixture_c = fixture("window.jsonl");
+    let fixture_d = fixture("context-window.jsonl");
+    let mut loader = SessionLoader::default();
+    let gate_a = Arc::new(LoadGate::new(LoadGateStage::BeforeProjection));
+    loader.arm_gate(gate_a.clone());
+    let request_a = loader.reserve_request();
+    loader.submit(
+        request_a,
+        SessionId::from_test(1),
+        "codex".into(),
+        fixture_a,
+    );
+    assert_eq!(loader.active_workers(), 1);
+
+    loader.arm_spawn_failure();
+    let request_b = loader.reserve_request();
+    loader.submit(
+        request_b,
+        SessionId::from_test(2),
+        "codex".into(),
+        fixture_b,
+    );
+    let mut b_failed = false;
+    let start = Instant::now();
+    while !b_failed {
+        for event in loader.poll() {
+            if let LoaderEvent::Finished {
+                request,
+                result: LoadResult::Failed(message),
+                ..
+            } = event
+            {
+                if request == request_b {
+                    assert!(message.contains("cannot start"), "{message}");
+                    b_failed = true;
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "spawn failure event was not delivered"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(loader.active_workers(), 1);
+    assert_eq!(loader.job_count(), 1);
+
+    let gate_c = Arc::new(LoadGate::new(LoadGateStage::BeforeProjection));
+    loader.arm_gate(gate_c.clone());
+    let request_c = loader.reserve_request();
+    loader.submit(
+        request_c,
+        SessionId::from_test(3),
+        "codex".into(),
+        fixture_c,
+    );
+    assert_eq!(loader.active_workers(), 2);
+    let request_d = loader.reserve_request();
+    loader.submit(
+        request_d,
+        SessionId::from_test(4),
+        "codex".into(),
+        fixture_d,
+    );
+    assert_eq!(loader.active_workers(), 2);
+    assert_eq!(loader.job_count(), 3);
+    gate_a.wait_reached();
+    gate_c.wait_reached();
+
+    gate_a.release();
+    let mut a_done = false;
+    let start = Instant::now();
+    while !a_done {
+        for event in loader.poll() {
+            if let LoaderEvent::Finished { request, .. } = event {
+                if request == request_a {
+                    a_done = true;
+                }
+            }
+        }
+        assert!(loader.active_workers() <= 2);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "first worker did not finish"
+        );
+        std::thread::yield_now();
+    }
+    assert!(loader.active_workers() <= 2);
+
+    gate_c.release();
+    let start = Instant::now();
+    while loader.job_count() > 0 {
+        let _ = loader.poll();
+        assert!(loader.active_workers() <= 2);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "loader did not drain"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(loader.active_workers(), 0);
+}
+
+#[test]
+fn cancellation_followed_by_worker_panic_preserves_newer_request_and_slot() {
+    let fixture = fixture("codex.jsonl");
+    let mut app = App::new();
+    let gate_old = Arc::new(LoadGate::new(LoadGateStage::BeforeProjection));
+    app.loader.arm_gate(gate_old.clone());
+    app.loader.arm_panic(LoadGateStage::BeforeProjection);
+    let id = start(&mut app, "codex", &fixture);
+    gate_old.wait_reached();
+    let old_request = app.ws.get(id).unwrap().loading().unwrap().request;
+    let (_old_cancel, old_done) = app.loading_tokens(id).unwrap();
+    app.loader.cancel(old_request);
+    assert!(app.ws.cancel_loading(id, old_request));
+    app.tick();
+    assert!(matches!(
+        app.ws
+            .get(id)
+            .and_then(SessionRecord::loading)
+            .map(|loading| &loading.phase),
+        Some(LoadPhase::Cancelled)
+    ));
+    assert_eq!(
+        app.active_loading_workers(),
+        1,
+        "cancelled worker retains its slot until termination"
+    );
+
+    let gate_new = Arc::new(LoadGate::new(LoadGateStage::BeforeResult));
+    app.loader.arm_gate(gate_new.clone());
+    let same_id = start(&mut app, "codex", &fixture);
+    assert_eq!(same_id, id);
+    let new_request = app.ws.get(id).unwrap().loading().unwrap().request;
+    assert_ne!(old_request, new_request);
+    gate_new.wait_reached();
+    assert_eq!(app.active_loading_workers(), 2);
+
+    gate_old.release();
+    wait_flag(&old_done);
+    wait_until(&mut app, |app| app.active_loading_workers() == 1);
+    let loading = app.ws.get(id).unwrap().loading().unwrap();
+    assert_eq!(loading.request, new_request);
+    assert!(loading.is_active(), "{:?}", loading.phase);
+    assert!(app.ws.get(id).unwrap().snapshot().is_none());
+    assert_eq!(
+        app.active_loading_workers(),
+        1,
+        "old panic released only its own worker slot"
+    );
+
+    gate_new.release();
+    wait_idle(&mut app);
+    let record = app.ws.get(id).unwrap();
+    assert!(record.snapshot().is_some());
+    assert!(record.loading().is_none());
+    assert_eq!(app.active_loading_workers(), 0);
 }
 
 #[derive(Clone, Copy)]
