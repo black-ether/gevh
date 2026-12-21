@@ -899,6 +899,9 @@ impl State {
                 return None;
             }
             if self.window.is_none() {
+                if window.is_some() {
+                    self.reconcile_dirty = true;
+                }
                 self.window = window.clone()
             }
             let compatible = |a: &Activity| {

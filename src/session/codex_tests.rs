@@ -695,6 +695,130 @@ fn eager_and_optimized_match_across_compaction_and_window_changes() {
     assert_rows_match(&compaction_rows(), "compaction-partial", true);
 }
 
+fn push_pair(eager: &mut Ingestor, gated: &mut Ingestor, row: &Value, context: &str) {
+    let line = format!("{row}\n");
+    eager.push(line.as_bytes());
+    gated.push(line.as_bytes());
+    assert_snapshot_matches(eager, gated, context);
+}
+
+fn command_parent(session: &Session) -> Option<(String, Evidence)> {
+    session
+        .activities
+        .iter()
+        .filter(|activity| activity.kind == Kind::Command)
+        .flat_map(|activity| activity.links.iter())
+        .find_map(|link| match link {
+            Link::Parent { parent, evidence } => Some((parent.clone(), *evidence)),
+            _ => None,
+        })
+}
+
+fn tool_activity_id(session: &Session) -> String {
+    session
+        .activities
+        .iter()
+        .find(|activity| activity.kind == Kind::Tool)
+        .unwrap()
+        .id
+        .clone()
+}
+
+#[test]
+fn usage_window_adoption_revokes_inferred_command_parent() {
+    let rows = vec![
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 0, Some("t1")),
+        completion_row("cmd-alpha", 100, Some("alpha"), "", Some("t1"), Some("w1")),
+        serde_json::json!({
+            "type": "token_usage_record",
+            "timestamp": timestamp(150),
+            "payload": {"window_id": "w2", "usage": {"input_tokens": 1}},
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": timestamp(200),
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": 1}},
+            },
+        }),
+    ];
+    let mut eager = comparison_stream(true);
+    let mut gated = comparison_stream(false);
+    push_pair(&mut eager, &mut gated, &rows[0], "usage-window row 0");
+    assert_eq!(command_parent(eager.snapshot()), None);
+    assert_eq!(command_parent(gated.snapshot()), None);
+
+    push_pair(&mut eager, &mut gated, &rows[1], "usage-window row 1");
+    let expected = Some((tool_activity_id(eager.snapshot()), Evidence::Inferred));
+    assert_eq!(command_parent(eager.snapshot()), expected);
+    assert_eq!(command_parent(gated.snapshot()), expected);
+
+    push_pair(&mut eager, &mut gated, &rows[2], "usage-window row 2");
+    assert_eq!(command_parent(eager.snapshot()), None);
+    assert_eq!(command_parent(gated.snapshot()), None);
+
+    push_pair(&mut eager, &mut gated, &rows[3], "usage-window row 3");
+    assert_eq!(command_parent(eager.snapshot()), None);
+    assert_eq!(command_parent(gated.snapshot()), None);
+
+    let eager_session = eager.finish();
+    let gated_session = gated.finish();
+    assert!(
+        fingerprint(&eager_session) == fingerprint(&gated_session),
+        "eager/gated finalized mismatch at usage-window finalization"
+    );
+    assert_eq!(command_parent(&eager_session), None);
+    assert_eq!(command_parent(&gated_session), None);
+}
+
+#[test]
+fn round_window_adoption_after_compaction_revokes_inferred_command_parent() {
+    let rows = vec![
+        serde_json::json!({
+            "type": "compacted",
+            "timestamp": timestamp(0),
+            "payload": {"previous_window_id": "w0", "replacement_history": []},
+        }),
+        tool_call("call-a", r#"{"cmd":"alpha"}"#, 100, Some("t1")),
+        completion_row("cmd-alpha", 200, Some("alpha"), "", Some("t1"), Some("w1")),
+        serde_json::json!({
+            "type": "token_usage_record",
+            "timestamp": timestamp(250),
+            "payload": {"window_id": "w2", "usage": {"input_tokens": 1}},
+        }),
+    ];
+    let mut eager = comparison_stream(true);
+    let mut gated = comparison_stream(false);
+    for (index, row) in rows.iter().enumerate() {
+        push_pair(
+            &mut eager,
+            &mut gated,
+            row,
+            &format!("compaction-window row {index}"),
+        );
+        if index < 2 {
+            assert_eq!(command_parent(eager.snapshot()), None);
+            assert_eq!(command_parent(gated.snapshot()), None);
+        } else if index == 2 {
+            let expected = Some((tool_activity_id(eager.snapshot()), Evidence::Inferred));
+            assert_eq!(command_parent(eager.snapshot()), expected);
+            assert_eq!(command_parent(gated.snapshot()), expected);
+        } else {
+            assert_eq!(command_parent(eager.snapshot()), None);
+            assert_eq!(command_parent(gated.snapshot()), None);
+        }
+    }
+    let eager_session = eager.finish();
+    let gated_session = gated.finish();
+    assert!(
+        fingerprint(&eager_session) == fingerprint(&gated_session),
+        "eager/gated finalized mismatch at compaction-window finalization"
+    );
+    assert_eq!(command_parent(&eager_session), None);
+    assert_eq!(command_parent(&gated_session), None);
+}
+
 #[test]
 fn eager_and_optimized_match_for_trailing_partial_line_finalization() {
     let mut eager = comparison_stream(true);
