@@ -454,6 +454,7 @@ impl App {
         view.session = None;
         view.reset_for_replacement(follow);
         self.context_drag = None;
+        self.reconcile_loading_consumers();
     }
 
     /// Whether any open strip holds a Session tab whose view is bound to
@@ -687,6 +688,7 @@ impl App {
         }
         self.win.details.remove(&removed.id());
         self.win.answers.remove(&removed.id());
+        self.reconcile_loading_consumers();
         Some(removed)
     }
 

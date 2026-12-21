@@ -177,7 +177,31 @@ impl App {
 
     fn inspect_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
         let session = if let Some(session) = entry.session {
-            session
+            let loading = self
+                .ws
+                .get(session)
+                .is_some_and(|record| record.loading().is_some());
+            if loading {
+                let path = entry.path.clone().or_else(|| {
+                    self.ws
+                        .get(session)
+                        .and_then(|record| record.recording_path())
+                        .map(Path::to_path_buf)
+                });
+                let Some(path) = path else {
+                    self.set_discover_error("No recording available to inspect");
+                    return false;
+                };
+                match self.inspect_recording_snapshot(entry.harness.adapter(), &path) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        self.set_discover_error(error);
+                        return false;
+                    }
+                }
+            } else {
+                session
+            }
         } else {
             let Some(path) = entry.path.as_deref() else {
                 self.set_discover_error("No recording available to inspect");
@@ -196,6 +220,15 @@ impl App {
     }
 
     fn follow_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
+        if entry.session.is_some_and(|session| {
+            self.ws
+                .get(session)
+                .and_then(SessionRecord::loading)
+                .is_some_and(|loading| loading.is_active())
+        }) {
+            self.set_discover_error("Session is still loading");
+            return false;
+        }
         let Some(path) = entry.path.clone() else {
             self.set_discover_error("No recording path available to follow");
             return false;
@@ -273,23 +306,44 @@ impl App {
         self.hits = HitRects::default();
     }
 
-    /// Full import of one selected recording as a snapshot. An already
-    /// registered canonical path reuses its record without re-import.
-    fn inspect_recording_snapshot(
+    /// Start or reuse background preparation of one selected recording. The
+    /// stable loading record exists immediately; parsing and projection happen
+    /// on a worker and installation is atomic when the result poll arrives.
+    pub(in crate::app) fn inspect_recording_snapshot(
         &mut self,
         adapter: &'static str,
         path: &Path,
     ) -> Result<SessionId, String> {
-        if let Some(id) = self.ws.session_for_recording(path) {
+        let key = super::workspace::canonical_recording_path(path);
+        if let Some(id) = self.ws.session_for_recording_key(&key) {
+            let Some(loading) = self.ws.get(id).and_then(SessionRecord::loading) else {
+                self.sync_session(id);
+                return Ok(id);
+            };
+            if loading.is_active() {
+                return Ok(id);
+            }
+            let request = self.loader.reserve_request();
+            if !self
+                .ws
+                .restart_loading(id, adapter, path.to_path_buf(), key, request)
+            {
+                return Err("session record is unavailable".into());
+            }
+            self.loader
+                .submit(request, id, adapter.to_owned(), path.to_path_buf());
             self.sync_session(id);
             return Ok(id);
         }
+        let request = self.loader.reserve_request();
         let (id, placeholders) = self
             .ws
-            .register_recorded_snapshot(adapter, path.to_path_buf())?;
+            .insert_loading(adapter, path.to_path_buf(), key, request);
         self.adopt_placeholders(&placeholders, id);
         self.adopt_empty_session_views(id);
         self.sync_session(id);
+        self.loader
+            .submit(request, id, adapter.to_owned(), path.to_path_buf());
         Ok(id)
     }
 
@@ -396,6 +450,7 @@ impl App {
         view.automatic = false;
         view.reset_for_replacement(follow);
         self.sync_session(session);
+        self.reconcile_loading_consumers();
         self.hits.blocks.clear();
         true
     }
@@ -456,6 +511,10 @@ impl App {
     /// Explicitly remove one session record. Associated terminals stay alive;
     /// views and Detail targets naming the removed identity become unresolved.
     pub(crate) fn remove_session_record(&mut self, session: SessionId) -> bool {
+        let loading = self.ws.get(session).and_then(SessionRecord::loading);
+        if let Some(loading) = loading {
+            self.loader.cancel(loading.request);
+        }
         let was_playback = self.ws.playback_id() == Some(session);
         let removed = self.ws.remove_session(session, self.mode);
         if removed {

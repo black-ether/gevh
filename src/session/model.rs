@@ -386,6 +386,11 @@ impl Session {
         self.semantic_projection = ProjectionCell::default();
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_semantic_projection(&self) -> bool {
+        self.semantic_projection.inner.get().is_some()
+    }
+
     /// The recorded harness-native identity used for presentation and
     /// enumeration. Codex records a thread id separately from its session id;
     /// older recordings without one fall back to the recorded session id. No

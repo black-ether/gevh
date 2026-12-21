@@ -70,6 +70,7 @@ impl Options {
         Ok(options)
     }
 
+    #[cfg(test)]
     fn load(&self) -> io::Result<Option<App>> {
         if self.gev.is_some() {
             return Ok(Some(App::from_session(Default::default())));
@@ -84,6 +85,22 @@ impl Options {
             ));
         }
         App::load_recording(adapter, path).map(Some)
+    }
+
+    fn load_nonblocking(&self) -> io::Result<Option<App>> {
+        if self.gev.is_some() {
+            return Ok(Some(App::from_session(Default::default())));
+        }
+        let Some((adapter, path)) = &self.source else {
+            return Ok(None);
+        };
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a local session file",
+            ));
+        }
+        Ok(Some(App::open_recording(adapter, path)))
     }
 }
 
@@ -180,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("wrote {} ({} bytes)", saved.display(), markdown.len());
         return Ok(());
     }
-    let session = options.load()?;
+    let session = options.load_nonblocking()?;
     let imported = session.is_some();
     // Fail with a sentence rather than a panic when stdout is not a terminal (e.g. piped).
     if !std::io::IsTerminal::is_terminal(&io::stdout()) {

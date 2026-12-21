@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::codex_watch::{self, CodexCandidate, Watch as CodexWatch};
+use super::loading::{LoadPhase, PreparedRecording};
 use super::{DetailId, ShellId};
 use crate::context::Context;
 use crate::data;
@@ -851,9 +852,128 @@ impl Workspace {
         self.session_for_recording_key(&key)
     }
 
+    /// Register a stable loading placeholder for one recording. The record
+    /// owns its identity immediately; successful background preparation later
+    /// replaces only its source and prepared projection.
+    pub(crate) fn insert_loading(
+        &mut self,
+        adapter: &str,
+        path: PathBuf,
+        key: PathBuf,
+        request: u64,
+    ) -> (SessionId, Vec<SessionId>) {
+        let source = SessionSource::Loading(LoadingSession {
+            adapter: adapter.to_owned(),
+            path,
+            request,
+            phase: LoadPhase::Queued,
+            registered_at: Instant::now(),
+        });
+        let (id, placeholders) = self.insert_session(
+            source,
+            Some(key.clone()),
+            WaitingRetirement::MatchingShell(None),
+            DefaultPolicy::Registration,
+        );
+        self.removed_recordings.remove(&key);
+        (id, placeholders)
+    }
+
+    /// Restart a failed or cancelled loading record in place, preserving its
+    /// stable SessionId and any views bound to it.
+    pub(crate) fn restart_loading(
+        &mut self,
+        id: SessionId,
+        adapter: &str,
+        path: PathBuf,
+        key: PathBuf,
+        request: u64,
+    ) -> bool {
+        let Some(record) = self.sessions.records.get_mut(&id) else {
+            return false;
+        };
+        let Some(loading) = record.loading_mut() else {
+            return false;
+        };
+        loading.adapter = adapter.to_owned();
+        loading.path = path;
+        loading.request = request;
+        loading.phase = LoadPhase::Queued;
+        loading.registered_at = Instant::now();
+        record.recording_key = Some(key.clone());
+        record.projection = Projection::default();
+        self.removed_recordings.remove(&key);
+        true
+    }
+
+    /// Publish one progress phase to the UI record if it still names the
+    /// request. Stale request identities are ignored.
+    pub(crate) fn set_load_phase(&mut self, id: SessionId, request: u64, phase: LoadPhase) -> bool {
+        let Some(loading) = self
+            .sessions
+            .records
+            .get_mut(&id)
+            .and_then(SessionRecord::loading_mut)
+        else {
+            return false;
+        };
+        if loading.request != request || (!loading.is_active() && loading.phase != LoadPhase::Ready)
+        {
+            return false;
+        }
+        if loading.phase == phase {
+            return false;
+        }
+        loading.phase = phase;
+        true
+    }
+
+    /// Cancel an active loading record's UI phase.
+    pub(crate) fn cancel_loading(&mut self, id: SessionId, request: u64) -> bool {
+        let Some(loading) = self
+            .sessions
+            .records
+            .get_mut(&id)
+            .and_then(SessionRecord::loading_mut)
+        else {
+            return false;
+        };
+        if loading.request != request || !loading.is_active() {
+            return false;
+        }
+        loading.phase = LoadPhase::Cancelled;
+        true
+    }
+
+    /// Atomically install prepared background resources into the existing
+    /// loading record. Returns the Context row-length change for view reindex.
+    pub(crate) fn install_prepared(
+        &mut self,
+        id: SessionId,
+        request: u64,
+        prepared: PreparedRecording,
+    ) -> Option<bool> {
+        let record = self.sessions.records.get_mut(&id)?;
+        let current = record.loading()?;
+        if current.request != request || (!current.is_active() && current.phase != LoadPhase::Ready)
+        {
+            return None;
+        }
+        let old_projection = std::mem::take(&mut record.projection);
+        let lengths_changed = old_projection.lengths_changed_from(&prepared.projection);
+        record.source = SessionSource::Recorded(RecordedSession {
+            playback: prepared.playback,
+            installed: Some(prepared.snapshot),
+        });
+        record.projection = prepared.projection;
+        record.revision = record.revision.wrapping_add(1);
+        Some(lengths_changed)
+    }
+
     /// Import one selected recording as a full recorded snapshot. The file is
     /// read only after selection; an already registered canonical path returns
     /// the existing session without a duplicate record or re-import.
+    #[allow(dead_code)]
     pub(crate) fn register_recorded_snapshot(
         &mut self,
         adapter: &'static str,
@@ -1155,6 +1275,14 @@ impl Workspace {
         self.sessions.records.get(&id)
     }
 
+    pub(crate) fn get_all_loading(&self) -> Vec<(SessionId, &LoadingSession)> {
+        self.sessions
+            .records
+            .iter()
+            .filter_map(|(&id, record)| record.loading().map(|loading| (id, loading)))
+            .collect()
+    }
+
     pub(crate) fn get_mut(&mut self, id: SessionId) -> Option<&mut SessionRecord> {
         self.sessions.records.get_mut(&id)
     }
@@ -1278,6 +1406,65 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
+    /// Build the complete mode-independent projection for one snapshot,
+    /// including the canonical semantic projection cached on that snapshot.
+    pub(crate) fn build(snapshot: &Snapshot) -> Self {
+        let wall = crate::session::wall_projection(snapshot);
+        let context = Context::new(snapshot);
+        // Exactly one Round wall brick per model inference round, in
+        // authoritative ingestion order. Usage-only and empty wake-up rounds
+        // remain legitimate bricks.
+        let wall_ids: Vec<String> = snapshot
+            .access()
+            .rounds()
+            .map(|round| round.id().to_owned())
+            .collect();
+        let wall_groups: Vec<usize> = (0..wall_ids.len()).collect();
+        let live_id = snapshot
+            .execution()
+            .max_by_key(|activity| {
+                // A message or tool and its model can share an observation.
+                // Prefer the owner of the actual content on ties.
+                (
+                    crate::session::semantic::status(activity)
+                        == crate::session::semantic::Status::Running,
+                    // Accounting can update the dot just milliseconds after a
+                    // call or answer. Keep its content visible in Live.
+                    activity
+                        .records
+                        .iter()
+                        .rev()
+                        .find(|record| record.event != "token_usage_record")
+                        .or_else(|| activity.records.first())
+                        .map(|record| record.line),
+                    activity.round.is_none(),
+                )
+            })
+            .map(|activity| {
+                let round = snapshot
+                    .access()
+                    .activity(&activity.id)
+                    .and_then(|resource| resource.owner_round_id())
+                    .unwrap_or(&activity.id);
+                DetailId::Imported(round.to_owned())
+            });
+        Self {
+            wall_ids,
+            wall_groups,
+            wall,
+            context,
+            live_id,
+        }
+    }
+
+    fn lengths_changed_from(&self, next: &Self) -> bool {
+        self.context
+            .rows
+            .iter()
+            .map(|row| row.dot)
+            .ne(next.context.rows.iter().map(|row| row.dot))
+    }
+
     pub(crate) fn group(&self, id: &str) -> Option<&crate::session::InferenceGroup> {
         self.wall.group(id)
     }
@@ -1361,6 +1548,7 @@ impl SessionRecord {
                 .snapshot()
                 .map_or("session", adapter_name)
                 .to_owned(),
+            SessionSource::Loading(loading) => loading.adapter.clone(),
             SessionSource::Live(live) => live.harness.to_owned(),
         }
     }
@@ -1392,6 +1580,15 @@ impl SessionRecord {
                     "recorded"
                 }
             }
+            SessionSource::Loading(loading) => match &loading.phase {
+                LoadPhase::Queued
+                | LoadPhase::Reading { .. }
+                | LoadPhase::Interpreting { .. }
+                | LoadPhase::PreparingProjection => "loading",
+                LoadPhase::Ready => "ready",
+                LoadPhase::Failed(_) => "failed",
+                LoadPhase::Cancelled => "cancelled",
+            },
             SessionSource::Live(live) => match live.state {
                 Lifecycle::Waiting => "waiting",
                 Lifecycle::Following => "following",
@@ -1436,6 +1633,7 @@ impl SessionRecord {
         let retained = match &self.source {
             SessionSource::Demo(_) => false,
             SessionSource::Static(_) | SessionSource::Recorded(_) => true,
+            SessionSource::Loading(_) => false,
             SessionSource::Live(live) => {
                 matches!(live.state, Lifecycle::Ended | Lifecycle::Disconnected)
             }
@@ -1463,59 +1661,9 @@ impl SessionRecord {
             self.projection = Projection::default();
             return false;
         };
-        let wall = crate::session::wall_projection(snapshot);
-        let context = Context::new(snapshot);
-        let lengths_changed = self
-            .projection
-            .context
-            .rows
-            .iter()
-            .map(|row| row.dot)
-            .ne(context.rows.iter().map(|row| row.dot));
-        // Exactly one Round wall brick per model inference round, in
-        // authoritative ingestion order. Usage-only and empty wake-up rounds
-        // remain legitimate bricks.
-        let wall_ids: Vec<String> = snapshot
-            .access()
-            .rounds()
-            .map(|round| round.id().to_owned())
-            .collect();
-        let wall_groups: Vec<usize> = (0..wall_ids.len()).collect();
-        let live_id = snapshot
-            .execution()
-            .max_by_key(|activity| {
-                // A message or tool and its model can share an observation.
-                // Prefer the owner of the actual content on ties.
-                (
-                    crate::session::semantic::status(activity)
-                        == crate::session::semantic::Status::Running,
-                    // Accounting can update the dot just milliseconds after a
-                    // call or answer. Keep its content visible in Live.
-                    activity
-                        .records
-                        .iter()
-                        .rev()
-                        .find(|record| record.event != "token_usage_record")
-                        .or_else(|| activity.records.first())
-                        .map(|record| record.line),
-                    activity.round.is_none(),
-                )
-            })
-            .map(|activity| {
-                let round = snapshot
-                    .access()
-                    .activity(&activity.id)
-                    .and_then(|resource| resource.owner_round_id())
-                    .unwrap_or(&activity.id);
-                DetailId::Imported(round.to_owned())
-            });
-        self.projection = Projection {
-            wall_ids,
-            wall_groups,
-            wall,
-            context,
-            live_id,
-        };
+        let next = Projection::build(snapshot);
+        let lengths_changed = self.projection.lengths_changed_from(&next);
+        self.projection = next;
         lengths_changed
     }
 
@@ -1619,6 +1767,7 @@ impl SessionRecord {
                 snapshot_recording_path(&static_session.snapshot)
             }
             SessionSource::Recorded(recorded) => Some(recorded.playback.path()),
+            SessionSource::Loading(loading) => Some(loading.path.as_path()),
             SessionSource::Live(live) => live.path.as_deref().or(self.recording_key.as_deref()),
         }
     }
@@ -1637,6 +1786,7 @@ impl SessionRecord {
             SessionSource::Demo(_) => None,
             SessionSource::Static(static_session) => Some(&static_session.snapshot),
             SessionSource::Recorded(recorded) => recorded.snapshot(),
+            SessionSource::Loading(_) => None,
             SessionSource::Live(live) => live.snapshot(),
         }
     }
@@ -1670,6 +1820,7 @@ impl SessionRecord {
             SessionSource::Demo(_) => None,
             SessionSource::Static(static_session) => Some(&static_session.snapshot),
             SessionSource::Recorded(recorded) => recorded.installed.as_ref(),
+            SessionSource::Loading(_) => None,
             SessionSource::Live(live) => live.installed.as_ref(),
         }
     }
@@ -1679,6 +1830,7 @@ impl SessionRecord {
     pub(crate) fn install_snapshot(&mut self, session: Snapshot) {
         match &mut self.source {
             SessionSource::Demo(_) => {}
+            SessionSource::Loading(_) => {}
             SessionSource::Static(static_session) => static_session.snapshot = session,
             SessionSource::Recorded(recorded) => recorded.installed = Some(session),
             SessionSource::Live(live) => live.installed = Some(session),
@@ -1690,6 +1842,7 @@ impl SessionRecord {
     pub(crate) fn installed_snapshot_mut(&mut self) -> Option<&mut Snapshot> {
         match &mut self.source {
             SessionSource::Demo(_) => None,
+            SessionSource::Loading(_) => None,
             SessionSource::Static(static_session) => Some(&mut static_session.snapshot),
             SessionSource::Recorded(recorded) => recorded.installed.as_mut(),
             SessionSource::Live(live) => live.installed.as_mut(),
@@ -1705,6 +1858,20 @@ impl SessionRecord {
     pub(crate) fn live(&self) -> Option<&LiveBinding> {
         match &self.source {
             SessionSource::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn loading(&self) -> Option<&LoadingSession> {
+        match &self.source {
+            SessionSource::Loading(loading) => Some(loading),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn loading_mut(&mut self) -> Option<&mut LoadingSession> {
+        match &mut self.source {
+            SessionSource::Loading(loading) => Some(loading),
             _ => None,
         }
     }
@@ -1758,8 +1925,75 @@ pub(crate) enum SessionSource {
     Static(StaticSession),
     /// A recorded session playing back through an `Ingestor`.
     Recorded(RecordedSession),
+    /// A recorded session being prepared on a background worker.
+    Loading(LoadingSession),
     /// A recording followed by a live reader.
     Live(LiveBinding),
+}
+
+/// UI-facing state of one background recorded-session load. The worker owns
+/// all parsing and preparation; this record owns only the stable workspace
+/// identity and the latest progress/error published to the UI.
+pub(crate) struct LoadingSession {
+    pub(crate) adapter: String,
+    pub(crate) path: PathBuf,
+    pub(crate) request: u64,
+    pub(crate) phase: LoadPhase,
+    pub(crate) registered_at: Instant,
+}
+
+impl LoadingSession {
+    pub(crate) const INDICATOR_DELAY: Duration = Duration::from_millis(200);
+
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            LoadPhase::Queued
+                | LoadPhase::Reading { .. }
+                | LoadPhase::Interpreting { .. }
+                | LoadPhase::PreparingProjection
+        )
+    }
+
+    pub(crate) fn should_show(&self, now: Instant) -> bool {
+        !self.is_active()
+            || now.saturating_duration_since(self.registered_at) >= Self::INDICATOR_DELAY
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self.phase {
+            LoadPhase::Queued => "Queued…",
+            LoadPhase::Reading { .. } | LoadPhase::Interpreting { .. } => "Loading session…",
+            LoadPhase::PreparingProjection => "Preparing session…",
+            LoadPhase::Ready => "Ready",
+            LoadPhase::Failed(_) => "Failed to load session",
+            LoadPhase::Cancelled => "Loading cancelled",
+        }
+    }
+
+    /// `(processed, total)` when a real byte denominator exists, else `None`.
+    pub(crate) fn progress(&self) -> Option<(u64, u64)> {
+        match self.phase {
+            LoadPhase::Reading { processed, total }
+            | LoadPhase::Interpreting { processed, total }
+                if total > 0 =>
+            {
+                Some((processed.min(total), total))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        match &self.phase {
+            LoadPhase::Failed(message) => Some(message),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.phase == LoadPhase::Cancelled
+    }
 }
 
 /// A completed import, owned by the record.

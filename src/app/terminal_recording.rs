@@ -133,6 +133,7 @@ impl App {
     pub(crate) fn accept_quit_confirmation(&mut self) {
         self.confirm_quit = false;
         self.quit_retention_triggered = false;
+        self.loader.cancel_all();
         let shells: Vec<ShellId> = self.ws.shells.keys().copied().collect();
         for shell in shells {
             self.terminate_terminal(shell);

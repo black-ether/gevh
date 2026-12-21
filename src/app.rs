@@ -30,7 +30,8 @@ pub use tab_strip::TabId;
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
 pub(crate) use workspace::{
-    DemoSession, RecordedSession, SessionRecord, SessionSource, StaticSession, Workspace,
+    DemoSession, LoadingSession, RecordedSession, SessionRecord, SessionSource, StaticSession,
+    Workspace,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +269,8 @@ pub struct HitRects {
     pub panel: Option<Rect>,
     /// Visible wall pane bodies, used to recognize clicks on empty cells.
     pub wall_bodies: Vec<(crate::bsp::PaneId, Rect)>,
+    /// In-pane loading indicator rectangle drawn last frame.
+    pub loading: Option<Rect>,
 }
 
 #[derive(Clone, Default)]
@@ -499,11 +502,24 @@ pub struct App {
     pub(crate) recording_directory_override: Option<std::path::PathBuf>,
     retention_rx: Option<std::sync::mpsc::Receiver<crate::pty::retention::RetentionReport>>,
     quit_retention_triggered: bool,
+    loader: loading::SessionLoader,
     pub(crate) last_retention_report: Option<crate::pty::retention::RetentionReport>,
     pub(crate) prompt: PromptInput,
     last_tick: Instant,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
     spinner_phase: u64,
+}
+
+struct ModeBefore {
+    mode: WallMode,
+    initialized: bool,
+    was_empty: bool,
+    selected: Option<DetailTarget>,
+}
+
+struct ViewBefore {
+    view_id: SessionViewId,
+    modes: Vec<ModeBefore>,
 }
 
 impl Default for App {
@@ -538,6 +554,24 @@ impl App {
                 installed: Some(session),
             },
         )))
+    }
+
+    /// Open a recorded session without blocking the UI. Preparation runs on a
+    /// bounded background worker; the initial Session pane shows progress and
+    /// installs the prepared snapshot atomically when ready.
+    pub fn open_recording(adapter: &str, path: &std::path::Path) -> Self {
+        let mut app = Self::new();
+        let key = workspace::canonical_recording_path(path);
+        let request = app.loader.reserve_request();
+        let (id, placeholders) = app
+            .ws
+            .insert_loading(adapter, path.to_path_buf(), key, request);
+        app.adopt_placeholders(&placeholders, id);
+        app.adopt_empty_session_views(id);
+        app.sync_session(id);
+        app.loader
+            .submit(request, id, adapter.to_owned(), path.to_path_buf());
+        app
     }
 
     /// The installed snapshot, borrowed from the record that owns it.
@@ -697,7 +731,7 @@ impl App {
         match self.pane_session_view(pane) {
             Some(view) => self
                 .view_record(view)
-                .is_some_and(|record| record.snapshot().is_some()),
+                .is_some_and(|record| record.snapshot().is_some() || record.loading().is_some()),
             None => self.snapshot().is_some(),
         }
     }
@@ -751,6 +785,7 @@ impl App {
         }
         self.win.details.retain(|tab, _| tabs.contains(tab));
         self.win.answers.retain(|tab, _| tabs.contains(tab));
+        self.reconcile_loading_consumers();
     }
 
     /// Slots in `mode` for the view, read from the record the view is bound to.
@@ -914,6 +949,7 @@ impl App {
             recording_directory_override: None,
             retention_rx: None,
             quit_retention_triggered: false,
+            loader: loading::SessionLoader::default(),
             last_retention_report: None,
             theme: crate::appearance::Theme::default(),
             session_colors: crate::appearance::SessionColors::default(),
@@ -1494,12 +1530,7 @@ impl App {
         if self.ws.get(session).is_none() {
             return;
         }
-        let ids: Vec<SessionViewId> = self
-            .win
-            .views
-            .ids()
-            .filter(|&id| self.win.views.get(id).session == Some(session))
-            .collect();
+        let ids = self.session_view_ids(session);
         for &view_id in &ids {
             self.remember_wall_anchor(view_id);
         }
@@ -1510,18 +1541,27 @@ impl App {
         {
             return;
         }
-        struct ModeBefore {
-            mode: WallMode,
-            initialized: bool,
-            was_empty: bool,
-            selected: Option<DetailTarget>,
-        }
-        struct ViewBefore {
-            view_id: SessionViewId,
-            modes: Vec<ModeBefore>,
-        }
-        let before: Vec<ViewBefore> = ids
-            .iter()
+        let before = self.capture_session_views(&ids);
+        // The record rebuilds its projection once; every view of this session
+        // reindexes from that same projection.
+        let lengths_changed = self
+            .ws
+            .get_mut(session)
+            .expect("the record exists")
+            .reproject();
+        self.apply_session_reindex(session, before, lengths_changed);
+    }
+
+    fn session_view_ids(&self, session: SessionId) -> Vec<SessionViewId> {
+        self.win
+            .views
+            .ids()
+            .filter(|&id| self.win.views.get(id).session == Some(session))
+            .collect()
+    }
+
+    fn capture_session_views(&self, ids: &[SessionViewId]) -> Vec<ViewBefore> {
+        ids.iter()
             .map(|&view_id| {
                 let view = self.win.views.get(view_id);
                 let modes = WallMode::ALL
@@ -1542,14 +1582,15 @@ impl App {
                     .collect();
                 ViewBefore { view_id, modes }
             })
-            .collect();
-        // The record rebuilds its projection once; every view of this session
-        // reindexes from that same projection.
-        let lengths_changed = self
-            .ws
-            .get_mut(session)
-            .expect("the record exists")
-            .reproject();
+            .collect()
+    }
+
+    fn apply_session_reindex(
+        &mut self,
+        session: SessionId,
+        before: Vec<ViewBefore>,
+        lengths_changed: bool,
+    ) {
         if let Some(search) = self.session_search.as_ref() {
             if search.session == session {
                 let revision = self
@@ -1619,6 +1660,35 @@ impl App {
                 self.restore_wall_anchor(view_id);
             }
         }
+    }
+
+    /// Atomically install a prepared background result into its existing
+    /// stable record and reindex bound views without rebuilding projections.
+    pub(crate) fn install_prepared_session(
+        &mut self,
+        session: SessionId,
+        request: u64,
+        prepared: loading::PreparedRecording,
+    ) {
+        let Some(record) = self.ws.get(session) else {
+            return;
+        };
+        if record.loading().is_none_or(|loading| {
+            loading.request != request
+                || (!loading.is_active() && loading.phase != loading::LoadPhase::Ready)
+        }) {
+            return;
+        }
+        let ids = self.session_view_ids(session);
+        for &view_id in &ids {
+            self.remember_wall_anchor(view_id);
+        }
+        let before = self.capture_session_views(&ids);
+        let Some(lengths_changed) = self.ws.install_prepared(session, request, prepared) else {
+            return;
+        };
+        self.apply_session_reindex(session, before, lengths_changed);
+        self.hits = HitRects::default();
     }
 
     /// Keep the top visible identity across reflow while Follow is off.
@@ -1839,12 +1909,14 @@ impl App {
         self.last_tick += Duration::from_millis(elapsed_ms);
         let retention_changed = self.poll_quit_retention();
         let storage_changed = self.poll_storage();
+        let loading_changed = self.poll_loading();
         let term_changed = self.pump_shells() | self.poll_managed();
         self.advance_playback(now)
             || self.advance_session(elapsed_ms)
             || term_changed
             || retention_changed
             || storage_changed
+            || loading_changed
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
@@ -1879,6 +1951,9 @@ impl App {
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
         if self.storage_page.busy() {
+            return Some(Duration::from_millis(50));
+        }
+        if self.loading_busy() {
             return Some(Duration::from_millis(50));
         }
         if self.ws.has_live_reader() {
@@ -2315,6 +2390,7 @@ mod discovery;
 mod export;
 mod input_key;
 mod input_mouse;
+mod loading;
 mod panes;
 mod persist;
 mod playback;
@@ -2355,6 +2431,8 @@ mod layout_tests;
 mod lifecycle_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod loading_tests;
 #[cfg(test)]
 mod monitoring_tests;
 #[cfg(test)]

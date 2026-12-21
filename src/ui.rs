@@ -11,7 +11,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, DiscoverHits, Glyphs, Harness, HitRects, Scrollbar, SettingsPage, StorageButton,
+    App, DiscoverHits, Glyphs, Harness, HitRects, LoadingSession, Scrollbar, SettingsPage,
+    StorageButton,
 };
 use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
@@ -1418,6 +1419,13 @@ fn draw_wall_area(
     hits.wall_max_scroll = view.max_scroll(window_h);
     hits.wall = area;
 
+    if let Some(loading) = record.and_then(|record| record.loading()) {
+        if loading.should_show(std::time::Instant::now()) {
+            draw_session_loading(frame, area, loading, &palette, bg, hits);
+        }
+        return;
+    }
+
     let tile_h = view.size.tile_h();
     let now = record.map_or(0, |record| record.demo_clock());
     let sel = view.sel;
@@ -1594,6 +1602,126 @@ fn draw_wall_area(
 /// from this view's own flow. Asking the frame's shared hit rectangles instead would let
 /// another pane — which drew earlier and may show the same slot index — pull this wall's
 /// parked selection back into view.
+
+fn draw_session_loading(
+    frame: &mut Frame,
+    area: Rect,
+    loading: &LoadingSession,
+    palette: &Palette,
+    bg: Color,
+    hits: &mut HitRects,
+) {
+    let ink = palette.accent;
+    let muted = palette.muted;
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(error) = loading.error() {
+        lines.push(Line::from(Span::styled(
+            loading.label(),
+            Style::new().fg(ink).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        for part in error.lines() {
+            lines.push(Line::from(Span::styled(
+                part.to_owned(),
+                Style::new().fg(ink),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Check the recording file and adapter, then retry from Discover.",
+            Style::new().fg(muted),
+        )));
+    } else if loading.cancelled() {
+        lines.push(Line::from(Span::styled(
+            loading.label(),
+            Style::new().fg(ink).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Select the recording again to retry.",
+            Style::new().fg(muted),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            loading.label(),
+            Style::new().fg(ink).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        let bar_w = usize::from(area.width.saturating_sub(6)).clamp(8, 28);
+        let (mut bar, percent, bytes) = if let Some((processed, total)) = loading.progress() {
+            let ratio = processed as f64 / total as f64;
+            let cells = ratio * bar_w as f64;
+            let filled = cells.floor() as usize;
+            let frac = cells - filled as f64;
+            let mut bar = String::new();
+            bar.push_str(&"━".repeat(filled.min(bar_w)));
+            if filled < bar_w {
+                if frac >= 0.125 {
+                    bar.push('╸');
+                } else {
+                    bar.push('─');
+                }
+                let used = filled + 1;
+                if used < bar_w {
+                    bar.push_str(&"─".repeat(bar_w - used));
+                }
+            }
+            let mut pct = (processed.saturating_mul(100) / total) as usize;
+            if processed < total && pct >= 100 {
+                pct = 99;
+            }
+            (
+                bar,
+                Some(pct),
+                Some(format!(
+                    "{:.2} / {:.2} MB",
+                    processed as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                )),
+            )
+        } else {
+            let elapsed = loading.registered_at.elapsed().as_millis() / 70;
+            let segment = 4usize.min(bar_w);
+            let span = bar_w + segment;
+            let start = (elapsed as usize) % span;
+            let mut bar = String::new();
+            for i in 0..bar_w {
+                let active = i >= start.saturating_sub(segment) && i < start;
+                bar.push(if active { '━' } else { '─' });
+            }
+            (bar, None, None)
+        };
+        if let Some(pct) = percent {
+            bar.push_str(&format!("  {pct}%"));
+        }
+        lines.push(Line::from(Span::styled(bar, Style::new().fg(ink))));
+        if let Some(bytes) = bytes {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(bytes, Style::new().fg(muted))));
+        }
+    }
+    let x = area.x + 2.min(area.width.saturating_sub(1));
+    let width = area
+        .width
+        .saturating_sub(x.saturating_sub(area.x) + 1)
+        .max(1);
+    let text_width = usize::from(width).max(1);
+    let height: u16 = lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(text_width))
+        .sum::<usize>()
+        .try_into()
+        .unwrap_or(u16::MAX);
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect::new(x, y, width, height.min(area.height));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::new().fg(ink).bg(bg))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+    hits.loading = Some(rect);
+}
 fn prepare_wall(app: &mut App, view_id: crate::session_view::SessionViewId, area: Rect) {
     let (reflow, was_visible) = {
         let view = app.win.views.get(view_id);

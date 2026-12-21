@@ -2,9 +2,13 @@
 use super::{gev, Ingestor, Session, Value};
 use std::{
     collections::BTreeMap,
-    io,
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -13,6 +17,25 @@ pub(super) type Sidecars = Arc<BTreeMap<usize, Vec<u8>>>;
 const FALLBACK: Duration = Duration::from_millis(250);
 const NORMAL: usize = 2;
 const SPEEDS: [f64; 8] = [0.25, 0.5, 1., 2., 4., 8., 16., 32.];
+const READ_CHUNK: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadProgress {
+    Reading { bytes: u64, total: u64 },
+    Interpreting { bytes: u64, total: u64 },
+}
+
+#[derive(Debug)]
+pub(crate) enum LoadError {
+    Cancelled,
+    Io(io::Error),
+}
+
+impl From<io::Error> for LoadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackAction {
@@ -63,19 +86,95 @@ fn timestamp(row: &Value) -> Option<OffsetDateTime> {
 
 impl Playback {
     pub fn load(adapter: &str, path: &Path) -> io::Result<(Self, Session)> {
-        let reader = Ingestor::new(adapter, path)?;
-        let bytes = std::fs::read(&reader.path)?;
-        Ok(Self::prepare(adapter, reader, bytes))
+        let cancel = AtomicBool::new(false);
+        match Self::load_controlled(adapter, path, &cancel, &mut |_| {}) {
+            Ok(loaded) => Ok(loaded),
+            Err(LoadError::Cancelled) => unreachable!("synchronous load is never cancelled"),
+            Err(LoadError::Io(error)) => Err(error),
+        }
     }
 
-    fn prepare(adapter: &str, mut reader: Ingestor, bytes: Vec<u8>) -> (Self, Session) {
+    /// Background/controlled loading. The recording is captured at the byte
+    /// length observed when it is opened: later appends are outside this load,
+    /// while a truncation before that boundary fails with an actionable error.
+    pub(crate) fn load_controlled(
+        adapter: &str,
+        path: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LoadProgress),
+    ) -> Result<(Self, Session), LoadError> {
+        let reader = Ingestor::new(adapter, path)?;
+        let mut file = File::open(&reader.path)?;
+        let total = file.metadata()?.len();
+        progress(LoadProgress::Reading { bytes: 0, total });
+        let capacity = usize::try_from(total).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recording is too large to capture on this platform",
+            )
+        })?;
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut chunk = [0u8; READ_CHUNK];
+        while (bytes.len() as u64) < total {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LoadError::Cancelled);
+            }
+            let want = usize::try_from((total - bytes.len() as u64).min(READ_CHUNK as u64))
+                .expect("chunk fits usize");
+            match file.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    return Err(LoadError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "recording truncated during loading: captured {} bytes, read {}",
+                            total,
+                            bytes.len()
+                        ),
+                    )));
+                }
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    progress(LoadProgress::Reading {
+                        bytes: bytes.len() as u64,
+                        total,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(LoadError::Io(error)),
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LoadError::Cancelled);
+        }
+        Self::prepare_inner(adapter, reader, bytes, Some((cancel, total, progress)))
+    }
+
+    #[cfg(test)]
+    fn prepare(adapter: &str, reader: Ingestor, bytes: Vec<u8>) -> (Self, Session) {
+        Self::prepare_inner(adapter, reader, bytes, None)
+            .expect("uncontrolled playback preparation cannot be cancelled")
+    }
+
+    fn prepare_inner(
+        adapter: &str,
+        mut reader: Ingestor,
+        bytes: Vec<u8>,
+        mut control: Option<(&AtomicBool, u64, &mut dyn FnMut(LoadProgress))>,
+    ) -> Result<(Self, Session), LoadError> {
         let mut records = Vec::new();
         let mut sidecars = BTreeMap::new();
         let mut previous = None;
         let mut at = Duration::ZERO;
         let mut adjusted = false;
         let mut end = 0;
-        for line in bytes.split_inclusive(|b| *b == b'\n') {
+        for (line_index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+            if line_index % 128 == 0 {
+                if let Some((cancel, _, _)) = &control {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(LoadError::Cancelled);
+                    }
+                }
+            }
             let row = serde_json::from_slice(line).unwrap_or(Value::Null);
             let stamp = timestamp(&row);
             let observed = stamp.is_some_and(|time| previous.is_none_or(|prev| time >= prev));
@@ -102,7 +201,28 @@ impl Playback {
         }
         let sidecars = Arc::new(sidecars);
         reader.sidecars = Some(sidecars.clone());
-        reader.push(&bytes);
+        if let Some((cancel, total, progress)) = control.as_mut() {
+            let cancel = *cancel;
+            let total = *total;
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(LoadError::Cancelled);
+                }
+                let end = (offset + READ_CHUNK).min(bytes.len());
+                reader.push(&bytes[offset..end]);
+                offset = end;
+                (*progress)(LoadProgress::Interpreting {
+                    bytes: offset as u64,
+                    total,
+                });
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LoadError::Cancelled);
+            }
+        } else {
+            reader.push(&bytes);
+        }
         let cursor = records.len();
         let playback = Self {
             path: reader.path.clone(),
@@ -117,7 +237,18 @@ impl Playback {
             last: None,
             elapsed: at,
         };
-        (playback, reader.finish())
+        if let Some((cancel, _, _)) = &control {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LoadError::Cancelled);
+            }
+        }
+        let session = reader.finish();
+        if let Some((cancel, _, _)) = &control {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LoadError::Cancelled);
+            }
+        }
+        Ok((playback, session))
     }
 
     /// The recording file this playback was loaded from.

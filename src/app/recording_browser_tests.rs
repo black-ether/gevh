@@ -32,6 +32,15 @@ fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
     }
 }
 
+fn wait_loaded(app: &mut App, id: SessionId) -> SessionId {
+    until(app, |app| {
+        app.ws
+            .get(id)
+            .is_some_and(|record| record.snapshot().is_some())
+    });
+    id
+}
+
 fn append(path: &Path, text: &str) {
     std::fs::OpenOptions::new()
         .append(true)
@@ -751,6 +760,7 @@ fn retained_and_disk_entries_deduplicate_and_removal_is_preserved() {
     key(&mut app, KeyCode::Enter);
     assert!(app.discover_menu.is_none());
     let id = recording_id(&app, &path).expect("inspected recording registered");
+    wait_loaded(&mut app, id);
     assert_eq!(
         app.ws.session_entries().len(),
         1,
@@ -834,6 +844,7 @@ fn desktop_actions_inspect_and_follow_work_from_mouse_buttons() {
     let inspect = app.hits.discover.as_ref().unwrap().inspect.unwrap();
     mouse_click(&mut app, inspect.x + 1, inspect.y);
     let id = recording_id(&app, &path).expect("inspected snapshot registered");
+    wait_loaded(&mut app, id);
     let record = app.ws.get(id).unwrap();
     assert!(record.playback().is_some());
     assert!(record.live().is_none());
@@ -907,6 +918,7 @@ fn retained_history_keeps_inspection_and_following_access() {
     open_discover(&mut app);
     key(&mut app, KeyCode::Enter);
     let id = recording_id(&app, &path).unwrap();
+    wait_loaded(&mut app, id);
     assert!(app.ws.get(id).unwrap().live().is_none());
 
     // Retained history remains reachable through Discover even with the
