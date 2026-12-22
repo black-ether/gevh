@@ -2,12 +2,12 @@
 
 Agent: pi (DeepSeek-V4.1-Flash-1214)
 Started: 2026-12-22 12:52:19 +0800
-Completed: 2026-12-22 13:05:00 +0800
+Completed: 2026-12-22 13:05:20 +0800
 
 ## Report
 
 - Outcome: done
-- Implementation SHA: pending first commit (closing record updated with exact SHA)
+- Implementation SHA: `a5e54bcba39837aa40e3df041eca6a364752ddbf`
 - Root causes:
   - **Shutdown persistence ordering (primary):** confirming quit terminated every live shell before the event loop saved the layout diff. `terminate_terminal` removed shell tabs from strips, so the final save overwrote `layout.conf` with explicit empty/remaining panes and erased all shell tabs on the next launch.
   - **Incomplete shell tab configuration:** only pane-owned terminals were serialized, and only as an executable path. Explicitly shared shells were skipped, sharing relationships were not persisted, and custom arguments, optional tab names and configured launch directories had no persistent representation. Runtime `ShellId` values were correctly runtime-only, but persistent sharing grouping did not exist.
