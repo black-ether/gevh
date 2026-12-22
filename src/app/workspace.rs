@@ -73,6 +73,7 @@ impl SessionId {
 /// can explain itself instead of silently substituting another shell.
 pub(crate) struct MissingShell {
     pub(crate) path: PathBuf,
+    pub(crate) options: crate::pty::ShellOptions,
     pub(crate) error: String,
 }
 
@@ -252,17 +253,41 @@ impl Workspace {
     }
 
     /// Record a failed terminal start under its reserved identity.
+    #[cfg(test)]
     pub(crate) fn record_missing_shell(&mut self, id: ShellId, path: PathBuf, error: String) {
-        self.missing_shells.insert(id, MissingShell { path, error });
+        self.record_missing_shell_with_options(
+            id,
+            path,
+            crate::pty::ShellOptions::default(),
+            error,
+        );
+    }
+
+    /// Record a failed terminal start together with the configuration that
+    /// should survive resaving until the shell can be started again.
+    pub(crate) fn record_missing_shell_with_options(
+        &mut self,
+        id: ShellId,
+        path: PathBuf,
+        options: crate::pty::ShellOptions,
+        error: String,
+    ) {
+        self.missing_shells.insert(
+            id,
+            MissingShell {
+                path,
+                options,
+                error,
+            },
+        );
     }
 
     pub(crate) fn missing_shell(&self, id: ShellId) -> Option<&MissingShell> {
         self.missing_shells.get(&id)
     }
 
-    /// Mark a terminal as an explicit-attachment (shared) shell. Only tests
-    /// create one; placement still comes exclusively from pane tab strips.
-    #[cfg(test)]
+    /// Mark a terminal as an explicit-attachment (shared) shell. Placement
+    /// still comes exclusively from pane tab strips.
     pub(crate) fn mark_shared_shell(&mut self, id: ShellId) {
         self.shared.insert(id);
     }

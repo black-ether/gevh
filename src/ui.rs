@@ -42,7 +42,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             draw_settings(frame, app, &mut hits);
         }
         if let Some(prompt) = &app.custom_shell {
-            draw_custom_shell(frame, prompt, &palette, " Shell executable path ");
+            draw_custom_shell(frame, prompt, &palette, " Shell executable and arguments ");
         }
         if let Some(prompt) = &app.export_prompt {
             draw_export_prompt(frame, prompt, &palette);
@@ -480,7 +480,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     if let Some(prompt) = &app.custom_shell {
-        draw_custom_shell(frame, prompt, &palette, " Shell executable path ");
+        draw_custom_shell(frame, prompt, &palette, " Shell executable and arguments ");
         hits.file_links.clear();
     }
     if let Some(prompt) = &app.export_prompt {

@@ -162,6 +162,25 @@ fn shared_terminal(app: &mut App) -> ShellId {
     id
 }
 
+fn open_shell_tabs(app: &App, pane: PaneId) -> Vec<ShellId> {
+    app.win
+        .tab_strip(pane)
+        .into_iter()
+        .flat_map(|strip| strip.tabs().iter())
+        .filter_map(|tab| match tab.kind() {
+            TabKind::Shell(shell) => Some(shell),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pane_pending_shells(app: &App, pane: PaneId) -> Vec<ShellId> {
+    open_shell_tabs(app, pane)
+        .into_iter()
+        .filter(|shell| app.win.pending_shells.contains_key(shell))
+        .collect()
+}
+
 /// A shell that is not the launching shell, so a test can prove two types are kept apart.
 #[cfg(windows)]
 fn other_shell() -> std::path::PathBuf {
@@ -401,11 +420,17 @@ fn restored_terminal_tabs_reserve_unique_shell_ids_before_spawning() {
     assert_ne!(tabs[0], tabs[1]);
     assert!(app.ws.shells.is_empty(), "restoring must not spawn yet");
     assert_eq!(
-        app.win.pending_shells.get(&tabs[0]).cloned().flatten(),
+        app.win
+            .pending_shells
+            .get(&tabs[0])
+            .and_then(|pending| pending.executable.clone()),
         Some(default.clone())
     );
     assert_eq!(
-        app.win.pending_shells.get(&tabs[1]).cloned().flatten(),
+        app.win
+            .pending_shells
+            .get(&tabs[1])
+            .and_then(|pending| pending.executable.clone()),
         Some(other.clone())
     );
 
@@ -944,4 +969,198 @@ fn clicking_a_wall_node_updates_the_detail_pane_in_place() {
     let marker = format!("#{} ", app.events()[event].id);
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     assert!(terminal.backend().to_string().contains(&marker));
+}
+
+#[test]
+fn custom_executable_arguments_name_and_launch_directory_round_trip() {
+    use crate::pty::ShellOptions;
+
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let exe = other_shell();
+    let directory = crate::temp::TestDir::new("shell-launch-dir");
+    #[cfg(windows)]
+    let args = vec!["/d".to_owned(), "/q".to_owned()];
+    #[cfg(not(windows))]
+    let args = vec!["-i".to_owned()];
+    let options = ShellOptions {
+        args: args.clone(),
+        title: Some("Build shell".to_owned()),
+        working_directory: Some(directory.path().to_path_buf()),
+    };
+    app.try_open_shell_with_options(&exe, &options).unwrap();
+    let shell = app.focused_shell_id();
+    let persisted = app.terminal_options(shell);
+    assert_eq!(persisted.args, args);
+    assert_eq!(persisted.title.as_deref(), Some("Build shell"));
+    assert!(persisted.working_directory.is_some());
+    assert_eq!(app.terminal_title(shell).as_deref(), Some("Build shell"));
+    assert!(app.tab_is_open(pane, Kind::Shell(shell)));
+    // Mixed non-terminal and terminal tabs keep their order and active shell.
+    assert_eq!(app.kind_in(pane), Kind::Shell(shell));
+    let saved = app.layout_preferences();
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    let restored_tabs = pane_pending_shells(&reopened, pane);
+    assert_eq!(restored_tabs.len(), 1);
+    let pending = reopened.win.pending_shells.get(&restored_tabs[0]).unwrap();
+    assert_eq!(pending.executable.as_deref(), Some(exe.as_path()));
+    assert_eq!(pending.options, persisted);
+    assert_eq!(
+        reopened.terminal_title(restored_tabs[0]).as_deref(),
+        Some("Build shell")
+    );
+    assert_eq!(reopened.layout_preferences(), saved);
+
+    reopened.open_restored_terminals();
+    let live = reopened.pane_terminals(pane);
+    assert_eq!(live.len(), 1);
+    let tab = &reopened.ws.shells[&live[0]];
+    assert_eq!(tab.shell_path(), exe.as_path());
+    assert_eq!(tab.options().args, args);
+    assert_eq!(tab.options(), &persisted);
+    assert_eq!(
+        reopened.terminal_title(live[0]).as_deref(),
+        Some("Build shell")
+    );
+    assert_eq!(reopened.layout_preferences(), saved);
+}
+
+#[test]
+fn shared_shell_tabs_restore_as_one_fresh_shell_and_keep_shared_ownership() {
+    let mut app = App::new();
+    let a = app.win.layout.focus();
+    app.split_focused(Dir::Horizontal);
+    let b = app.win.layout.focus();
+    let _shared = shared_terminal(&mut app);
+    let saved = app.layout_preferences();
+    assert!(saved.contains("s=1"));
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    let a_shells = open_shell_tabs(&reopened, a);
+    let b_shells = open_shell_tabs(&reopened, b);
+    assert_eq!(a_shells.len(), 1);
+    assert_eq!(
+        b_shells.len(),
+        2,
+        "pane B keeps its owned shell and the shared tab"
+    );
+    assert!(
+        b_shells.contains(&a_shells[0]),
+        "saved shared tabs use one identity"
+    );
+    assert!(reopened.ws.is_shared(a_shells[0]));
+    assert!(
+        reopened.ws.shells.is_empty(),
+        "restore reserves without spawning"
+    );
+    assert_eq!(reopened.win.pending_shells.len(), 2);
+    assert_eq!(reopened.layout_preferences(), saved);
+
+    reopened.open_restored_terminals();
+    let restored_shared = a_shells[0];
+    assert!(reopened.ws.shells.contains_key(&restored_shared));
+    assert!(reopened.ws.is_shared(restored_shared));
+    assert_eq!(open_shell_tabs(&reopened, a), [restored_shared]);
+    assert!(open_shell_tabs(&reopened, b).contains(&restored_shared));
+
+    // Closing one attachment while the other pane still selects the shared
+    // shell keeps one running process; closing the last selected attachment
+    // releases it.
+    reopened.win.layout.set_focus(b);
+    reopened.set_kind_in(b, Kind::Shell(restored_shared));
+    reopened.win.layout.set_focus(a);
+    reopened.set_kind_in(a, Kind::Shell(restored_shared));
+    reopened.close_focused_tab();
+    assert!(!open_shell_tabs(&reopened, a).contains(&restored_shared));
+    assert!(reopened.ws.shells.contains_key(&restored_shared));
+    assert!(open_shell_tabs(&reopened, b).contains(&restored_shared));
+    reopened.win.layout.set_focus(b);
+    reopened.set_kind_in(b, Kind::Shell(restored_shared));
+    reopened.close_focused_tab();
+    assert!(!reopened.ws.shells.contains_key(&restored_shared));
+}
+
+#[test]
+fn closing_a_shell_before_saving_removes_only_that_tab() {
+    let default = crate::shell::executable();
+    let other = other_shell();
+    let line = format!(
+        "0|terminal||session,answer,system|detail,{},{}|2",
+        shell_token(&default),
+        shell_token(&other)
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line)).unwrap();
+    assert_eq!(app.win.pending_shells.len(), 2);
+    app.close_focused_tab();
+    assert_eq!(app.win.pending_shells.len(), 1);
+    let saved = app.layout_preferences();
+    assert!(saved.contains(&shell_token(&default)));
+    assert!(!saved.contains(&shell_token(&other)));
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    let pending = pane_pending_shells(&reopened, 0);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        reopened.win.pending_shells[&pending[0]]
+            .executable
+            .as_deref(),
+        Some(default.as_path())
+    );
+}
+
+#[test]
+fn failed_shell_launch_keeps_its_configuration_and_other_tabs() {
+    use crate::pty::ShellOptions;
+
+    let absent = if cfg!(windows) {
+        std::path::PathBuf::from("C:/gevh/definitely/not/here/missing.exe")
+    } else {
+        std::path::PathBuf::from("/gevh/definitely/not/here/missing")
+    };
+    let line = format!(
+        "0|terminal||session,answer,system|detail,{}|1|1:g=0&s=0&a=--flag&t=Custom",
+        shell_token(&absent)
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line)).unwrap();
+    app.open_restored_terminals();
+    let terminal = app.pane_terminals(0)[0];
+    let missing = app.missing_shell(terminal).expect("launch failed visibly");
+    assert_eq!(missing.path, absent);
+    assert_eq!(
+        missing.options,
+        ShellOptions {
+            args: vec!["--flag".into()],
+            title: Some("Custom".into()),
+            working_directory: None,
+        }
+    );
+    assert_eq!(
+        app.terminal_title(terminal).as_deref(),
+        Some("Custom unavailable")
+    );
+    let saved = app.layout_preferences();
+    assert!(saved.contains("a=--flag"));
+    assert!(saved.contains("t=Custom"));
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    let pending = pane_pending_shells(&reopened, 0);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        reopened.win.pending_shells[&pending[0]].options.args,
+        ["--flag"]
+    );
+    assert_eq!(
+        reopened.win.pending_shells[&pending[0]]
+            .options
+            .title
+            .as_deref(),
+        Some("Custom")
+    );
 }

@@ -324,3 +324,41 @@ fn closing_final_session_tab_keeps_pane_as_explicit_empty_state() {
     assert!(app.confirm_quit);
     assert!(!app.quit);
 }
+
+#[test]
+fn custom_shell_prompt_accepts_explicit_arguments() {
+    let mut app = App::new();
+    let owner = app.win.layout.focus();
+    app.tab_menu = Some((owner, Rect::new(2, 2, 8, 1)));
+    app.open_shell_menu();
+    let custom_index = app.shell_menu.as_ref().unwrap().choices.len();
+    for _ in 0..custom_index {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10);
+    }
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle_key(enter, 10);
+
+    #[cfg(windows)]
+    let (shell, args, prompt) = {
+        let shell = std::path::PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        let prompt = format!(r#""{}" /d /q"#, shell.display());
+        (shell, vec!["/d".to_owned(), "/q".to_owned()], prompt)
+    };
+    #[cfg(not(windows))]
+    let (shell, args, prompt) = (
+        std::path::PathBuf::from("/bin/sh"),
+        vec!["-i".to_owned()],
+        r#""/bin/sh" -i"#.to_owned(),
+    );
+    app.handle_paste(&prompt);
+    app.handle_key(enter, 10);
+    assert!(app.custom_shell.is_none());
+    let shell_id = app.focused_shell_id();
+    assert_eq!(app.win.layout.focus(), owner);
+    assert_eq!(app.ws.shells[&shell_id].shell_path(), shell.as_path());
+    assert_eq!(app.ws.shells[&shell_id].options().args, args);
+    assert!(app.ws.shells[&shell_id]
+        .options()
+        .working_directory
+        .is_some());
+}

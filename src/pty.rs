@@ -168,6 +168,17 @@ pub(crate) fn pane_environment(cmd: &mut CommandBuilder) -> io::Result<Option<Pa
     pane_environment_with_home(cmd, home.as_deref())
 }
 
+/// Non-environment launch options for a terminal tab. These are persistent
+/// configuration, not process state: executable identity stays separate and
+/// `working_directory` is the configured launch directory, not the shell's
+/// changing current directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShellOptions {
+    pub(crate) args: Vec<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) working_directory: Option<PathBuf>,
+}
+
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
     pub(crate) seen: std::collections::HashSet<PathBuf>,
@@ -186,12 +197,16 @@ pub struct PtyTab {
     /// The executable this tab was started with, so a saved tab can be reopened with the same
     /// shell rather than whatever happens to be the default next launch.
     shell: PathBuf,
+    /// Persistent launch options (arguments, optional tab name, configured
+    /// launch directory) kept separate from the live process and emulator.
+    options: ShellOptions,
     /// Set when the child exits, so the tab can say so instead of looking frozen.
     pub exit: Option<String>,
 }
 
 impl PtyTab {
     /// Tab title: the shell's basename, e.g. `sh`, `bash`, `zsh`.
+    #[cfg(test)]
     pub fn title(&self) -> &str {
         &self.title
     }
@@ -207,10 +222,21 @@ impl PtyTab {
         &self.shell
     }
 
-    pub(crate) fn spawn_configured(
+    pub(crate) fn options(&self) -> &ShellOptions {
+        &self.options
+    }
+
+    /// The name the tab strip should show: a configured name overrides the
+    /// executable label without changing the shell's actual identity.
+    pub(crate) fn tab_title(&self) -> &str {
+        self.options.title.as_deref().unwrap_or(&self.title)
+    }
+
+    pub(crate) fn spawn_configured_with_options(
         cols: u16,
         rows: u16,
         shell: &std::path::Path,
+        launch: &ShellOptions,
         directory: Option<PathBuf>,
         capture: CaptureOptions,
     ) -> std::io::Result<Self> {
@@ -218,6 +244,7 @@ impl PtyTab {
             cols,
             rows,
             shell,
+            launch,
             directory,
             RecorderOptions {
                 capture,
@@ -230,13 +257,21 @@ impl PtyTab {
         cols: u16,
         rows: u16,
         shell: &std::path::Path,
+        launch: &ShellOptions,
         directory: Option<PathBuf>,
         options: RecorderOptions,
     ) -> std::io::Result<Self> {
         let mut command = CommandBuilder::new(shell);
         let root = pane_environment(&mut command)?;
-        let mut tab =
-            Self::spawn_command_recording(cols, rows, shell, command, directory, options)?;
+        let mut tab = Self::spawn_command_recording(
+            cols,
+            rows,
+            shell,
+            command,
+            Some(launch),
+            directory,
+            options,
+        )?;
         tab.recording_root = root;
         Ok(tab)
     }
@@ -252,6 +287,7 @@ impl PtyTab {
             rows,
             shell,
             cmd,
+            None,
             recording::terminal_recordings_dir(),
             RecorderOptions::default(),
         )
@@ -266,7 +302,7 @@ impl PtyTab {
         directory: Option<PathBuf>,
         options: RecorderOptions,
     ) -> std::io::Result<Self> {
-        Self::spawn_command_recording(cols, rows, shell, cmd, directory, options)
+        Self::spawn_command_recording(cols, rows, shell, cmd, None, directory, options)
     }
 
     fn spawn_command_recording(
@@ -274,6 +310,7 @@ impl PtyTab {
         rows: u16,
         shell: &std::path::Path,
         mut cmd: CommandBuilder,
+        launch: Option<&ShellOptions>,
         recording_directory: Option<PathBuf>,
         recorder_options: RecorderOptions,
     ) -> std::io::Result<Self> {
@@ -289,8 +326,13 @@ impl PtyTab {
         let title = crate::shell::label(shell).into_owned();
         let shell_path = shell.to_path_buf();
 
-        // Login mode loads Bash profiles and Git for Windows' shell initialization.
-        if title.eq_ignore_ascii_case("bash") {
+        let default_launch = ShellOptions::default();
+        let launch = launch.unwrap_or(&default_launch);
+        // Custom arguments replace the default login flags; login mode remains
+        // the default for Bash when no explicit arguments were configured.
+        if !launch.args.is_empty() {
+            cmd.args(&launch.args);
+        } else if title.eq_ignore_ascii_case("bash") {
             cmd.args(["--login", "-i"]);
         }
         // Inherit everything, including TERM/COLORTERM, so the shell behaves as it would in the
@@ -300,7 +342,9 @@ impl PtyTab {
             "TERM",
             std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
         );
-        if let Ok(cwd) = std::env::current_dir() {
+        if let Some(directory) = launch.working_directory.as_ref() {
+            cmd.cwd(directory);
+        } else if let Ok(cwd) = std::env::current_dir() {
             cmd.cwd(cwd);
         }
         // A bash-style prompt string leaks into `sh`, which prints `\w $` literally. Clearing
@@ -324,6 +368,14 @@ impl PtyTab {
         };
         let terminal_recorder =
             TerminalRecorder::start(recording_directory, start_info, recorder_options);
+
+        let persisted_options = ShellOptions {
+            args: launch.args.clone(),
+            title: launch.title.clone(),
+            // Record the actual configured launch directory, not the shell's
+            // later working directory after user commands.
+            working_directory: cmd.get_cwd().map(PathBuf::from),
+        };
 
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         // The slave must be dropped on this side, or EOF never arrives when the child exits.
@@ -387,6 +439,7 @@ impl PtyTab {
             recording_feedback_reported: false,
             size: (size.cols, size.rows),
             shell: shell_path,
+            options: persisted_options,
             exit: None,
         })
     }

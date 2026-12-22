@@ -175,6 +175,41 @@ pub struct CustomShell {
     pub error: Option<String>,
 }
 
+/// Split a custom shell prompt into an executable and optional arguments.
+/// Double quotes group whitespace without consuming backslashes, so Windows
+/// paths such as `C:\\Program Files\\...` keep their separators.
+fn parse_shell_command(text: &str) -> std::io::Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for character in text.trim().chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if quoted {
+        return Err(std::io::Error::other("Close the quoted path or argument."));
+    }
+    if started {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
 /// Path prompt and feedback state for exporting one session as Markdown.
 pub struct ExportPrompt {
     pub session: SessionId,
@@ -416,7 +451,7 @@ pub(crate) enum StorageButton {
 
 pub use catalog::Harness;
 pub use codex_watch::codex_sessions_dir;
-pub(crate) use window::WindowState;
+pub(crate) use window::{PendingShell, WindowState};
 
 pub struct App {
     /// Sessions, the one current session and workspace terminal resources.
@@ -2071,22 +2106,22 @@ impl App {
     }
 
     fn submit_custom_shell(&mut self, text: &str) -> std::io::Result<()> {
-        let text = text.trim();
-        let text = text
-            .strip_prefix('"')
-            .and_then(|text| text.strip_suffix('"'))
-            .unwrap_or(text);
-        if text.is_empty() {
+        let tokens = parse_shell_command(text)?;
+        let Some((executable, args)) = tokens.split_first() else {
             return Err(std::io::Error::other("Enter an executable path."));
-        }
-        let path = std::path::absolute(text)?;
+        };
+        let path = std::path::absolute(executable)?;
         if !path.metadata()?.is_file() {
             return Err(std::io::Error::other("Choose an executable file."));
         }
         if let Some((id, _)) = self.tab_menu {
             self.win.layout.set_focus(id);
         }
-        self.try_open_shell(&path)?;
+        let options = crate::pty::ShellOptions {
+            args: args.to_vec(),
+            ..Default::default()
+        };
+        self.try_open_shell_with_options(&path, &options)?;
         self.tab_menu = None;
         self.shell_menu = None;
         self.detached_menu = None;

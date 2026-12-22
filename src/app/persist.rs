@@ -2,10 +2,11 @@
 //!
 //! Loading validates the whole layout file before mutating window state and
 //! never starts terminal processes: saved terminal slots reserve fresh
-//! `ShellId`s and executables in `pending_shells` for `open_restored_terminals`
-//! to spawn after acceptance. Pane lines carry the whole ordered tab strip in
-//! the existing `layout.conf` vocabulary; displaced terminal resources stay in
-//! `Workspace` as detached entries rather than being dropped.
+//! `ShellId`s and launch configurations in `pending_shells` for
+//! `open_restored_terminals` to spawn after acceptance. Pane lines carry the
+//! whole ordered tab strip in the existing `layout.conf` vocabulary, with
+//! optional per-tab shell configuration in field 7; displaced terminal
+//! resources stay in `Workspace` as detached entries rather than being dropped.
 
 use super::*;
 
@@ -68,6 +69,114 @@ impl TabSlot {
     }
 }
 
+/// Persistent per-terminal-tab configuration carried in field 7 of a pane line.
+///
+/// `group` names a sharing relationship inside one saved layout, never a runtime
+/// `ShellId`. Tabs with the same group restore as one fresh shell; tabs with
+/// different groups (or legacy terminal tabs with no group) remain independent.
+/// `options` contains only non-secret launch configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShellTabConfig {
+    group: Option<u32>,
+    shared: bool,
+    options: crate::pty::ShellOptions,
+}
+
+fn escape_config(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '%' => out.push_str("%25"),
+            '|' => out.push_str("%7C"),
+            ',' => out.push_str("%2C"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            '&' => out.push_str("%26"),
+            ':' => out.push_str("%3A"),
+            c if c.is_control() => {
+                for byte in c.to_string().bytes() {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_config(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('%') {
+        out.push_str(rest.get(..index)?);
+        let code = u8::from_str_radix(rest.get(index + 1..index + 3)?, 16).ok()?;
+        out.push(char::from(code));
+        rest = rest.get(index + 3..)?;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn serialize_shell_configs(configs: &[Option<ShellTabConfig>]) -> String {
+    let mut records = Vec::new();
+    for (index, config) in configs.iter().enumerate() {
+        let Some(config) = config else { continue };
+        let mut fields = Vec::new();
+        if let Some(group) = config.group {
+            fields.push(format!("g={group}"));
+        }
+        fields.push(format!("s={}", if config.shared { 1 } else { 0 }));
+        for arg in &config.options.args {
+            fields.push(format!("a={}", escape_config(arg)));
+        }
+        if let Some(title) = &config.options.title {
+            fields.push(format!("t={}", escape_config(title)));
+        }
+        if let Some(directory) = &config.options.working_directory {
+            fields.push(format!("c={}", escape_config(&directory.to_string_lossy())));
+        }
+        records.push(format!("{index}:{}", fields.join("&")));
+    }
+    records.join(";")
+}
+
+fn parse_shell_configs(field: &str, slots: &[TabSlot]) -> Option<Vec<Option<ShellTabConfig>>> {
+    let mut configs = vec![None; slots.len()];
+    for record in field.split(';').filter(|record| !record.is_empty()) {
+        let (index, body) = record.split_once(':')?;
+        let index: usize = index.parse().ok()?;
+        if index >= slots.len() || !matches!(slots[index], TabSlot::Terminal(_)) {
+            return None;
+        }
+        if configs[index].is_some() {
+            return None;
+        }
+        let mut config = ShellTabConfig::default();
+        for pair in body.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=')?;
+            match key {
+                "g" => config.group = Some(value.parse().ok()?),
+                "s" => {
+                    config.shared = match value {
+                        "0" => false,
+                        "1" => true,
+                        _ => return None,
+                    }
+                }
+                "a" => config.options.args.push(unescape_config(value)?),
+                "t" => config.options.title = Some(unescape_config(value)?),
+                "c" => {
+                    config.options.working_directory =
+                        Some(std::path::PathBuf::from(unescape_config(value)?))
+                }
+                _ => {}
+            }
+        }
+        configs[index] = Some(config);
+    }
+    Some(configs)
+}
+
 const TERMINAL_TOKEN: &str = "terminal";
 
 /// Separates a terminal token from the shell it runs.
@@ -103,6 +212,7 @@ fn unescape_shell(text: &str) -> Option<String> {
 struct ParsedPane {
     slots: Vec<TabSlot>,
     active: usize,
+    shell_configs: Vec<Option<ShellTabConfig>>,
 }
 
 /// Reads one pane line, preferring the full tab strip and falling back to the original fields.
@@ -135,7 +245,10 @@ fn parse_pane_tabs(fields: &[&str]) -> Option<ParsedPane> {
         return None;
     }
     if let (Some(strip), Some(index)) = (fields.get(4), fields.get(5)) {
-        if let Some(tabs) = parse_tab_strip(strip, index, fields[1], &extra, &hidden) {
+        if let Some(mut tabs) = parse_tab_strip(strip, index, fields[1], &extra, &hidden) {
+            if let Some(config) = fields.get(6) {
+                tabs.shell_configs = parse_shell_configs(config, &tabs.slots)?;
+            }
             return Some(tabs);
         }
     }
@@ -163,7 +276,12 @@ fn parse_pane_tabs(fields: &[&str]) -> Option<ParsedPane> {
     let active = slots
         .iter()
         .position(|slot| matches!(slot, TabSlot::Named(kind) if *kind == active))?;
-    Some(ParsedPane { slots, active })
+    let shell_configs = vec![None; slots.len()];
+    Some(ParsedPane {
+        slots,
+        active,
+        shell_configs,
+    })
 }
 
 /// Reads the tab strip field and its active position, rejecting any disagreement with fields 2-4.
@@ -202,7 +320,12 @@ fn parse_tab_strip(
         .collect::<Vec<_>>();
         closed.sort_by_key(|kind| kind.config_name());
         declared.sort_by_key(|kind| kind.config_name());
-        return (closed == declared).then_some(ParsedPane { slots, active: 0 });
+        let shell_configs = vec![None; slots.len()];
+        return (closed == declared).then_some(ParsedPane {
+            slots,
+            active: 0,
+            shell_configs,
+        });
     }
     match (&slots[index], pane::Kind::from_config(active_name)) {
         (TabSlot::Terminal(_), None) if active_name == TERMINAL_TOKEN => {}
@@ -234,9 +357,11 @@ fn parse_tab_strip(
     if closed != declared {
         return None;
     }
+    let shell_configs = vec![None; slots.len()];
     Some(ParsedPane {
         slots,
         active: index,
+        shell_configs,
     })
 }
 
@@ -255,14 +380,20 @@ impl App {
     /// survive a relaunch. Fields 2-4 keep the original meaning (active tab, extra Session tabs,
     /// closed default tabs) so older files still read exactly as they did; fields 5-6 add the strip
     /// and the active position, which the older three cannot express once a pane owns terminals.
+    /// Field 7 adds per-terminal persistent configuration (sharing group, arguments, optional tab
+    /// name, configured launch directory), never runtime process identities.
     pub(super) fn current_layout_preferences(&self) -> String {
         use std::fmt::Write;
 
         let mut output = self.win.layout.preferences();
         output.push('\n');
+        let mut shell_groups: std::collections::HashMap<ShellId, u32> =
+            std::collections::HashMap::new();
+        let mut next_group = 0u32;
         for pane in self.win.layout.panes(ratatui::layout::Rect::default()) {
             let id = pane.id;
-            let (slots, index) = self.serialized_strip(id);
+            let (slots, index, configs) =
+                self.serialized_strip(id, &mut shell_groups, &mut next_group);
             let extra = slots
                 .iter()
                 .filter_map(|slot| match slot {
@@ -289,19 +420,36 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(",");
             let active = slots[index].active_name();
-            writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}").unwrap();
+            let config = serialize_shell_configs(&configs);
+            if config.is_empty() {
+                writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}").unwrap();
+            } else {
+                writeln!(
+                    output,
+                    "{id}|{active}|{extra}|{hidden}|{tabs}|{index}|{config}"
+                )
+                .unwrap();
+            }
         }
         output
     }
 
     /// Every persisted tab of a pane in strip order, with the position of the
-    /// pane's active tab in that written list.
+    /// pane's active tab and the persistent configuration for each terminal slot.
     ///
-    /// Only pane-owned terminal tabs are serialized: an explicitly shared shell
-    /// is a runtime attachment and never persisted. A pane in a degenerate state
-    /// without a written tab still names a fallback so the line stays readable.
-    fn serialized_strip(&self, id: crate::bsp::PaneId) -> (Vec<TabSlot>, usize) {
+    /// Both pane-owned and explicitly shared terminal tabs are persisted. Shared
+    /// tabs with the same runtime shell receive one layout-local group id, so
+    /// restoration creates one fresh shell and places it in every saved pane
+    /// tab. A pane in a degenerate state without a written tab still names an
+    /// explicit empty pane.
+    fn serialized_strip(
+        &self,
+        id: crate::bsp::PaneId,
+        shell_groups: &mut std::collections::HashMap<ShellId, u32>,
+        next_group: &mut u32,
+    ) -> (Vec<TabSlot>, usize, Vec<Option<ShellTabConfig>>) {
         let mut slots = Vec::new();
+        let mut configs = Vec::new();
         let active = self
             .win
             .tab_strip(id)
@@ -310,25 +458,38 @@ impl App {
         let mut active_index = None;
         if let Some(strip) = self.win.tab_strip(id) {
             for tab in strip.tabs() {
-                let slot = match tab.kind() {
+                let (slot, config) = match tab.kind() {
                     TabKind::Session(_) if tab.session_slot() == 0 => {
-                        Some(TabSlot::Named(pane::Kind::Wall))
+                        (Some(TabSlot::Named(pane::Kind::Wall)), None)
                     }
-                    TabKind::Session(_) => {
-                        Some(TabSlot::Named(pane::Kind::SessionTab(tab.session_slot())))
-                    }
-                    TabKind::Detail => Some(TabSlot::Named(pane::Kind::Detail)),
-                    TabKind::Answer => Some(TabSlot::Named(pane::Kind::Answer)),
-                    TabKind::System => Some(TabSlot::Named(pane::Kind::System)),
+                    TabKind::Session(_) => (
+                        Some(TabSlot::Named(pane::Kind::SessionTab(tab.session_slot()))),
+                        None,
+                    ),
+                    TabKind::Detail => (Some(TabSlot::Named(pane::Kind::Detail)), None),
+                    TabKind::Answer => (Some(TabSlot::Named(pane::Kind::Answer)), None),
+                    TabKind::System => (Some(TabSlot::Named(pane::Kind::System)), None),
                     TabKind::Shell(shell) => {
-                        let owned = !self.ws.is_shared(shell)
-                            && (self.ws.shells.contains_key(&shell)
-                                || self.ws.missing_shells.contains_key(&shell));
-                        let pending = self.win.pending_shells.contains_key(&shell);
-                        if owned || pending {
-                            Some(TabSlot::Terminal(self.terminal_shell(shell)))
+                        let known = self.ws.shells.contains_key(&shell)
+                            || self.ws.missing_shells.contains_key(&shell)
+                            || self.win.pending_shells.contains_key(&shell);
+                        if known {
+                            let group = *shell_groups.entry(shell).or_insert_with(|| {
+                                let group = *next_group;
+                                *next_group += 1;
+                                group
+                            });
+                            let config = ShellTabConfig {
+                                group: Some(group),
+                                shared: self.ws.is_shared(shell),
+                                options: self.terminal_options(shell),
+                            };
+                            (
+                                Some(TabSlot::Terminal(self.terminal_shell(shell))),
+                                Some(config),
+                            )
                         } else {
-                            None
+                            (None, None)
                         }
                     }
                 };
@@ -337,16 +498,18 @@ impl App {
                         active_index = Some(slots.len());
                     }
                     slots.push(slot);
+                    configs.push(config);
                 }
             }
         }
         if slots.is_empty() {
             // An empty pane has its own explicit persisted state, never a fake tab.
             slots.push(TabSlot::Empty);
+            configs.push(None);
             active_index = Some(0);
         }
         let index = active_index.unwrap_or(0).min(slots.len() - 1);
-        (slots, index)
+        (slots, index, configs)
     }
 
     /// Restores a saved layout. `None` means the whole file was rejected and nothing changed.
@@ -378,8 +541,9 @@ impl App {
             std::collections::HashMap::new();
         for line in tabs.lines() {
             let fields: Vec<&str> = line.split('|').collect();
-            // Four fields is the original format; six adds the tab strip and its active position.
-            if !matches!(fields.len(), 4 | 6) {
+            // Four fields is the original format; six adds the tab strip and its
+            // active position; seven adds per-terminal persistent configuration.
+            if !matches!(fields.len(), 4 | 6 | 7) {
                 return None;
             }
             let id: crate::bsp::PaneId = fields[0].parse().ok()?;
@@ -394,23 +558,36 @@ impl App {
         if parsed.len() != panes.len() {
             return None;
         }
+        // Shared shells that already exist survive layout replacement. When a
+        // saved shared group matches one of them exactly, reuse that live shell
+        // instead of spawning a duplicate; otherwise restore it as one fresh
+        // shared shell below.
+        let existing_shared: Vec<ShellId> = self.ws.shared_shells().collect();
+        let mut reusable_shared = existing_shared.clone();
         self.replace_layout(layout);
         self.layout_presets = presets;
         // Build every strip only after the whole file validated. Session tabs allocate
         // fresh views bound to the session they inspect; terminal slots reserve fresh
         // ShellIds and a pending executable without starting any process.
         let session = self.ws.default_id();
+        let mut restored_groups: std::collections::HashMap<u32, ShellId> =
+            std::collections::HashMap::new();
         let mut pane_ids: Vec<crate::bsp::PaneId> = panes.iter().map(|pane| pane.id).collect();
         pane_ids.sort_unstable();
         for id in pane_ids {
             let parsed_pane = parsed.remove(&id)?;
+            let ParsedPane {
+                slots,
+                active: active_index,
+                shell_configs,
+            } = parsed_pane;
             let mut strip = TabStrip::new();
-            if parsed_pane.slots == [TabSlot::Empty] {
+            if slots == [TabSlot::Empty] {
                 self.win.tabs.insert(id, strip);
                 continue;
             }
-            let mut tab_ids = Vec::with_capacity(parsed_pane.slots.len());
-            for slot in parsed_pane.slots {
+            let mut tab_ids = Vec::with_capacity(slots.len());
+            for (slot_index, slot) in slots.into_iter().enumerate() {
                 let tab = match slot {
                     TabSlot::Empty => continue,
                     TabSlot::Named(kind) => match kind {
@@ -439,8 +616,48 @@ impl App {
                         pane::Kind::Shell(_) | pane::Kind::Empty => continue,
                     },
                     TabSlot::Terminal(path) => {
-                        let shell = self.reserve_shell_id();
-                        self.win.pending_shells.insert(shell, path);
+                        let config = shell_configs
+                            .get(slot_index)
+                            .and_then(Clone::clone)
+                            .unwrap_or_default();
+                        let shell = if let Some(group) = config.group {
+                            if let Some(&shell) = restored_groups.get(&group) {
+                                shell
+                            } else if config.shared {
+                                let target = path.clone().unwrap_or_else(crate::shell::executable);
+                                let reusable = reusable_shared.iter().position(|&shell| {
+                                    self.terminal_shell(shell) == Some(target.clone())
+                                        && self.terminal_options(shell) == config.options
+                                });
+                                let shell = if let Some(position) = reusable {
+                                    reusable_shared.remove(position)
+                                } else {
+                                    let shell = self.reserve_shell_id();
+                                    self.ws.mark_shared_shell(shell);
+                                    self.win
+                                        .pending_shells
+                                        .insert(shell, PendingShell::new(path, config.options));
+                                    shell
+                                };
+                                restored_groups.insert(group, shell);
+                                shell
+                            } else {
+                                let shell = self.reserve_shell_id();
+                                self.win
+                                    .pending_shells
+                                    .insert(shell, PendingShell::new(path, config.options));
+                                restored_groups.insert(group, shell);
+                                shell
+                            }
+                        } else {
+                            // Legacy terminal slots have no group: every slot is
+                            // its own independent pane-owned shell.
+                            let shell = self.reserve_shell_id();
+                            self.win
+                                .pending_shells
+                                .insert(shell, PendingShell::new(path, config.options));
+                            shell
+                        };
                         let tab_id = self.win.allocate_tab_id();
                         Tab::new(tab_id, TabKind::Shell(shell))
                     }
@@ -448,16 +665,17 @@ impl App {
                 tab_ids.push(tab.id());
                 strip.push(tab);
             }
-            let Some(active) = tab_ids.get(parsed_pane.active).copied() else {
+            let Some(active) = tab_ids.get(active_index).copied() else {
                 continue;
             };
             strip.activate(active);
             self.win.tabs.insert(id, strip);
         }
-        // An explicitly attached shell is a runtime attachment displayed in every
-        // pane; add an explicit tab for it wherever the new strips do not already
-        // name it.
-        let shared: Vec<ShellId> = self.ws.shared_shells().collect();
+        // Shared shells that survived this layout replacement stay displayed in
+        // every pane; add an explicit tab for them wherever the new strips do
+        // not already name it. Shared groups restored from the saved layout
+        // already placed their own exact tabs above.
+        let shared = existing_shared;
         if !shared.is_empty() {
             let mut panes: Vec<crate::bsp::PaneId> = self.win.tabs.keys().copied().collect();
             panes.sort_unstable();
@@ -687,5 +905,36 @@ impl App {
             }
         }
         self.apply_terminal_recording_settings();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_config_field_round_trips_delimiters_and_arguments() {
+        let config = ShellTabConfig {
+            group: Some(7),
+            shared: true,
+            options: crate::pty::ShellOptions {
+                args: vec![
+                    "--flag=a;b&c".into(),
+                    r"C:\path with, comma|pipe%percent".into(),
+                    "utf8-雪".into(),
+                ],
+                title: Some("Build | stage ; 1".into()),
+                working_directory: Some(std::path::PathBuf::from(r"C:\work\a;b=c")),
+            },
+        };
+        let slots = vec![TabSlot::Terminal(Some(std::path::PathBuf::from(
+            r"C:\shell.exe",
+        )))];
+        let field = serialize_shell_configs(&[Some(config.clone())]);
+        let parsed = parse_shell_configs(&field, &slots).expect("config field parses");
+        assert_eq!(parsed, vec![Some(config)]);
+        assert!(!field.contains('|'), "field delimiter escaped: {field}");
+        assert!(!field.contains(';'), "record delimiter escaped: {field}");
+        assert!(unescape_config(&escape_config("100% ;=,&:|")).as_deref() == Some("100% ;=,&:|"));
     }
 }

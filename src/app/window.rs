@@ -13,9 +13,9 @@
 //!   projection; those belong to `Workspace`'s `SessionRecord`.
 //! - Terminal processes live in `Workspace` (`ws.shells`, `ws.missing_shells`).
 //!   A terminal tab names its [`ShellId`] directly and explicit strip
-//!   references are the only placement; `pending_shells` only remembers the
-//!   executable each reserved terminal identity must start once restoration is
-//!   accepted.
+//!   references are the only placement; `pending_shells` remembers the
+//!   persistent shell launch configuration each reserved terminal identity must
+//!   start once restoration is accepted.
 //! - Shared preferences (appearance, shortcuts, layout presets, glyph/animation
 //!   toggles) and transient frame/input state (hit rectangles, drags, menus,
 //!   prompts, playback gestures, frame deadlines) stay on `App`.
@@ -26,6 +26,25 @@
 use std::collections::HashMap;
 
 use super::*;
+
+/// Persistent configuration for a restored terminal that has not started yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingShell {
+    pub(crate) executable: Option<std::path::PathBuf>,
+    pub(crate) options: crate::pty::ShellOptions,
+}
+
+impl PendingShell {
+    pub(crate) fn new(
+        executable: Option<std::path::PathBuf>,
+        options: crate::pty::ShellOptions,
+    ) -> Self {
+        Self {
+            executable,
+            options,
+        }
+    }
+}
 
 /// Everything one window shows and how it is arranged.
 pub(crate) struct WindowState {
@@ -50,10 +69,11 @@ pub(crate) struct WindowState {
     /// Per-tab Answer inspection state.
     pub(crate) answers: HashMap<TabId, TextViewport>,
     /// Terminal identities reserved by a restored layout that have not been
-    /// spawned yet, with the executable each must run (`None` = configured
-    /// default). These are restoration slots, not detached terminal resources;
-    /// placement lives in the strips, not here.
-    pub(super) pending_shells: HashMap<ShellId, Option<std::path::PathBuf>>,
+    /// spawned yet, with the persistent launch configuration each must use
+    /// (`executable: None` = configured default). These are restoration slots,
+    /// not detached terminal resources; placement lives in the strips, not
+    /// here.
+    pub(super) pending_shells: HashMap<ShellId, PendingShell>,
     /// The wall is a rolling window: this many block rows are shown at most.
     pub(crate) window_rows: u16,
     /// Detail playback renders ASCII-only transport glyphs.

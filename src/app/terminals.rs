@@ -6,8 +6,8 @@
 //! takes its placing pane as an argument and receives exactly one tab there.
 //! Detaching removes only the tab, attaching reuses the original identity and
 //! process, and terminating drops both and every strip reference. Restored
-//! layouts reserve identities and executables in `pending_shells` until
-//! `open_restored_terminals` starts them.
+//! layouts reserve identities and launch configurations in `pending_shells`
+//! until `open_restored_terminals` starts them.
 
 use super::workspace::MissingShell;
 use super::*;
@@ -259,7 +259,7 @@ impl App {
                 let exited = tab.exited();
                 entries.push((
                     id,
-                    tab.title().to_owned(),
+                    tab.tab_title().to_owned(),
                     if exited { "exited" } else { "running" },
                 ));
             }
@@ -325,6 +325,14 @@ impl App {
         &self,
         shell: &std::path::Path,
     ) -> std::io::Result<crate::pty::PtyTab> {
+        self.spawn_shell_with_options(shell, &crate::pty::ShellOptions::default())
+    }
+
+    pub(super) fn spawn_shell_with_options(
+        &self,
+        shell: &std::path::Path,
+        options: &crate::pty::ShellOptions,
+    ) -> std::io::Result<crate::pty::PtyTab> {
         let (cols, rows) = self
             .hits
             .panel
@@ -336,10 +344,11 @@ impl App {
             .recording_directory_override
             .clone()
             .or_else(crate::pty::recording::terminal_recordings_dir);
-        crate::pty::PtyTab::spawn_configured(
+        crate::pty::PtyTab::spawn_configured_with_options(
             cols,
             rows,
             shell,
+            options,
             directory,
             self.terminal_recording_capture(),
         )
@@ -405,7 +414,15 @@ impl App {
     }
 
     pub(super) fn try_open_shell(&mut self, shell: &std::path::Path) -> std::io::Result<()> {
-        let tab = self.spawn_shell(shell)?;
+        self.try_open_shell_with_options(shell, &crate::pty::ShellOptions::default())
+    }
+
+    pub(super) fn try_open_shell_with_options(
+        &mut self,
+        shell: &std::path::Path,
+        options: &crate::pty::ShellOptions,
+    ) -> std::io::Result<()> {
+        let tab = self.spawn_shell_with_options(shell, options)?;
         let shell_id = self.insert_shell(tab, self.win.layout.focus());
         self.set_kind(pane::Kind::Shell(shell_id));
         Ok(())
@@ -448,26 +465,56 @@ impl App {
                     .map(|shell| shell.path.clone())
             })
             .or_else(|| {
-                self.win
-                    .pending_shells
-                    .get(&id)
-                    .map(|path| path.clone().unwrap_or_else(crate::shell::executable))
+                self.win.pending_shells.get(&id).map(|pending| {
+                    pending
+                        .executable
+                        .clone()
+                        .unwrap_or_else(crate::shell::executable)
+                })
             })
+    }
+
+    /// The persistent launch options for a terminal tab, live, failed or
+    /// waiting to spawn. The executable is persisted separately.
+    pub(super) fn terminal_options(&self, id: ShellId) -> crate::pty::ShellOptions {
+        if let Some(tab) = self.ws.shells.get(&id) {
+            return tab.options().clone();
+        }
+        if let Some(missing) = self.ws.missing_shells.get(&id) {
+            return missing.options.clone();
+        }
+        self.win
+            .pending_shells
+            .get(&id)
+            .map(|pending| pending.options.clone())
+            .unwrap_or_default()
     }
 
     /// The label a terminal tab shows in the strip.
     pub(crate) fn terminal_title(&self, id: ShellId) -> Option<String> {
         match self.ws.shells.get(&id) {
-            Some(tab) => Some(tab.title().to_owned()),
+            Some(tab) => Some(tab.tab_title().to_owned()),
             None => self
                 .ws
                 .missing_shells
                 .get(&id)
-                .map(|shell| format!("{} unavailable", crate::shell::label(&shell.path)))
+                .map(|shell| {
+                    let name = shell
+                        .options
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| crate::shell::label(&shell.path).into_owned());
+                    format!("{name} unavailable")
+                })
                 .or_else(|| {
-                    self.win.pending_shells.get(&id).map(|path| {
-                        crate::shell::label(&path.clone().unwrap_or_else(crate::shell::executable))
-                            .into_owned()
+                    self.win.pending_shells.get(&id).map(|pending| {
+                        pending.options.title.clone().unwrap_or_else(|| {
+                            let path = pending
+                                .executable
+                                .clone()
+                                .unwrap_or_else(crate::shell::executable);
+                            crate::shell::label(&path).into_owned()
+                        })
                     })
                 }),
         }
@@ -516,6 +563,7 @@ impl App {
         let mut panes: Vec<crate::bsp::PaneId> = self.win.tabs.keys().copied().collect();
         panes.sort_unstable();
         let mut tasks = Vec::new();
+        let mut scheduled = std::collections::HashSet::new();
         for pane in panes {
             if !self.win.layout.contains(pane) {
                 continue;
@@ -525,21 +573,28 @@ impl App {
             };
             for tab in strip.tabs() {
                 if let TabKind::Shell(shell) = tab.kind() {
-                    if let Some(path) = pending.get(&shell) {
-                        tasks.push((shell, path.clone()));
+                    if let Some(config) = pending.get(&shell) {
+                        if scheduled.insert(shell) {
+                            tasks.push((shell, config.clone()));
+                        }
                     }
                 }
             }
         }
-        for (shell_id, path) in tasks {
-            let path = path.unwrap_or_else(crate::shell::executable);
-            match self.spawn_shell(&path) {
+        for (shell_id, config) in tasks {
+            let path = config.executable.unwrap_or_else(crate::shell::executable);
+            match self.spawn_shell_with_options(&path, &config.options) {
                 Ok(tab) => self.ws.insert_shell_process(shell_id, tab),
                 // Report the failure in the tab itself: opening some other shell would make
-                // the saved layout a lie.
+                // the saved layout a lie. The intended configuration stays on the
+                // missing entry so a resave can preserve it.
                 Err(error) => {
-                    self.ws
-                        .record_missing_shell(shell_id, path, error.to_string());
+                    self.ws.record_missing_shell_with_options(
+                        shell_id,
+                        path,
+                        config.options,
+                        error.to_string(),
+                    );
                 }
             }
         }

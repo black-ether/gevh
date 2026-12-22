@@ -719,6 +719,35 @@ fn wheel_bursts_preserve_coordinates_order_and_frame_boundaries() {
 }
 
 #[test]
+fn shutdown_cleanup_does_not_overwrite_the_saved_shell_layout() {
+    let mut app = App::new();
+    app.split_focused(gevh::Dir::Horizontal);
+    let before = app.layout_preferences();
+    assert!(before.contains("terminal"), "pre-quit layout: {before}");
+    app.confirm_quit = true;
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        20,
+    );
+    assert!(app.quit);
+    assert!(
+        !app.layout_preferences().contains("terminal"),
+        "shutdown cleanup removes runtime shell tabs"
+    );
+    let saved = layout_to_persist(&app, Some(&before), app.quit);
+    assert_eq!(saved, before);
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    assert!(
+        reopened.layout_preferences().contains("terminal"),
+        "the persisted layout still has the shell tab"
+    );
+}
+
+#[test]
 fn watch_codex_flag_overrides_saved_preference_without_rewriting_it() {
     let root = gevh::temp::TestDir::new("watch-flag");
     let mut app = gevh::App::new();
@@ -767,6 +796,19 @@ fn save_preferences_reported(
             }
             false
         }
+    }
+}
+
+/// Layout text to save after an input event. Once the event has accepted
+/// application quit, shell cleanup may already have removed runtime tabs, so
+/// the pre-event snapshot is the configuration the user actually had.
+fn layout_to_persist(app: &App, before_event: Option<&str>, quitting: bool) -> String {
+    if quitting {
+        before_event
+            .map(str::to_owned)
+            .unwrap_or_else(|| app.layout_preferences())
+    } else {
+        app.layout_preferences()
     }
 }
 
@@ -866,6 +908,9 @@ where
                 Some(ev) => ev,
                 None => event::read()?,
             };
+            // A quit key terminates shells as part of shutdown. Keep the layout
+            // from before that cleanup so the final save cannot erase the tabs.
+            let layout_before_event = layout_preferences.map(|_| app.layout_preferences());
             // Save divider changes on mouse release, and skip events that only move the pointer.
             let check_layout = match &ev {
                 Event::Key(key) => key.kind == KeyEventKind::Press,
@@ -932,7 +977,7 @@ where
             if let (true, Some(path), Some(saved)) =
                 (check_layout, layout_preferences, &mut saved_layout)
             {
-                let current = app.layout_preferences();
+                let current = layout_to_persist(app, layout_before_event.as_deref(), app.quit);
                 if current != *saved
                     && save_preferences_reported(path, &current, &mut last_save_error)
                 {
