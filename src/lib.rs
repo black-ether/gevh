@@ -14,6 +14,7 @@ mod git_metadata;
 pub mod host_input;
 mod layout;
 mod metrics;
+mod notepad_settings;
 mod pty;
 mod selection;
 mod session_view;

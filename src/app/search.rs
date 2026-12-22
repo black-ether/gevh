@@ -178,7 +178,7 @@ fn lower_chars(text: &str) -> Vec<(char, usize, usize)> {
     out
 }
 
-fn case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+pub(crate) fn case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
     if needle.is_empty() || haystack.is_empty() {
         return Vec::new();
     }
@@ -204,6 +204,18 @@ fn case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)>
         }
     }
     matches
+}
+
+/// Step through an ordered match list with wrap-around.
+pub(crate) fn step_match_index(current: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    }
 }
 
 fn snippet_for_match(text: &str, start: usize, end: usize) -> (String, (usize, usize)) {
@@ -552,6 +564,7 @@ impl App {
 
     pub(crate) fn open_session_search(&mut self) -> bool {
         self.invalidate_stale_session_search();
+        self.blur_notepad_search_focus();
         let Some(session) = self.search_target_session() else {
             self.feedback = Some("Search unavailable · no session selected".into());
             return false;
@@ -691,11 +704,7 @@ impl App {
                 return false;
             }
             let len = search.results.len();
-            search.selected = if forward {
-                (search.selected + 1) % len
-            } else {
-                (search.selected + len - 1) % len
-            };
+            search.selected = step_match_index(search.selected, len, forward);
             search.results[search.selected].clone()
         };
         self.navigate_to_search_result(result);

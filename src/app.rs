@@ -17,11 +17,15 @@ use ratatui::layout::Rect;
 use crate::data::{self, Event, Question, QuestionSource, Status};
 use crate::detail_settings::{DetailSettings, SectionKind, SectionState};
 use crate::layout::{Flow, Size};
+use crate::notepad_settings::NotepadSettings;
 use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Repository;
 use crate::session_view::{SessionView, SessionViewId, Views, WallMode};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
-pub(crate) use notepad::{cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard};
+#[allow(unused_imports)]
+pub(crate) use notepad::{
+    cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard,
+};
 pub(crate) use notes::{NoteId, NoteMenu, NoteRename, NoteTabConfig};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
@@ -238,6 +242,13 @@ pub struct DetailSettingsMenu {
     pub scroll: usize,
 }
 
+/// Open Notepad settings popup, anchored to one Notepad pane's gear control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotepadSettingsMenu {
+    pub(crate) pane: crate::bsp::PaneId,
+    pub(crate) selected: usize,
+}
+
 /// Open Notepad terminal destination picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NotepadPasteMenu {
@@ -264,6 +275,11 @@ pub struct HitRects {
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
     /// Editable Notepad/Empty-fallback text areas in the last frame.
     pub(crate) notepad_areas: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) notepad_scrollbars: Vec<Scrollbar>,
+    pub(crate) notepad_settings_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) notepad_settings_rows: Vec<(Rect, crate::notepad_settings::NotepadSettingAction)>,
+    pub(crate) notepad_settings_popup: Option<Rect>,
+    pub(crate) notepad_search_bars: Vec<SearchBarHits>,
     pub(crate) notepad_paste_selectors: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) notepad_paste_buttons: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) notepad_paste_menu: Option<(Rect, usize)>,
@@ -510,6 +526,11 @@ pub struct App {
     pub(crate) detail_settings: DetailSettings,
     /// Open Detail settings popup, when any.
     pub detail_settings_menu: Option<DetailSettingsMenu>,
+    /// Persistent Notepad presentation settings shared across notes.
+    pub(crate) notepad_settings: NotepadSettings,
+    /// Open Notepad settings popup, when any.
+    pub(crate) notepad_settings_menu: Option<NotepadSettingsMenu>,
+    notepad_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
 
     // ---- transient input, gesture, menu and frame coordination ----
     timeline_drag: Option<TimelineDrag>,
@@ -978,6 +999,7 @@ impl App {
             context_drag: None,
             detail_scroll_drag: None,
             notepad_drag: None,
+            notepad_scroll_drag: None,
             child_drag: None,
             shell_scroll_drag: None,
             hits: HitRects::default(),
@@ -998,6 +1020,8 @@ impl App {
             settings_open: false,
             detail_settings: DetailSettings::default(),
             detail_settings_menu: None,
+            notepad_settings: NotepadSettings::default(),
+            notepad_settings_menu: None,
             tab_menu: None,
             tab_menu_tab: None,
             shell_menu: None,
@@ -2315,6 +2339,9 @@ impl App {
 
     pub fn handle_paste(&mut self, text: &str) {
         self.clear_text_selection();
+        if self.notepad_search_focused() && self.handle_notepad_search_paste(text) {
+            return;
+        }
         if let Some(search) = self.session_search.as_mut().filter(|search| search.focused) {
             search.input.paste(text);
             search.submitted = None;
@@ -2550,6 +2577,8 @@ mod monitoring_tests;
 mod nav_tests;
 #[cfg(test)]
 mod notepad_paste_tests;
+#[cfg(test)]
+mod notepad_usability_tests;
 #[cfg(test)]
 mod notepad_tests;
 #[cfg(test)]

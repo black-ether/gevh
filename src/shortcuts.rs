@@ -241,6 +241,8 @@ impl Shortcuts {
             (Local, "Move up / Scroll up", Char('k'), N),
             (Shared, "Top / Start of prompt", Home, N),
             (Shared, "End / End of prompt", End, N),
+            (Shared, "Start of document", Home, C),
+            (Shared, "End of document", End, C),
             (Shared, "Previous event / Cursor left", Left, N),
             (Shared, "Next event / Cursor right", Right, N),
             (Local, "Pan Context left", Left, KeyModifiers::SHIFT),

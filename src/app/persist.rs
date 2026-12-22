@@ -933,6 +933,7 @@ impl App {
             self.record_terminal_input, self.record_terminal_output,
         );
         self.detail_settings.append_preferences(&mut output);
+        self.notepad_settings.append_preferences(&mut output);
         output
     }
 
@@ -942,6 +943,9 @@ impl App {
         let colors = &mut self.session_colors;
         for (key, value) in saved.lines().filter_map(|line| line.split_once('=')) {
             if self.detail_settings.restore_line(key, value) {
+                continue;
+            }
+            if self.notepad_settings.restore_line(key, value) {
                 continue;
             }
             let (choice, palette) = match key.trim() {

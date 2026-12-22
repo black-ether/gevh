@@ -347,6 +347,7 @@ impl App {
             self.shell_scroll_drag = None;
             self.detail_scroll_drag = None;
             self.notepad_drag = None;
+            self.notepad_scroll_drag = None;
             self.feedback = None;
         }
         if self
@@ -359,6 +360,9 @@ impl App {
             return;
         }
         if self.session_search.is_some() && self.handle_session_search_mouse(m) {
+            return;
+        }
+        if self.handle_notepad_search_mouse(m) {
             return;
         }
         if let Some(menu) = self.export_menu {
@@ -521,6 +525,33 @@ impl App {
                     }
                 }
                 _ => {}
+            }
+            return;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            let point = (m.column, m.row).into();
+            if let Some(&(pane, _)) = self.hits.notepad_settings_buttons.iter().find(|(pane, rect)| {
+                rect.contains(point)
+                    && matches!(self.kind_in(*pane), pane::Kind::Notepad | pane::Kind::Empty)
+            }) {
+                self.toggle_notepad_settings(pane);
+                return;
+            }
+        }
+        if self.notepad_settings_menu.is_some() {
+            let point = (m.column, m.row).into();
+            let popup = self.hits.notepad_settings_popup;
+            if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                if let Some(&(_, action)) = self
+                    .hits
+                    .notepad_settings_rows
+                    .iter()
+                    .find(|(rect, _)| rect.contains(point))
+                {
+                    self.activate_notepad_setting(action);
+                } else if popup.is_some_and(|rect| !rect.contains(point)) {
+                    self.notepad_settings_menu = None;
+                }
             }
             return;
         }
@@ -1254,6 +1285,26 @@ impl App {
                     }
                     return;
                 }
+                if let Some(bar) = self.hits.notepad_scrollbars.iter().copied().find(|bar| {
+                    bar.track.contains(point)
+                        && matches!(
+                            self.kind_in(bar.pane),
+                            pane::Kind::Notepad | pane::Kind::Empty
+                        )
+                }) {
+                    self.win.layout.set_focus(bar.pane);
+                    self.notepad_drag = None;
+                    let grab_offset = if bar.thumb.contains(point) {
+                        m.row.saturating_sub(bar.thumb.y)
+                    } else {
+                        let offset = bar.thumb.height / 2;
+                        let scroll = bar.scroll_at(m.row, offset);
+                        self.set_notepad_scroll(bar.pane, usize::from(scroll));
+                        offset
+                    };
+                    self.notepad_scroll_drag = Some((bar.pane, grab_offset));
+                    return;
+                }
                 if let Some(&(pane, area)) = self.hits.notepad_areas.iter().find(|(pane, area)| {
                     area.contains((m.column, m.row).into())
                         && matches!(
@@ -1382,6 +1433,22 @@ impl App {
                     }
                     return;
                 }
+                if let Some((pane, grab_offset)) = self.notepad_scroll_drag {
+                    if let Some(bar) = self.hits.notepad_scrollbars.iter().copied().find(|bar| {
+                        bar.pane == pane
+                            && matches!(
+                                self.kind_in(pane),
+                                pane::Kind::Notepad | pane::Kind::Empty
+                            )
+                    }) {
+                        let scroll = bar.scroll_at(
+                            m.row,
+                            grab_offset.min(bar.thumb.height.saturating_sub(1)),
+                        );
+                        self.set_notepad_scroll(pane, usize::from(scroll));
+                    }
+                    return;
+                }
 
                 // Resize relative to where the drag started, so the grabbed line does not jump to
                 // the pointer. Ratio is clamped by the layout, which also keeps both panes usable.
@@ -1440,6 +1507,7 @@ impl App {
                 }
                 self.drag = None;
                 self.detail_scroll_drag = None;
+                self.notepad_scroll_drag = None;
                 self.shell_scroll_drag = None;
             }
             _ => {}

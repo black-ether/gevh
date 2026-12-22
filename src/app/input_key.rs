@@ -183,6 +183,10 @@ impl App {
             return;
         }
 
+        if self.notepad_settings_menu.is_some() && self.handle_notepad_settings_key(key) {
+            return;
+        }
+
         if self.export_menu.is_some() && self.handle_export_menu_key(key) {
             return;
         }
@@ -193,7 +197,8 @@ impl App {
 
         use crate::shortcuts::Scope;
 
-        if self.session_search.is_some()
+        if !notepad_focus
+            && self.session_search.is_some()
             && self
                 .shortcuts
                 .resolve(key, Scope::Global)

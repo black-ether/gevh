@@ -12,8 +12,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    cursor_row, cursor_visual_col, wrap_text, App, DiscoverHits, Glyphs, Harness, HitRects,
-    LoadingSession, Scrollbar, SettingsPage, StorageButton,
+    cursor_row, cursor_visual_col, App, DiscoverHits, Glyphs, Harness, HitRects, LoadingSession,
+    PromptInput, Scrollbar, SettingsPage, StorageButton,
 };
 use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
@@ -144,6 +144,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if app.detail_settings_menu.is_some() {
         draw_detail_settings_popup(frame, app, &palette, &mut hits);
+    }
+    if app.notepad_settings_menu.is_some() {
+        draw_notepad_settings_popup(frame, app, &palette, &mut hits);
     }
     if app.settings_open {
         draw_settings(frame, app, &mut hits);
@@ -3001,16 +3004,15 @@ fn draw_notepad(
     let paste_target = app.notepad_selected_paste_target();
     let paste_target_unavailable = app.notepad_paste_target_unavailable();
     let paste_menu_open = app.notepad_paste_menu.is_some_and(|menu| menu.pane == pane);
+    let notepad_settings_open = app
+        .notepad_settings_menu
+        .as_ref()
+        .is_some_and(|menu| menu.pane == pane);
+    let show_line_numbers = app.notepad_settings.line_numbers;
     let Some(doc) = app.active_notepad_for_draw(pane) else {
         return;
     };
     let header_height = u16::from(body.height >= 2);
-    let editor = Rect::new(
-        body.x,
-        body.y + header_height,
-        body.width,
-        body.height.saturating_sub(header_height),
-    );
     if header_height > 0 {
         let (label, dirty) = match kind {
             crate::app::pane::Kind::Notepad => {
@@ -3113,6 +3115,39 @@ fn draw_notepad(
                 hits.notepad_paste_buttons.push((pane, paste));
             }
         }
+        let settings_label = "\u{f1de}";
+        let settings_width = UnicodeWidthStr::width(settings_label) as u16;
+        const HEADER_BUTTON_GAP: u16 = 2;
+        if settings_width > 0
+            && controls_left
+                >= body
+                    .x
+                    .saturating_add(HEADER_BUTTON_GAP + settings_width)
+        {
+            let settings_button = Rect::new(
+                controls_left.saturating_sub(HEADER_BUTTON_GAP + settings_width),
+                body.y,
+                settings_width,
+                1,
+            );
+            let style = if notepad_settings_open {
+                Style::new()
+                    .fg(palette.accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(palette.muted).bg(bg)
+            };
+            f.buffer_mut().set_stringn(
+                settings_button.x,
+                settings_button.y,
+                settings_label,
+                usize::from(settings_width),
+                style,
+            );
+            hits.notepad_settings_buttons.push((pane, settings_button));
+            controls_left = settings_button.x;
+        }
         let title_limit = if controls_left < body.right() {
             controls_left.saturating_sub(body.x).saturating_sub(1)
         } else {
@@ -3126,43 +3161,107 @@ fn draw_notepad(
                 .set_stringn(body.x, body.y, &label, usize::from(title_limit), style);
         }
     }
+    let after_header = Rect::new(
+        body.x,
+        body.y + header_height,
+        body.width,
+        body.height.saturating_sub(header_height),
+    );
+    if after_header.width == 0 || after_header.height == 0 {
+        return;
+    }
+    let search_open = doc.search_open();
+    let bar_height = u16::from(search_open && after_header.height >= 2);
+    let editor = Rect::new(
+        after_header.x,
+        after_header.y,
+        after_header.width,
+        after_header.height.saturating_sub(bar_height),
+    );
+    let search_bar_rect = (bar_height > 0).then(|| {
+        Rect::new(
+            after_header.x,
+            after_header.bottom() - 1,
+            after_header.width,
+            1,
+        )
+    });
     if editor.width == 0 || editor.height == 0 {
         return;
     }
-    let width = usize::from(editor.width);
-    let height = usize::from(editor.height);
-    let lines = wrap_text(doc.text(), width);
-    doc.clamp_scroll(&lines, height);
+    doc.ensure_search_matches();
+    let digits = doc.logical_line_count().max(1).to_string().len();
+    let editor_width = usize::from(editor.width);
+    let raw_gutter = if show_line_numbers { digits + 2 } else { 0 };
+    let gutter_width = raw_gutter.min(editor_width.saturating_sub(1));
+    let remaining = editor_width.saturating_sub(gutter_width);
+    let scrollbar_width = usize::from(remaining > 1);
+    let content_width = remaining.saturating_sub(scrollbar_width).max(1);
+    let content_height = usize::from(editor.height);
+    let content = Rect::new(
+        editor.x + gutter_width as u16,
+        editor.y,
+        content_width as u16,
+        editor.height,
+    );
+    doc.ensure_layout_for_draw(content_width);
+    doc.clamp_scroll_for_width(content_width, content_height);
+    doc.apply_pending_search_reveal(content_width, content_height);
     let scroll = doc.scroll();
     let cursor = doc.cursor();
     let selection = doc.selected_range();
-    let cursor_line = cursor_row(&lines, cursor);
-    let cursor_column = cursor_visual_col(doc.text(), &lines, cursor);
     let text = doc.text();
-    hits.notepad_areas.push((pane, editor));
+    let lines = doc.layout_lines();
+    let numbers = doc.layout_logical_line_numbers();
+    let search = doc.search();
+    let cursor_line = cursor_row(lines, cursor);
+    let cursor_column = cursor_visual_col(text, lines, cursor);
+    hits.notepad_areas.push((pane, content));
     let base_style = Style::new().fg(Color::Rgb(220, 223, 234)).bg(bg);
+    let gutter_style = Style::new().fg(palette.muted).bg(bg);
     let selection_style = Style::new().fg(bg).bg(palette.accent);
     let cursor_style = Style::new()
         .fg(bg)
         .bg(palette.accent)
         .add_modifier(Modifier::BOLD);
-    for row in 0..height {
+    let (search_current_style, search_secondary_style) = search_highlight_styles(&palette);
+    let search_active = search.open && search.submitted && !search.matches.is_empty();
+    let search_selected = if search.matches.is_empty() {
+        0
+    } else {
+        search.selected.min(search.matches.len() - 1)
+    };
+    for row in 0..content_height {
         let line_index = scroll + row;
         if line_index >= lines.len() {
             break;
         }
         let y = editor.y + row as u16;
+        if gutter_width > 0 {
+            let number = numbers.get(line_index).copied().flatten();
+            let label = match number {
+                Some(number) => format!(" {:>digits$} ", number),
+                None => " ".repeat(gutter_width),
+            };
+            f.buffer_mut().set_stringn(
+                editor.x,
+                y,
+                &label,
+                gutter_width,
+                gutter_style,
+            );
+        }
         let line = lines[line_index];
         let slice = &text[line.start..line.end];
-        let mut x = editor.x;
+        let mut x = content.x;
         let mut column = 0usize;
-        if line_index == cursor_line && line.start == line.end && x < editor.right() {
+        if line_index == cursor_line && line.start == line.end && x < content.right() {
             let cell = &mut f.buffer_mut()[(x, y)];
             cell.set_symbol(" ");
             cell.set_style(cursor_style);
         }
         for (offset, grapheme) in UnicodeSegmentation::grapheme_indices(slice, true) {
-            if x >= editor.right() {
+            if x >= content.right() {
                 break;
             }
             let absolute = line.start + offset;
@@ -3171,20 +3270,47 @@ fn draw_notepad(
             } else {
                 UnicodeWidthStr::width(grapheme)
             };
-            let selected =
+            let is_selected =
                 selection.is_some_and(|(start, end)| absolute >= start && absolute < end);
             let is_cursor = absolute == cursor;
+            let mut search_current = false;
+            let mut search_secondary = false;
+            if search_active {
+                let grapheme_end = absolute + grapheme.len();
+                let match_start = search
+                    .matches
+                    .partition_point(|&(_, end)| end <= absolute);
+                for (match_index, &(start, end)) in
+                    search.matches.iter().enumerate().skip(match_start)
+                {
+                    if start >= grapheme_end {
+                        break;
+                    }
+                    if end <= absolute {
+                        continue;
+                    }
+                    if match_index == search_selected {
+                        search_current = true;
+                        break;
+                    }
+                    search_secondary = true;
+                }
+            }
             let style = if is_cursor {
                 cursor_style
-            } else if selected {
+            } else if search_current {
+                search_current_style
+            } else if is_selected {
                 selection_style
+            } else if search_secondary {
+                search_secondary_style
             } else {
                 base_style
             };
             if grapheme == "\t" {
                 for offset in 0..glyph_width.max(1) {
                     let xx = x.saturating_add(offset as u16);
-                    if xx >= editor.right() {
+                    if xx >= content.right() {
                         break;
                     }
                     let cell = &mut f.buffer_mut()[(xx, y)];
@@ -3196,20 +3322,56 @@ fn draw_notepad(
             } else if glyph_width == 0 {
                 continue;
             } else {
-                let max_width = usize::from(editor.right().saturating_sub(x));
+                let max_width = usize::from(content.right().saturating_sub(x));
                 f.buffer_mut().set_stringn(x, y, grapheme, max_width, style);
                 x = x.saturating_add(glyph_width as u16);
                 column += glyph_width;
             }
         }
         if line_index == cursor_line {
-            let cursor_x = editor
-                .x
-                .saturating_add((cursor_column as u16).min(editor.width.saturating_sub(1)));
-            if cursor_x >= editor.x && cursor_x < editor.right() {
+            let cursor_x = content.x.saturating_add(
+                (cursor_column as u16).min(content.width.saturating_sub(1)),
+            );
+            if cursor_x >= content.x && cursor_x < content.right() {
                 let cell = &mut f.buffer_mut()[(cursor_x, y)];
                 cell.set_style(cursor_style);
             }
+        }
+    }
+    let max_scroll = lines.len().saturating_sub(content_height);
+    if max_scroll > 0 && scrollbar_width == 1 && editor.height > 0 {
+        let track = Rect::new(editor.right() - 1, editor.y, 1, editor.height);
+        let max_scroll_u16 = max_scroll.min(usize::from(u16::MAX)) as u16;
+        let scroll_u16 = scroll.min(max_scroll).min(usize::from(u16::MAX)) as u16;
+        let thumb = draw_scrollbar(f, track, max_scroll_u16, scroll_u16, palette, bg);
+        hits.notepad_scrollbars.push(Scrollbar {
+            pane,
+            track,
+            thumb,
+            max_scroll: max_scroll_u16,
+        });
+    }
+    if let Some(bar_rect) = search_bar_rect {
+        let match_count = if search.submitted {
+            search.matches.len()
+        } else {
+            0
+        };
+        if let Some(bar) = draw_search_bar(
+            f,
+            bar_rect,
+            &palette,
+            SearchBarModel {
+                pane,
+                query: &search.input,
+                focused: search.focused,
+                stale: false,
+                submitted: search.submitted,
+                match_count,
+                selected: search.selected,
+            },
+        ) {
+            hits.notepad_search_bars.push(bar);
         }
     }
 }
@@ -3629,6 +3791,96 @@ fn draw_detail_settings_popup(
     }
 }
 
+fn draw_notepad_settings_popup(
+    frame: &mut Frame,
+    app: &App,
+    palette: &Palette,
+    hits: &mut HitRects,
+) {
+    use crate::notepad_settings::NotepadSettingAction;
+    let Some(menu) = app.notepad_settings_menu.as_ref() else {
+        return;
+    };
+    let screen = frame.area();
+    if screen.width < 18 || screen.height < 5 {
+        return;
+    }
+    let width = screen.width.saturating_sub(2).min(34);
+    let height = 5u16.min(screen.height);
+    let anchor = hits
+        .notepad_settings_buttons
+        .iter()
+        .find(|(pane, _)| *pane == menu.pane)
+        .map(|(_, rect)| *rect);
+    let x = anchor
+        .map(|button| button.x.saturating_sub(width.saturating_sub(4)))
+        .unwrap_or_else(|| screen.x + (screen.width - width) / 2)
+        .max(screen.x)
+        .min(screen.right().saturating_sub(width));
+    let y = anchor
+        .map(|button| button.y + 1)
+        .unwrap_or(screen.y + 1)
+        .min(screen.bottom().saturating_sub(height))
+        .max(screen.y);
+    let popup = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Block::bordered()
+            .title(" Notepad settings ")
+            .style(Style::new().fg(Color::White).bg(palette.surface)),
+        popup,
+    );
+    hits.notepad_settings_popup = Some(popup);
+    let inner = Rect::new(
+        popup.x + 1,
+        popup.y + 1,
+        popup.width.saturating_sub(2),
+        popup.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let col_width = usize::from(inner.width);
+    let selected = menu
+        .selected
+        .min(NotepadSettingAction::ALL.len().saturating_sub(1));
+    let mut lines = Vec::new();
+    for (index, action) in NotepadSettingAction::ALL.into_iter().enumerate() {
+        let value = app.notepad_settings.action_value(action);
+        let label = action.label();
+        let prefix = format!("   {label}");
+        let pad = col_width.saturating_sub(
+            UnicodeWidthStr::width(prefix.as_str()) + UnicodeWidthStr::width(value.as_str()),
+        );
+        let line = Line::from(trunc(
+            &format!("{prefix}{}{value}", " ".repeat(pad.max(1))),
+            col_width,
+        ));
+        let line = if index == selected {
+            styled_selected_line(line, palette)
+        } else {
+            line
+        };
+        lines.push(line);
+        if index == selected {
+            hits.notepad_settings_rows.push((
+                Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+                action,
+            ));
+        }
+    }
+    if lines.len() < usize::from(inner.height) {
+        lines.push(Line::styled(
+            trunc(
+                " Enter/Space toggle · Esc close",
+                col_width,
+            ),
+            Style::new().fg(palette.muted),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn styled_selected_line(line: Line<'static>, palette: &Palette) -> Line<'static> {
     line.style(Style::new().fg(palette.background).bg(palette.accent))
 }
@@ -3653,6 +3905,16 @@ fn draw_detail_tab(
     draw_inline_search_bar(f, app, pane, bar, &palette, hits);
 }
 
+struct SearchBarModel<'a> {
+    pane: crate::bsp::PaneId,
+    query: &'a PromptInput,
+    focused: bool,
+    stale: bool,
+    submitted: bool,
+    match_count: usize,
+    selected: usize,
+}
+
 fn draw_inline_search_bar(
     f: &mut Frame,
     app: &App,
@@ -3664,8 +3926,32 @@ fn draw_inline_search_bar(
     let Some(search) = app.session_search.as_ref() else {
         return;
     };
+    if let Some(bar) = draw_search_bar(
+        f,
+        rect,
+        palette,
+        SearchBarModel {
+            pane,
+            query: &search.input,
+            focused: search.focused,
+            stale: search.stale,
+            submitted: search.submitted.is_some(),
+            match_count: search.results.len(),
+            selected: search.selected,
+        },
+    ) {
+        hits.search_bar = Some(bar);
+    }
+}
+
+fn draw_search_bar(
+    f: &mut Frame,
+    rect: Rect,
+    palette: &Palette,
+    model: SearchBarModel<'_>,
+) -> Option<crate::app::SearchBarHits> {
     if rect.width == 0 || rect.height == 0 {
-        return;
+        return None;
     }
     let base = Style::new().fg(Color::White).bg(palette.surface);
     f.render_widget(
@@ -3687,17 +3973,17 @@ fn draw_inline_search_bar(
     let next = take(3);
     let prev = take(3);
     let controls_right = right;
-    let query_text: String = search.input.text.iter().collect();
-    let status = if search.stale {
+    let query_text: String = model.query.text.iter().collect();
+    let status = if model.stale {
         "Stale · Enter to re-search".to_owned()
-    } else if search.submitted.is_some() {
-        if search.results.is_empty() {
+    } else if model.submitted {
+        if model.match_count == 0 {
             "0 matches".to_owned()
         } else {
             format!(
                 "{}/{}",
-                search.selected.min(search.results.len() - 1) + 1,
-                search.results.len()
+                model.selected.min(model.match_count - 1) + 1,
+                model.match_count
             )
         }
     } else if query_text.trim().is_empty() {
@@ -3719,7 +4005,7 @@ fn draw_inline_search_bar(
         query_rect.width.saturating_sub(2),
         1,
     );
-    let focused = search.focused;
+    let focused = model.focused;
     let query_style = if focused {
         Style::new().fg(Color::White).bg(palette.surface)
     } else {
@@ -3728,10 +4014,10 @@ fn draw_inline_search_bar(
             .bg(palette.surface)
     };
     if !query_text.is_empty() || focused {
-        let caret = search.input.cursor.min(search.input.text.len());
+        let caret = model.query.cursor.min(model.query.text.len());
         let field_width = usize::from(field.width);
         let mut offset = 0usize;
-        let before = search.input.text[..caret]
+        let before = model.query.text[..caret]
             .iter()
             .rev()
             .take_while(|c| {
@@ -3743,7 +4029,7 @@ fn draw_inline_search_bar(
                 true
             })
             .count();
-        let visible: String = search.input.text[caret - before..].iter().collect();
+        let visible: String = model.query.text[caret - before..].iter().collect();
         f.render_widget(Paragraph::new(visible).style(query_style), field);
         if focused && field.width > 0 {
             let cursor_x = field.x + (offset as u16).min(field.width.saturating_sub(1));
@@ -3760,7 +4046,7 @@ fn draw_inline_search_bar(
         f.render_widget(
             Paragraph::new(format!(" {status}")).style(
                 Style::new()
-                    .fg(if search.stale {
+                    .fg(if model.stale {
                         palette.accent
                     } else {
                         palette.muted
@@ -3774,12 +4060,12 @@ fn draw_inline_search_bar(
         (
             prev,
             " ↑ ",
-            search.submitted.is_some() && !search.results.is_empty(),
+            model.submitted && model.match_count > 0,
         ),
         (
             next,
             " ↓ ",
-            search.submitted.is_some() && !search.results.is_empty(),
+            model.submitted && model.match_count > 0,
         ),
         (close, " ✕ ", true),
     ] {
@@ -3798,14 +4084,14 @@ fn draw_inline_search_bar(
             );
         }
     }
-    hits.search_bar = Some(crate::app::SearchBarHits {
-        pane,
+    Some(crate::app::SearchBarHits {
+        pane: model.pane,
         rect,
         query: query_rect,
         prev,
         next,
         close,
-    });
+    })
 }
 
 fn draw_detail_content(

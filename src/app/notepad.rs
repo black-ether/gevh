@@ -4,10 +4,11 @@
 //! byte offsets into that text. Wrapping and viewport scroll are derived from the
 //! logical text and frame width/height, never reconstructed from rendered cells.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::search::{case_insensitive_matches, step_match_index};
 use super::*;
 
 const TAB_WIDTH: usize = 4;
@@ -61,6 +62,27 @@ impl Default for NotepadDocument {
 }
 
 #[derive(Clone, Debug)]
+struct NotepadLayout {
+    width: usize,
+    lines: Vec<VisualLine>,
+    logical_line_numbers: Vec<Option<usize>>,
+}
+
+/// Per-note search interaction state. It lives with the in-memory note, never
+/// with the persisted document file or global editor preferences.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NotepadSearchState {
+    pub(crate) input: PromptInput,
+    pub(crate) open: bool,
+    pub(crate) focused: bool,
+    pub(crate) submitted: bool,
+    pub(crate) matches: Vec<(usize, usize)>,
+    pub(crate) selected: usize,
+    matches_revision: Option<u64>,
+    reveal_pending: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct NotepadDoc {
     document: NotepadDocument,
     cursor: usize,
@@ -69,6 +91,10 @@ pub(crate) struct NotepadDoc {
     preferred_col: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    text_revision: u64,
+    logical_line_count: usize,
+    layout: Option<NotepadLayout>,
+    search: NotepadSearchState,
 }
 
 impl Default for NotepadDoc {
@@ -81,6 +107,10 @@ impl Default for NotepadDoc {
             preferred_col: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            text_revision: 0,
+            logical_line_count: 1,
+            layout: None,
+            search: NotepadSearchState::default(),
         }
     }
 }
@@ -114,6 +144,7 @@ impl NotepadDoc {
             },
             ..Self::default()
         };
+        doc.logical_line_count = logical_line_count(&doc.document.text);
         doc.refresh_dirty();
         doc
     }
@@ -175,6 +206,22 @@ impl NotepadDoc {
         self.scroll
     }
 
+    pub(crate) fn logical_line_count(&self) -> usize {
+        self.logical_line_count
+    }
+
+    pub(crate) fn search(&self) -> &NotepadSearchState {
+        &self.search
+    }
+
+    pub(crate) fn search_open(&self) -> bool {
+        self.search.open
+    }
+
+    pub(crate) fn search_focused(&self) -> bool {
+        self.search.focused
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.document.dirty
     }
@@ -212,12 +259,25 @@ impl NotepadDoc {
         self.redo.clear();
     }
 
+    fn after_text_change(&mut self) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.logical_line_count = logical_line_count(&self.document.text);
+        self.layout = None;
+        if self.search.submitted {
+            self.recompute_search_matches();
+        } else if self.search.matches_revision.is_some() {
+            self.search.matches_revision = None;
+            self.search.selected = 0;
+        }
+    }
+
     fn replace_range(&mut self, start: usize, end: usize, inserted: &str) {
         self.push_undo();
         self.document.text.replace_range(start..end, inserted);
         self.cursor = start + inserted.len();
         self.anchor = None;
         self.preferred_col = None;
+        self.after_text_change();
         self.refresh_dirty();
     }
 
@@ -289,6 +349,7 @@ impl NotepadDoc {
         self.cursor = snapshot.cursor;
         self.anchor = snapshot.anchor;
         self.preferred_col = None;
+        self.after_text_change();
         self.refresh_dirty();
         true
     }
@@ -302,6 +363,7 @@ impl NotepadDoc {
         self.cursor = snapshot.cursor;
         self.anchor = snapshot.anchor;
         self.preferred_col = None;
+        self.after_text_change();
         self.refresh_dirty();
         true
     }
@@ -354,37 +416,290 @@ impl NotepadDoc {
         self.move_cursor(pos, extend);
     }
 
-    fn move_vertical(&mut self, lines: &[VisualLine], delta: isize, extend: bool) {
-        if lines.is_empty() {
-            return;
+    pub(crate) fn delete_word_backward(&mut self) -> bool {
+        if let Some((start, end)) = self.selected_range() {
+            self.replace_range(start, end, "");
+            return true;
         }
-        let row = cursor_row(lines, self.cursor);
-        let col = self
-            .preferred_col
-            .unwrap_or_else(|| cursor_visual_col(&self.document.text, lines, self.cursor));
-        let target = (row as isize + delta).clamp(0, lines.len() as isize - 1) as usize;
-        let pos = x_to_cursor(&self.document.text, lines[target], col);
-        self.preferred_col = Some(col);
-        self.move_cursor(pos, extend);
-        self.preferred_col = Some(col);
+        let cursor = self.cursor.min(self.document.text.len());
+        if cursor == 0 {
+            return false;
+        }
+        let text = self.document.text.as_str();
+        let before: Vec<(usize, &str)> = UnicodeSegmentation::grapheme_indices(text, true)
+            .take_while(|(index, _)| *index < cursor)
+            .collect();
+        let mut index = before.len();
+        while index > 0 && word_class(before[index - 1].1) == WordClass::Whitespace {
+            index -= 1;
+        }
+        let start = if index == 0 {
+            0
+        } else {
+            let class = word_class(before[index - 1].1);
+            while index > 0 && word_class(before[index - 1].1) == class {
+                index -= 1;
+            }
+            before.get(index).map_or(cursor, |(start, _)| *start)
+        };
+        self.replace_range(start, cursor, "");
+        true
     }
 
-    pub(crate) fn clamp_scroll(&mut self, lines: &[VisualLine], height: usize) {
-        let max_scroll = lines.len().saturating_sub(height.max(1));
+    fn ensure_layout(&mut self, width: usize) {
+        let width = width.max(1);
+        if self.layout.as_ref().is_some_and(|layout| layout.width == width) {
+            return;
+        }
+        let lines = wrap_text(&self.document.text, width);
+        let logical_line_numbers = logical_line_numbers(&self.document.text, &lines);
+        self.layout = Some(NotepadLayout {
+            width,
+            lines,
+            logical_line_numbers,
+        });
+    }
+
+    pub(crate) fn ensure_layout_for_draw(&mut self, width: usize) {
+        self.ensure_layout(width);
+    }
+
+    pub(crate) fn layout_lines(&self) -> &[VisualLine] {
+        self.layout
+            .as_ref()
+            .map_or(&[], |layout| layout.lines.as_slice())
+    }
+
+    pub(crate) fn layout_logical_line_numbers(&self) -> &[Option<usize>] {
+        self.layout
+            .as_ref()
+            .map_or(&[], |layout| layout.logical_line_numbers.as_slice())
+    }
+
+    pub(crate) fn clamp_scroll_for_width(&mut self, width: usize, height: usize) {
+        self.ensure_layout(width);
+        let len = self.layout_lines().len();
+        let max_scroll = len.saturating_sub(height.max(1));
         self.scroll = self.scroll.min(max_scroll);
     }
 
-    fn ensure_cursor_visible(&mut self, lines: &[VisualLine], height: usize) {
+    pub(crate) fn ensure_cursor_visible_for_width(&mut self, width: usize, height: usize) {
+        self.ensure_layout(width);
         let height = height.max(1);
-        let row = cursor_row(lines, self.cursor);
+        let (row, len) = {
+            let lines = self.layout_lines();
+            (cursor_row(lines, self.cursor), lines.len())
+        };
         if row < self.scroll {
             self.scroll = row;
         } else if row >= self.scroll.saturating_add(height) {
             self.scroll = row + 1 - height;
         }
-        let max_scroll = lines.len().saturating_sub(height);
+        let max_scroll = len.saturating_sub(height);
         self.scroll = self.scroll.min(max_scroll);
     }
+
+    fn move_vertical_cached(&mut self, width: usize, delta: isize, extend: bool) {
+        self.ensure_layout(width);
+        let (pos, col) = {
+            let lines = self.layout_lines();
+            if lines.is_empty() {
+                return;
+            }
+            let row = cursor_row(lines, self.cursor);
+            let col = self
+                .preferred_col
+                .unwrap_or_else(|| cursor_visual_col(&self.document.text, lines, self.cursor));
+            let target = (row as isize + delta).clamp(0, lines.len() as isize - 1) as usize;
+            let pos = x_to_cursor(&self.document.text, lines[target], col);
+            (pos, col)
+        };
+        self.move_cursor(pos, extend);
+        self.preferred_col = Some(col);
+    }
+
+    pub(crate) fn line_at(&mut self, width: usize, row: usize) -> Option<VisualLine> {
+        self.ensure_layout(width);
+        self.layout_lines().get(row).copied()
+    }
+
+    pub(crate) fn layout_len(&mut self, width: usize) -> usize {
+        self.ensure_layout(width);
+        self.layout_lines().len()
+    }
+
+    pub(crate) fn scroll_by(&mut self, width: usize, height: usize, rows: isize) {
+        self.ensure_layout(width);
+        let max_scroll = self.layout_lines().len().saturating_sub(height.max(1));
+        self.scroll = self.scroll.saturating_add_signed(rows).min(max_scroll);
+    }
+
+    pub(crate) fn focus_search(&mut self) {
+        self.search.open = true;
+        self.search.focused = true;
+    }
+
+    pub(crate) fn blur_search(&mut self) {
+        self.search.focused = false;
+    }
+
+    pub(crate) fn close_search(&mut self) {
+        self.search.open = false;
+        self.search.focused = false;
+        self.search.reveal_pending = false;
+    }
+
+    fn search_query(&self) -> String {
+        self.search.input.text.iter().collect()
+    }
+
+    fn clear_search_results(&mut self) {
+        self.search.submitted = false;
+        self.search.matches.clear();
+        self.search.selected = 0;
+        self.search.matches_revision = None;
+        self.search.reveal_pending = false;
+    }
+
+    fn recompute_search_matches(&mut self) {
+        let query = self.search_query();
+        let matches = case_insensitive_matches(&self.document.text, &query);
+        self.search.selected = if matches.is_empty() {
+            0
+        } else {
+            self.search.selected.min(matches.len() - 1)
+        };
+        self.search.matches = matches;
+        self.search.matches_revision = Some(self.text_revision);
+    }
+
+    pub(crate) fn ensure_search_matches(&mut self) {
+        if !self.search.submitted {
+            return;
+        }
+        if self.search.matches_revision != Some(self.text_revision) {
+            self.recompute_search_matches();
+        }
+    }
+
+    pub(crate) fn edit_search_input(&mut self, key: KeyEvent) -> bool {
+        let before = self.search.input.text.clone();
+        self.search.input.edit(key);
+        if before != self.search.input.text {
+            self.clear_search_results();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn paste_search(&mut self, text: &str) {
+        self.search.input.paste(text);
+        self.clear_search_results();
+    }
+
+    pub(crate) fn run_search(&mut self) -> bool {
+        self.search.submitted = true;
+        self.search.selected = 0;
+        self.search.matches_revision = None;
+        self.recompute_search_matches();
+        self.search.reveal_pending = !self.search.matches.is_empty();
+        !self.search.matches.is_empty()
+    }
+
+    pub(crate) fn step_search(&mut self, forward: bool) -> bool {
+        self.ensure_search_matches();
+        let len = self.search.matches.len();
+        if len == 0 {
+            return false;
+        }
+        self.search.selected = step_match_index(self.search.selected, len, forward);
+        self.search.reveal_pending = true;
+        true
+    }
+
+    pub(crate) fn current_search_match(&self) -> Option<(usize, usize)> {
+        let len = self.search.matches.len();
+        if len == 0 {
+            return None;
+        }
+        self.search.matches.get(self.search.selected.min(len - 1)).copied()
+    }
+
+    pub(crate) fn apply_pending_search_reveal(&mut self, width: usize, height: usize) {
+        if !self.search.open || !self.search.submitted || !self.search.reveal_pending {
+            return;
+        }
+        self.reveal_search_match(width, height);
+        self.search.reveal_pending = false;
+    }
+
+    pub(crate) fn reveal_search_match(&mut self, width: usize, height: usize) {
+        self.ensure_search_matches();
+        let Some((start, _)) = self.current_search_match() else {
+            return;
+        };
+        self.ensure_layout(width);
+        let height = height.max(1);
+        let (row, len) = {
+            let lines = self.layout_lines();
+            (cursor_row(lines, start), lines.len())
+        };
+        let max_scroll = len.saturating_sub(height);
+        if row < self.scroll || row >= self.scroll.saturating_add(height) {
+            self.scroll = row
+                .saturating_sub((height / 3).max(1))
+                .min(max_scroll);
+        } else {
+            self.scroll = self.scroll.min(max_scroll);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Word,
+    Other,
+}
+
+fn word_class(grapheme: &str) -> WordClass {
+    if grapheme.chars().all(char::is_whitespace) {
+        WordClass::Whitespace
+    } else if grapheme
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_alphanumeric() || character == '_')
+    {
+        WordClass::Word
+    } else {
+        WordClass::Other
+    }
+}
+
+pub(crate) fn logical_line_count(text: &str) -> usize {
+    text.bytes().filter(|&byte| byte == b'\n').count() + 1
+}
+
+fn logical_line_numbers(text: &str, lines: &[VisualLine]) -> Vec<Option<usize>> {
+    let bytes = text.as_bytes();
+    let mut number = 1usize;
+    let mut output = Vec::with_capacity(lines.len());
+    for line in lines {
+        let logical_start = line.start == 0
+            || line
+                .start
+                .checked_sub(1)
+                .and_then(|index| bytes.get(index))
+                == Some(&b'\n');
+        if logical_start {
+            output.push(Some(number));
+            number += 1;
+        } else {
+            output.push(None);
+        }
+    }
+    output
 }
 
 fn normalize_insert(text: &str) -> String {
@@ -779,7 +1094,11 @@ impl App {
             && self.export_prompt.is_none()
             && self.export_menu.is_none()
             && self.detail_settings_menu.is_none()
-            && self.session_search.is_none()
+            && self.notepad_settings_menu.is_none()
+            && !self
+                .session_search
+                .as_ref()
+                .is_some_and(|search| search.focused)
             && self.bottom_menu.is_none()
             && self.notepad_paste_menu.is_none()
     }
@@ -854,10 +1173,255 @@ impl App {
     fn ensure_notepad_cursor_visible(&mut self, pane: crate::bsp::PaneId, fallback_height: u16) {
         let (width, height) = self.notepad_geometry(pane, fallback_height);
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(doc.text(), width);
-            doc.ensure_cursor_visible(&lines, height);
+            doc.ensure_cursor_visible_for_width(width, height);
             (false, ())
         });
+    }
+
+    fn active_notepad_ref(&self, pane: crate::bsp::PaneId) -> Option<&NotepadDoc> {
+        match self.kind_in(pane) {
+            pane::Kind::Notepad => self
+                .effective_tab_id(pane)
+                .and_then(|tab| self.win.notepads.get(&tab)),
+            pane::Kind::Empty => self.win.empty_notepads.get(&pane),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn notepad_search_focused(&self) -> bool {
+        self.active_notepad_ref(self.win.layout.focus())
+            .is_some_and(NotepadDoc::search_focused)
+    }
+
+    fn blur_notepad_searches_except(&mut self, _keep_pane: Option<crate::bsp::PaneId>) {
+        for doc in self.win.notepads.values_mut() {
+            doc.blur_search();
+        }
+        for doc in self.win.empty_notepads.values_mut() {
+            doc.blur_search();
+        }
+    }
+
+    pub(crate) fn blur_notepad_search_focus(&mut self) {
+        self.blur_notepad_searches_except(None);
+    }
+
+    pub(crate) fn open_notepad_search(&mut self, pane: crate::bsp::PaneId) {
+        self.blur_notepad_searches_except(Some(pane));
+        if let Some(search) = self.session_search.as_mut() {
+            search.focused = false;
+        }
+        self.clear_text_selection();
+        self.apply_notepad(pane, |doc| {
+            doc.focus_search();
+            doc.ensure_search_matches();
+            (false, ())
+        });
+    }
+
+    fn reveal_notepad_search_match(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        fallback_height: u16,
+    ) {
+        let (width, height) = self.notepad_geometry(pane, fallback_height);
+        self.apply_notepad(pane, |doc| {
+            doc.reveal_search_match(width, height);
+            (false, ())
+        });
+    }
+
+    fn step_notepad_search(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        forward: bool,
+        fallback_height: u16,
+    ) {
+        let moved = self
+            .apply_notepad(pane, |doc| {
+                doc.ensure_search_matches();
+                let moved = doc.step_search(forward);
+                (false, moved)
+            })
+            .unwrap_or(false);
+        if moved {
+            self.reveal_notepad_search_match(pane, fallback_height);
+        }
+    }
+
+    fn handle_notepad_search_key(&mut self, key: KeyEvent, viewport_h: u16) -> bool {
+        let pane = self.win.layout.focus();
+        let reveal = self
+            .apply_notepad(pane, |doc| {
+                if !doc.search_focused() {
+                    return (false, false);
+                }
+                let mut reveal = false;
+                match key.code {
+                    KeyCode::Esc => doc.blur_search(),
+                    KeyCode::Enter => {
+                        if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            reveal = doc.step_search(false);
+                        } else {
+                            doc.ensure_search_matches();
+                            let unsubmitted =
+                                !doc.search().submitted || doc.search().matches.is_empty();
+                            reveal = if unsubmitted {
+                                doc.run_search()
+                            } else {
+                                doc.step_search(true)
+                            };
+                        }
+                    }
+                    KeyCode::Up => reveal = doc.step_search(false),
+                    KeyCode::Down => reveal = doc.step_search(true),
+                    _ => {
+                        doc.edit_search_input(key);
+                    }
+                }
+                (false, reveal)
+            })
+            .unwrap_or(false);
+        if reveal {
+            self.reveal_notepad_search_match(pane, viewport_h);
+        }
+        true
+    }
+
+    pub(crate) fn handle_notepad_search_mouse(&mut self, m: MouseEvent) -> bool {
+        let point: ratatui::layout::Position = (m.column, m.row).into();
+        if let Some(bar) = self
+            .hits
+            .notepad_search_bars
+            .iter()
+            .copied()
+            .find(|bar| bar.rect.contains(point))
+        {
+            if !matches!(
+                self.kind_in(bar.pane),
+                pane::Kind::Notepad | pane::Kind::Empty
+            ) {
+                return false;
+            }
+            self.win.layout.set_focus(bar.pane);
+            let activates = matches!(
+                m.kind,
+                MouseEventKind::Down(MouseButton::Left)
+                    | MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+            );
+            if activates {
+                self.blur_notepad_searches_except(Some(bar.pane));
+                if let Some(search) = self.session_search.as_mut() {
+                    search.focused = false;
+                }
+            }
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.apply_notepad(bar.pane, |doc| {
+                        doc.focus_search();
+                        (false, ())
+                    });
+                    if bar.close.contains(point) {
+                        self.apply_notepad(bar.pane, |doc| {
+                            doc.close_search();
+                            (false, ())
+                        });
+                    } else if bar.prev.contains(point) {
+                        self.step_notepad_search(bar.pane, false, 10);
+                    } else if bar.next.contains(point) {
+                        self.step_notepad_search(bar.pane, true, 10);
+                    }
+                    return true;
+                }
+                MouseEventKind::ScrollUp => {
+                    self.apply_notepad(bar.pane, |doc| {
+                        doc.focus_search();
+                        (false, ())
+                    });
+                    self.step_notepad_search(bar.pane, false, 10);
+                    return true;
+                }
+                MouseEventKind::ScrollDown => {
+                    self.apply_notepad(bar.pane, |doc| {
+                        doc.focus_search();
+                        (false, ())
+                    });
+                    self.step_notepad_search(bar.pane, true, 10);
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            self.blur_notepad_search_focus();
+        }
+        false
+    }
+
+    pub(crate) fn handle_notepad_search_paste(&mut self, text: &str) -> bool {
+        let pane = self.win.layout.focus();
+        self.apply_notepad(pane, |doc| {
+            if doc.search_focused() {
+                doc.paste_search(text);
+                (false, true)
+            } else {
+                (false, false)
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn toggle_notepad_settings(&mut self, pane: crate::bsp::PaneId) {
+        self.win.layout.set_focus(pane);
+        if self
+            .notepad_settings_menu
+            .as_ref()
+            .is_some_and(|menu| menu.pane == pane)
+        {
+            self.notepad_settings_menu = None;
+        } else {
+            self.notepad_settings_menu = Some(NotepadSettingsMenu { pane, selected: 0 });
+        }
+    }
+
+    pub(crate) fn activate_notepad_setting(
+        &mut self,
+        action: crate::notepad_settings::NotepadSettingAction,
+    ) {
+        self.notepad_settings.activate(action);
+    }
+
+    pub(crate) fn handle_notepad_settings_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = self.notepad_settings_menu else {
+            return false;
+        };
+        let count = crate::notepad_settings::NotepadSettingAction::ALL.len();
+        let selected = menu.selected.min(count.saturating_sub(1));
+        match key.code {
+            KeyCode::Esc => self.notepad_settings_menu = None,
+            KeyCode::Up => {
+                if let Some(menu) = self.notepad_settings_menu.as_mut() {
+                    menu.selected = selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if let Some(menu) = self.notepad_settings_menu.as_mut() {
+                    menu.selected = (selected + 1).min(count - 1);
+                }
+            }
+            KeyCode::BackTab => {
+                if let Some(menu) = self.notepad_settings_menu.as_mut() {
+                    menu.selected = selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
+                let action = crate::notepad_settings::NotepadSettingAction::ALL[selected];
+                self.activate_notepad_setting(action);
+            }
+            _ => {}
+        }
+        true
     }
 
     pub(crate) fn handle_notepad_key(&mut self, key: KeyEvent, viewport_h: u16) -> bool {
@@ -865,13 +1429,65 @@ impl App {
         let (width, height) = self.notepad_geometry(pane, viewport_h);
         let modifiers = key.modifiers;
         let shift = modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl_f = self
+            .shortcuts
+            .resolve(key, crate::shortcuts::Scope::Global)
+            .is_some_and(|resolved| {
+                resolved.code == KeyCode::Char('f')
+                    && resolved.modifiers.contains(KeyModifiers::CONTROL)
+            });
+        if ctrl_f {
+            self.open_notepad_search(pane);
+            return true;
+        }
+        if self.notepad_search_focused() {
+            return self.handle_notepad_search_key(key, viewport_h);
+        }
         if key.code == KeyCode::F(2) && modifiers.is_empty() {
-            if let Some(tab) = self.effective_tab_id(pane).filter(|_| self.kind_in(pane) == pane::Kind::Notepad) {
+            if let Some(tab) = self
+                .effective_tab_id(pane)
+                .filter(|_| self.kind_in(pane) == pane::Kind::Notepad)
+            {
                 self.begin_note_rename(tab);
             }
             return true;
         }
+        if matches!(key.code, KeyCode::Home | KeyCode::End) {
+            let lookup_modifiers = modifiers - KeyModifiers::SHIFT;
+            let resolved = self.shortcuts.resolve(
+                KeyEvent::new(key.code, lookup_modifiers),
+                crate::shortcuts::Scope::Prompt,
+            );
+            let document_start = key.code == KeyCode::Home
+                && resolved.as_ref().is_some_and(|resolved| {
+                    resolved.code == KeyCode::Home
+                        && resolved.modifiers.contains(KeyModifiers::CONTROL)
+                });
+            let document_end = key.code == KeyCode::End
+                && resolved.as_ref().is_some_and(|resolved| {
+                    resolved.code == KeyCode::End
+                        && resolved.modifiers.contains(KeyModifiers::CONTROL)
+                });
+            if document_start || document_end || lookup_modifiers.is_empty() {
+                self.apply_notepad(pane, |doc| {
+                    if key.code == KeyCode::Home {
+                        doc.move_home(shift, document_start);
+                    } else {
+                        doc.move_end(shift, document_end);
+                    }
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                return true;
+            }
+            return false;
+        }
         if modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) {
+            if key.code == KeyCode::Backspace {
+                self.apply_notepad(pane, |doc| (doc.delete_word_backward(), ()));
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                return true;
+            }
             let lower = match key.code {
                 KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
                 _ => None,
@@ -942,9 +1558,7 @@ impl App {
             return false;
         }
         match key.code {
-            KeyCode::Char(character)
-                if !modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char(character) if !modifiers.contains(KeyModifiers::CONTROL) => {
                 let text = character.to_string();
                 self.apply_notepad(pane, |doc| (doc.insert_text(&text), ()));
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
@@ -988,8 +1602,7 @@ impl App {
             }
             KeyCode::Up if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(doc.text(), width);
-                    doc.move_vertical(&lines, -1, shift);
+                    doc.move_vertical_cached(width, -1, shift);
                     (false, ())
                 });
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
@@ -997,26 +1610,7 @@ impl App {
             }
             KeyCode::Down if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(doc.text(), width);
-                    doc.move_vertical(&lines, 1, shift);
-                    (false, ())
-                });
-                self.ensure_notepad_cursor_visible(pane, viewport_h);
-                true
-            }
-            KeyCode::Home => {
-                let document_start = modifiers.contains(KeyModifiers::CONTROL);
-                self.apply_notepad(pane, |doc| {
-                    doc.move_home(shift, document_start);
-                    (false, ())
-                });
-                self.ensure_notepad_cursor_visible(pane, viewport_h);
-                true
-            }
-            KeyCode::End => {
-                let document_end = modifiers.contains(KeyModifiers::CONTROL);
-                self.apply_notepad(pane, |doc| {
-                    doc.move_end(shift, document_end);
+                    doc.move_vertical_cached(width, 1, shift);
                     (false, ())
                 });
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
@@ -1024,9 +1618,7 @@ impl App {
             }
             KeyCode::PageUp if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(doc.text(), width);
-                    let delta = -(height as isize);
-                    doc.move_vertical(&lines, delta, shift);
+                    doc.move_vertical_cached(width, -(height as isize), shift);
                     (false, ())
                 });
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
@@ -1034,8 +1626,7 @@ impl App {
             }
             KeyCode::PageDown if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(doc.text(), width);
-                    doc.move_vertical(&lines, height as isize, shift);
+                    doc.move_vertical_cached(width, height as isize, shift);
                     (false, ())
                 });
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
@@ -1065,12 +1656,15 @@ impl App {
         let x = usize::from(column.saturating_sub(area.x));
         let relative_row = usize::from(row.saturating_sub(area.y));
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(doc.text(), width);
+            let len = doc.layout_len(width);
             let visual_row = doc.scroll + relative_row;
-            let pos = if visual_row >= lines.len() {
+            let pos = if visual_row >= len {
                 doc.text().len()
             } else {
-                x_to_cursor(doc.text(), lines[visual_row], x)
+                let line = doc
+                    .line_at(width, visual_row)
+                    .unwrap_or(VisualLine { start: 0, end: 0 });
+                x_to_cursor(doc.text(), line, x)
             };
             if shift {
                 if doc.anchor.is_none() {
@@ -1098,14 +1692,26 @@ impl App {
         let x = usize::from(column.saturating_sub(area.x));
         let relative_row = usize::from(row.saturating_sub(area.y)).min(height.saturating_sub(1));
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(doc.text(), width);
-            let visual_row = (doc.scroll + relative_row).min(lines.len().saturating_sub(1));
-            let pos = x_to_cursor(doc.text(), lines[visual_row], x);
+            let len = doc.layout_len(width);
+            let visual_row = (doc.scroll + relative_row).min(len.saturating_sub(1));
+            let line = doc
+                .line_at(width, visual_row)
+                .unwrap_or(VisualLine { start: 0, end: 0 });
+            let pos = x_to_cursor(doc.text(), line, x);
             if doc.anchor.is_none() {
                 doc.anchor = Some(doc.cursor);
             }
             doc.cursor = pos;
             doc.preferred_col = None;
+            (false, ())
+        });
+    }
+
+    pub(crate) fn set_notepad_scroll(&mut self, pane: crate::bsp::PaneId, scroll: usize) {
+        let (width, height) = self.notepad_geometry(pane, 10);
+        self.apply_notepad(pane, |doc| {
+            doc.scroll = scroll;
+            doc.clamp_scroll_for_width(width, height);
             (false, ())
         });
     }
@@ -1118,9 +1724,7 @@ impl App {
     ) {
         let (width, height) = self.notepad_geometry(pane, fallback_height);
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(doc.text(), width);
-            let max_scroll = lines.len().saturating_sub(height);
-            doc.scroll = doc.scroll.saturating_add_signed(rows).min(max_scroll);
+            doc.scroll_by(width, height, rows);
             (false, ())
         });
     }
