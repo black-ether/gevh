@@ -290,8 +290,9 @@ fn sessions_and_discover_are_scoped_to_session_tab_dropdowns() {
     assert!(menu.contains("h Discover"), "{menu}");
     assert!(!menu.contains("h History"), "{menu}");
     assert!(!menu.contains("Recordings"), "{menu}");
-    assert!(menu.contains(" d Detach"), "{menu}");
-    assert!(menu.contains(" t Detached"), "{menu}");
+    assert!(!menu.contains(" d Detach"), "{menu}");
+    assert!(!menu.contains(" t Detached"), "{menu}");
+    assert!(!menu.contains(" n Notes"), "{menu}");
     assert!(menu.contains(" 1 Session"), "{menu}");
 
     // A non-Session tab dropdown keeps general tab operations but hides
@@ -299,8 +300,8 @@ fn sessions_and_discover_are_scoped_to_session_tab_dropdowns() {
     let detail = app.detail_tab_id(pane).expect("default Detail tab");
     app.tab_menu_tab = Some(detail);
     let detail_menu = frame_text(&mut app, 110);
-    assert!(detail_menu.contains(" d Detach"), "{detail_menu}");
-    assert!(detail_menu.contains(" t Detached"), "{detail_menu}");
+    assert!(!detail_menu.contains(" d Detach"), "{detail_menu}");
+    assert!(!detail_menu.contains(" t Detached"), "{detail_menu}");
     assert!(!detail_menu.contains("s Sessions"), "{detail_menu}");
     assert!(!detail_menu.contains("Discover"), "{detail_menu}");
     key(&mut app, KeyCode::Char('s'));

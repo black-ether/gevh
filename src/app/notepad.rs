@@ -1090,6 +1090,7 @@ impl App {
             && self.layout_menu.is_none()
             && self.layout_name.is_none()
             && self.note_rename.is_none()
+            && self.shell_rename.is_none()
             && self.custom_shell.is_none()
             && self.export_prompt.is_none()
             && self.export_menu.is_none()

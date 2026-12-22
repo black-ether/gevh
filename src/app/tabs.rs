@@ -64,25 +64,250 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn tab_types(&self) -> &'static [(&'static str, Option<pane::Kind>)] {
         self.tab_types_in(self.win.layout.focus())
     }
 
-    pub(super) fn choose_tab_type(&mut self, index: usize) {
-        if let Some((id, _)) = self.tab_menu.take() {
-            if let Some((_, kind)) = self.tab_types_in(id).get(index).copied() {
-                self.shell_menu = None;
-                self.detached_menu = None;
-                self.session_menu = None;
-                self.discover_menu = None;
-                self.win.layout.set_focus(id);
-                if let Some(kind) = kind {
-                    self.set_kind_in(id, kind);
-                } else {
-                    self.open_shell();
+    /// The tab named by the open right-click menu: the clicked tab when
+    /// available, otherwise the pane's active tab for keyboard/legacy menus.
+    pub(crate) fn tab_menu_target_tab(&self) -> Option<Tab> {
+        let (pane, _) = self.tab_menu?;
+        let strip = self.win.tab_strip(pane)?;
+        match self.tab_menu_tab {
+            Some(tab) => strip.tab(tab),
+            None => strip.active_tab(),
+        }
+    }
+
+    /// Unified row model shared by dropdown rendering and mouse/keyboard
+    /// dispatch, so labels, hit rows and submenu arrows cannot drift apart.
+    pub(crate) fn tab_menu_rows(&self) -> Vec<TabMenuRow> {
+        let Some((pane, _)) = self.tab_menu else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for (index, (label, kind)) in self.tab_types_in(pane).iter().enumerate() {
+            rows.push(TabMenuRow {
+                label: format!(" {} {label}", index + 1),
+                action: TabMenuAction::Type(index),
+                submenu: kind.is_none(),
+            });
+        }
+        if let Some(tab) = self.tab_menu_target_tab() {
+            match tab.kind() {
+                TabKind::Notepad if self.notepad_tab_title(tab.id()).is_some() => {
+                    rows.push(TabMenuRow {
+                        label: " r Rename note".into(),
+                        action: TabMenuAction::RenameNote(tab.id()),
+                        submenu: false,
+                    });
                 }
+                TabKind::Shell(shell) if self.shell_resource_exists(shell) => {
+                    rows.push(TabMenuRow {
+                        label: " r Rename shell".into(),
+                        action: TabMenuAction::RenameShell(shell),
+                        submenu: false,
+                    });
+                }
+                _ => {}
             }
         }
+        if self.tab_menu_on_session_tab() {
+            rows.push(TabMenuRow {
+                label: format!(" s Sessions ({})", self.active_session_entries().len()),
+                action: TabMenuAction::Sessions,
+                submenu: true,
+            });
+            rows.push(TabMenuRow {
+                label: " h Discover".into(),
+                action: TabMenuAction::Discover,
+                submenu: true,
+            });
+        }
+        rows
+    }
+
+    pub(super) fn close_tab_menu(&mut self) {
+        self.tab_menu = None;
+        self.tab_menu_tab = None;
+        self.shell_menu = None;
+        self.detached_menu = None;
+        self.session_menu = None;
+        self.discover_menu = None;
+        self.note_menu = None;
+    }
+
+    pub(super) fn perform_tab_menu_action(&mut self, action: TabMenuAction) {
+        match action {
+            TabMenuAction::Type(index) => self.choose_tab_type(index),
+            TabMenuAction::RenameNote(tab) => self.begin_note_rename(tab),
+            TabMenuAction::RenameShell(shell) => self.begin_shell_rename(shell),
+            TabMenuAction::Sessions => self.open_session_menu(),
+            TabMenuAction::Discover => {
+                self.open_discover_menu();
+            }
+        }
+    }
+
+    pub(super) fn choose_tab_type(&mut self, index: usize) {
+        let Some((pane, _)) = self.tab_menu else {
+            return;
+        };
+        let Some((_, kind)) = self.tab_types_in(pane).get(index).copied() else {
+            return;
+        };
+        match kind {
+            None => {
+                self.session_menu = None;
+                self.discover_menu = None;
+                self.note_menu = None;
+                self.open_shell_menu();
+            }
+            Some(pane::Kind::Notepad) => self.open_note_menu(),
+            Some(kind) => {
+                let Some(target) = self.tab_menu_target_tab() else {
+                    self.close_tab_menu();
+                    self.feedback = Some("Tab is no longer available".into());
+                    return;
+                };
+                self.replace_clicked_with_kind(pane, target, kind);
+            }
+        }
+    }
+
+    fn replace_clicked_with_kind(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        target: Tab,
+        kind: pane::Kind,
+    ) {
+        let same = matches!(
+            (target.kind(), kind),
+            (TabKind::Session(_), pane::Kind::Wall)
+                | (TabKind::Detail, pane::Kind::Detail)
+                | (TabKind::Answer, pane::Kind::Answer)
+                | (TabKind::System, pane::Kind::System)
+        );
+        if same {
+            self.win.layout.set_focus(pane);
+            self.activate_tab(pane, target.id());
+            self.close_tab_menu();
+            return;
+        }
+        let existing = self.win.tab_strip(pane).and_then(|strip| {
+            let tabs = strip.tabs();
+            tabs.iter()
+                .find(|tab| tab.legacy_kind() == kind)
+                .or_else(|| {
+                    (kind == pane::Kind::Wall)
+                        .then(|| {
+                            tabs.iter()
+                                .find(|tab| matches!(tab.kind(), TabKind::Session(_)))
+                        })
+                        .flatten()
+                })
+                .map(|tab| tab.id())
+        });
+        if let Some(existing) = existing.filter(|&id| id != target.id()) {
+            // Fixed tabs have one authoritative instance per pane; selecting
+            // an already-open resource activates it instead of duplicating it.
+            self.win.layout.set_focus(pane);
+            self.activate_tab(pane, existing);
+            self.close_tab_menu();
+            return;
+        }
+        let Some(index) = self.prepare_tab_replacement(pane, target) else {
+            self.close_tab_menu();
+            return;
+        };
+        let new_tab = match kind {
+            pane::Kind::Wall => {
+                let session = self.inspection_session_in(pane);
+                let view = self.allocate_session_view(session);
+                let id = self.win.allocate_tab_id();
+                Tab::session(id, view, 0)
+            }
+            pane::Kind::Detail => {
+                let id = self.win.allocate_tab_id();
+                Tab::new(id, TabKind::Detail)
+            }
+            pane::Kind::Answer => {
+                let id = self.win.allocate_tab_id();
+                Tab::new(id, TabKind::Answer)
+            }
+            pane::Kind::System => {
+                let id = self.win.allocate_tab_id();
+                Tab::new(id, TabKind::System)
+            }
+            pane::Kind::Notepad
+            | pane::Kind::Shell(_)
+            | pane::Kind::SessionTab(_)
+            | pane::Kind::Empty => return,
+        };
+        self.win.layout.set_focus(pane);
+        let _ = self.commit_tab_replacement(pane, target, index, new_tab);
+    }
+
+    /// Save dirty content that would otherwise be lost before replacing a tab.
+    /// Returns the target's strip index only when removal is safe.
+    pub(super) fn prepare_tab_replacement(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        target: Tab,
+    ) -> Option<usize> {
+        let index = self.win.tab_strip(pane)?.position(target.id())?;
+        if target.kind() == TabKind::Notepad
+            && self.notepad_tab_dirty(target.id())
+            && !self.flush_note_tab(target.id())
+        {
+            return None;
+        }
+        Some(index)
+    }
+
+    /// Replace one tab in place with a fresh identity, preserving its pane,
+    /// position and surrounding tab order. Shells are detached rather than
+    /// terminated; note content was flushed by `prepare_tab_replacement`;
+    /// Session cleanup follows the existing close rules while retaining the
+    /// workspace record because the pane still carries replacement content.
+    pub(super) fn commit_tab_replacement(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        target: Tab,
+        index: usize,
+        new_tab: Tab,
+    ) -> Option<TabId> {
+        let old_kind = target.kind();
+        let closing_session = match old_kind {
+            TabKind::Session(view) => self.win.views.get(view).session,
+            _ => None,
+        };
+        self.remove_tab(pane, target.id())?;
+        self.clear_tab_dependent_state(pane, old_kind);
+        if let TabKind::Shell(shell) = old_kind {
+            // Never terminate a running shell through tab replacement: removing
+            // its only placement detaches it, preserving identity and process.
+            // A restored reservation that never started has no process to keep.
+            if self.win.pending_shells.contains_key(&shell) && !self.shell_placed(shell) {
+                self.win.pending_shells.remove(&shell);
+            }
+        }
+        if let Some(session) = closing_session {
+            if !self.session_has_open_view(session) {
+                self.purge_session_dependents(session);
+            }
+        }
+        let new_id = new_tab.id();
+        let strip = self.win.tab_strip_mut(pane)?;
+        if !strip.insert(index, new_tab) {
+            return None;
+        }
+        strip.activate(new_id);
+        self.close_tab_menu();
+        self.sync_session_views();
+        self.hits = HitRects::default();
+        Some(new_id)
     }
 
     pub(super) fn next_tab(&mut self) {
@@ -748,8 +973,7 @@ impl App {
                     .into_iter()
                     .flat_map(|strip| strip.tabs().iter())
                     .filter(|tab| {
-                        tab.id() != active.id()
-                            && self.supports_tab_in(pane, tab.legacy_kind())
+                        tab.id() != active.id() && self.supports_tab_in(pane, tab.legacy_kind())
                     })
                     .find(|tab| tab.legacy_kind() == active_kind)
                     .copied()

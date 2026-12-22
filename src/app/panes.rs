@@ -194,12 +194,9 @@ impl App {
             self.notepad_drag = None;
         }
         self.shell_scroll_drag = None;
-        self.tab_menu = None;
-        self.shell_menu = None;
-        self.detached_menu = None;
-        self.session_menu = None;
-        self.discover_menu = None;
+        self.close_tab_menu();
         self.custom_shell = None;
+        self.shell_rename = None;
         // Zoom is presentation over one tree, so a structural change drops it, and so does a tab
         // plan that belonged to the replaced layout.
         self.win.zoom = None;

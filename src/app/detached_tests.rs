@@ -436,13 +436,15 @@ fn tab_menu_lists_detached_terminals_and_attaches_and_dismisses() {
     let (pane, shell) = open_shell(&mut app);
     let title = app.terminal_title(shell).unwrap();
     assert!(app.detach_active_terminal(pane));
-    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     draw(&mut app, &mut terminal);
     let menu = rendered(&terminal);
-    assert!(menu.contains("Detached (1)"), "{menu}");
-    assert!(menu.contains("d Detach"), "{menu}");
+    assert!(!menu.contains("Detached ("), "{menu}");
+    assert!(!menu.contains("d Detach"), "{menu}");
+    assert!(!menu.contains("n Notes"), "{menu}");
 
+    // The minimal recovery path remains available from the keyboard picker.
     app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), 10);
     assert!(app.detached_menu.is_some());
     draw(&mut app, &mut terminal);
@@ -457,14 +459,11 @@ fn tab_menu_lists_detached_terminals_and_attaches_and_dismisses() {
     assert!(app.tab_menu.is_none());
     assert!(app.detached_menu.is_none());
 
-    // Explicit detach from the same tab menu.
-    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), 10);
+    // Detachment still occurs through lifecycle actions (here the test helper),
+    // and the recovery picker can dismiss/terminate the detached entry.
+    assert!(app.detach_active_terminal(pane));
     assert_eq!(app.detached_terminals(), [shell]);
     assert!(!app.tab_is_open(pane, Kind::Shell(shell)));
-    assert!(app.tab_menu.is_none());
-
-    // Dismiss/terminate the selected detached entry with x.
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), 10);
     assert!(app.detached_menu.is_some());
@@ -476,7 +475,7 @@ fn tab_menu_lists_detached_terminals_and_attaches_and_dismisses() {
 }
 
 #[test]
-fn tab_menu_mouse_paths_attach_and_dismiss_detached_terminals() {
+fn header_indicator_mouse_paths_attach_and_dismiss_detached_terminals() {
     let mut app = App::new();
     let (pane, first) = open_shell(&mut app);
     assert!(app.detach_active_terminal(pane));
@@ -486,25 +485,13 @@ fn tab_menu_mouse_paths_attach_and_dismiss_detached_terminals() {
     assert!(app.detach_active_terminal(pane));
     assert_eq!(app.detached_terminals(), [first, second]);
 
-    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
     draw(&mut app, &mut terminal);
-    let tab = app
+    let indicator = app
         .hits
-        .tabs
-        .iter()
-        .find(|(_, owner, _)| *owner == pane)
-        .unwrap()
-        .2;
-    mouse_click(&mut app, MouseButton::Right, tab.x, tab.y);
-    draw(&mut app, &mut terminal);
-    let popup = app.hits.tab_menu.unwrap();
-    let types = app.tab_types().len();
-    mouse_click(
-        &mut app,
-        MouseButton::Left,
-        popup.x + 1,
-        popup.y + types as u16 + 2,
-    );
+        .detached_indicator
+        .expect("detached indicator drawn in the header");
+    mouse_click(&mut app, MouseButton::Left, indicator.x, indicator.y);
     assert!(app.detached_menu.is_some());
     draw(&mut app, &mut terminal);
     let (menu, _) = app.hits.detached_menu.unwrap();
@@ -514,29 +501,11 @@ fn tab_menu_mouse_paths_attach_and_dismiss_detached_terminals() {
     assert!(app.tab_menu.is_none());
 
     draw(&mut app, &mut terminal);
-    let tab = app
+    let indicator = app
         .hits
-        .tabs
-        .iter()
-        .find(|(id, owner, _)| {
-            *owner == pane
-                && app
-                    .win
-                    .tab_strip(pane)
-                    .and_then(|strip| strip.tab(*id))
-                    .is_some_and(|tab| tab.kind() == TabKind::Shell(first))
-        })
-        .unwrap()
-        .2;
-    mouse_click(&mut app, MouseButton::Right, tab.x, tab.y);
-    draw(&mut app, &mut terminal);
-    let popup = app.hits.tab_menu.unwrap();
-    mouse_click(
-        &mut app,
-        MouseButton::Left,
-        popup.x + 1,
-        popup.y + types as u16 + 2,
-    );
+        .detached_indicator
+        .expect("indicator remains drawn");
+    mouse_click(&mut app, MouseButton::Left, indicator.x, indicator.y);
     draw(&mut app, &mut terminal);
     let (menu, _) = app.hits.detached_menu.unwrap();
     mouse_click(&mut app, MouseButton::Left, menu.right() - 2, menu.y + 1);
@@ -544,28 +513,6 @@ fn tab_menu_mouse_paths_attach_and_dismiss_detached_terminals() {
     assert!(!app.ws.shells.contains_key(&second));
     assert!(app.ws.shells.contains_key(&first));
     assert!(app.tab_is_open(pane, Kind::Shell(first)));
-
-    // Explicit detach through the tab-menu row and the mouse.
-    draw(&mut app, &mut terminal);
-    let tab = app
-        .hits
-        .tabs
-        .iter()
-        .find(|(_, owner, _)| *owner == pane)
-        .unwrap()
-        .2;
-    mouse_click(&mut app, MouseButton::Right, tab.x, tab.y);
-    draw(&mut app, &mut terminal);
-    let popup = app.hits.tab_menu.unwrap();
-    mouse_click(
-        &mut app,
-        MouseButton::Left,
-        popup.x + 1,
-        popup.y + types as u16 + 1,
-    );
-    assert_eq!(app.detached_terminals(), [first]);
-    assert!(!app.tab_is_open(pane, Kind::Shell(first)));
-    assert!(app.ws.shells.contains_key(&first));
 }
 
 #[test]

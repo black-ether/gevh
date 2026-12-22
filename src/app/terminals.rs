@@ -140,6 +140,7 @@ impl App {
     ///
     /// Detached status is derived from the absence of any `TabKind::Shell`
     /// placement; the process and emulator stay in the workspace untouched.
+    #[cfg(test)]
     pub(super) fn detach_terminal(&mut self, pane: crate::bsp::PaneId, shell_id: ShellId) -> bool {
         let shell_kind = TabKind::Shell(shell_id);
         let Some(tab_id) = self.win.tab_strip(pane).and_then(|strip| {
@@ -192,6 +193,7 @@ impl App {
     }
 
     /// Detach the terminal the pane currently displays, if any.
+    #[cfg(test)]
     pub(super) fn detach_active_terminal(&mut self, pane: crate::bsp::PaneId) -> bool {
         let pane::Kind::Shell(shell_id) = self.kind_in(pane) else {
             return false;
@@ -280,8 +282,30 @@ impl App {
             self.shell_menu = None;
             self.session_menu = None;
             self.discover_menu = None;
-            self.detached_menu = Some(DetachedMenu { selected: 0 });
+            self.note_menu = None;
+            self.detached_menu = Some(DetachedMenu {
+                selected: 0,
+                anchor: None,
+            });
         }
+    }
+
+    /// Minimal recovery path for detached terminals after the dropdown rows
+    /// were removed: the top-bar detached indicator opens the same picker.
+    pub(super) fn open_detached_menu_at(&mut self, anchor: Rect) {
+        if self.detached_terminals().is_empty() {
+            return;
+        }
+        self.tab_menu = None;
+        self.tab_menu_tab = None;
+        self.shell_menu = None;
+        self.session_menu = None;
+        self.discover_menu = None;
+        self.note_menu = None;
+        self.detached_menu = Some(DetachedMenu {
+            selected: 0,
+            anchor: Some(anchor),
+        });
     }
 
     /// Attach or terminate/dismiss the selected detached terminal entry.
@@ -307,18 +331,50 @@ impl App {
         self.hits = HitRects::default();
     }
 
-    /// Explicit detach from the tab menu: detach the pane's active terminal.
-    pub(super) fn detach_from_tab_menu(&mut self) {
-        let Some((pane, _)) = self.tab_menu.take() else {
-            return;
+    /// Replace the clicked tab with a freshly spawned shell. The previous
+    /// resource follows replacement lifecycle rules (notes flushed, shells
+    /// detached, Session views cleaned up); spawn failure retains the tab.
+    pub(super) fn replace_clicked_with_shell(
+        &mut self,
+        path: &std::path::Path,
+        options: &crate::pty::ShellOptions,
+    ) -> Result<(), String> {
+        let Some((pane, _)) = self.tab_menu else {
+            return Err("Tab menu is no longer open".into());
         };
-        self.shell_menu = None;
-        self.detached_menu = None;
-        self.session_menu = None;
-        self.discover_menu = None;
+        let Some(target) = self.tab_menu_target_tab() else {
+            self.close_tab_menu();
+            return Err("Tab is no longer available".into());
+        };
+        if let TabKind::Shell(old) = target.kind() {
+            if self.terminal_shell(old).as_deref() == Some(path)
+                && self.terminal_options(old) == *options
+            {
+                self.win.layout.set_focus(pane);
+                self.activate_tab(pane, target.id());
+                self.close_tab_menu();
+                return Ok(());
+            }
+        }
+        let Some(index) = self.prepare_tab_replacement(pane, target) else {
+            self.close_tab_menu();
+            return Err("the current note could not be saved".into());
+        };
+        let tab = self
+            .spawn_shell_with_options(path, options)
+            .map_err(|error| error.to_string())?;
+        let shell_id = self.allocate_shell(tab);
+        let tab_id = self.win.allocate_tab_id();
+        let new_tab = Tab::new(tab_id, TabKind::Shell(shell_id));
         self.win.layout.set_focus(pane);
-        self.detach_active_terminal(pane);
-        self.hits = HitRects::default();
+        if self
+            .commit_tab_replacement(pane, target, index, new_tab)
+            .is_none()
+        {
+            self.ws.remove_terminal(shell_id);
+            return Err("the tab could not be replaced".into());
+        }
+        Ok(())
     }
 
     pub(super) fn spawn_shell(
@@ -488,6 +544,133 @@ impl App {
             .get(&id)
             .map(|pending| pending.options.clone())
             .unwrap_or_default()
+    }
+
+    /// Whether a terminal identity still names a live, failed or pending
+    /// workspace resource.
+    pub(crate) fn shell_resource_exists(&self, id: ShellId) -> bool {
+        self.ws.shells.contains_key(&id)
+            || self.ws.missing_shells.contains_key(&id)
+            || self.win.pending_shells.contains_key(&id)
+    }
+
+    /// The executable-derived default name for a terminal resource.
+    pub(crate) fn shell_default_title(&self, id: ShellId) -> Option<String> {
+        if let Some(tab) = self.ws.shells.get(&id) {
+            Some(tab.title.clone())
+        } else if let Some(shell) = self.ws.missing_shells.get(&id) {
+            Some(crate::shell::label(&shell.path).into_owned())
+        } else {
+            self.win.pending_shells.get(&id).map(|pending| {
+                let path = pending
+                    .executable
+                    .clone()
+                    .unwrap_or_else(crate::shell::executable);
+                crate::shell::label(&path).into_owned()
+            })
+        }
+    }
+
+    /// The configured custom name, if one is currently set.
+    pub(crate) fn shell_custom_title(&self, id: ShellId) -> Option<&str> {
+        self.ws
+            .shells
+            .get(&id)
+            .and_then(|tab| tab.options().title.as_deref())
+            .or_else(|| {
+                self.ws
+                    .missing_shells
+                    .get(&id)
+                    .and_then(|shell| shell.options.title.as_deref())
+            })
+            .or_else(|| {
+                self.win
+                    .pending_shells
+                    .get(&id)
+                    .and_then(|pending| pending.options.title.as_deref())
+            })
+    }
+
+    /// Open the shell display-name prompt, prefilled with the current display
+    /// name. Clearing it restores the executable-derived default.
+    pub(crate) fn begin_shell_rename(&mut self, shell: ShellId) {
+        if !self.shell_resource_exists(shell) {
+            return;
+        }
+        let title = self
+            .shell_custom_title(shell)
+            .map(str::to_owned)
+            .or_else(|| self.shell_default_title(shell))
+            .unwrap_or_default();
+        self.shell_rename = Some(ShellRename {
+            shell,
+            input: PromptInput {
+                text: title.chars().collect(),
+                cursor: title.chars().count(),
+            },
+            error: None,
+        });
+        self.tab_menu = None;
+        self.tab_menu_tab = None;
+        self.shell_menu = None;
+        self.detached_menu = None;
+        self.session_menu = None;
+        self.discover_menu = None;
+        self.note_menu = None;
+    }
+
+    /// Update or clear one shell's configured display name. The ShellId,
+    /// process, emulator, working directory and launch options stay untouched.
+    pub(crate) fn rename_shell(
+        &mut self,
+        shell: ShellId,
+        title: Option<String>,
+    ) -> Result<(), String> {
+        let mut found = false;
+        if let Some(tab) = self.ws.shells.get_mut(&shell) {
+            tab.set_tab_title(title.clone());
+            found = true;
+        }
+        if let Some(missing) = self.ws.missing_shells.get_mut(&shell) {
+            missing.options.title = title.clone();
+            found = true;
+        }
+        if let Some(pending) = self.win.pending_shells.get_mut(&shell) {
+            pending.options.title = title;
+            found = true;
+        }
+        if found {
+            Ok(())
+        } else {
+            Err("terminal is no longer available".into())
+        }
+    }
+
+    pub(crate) fn submit_shell_rename(&mut self) {
+        let Some(mut prompt) = self.shell_rename.take() else {
+            return;
+        };
+        let title = prompt
+            .input
+            .text
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        let default = self.shell_default_title(prompt.shell);
+        let name = if title.is_empty() || default.as_deref() == Some(title.as_str()) {
+            None
+        } else {
+            Some(title)
+        };
+        if let Err(error) = self.rename_shell(prompt.shell, name) {
+            prompt.error = Some(error);
+            self.shell_rename = Some(prompt);
+        }
+    }
+
+    pub(crate) fn cancel_shell_rename(&mut self) {
+        self.shell_rename = None;
     }
 
     /// The label a terminal tab shows in the strip.

@@ -54,6 +54,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 " Rename note ",
             );
         }
+        if let Some(prompt) = &app.shell_rename {
+            draw_path_prompt(
+                frame,
+                &prompt.input,
+                prompt.error.as_deref(),
+                &palette,
+                " Rename shell ",
+            );
+        }
         if let Some(prompt) = &app.export_prompt {
             draw_export_prompt(frame, prompt, &palette);
         }
@@ -86,7 +95,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             width: chunks[0].width - button_width,
             ..chunks[0]
         };
-        draw_header(frame, app, header);
+        draw_header(frame, app, header, &mut hits);
         let button = Rect::new(header.right(), chunks[0].y, button_width, 1);
         frame.render_widget(
             Paragraph::new(" 🗔 ").style(Style::new().fg(palette.accent).bg(palette.surface)),
@@ -153,15 +162,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         hits.file_links.clear();
     }
     if let Some((id, anchor)) = app.tab_menu {
-        let types = app.tab_types_in(id);
-        let session_tab = app.tab_menu_on_session_tab();
-        let active_notepad = app
-            .effective_tab_id(id)
-            .is_some_and(|tab| app.notepad_tab_title(tab).is_some() && app.kind_in(id) == crate::app::pane::Kind::Notepad);
-        let height = types.len() as u16
-            + 5
-            + u16::from(active_notepad)
-            + if session_tab { 2 } else { 0 };
+        let menu_rows = app.tab_menu_rows();
+        let row_count = menu_rows.len();
+        let height = row_count as u16 + 2;
         let width = 18;
         let shell_width = 22;
         let x = anchor
@@ -170,37 +173,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let y = anchor.bottom().min(area.bottom().saturating_sub(height));
         if hits.pane_rects.iter().any(|(pane, _)| *pane == id) {
             let popup = Rect::new(x, y, width, height);
-            let mut rows = types
+            let rows = menu_rows
                 .iter()
-                .enumerate()
-                .map(|(i, (label, _))| Line::from(format!(" {} {label}", i + 1)))
+                .map(|row| Line::from(row.label.clone()))
                 .collect::<Vec<_>>();
-            let detach = Line::from(" d Detach");
-            rows.push(
-                if matches!(app.kind_in(id), crate::app::pane::Kind::Shell(_)) {
-                    detach
-                } else {
-                    detach.style(Style::new().fg(palette.muted))
-                },
-            );
-            rows.push(Line::from(format!(
-                " t Detached ({})",
-                app.detached_count()
-            )));
-            rows.push(Line::from(format!(
-                " n Notes ({})",
-                app.saved_notes().len()
-            )));
-            if active_notepad {
-                rows.push(Line::from(" r Rename note"));
-            }
-            if session_tab {
-                rows.push(Line::from(format!(
-                    " s Sessions ({})",
-                    app.active_session_entries().len()
-                )));
-                rows.push(Line::from(" h Discover"));
-            }
             frame.render_widget(Clear, popup);
             frame.render_widget(
                 Paragraph::new(rows)
@@ -209,7 +185,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 popup,
             );
             hits.tab_menu = Some(popup);
-            let trigger = Rect::new(popup.right() - 4, y + types.len() as u16, 3, 1);
+            let shell_row = menu_rows
+                .iter()
+                .position(|row| {
+                    matches!(row.action, crate::app::TabMenuAction::Type(index)
+                        if app
+                            .tab_types_in(id)
+                            .get(index)
+                            .is_some_and(|(_, kind)| kind.is_none()))
+                })
+                .unwrap_or(0);
+            let trigger = Rect::new(popup.right() - 4, popup.y + 1 + shell_row as u16, 3, 1);
             frame.buffer_mut().set_stringn(
                 trigger.x,
                 trigger.y,
@@ -258,116 +244,44 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 );
                 hits.shell_menu = Some((shell_popup, first));
             }
-            if app.detached_menu.is_some() {
-                let selected = app.detached_menu.as_ref().map_or(0, |menu| menu.selected);
-                let entries = app.detached_terminal_entries();
-                if !entries.is_empty() {
-                    let selected = selected.min(entries.len() - 1);
-                    let detached_width = 42u16.min(area.right().saturating_sub(popup.right()));
-                    if detached_width >= 10 {
-                        let count = entries
-                            .len()
-                            .min(usize::from(area.height.saturating_sub(2)));
-                        let first = (selected + 1).saturating_sub(count);
-                        let height = count as u16 + 2;
-                        let detached_popup = Rect::new(
-                            popup.right(),
-                            (y + types.len() as u16 + 1).min(area.bottom().saturating_sub(height)),
-                            detached_width,
-                            height,
-                        );
-                        let text_width = usize::from(detached_width.saturating_sub(3));
-                        let rows = entries
-                            .iter()
-                            .skip(first)
-                            .take(count)
-                            .enumerate()
-                            .map(|(offset, (shell, title, status))| {
-                                let line = Line::from(trunc(
-                                    &format!(" #{shell} {title} · {status}"),
-                                    text_width,
-                                ));
-                                if first + offset == selected {
-                                    line.style(
-                                        Style::new().fg(palette.background).bg(palette.accent),
-                                    )
-                                } else {
-                                    line
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        frame.render_widget(Clear, detached_popup);
-                        frame.render_widget(
-                            Paragraph::new(rows)
-                                .block(
-                                    Block::bordered()
-                                        .title(" Detached (Enter attach · x dismiss) "),
-                                )
-                                .style(Style::new().fg(Color::White).bg(palette.surface)),
-                            detached_popup,
-                        );
-                        for offset in 0..count {
-                            frame.buffer_mut().set_stringn(
-                                detached_popup.right() - 2,
-                                detached_popup.y + 1 + offset as u16,
-                                "×",
-                                1,
-                                Style::new().fg(Color::LightRed).bg(palette.surface),
-                            );
-                        }
-                        hits.detached_menu = Some((detached_popup, first));
-                    }
-                }
-            }
             if let Some(menu) = &app.note_menu {
                 let notes = app.saved_notes();
-                let count = notes.len();
-                let popup_height = (count.max(1) as u16 + 2)
-                    .min(area.height.saturating_sub(2))
-                    .max(3);
+                let count = notes.len() + 1;
+                let popup_height = (count as u16 + 2).min(area.height.saturating_sub(2)).max(3);
                 let note_popup = Rect::new(
                     popup.right(),
-                    (y + types.len() as u16 + 1).min(area.bottom().saturating_sub(popup_height)),
+                    (y + row_count as u16 + 1).min(area.bottom().saturating_sub(popup_height)),
                     38.min(area.right().saturating_sub(popup.right())),
                     popup_height,
                 );
-                let (rows, first) = if notes.is_empty() {
-                    (vec![Line::from(" No saved notes")], 0)
-                } else {
-                    let selected = menu.selected.min(count.saturating_sub(1));
-                    let visible = usize::from(popup_height.saturating_sub(2)).max(1);
-                    let first = (selected + 1).saturating_sub(visible);
-                    let rows = notes
-                        .iter()
-                        .enumerate()
-                        .skip(first)
-                        .take(visible)
-                        .map(|(index, note)| {
-                            let line = Line::from(format!(
-                                " {}",
-                                trunc(&note.title, 34)
-                            ));
-                            if index == selected {
-                                line.style(
-                                    Style::new().fg(palette.background).bg(palette.accent),
-                                )
-                            } else {
-                                line
-                            }
-                        })
-                        .collect();
-                    (rows, first)
-                };
+                let selected = menu.selected.min(count.saturating_sub(1));
+                let visible = usize::from(popup_height.saturating_sub(2)).max(1);
+                let first = (selected + 1).saturating_sub(visible);
+                let rows = (0..count)
+                    .skip(first)
+                    .take(visible)
+                    .map(|index| {
+                        let label = if index == 0 {
+                            " New note".to_owned()
+                        } else {
+                            format!(" {}", trunc(&notes[index - 1].title, 34))
+                        };
+                        let line = Line::from(label);
+                        if index == selected {
+                            line.style(Style::new().fg(palette.background).bg(palette.accent))
+                        } else {
+                            line
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 frame.render_widget(Clear, note_popup);
                 frame.render_widget(
                     Paragraph::new(rows)
-                        .block(Block::bordered().title(" Notes "))
+                        .block(Block::bordered().title(" Notepad "))
                         .style(Style::new().fg(Color::White).bg(palette.surface)),
                     note_popup,
                 );
-                if !notes.is_empty() {
-                    hits.note_menu = Some((note_popup, first));
-                }
+                hits.note_menu = Some((note_popup, first));
             }
             if app.session_menu.is_some() && app.discover_menu.is_none() {
                 let selected = app.session_menu.as_ref().map_or(0, |menu| menu.selected);
@@ -383,7 +297,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         let height = count as u16 + 2;
                         let session_popup = Rect::new(
                             popup.right(),
-                            (y + types.len() as u16 + 2).min(area.bottom().saturating_sub(height)),
+                            (y + row_count as u16 + 2).min(area.bottom().saturating_sub(height)),
                             session_width,
                             height,
                         );
@@ -451,7 +365,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .max(area.x);
                 let discover_popup = Rect::new(
                     x,
-                    (y + types.len() as u16 + 2).min(area.bottom().saturating_sub(height)),
+                    (y + row_count as u16 + 2).min(area.bottom().saturating_sub(height)),
                     discover_width,
                     height,
                 );
@@ -558,6 +472,89 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             hits.file_links.clear();
         }
     }
+    if app.detached_menu.is_some() {
+        let selected = app.detached_menu.as_ref().map_or(0, |menu| menu.selected);
+        let entries = app.detached_terminal_entries();
+        if !entries.is_empty() {
+            let selected = selected.min(entries.len() - 1);
+            let anchor_rect = app.detached_menu.as_ref().and_then(|menu| menu.anchor);
+            let available = if let Some(anchor) = anchor_rect {
+                42u16.min(area.width.saturating_sub(anchor.x.saturating_sub(area.x)))
+            } else {
+                42u16.min(
+                    area.right()
+                        .saturating_sub(hits.tab_menu.map_or(area.x, |popup| popup.right())),
+                )
+            };
+            if available >= 10 {
+                let count = entries
+                    .len()
+                    .min(usize::from(area.height.saturating_sub(2)));
+                let first = (selected + 1).saturating_sub(count);
+                let height = count as u16 + 2;
+                let position = if let Some(anchor) = anchor_rect {
+                    Some((
+                        anchor
+                            .x
+                            .min(area.right().saturating_sub(available))
+                            .max(area.x),
+                        anchor
+                            .bottom()
+                            .min(area.bottom().saturating_sub(height))
+                            .max(area.y),
+                    ))
+                } else {
+                    hits.tab_menu.map(|popup| {
+                        (
+                            popup.right(),
+                            popup
+                                .y
+                                .min(area.bottom().saturating_sub(height))
+                                .max(area.y),
+                        )
+                    })
+                };
+                if let Some((x, y)) = position {
+                    let detached_popup = Rect::new(x, y, available, height);
+                    let text_width = usize::from(available.saturating_sub(3));
+                    let rows = entries
+                        .iter()
+                        .skip(first)
+                        .take(count)
+                        .enumerate()
+                        .map(|(offset, (shell, title, status))| {
+                            let line = Line::from(trunc(
+                                &format!(" #{shell} {title} · {status}"),
+                                text_width,
+                            ));
+                            if first + offset == selected {
+                                line.style(Style::new().fg(palette.background).bg(palette.accent))
+                            } else {
+                                line
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    frame.render_widget(Clear, detached_popup);
+                    frame.render_widget(
+                        Paragraph::new(rows)
+                            .block(Block::bordered().title(" Detached (Enter attach · x dismiss) "))
+                            .style(Style::new().fg(Color::White).bg(palette.surface)),
+                        detached_popup,
+                    );
+                    for offset in 0..count {
+                        frame.buffer_mut().set_stringn(
+                            detached_popup.right() - 2,
+                            detached_popup.y + 1 + offset as u16,
+                            "×",
+                            1,
+                            Style::new().fg(Color::LightRed).bg(palette.surface),
+                        );
+                    }
+                    hits.detached_menu = Some((detached_popup, first));
+                }
+            }
+        }
+    }
     if let Some(prompt) = &app.custom_shell {
         draw_custom_shell(frame, prompt, &palette, " Shell executable and arguments ");
         hits.file_links.clear();
@@ -569,6 +566,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             prompt.error.as_deref(),
             &palette,
             " Rename note ",
+        );
+        hits.file_links.clear();
+    }
+    if let Some(prompt) = &app.shell_rename {
+        draw_path_prompt(
+            frame,
+            &prompt.input,
+            prompt.error.as_deref(),
+            &palette,
+            " Rename shell ",
         );
         hits.file_links.clear();
     }
@@ -764,6 +771,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             || app.layout_menu.is_some()
             || app.layout_name.is_some()
             || app.note_rename.is_some()
+            || app.shell_rename.is_some()
             || app.custom_shell.is_some()
             || app.confirm_quit
             || app.pending_discard.is_some()
@@ -1532,7 +1540,7 @@ fn git_checkout_label(repository: &crate::session::Repository) -> Option<String>
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+fn draw_header(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     let metrics = app.system_metrics;
     let usage = |value: Option<u8>| value.map_or("—".into(), |value| format!("{value}%"));
     let palette = app.theme.palette();
@@ -1584,13 +1592,23 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .find(|text| text.width() <= width)
         .unwrap_or(&compact);
     let detached = app.detached_count();
-    let text = if detached > 0 {
-        format!("{text} · {detached} detached")
-    } else {
-        text.to_owned()
+    let suffix = (detached > 0).then(|| format!(" · {detached} detached"));
+    let text = match &suffix {
+        Some(suffix) => format!("{text}{suffix}"),
+        None => text.to_owned(),
     };
     let metrics_area = Rect::new(area.x, area.y, metrics_width as u16, area.height);
-    f.render_widget(Paragraph::new(trunc(&text, metrics_width)), metrics_area);
+    let rendered = trunc(&text, metrics_width);
+    if let Some(suffix) = suffix.as_deref() {
+        if let Some(prefix) = rendered.strip_suffix(suffix) {
+            let x = metrics_area.x + UnicodeWidthStr::width(prefix) as u16;
+            let width = UnicodeWidthStr::width(suffix) as u16;
+            if width > 0 && x.saturating_add(width) <= metrics_area.right() {
+                hits.detached_indicator = Some(Rect::new(x, metrics_area.y, width, 1));
+            }
+        }
+    }
+    f.render_widget(Paragraph::new(rendered), metrics_area);
     if let Some(git) = git {
         if reserve > 0 {
             let git_area = Rect::new(

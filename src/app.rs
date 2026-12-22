@@ -86,6 +86,8 @@ pub struct ShellMenu {
 /// Selection state of the detached-terminal submenu of the tab menu.
 pub struct DetachedMenu {
     pub selected: usize,
+    /// Trigger rectangle when opened from the header recovery indicator.
+    pub anchor: Option<Rect>,
 }
 
 /// Selection state of the active-session submenu of the tab menu.
@@ -323,6 +325,8 @@ pub struct HitRects {
     pub shell_menu: Option<(Rect, usize)>,
     /// (popup, first visible row) for the detached-terminal submenu.
     pub detached_menu: Option<(Rect, usize)>,
+    /// Clickable detached-terminal recovery indicator in the top bar.
+    pub detached_indicator: Option<Rect>,
     /// (popup, first visible row) for the session-picker submenu.
     pub session_menu: Option<(Rect, usize)>,
     /// (popup, first visible row) for the saved-note picker submenu.
@@ -391,6 +395,30 @@ pub struct FileLink {
     pub url: String,
     /// The visible text, for the OSC 8 injection after the frame.
     pub text: String,
+}
+
+/// Open shell-tab rename prompt.
+pub struct ShellRename {
+    pub(crate) shell: ShellId,
+    pub(crate) input: PromptInput,
+    pub(crate) error: Option<String>,
+}
+
+/// One rendered/actionable row of the right-click tab dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabMenuAction {
+    Type(usize),
+    RenameNote(TabId),
+    RenameShell(ShellId),
+    Sessions,
+    Discover,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabMenuRow {
+    pub(crate) label: String,
+    pub(crate) action: TabMenuAction,
+    pub(crate) submenu: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -584,6 +612,7 @@ pub struct App {
     pub(crate) notepad_paste_menu: Option<NotepadPasteMenu>,
     pub(crate) note_menu: Option<NoteMenu>,
     pub(crate) note_rename: Option<NoteRename>,
+    pub(crate) shell_rename: Option<ShellRename>,
     pub(crate) quit_after_save_failure: bool,
     retention_rx: Option<std::sync::mpsc::Receiver<crate::pty::retention::RetentionReport>>,
     quit_retention_triggered: bool,
@@ -1042,6 +1071,7 @@ impl App {
             notepad_paste_menu: None,
             note_menu: None,
             note_rename: None,
+            shell_rename: None,
             quit_after_save_failure: false,
             retention_rx: None,
             quit_retention_triggered: false,
@@ -2142,6 +2172,7 @@ impl App {
         self.detached_menu = None;
         self.session_menu = None;
         self.discover_menu = None;
+        self.note_menu = None;
         self.shell_menu = Some(ShellMenu {
             choices: crate::shell::detected(),
             selected: 0,
@@ -2160,12 +2191,15 @@ impl App {
         let Some(path) = menu.choices.get(index).cloned() else {
             return;
         };
-        if let Some((id, _)) = self.tab_menu.take() {
-            self.shell_menu = None;
-            self.detached_menu = None;
-            self.session_menu = None;
-            self.discover_menu = None;
-            self.win.layout.set_focus(id);
+        let options = crate::pty::ShellOptions::default();
+        if self.tab_menu.is_some() {
+            if let Err(error) = self.replace_clicked_with_shell(&path, &options) {
+                if self.feedback.is_none() {
+                    self.feedback = Some(format!("Cannot replace tab · {error}"));
+                }
+                self.close_tab_menu();
+            }
+        } else {
             self.open_shell_with(&path);
         }
     }
@@ -2179,19 +2213,18 @@ impl App {
         if !path.metadata()?.is_file() {
             return Err(std::io::Error::other("Choose an executable file."));
         }
-        if let Some((id, _)) = self.tab_menu {
-            self.win.layout.set_focus(id);
-        }
         let options = crate::pty::ShellOptions {
             args: args.to_vec(),
             ..Default::default()
         };
-        self.try_open_shell_with_options(&path, &options)?;
-        self.tab_menu = None;
-        self.shell_menu = None;
-        self.detached_menu = None;
-        self.session_menu = None;
-        self.discover_menu = None;
+        if self.tab_menu.is_some() {
+            self.replace_clicked_with_shell(&path, &options)
+                .map_err(std::io::Error::other)?;
+        } else {
+            self.try_open_shell_with_options(&path, &options)?;
+        }
+        self.custom_shell = None;
+        self.close_tab_menu();
         Ok(())
     }
 
@@ -2353,6 +2386,11 @@ impl App {
         }
         if let Some(prompt) = &mut self.layout_name {
             prompt.input.paste(text);
+            return;
+        }
+        if let Some(prompt) = &mut self.shell_rename {
+            prompt.input.paste(text);
+            prompt.error = None;
             return;
         }
         if let Some(prompt) = &mut self.note_rename {
@@ -2613,6 +2651,8 @@ mod shell_identity_tests;
 mod shortcut_tests;
 #[cfg(test)]
 mod storage_tests;
+#[cfg(test)]
+mod tab_interaction_tests;
 #[cfg(test)]
 mod tab_strip_tests;
 #[cfg(test)]

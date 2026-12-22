@@ -848,6 +848,7 @@ impl App {
         self.win.empty_notepads.clear();
         self.note_menu = None;
         self.note_rename = None;
+        self.shell_rename = None;
         // Reservations belong to the replaced strips; an accepted restore repopulates
         // this for its own fresh shells after this call.
         self.win.pending_shells.clear();

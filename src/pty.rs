@@ -235,6 +235,12 @@ impl PtyTab {
         self.options.title.as_deref().unwrap_or(&self.title)
     }
 
+    /// Set or clear the configured display name without touching the process,
+    /// emulator, executable or launch configuration.
+    pub(crate) fn set_tab_title(&mut self, title: Option<String>) {
+        self.options.title = title;
+    }
+
     pub(crate) fn spawn_configured_with_options(
         cols: u16,
         rows: u16,

@@ -486,6 +486,10 @@ impl App {
             .map(|at| at.saturating_duration_since(now))
     }
 
+    pub(crate) fn note_menu_len(&self) -> usize {
+        self.saved_notes().len() + 1
+    }
+
     pub(crate) fn open_saved_note(
         &mut self,
         pane: crate::bsp::PaneId,
@@ -508,21 +512,35 @@ impl App {
         if let Some((owner, tab)) = existing {
             self.win.layout.set_focus(owner);
             self.activate_tab(owner, tab);
-            self.tab_menu = None;
-            self.note_menu = None;
+            self.close_tab_menu();
             return Some(tab);
         }
-        self.ensure_strip(pane);
         let loaded = load_note(self.notes_directory.as_deref(), &id);
         let title = loaded.title.clone().unwrap_or_else(|| "Notepad".to_owned());
         let mut doc = NotepadDoc::from_loaded(id.clone(), title, loaded);
-        if doc.document().missing {
-            self.feedback = Some(format!(
-                "Note file missing or unreadable · {}",
-                doc.document().title
-            ));
-        }
+        let missing = doc.document().missing;
+        let doc_title = doc.document().title.clone();
         doc.clamp_cursor();
+        if let (Some((pane, _)), Some(target)) = (self.tab_menu, self.tab_menu_target_tab()) {
+            let Some(index) = self.prepare_tab_replacement(pane, target) else {
+                self.close_tab_menu();
+                return None;
+            };
+            let tab_id = self.win.allocate_tab_id();
+            let tab = Tab::new(tab_id, TabKind::Notepad);
+            self.win.layout.set_focus(pane);
+            let inserted = self.commit_tab_replacement(pane, target, index, tab)?;
+            self.win.notepads.insert(inserted, doc);
+            self.win.empty_notepads.remove(&pane);
+            if missing {
+                self.feedback = Some(format!("Note file missing or unreadable · {doc_title}"));
+            }
+            return Some(inserted);
+        }
+        self.ensure_strip(pane);
+        if missing {
+            self.feedback = Some(format!("Note file missing or unreadable · {doc_title}"));
+        }
         self.win.layout.set_focus(pane);
         let tab_id = self.win.allocate_tab_id();
         let tab = Tab::new(tab_id, TabKind::Notepad);
@@ -532,23 +550,63 @@ impl App {
         }
         self.win.notepads.insert(tab_id, doc);
         self.win.empty_notepads.remove(&pane);
-        self.tab_menu = None;
-        self.note_menu = None;
+        self.close_tab_menu();
         Some(tab_id)
     }
 
+    /// Create a fresh persistent note in the clicked tab's position.
+    pub(crate) fn replace_clicked_with_new_note(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        target: Tab,
+    ) -> Option<TabId> {
+        let index = self.prepare_tab_replacement(pane, target)?;
+        let tab_id = self.win.allocate_tab_id();
+        let tab = Tab::new(tab_id, TabKind::Notepad);
+        self.win.layout.set_focus(pane);
+        let inserted = self.commit_tab_replacement(pane, target, index, tab)?;
+        self.win.notepads.insert(
+            inserted,
+            NotepadDoc::new_persistent(NoteId::generate(), "Notepad".to_owned()),
+        );
+        self.win.empty_notepads.remove(&pane);
+        Some(inserted)
+    }
+
     pub(crate) fn open_note_menu(&mut self) {
+        if self.tab_menu.is_none() {
+            return;
+        }
+        self.shell_menu = None;
+        self.detached_menu = None;
+        self.session_menu = None;
+        self.discover_menu = None;
         self.note_menu = Some(NoteMenu::default());
     }
 
+    /// Unified Notepad picker: index 0 creates a new note, later indices
+    /// select saved notes in the existing display order.
     pub(crate) fn choose_note_menu(&mut self, index: usize) {
-        let Some((pane, _)) = self.tab_menu.take() else {
+        let Some((pane, _)) = self.tab_menu else {
             self.note_menu = None;
             return;
         };
+        let target = self.tab_menu_target_tab();
         self.note_menu = None;
+        if index == 0 {
+            if let Some(target) = target {
+                if self.replace_clicked_with_new_note(pane, target).is_none() {
+                    self.close_tab_menu();
+                }
+            } else {
+                self.add_notepad_tab(pane);
+                self.close_tab_menu();
+            }
+            return;
+        }
         let notes = self.saved_notes();
-        let Some(note) = notes.get(index) else {
+        let Some(note) = notes.get(index - 1) else {
+            self.close_tab_menu();
             return;
         };
         self.open_saved_note(pane, note.id.clone());
@@ -570,8 +628,7 @@ impl App {
             },
             error: None,
         });
-        self.tab_menu = None;
-        self.note_menu = None;
+        self.close_tab_menu();
     }
 
     pub(crate) fn rename_note_tab(&mut self, tab: TabId, title: String) -> Result<(), String> {

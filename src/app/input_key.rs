@@ -218,11 +218,7 @@ impl App {
         if let Some(mut prompt) = self.custom_shell.take() {
             match key.code {
                 KeyCode::Esc => {
-                    self.tab_menu = None;
-                    self.shell_menu = None;
-                    self.detached_menu = None;
-                    self.session_menu = None;
-                    self.discover_menu = None;
+                    self.close_tab_menu();
                 }
                 KeyCode::Enter => {
                     let text = prompt.input.text.iter().collect::<String>();
@@ -280,6 +276,26 @@ impl App {
                     prompt.input.edit(key);
                     prompt.error = None;
                     self.note_rename = Some(prompt);
+                    return;
+                }
+            }
+        }
+
+        if let Some(mut prompt) = self.shell_rename.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_shell_rename();
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.shell_rename = Some(prompt);
+                    self.submit_shell_rename();
+                    return;
+                }
+                _ => {
+                    prompt.input.edit(key);
+                    prompt.error = None;
+                    self.shell_rename = Some(prompt);
                     return;
                 }
             }
@@ -380,9 +396,32 @@ impl App {
             self.handle_settings_key(key);
             return;
         }
+        if self.detached_menu.is_some() {
+            let count = self.detached_terminals().len();
+            let selected = self.detached_menu.as_ref().map_or(0, |menu| menu.selected);
+            match key.code {
+                KeyCode::Esc | KeyCode::Left => self.detached_menu = None,
+                KeyCode::Up => {
+                    if let Some(menu) = &mut self.detached_menu {
+                        menu.selected = menu.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(menu) = &mut self.detached_menu {
+                        menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter => self.choose_detached(selected, false),
+                KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
+                    self.choose_detached(selected, true);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.tab_menu.is_some() {
             if self.note_menu.is_some() {
-                let count = self.saved_notes().len();
+                let count = self.note_menu_len();
                 let selected = self.note_menu.as_ref().map_or(0, |menu| menu.selected);
                 match key.code {
                     KeyCode::Esc | KeyCode::Left => self.note_menu = None,
@@ -397,29 +436,6 @@ impl App {
                         }
                     }
                     KeyCode::Enter => self.choose_note_menu(selected),
-                    _ => {}
-                }
-                return;
-            }
-            if self.detached_menu.is_some() {
-                let count = self.detached_terminals().len();
-                let selected = self.detached_menu.as_ref().map_or(0, |menu| menu.selected);
-                match key.code {
-                    KeyCode::Esc | KeyCode::Left => self.detached_menu = None,
-                    KeyCode::Up => {
-                        if let Some(menu) = &mut self.detached_menu {
-                            menu.selected = menu.selected.saturating_sub(1);
-                        }
-                    }
-                    KeyCode::Down => {
-                        if let Some(menu) = &mut self.detached_menu {
-                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
-                        }
-                    }
-                    KeyCode::Enter => self.choose_detached(selected, false),
-                    KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace => {
-                        self.choose_detached(selected, true);
-                    }
                     _ => {}
                 }
                 return;
@@ -532,24 +548,18 @@ impl App {
                 return;
             }
             match key.code {
-                KeyCode::Esc => {
-                    self.tab_menu = None;
-                    self.shell_menu = None;
-                    self.detached_menu = None;
-                    self.session_menu = None;
-                    self.discover_menu = None;
-                    self.note_menu = None;
-                }
+                KeyCode::Esc => self.close_tab_menu(),
                 KeyCode::Right => self.open_shell_menu(),
-                KeyCode::Char('d') if key.modifiers.is_empty() => self.detach_from_tab_menu(),
                 KeyCode::Char('t') if key.modifiers.is_empty() => self.open_detached_menu(),
                 KeyCode::Char('n') if key.modifiers.is_empty() => self.open_note_menu(),
                 KeyCode::Char('r') if key.modifiers.is_empty() => {
-                    let pane = self.win.layout.focus();
-                    if self.kind_in(pane) == pane::Kind::Notepad {
-                        if let Some(tab) = self.effective_tab_id(pane) {
-                            self.begin_note_rename(tab);
-                        }
+                    if let Some(row) = self.tab_menu_rows().into_iter().find(|row| {
+                        matches!(
+                            row.action,
+                            TabMenuAction::RenameNote(_) | TabMenuAction::RenameShell(_)
+                        )
+                    }) {
+                        self.perform_tab_menu_action(row.action);
                     }
                 }
                 KeyCode::Char('s') if key.modifiers.is_empty() => {

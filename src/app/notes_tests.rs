@@ -344,16 +344,17 @@ fn close_and_reopen_notes_reuses_open_document_and_titles() {
     assert!(note_file(&notes, &alpha_id).is_file());
     assert!(note_file(&notes, &beta_id).is_file());
 
-    // Reopen through the existing tab resource menu: right-click menu -> Notes -> Enter.
+    // Reopen through the unified Notepad entry: tab menu -> 6 Notepad -> picker.
     app.win.layout.set_focus(pane);
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('6'), KeyModifiers::NONE);
     assert!(app.note_menu.is_some());
     let index = app
         .saved_notes()
         .iter()
         .position(|note| note.id == alpha_id)
-        .expect("Alpha listed");
+        .expect("Alpha listed")
+        + 1;
     for _ in 0..index {
         key(&mut app, KeyCode::Down, KeyModifiers::NONE);
     }

@@ -476,6 +476,7 @@ impl App {
             || self.custom_shell.is_some()
             || self.layout_name.is_some()
             || self.note_rename.is_some()
+            || self.shell_rename.is_some()
             || self.export_prompt.is_some()
         {
             if self.settings_open && self.settings_page == SettingsPage::DataStorage {
@@ -484,6 +485,16 @@ impl App {
             return;
         }
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some(rect) = self
+                .hits
+                .detached_indicator
+                .filter(|rect| rect.contains((m.column, m.row).into()))
+            {
+                self.layout_menu = None;
+                self.bottom_menu = None;
+                self.open_detached_menu_at(rect);
+                return;
+            }
             if let Some(&(pane, _)) =
                 self.hits
                     .detail_settings_buttons
@@ -706,40 +717,8 @@ impl App {
             }
             return;
         }
-        if self.tab_menu.is_some() {
-            let point = (m.column, m.row).into();
-            if let Some((popup, first)) = self
-                .hits
-                .note_menu
-                .filter(|(area, _)| area.contains(point))
-            {
-                let count = self.saved_notes().len();
-                match m.kind {
-                    MouseEventKind::ScrollUp => {
-                        if let Some(menu) = &mut self.note_menu {
-                            menu.selected = menu.selected.saturating_sub(1);
-                        }
-                    }
-                    MouseEventKind::ScrollDown => {
-                        if let Some(menu) = &mut self.note_menu {
-                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
-                        }
-                    }
-                    MouseEventKind::Down(MouseButton::Left)
-                        if m.row > popup.y
-                            && m.row < popup.bottom() - 1
-                            && m.column > popup.x
-                            && m.column < popup.right() - 1 =>
-                    {
-                        let index = first + usize::from(m.row - popup.y - 1);
-                        if index < count {
-                            self.choose_note_menu(index);
-                        }
-                    }
-                    _ => {}
-                }
-                return;
-            }
+        let point = (m.column, m.row).into();
+        if self.detached_menu.is_some() {
             if let Some((popup, first)) = self
                 .hits
                 .detached_menu
@@ -766,6 +745,43 @@ impl App {
                         let index = first + usize::from(m.row - popup.y - 1);
                         let terminate = m.column == popup.right().saturating_sub(2);
                         self.choose_detached(index, terminate);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if !matches!(m.kind, MouseEventKind::Down(_)) {
+                return;
+            }
+            self.detached_menu = None;
+            return;
+        }
+        if self.tab_menu.is_some() {
+            if let Some((popup, first)) =
+                self.hits.note_menu.filter(|(area, _)| area.contains(point))
+            {
+                let count = self.note_menu_len();
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        if let Some(menu) = &mut self.note_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(menu) = &mut self.note_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if m.row > popup.y
+                            && m.row < popup.bottom() - 1
+                            && m.column > popup.x
+                            && m.column < popup.right() - 1 =>
+                    {
+                        let index = first + usize::from(m.row - popup.y - 1);
+                        if index < count {
+                            self.choose_note_menu(index);
+                        }
                     }
                     _ => {}
                 }
@@ -855,10 +871,6 @@ impl App {
                 }
                 return;
             }
-            if self.detached_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
-                return;
-            }
-            self.detached_menu = None;
             if self.discover_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
                 return;
             }
@@ -916,40 +928,18 @@ impl App {
             {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) {
                     let row = usize::from(m.row - area.y);
-                    let types = self.tab_types().len();
-                    let active_notepad = self
-                        .effective_tab_id(self.win.layout.focus())
-                        .is_some_and(|tab| {
-                            self.kind_in(self.win.layout.focus()) == pane::Kind::Notepad
-                                && self.notepad_tab_title(tab).is_some()
-                        });
-                    let session_base =
-                        types + 3 + usize::from(active_notepad);
-                    if row > 0 && row <= types {
-                        self.choose_tab_type(row - 1);
-                    } else if row == types + 1 {
-                        self.detach_from_tab_menu();
-                    } else if row == types + 2 {
-                        self.open_detached_menu();
-                    } else if row == types + 3 {
-                        self.open_note_menu();
-                    } else if active_notepad && row == types + 4 {
-                        if let Some(tab) = self.effective_tab_id(self.win.layout.focus()) {
-                            self.begin_note_rename(tab);
-                        }
-                    } else if self.tab_menu_on_session_tab() && row == session_base + 1 {
-                        self.open_session_menu();
-                    } else if self.tab_menu_on_session_tab() && row == session_base + 2 {
-                        self.open_discover_menu();
+                    let action = if row > 0 {
+                        self.tab_menu_rows().get(row - 1).map(|row| row.action)
+                    } else {
+                        None
+                    };
+                    if let Some(action) = action {
+                        self.perform_tab_menu_action(action);
                     }
                 }
                 return;
             }
-            self.tab_menu = None;
-            self.shell_menu = None;
-            self.detached_menu = None;
-            self.session_menu = None;
-            self.discover_menu = None;
+            self.close_tab_menu();
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 return;
             }
@@ -1013,13 +1003,20 @@ impl App {
                 .iter()
                 .find(|(_, _, rect)| rect.contains((m.column, m.row).into()))
             {
-                self.win.layout.set_focus(id);
-                self.tab_menu = Some((id, anchor));
-                self.tab_menu_tab = Some(tab_id);
-                self.shell_menu = None;
-                self.detached_menu = None;
-                self.session_menu = None;
-                self.discover_menu = None;
+                if self
+                    .win
+                    .tab_strip(id)
+                    .is_some_and(|strip| strip.contains(tab_id))
+                {
+                    self.win.layout.set_focus(id);
+                    self.tab_menu = Some((id, anchor));
+                    self.tab_menu_tab = Some(tab_id);
+                    self.shell_menu = None;
+                    self.detached_menu = None;
+                    self.session_menu = None;
+                    self.discover_menu = None;
+                    self.note_menu = None;
+                }
             }
             return;
         }

@@ -287,6 +287,9 @@ impl App {
         if let Some(pane) = pane {
             self.win.layout.set_focus(pane);
             self.bind_pane_session(pane, session, tab);
+            if let Some(tab) = tab {
+                self.activate_tab(pane, tab);
+            }
             let target = tab
                 .and_then(|tab| self.win.tab_strip(pane)?.tab(tab))
                 .and_then(|tab| match tab.kind() {
@@ -411,6 +414,9 @@ impl App {
         } else {
             if let Some(pane) = pane {
                 self.bind_pane_session(pane, session, tab);
+                if let Some(tab) = tab {
+                    self.activate_tab(pane, tab);
+                }
             } else if let Some(view) = self.default_view_id() {
                 self.bind_session_view(view, session);
             }

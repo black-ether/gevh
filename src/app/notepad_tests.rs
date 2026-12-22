@@ -184,12 +184,15 @@ fn notepad_tabs_are_independent_and_open_through_resource_interface() {
 
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     app.choose_tab_type(notepad_index);
+    assert!(app.note_menu.is_some(), "Notepad entry opens the unified picker");
+    app.choose_note_menu(0);
     app.handle_paste("first note");
     let first = app.win.tab_strip(pane).unwrap().active_tab().unwrap().id();
 
-    app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    app.choose_tab_type(notepad_index);
-    assert_ne!(app.win.tab_strip(pane).unwrap().active_tab().unwrap().id(), first);
+    // Additional tabs are created through the Plus/creation path; the selected
+    // Notepad tab still owns an independent document.
+    let second = app.add_notepad_tab(pane);
+    assert_ne!(second, first);
     app.handle_paste("second note");
     let second = app.win.tab_strip(pane).unwrap().active_tab().unwrap().id();
 
