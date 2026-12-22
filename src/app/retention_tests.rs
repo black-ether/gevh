@@ -549,8 +549,8 @@ fn removing_a_session_invalidates_references_without_cross_session_fallback() {
     assert!(app.view_record(view).is_none());
     assert_eq!(
         app.detail_view(detail).unwrap().pinned,
-        Some(pinned.clone()),
-        "the pin still names the removed session"
+        None,
+        "a released session clears stale pinned targets"
     );
     assert_eq!(
         app.detail_id(detail),
@@ -558,22 +558,17 @@ fn removing_a_session_invalidates_references_without_cross_session_fallback() {
         "it never resolves to another session"
     );
     assert_eq!(app.slot_in_wall(&pinned, WallMode::Round), None);
+    assert_eq!(app.detail_view(detail).unwrap().viewport.event, None);
     app.prepare_detail(detail);
-    assert_eq!(
-        app.detail_view(detail).unwrap().pinned,
-        Some(pinned),
-        "preparing the detail keeps the removed pin for its unavailable state"
-    );
+    assert_eq!(app.detail_view(detail).unwrap().pinned, None);
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
         .unwrap();
     let rendered = terminal.backend().to_string();
-    assert!(
-        rendered.contains("Session unavailable"),
-        "removed pinned content renders unavailable: {rendered}"
-    );
+    assert!(!rendered.contains("second"), "{rendered}");
+    assert!(rendered.contains("no event selected"), "{rendered}");
 }
 
 #[test]

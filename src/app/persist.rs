@@ -19,21 +19,17 @@ enum TabSlot {
     /// A terminal tab and the shell it must run. `None` is the generic token written before shells
     /// were recorded, which keeps following whatever default shell the next launch has.
     Terminal(Option<std::path::PathBuf>),
+    /// An explicit empty pane with no active tab content.
+    Empty,
 }
 
 impl TabSlot {
-    fn of(kind: pane::Kind) -> Self {
-        match kind {
-            pane::Kind::Shell(_) => Self::Terminal(None),
-            kind => Self::Named(kind),
-        }
-    }
-
     /// What field 2 writes for this tab. A terminal's shell lives in the strip, not in this name.
     fn active_name(&self) -> String {
         match self {
             Self::Terminal(_) => TERMINAL_TOKEN.to_owned(),
             Self::Named(kind) => kind.config_name().expect("named tabs are serializable"),
+            Self::Empty => "empty".to_owned(),
         }
     }
 
@@ -45,6 +41,7 @@ impl TabSlot {
                 escape_shell(&shell.to_string_lossy())
             ),
             Self::Named(kind) => kind.config_name().expect("named tabs are serializable"),
+            Self::Empty => "empty".to_owned(),
         }
     }
 
@@ -58,6 +55,9 @@ impl TabSlot {
         }
         if token == TERMINAL_TOKEN {
             return Some(Self::Terminal(None));
+        }
+        if token == "empty" {
+            return Some(Self::Empty);
         }
         match pane::Kind::from_config(token)? {
             // Session tab indices start at one, so zero is a corrupt entry rather than a tab.
@@ -186,6 +186,23 @@ fn parse_tab_strip(
     }
     if slots.is_empty() || index >= slots.len() {
         return None;
+    }
+    if slots.contains(&TabSlot::Empty) {
+        if slots != [TabSlot::Empty] || index != 0 || active_name != "empty" || !extra.is_empty() {
+            return None;
+        }
+        let mut declared = hidden.to_vec();
+        let mut closed = [
+            pane::Kind::Wall,
+            pane::Kind::Detail,
+            pane::Kind::Answer,
+            pane::Kind::System,
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        closed.sort_by_key(|kind| kind.config_name());
+        declared.sort_by_key(|kind| kind.config_name());
+        return (closed == declared).then_some(ParsedPane { slots, active: 0 });
     }
     match (&slots[index], pane::Kind::from_config(active_name)) {
         (TabSlot::Terminal(_), None) if active_name == TERMINAL_TOKEN => {}
@@ -324,14 +341,8 @@ impl App {
             }
         }
         if slots.is_empty() {
-            // A pane always shows something, so the line has to name a tab even in a degenerate
-            // state where every default is closed.
-            let fallback = self.active_pane_kind(id);
-            let fallback = match fallback.config_name() {
-                Some(_) => fallback,
-                None => pane::Kind::Detail,
-            };
-            slots.push(TabSlot::of(fallback));
+            // An empty pane has its own explicit persisted state, never a fake tab.
+            slots.push(TabSlot::Empty);
             active_index = Some(0);
         }
         let index = active_index.unwrap_or(0).min(slots.len() - 1);
@@ -394,9 +405,14 @@ impl App {
         for id in pane_ids {
             let parsed_pane = parsed.remove(&id)?;
             let mut strip = TabStrip::new();
+            if parsed_pane.slots == [TabSlot::Empty] {
+                self.win.tabs.insert(id, strip);
+                continue;
+            }
             let mut tab_ids = Vec::with_capacity(parsed_pane.slots.len());
             for slot in parsed_pane.slots {
                 let tab = match slot {
+                    TabSlot::Empty => continue,
                     TabSlot::Named(kind) => match kind {
                         pane::Kind::Wall => {
                             let view = self.allocate_session_view_with(session, true);
@@ -420,7 +436,7 @@ impl App {
                             let tab_id = self.win.allocate_tab_id();
                             Tab::new(tab_id, TabKind::System)
                         }
-                        pane::Kind::Shell(_) => continue,
+                        pane::Kind::Shell(_) | pane::Kind::Empty => continue,
                     },
                     TabSlot::Terminal(path) => {
                         let shell = self.reserve_shell_id();

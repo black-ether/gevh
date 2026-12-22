@@ -494,12 +494,10 @@ impl App {
                 return Some(session);
             }
         }
-        self.detail_session(pane)
-            .or_else(|| {
-                self.default_view_id()
-                    .and_then(|view| self.win.views.get(view).session)
-            })
-            .or_else(|| self.ws.default_session_id())
+        self.detail_session(pane).or_else(|| {
+            self.default_view_id()
+                .and_then(|view| self.win.views.get(view).session)
+        })
     }
 
     pub(crate) fn detail_pane_pinned(&self, pane: crate::bsp::PaneId) -> bool {

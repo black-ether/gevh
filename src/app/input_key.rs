@@ -529,7 +529,10 @@ impl App {
             self.drag = None;
             self.detail_scroll_drag = None;
             self.shell_scroll_drag = None;
-            if !matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_)) {
+            if !matches!(
+                self.kind(),
+                pane::Kind::Wall | pane::Kind::SessionTab(_) | pane::Kind::Empty
+            ) {
                 if let Some(id) = self
                     .win
                     .tabs

@@ -180,8 +180,9 @@ fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
     app.handle_key(close, 5);
     app.handle_key(close, 5);
     app.handle_key(close, 5);
-    assert_eq!(app.kind(), pane::Kind::System);
-    assert!(app.tab_is_open(id, pane::Kind::System));
+    assert_eq!(app.kind(), pane::Kind::Empty);
+    assert!(app.win.tab_strip(id).unwrap().tabs().is_empty());
+    assert_eq!(app.win.layout.pane_count(), 1);
     assert!(!app.can_close_focused_tab());
 }
 
@@ -280,7 +281,7 @@ fn the_wall_pane_can_be_closed_when_it_is_not_the_last() {
 }
 
 #[test]
-fn closing_final_session_tab_keeps_pane_and_reuses_empty_session_presentation() {
+fn closing_final_session_tab_keeps_pane_as_explicit_empty_state() {
     let session =
         crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
             .unwrap();
@@ -299,8 +300,9 @@ fn closing_final_session_tab_keeps_pane_and_reuses_empty_session_presentation() 
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 5);
     assert_eq!(app.win.layout.pane_count(), 1);
     assert!(!app.quit && !app.confirm_quit);
-    assert!(app.tab_is_open(pane, pane::Kind::Wall));
-    assert_eq!(app.view_session_binding(view), None);
+    assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
+    assert_eq!(app.kind_in(pane), pane::Kind::Empty);
+    assert!(!app.tab_is_open(pane, pane::Kind::Wall));
     assert!(app.ws.get(session_id).is_none());
     assert!(!app.can_close_focused_tab());
 

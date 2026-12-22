@@ -509,11 +509,17 @@ impl App {
     }
 
     /// Explicitly remove one session record. Associated terminals stay alive;
-    /// views and Detail targets naming the removed identity become unresolved.
+    /// views naming the removed identity stay unresolved, while Detail/Answer
+    /// state, search results and selections associated with the released
+    /// resource are discarded so stale content is never reachable through them.
     pub(crate) fn remove_session_record(&mut self, session: SessionId) -> bool {
         let loading = self.ws.get(session).and_then(SessionRecord::loading);
         if let Some(loading) = loading {
             self.loader.cancel(loading.request);
+        }
+        let existed = self.ws.get(session).is_some();
+        if existed {
+            self.purge_session_dependents(session);
         }
         let was_playback = self.ws.playback_id() == Some(session);
         let removed = self.ws.remove_session(session, self.mode);
@@ -525,5 +531,86 @@ impl App {
             self.hits = HitRects::default();
         }
         removed
+    }
+
+    /// Discard every cached Detail/Answer document, Flow viewport, search
+    /// result and text selection associated with a released session.
+    pub(crate) fn purge_session_dependents(&mut self, session: SessionId) {
+        let panes: Vec<crate::bsp::PaneId> = self
+            .win
+            .layout
+            .panes(Rect::default())
+            .into_iter()
+            .map(|pane| pane.id)
+            .collect();
+        let mut affected_panes = Vec::new();
+        let mut affected_details = Vec::new();
+        for pane in panes {
+            let Some(tab) = self.detail_tab_id(pane) else {
+                continue;
+            };
+            let detail = self.win.details.get(&tab);
+            let names_session = detail.is_some_and(|detail| {
+                detail
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|target| target.session == session)
+                    || detail
+                        .viewport
+                        .event
+                        .as_ref()
+                        .is_some_and(|target| target.session == session)
+                    || detail
+                        .flow
+                        .wall_selection_seen
+                        .as_ref()
+                        .and_then(|seen| seen.as_ref())
+                        .is_some_and(|target| target.session == session)
+            });
+            if names_session || self.detail_session(pane) == Some(session) {
+                affected_panes.push(pane);
+                affected_details.push(tab);
+            }
+            if let Some(answer_tab) = self.answer_tab_id(pane) {
+                let answer_names = self
+                    .win
+                    .answers
+                    .get(&answer_tab)
+                    .and_then(|viewport| viewport.event.as_ref())
+                    .is_some_and(|target| target.session == session)
+                    || self.answer_session() == Some(session);
+                if answer_names {
+                    self.win.answers.remove(&answer_tab);
+                }
+            }
+        }
+        for tab in affected_details {
+            if let Some(detail) = self.win.details.get_mut(&tab) {
+                *detail = DetailView::default();
+            }
+        }
+        if self
+            .detail_scroll_drag
+            .is_some_and(|(pane, _)| affected_panes.contains(&pane))
+        {
+            self.detail_scroll_drag = None;
+        }
+        if self.selection.as_ref().is_some_and(|selection| {
+            selection
+                .detail_parts()
+                .is_some_and(|(key, _, _)| key.session == session)
+                || (selection.area.kind == pane::Kind::Detail
+                    && affected_panes.contains(&selection.area.pane))
+        }) {
+            self.clear_text_selection();
+        }
+        if self
+            .session_search
+            .as_ref()
+            .is_some_and(|search| search.session == session)
+        {
+            self.session_search = None;
+        }
+        self.closed_searches.remove(&session);
     }
 }

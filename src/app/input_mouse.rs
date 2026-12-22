@@ -1162,7 +1162,7 @@ impl App {
                             tab.history_wheel(m.kind);
                         }
                     }
-                    pane::Kind::System => {}
+                    pane::Kind::System | pane::Kind::Empty => {}
                     pane::Kind::Wall | pane::Kind::SessionTab(_) => {
                         if let Some(view) = self.session_view(id) {
                             self.note_session_input(view);

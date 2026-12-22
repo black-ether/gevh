@@ -1475,7 +1475,9 @@ fn closing_final_external_session_tab_does_not_kill_harness_or_rebind_on_discove
     app.close_focused_tab();
     assert_eq!(app.win.layout.pane_count(), 1);
     assert!(!app.quit && !app.confirm_quit);
-    assert_eq!(app.view_session_binding(view), None);
+    assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
+    assert_eq!(app.kind_in(pane), pane::Kind::Empty);
+    assert!(!app.win.views.contains(view));
     assert!(app.ws.get(id).is_none());
     assert!(app.ws.is_removed_recording(&path));
 
@@ -1505,7 +1507,8 @@ fn closing_final_external_session_tab_does_not_kill_harness_or_rebind_on_discove
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(record_for_thread(&app, "thread-close"), None);
-    assert_eq!(app.view_session_binding(view), None);
+    assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
+    assert_eq!(app.kind_in(pane), pane::Kind::Empty);
     assert!(std::fs::metadata(&path).unwrap().len() > 0);
     drop(app);
     cleanup(&root);

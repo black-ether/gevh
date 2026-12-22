@@ -331,10 +331,9 @@ fn empty_session_view_and_completed_open_recording_bottom_status() {
     }
     app.set_kind_in(pane, pane::Kind::Wall);
     app.close_focused_tab();
-    assert_eq!(
-        app.view_session_binding(app.pane_session_view(pane).unwrap()),
-        None
-    );
+    assert_eq!(app.kind_in(pane), pane::Kind::Empty);
+    assert_eq!(app.pane_session_view(pane), None);
+    assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
     let row = bottom_row(&mut app, 160, 24);
     assert!(!row.contains("…22223333"), "{row}");
     assert!(!row.contains("Alpha"), "{row}");

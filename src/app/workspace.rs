@@ -704,6 +704,7 @@ impl Workspace {
     }
 
     /// The default inspection target, when one exists.
+    #[cfg(test)]
     pub(crate) fn default_session_id(&self) -> Option<SessionId> {
         self.default_session
     }

@@ -2679,6 +2679,7 @@ fn draw_pane(
         }
         Kind::System => Rect::new(body.x + 2, body.y, body.width - 2, 1),
         Kind::Shell(_) => Rect::new(body.x, body.y, body.width - 1, body.height),
+        Kind::Empty => Rect::default(),
         _ => body,
     };
     match kind {
@@ -2700,6 +2701,24 @@ fn draw_pane(
         crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
         crate::app::pane::Kind::Answer => draw_answer(f, app, id, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
+        crate::app::pane::Kind::Empty => {
+            let active_sessions = app
+                .win
+                .views
+                .ids()
+                .any(|view| app.win.views.get(view).session.is_some());
+            let label = if active_sessions {
+                "No active content"
+            } else {
+                "No active sessions"
+            };
+            f.render_widget(
+                Paragraph::new(label)
+                    .style(Style::new().fg(palette.muted).bg(term_bg))
+                    .wrap(Wrap { trim: false }),
+                body,
+            );
+        }
         crate::app::pane::Kind::Shell(shell_id) => {
             let resize = focused
                 || (app.kind() != kind
@@ -2743,6 +2762,7 @@ fn draw_pane(
         }
     }
     if !kind_is_wall
+        && !matches!(kind, Kind::Empty)
         && !content.is_empty()
         && !matches!(kind, Kind::Shell(shell) if !app.ws.shells.contains_key(&shell))
     {
@@ -4796,7 +4816,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
     let kind = app.kind_in(app.win.layout.focus());
     if !matches!(kind, Kind::Shell(_)) {
         hints.push((hint(Char('c'), ctrl), "Quit"));
-        if !matches!(kind, Kind::Wall | Kind::SessionTab(_)) {
+        if !matches!(kind, Kind::Wall | Kind::SessionTab(_) | Kind::Empty) {
             hints.push((hint(Esc, none), "Return to Session"));
         }
     }
@@ -4819,6 +4839,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
         Kind::Wall | Kind::SessionTab(_) => {
             hints.push((hint(Enter, none), "Details"));
         }
+        Kind::Empty => {}
     }
 
     hints.extend([

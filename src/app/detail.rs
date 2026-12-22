@@ -529,10 +529,8 @@ impl App {
     /// interacted Session view's session, falling back to the workspace's current
     /// session only when no Session view exists at all.
     pub(super) fn detail_source_session(&self) -> Option<SessionId> {
-        match self.default_view_id() {
-            Some(id) => self.win.views.get(id).session,
-            None => self.ws.default_session_id(),
-        }
+        self.default_view_id()
+            .and_then(|id| self.win.views.get(id).session)
     }
 
     /// The session a Detail pane's target belongs to, independent of whether the
@@ -2094,17 +2092,21 @@ impl App {
         self.detail_scroll_drag = None;
     }
 
-    /// The Answer viewport of a pane's Answer tab, for tests and callers that
-    /// inspect state without creating it.
-    #[cfg(test)]
-    pub(crate) fn answer_view(&self, pane: crate::bsp::PaneId) -> Option<&TextViewport> {
-        let tab = self
-            .win
+    /// The open Answer tab of a pane, if any.
+    pub(crate) fn answer_tab_id(&self, pane: crate::bsp::PaneId) -> Option<TabId> {
+        self.win
             .tab_strip(pane)?
             .tabs()
             .iter()
             .find(|tab| tab.kind() == TabKind::Answer)
-            .map(|tab| tab.id())?;
+            .map(|tab| tab.id())
+    }
+
+    /// The Answer viewport of a pane's Answer tab, for tests and callers that
+    /// inspect state without creating it.
+    #[cfg(test)]
+    pub(crate) fn answer_view(&self, pane: crate::bsp::PaneId) -> Option<&TextViewport> {
+        let tab = self.answer_tab_id(pane)?;
         self.win.answers.get(&tab)
     }
 
@@ -2119,11 +2121,9 @@ impl App {
         viewport
     }
 
-    fn answer_session(&self) -> Option<SessionId> {
-        match self.default_view_id() {
-            Some(id) => self.win.views.get(id).session,
-            None => self.ws.default_session_id(),
-        }
+    pub(crate) fn answer_session(&self) -> Option<SessionId> {
+        self.default_view_id()
+            .and_then(|id| self.win.views.get(id).session)
     }
 
     /// The demo clock of the session the Answer pane belongs to.

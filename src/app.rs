@@ -2373,6 +2373,9 @@ pub mod pane {
         System,
         /// A shell tab by its stable identity.
         Shell(super::ShellId),
+        /// A pane with no active tab content. The pane remains a focusable layout
+        /// container and can open new content from this empty state.
+        Empty,
     }
 
     impl Kind {
@@ -2383,6 +2386,7 @@ pub mod pane {
                     Self::Detail => "detail",
                     Self::Answer => "answer",
                     Self::System => "system",
+                    Self::Empty => "empty",
                     Self::SessionTab(tab) => return Some(format!("session-{tab}")),
                     Self::Shell(_) => return None,
                 }
@@ -2396,6 +2400,7 @@ pub mod pane {
                 "detail" => Self::Detail,
                 "answer" => Self::Answer,
                 "system" => Self::System,
+                "empty" => Self::Empty,
                 _ => Self::SessionTab(name.strip_prefix("session-")?.parse().ok()?),
             })
         }
@@ -2456,6 +2461,8 @@ mod loading_tests;
 mod monitoring_tests;
 #[cfg(test)]
 mod nav_tests;
+#[cfg(test)]
+mod pane_lifecycle_tests;
 #[cfg(test)]
 mod playback_tests;
 #[cfg(test)]

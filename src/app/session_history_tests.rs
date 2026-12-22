@@ -291,7 +291,7 @@ fn active_and_history_lists_separate_sessions_and_imported_recordings() {
 }
 
 #[test]
-fn final_automatic_tab_becomes_empty_and_next_discovered_session_adopts_it() {
+fn final_automatic_tab_closes_to_empty_pane_and_next_discovered_session_opens_there() {
     let mut app = App::new();
     let pane = sole_session_pane(&mut app);
     let shell_pane = app.win.layout.split(pane, Dir::Horizontal, 0.5).unwrap();
@@ -314,16 +314,10 @@ fn final_automatic_tab_becomes_empty_and_next_discovered_session_adopts_it() {
     assert!(app.win.views.get(view).automatic);
 
     append(&first_path, "{\"kind\":\"session_end\"}\n");
-    until(&mut app, |app| {
-        ended(app, first) && app.win.views.get(view).session.is_none()
-    });
-    assert_eq!(
-        session_tabs(&app, pane),
-        vec![(tab, view, 0)],
-        "the final automatic tab stays as the empty presentation"
-    );
-    assert_eq!(app.win.views.get(view).session, None);
-    assert!(app.win.views.get(view).automatic);
+    until(&mut app, |app| session_tabs(app, pane).is_empty());
+    assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
+    assert_eq!(app.kind_in(pane), pane::Kind::Empty);
+    assert!(!app.win.views.contains(view));
     assert_eq!(app.session_count(), 1, "no synthetic record is created");
     assert!(app.ws.get(first).is_some());
     assert_eq!(app.ws.get(first).unwrap().lifecycle_status(), "ended");
@@ -341,7 +335,7 @@ fn final_automatic_tab_becomes_empty_and_next_discovered_session_adopts_it() {
     );
     assert_eq!(app.win.layout.focus(), pane);
 
-    // The next discovered live session adopts the empty presentation.
+    // The next discovered live session opens its automatic tab in the empty pane.
     let second_path = recording(&root, "second", "");
     until(&mut app, |app| {
         app.active_session_entries().iter().any(|entry| {
@@ -357,13 +351,16 @@ fn final_automatic_tab_becomes_empty_and_next_discovered_session_adopts_it() {
         .find(|entry| entry.id != first)
         .unwrap()
         .id;
+    let second_tabs = session_tabs(&app, pane);
     assert_eq!(
-        session_tabs(&app, pane),
-        vec![(tab, view, 0)],
-        "the empty tab is adopted without a redundant tab"
+        second_tabs.len(),
+        1,
+        "one automatic tab opens in the empty pane"
     );
-    assert_eq!(app.view_session_binding(view), Some(second));
-    assert!(app.win.views.get(view).automatic);
+    let (new_tab, new_view, _) = second_tabs[0];
+    assert_eq!(app.view_session_binding(new_view), Some(second));
+    assert!(app.win.views.get(new_view).automatic);
+    assert_ne!(new_tab, tab, "a fresh tab identity is allocated");
     assert_eq!(
         app.win.layout.focus(),
         pane,
@@ -389,7 +386,7 @@ fn final_automatic_tab_becomes_empty_and_next_discovered_session_adopts_it() {
             .and_then(|record| record.snapshot())
             .is_some_and(|snapshot| snapshot.turns.len() == 1)
     });
-    assert_eq!(session_tabs(&app, pane), vec![(tab, view, 0)]);
+    assert_eq!(session_tabs(&app, pane), vec![(new_tab, new_view, 0)]);
     drop(app);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -406,15 +403,14 @@ fn manual_historical_inspection_survives_empty_presentation_and_new_sessions() {
     let pane = sole_session_pane(&mut app);
     app.register(ShellId(0), "gev", first_path);
     let first = newest_id(&app);
-    let (_, view, _) = session_tabs(&app, pane)[0];
-    until(&mut app, |app| {
-        ended(app, first) && app.win.views.get(view).session.is_none()
-    });
+    until(&mut app, |app| session_tabs(app, pane).is_empty());
+    assert_eq!(app.kind_in(pane), pane::Kind::Empty);
     assert!(frame_text(&mut app, 100).contains("No active sessions"));
 
-    // Bind the empty presentation to the completed historical record through
-    // Discover; it becomes a manual historical view.
+    // Bind the empty pane to the completed historical record through Discover;
+    // it becomes a manual historical view.
     assert_eq!(ids(&app.history_session_entries()), [first]);
+    app.set_kind_in(pane, pane::Kind::Wall);
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     assert!(app.open_discover_menu());
     app.select_discover_harness(crate::app::Harness::Gev);
@@ -426,6 +422,7 @@ fn manual_historical_inspection_survives_empty_presentation_and_new_sessions() {
         .position(|entry| entry.session == Some(first))
         .expect("retained session is listed");
     assert!(app.choose_discover(index, super::sessions::DiscoverAction::Inspect));
+    let (_, view, _) = session_tabs(&app, pane)[0];
     assert_eq!(app.view_session(view), first);
     assert!(!app.win.views.get(view).automatic);
     assert_eq!(app.win.views.get(view).session, Some(first));

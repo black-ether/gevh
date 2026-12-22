@@ -123,15 +123,7 @@ impl App {
     }
 
     pub fn can_close_focused_tab(&self) -> bool {
-        let pane = self.win.layout.focus();
-        let kind = self.kind();
-        if self.open_tabs(pane).any(|tab| tab != kind) {
-            return true;
-        }
-        matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_))
-            && self
-                .session_view(pane)
-                .is_some_and(|view| self.win.views.get(view).session.is_some())
+        self.effective_tab(self.win.layout.focus()).is_some()
     }
 
     fn supports_tab_in(&self, pane: crate::bsp::PaneId, kind: pane::Kind) -> bool {
@@ -182,10 +174,12 @@ impl App {
 
     /// The configured (active strip) kind in the compatibility vocabulary.
     pub(crate) fn active_pane_kind(&self, id: crate::bsp::PaneId) -> pane::Kind {
-        self.win
-            .tab_strip(id)
-            .and_then(TabStrip::active_tab)
-            .map_or(pane::Kind::Detail, Tab::legacy_kind)
+        match self.win.tab_strip(id) {
+            Some(strip) => strip
+                .active_tab()
+                .map_or(pane::Kind::Empty, Tab::legacy_kind),
+            None => pane::Kind::Detail,
+        }
     }
 
     pub fn extra_session_tabs(&self, id: crate::bsp::PaneId) -> Vec<usize> {
@@ -318,10 +312,11 @@ impl App {
     }
 
     /// The displayed kind of a pane, falling back from an unsupported active
-    /// tab to Detail (or Wall when Detail is not in the strip).
+    /// tab to Detail (or Wall when Detail is not in the strip). An empty strip
+    /// is an explicit empty pane rather than a stale Detail fallback.
     pub fn kind_in(&self, id: crate::bsp::PaneId) -> pane::Kind {
         let active = self.active_pane_kind(id);
-        if self.supports_tab_in(id, active) {
+        if matches!(active, pane::Kind::Empty) || self.supports_tab_in(id, active) {
             active
         } else if self
             .win
@@ -434,27 +429,12 @@ impl App {
             if let Some(fallback) = fallback {
                 self.set_kind_in(pane, fallback);
             } else {
-                // No fallback tab exists: keep the final automatic Session tab
-                // as an empty Session presentation instead of a stale record.
-                let TabKind::Session(view) = tab.kind() else {
-                    return false;
-                };
-                self.clear_session_view_binding(view);
-                return true;
+                // No fallback tab exists: close the tab and leave an explicit
+                // empty pane, retaining the completed session record.
+                return self.remove_tab(pane, tab_id).is_some();
             }
         }
         self.remove_tab(pane, tab_id).is_some()
-    }
-
-    /// Replace a view's session binding with the empty Session presentation.
-    /// Presentation preferences stay; inspected position and geometry reset.
-    fn clear_session_view_binding(&mut self, view_id: SessionViewId) {
-        let view = self.win.views.get_mut(view_id);
-        let follow = view.follow;
-        view.session = None;
-        view.reset_for_replacement(follow);
-        self.context_drag = None;
-        self.reconcile_loading_consumers();
     }
 
     /// Whether any open strip holds a Session tab whose view is bound to
@@ -710,54 +690,79 @@ impl App {
             return;
         };
         let kind = self.kind();
-        let Some(fallback) = self.open_tabs(pane).find(|&tab| tab != kind) else {
-            let TabKind::Session(view) = active.kind() else {
-                return;
-            };
-            let Some(session) = self.win.views.get(view).session else {
-                return;
-            };
-            // Closing the final tab in the pane leaves the containing pane and
-            // reuses the existing empty Session presentation. An explicit close
-            // is manual, so automatic discovery does not adopt this view.
-            self.clear_session_view_binding(view);
-            self.win.views.get_mut(view).automatic = false;
-            let other_view = self
-                .win
-                .tabs
-                .values()
-                .flat_map(|strip| strip.tabs().iter())
-                .any(|tab| match tab.kind() {
-                    TabKind::Session(other) if other != view => {
-                        self.win.views.get(other).session == Some(session)
-                    }
-                    _ => false,
-                });
-            if !other_view {
-                self.remove_session_record(session);
-            }
-            self.sync_session_views();
-            self.hits = HitRects::default();
-            return;
+        let closing_session = match active.kind() {
+            TabKind::Session(view) => self.win.views.get(view).session,
+            _ => None,
         };
-        self.set_kind_in(pane, fallback);
+        let fallback = self.open_tabs(pane).find(|&tab| tab != kind);
+        let had_fallback = fallback.is_some();
+        if let Some(fallback) = fallback {
+            self.set_kind_in(pane, fallback);
+        }
         let Some(removed) = self.remove_tab(pane, active.id()) else {
             return;
         };
+        self.clear_tab_dependent_state(pane, removed.kind());
         if let TabKind::Shell(shell_id) = removed.kind() {
-            if self
-                .shell_scroll_drag
-                .is_some_and(|(owner, shell, _)| owner == pane && shell == shell_id)
-            {
-                self.shell_scroll_drag = None;
-            }
             // Closing a Terminal tab terminates its process; an explicitly
             // shared shell stays while another pane still selects it.
             self.remove_unused_shell(shell_id);
         }
+        if let Some(session) = closing_session {
+            if !self.session_has_open_view(session) {
+                // Closing the final Session view drops every dependent Detail
+                // target, cached document and selection. The workspace record
+                // itself is released only when this was the pane's final tab.
+                self.purge_session_dependents(session);
+                if !had_fallback {
+                    self.remove_session_record(session);
+                }
+            }
+        }
         // Every other view keeps its state; the closed tab's view is gone.
         self.sync_session_views();
         self.hits = HitRects::default();
+    }
+
+    fn clear_tab_dependent_state(&mut self, pane: crate::bsp::PaneId, kind: TabKind) {
+        let legacy = match kind {
+            TabKind::Session(_) => None,
+            _ => Some(Tab::new(TabId(0), kind).legacy_kind()),
+        };
+        let selection_hit = self.selection.as_ref().is_some_and(|selection| {
+            selection.area.pane == pane
+                && legacy.is_some_and(|legacy| selection.area.kind == legacy)
+        }) || self.terminal_selection.as_ref().is_some_and(|selection| {
+            matches!(kind, TabKind::Shell(shell) if selection.pane == pane && selection.shell == shell)
+        });
+        if selection_hit {
+            self.clear_text_selection();
+        }
+        if let TabKind::Shell(shell) = kind {
+            if self
+                .shell_scroll_drag
+                .is_some_and(|(owner, owner_shell, _)| owner == pane && owner_shell == shell)
+            {
+                self.shell_scroll_drag = None;
+            }
+            if self
+                .child_drag
+                .is_some_and(|(owner, owner_shell, _)| owner == pane && owner_shell == shell)
+            {
+                self.child_drag = None;
+            }
+        }
+        if matches!(kind, TabKind::Detail) {
+            if self
+                .detail_scroll_drag
+                .is_some_and(|(owner, _)| owner == pane)
+            {
+                self.detail_scroll_drag = None;
+            }
+        }
+        if matches!(kind, TabKind::Session(_)) {
+            self.context_drag = None;
+        }
     }
 
     /// Reopen every closed default tab in a pane (Shift+click on `+`).
