@@ -127,11 +127,24 @@ impl App {
         self.confirm_quit = false;
         self.pending_discard = None;
         self.quit_retention_triggered = false;
+        self.quit_after_save_failure = false;
     }
 
-    /// Accepting application exit stops every terminal, attached or detached,
-    /// so each recorder drains and finalizes before the event loop returns.
+    /// Accepting application exit flushes pending note saves first. If a save
+    /// fails the documents stay in memory and the user must confirm again to
+    /// discard them explicitly.
     pub(crate) fn accept_quit_confirmation(&mut self) {
+        if !self.quit_after_save_failure {
+            if let Err(error) = self.flush_all_notes() {
+                self.quit_after_save_failure = true;
+                self.confirm_quit = true;
+                self.feedback = Some(format!(
+                    "Cannot save notes at quit · {error} · confirm quit again to discard"
+                ));
+                return;
+            }
+        }
+        self.quit_after_save_failure = false;
         self.confirm_quit = false;
         self.quit_retention_triggered = false;
         self.loader.cancel_all();

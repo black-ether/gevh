@@ -226,6 +226,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
+    if let Some(paths) = data_paths.as_ref() {
+        app.configure_notes_directory(paths.notes.clone());
+    }
     let preferences = data_paths.as_ref().map(|paths| paths.appearance.clone());
     let shortcut_preferences = data_paths.as_ref().map(|paths| paths.shortcuts.clone());
     let layout_preferences = data_paths
@@ -292,6 +295,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shortcut_preferences.as_deref(),
         layout_preferences.as_deref(),
     );
+    if let Err(error) = app.flush_all_notes() {
+        eprintln!("gevh: cannot save note at shutdown: {error}");
+    }
 
     execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::restore();

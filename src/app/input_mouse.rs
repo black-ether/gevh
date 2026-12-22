@@ -425,6 +425,7 @@ impl App {
             || self.pending_discard.is_some()
             || self.custom_shell.is_some()
             || self.layout_name.is_some()
+            || self.note_rename.is_some()
             || self.export_prompt.is_some()
         {
             if self.settings_open && self.settings_page == SettingsPage::DataStorage {
@@ -608,6 +609,38 @@ impl App {
             let point = (m.column, m.row).into();
             if let Some((popup, first)) = self
                 .hits
+                .note_menu
+                .filter(|(area, _)| area.contains(point))
+            {
+                let count = self.saved_notes().len();
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        if let Some(menu) = &mut self.note_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(menu) = &mut self.note_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if m.row > popup.y
+                            && m.row < popup.bottom() - 1
+                            && m.column > popup.x
+                            && m.column < popup.right() - 1 =>
+                    {
+                        let index = first + usize::from(m.row - popup.y - 1);
+                        if index < count {
+                            self.choose_note_menu(index);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if let Some((popup, first)) = self
+                .hits
                 .detached_menu
                 .filter(|(area, _)| area.contains(point))
             {
@@ -733,6 +766,7 @@ impl App {
                 return;
             }
             self.session_menu = None;
+            self.note_menu = None;
             if let Some((popup, first)) = self
                 .hits
                 .shell_menu
@@ -782,17 +816,29 @@ impl App {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) {
                     let row = usize::from(m.row - area.y);
                     let types = self.tab_types().len();
+                    let active_notepad = self
+                        .effective_tab_id(self.win.layout.focus())
+                        .is_some_and(|tab| {
+                            self.kind_in(self.win.layout.focus()) == pane::Kind::Notepad
+                                && self.notepad_tab_title(tab).is_some()
+                        });
+                    let session_base =
+                        types + 3 + usize::from(active_notepad);
                     if row > 0 && row <= types {
                         self.choose_tab_type(row - 1);
                     } else if row == types + 1 {
                         self.detach_from_tab_menu();
                     } else if row == types + 2 {
                         self.open_detached_menu();
-                    } else if row == types + 3 && !self.tab_menu_on_session_tab() {
-                        self.session_menu = None;
                     } else if row == types + 3 {
+                        self.open_note_menu();
+                    } else if active_notepad && row == types + 4 {
+                        if let Some(tab) = self.effective_tab_id(self.win.layout.focus()) {
+                            self.begin_note_rename(tab);
+                        }
+                    } else if self.tab_menu_on_session_tab() && row == session_base + 1 {
                         self.open_session_menu();
-                    } else if row == types + 4 && self.tab_menu_on_session_tab() {
+                    } else if self.tab_menu_on_session_tab() && row == session_base + 2 {
                         self.open_discover_menu();
                     }
                 }

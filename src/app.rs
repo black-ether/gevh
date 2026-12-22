@@ -22,6 +22,7 @@ use crate::session::Repository;
 use crate::session_view::{SessionView, SessionViewId, Views, WallMode};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 pub(crate) use notepad::{cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard};
+pub(crate) use notes::{NoteId, NoteMenu, NoteRename, NoteTabConfig};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
 #[allow(unused_imports)]
@@ -297,6 +298,8 @@ pub struct HitRects {
     pub detached_menu: Option<(Rect, usize)>,
     /// (popup, first visible row) for the session-picker submenu.
     pub session_menu: Option<(Rect, usize)>,
+    /// (popup, first visible row) for the saved-note picker submenu.
+    pub note_menu: Option<(Rect, usize)>,
     /// Popup hit rectangles for the Discover catalog.
     pub discover: Option<DiscoverHits>,
     pub(crate) storage_buttons: Vec<(StorageButton, Rect)>,
@@ -542,6 +545,12 @@ pub struct App {
     pub(crate) storage_page: storage::StoragePageState,
     pub(crate) storage_roots_override: Option<crate::storage::StorageRoots>,
     pub(crate) recording_directory_override: Option<std::path::PathBuf>,
+    /// Persistent Notepad files live here; `None` means tests/unconfigured
+    /// sessions have no writable note storage.
+    pub(crate) notes_directory: Option<std::path::PathBuf>,
+    pub(crate) note_menu: Option<NoteMenu>,
+    pub(crate) note_rename: Option<NoteRename>,
+    pub(crate) quit_after_save_failure: bool,
     retention_rx: Option<std::sync::mpsc::Receiver<crate::pty::retention::RetentionReport>>,
     quit_retention_triggered: bool,
     loader: loading::SessionLoader,
@@ -991,6 +1000,10 @@ impl App {
             storage_page: storage::StoragePageState::default(),
             storage_roots_override: None,
             recording_directory_override: None,
+            notes_directory: None,
+            note_menu: None,
+            note_rename: None,
+            quit_after_save_failure: false,
             retention_rx: None,
             quit_retention_triggered: false,
             loader: loading::SessionLoader::default(),
@@ -1955,12 +1968,14 @@ impl App {
         let storage_changed = self.poll_storage();
         let loading_changed = self.poll_loading();
         let term_changed = self.pump_shells() | self.poll_managed();
+        let notes_changed = self.autosave_notes(now);
         self.advance_playback(now)
             || self.advance_session(elapsed_ms)
             || term_changed
             || retention_changed
             || storage_changed
             || loading_changed
+            || notes_changed
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
@@ -1994,6 +2009,9 @@ impl App {
 
     /// How long the loop may block: `None` = indefinitely (no timers, no redraws).
     pub fn next_wakeup(&self) -> Option<Duration> {
+        if let Some(note) = self.next_note_wakeup() {
+            return Some(note.min(Duration::from_millis(250)));
+        }
         if self.storage_page.busy() {
             return Some(Duration::from_millis(50));
         }
@@ -2295,6 +2313,11 @@ impl App {
             prompt.input.paste(text);
             return;
         }
+        if let Some(prompt) = &mut self.note_rename {
+            prompt.input.paste(text);
+            prompt.error = None;
+            return;
+        }
         if let Some(prompt) = &mut self.export_prompt {
             if prompt.saved.is_none() {
                 prompt.input.paste(text);
@@ -2463,6 +2486,7 @@ mod input_key;
 mod input_mouse;
 mod loading;
 mod notepad;
+mod notes;
 mod panes;
 mod persist;
 mod playback;
@@ -2511,6 +2535,8 @@ mod monitoring_tests;
 mod nav_tests;
 #[cfg(test)]
 mod notepad_tests;
+#[cfg(test)]
+mod notes_tests;
 #[cfg(test)]
 mod pane_lifecycle_tests;
 #[cfg(test)]

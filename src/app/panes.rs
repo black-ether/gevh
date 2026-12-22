@@ -119,7 +119,9 @@ impl App {
             self.confirm_quit = true;
             return;
         }
-        if self.pane_has_unsaved_notepad(focused) {
+        if self.pane_has_unsaved_notepad(focused)
+            && !self.flush_pane_notes(focused)
+        {
             self.pending_discard = Some(PendingDiscard::ClosePane { pane: focused });
             return;
         }

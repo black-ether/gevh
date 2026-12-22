@@ -256,6 +256,26 @@ impl App {
             }
         }
 
+        if let Some(mut prompt) = self.note_rename.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_note_rename();
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.note_rename = Some(prompt);
+                    self.submit_note_rename();
+                    return;
+                }
+                _ => {
+                    prompt.input.edit(key);
+                    prompt.error = None;
+                    self.note_rename = Some(prompt);
+                    return;
+                }
+            }
+        }
+
         if self.confirm_quit {
             match (key.code, key.modifiers) {
                 (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE) => {
@@ -352,6 +372,26 @@ impl App {
             return;
         }
         if self.tab_menu.is_some() {
+            if self.note_menu.is_some() {
+                let count = self.saved_notes().len();
+                let selected = self.note_menu.as_ref().map_or(0, |menu| menu.selected);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Left => self.note_menu = None,
+                    KeyCode::Up => {
+                        if let Some(menu) = &mut self.note_menu {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if let Some(menu) = &mut self.note_menu {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Enter => self.choose_note_menu(selected),
+                    _ => {}
+                }
+                return;
+            }
             if self.detached_menu.is_some() {
                 let count = self.detached_terminals().len();
                 let selected = self.detached_menu.as_ref().map_or(0, |menu| menu.selected);
@@ -489,10 +529,20 @@ impl App {
                     self.detached_menu = None;
                     self.session_menu = None;
                     self.discover_menu = None;
+                    self.note_menu = None;
                 }
                 KeyCode::Right => self.open_shell_menu(),
                 KeyCode::Char('d') if key.modifiers.is_empty() => self.detach_from_tab_menu(),
                 KeyCode::Char('t') if key.modifiers.is_empty() => self.open_detached_menu(),
+                KeyCode::Char('n') if key.modifiers.is_empty() => self.open_note_menu(),
+                KeyCode::Char('r') if key.modifiers.is_empty() => {
+                    let pane = self.win.layout.focus();
+                    if self.kind_in(pane) == pane::Kind::Notepad {
+                        if let Some(tab) = self.effective_tab_id(pane) {
+                            self.begin_note_rename(tab);
+                        }
+                    }
+                }
                 KeyCode::Char('s') if key.modifiers.is_empty() => {
                     if self.tab_menu_on_session_tab() {
                         self.open_session_menu();

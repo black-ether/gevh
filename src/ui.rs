@@ -45,6 +45,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if let Some(prompt) = &app.custom_shell {
             draw_custom_shell(frame, prompt, &palette, " Shell executable and arguments ");
         }
+        if let Some(prompt) = &app.note_rename {
+            draw_path_prompt(
+                frame,
+                &prompt.input,
+                prompt.error.as_deref(),
+                &palette,
+                " Rename note ",
+            );
+        }
         if let Some(prompt) = &app.export_prompt {
             draw_export_prompt(frame, prompt, &palette);
         }
@@ -143,7 +152,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some((id, anchor)) = app.tab_menu {
         let types = app.tab_types_in(id);
         let session_tab = app.tab_menu_on_session_tab();
-        let height = types.len() as u16 + if session_tab { 6 } else { 4 };
+        let active_notepad = app
+            .effective_tab_id(id)
+            .is_some_and(|tab| app.notepad_tab_title(tab).is_some() && app.kind_in(id) == crate::app::pane::Kind::Notepad);
+        let height = types.len() as u16
+            + 5
+            + u16::from(active_notepad)
+            + if session_tab { 2 } else { 0 };
         let width = 18;
         let shell_width = 22;
         let x = anchor
@@ -169,6 +184,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 " t Detached ({})",
                 app.detached_count()
             )));
+            rows.push(Line::from(format!(
+                " n Notes ({})",
+                app.saved_notes().len()
+            )));
+            if active_notepad {
+                rows.push(Line::from(" r Rename note"));
+            }
             if session_tab {
                 rows.push(Line::from(format!(
                     " s Sessions ({})",
@@ -292,6 +314,56 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         }
                         hits.detached_menu = Some((detached_popup, first));
                     }
+                }
+            }
+            if let Some(menu) = &app.note_menu {
+                let notes = app.saved_notes();
+                let count = notes.len();
+                let popup_height = (count.max(1) as u16 + 2)
+                    .min(area.height.saturating_sub(2))
+                    .max(3);
+                let note_popup = Rect::new(
+                    popup.right(),
+                    (y + types.len() as u16 + 1).min(area.bottom().saturating_sub(popup_height)),
+                    38.min(area.right().saturating_sub(popup.right())),
+                    popup_height,
+                );
+                let (rows, first) = if notes.is_empty() {
+                    (vec![Line::from(" No saved notes")], 0)
+                } else {
+                    let selected = menu.selected.min(count.saturating_sub(1));
+                    let visible = usize::from(popup_height.saturating_sub(2)).max(1);
+                    let first = (selected + 1).saturating_sub(visible);
+                    let rows = notes
+                        .iter()
+                        .enumerate()
+                        .skip(first)
+                        .take(visible)
+                        .map(|(index, note)| {
+                            let line = Line::from(format!(
+                                " {}",
+                                trunc(&note.title, 34)
+                            ));
+                            if index == selected {
+                                line.style(
+                                    Style::new().fg(palette.background).bg(palette.accent),
+                                )
+                            } else {
+                                line
+                            }
+                        })
+                        .collect();
+                    (rows, first)
+                };
+                frame.render_widget(Clear, note_popup);
+                frame.render_widget(
+                    Paragraph::new(rows)
+                        .block(Block::bordered().title(" Notes "))
+                        .style(Style::new().fg(Color::White).bg(palette.surface)),
+                    note_popup,
+                );
+                if !notes.is_empty() {
+                    hits.note_menu = Some((note_popup, first));
                 }
             }
             if app.session_menu.is_some() && app.discover_menu.is_none() {
@@ -487,6 +559,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_custom_shell(frame, prompt, &palette, " Shell executable and arguments ");
         hits.file_links.clear();
     }
+    if let Some(prompt) = &app.note_rename {
+        draw_path_prompt(
+            frame,
+            &prompt.input,
+            prompt.error.as_deref(),
+            &palette,
+            " Rename note ",
+        );
+        hits.file_links.clear();
+    }
     if let Some(prompt) = &app.export_prompt {
         draw_export_prompt(frame, prompt, &palette);
         hits.file_links.clear();
@@ -599,6 +681,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             || app.tab_menu.is_some()
             || app.layout_menu.is_some()
             || app.layout_name.is_some()
+            || app.note_rename.is_some()
             || app.custom_shell.is_some()
             || app.confirm_quit
             || app.pending_discard.is_some()
@@ -792,7 +875,7 @@ fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
     }
     if notes > 0 {
         parts.push(format!(
-            "{notes} unsaved note{} will be discarded",
+            "{notes} unsaved note{} · saved before quit",
             if notes == 1 { "" } else { "s" }
         ));
     }
@@ -2543,10 +2626,13 @@ fn draw_pane(
                     TabKind::Answer => " Feedback ".to_owned(),
                     TabKind::System => " Request ".to_owned(),
                     TabKind::Notepad => {
+                        let title = app
+                            .notepad_tab_title(tab.id())
+                            .unwrap_or("Notepad");
                         if app.notepad_tab_dirty(tab.id()) {
-                            " Notepad* ".to_owned()
+                            format!(" {title}* ")
                         } else {
-                            " Notepad ".to_owned()
+                            format!(" {title} ")
                         }
                     }
                     TabKind::Shell(shell) => match app.terminal_title(shell) {
@@ -2845,17 +2931,32 @@ fn draw_notepad(
     if header_height > 0 {
         let (label, dirty) = match kind {
             crate::app::pane::Kind::Notepad => {
-                if doc.has_unsaved_content() {
-                    (" Notepad · unsaved", true)
+                let document = doc.document();
+                let status = if document.conflict {
+                    " · external change · unsaved"
+                } else if document.save_error.is_some() {
+                    " · save failed · unsaved"
+                } else if document.missing {
+                    " · missing or unreadable"
+                } else if doc.is_dirty() {
+                    " · unsaved"
+                } else if document.saved_digest.is_some() {
+                    " · saved"
                 } else {
-                    (" Notepad", false)
-                }
+                    ""
+                };
+                (
+                    format!(" {}{status}", document.title),
+                    document.conflict
+                        || document.save_error.is_some()
+                        || doc.is_dirty(),
+                )
             }
             _ => {
                 if active_sessions {
-                    (" Notepad · blank", false)
+                    (" Notepad · blank".to_owned(), false)
                 } else {
-                    (" Notepad · No active sessions", false)
+                    (" Notepad · No active sessions".to_owned(), false)
                 }
             }
         };
@@ -2865,7 +2966,7 @@ fn draw_notepad(
         f.buffer_mut().set_stringn(
             body.x,
             body.y,
-            label,
+            &label,
             usize::from(body.width),
             style,
         );
@@ -5155,7 +5256,11 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     use crate::app::BottomField;
     let palette = app.theme.palette();
     if let Some(feedback) = &app.feedback {
-        let color = if feedback.contains("unavailable") || feedback.starts_with("Cannot") {
+        let color = if feedback.contains("unavailable")
+            || feedback.contains("failed")
+            || feedback.contains("External change")
+            || feedback.starts_with("Cannot")
+        {
             Color::LightRed
         } else {
             palette.accent

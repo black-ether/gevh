@@ -20,6 +20,8 @@ enum TabSlot {
     /// A terminal tab and the shell it must run. `None` is the generic token written before shells
     /// were recorded, which keeps following whatever default shell the next launch has.
     Terminal(Option<std::path::PathBuf>),
+    /// A persistent Notepad document by stable identity.
+    Notepad(NoteId),
     /// An explicit empty pane with no active tab content.
     Empty,
 }
@@ -30,6 +32,7 @@ impl TabSlot {
         match self {
             Self::Terminal(_) => TERMINAL_TOKEN.to_owned(),
             Self::Named(kind) => kind.config_name().expect("named tabs are serializable"),
+            Self::Notepad(_) => "notepad".to_owned(),
             Self::Empty => "empty".to_owned(),
         }
     }
@@ -42,6 +45,7 @@ impl TabSlot {
                 escape_shell(&shell.to_string_lossy())
             ),
             Self::Named(kind) => kind.config_name().expect("named tabs are serializable"),
+            Self::Notepad(id) => format!("notepad@{}", id.as_str()),
             Self::Empty => "empty".to_owned(),
         }
     }
@@ -59,6 +63,9 @@ impl TabSlot {
         }
         if token == "empty" {
             return Some(Self::Empty);
+        }
+        if let Some(id) = token.strip_prefix("notepad@") {
+            return NoteId::parse(id).map(Self::Notepad);
         }
         match pane::Kind::from_config(token)? {
             // Session tab indices start at one, so zero is a corrupt entry rather than a tab.
@@ -213,6 +220,47 @@ struct ParsedPane {
     slots: Vec<TabSlot>,
     active: usize,
     shell_configs: Vec<Option<ShellTabConfig>>,
+    note_configs: Vec<Option<NoteTabConfig>>,
+}
+
+fn serialize_note_configs(configs: &[Option<NoteTabConfig>]) -> String {
+    let mut records = Vec::new();
+    for (index, config) in configs.iter().enumerate() {
+        let Some(config) = config else { continue };
+        let fields = [
+            format!("t={}", escape_config(&config.title)),
+            format!("c={}", config.cursor),
+            format!("s={}", config.scroll),
+        ];
+        records.push(format!("{index}:{}", fields.join("&")));
+    }
+    records.join(";")
+}
+
+fn parse_note_configs(field: &str, slots: &[TabSlot]) -> Option<Vec<Option<NoteTabConfig>>> {
+    let mut configs = vec![None; slots.len()];
+    for record in field.split(';').filter(|record| !record.is_empty()) {
+        let (index, body) = record.split_once(':')?;
+        let index: usize = index.parse().ok()?;
+        if index >= slots.len() || !matches!(slots[index], TabSlot::Notepad(_)) {
+            return None;
+        }
+        if configs[index].is_some() {
+            return None;
+        }
+        let mut config = NoteTabConfig::default();
+        for pair in body.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=')?;
+            match key {
+                "t" => config.title = unescape_config(value)?,
+                "c" => config.cursor = value.parse().ok()?,
+                "s" => config.scroll = value.parse().ok()?,
+                _ => {}
+            }
+        }
+        configs[index] = Some(config);
+    }
+    Some(configs)
 }
 
 /// Reads one pane line, preferring the full tab strip and falling back to the original fields.
@@ -249,6 +297,9 @@ fn parse_pane_tabs(fields: &[&str]) -> Option<ParsedPane> {
             if let Some(config) = fields.get(6) {
                 tabs.shell_configs = parse_shell_configs(config, &tabs.slots)?;
             }
+            if let Some(config) = fields.get(7) {
+                tabs.note_configs = parse_note_configs(config, &tabs.slots)?;
+            }
             return Some(tabs);
         }
     }
@@ -277,10 +328,12 @@ fn parse_pane_tabs(fields: &[&str]) -> Option<ParsedPane> {
         .iter()
         .position(|slot| matches!(slot, TabSlot::Named(kind) if *kind == active))?;
     let shell_configs = vec![None; slots.len()];
+    let note_configs = vec![None; slots.len()];
     Some(ParsedPane {
         slots,
         active,
         shell_configs,
+        note_configs,
     })
 }
 
@@ -321,15 +374,18 @@ fn parse_tab_strip(
         closed.sort_by_key(|kind| kind.config_name());
         declared.sort_by_key(|kind| kind.config_name());
         let shell_configs = vec![None; slots.len()];
+        let note_configs = vec![None; slots.len()];
         return (closed == declared).then_some(ParsedPane {
             slots,
             active: 0,
             shell_configs,
+            note_configs,
         });
     }
     match (&slots[index], pane::Kind::from_config(active_name)) {
         (TabSlot::Terminal(_), None) if active_name == TERMINAL_TOKEN => {}
         (TabSlot::Named(kind), Some(named)) if *kind == named => {}
+        (TabSlot::Notepad(_), _) if active_name == "notepad" => {}
         _ => return None,
     }
     let session = slots
@@ -358,10 +414,12 @@ fn parse_tab_strip(
         return None;
     }
     let shell_configs = vec![None; slots.len()];
+    let note_configs = vec![None; slots.len()];
     Some(ParsedPane {
         slots,
         active: index,
         shell_configs,
+        note_configs,
     })
 }
 
@@ -392,7 +450,7 @@ impl App {
         let mut next_group = 0u32;
         for pane in self.win.layout.panes(ratatui::layout::Rect::default()) {
             let id = pane.id;
-            let (slots, index, configs) =
+            let (slots, index, configs, note_configs) =
                 self.serialized_strip(id, &mut shell_groups, &mut next_group);
             let extra = slots
                 .iter()
@@ -421,12 +479,22 @@ impl App {
                 .join(",");
             let active = slots[index].active_name();
             let config = serialize_shell_configs(&configs);
-            if config.is_empty() {
-                writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}").unwrap();
+            let note_config = serialize_note_configs(&note_configs);
+            if note_config.is_empty() {
+                if config.is_empty() {
+                    writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}")
+                        .unwrap();
+                } else {
+                    writeln!(
+                        output,
+                        "{id}|{active}|{extra}|{hidden}|{tabs}|{index}|{config}"
+                    )
+                    .unwrap();
+                }
             } else {
                 writeln!(
                     output,
-                    "{id}|{active}|{extra}|{hidden}|{tabs}|{index}|{config}"
+                    "{id}|{active}|{extra}|{hidden}|{tabs}|{index}|{config}|{note_config}"
                 )
                 .unwrap();
             }
@@ -447,9 +515,15 @@ impl App {
         id: crate::bsp::PaneId,
         shell_groups: &mut std::collections::HashMap<ShellId, u32>,
         next_group: &mut u32,
-    ) -> (Vec<TabSlot>, usize, Vec<Option<ShellTabConfig>>) {
+    ) -> (
+        Vec<TabSlot>,
+        usize,
+        Vec<Option<ShellTabConfig>>,
+        Vec<Option<NoteTabConfig>>,
+    ) {
         let mut slots = Vec::new();
         let mut configs = Vec::new();
+        let mut note_configs = Vec::new();
         let active = self
             .win
             .tab_strip(id)
@@ -458,6 +532,7 @@ impl App {
         let mut active_index = None;
         if let Some(strip) = self.win.tab_strip(id) {
             for tab in strip.tabs() {
+                let mut note_config = None;
                 let (slot, config) = match tab.kind() {
                     TabKind::Session(_) if tab.session_slot() == 0 => {
                         (Some(TabSlot::Named(pane::Kind::Wall)), None)
@@ -469,7 +544,20 @@ impl App {
                     TabKind::Detail => (Some(TabSlot::Named(pane::Kind::Detail)), None),
                     TabKind::Answer => (Some(TabSlot::Named(pane::Kind::Answer)), None),
                     TabKind::System => (Some(TabSlot::Named(pane::Kind::System)), None),
-                    TabKind::Notepad => (None, None),
+                    TabKind::Notepad => match self.win.notepads.get(&tab.id()) {
+                        Some(doc) => match doc.note_id() {
+                            Some(id) => {
+                                note_config = Some(NoteTabConfig {
+                                    title: doc.document().title.clone(),
+                                    cursor: doc.cursor(),
+                                    scroll: doc.scroll(),
+                                });
+                                (Some(TabSlot::Notepad(id.clone())), None)
+                            }
+                            None => (None, None),
+                        },
+                        None => (None, None),
+                    },
                     TabKind::Shell(shell) => {
                         let known = self.ws.shells.contains_key(&shell)
                             || self.ws.missing_shells.contains_key(&shell)
@@ -500,6 +588,7 @@ impl App {
                     }
                     slots.push(slot);
                     configs.push(config);
+                    note_configs.push(note_config);
                 }
             }
         }
@@ -507,10 +596,11 @@ impl App {
             // An empty pane has its own explicit persisted state, never a fake tab.
             slots.push(TabSlot::Empty);
             configs.push(None);
+            note_configs.push(None);
             active_index = Some(0);
         }
         let index = active_index.unwrap_or(0).min(slots.len() - 1);
-        (slots, index, configs)
+        (slots, index, configs, note_configs)
     }
 
     /// Restores a saved layout. `None` means the whole file was rejected and nothing changed.
@@ -543,8 +633,9 @@ impl App {
         for line in tabs.lines() {
             let fields: Vec<&str> = line.split('|').collect();
             // Four fields is the original format; six adds the tab strip and its
-            // active position; seven adds per-terminal persistent configuration.
-            if !matches!(fields.len(), 4 | 6 | 7) {
+            // active position; seven adds per-terminal persistent configuration;
+            // eight adds per-Notepad tab configuration.
+            if !matches!(fields.len(), 4 | 6 | 7 | 8) {
                 return None;
             }
             let id: crate::bsp::PaneId = fields[0].parse().ok()?;
@@ -557,6 +648,22 @@ impl App {
             }
         }
         if parsed.len() != panes.len() {
+            return None;
+        }
+        // A note has one authoritative editable view; reject a layout that
+        // tries to open the same persistent document twice.
+        let mut note_ids = std::collections::HashSet::new();
+        for pane in parsed.values() {
+            for slot in &pane.slots {
+                if let TabSlot::Notepad(id) = slot {
+                    if !note_ids.insert(id.clone()) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if let Err(error) = self.flush_all_notes() {
+            self.feedback = Some(format!("Cannot replace layout · {error}"));
             return None;
         }
         // Shared shells that already exist survive layout replacement. When a
@@ -581,6 +688,7 @@ impl App {
                 slots,
                 active: active_index,
                 shell_configs,
+                note_configs,
             } = parsed_pane;
             let mut strip = TabStrip::new();
             if slots == [TabSlot::Empty] {
@@ -616,6 +724,26 @@ impl App {
                         }
                         pane::Kind::Shell(_) | pane::Kind::Empty | pane::Kind::Notepad => continue,
                     },
+                    TabSlot::Notepad(id) => {
+                        let config = note_configs
+                            .get(slot_index)
+                            .and_then(Clone::clone)
+                            .unwrap_or_default();
+                        let loaded = notes::load_note(self.notes_directory.as_deref(), &id);
+                        let title = if config.title.is_empty() {
+                            loaded
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| "Notepad".to_owned())
+                        } else {
+                            config.title.clone()
+                        };
+                        let mut doc = NotepadDoc::from_loaded(id, title, loaded);
+                        doc.set_presentation(config.cursor, config.scroll);
+                        let tab_id = self.win.allocate_tab_id();
+                        self.win.notepads.insert(tab_id, doc);
+                        Tab::new(tab_id, TabKind::Notepad)
+                    }
                     TabSlot::Terminal(path) => {
                         let config = shell_configs
                             .get(slot_index)
@@ -718,6 +846,8 @@ impl App {
         self.win.answers.clear();
         self.win.notepads.clear();
         self.win.empty_notepads.clear();
+        self.note_menu = None;
+        self.note_rename = None;
         // Reservations belong to the replaced strips; an accepted restore repopulates
         // this for its own fresh shells after this call.
         self.win.pending_shells.clear();
@@ -757,6 +887,10 @@ impl App {
                 }
             }
         } else {
+            if let Err(error) = self.flush_all_notes() {
+                self.feedback = Some(format!("Cannot replace layout · {error}"));
+                return;
+            }
             self.replace_layout(crate::bsp::Layout::new(0));
             self.install_initial_strip();
             match index {

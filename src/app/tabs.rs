@@ -714,7 +714,10 @@ impl App {
         let Some(active) = self.effective_tab(pane) else {
             return;
         };
-        if active.kind() == TabKind::Notepad && self.notepad_tab_dirty(active.id()) {
+        if active.kind() == TabKind::Notepad
+            && self.notepad_tab_dirty(active.id())
+            && !self.flush_note_tab(active.id())
+        {
             self.pending_discard = Some(PendingDiscard::CloseTab {
                 pane,
                 tab: active.id(),

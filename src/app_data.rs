@@ -29,6 +29,7 @@ pub struct ApplicationDataPaths {
     pub appearance: PathBuf,
     pub shortcuts: PathBuf,
     pub layout: PathBuf,
+    pub notes: PathBuf,
     pub terminal_recordings: PathBuf,
 }
 
@@ -100,6 +101,7 @@ pub(crate) fn app_data_paths_for_home(home: &Path) -> io::Result<ApplicationData
         appearance: root.join("appearance.conf"),
         shortcuts: root.join("shortcuts.conf"),
         layout: root.join("layout.conf"),
+        notes: root.join("notes"),
         terminal_recordings: root.join("terminal-recordings"),
         root,
     })
@@ -272,6 +274,7 @@ mod tests {
         assert_eq!(paths.appearance, expected_root.join("appearance.conf"));
         assert_eq!(paths.shortcuts, expected_root.join("shortcuts.conf"));
         assert_eq!(paths.layout, expected_root.join("layout.conf"));
+        assert_eq!(paths.notes, expected_root.join("notes"));
         assert_eq!(
             paths.terminal_recordings,
             expected_root.join("terminal-recordings")

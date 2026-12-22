@@ -25,9 +25,44 @@ struct Snapshot {
     anchor: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Persistent document content and metadata, separate from cursor/selection
+/// and viewport presentation state.
+#[derive(Clone, Debug)]
+pub(crate) struct NotepadDocument {
+    pub(crate) id: Option<NoteId>,
+    pub(crate) title: String,
+    pub(crate) text: String,
+    pub(crate) saved_digest: Option<[u8; 32]>,
+    pub(crate) disk_digest: Option<[u8; 32]>,
+    pub(crate) dirty: bool,
+    pub(crate) missing: bool,
+    pub(crate) conflict: bool,
+    pub(crate) load_error: Option<String>,
+    pub(crate) save_error: Option<String>,
+    pub(crate) pending_save_at: Option<Instant>,
+}
+
+impl Default for NotepadDocument {
+    fn default() -> Self {
+        Self {
+            id: None,
+            title: "Notepad".to_owned(),
+            text: String::new(),
+            saved_digest: None,
+            disk_digest: None,
+            dirty: false,
+            missing: false,
+            conflict: false,
+            load_error: None,
+            save_error: None,
+            pending_save_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct NotepadDoc {
-    text: String,
+    document: NotepadDocument,
     cursor: usize,
     anchor: Option<usize>,
     scroll: usize,
@@ -36,9 +71,100 @@ pub(crate) struct NotepadDoc {
     redo: Vec<Snapshot>,
 }
 
+impl Default for NotepadDoc {
+    fn default() -> Self {
+        Self {
+            document: NotepadDocument::default(),
+            cursor: 0,
+            anchor: None,
+            scroll: 0,
+            preferred_col: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+}
+
 impl NotepadDoc {
+    pub(crate) fn new_persistent(id: NoteId, title: String) -> Self {
+        Self {
+            document: NotepadDocument {
+                id: Some(id),
+                title,
+                ..NotepadDocument::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn from_loaded(id: NoteId, title: String, loaded: notes::LoadedNote) -> Self {
+        let mut doc = Self {
+            document: NotepadDocument {
+                id: Some(id),
+                title,
+                text: loaded.text,
+                saved_digest: loaded.saved_digest,
+                disk_digest: loaded.disk_digest,
+                dirty: false,
+                missing: loaded.missing,
+                conflict: false,
+                load_error: loaded.load_error,
+                save_error: None,
+                pending_save_at: None,
+            },
+            ..Self::default()
+        };
+        doc.refresh_dirty();
+        doc
+    }
+
+    pub(crate) fn document(&self) -> &NotepadDocument {
+        &self.document
+    }
+
+    pub(crate) fn document_mut(&mut self) -> &mut NotepadDocument {
+        &mut self.document
+    }
+
+    pub(crate) fn note_id(&self) -> Option<&NoteId> {
+        self.document.id.as_ref()
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        self.document.id.is_none()
+    }
+
+    pub(crate) fn refresh_dirty(&mut self) {
+        self.document.dirty = match self.document.saved_digest {
+            Some(saved) => notes::text_digest(&self.document.text) != saved,
+            None => !self.document.text.is_empty(),
+        };
+    }
+
+    pub(crate) fn assign_identity(&mut self, id: NoteId, title: String) {
+        self.document.id = Some(id);
+        self.document.title = title;
+        self.document.missing = false;
+        self.document.load_error = None;
+    }
+
+    pub(crate) fn clamp_cursor(&mut self) {
+        let mut cursor = self.cursor.min(self.document.text.len());
+        while cursor > 0 && !self.document.text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        self.cursor = cursor;
+        self.anchor = None;
+    }
+
+    pub(crate) fn set_presentation(&mut self, cursor: usize, scroll: usize) {
+        self.cursor = cursor;
+        self.scroll = scroll;
+        self.clamp_cursor();
+    }
+
     pub(crate) fn text(&self) -> &str {
-        &self.text
+        &self.document.text
     }
 
     pub(crate) fn cursor(&self) -> usize {
@@ -49,26 +175,33 @@ impl NotepadDoc {
         self.scroll
     }
 
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.document.dirty
+    }
+
     pub(crate) fn has_unsaved_content(&self) -> bool {
-        !self.text.is_empty()
+        self.is_dirty()
     }
 
     pub(crate) fn selected_range(&self) -> Option<(usize, usize)> {
         let anchor = self.anchor?;
         (anchor != self.cursor).then(|| {
             let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
-            (start.min(self.text.len()), end.min(self.text.len()))
+            (
+                start.min(self.document.text.len()),
+                end.min(self.document.text.len()),
+            )
         })
     }
 
     pub(crate) fn selected_text(&self) -> Option<String> {
         let (start, end) = self.selected_range()?;
-        self.text.get(start..end).map(str::to_owned)
+        self.document.text.get(start..end).map(str::to_owned)
     }
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            text: self.text.clone(),
+            text: self.document.text.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
         }
@@ -81,10 +214,11 @@ impl NotepadDoc {
 
     fn replace_range(&mut self, start: usize, end: usize, inserted: &str) {
         self.push_undo();
-        self.text.replace_range(start..end, inserted);
+        self.document.text.replace_range(start..end, inserted);
         self.cursor = start + inserted.len();
         self.anchor = None;
         self.preferred_col = None;
+        self.refresh_dirty();
     }
 
     pub(crate) fn insert_text(&mut self, text: &str) -> bool {
@@ -99,7 +233,7 @@ impl NotepadDoc {
         if text.is_empty() {
             return false;
         }
-        let cursor = self.cursor.min(self.text.len());
+        let cursor = self.cursor.min(self.document.text.len());
         self.replace_range(cursor, cursor, &text);
         true
     }
@@ -112,7 +246,7 @@ impl NotepadDoc {
         if self.cursor == 0 {
             return false;
         }
-        let start = prev_boundary(&self.text, self.cursor);
+        let start = prev_boundary(&self.document.text, self.cursor);
         let end = self.cursor;
         self.replace_range(start, end, "");
         true
@@ -123,11 +257,11 @@ impl NotepadDoc {
             self.replace_range(start, end, "");
             return true;
         }
-        if self.cursor >= self.text.len() {
+        if self.cursor >= self.document.text.len() {
             return false;
         }
         let start = self.cursor;
-        let end = next_boundary(&self.text, self.cursor);
+        let end = next_boundary(&self.document.text, self.cursor);
         self.replace_range(start, end, "");
         true
     }
@@ -141,8 +275,8 @@ impl NotepadDoc {
     }
 
     pub(crate) fn select_all(&mut self) {
-        self.anchor = (!self.text.is_empty()).then_some(0);
-        self.cursor = self.text.len();
+        self.anchor = (!self.document.text.is_empty()).then_some(0);
+        self.cursor = self.document.text.len();
         self.preferred_col = None;
     }
 
@@ -151,10 +285,11 @@ impl NotepadDoc {
             return false;
         };
         self.redo.push(self.snapshot());
-        self.text = snapshot.text;
+        self.document.text = snapshot.text;
         self.cursor = snapshot.cursor;
         self.anchor = snapshot.anchor;
         self.preferred_col = None;
+        self.refresh_dirty();
         true
     }
 
@@ -163,15 +298,16 @@ impl NotepadDoc {
             return false;
         };
         self.undo.push(self.snapshot());
-        self.text = snapshot.text;
+        self.document.text = snapshot.text;
         self.cursor = snapshot.cursor;
         self.anchor = snapshot.anchor;
         self.preferred_col = None;
+        self.refresh_dirty();
         true
     }
 
     fn move_cursor(&mut self, pos: usize, extend: bool) {
-        let pos = pos.min(self.text.len());
+        let pos = pos.min(self.document.text.len());
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cursor);
@@ -185,12 +321,12 @@ impl NotepadDoc {
     }
 
     fn move_left(&mut self, extend: bool) {
-        let pos = prev_boundary(&self.text, self.cursor);
+        let pos = prev_boundary(&self.document.text, self.cursor);
         self.move_cursor(pos, extend);
     }
 
     fn move_right(&mut self, extend: bool) {
-        let pos = next_boundary(&self.text, self.cursor);
+        let pos = next_boundary(&self.document.text, self.cursor);
         self.move_cursor(pos, extend);
     }
 
@@ -198,7 +334,7 @@ impl NotepadDoc {
         let pos = if document_start {
             0
         } else {
-            self.text[..self.cursor.min(self.text.len())]
+            self.document.text[..self.cursor.min(self.document.text.len())]
                 .rfind('\n')
                 .map_or(0, |index| index + 1)
         };
@@ -207,11 +343,13 @@ impl NotepadDoc {
 
     fn move_end(&mut self, extend: bool, document_end: bool) {
         let pos = if document_end {
-            self.text.len()
+            self.document.text.len()
         } else {
-            self.text[self.cursor.min(self.text.len())..]
+            self.document.text[self.cursor.min(self.document.text.len())..]
                 .find('\n')
-                .map_or(self.text.len(), |index| self.cursor.min(self.text.len()) + index)
+                .map_or(self.document.text.len(), |index| {
+                    self.cursor.min(self.document.text.len()) + index
+                })
         };
         self.move_cursor(pos, extend);
     }
@@ -223,9 +361,9 @@ impl NotepadDoc {
         let row = cursor_row(lines, self.cursor);
         let col = self
             .preferred_col
-            .unwrap_or_else(|| cursor_visual_col(&self.text, lines, self.cursor));
+            .unwrap_or_else(|| cursor_visual_col(&self.document.text, lines, self.cursor));
         let target = (row as isize + delta).clamp(0, lines.len() as isize - 1) as usize;
-        let pos = x_to_cursor(&self.text, lines[target], col);
+        let pos = x_to_cursor(&self.document.text, lines[target], col);
         self.preferred_col = Some(col);
         self.move_cursor(pos, extend);
         self.preferred_col = Some(col);
@@ -417,7 +555,10 @@ impl App {
             super::tabs::insert_tab_canonical(strip, tab);
             strip.activate(tab_id);
         }
-        self.win.notepads.insert(tab_id, NotepadDoc::default());
+        self.win.notepads.insert(
+            tab_id,
+            NotepadDoc::new_persistent(NoteId::generate(), "Notepad".to_owned()),
+        );
         self.win.empty_notepads.remove(&pane);
         self.win.layout.set_focus(pane);
         tab_id
@@ -433,6 +574,7 @@ impl App {
             && self.tab_menu.is_none()
             && self.layout_menu.is_none()
             && self.layout_name.is_none()
+            && self.note_rename.is_none()
             && self.custom_shell.is_none()
             && self.export_prompt.is_none()
             && self.export_menu.is_none()
@@ -454,14 +596,22 @@ impl App {
                 }
                 let mut doc = self.win.notepads.remove(&tab_id).unwrap_or_default();
                 let (changed, output) = edit(&mut doc);
-                let _ = changed;
+                if changed && doc.is_transient() {
+                    doc.assign_identity(NoteId::generate(), "Notepad".to_owned());
+                }
                 self.win.notepads.insert(tab_id, doc);
+                if changed {
+                    self.schedule_after_change(tab_id);
+                }
                 Some(output)
             }
             pane::Kind::Empty => {
                 let mut doc = self.win.empty_notepads.remove(&pane).unwrap_or_default();
                 let (changed, output) = edit(&mut doc);
                 if changed {
+                    if doc.is_transient() {
+                        doc.assign_identity(NoteId::generate(), "Notepad".to_owned());
+                    }
                     if !self.win.tabs.contains_key(&pane) {
                         self.win.tabs.insert(pane, TabStrip::new());
                     }
@@ -473,6 +623,7 @@ impl App {
                     }
                     self.win.notepads.insert(tab_id, doc);
                     self.win.empty_notepads.remove(&pane);
+                    self.schedule_after_change(tab_id);
                 } else {
                     self.win.empty_notepads.insert(pane, doc);
                 }
@@ -502,7 +653,7 @@ impl App {
     fn ensure_notepad_cursor_visible(&mut self, pane: crate::bsp::PaneId, fallback_height: u16) {
         let (width, height) = self.notepad_geometry(pane, fallback_height);
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(&doc.text, width);
+            let lines = wrap_text(doc.text(), width);
             doc.ensure_cursor_visible(&lines, height);
             (false, ())
         });
@@ -513,12 +664,34 @@ impl App {
         let (width, height) = self.notepad_geometry(pane, viewport_h);
         let modifiers = key.modifiers;
         let shift = modifiers.contains(KeyModifiers::SHIFT);
+        if key.code == KeyCode::F(2) && modifiers.is_empty() {
+            if let Some(tab) = self.effective_tab_id(pane).filter(|_| self.kind_in(pane) == pane::Kind::Notepad) {
+                self.begin_note_rename(tab);
+            }
+            return true;
+        }
         if modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) {
             let lower = match key.code {
                 KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
                 _ => None,
             };
             match lower {
+                Some('s') => {
+                    if let Some(tab) = self
+                        .effective_tab_id(pane)
+                        .filter(|_| self.kind_in(pane) == pane::Kind::Notepad)
+                    {
+                        match self.save_note_tab(tab, true) {
+                            Ok(written) => {
+                                if written {
+                                    self.feedback = Some("Note saved".into());
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    return true;
+                }
                 Some('a') => {
                     self.apply_notepad(pane, |doc| {
                         doc.select_all();
@@ -614,7 +787,7 @@ impl App {
             }
             KeyCode::Up if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(&doc.text, width);
+                    let lines = wrap_text(doc.text(), width);
                     doc.move_vertical(&lines, -1, shift);
                     (false, ())
                 });
@@ -623,7 +796,7 @@ impl App {
             }
             KeyCode::Down if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(&doc.text, width);
+                    let lines = wrap_text(doc.text(), width);
                     doc.move_vertical(&lines, 1, shift);
                     (false, ())
                 });
@@ -650,7 +823,7 @@ impl App {
             }
             KeyCode::PageUp if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(&doc.text, width);
+                    let lines = wrap_text(doc.text(), width);
                     let delta = -(height as isize);
                     doc.move_vertical(&lines, delta, shift);
                     (false, ())
@@ -660,7 +833,7 @@ impl App {
             }
             KeyCode::PageDown if !modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply_notepad(pane, |doc| {
-                    let lines = wrap_text(&doc.text, width);
+                    let lines = wrap_text(doc.text(), width);
                     doc.move_vertical(&lines, height as isize, shift);
                     (false, ())
                 });
@@ -691,12 +864,12 @@ impl App {
         let x = usize::from(column.saturating_sub(area.x));
         let relative_row = usize::from(row.saturating_sub(area.y));
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(&doc.text, width);
+            let lines = wrap_text(doc.text(), width);
             let visual_row = doc.scroll + relative_row;
             let pos = if visual_row >= lines.len() {
-                doc.text.len()
+                doc.text().len()
             } else {
-                x_to_cursor(&doc.text, lines[visual_row], x)
+                x_to_cursor(doc.text(), lines[visual_row], x)
             };
             if shift {
                 if doc.anchor.is_none() {
@@ -724,9 +897,9 @@ impl App {
         let x = usize::from(column.saturating_sub(area.x));
         let relative_row = usize::from(row.saturating_sub(area.y)).min(height.saturating_sub(1));
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(&doc.text, width);
+            let lines = wrap_text(doc.text(), width);
             let visual_row = (doc.scroll + relative_row).min(lines.len().saturating_sub(1));
-            let pos = x_to_cursor(&doc.text, lines[visual_row], x);
+            let pos = x_to_cursor(doc.text(), lines[visual_row], x);
             if doc.anchor.is_none() {
                 doc.anchor = Some(doc.cursor);
             }
@@ -744,7 +917,7 @@ impl App {
     ) {
         let (width, height) = self.notepad_geometry(pane, fallback_height);
         self.apply_notepad(pane, |doc| {
-            let lines = wrap_text(&doc.text, width);
+            let lines = wrap_text(doc.text(), width);
             let max_scroll = lines.len().saturating_sub(height);
             doc.scroll = doc.scroll.saturating_add_signed(rows).min(max_scroll);
             (false, ())
