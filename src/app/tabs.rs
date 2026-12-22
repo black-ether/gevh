@@ -8,7 +8,8 @@ fn tab_rank(kind: TabKind) -> u8 {
         TabKind::Detail => 1,
         TabKind::Answer => 2,
         TabKind::System => 3,
-        TabKind::Shell(_) => 4,
+        TabKind::Notepad => 4,
+        TabKind::Shell(_) => 5,
     }
 }
 
@@ -26,7 +27,7 @@ pub(super) fn insert_tab_canonical(strip: &mut TabStrip, tab: Tab) {
             .iter()
             .rposition(|existing| matches!(existing.kind(), TabKind::Session(_)))
             .map_or(0, |index| index + 1),
-        TabKind::Detail | TabKind::Answer | TabKind::System => {
+        TabKind::Detail | TabKind::Answer | TabKind::System | TabKind::Notepad => {
             let rank = tab_rank(tab.kind());
             strip
                 .tabs()
@@ -57,7 +58,7 @@ impl App {
         pane: crate::bsp::PaneId,
     ) -> &'static [(&'static str, Option<pane::Kind>)] {
         if self.pane_imported(pane) {
-            &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4]]
+            &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4], TAB_TYPES[5]]
         } else {
             &TAB_TYPES
         }
@@ -93,16 +94,25 @@ impl App {
     }
 
     fn cycle_tab(&mut self, reverse: bool) {
-        let tabs = self.open_tabs(self.win.layout.focus()).collect::<Vec<_>>();
-        if tabs.is_empty() {
+        let pane = self.win.layout.focus();
+        let Some(strip) = self.win.tab_strip(pane) else {
+            return;
+        };
+        let ids: Vec<TabId> = strip
+            .tabs()
+            .iter()
+            .filter(|tab| self.supports_tab_in(pane, tab.legacy_kind()))
+            .map(|tab| tab.id())
+            .collect();
+        if ids.is_empty() {
             return;
         }
-        let current = tabs
-            .iter()
-            .position(|&tab| tab == self.kind())
-            .unwrap_or_default();
-        let offset = if reverse { tabs.len() - 1 } else { 1 };
-        self.set_kind(tabs[(current + offset) % tabs.len()]);
+        let current = strip
+            .active_tab()
+            .and_then(|active| ids.iter().position(|&id| id == active.id()))
+            .unwrap_or(0);
+        let offset = if reverse { ids.len() - 1 } else { 1 };
+        self.activate_tab(pane, ids[(current + offset) % ids.len()]);
     }
 
     /// The displayed tabs of a pane, in strip order, in the compatibility
@@ -358,6 +368,7 @@ impl App {
         let tab = Tab::session(tab_id, view, slot);
         let strip = self.win.tabs.entry(pane).or_default();
         insert_tab_canonical(strip, tab);
+        self.win.empty_notepads.remove(&pane);
     }
 
     /// Remove automatic Session tabs whose session reached a terminal
@@ -507,6 +518,7 @@ impl App {
         }
         self.win.layout.set_focus(id);
         self.activate_tab(id, tab_id);
+        self.win.empty_notepads.remove(&id);
     }
 
     /// Reopen every default tab of a pane that is not currently in its strip.
@@ -636,6 +648,10 @@ impl App {
         if !self.supports_tab_in(id, kind) {
             return;
         }
+        if matches!(kind, pane::Kind::Notepad) {
+            self.add_notepad_tab(id);
+            return;
+        }
         let existing = self
             .win
             .tab_strip(id)
@@ -668,6 +684,14 @@ impl App {
         }
         self.win.details.remove(&removed.id());
         self.win.answers.remove(&removed.id());
+        self.win.notepads.remove(&removed.id());
+        if self
+            .win
+            .tab_strip(pane)
+            .is_some_and(|strip| strip.tabs().is_empty())
+        {
+            self.win.empty_notepads.remove(&pane);
+        }
         self.reconcile_loading_consumers();
         Some(removed)
     }
@@ -682,6 +706,7 @@ impl App {
         }
         self.win.details.remove(&tab.id());
         self.win.answers.remove(&tab.id());
+        self.win.notepads.remove(&tab.id());
     }
 
     pub(super) fn close_focused_tab(&mut self) {
@@ -689,15 +714,47 @@ impl App {
         let Some(active) = self.effective_tab(pane) else {
             return;
         };
-        let kind = self.kind();
+        if active.kind() == TabKind::Notepad && self.notepad_tab_dirty(active.id()) {
+            self.pending_discard = Some(PendingDiscard::CloseTab {
+                pane,
+                tab: active.id(),
+            });
+            return;
+        }
+        self.close_tab_confirmed(pane, active);
+    }
+
+    /// Close one tab after any unsaved-content confirmation has been resolved.
+    pub(crate) fn close_tab_confirmed(&mut self, pane: crate::bsp::PaneId, active: Tab) {
+        let active_kind = active.legacy_kind();
         let closing_session = match active.kind() {
             TabKind::Session(view) => self.win.views.get(view).session,
             _ => None,
         };
-        let fallback = self.open_tabs(pane).find(|&tab| tab != kind);
+        let fallback = self
+            .win
+            .tab_strip(pane)
+            .into_iter()
+            .flat_map(|strip| strip.tabs().iter())
+            .filter(|tab| tab.id() != active.id() && self.supports_tab_in(pane, tab.legacy_kind()))
+            .find(|tab| tab.legacy_kind() != active_kind)
+            .copied()
+            .or_else(|| {
+                self.win
+                    .tab_strip(pane)
+                    .into_iter()
+                    .flat_map(|strip| strip.tabs().iter())
+                    .filter(|tab| {
+                        tab.id() != active.id()
+                            && self.supports_tab_in(pane, tab.legacy_kind())
+                    })
+                    .find(|tab| tab.legacy_kind() == active_kind)
+                    .copied()
+            })
+            .map(Tab::id);
         let had_fallback = fallback.is_some();
         if let Some(fallback) = fallback {
-            self.set_kind_in(pane, fallback);
+            self.activate_tab(pane, fallback);
         }
         let Some(removed) = self.remove_tab(pane, active.id()) else {
             return;

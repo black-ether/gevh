@@ -105,6 +105,7 @@ impl App {
                 self.resolve_detail_selection_text(&surfaces);
             }
         }
+        let notepad_focus = self.notepad_editing_focus();
         let rendered_active = self
             .selection
             .as_ref()
@@ -119,7 +120,12 @@ impl App {
         } else {
             terminal_active
         };
-        if had_selection && matches!(key.code, KeyCode::Char('c' | 'C')) && copy_chord && has_text {
+        if !notepad_focus
+            && had_selection
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+            && copy_chord
+            && has_text
+        {
             self.copy_selection = true;
             return;
         }
@@ -140,10 +146,11 @@ impl App {
                         selection.is_detail() && selection.area.pane == pane
                     })
             };
-        if !preserve_detail_scroll {
+        if !preserve_detail_scroll && !notepad_focus {
             self.clear_text_selection();
         }
-        if had_selection
+        if !notepad_focus
+            && had_selection
             && !self.kind_is_shell()
             && key.code == KeyCode::Esc
             && key.modifiers.is_empty()
@@ -259,6 +266,21 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.pending_discard.is_some() {
+            match (key.code, key.modifiers) {
+                (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE) => {
+                    self.accept_pending_discard();
+                }
+                (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => {
+                    self.cancel_pending_discard();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.notepad_editing_focus() && self.handle_notepad_key(key, viewport_h) {
             return;
         }
         // Physical interrupt and Escape belong to the focused terminal even
@@ -481,7 +503,7 @@ impl App {
                         self.open_discover_menu();
                     }
                 }
-                KeyCode::Char(number @ '1'..='5') if key.modifiers.is_empty() => {
+                KeyCode::Char(number @ '1'..='6') if key.modifiers.is_empty() => {
                     self.choose_tab_type((number as u8 - b'1') as usize);
                 }
                 _ => {}
@@ -619,6 +641,9 @@ impl App {
             _ => {}
         }
 
+        if matches!(self.kind(), pane::Kind::Notepad | pane::Kind::Empty) {
+            return;
+        }
         if self.kind_is_shell() {
             self.send_terminal_key(key);
             return;

@@ -125,6 +125,7 @@ impl App {
 
     pub(crate) fn cancel_quit_confirmation(&mut self) {
         self.confirm_quit = false;
+        self.pending_discard = None;
         self.quit_retention_triggered = false;
     }
 

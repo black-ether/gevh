@@ -68,6 +68,10 @@ pub(crate) struct WindowState {
     pub(crate) details: HashMap<TabId, DetailView>,
     /// Per-tab Answer inspection state.
     pub(crate) answers: HashMap<TabId, TextViewport>,
+    /// Per-tab Notepad documents, keyed by the tab that owns each.
+    pub(crate) notepads: HashMap<TabId, NotepadDoc>,
+    /// Cursor/selection state of an untouched blank empty-pane fallback.
+    pub(crate) empty_notepads: HashMap<crate::bsp::PaneId, NotepadDoc>,
     /// Terminal identities reserved by a restored layout that have not been
     /// spawned yet, with the persistent launch configuration each must use
     /// (`executable: None` = configured default). These are restoration slots,
@@ -93,6 +97,8 @@ impl WindowState {
             session_focus: None,
             details: HashMap::new(),
             answers: HashMap::new(),
+            notepads: HashMap::new(),
+            empty_notepads: HashMap::new(),
             pending_shells: HashMap::new(),
             window_rows: 5,
             ascii_playback: std::env::var_os("GEVH_ASCII").is_some()

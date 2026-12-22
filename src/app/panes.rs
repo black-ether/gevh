@@ -115,6 +115,19 @@ impl App {
     /// Ctrl-W closes the focused pane or requests confirmation to quit.
     pub(super) fn close_focused_pane(&mut self) {
         let focused = self.win.layout.focus();
+        if self.win.layout.pane_count() <= 1 {
+            self.confirm_quit = true;
+            return;
+        }
+        if self.pane_has_unsaved_notepad(focused) {
+            self.pending_discard = Some(PendingDiscard::ClosePane { pane: focused });
+            return;
+        }
+        self.close_pane_confirmed(focused);
+    }
+
+    /// Close one pane after any unsaved-content confirmation has been resolved.
+    pub(crate) fn close_pane_confirmed(&mut self, focused: crate::bsp::PaneId) {
         let (active_shell, pane_shells) = {
             let strip = self.win.tab_strip(focused);
             let active = strip
@@ -141,6 +154,10 @@ impl App {
             for tab in strip.tabs().to_vec() {
                 self.forget_tab_state(tab);
             }
+        }
+        self.win.empty_notepads.remove(&focused);
+        if self.notepad_drag == Some(focused) {
+            self.notepad_drag = None;
         }
         // Closing a panel detaches its pane-owned terminals: their tabs leave
         // with the strip and their workspace resources keep running. The
@@ -171,6 +188,9 @@ impl App {
         self.hits = HitRects::default();
         self.drag = None;
         self.detail_scroll_drag = None;
+        if self.notepad_drag.is_some() {
+            self.notepad_drag = None;
+        }
         self.shell_scroll_drag = None;
         self.tab_menu = None;
         self.shell_menu = None;

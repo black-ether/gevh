@@ -469,6 +469,7 @@ impl App {
                     TabKind::Detail => (Some(TabSlot::Named(pane::Kind::Detail)), None),
                     TabKind::Answer => (Some(TabSlot::Named(pane::Kind::Answer)), None),
                     TabKind::System => (Some(TabSlot::Named(pane::Kind::System)), None),
+                    TabKind::Notepad => (None, None),
                     TabKind::Shell(shell) => {
                         let known = self.ws.shells.contains_key(&shell)
                             || self.ws.missing_shells.contains_key(&shell)
@@ -613,7 +614,7 @@ impl App {
                             let tab_id = self.win.allocate_tab_id();
                             Tab::new(tab_id, TabKind::System)
                         }
-                        pane::Kind::Shell(_) | pane::Kind::Empty => continue,
+                        pane::Kind::Shell(_) | pane::Kind::Empty | pane::Kind::Notepad => continue,
                     },
                     TabSlot::Terminal(path) => {
                         let config = shell_configs
@@ -715,6 +716,8 @@ impl App {
         self.win.tabs.clear();
         self.win.details.clear();
         self.win.answers.clear();
+        self.win.notepads.clear();
+        self.win.empty_notepads.clear();
         // Reservations belong to the replaced strips; an accepted restore repopulates
         // this for its own fresh shells after this call.
         self.win.pending_shells.clear();

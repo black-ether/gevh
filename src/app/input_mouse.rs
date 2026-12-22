@@ -313,11 +313,40 @@ impl App {
         }
     }
 
+    fn handle_notepad_gesture(&mut self, m: MouseEvent) -> bool {
+        let Some(pane) = self.notepad_drag else {
+            return false;
+        };
+        let area = self
+            .hits
+            .notepad_areas
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, area)| *area);
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(area) = area {
+                    self.notepad_mouse_drag(pane, area, m.column, m.row);
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(area) = area {
+                    self.notepad_mouse_drag(pane, area, m.column, m.row);
+                }
+                self.notepad_drag = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn handle_mouse(&mut self, m: MouseEvent, viewport_h: u16) {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.drag = None;
             self.shell_scroll_drag = None;
             self.detail_scroll_drag = None;
+            self.notepad_drag = None;
             self.feedback = None;
         }
         if self
@@ -393,6 +422,7 @@ impl App {
         }
         if self.settings_open
             || self.confirm_quit
+            || self.pending_discard.is_some()
             || self.custom_shell.is_some()
             || self.layout_name.is_some()
             || self.export_prompt.is_some()
@@ -448,6 +478,9 @@ impl App {
             return;
         }
         if self.handle_terminal_gesture(m) {
+            return;
+        }
+        if self.handle_notepad_gesture(m) {
             return;
         }
         if !matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
@@ -1105,6 +1138,19 @@ impl App {
                     }
                     return;
                 }
+                if let Some(&(pane, area)) = self.hits.notepad_areas.iter().find(|(pane, area)| {
+                    area.contains((m.column, m.row).into())
+                        && matches!(
+                            self.kind_in(*pane),
+                            pane::Kind::Notepad | pane::Kind::Empty
+                        )
+                }) {
+                    self.win.layout.set_focus(pane);
+                    let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+                    self.notepad_mouse_down(pane, area, m.column, m.row, shift);
+                    self.notepad_drag = Some(pane);
+                    return;
+                }
                 if !m.modifiers.contains(KeyModifiers::SHIFT)
                     || matches!(target, Some((_, pane::Kind::Shell(_), _)))
                 {
@@ -1162,7 +1208,10 @@ impl App {
                             tab.history_wheel(m.kind);
                         }
                     }
-                    pane::Kind::System | pane::Kind::Empty => {}
+                    pane::Kind::System => {}
+                    pane::Kind::Notepad | pane::Kind::Empty => {
+                        self.scroll_notepad(id, rows as isize, viewport_h);
+                    }
                     pane::Kind::Wall | pane::Kind::SessionTab(_) => {
                         if let Some(view) = self.session_view(id) {
                             self.note_session_input(view);

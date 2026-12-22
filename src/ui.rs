@@ -8,11 +8,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, DiscoverHits, Glyphs, Harness, HitRects, LoadingSession, Scrollbar, SettingsPage,
-    StorageButton,
+    cursor_row, cursor_visual_col, wrap_text, App, DiscoverHits, Glyphs, Harness, HitRects,
+    LoadingSession, Scrollbar, SettingsPage, StorageButton,
 };
 use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
@@ -49,6 +50,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         if app.confirm_quit {
             draw_quit_confirmation(frame, app);
+        }
+        if app.pending_discard.is_some() {
+            draw_discard_confirmation(frame, app);
         }
         app.clear_text_selection();
         app.hits = hits;
@@ -547,6 +551,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.confirm_quit {
         draw_quit_confirmation(frame, app);
     }
+    if app.pending_discard.is_some() {
+        draw_discard_confirmation(frame, app);
+    }
     if let Some(selected) = app.layout_menu {
         let labels = app.layout_labels();
         let count = labels.len().min(usize::from(area.height.saturating_sub(3)));
@@ -594,6 +601,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             || app.layout_name.is_some()
             || app.custom_shell.is_some()
             || app.confirm_quit
+            || app.pending_discard.is_some()
             || !hits.text_areas.contains(&selection.area);
         if blocked {
             clear_selection = true;
@@ -773,19 +781,55 @@ Enter/Esc to close"
 }
 
 fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
-    let screen = frame.area();
     let detached = app.detached_running_count();
-    let (message, max_width) = if detached > 0 {
-        (
-            format!(
-                "Quit? {detached} detached terminal{} running · Enter/Y yes · N/Esc cancel",
-                if detached == 1 { "" } else { "s" }
-            ),
-            70,
-        )
+    let notes = app.unsaved_notepad_count();
+    let mut parts = Vec::new();
+    if detached > 0 {
+        parts.push(format!(
+            "{detached} detached terminal{} running",
+            if detached == 1 { "" } else { "s" }
+        ));
+    }
+    if notes > 0 {
+        parts.push(format!(
+            "{notes} unsaved note{} will be discarded",
+            if notes == 1 { "" } else { "s" }
+        ));
+    }
+    let message = if parts.is_empty() {
+        "Quit? Enter/Y yes · N/Esc cancel".to_owned()
     } else {
-        ("Quit? Enter/Y yes · N/Esc cancel".to_owned(), 40)
+        format!("Quit? {} · Enter/Y yes · N/Esc cancel", parts.join(" · "))
     };
+    let max_width = if parts.is_empty() { 40 } else { 80 };
+    draw_confirmation(frame, app, &message, max_width);
+}
+
+fn draw_discard_confirmation(frame: &mut Frame, app: &mut App) {
+    let message = match app.pending_discard {
+        Some(crate::app::PendingDiscard::ClosePane { pane }) => {
+            let count = app
+                .win
+                .tab_strip(pane)
+                .into_iter()
+                .flat_map(|strip| strip.tabs().iter())
+                .filter(|tab| {
+                    tab.kind() == crate::app::TabKind::Notepad
+                        && app.notepad_tab_dirty(tab.id())
+                })
+                .count();
+            format!(
+                "Close pane with {count} unsaved note{}? Enter/Y yes · N/Esc cancel",
+                if count == 1 { "" } else { "s" }
+            )
+        }
+        _ => "Discard unsaved note? Enter/Y yes · N/Esc cancel".to_owned(),
+    };
+    draw_confirmation(frame, app, &message, 76);
+}
+
+fn draw_confirmation(frame: &mut Frame, app: &App, message: &str, max_width: u16) {
+    let screen = frame.area();
     let width = screen.width.min(max_width);
     let height = screen.height.min(3);
     let area = Rect::new(
@@ -795,7 +839,8 @@ fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
         height,
     );
     let palette = app.theme.palette();
-    let prompt = Paragraph::new(message).style(Style::new().fg(Color::White).bg(palette.surface));
+    let prompt = Paragraph::new(message.to_owned())
+        .style(Style::new().fg(Color::White).bg(palette.surface));
     frame.render_widget(Clear, area);
     if width >= 40 && height == 3 {
         frame.render_widget(prompt.block(Block::bordered()), area);
@@ -2497,6 +2542,13 @@ fn draw_pane(
                     TabKind::Detail => " D ".to_owned(),
                     TabKind::Answer => " Feedback ".to_owned(),
                     TabKind::System => " Request ".to_owned(),
+                    TabKind::Notepad => {
+                        if app.notepad_tab_dirty(tab.id()) {
+                            " Notepad* ".to_owned()
+                        } else {
+                            " Notepad ".to_owned()
+                        }
+                    }
                     TabKind::Shell(shell) => match app.terminal_title(shell) {
                         Some(title) => format!(" {title} "),
                         None => continue,
@@ -2679,7 +2731,7 @@ fn draw_pane(
         }
         Kind::System => Rect::new(body.x + 2, body.y, body.width - 2, 1),
         Kind::Shell(_) => Rect::new(body.x, body.y, body.width - 1, body.height),
-        Kind::Empty => Rect::default(),
+        Kind::Empty | Kind::Notepad => Rect::default(),
         _ => body,
     };
     match kind {
@@ -2701,23 +2753,8 @@ fn draw_pane(
         crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
         crate::app::pane::Kind::Answer => draw_answer(f, app, id, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
-        crate::app::pane::Kind::Empty => {
-            let active_sessions = app
-                .win
-                .views
-                .ids()
-                .any(|view| app.win.views.get(view).session.is_some());
-            let label = if active_sessions {
-                "No active content"
-            } else {
-                "No active sessions"
-            };
-            f.render_widget(
-                Paragraph::new(label)
-                    .style(Style::new().fg(palette.muted).bg(term_bg))
-                    .wrap(Wrap { trim: false }),
-                body,
-            );
+        crate::app::pane::Kind::Notepad | crate::app::pane::Kind::Empty => {
+            draw_notepad(f, app, id, body, term_bg, palette, kind, hits);
         }
         crate::app::pane::Kind::Shell(shell_id) => {
             let resize = focused
@@ -2762,7 +2799,7 @@ fn draw_pane(
         }
     }
     if !kind_is_wall
-        && !matches!(kind, Kind::Empty)
+        && !matches!(kind, Kind::Empty | Kind::Notepad)
         && !content.is_empty()
         && !matches!(kind, Kind::Shell(shell) if !app.ws.shells.contains_key(&shell))
     {
@@ -2777,6 +2814,147 @@ fn draw_pane(
             rect: content,
             gutter,
         });
+    }
+}
+
+fn draw_notepad(
+    f: &mut Frame,
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    body: Rect,
+    bg: Color,
+    palette: Palette,
+    kind: crate::app::pane::Kind,
+    hits: &mut HitRects,
+) {
+    let active_sessions = app
+        .win
+        .views
+        .ids()
+        .any(|view| app.win.views.get(view).session.is_some());
+    let Some(doc) = app.active_notepad_for_draw(pane) else {
+        return;
+    };
+    let header_height = u16::from(body.height >= 2);
+    let editor = Rect::new(
+        body.x,
+        body.y + header_height,
+        body.width,
+        body.height.saturating_sub(header_height),
+    );
+    if header_height > 0 {
+        let (label, dirty) = match kind {
+            crate::app::pane::Kind::Notepad => {
+                if doc.has_unsaved_content() {
+                    (" Notepad · unsaved", true)
+                } else {
+                    (" Notepad", false)
+                }
+            }
+            _ => {
+                if active_sessions {
+                    (" Notepad · blank", false)
+                } else {
+                    (" Notepad · No active sessions", false)
+                }
+            }
+        };
+        let style = Style::new()
+            .fg(if dirty { palette.accent } else { palette.muted })
+            .bg(bg);
+        f.buffer_mut().set_stringn(
+            body.x,
+            body.y,
+            label,
+            usize::from(body.width),
+            style,
+        );
+    }
+    if editor.width == 0 || editor.height == 0 {
+        return;
+    }
+    let width = usize::from(editor.width);
+    let height = usize::from(editor.height);
+    let lines = wrap_text(doc.text(), width);
+    doc.clamp_scroll(&lines, height);
+    let scroll = doc.scroll();
+    let cursor = doc.cursor();
+    let selection = doc.selected_range();
+    let cursor_line = cursor_row(&lines, cursor);
+    let cursor_column = cursor_visual_col(doc.text(), &lines, cursor);
+    let text = doc.text();
+    hits.notepad_areas.push((pane, editor));
+    let base_style = Style::new().fg(Color::Rgb(220, 223, 234)).bg(bg);
+    let selection_style = Style::new().fg(bg).bg(palette.accent);
+    let cursor_style = Style::new()
+        .fg(bg)
+        .bg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+    for row in 0..height {
+        let line_index = scroll + row;
+        if line_index >= lines.len() {
+            break;
+        }
+        let y = editor.y + row as u16;
+        let line = lines[line_index];
+        let slice = &text[line.start..line.end];
+        let mut x = editor.x;
+        let mut column = 0usize;
+        if line_index == cursor_line && line.start == line.end && x < editor.right() {
+            let cell = &mut f.buffer_mut()[(x, y)];
+            cell.set_symbol(" ");
+            cell.set_style(cursor_style);
+        }
+        for (offset, grapheme) in UnicodeSegmentation::grapheme_indices(slice, true) {
+            if x >= editor.right() {
+                break;
+            }
+            let absolute = line.start + offset;
+            let glyph_width = if grapheme == "\t" {
+                4 - column % 4
+            } else {
+                UnicodeWidthStr::width(grapheme)
+            };
+            let selected =
+                selection.is_some_and(|(start, end)| absolute >= start && absolute < end);
+            let is_cursor = absolute == cursor;
+            let style = if is_cursor {
+                cursor_style
+            } else if selected {
+                selection_style
+            } else {
+                base_style
+            };
+            if grapheme == "\t" {
+                for offset in 0..glyph_width.max(1) {
+                    let xx = x.saturating_add(offset as u16);
+                    if xx >= editor.right() {
+                        break;
+                    }
+                    let cell = &mut f.buffer_mut()[(xx, y)];
+                    cell.set_symbol(" ");
+                    cell.set_style(style);
+                }
+                x = x.saturating_add(glyph_width.max(1) as u16);
+                column += glyph_width;
+            } else if glyph_width == 0 {
+                continue;
+            } else {
+                let max_width = usize::from(editor.right().saturating_sub(x));
+                f.buffer_mut().set_stringn(x, y, grapheme, max_width, style);
+                x = x.saturating_add(glyph_width as u16);
+                column += glyph_width;
+            }
+        }
+        if line_index == cursor_line {
+            let cursor_x = editor
+                .x
+                .saturating_add((cursor_column as u16).min(editor.width.saturating_sub(1)));
+            if cursor_x >= editor.x && cursor_x < editor.right() {
+                let cell = &mut f.buffer_mut()[(cursor_x, y)];
+                cell.set_style(cursor_style);
+            }
+        }
     }
 }
 
@@ -4814,7 +4992,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
     let hint = |code, modifiers| app.shortcuts.hint(code, modifiers);
     let mut hints = vec![(hint(F(12), none), "Settings")];
     let kind = app.kind_in(app.win.layout.focus());
-    if !matches!(kind, Kind::Shell(_)) {
+    if !matches!(kind, Kind::Shell(_) | Kind::Notepad | Kind::Empty) {
         hints.push((hint(Char('c'), ctrl), "Quit"));
         if !matches!(kind, Kind::Wall | Kind::SessionTab(_) | Kind::Empty) {
             hints.push((hint(Esc, none), "Return to Session"));
@@ -4839,7 +5017,7 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
         Kind::Wall | Kind::SessionTab(_) => {
             hints.push((hint(Enter, none), "Details"));
         }
-        Kind::Empty => {}
+        Kind::Empty | Kind::Notepad => {}
     }
 
     hints.extend([

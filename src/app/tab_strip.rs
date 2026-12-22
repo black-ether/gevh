@@ -33,6 +33,7 @@ pub(crate) enum TabKind {
     Detail,
     Answer,
     System,
+    Notepad,
 }
 
 /// One tab in a strip.
@@ -88,6 +89,7 @@ impl Tab {
             TabKind::Detail => crate::app::pane::Kind::Detail,
             TabKind::Answer => crate::app::pane::Kind::Answer,
             TabKind::System => crate::app::pane::Kind::System,
+            TabKind::Notepad => crate::app::pane::Kind::Notepad,
         }
     }
 }

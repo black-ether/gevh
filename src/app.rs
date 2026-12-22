@@ -21,6 +21,7 @@ use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Repository;
 use crate::session_view::{SessionView, SessionViewId, Views, WallMode};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
+pub(crate) use notepad::{cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
 #[allow(unused_imports)]
@@ -63,12 +64,13 @@ impl BottomField {
     }
 }
 
-pub const TAB_TYPES: [(&str, Option<pane::Kind>); 5] = [
+pub const TAB_TYPES: [(&str, Option<pane::Kind>); 6] = [
     ("Session", Some(pane::Kind::Wall)),
     ("Details", Some(pane::Kind::Detail)),
     ("Feedback", Some(pane::Kind::Answer)),
     ("Request", Some(pane::Kind::System)),
     ("Shell", None),
+    ("Notepad", Some(pane::Kind::Notepad)),
 ];
 
 pub struct ShellMenu {
@@ -252,6 +254,8 @@ pub struct HitRects {
     pub(crate) tree: Option<(Rect, [bool; 4])>,
     pub(crate) bodies: Vec<(crate::bsp::PaneId, pane::Kind, Rect)>,
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
+    /// Editable Notepad/Empty-fallback text areas in the last frame.
+    pub(crate) notepad_areas: Vec<(crate::bsp::PaneId, Rect)>,
     pub(crate) detail_surfaces: Vec<crate::selection::DetailSurface>,
     pub(crate) timeline_toggle: Option<Rect>,
     pub(crate) timeline_track: Option<Rect>,
@@ -501,6 +505,7 @@ pub struct App {
     /// Middle-button Context pan in progress: which pane started it and where.
     context_drag: Option<ContextDrag>,
     detail_scroll_drag: Option<(crate::bsp::PaneId, u16)>,
+    notepad_drag: Option<crate::bsp::PaneId>,
     child_drag: Option<(crate::bsp::PaneId, ShellId, MouseButton)>,
     shell_scroll_drag: Option<(crate::bsp::PaneId, ShellId, u16)>,
     pub hits: HitRects,
@@ -512,6 +517,7 @@ pub struct App {
     pub(crate) feedback: Option<String>,
     pub quit: bool,
     pub confirm_quit: bool,
+    pub(crate) pending_discard: Option<PendingDiscard>,
     pub(crate) bottom_values: [usize; 3],
     pub(crate) bottom_menu: Option<(BottomField, usize)>,
     pub layout_menu: Option<usize>,
@@ -949,6 +955,7 @@ impl App {
             drag: None,
             context_drag: None,
             detail_scroll_drag: None,
+            notepad_drag: None,
             child_drag: None,
             shell_scroll_drag: None,
             hits: HitRects::default(),
@@ -960,6 +967,7 @@ impl App {
             feedback: None,
             quit: false,
             confirm_quit: false,
+            pending_discard: None,
             bottom_values: [0; 3],
             bottom_menu: None,
             layout_menu: None,
@@ -2300,7 +2308,7 @@ impl App {
         {
             return;
         }
-        if self.settings_open || self.confirm_quit {
+        if self.settings_open || self.confirm_quit || self.pending_discard.is_some() {
             return;
         }
         if let Some(prompt) = &mut self.custom_shell {
@@ -2316,6 +2324,7 @@ impl App {
                     tab.paste(text);
                 }
             }
+            pane::Kind::Notepad | pane::Kind::Empty => self.handle_notepad_paste(text),
             _ => {}
         }
     }
@@ -2408,6 +2417,8 @@ pub mod pane {
         System,
         /// A shell tab by its stable identity.
         Shell(super::ShellId),
+        /// A lightweight in-memory plain-text document.
+        Notepad,
         /// A pane with no active tab content. The pane remains a focusable layout
         /// container and can open new content from this empty state.
         Empty,
@@ -2422,6 +2433,7 @@ pub mod pane {
                     Self::Answer => "answer",
                     Self::System => "system",
                     Self::Empty => "empty",
+                    Self::Notepad => return None,
                     Self::SessionTab(tab) => return Some(format!("session-{tab}")),
                     Self::Shell(_) => return None,
                 }
@@ -2450,6 +2462,7 @@ mod export;
 mod input_key;
 mod input_mouse;
 mod loading;
+mod notepad;
 mod panes;
 mod persist;
 mod playback;
@@ -2496,6 +2509,8 @@ mod loading_tests;
 mod monitoring_tests;
 #[cfg(test)]
 mod nav_tests;
+#[cfg(test)]
+mod notepad_tests;
 #[cfg(test)]
 mod pane_lifecycle_tests;
 #[cfg(test)]

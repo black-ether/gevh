@@ -1,0 +1,853 @@
+//! In-memory Notepad documents and their editing model.
+//!
+//! Logical text is a plain `String`; cursor and selection are grapheme-boundary
+//! byte offsets into that text. Wrapping and viewport scroll are derived from the
+//! logical text and frame width/height, never reconstructed from rendered cells.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use super::*;
+
+const TAB_WIDTH: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisualLine {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    text: String,
+    cursor: usize,
+    anchor: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NotepadDoc {
+    text: String,
+    cursor: usize,
+    anchor: Option<usize>,
+    scroll: usize,
+    preferred_col: Option<usize>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+}
+
+impl NotepadDoc {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub(crate) fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    pub(crate) fn has_unsaved_content(&self) -> bool {
+        !self.text.is_empty()
+    }
+
+    pub(crate) fn selected_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        (anchor != self.cursor).then(|| {
+            let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
+            (start.min(self.text.len()), end.min(self.text.len()))
+        })
+    }
+
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selected_range()?;
+        self.text.get(start..end).map(str::to_owned)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        }
+    }
+
+    fn push_undo(&mut self) {
+        self.undo.push(self.snapshot());
+        self.redo.clear();
+    }
+
+    fn replace_range(&mut self, start: usize, end: usize, inserted: &str) {
+        self.push_undo();
+        self.text.replace_range(start..end, inserted);
+        self.cursor = start + inserted.len();
+        self.anchor = None;
+        self.preferred_col = None;
+    }
+
+    pub(crate) fn insert_text(&mut self, text: &str) -> bool {
+        let text = normalize_insert(text);
+        if text.is_empty() && self.selected_range().is_none() {
+            return false;
+        }
+        if let Some((start, end)) = self.selected_range() {
+            self.replace_range(start, end, &text);
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        let cursor = self.cursor.min(self.text.len());
+        self.replace_range(cursor, cursor, &text);
+        true
+    }
+
+    pub(crate) fn delete_backward(&mut self) -> bool {
+        if let Some((start, end)) = self.selected_range() {
+            self.replace_range(start, end, "");
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let start = prev_boundary(&self.text, self.cursor);
+        let end = self.cursor;
+        self.replace_range(start, end, "");
+        true
+    }
+
+    pub(crate) fn delete_forward(&mut self) -> bool {
+        if let Some((start, end)) = self.selected_range() {
+            self.replace_range(start, end, "");
+            return true;
+        }
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        let start = self.cursor;
+        let end = next_boundary(&self.text, self.cursor);
+        self.replace_range(start, end, "");
+        true
+    }
+
+    pub(crate) fn cut(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        if let Some((start, end)) = self.selected_range() {
+            self.replace_range(start, end, "");
+        }
+        Some(text)
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        self.anchor = (!self.text.is_empty()).then_some(0);
+        self.cursor = self.text.len();
+        self.preferred_col = None;
+    }
+
+    pub(crate) fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.text = snapshot.text;
+        self.cursor = snapshot.cursor;
+        self.anchor = snapshot.anchor;
+        self.preferred_col = None;
+        true
+    }
+
+    pub(crate) fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.text = snapshot.text;
+        self.cursor = snapshot.cursor;
+        self.anchor = snapshot.anchor;
+        self.preferred_col = None;
+        true
+    }
+
+    fn move_cursor(&mut self, pos: usize, extend: bool) {
+        let pos = pos.min(self.text.len());
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+            self.cursor = pos;
+        } else {
+            self.anchor = None;
+            self.cursor = pos;
+        }
+        self.preferred_col = None;
+    }
+
+    fn move_left(&mut self, extend: bool) {
+        let pos = prev_boundary(&self.text, self.cursor);
+        self.move_cursor(pos, extend);
+    }
+
+    fn move_right(&mut self, extend: bool) {
+        let pos = next_boundary(&self.text, self.cursor);
+        self.move_cursor(pos, extend);
+    }
+
+    fn move_home(&mut self, extend: bool, document_start: bool) {
+        let pos = if document_start {
+            0
+        } else {
+            self.text[..self.cursor.min(self.text.len())]
+                .rfind('\n')
+                .map_or(0, |index| index + 1)
+        };
+        self.move_cursor(pos, extend);
+    }
+
+    fn move_end(&mut self, extend: bool, document_end: bool) {
+        let pos = if document_end {
+            self.text.len()
+        } else {
+            self.text[self.cursor.min(self.text.len())..]
+                .find('\n')
+                .map_or(self.text.len(), |index| self.cursor.min(self.text.len()) + index)
+        };
+        self.move_cursor(pos, extend);
+    }
+
+    fn move_vertical(&mut self, lines: &[VisualLine], delta: isize, extend: bool) {
+        if lines.is_empty() {
+            return;
+        }
+        let row = cursor_row(lines, self.cursor);
+        let col = self
+            .preferred_col
+            .unwrap_or_else(|| cursor_visual_col(&self.text, lines, self.cursor));
+        let target = (row as isize + delta).clamp(0, lines.len() as isize - 1) as usize;
+        let pos = x_to_cursor(&self.text, lines[target], col);
+        self.preferred_col = Some(col);
+        self.move_cursor(pos, extend);
+        self.preferred_col = Some(col);
+    }
+
+    pub(crate) fn clamp_scroll(&mut self, lines: &[VisualLine], height: usize) {
+        let max_scroll = lines.len().saturating_sub(height.max(1));
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    fn ensure_cursor_visible(&mut self, lines: &[VisualLine], height: usize) {
+        let height = height.max(1);
+        let row = cursor_row(lines, self.cursor);
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll.saturating_add(height) {
+            self.scroll = row + 1 - height;
+        }
+        let max_scroll = lines.len().saturating_sub(height);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+}
+
+fn normalize_insert(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\0' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn prev_boundary(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    if pos == 0 {
+        return 0;
+    }
+    UnicodeSegmentation::grapheme_indices(text, true)
+        .map(|(index, _)| index)
+        .take_while(|&index| index < pos)
+        .last()
+        .unwrap_or(0)
+}
+
+fn next_boundary(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    UnicodeSegmentation::grapheme_indices(text, true)
+        .map(|(index, _)| index)
+        .find(|&index| index > pos)
+        .unwrap_or(text.len())
+}
+
+fn grapheme_width(grapheme: &str, column: usize) -> usize {
+    if grapheme == "\t" {
+        TAB_WIDTH - column % TAB_WIDTH
+    } else {
+        UnicodeWidthStr::width(grapheme)
+    }
+}
+
+pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<VisualLine> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    loop {
+        let rest = &text[line_start..];
+        let newline = rest.find('\n');
+        let line_end = newline.map_or(text.len(), |offset| line_start + offset);
+        wrap_logical_line(text, line_start, line_end, width, &mut lines);
+        match newline {
+            Some(offset) => {
+                line_start += offset + 1;
+                if line_start > text.len() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    if lines.is_empty() {
+        lines.push(VisualLine { start: 0, end: 0 });
+    }
+    lines
+}
+
+fn wrap_logical_line(
+    text: &str,
+    start: usize,
+    end: usize,
+    width: usize,
+    lines: &mut Vec<VisualLine>,
+) {
+    let slice = &text[start..end];
+    let mut current_start = start;
+    let mut column = 0usize;
+    for (offset, grapheme) in UnicodeSegmentation::grapheme_indices(slice, true) {
+        let absolute = start + offset;
+        let mut glyph_width = grapheme_width(grapheme, column);
+        if column > 0 && column.saturating_add(glyph_width) > width {
+            lines.push(VisualLine {
+                start: current_start,
+                end: absolute,
+            });
+            current_start = absolute;
+            column = 0;
+            glyph_width = grapheme_width(grapheme, 0);
+        }
+        column += glyph_width;
+    }
+    lines.push(VisualLine {
+        start: current_start,
+        end,
+    });
+}
+
+pub(crate) fn cursor_row(lines: &[VisualLine], cursor: usize) -> usize {
+    for (index, line) in lines.iter().enumerate() {
+        if cursor < line.end {
+            return index;
+        }
+        if cursor == line.end {
+            let continues = lines
+                .get(index + 1)
+                .is_some_and(|next| next.start == line.end && next.end >= line.end);
+            if continues && lines[index + 1].end > line.end {
+                continue;
+            }
+            return index;
+        }
+    }
+    lines.len().saturating_sub(1)
+}
+
+fn display_col(text: &str, line: VisualLine, pos: usize) -> usize {
+    let pos = pos.clamp(line.start, line.end);
+    let slice = &text[line.start..pos];
+    let mut column = 0usize;
+    for grapheme in UnicodeSegmentation::graphemes(slice, true) {
+        column += grapheme_width(grapheme, column);
+    }
+    column
+}
+
+pub(crate) fn cursor_visual_col(text: &str, lines: &[VisualLine], cursor: usize) -> usize {
+    let row = cursor_row(lines, cursor);
+    let line = lines[row];
+    display_col(text, line, cursor)
+}
+
+pub(crate) fn x_to_cursor(text: &str, line: VisualLine, column: usize) -> usize {
+    let slice = &text[line.start..line.end];
+    let mut current = 0usize;
+    for (offset, grapheme) in UnicodeSegmentation::grapheme_indices(slice, true) {
+        let glyph_width = grapheme_width(grapheme, current);
+        if column < current.saturating_add(glyph_width.max(1)) {
+            return line.start + offset;
+        }
+        current += glyph_width;
+    }
+    line.end
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDiscard {
+    CloseTab {
+        pane: crate::bsp::PaneId,
+        tab: TabId,
+    },
+    ClosePane {
+        pane: crate::bsp::PaneId,
+    },
+}
+
+impl App {
+    pub(crate) fn add_notepad_tab(&mut self, pane: crate::bsp::PaneId) -> TabId {
+        self.ensure_strip(pane);
+        let tab_id = self.win.allocate_tab_id();
+        let tab = Tab::new(tab_id, TabKind::Notepad);
+        if let Some(strip) = self.win.tab_strip_mut(pane) {
+            super::tabs::insert_tab_canonical(strip, tab);
+            strip.activate(tab_id);
+        }
+        self.win.notepads.insert(tab_id, NotepadDoc::default());
+        self.win.empty_notepads.remove(&pane);
+        self.win.layout.set_focus(pane);
+        tab_id
+    }
+
+    pub(crate) fn notepad_editing_focus(&self) -> bool {
+        matches!(
+            self.kind_in(self.win.layout.focus()),
+            pane::Kind::Notepad | pane::Kind::Empty
+        ) && !self.settings_open
+            && !self.confirm_quit
+            && self.pending_discard.is_none()
+            && self.tab_menu.is_none()
+            && self.layout_menu.is_none()
+            && self.layout_name.is_none()
+            && self.custom_shell.is_none()
+            && self.export_prompt.is_none()
+            && self.export_menu.is_none()
+            && self.detail_settings_menu.is_none()
+            && self.session_search.is_none()
+            && self.bottom_menu.is_none()
+    }
+
+    fn apply_notepad<T>(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        edit: impl FnOnce(&mut NotepadDoc) -> (bool, T),
+    ) -> Option<T> {
+        match self.kind_in(pane) {
+            pane::Kind::Notepad => {
+                let tab_id = self.effective_tab_id(pane)?;
+                if self.win.tab_strip(pane)?.tab(tab_id)?.kind() != TabKind::Notepad {
+                    return None;
+                }
+                let mut doc = self.win.notepads.remove(&tab_id).unwrap_or_default();
+                let (changed, output) = edit(&mut doc);
+                let _ = changed;
+                self.win.notepads.insert(tab_id, doc);
+                Some(output)
+            }
+            pane::Kind::Empty => {
+                let mut doc = self.win.empty_notepads.remove(&pane).unwrap_or_default();
+                let (changed, output) = edit(&mut doc);
+                if changed {
+                    if !self.win.tabs.contains_key(&pane) {
+                        self.win.tabs.insert(pane, TabStrip::new());
+                    }
+                    let tab_id = self.win.allocate_tab_id();
+                    let tab = Tab::new(tab_id, TabKind::Notepad);
+                    if let Some(strip) = self.win.tab_strip_mut(pane) {
+                        super::tabs::insert_tab_canonical(strip, tab);
+                        strip.activate(tab_id);
+                    }
+                    self.win.notepads.insert(tab_id, doc);
+                    self.win.empty_notepads.remove(&pane);
+                } else {
+                    self.win.empty_notepads.insert(pane, doc);
+                }
+                Some(output)
+            }
+            _ => None,
+        }
+    }
+
+    fn notepad_geometry(
+        &self,
+        pane: crate::bsp::PaneId,
+        fallback_height: u16,
+    ) -> (usize, usize) {
+        self.hits
+            .notepad_areas
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map_or((80, usize::from(fallback_height.max(1))), |(_, area)| {
+                (
+                    usize::from(area.width.max(1)),
+                    usize::from(area.height.max(1)),
+                )
+            })
+    }
+
+    fn ensure_notepad_cursor_visible(&mut self, pane: crate::bsp::PaneId, fallback_height: u16) {
+        let (width, height) = self.notepad_geometry(pane, fallback_height);
+        self.apply_notepad(pane, |doc| {
+            let lines = wrap_text(&doc.text, width);
+            doc.ensure_cursor_visible(&lines, height);
+            (false, ())
+        });
+    }
+
+    pub(crate) fn handle_notepad_key(&mut self, key: KeyEvent, viewport_h: u16) -> bool {
+        let pane = self.win.layout.focus();
+        let (width, height) = self.notepad_geometry(pane, viewport_h);
+        let modifiers = key.modifiers;
+        let shift = modifiers.contains(KeyModifiers::SHIFT);
+        if modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) {
+            let lower = match key.code {
+                KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
+                _ => None,
+            };
+            match lower {
+                Some('a') => {
+                    self.apply_notepad(pane, |doc| {
+                        doc.select_all();
+                        (false, ())
+                    });
+                    self.ensure_notepad_cursor_visible(pane, viewport_h);
+                    return true;
+                }
+                Some('c') => {
+                    if let Some(selected) = self.active_notepad_selected_text(pane) {
+                        self.clipboard_copy = Some(selected);
+                    }
+                    return true;
+                }
+                Some('x') => {
+                    let mut copied = None;
+                    self.apply_notepad(pane, |doc| {
+                        copied = doc.cut();
+                        (copied.is_some(), ())
+                    });
+                    if let Some(copied) = copied {
+                        self.clipboard_copy = Some(copied);
+                    }
+                    self.ensure_notepad_cursor_visible(pane, viewport_h);
+                    return true;
+                }
+                Some('v') => return true,
+                Some('z') if shift => {
+                    self.apply_notepad(pane, |doc| (doc.redo(), ()));
+                    self.ensure_notepad_cursor_visible(pane, viewport_h);
+                    return true;
+                }
+                Some('z') => {
+                    self.apply_notepad(pane, |doc| (doc.undo(), ()));
+                    self.ensure_notepad_cursor_visible(pane, viewport_h);
+                    return true;
+                }
+                Some('y') => {
+                    self.apply_notepad(pane, |doc| (doc.redo(), ()));
+                    self.ensure_notepad_cursor_visible(pane, viewport_h);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char(character)
+                if !modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let text = character.to_string();
+                self.apply_notepad(pane, |doc| (doc.insert_text(&text), ()));
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Enter if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| (doc.insert_text("\n"), ()));
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Tab if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| (doc.insert_text("\t"), ()));
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Backspace => {
+                self.apply_notepad(pane, |doc| (doc.delete_backward(), ()));
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Delete => {
+                self.apply_notepad(pane, |doc| (doc.delete_forward(), ()));
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Left if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| {
+                    doc.move_left(shift);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Right if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| {
+                    doc.move_right(shift);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Up if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| {
+                    let lines = wrap_text(&doc.text, width);
+                    doc.move_vertical(&lines, -1, shift);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Down if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| {
+                    let lines = wrap_text(&doc.text, width);
+                    doc.move_vertical(&lines, 1, shift);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::Home => {
+                let document_start = modifiers.contains(KeyModifiers::CONTROL);
+                self.apply_notepad(pane, |doc| {
+                    doc.move_home(shift, document_start);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::End => {
+                let document_end = modifiers.contains(KeyModifiers::CONTROL);
+                self.apply_notepad(pane, |doc| {
+                    doc.move_end(shift, document_end);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::PageUp if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| {
+                    let lines = wrap_text(&doc.text, width);
+                    let delta = -(height as isize);
+                    doc.move_vertical(&lines, delta, shift);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            KeyCode::PageDown if !modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply_notepad(pane, |doc| {
+                    let lines = wrap_text(&doc.text, width);
+                    doc.move_vertical(&lines, height as isize, shift);
+                    (false, ())
+                });
+                self.ensure_notepad_cursor_visible(pane, viewport_h);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn handle_notepad_paste(&mut self, text: &str) {
+        let pane = self.win.layout.focus();
+        let edited = self.apply_notepad(pane, |doc| (doc.insert_text(text), ()));
+        if let Some(()) = edited {
+            self.ensure_notepad_cursor_visible(pane, 10);
+        }
+    }
+
+    pub(crate) fn notepad_mouse_down(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        area: Rect,
+        column: u16,
+        row: u16,
+        shift: bool,
+    ) {
+        let width = usize::from(area.width.max(1));
+        let x = usize::from(column.saturating_sub(area.x));
+        let relative_row = usize::from(row.saturating_sub(area.y));
+        self.apply_notepad(pane, |doc| {
+            let lines = wrap_text(&doc.text, width);
+            let visual_row = doc.scroll + relative_row;
+            let pos = if visual_row >= lines.len() {
+                doc.text.len()
+            } else {
+                x_to_cursor(&doc.text, lines[visual_row], x)
+            };
+            if shift {
+                if doc.anchor.is_none() {
+                    doc.anchor = Some(doc.cursor);
+                }
+                doc.cursor = pos;
+            } else {
+                doc.cursor = pos;
+                doc.anchor = Some(pos);
+            }
+            doc.preferred_col = None;
+            (false, ())
+        });
+    }
+
+    pub(crate) fn notepad_mouse_drag(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        area: Rect,
+        column: u16,
+        row: u16,
+    ) {
+        let width = usize::from(area.width.max(1));
+        let height = usize::from(area.height.max(1));
+        let x = usize::from(column.saturating_sub(area.x));
+        let relative_row = usize::from(row.saturating_sub(area.y)).min(height.saturating_sub(1));
+        self.apply_notepad(pane, |doc| {
+            let lines = wrap_text(&doc.text, width);
+            let visual_row = (doc.scroll + relative_row).min(lines.len().saturating_sub(1));
+            let pos = x_to_cursor(&doc.text, lines[visual_row], x);
+            if doc.anchor.is_none() {
+                doc.anchor = Some(doc.cursor);
+            }
+            doc.cursor = pos;
+            doc.preferred_col = None;
+            (false, ())
+        });
+    }
+
+    pub(crate) fn scroll_notepad(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        rows: isize,
+        fallback_height: u16,
+    ) {
+        let (width, height) = self.notepad_geometry(pane, fallback_height);
+        self.apply_notepad(pane, |doc| {
+            let lines = wrap_text(&doc.text, width);
+            let max_scroll = lines.len().saturating_sub(height);
+            doc.scroll = doc.scroll.saturating_add_signed(rows).min(max_scroll);
+            (false, ())
+        });
+    }
+
+    fn active_notepad_selected_text(&self, pane: crate::bsp::PaneId) -> Option<String> {
+        match self.kind_in(pane) {
+            pane::Kind::Notepad => self
+                .effective_tab_id(pane)
+                .and_then(|tab| self.win.notepads.get(&tab))
+                .and_then(NotepadDoc::selected_text),
+            pane::Kind::Empty => self
+                .win
+                .empty_notepads
+                .get(&pane)
+                .and_then(NotepadDoc::selected_text),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn active_notepad_for_draw(
+        &mut self,
+        pane: crate::bsp::PaneId,
+    ) -> Option<&mut NotepadDoc> {
+        match self.kind_in(pane) {
+            pane::Kind::Notepad => {
+                let tab_id = self.effective_tab_id(pane)?;
+                if self.win.tab_strip(pane)?.tab(tab_id)?.kind() != TabKind::Notepad {
+                    return None;
+                }
+                self.win.notepads.entry(tab_id).or_default();
+                self.win.notepads.get_mut(&tab_id)
+            }
+            pane::Kind::Empty => {
+                self.win.empty_notepads.entry(pane).or_default();
+                self.win.empty_notepads.get_mut(&pane)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn focused_notepad_text(&self) -> Option<String> {
+        let pane = self.win.layout.focus();
+        match self.kind_in(pane) {
+            pane::Kind::Notepad => self
+                .effective_tab_id(pane)
+                .and_then(|tab| self.win.notepads.get(&tab))
+                .map(|doc| doc.text().to_owned()),
+            pane::Kind::Empty => Some(
+                self.win
+                    .empty_notepads
+                    .get(&pane)
+                    .map_or_else(String::new, |doc| doc.text().to_owned()),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn focused_notepad_selected_text(&self) -> Option<String> {
+        self.active_notepad_selected_text(self.win.layout.focus())
+    }
+
+    pub(crate) fn notepad_tab_dirty(&self, tab: TabId) -> bool {
+        self.win
+            .notepads
+            .get(&tab)
+            .is_some_and(NotepadDoc::has_unsaved_content)
+    }
+
+    pub(crate) fn pane_has_unsaved_notepad(&self, pane: crate::bsp::PaneId) -> bool {
+        self.win.tab_strip(pane).is_some_and(|strip| {
+            strip.tabs().iter().any(|tab| {
+                tab.kind() == TabKind::Notepad && self.notepad_tab_dirty(tab.id())
+            })
+        })
+    }
+
+    pub(crate) fn unsaved_notepad_count(&self) -> usize {
+        self.win
+            .notepads
+            .values()
+            .filter(|doc| doc.has_unsaved_content())
+            .count()
+    }
+
+    pub(crate) fn cancel_pending_discard(&mut self) {
+        self.pending_discard = None;
+    }
+
+    pub(crate) fn accept_pending_discard(&mut self) {
+        let Some(action) = self.pending_discard.take() else {
+            return;
+        };
+        match action {
+            PendingDiscard::CloseTab { pane, tab } => {
+                if let Some(tab) = self.win.tab_strip(pane).and_then(|strip| strip.tab(tab)) {
+                    self.close_tab_confirmed(pane, tab);
+                }
+            }
+            PendingDiscard::ClosePane { pane } => {
+                self.close_pane_confirmed(pane);
+            }
+        }
+    }
+}
