@@ -596,6 +596,14 @@ fn replacing_running_terminal_tab_detaches_without_terminating() {
     key(&mut app, KeyCode::Char('6'));
     assert!(app.note_menu.is_some());
     key(&mut app, KeyCode::Enter);
+    assert!(
+        app.pending_terminal_replace.is_some(),
+        "replacing a running terminal asks for confirmation"
+    );
+    assert!(!app.tab_is_open(pane, pane::Kind::Notepad));
+    assert!(app.win.notepads.is_empty());
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Enter);
 
     let strip = app.win.tab_strip(pane).unwrap();
     assert_eq!(strip.tabs().len(), count_before);

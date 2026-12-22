@@ -301,6 +301,10 @@ impl App {
             }
         }
 
+        if self.pending_terminal_replace.is_some() {
+            self.handle_terminal_replace_key(key);
+            return;
+        }
         if self.confirm_quit {
             match (key.code, key.modifiers) {
                 (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE) => {

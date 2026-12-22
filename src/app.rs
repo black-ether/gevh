@@ -345,6 +345,8 @@ pub struct HitRects {
     pub wall_bodies: Vec<(crate::bsp::PaneId, Rect)>,
     /// In-pane loading indicator rectangle drawn last frame.
     pub loading: Option<Rect>,
+    /// Buttons of the running-terminal replacement confirmation popup.
+    pub(crate) terminal_replace_buttons: Vec<(TerminalReplaceChoice, Rect)>,
 }
 
 #[derive(Clone, Default)]
@@ -419,6 +421,57 @@ pub(crate) struct TabMenuRow {
     pub(crate) label: String,
     pub(crate) action: TabMenuAction,
     pub(crate) submenu: bool,
+}
+
+/// Focused button in the running-terminal replacement confirmation popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalReplaceChoice {
+    Terminate,
+    KeepRunning,
+    Cancel,
+}
+
+impl TerminalReplaceChoice {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Terminate => Self::KeepRunning,
+            Self::KeepRunning => Self::Cancel,
+            Self::Cancel => Self::Terminate,
+        }
+    }
+
+    pub(crate) fn previous(self) -> Self {
+        match self {
+            Self::Terminate => Self::Cancel,
+            Self::Cancel => Self::KeepRunning,
+            Self::KeepRunning => Self::Terminate,
+        }
+    }
+}
+
+/// Replacement destination retained while a terminal-replacement confirmation
+/// is open, so no replacement resource is created before confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReplacementDestination {
+    Kind(pane::Kind),
+    Shell {
+        path: std::path::PathBuf,
+        options: crate::pty::ShellOptions,
+    },
+    NewNote,
+    SavedNote(NoteId),
+}
+
+/// Pending confirmation for replacing the final visible placement of a running
+/// terminal. The original tab, shell and intended destination are revalidated
+/// when the user chooses an action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingTerminalReplace {
+    pub(crate) pane: crate::bsp::PaneId,
+    pub(crate) tab: TabId,
+    pub(crate) shell: ShellId,
+    pub(crate) destination: ReplacementDestination,
+    pub(crate) focus: TerminalReplaceChoice,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -554,6 +607,8 @@ pub struct App {
     pub(crate) detail_settings: DetailSettings,
     /// Open Detail settings popup, when any.
     pub detail_settings_menu: Option<DetailSettingsMenu>,
+    /// Pending confirmation before replacing the last placement of a running terminal.
+    pub(crate) pending_terminal_replace: Option<PendingTerminalReplace>,
     /// Persistent Notepad presentation settings shared across notes.
     pub(crate) notepad_settings: NotepadSettings,
     /// Open Notepad settings popup, when any.
@@ -1041,6 +1096,7 @@ impl App {
             quit: false,
             confirm_quit: false,
             pending_discard: None,
+            pending_terminal_replace: None,
             bottom_values: [0; 3],
             bottom_menu: None,
             layout_menu: None,
@@ -2411,7 +2467,11 @@ impl App {
         {
             return;
         }
-        if self.settings_open || self.confirm_quit || self.pending_discard.is_some() {
+        if self.settings_open
+            || self.confirm_quit
+            || self.pending_discard.is_some()
+            || self.pending_terminal_replace.is_some()
+        {
             return;
         }
         if let Some(prompt) = &mut self.custom_shell {
@@ -2653,6 +2713,8 @@ mod shortcut_tests;
 mod storage_tests;
 #[cfg(test)]
 mod tab_interaction_tests;
+#[cfg(test)]
+mod terminal_replace_confirmation_tests;
 #[cfg(test)]
 mod tab_strip_tests;
 #[cfg(test)]

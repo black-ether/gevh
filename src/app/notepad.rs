@@ -1086,6 +1086,7 @@ impl App {
         ) && !self.settings_open
             && !self.confirm_quit
             && self.pending_discard.is_none()
+            && self.pending_terminal_replace.is_none()
             && self.tab_menu.is_none()
             && self.layout_menu.is_none()
             && self.layout_name.is_none()

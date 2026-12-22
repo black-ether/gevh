@@ -72,6 +72,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if app.pending_discard.is_some() {
             draw_discard_confirmation(frame, app);
         }
+        if app.pending_terminal_replace.is_some() {
+            draw_terminal_replace_confirmation(frame, app, &mut hits);
+        }
         app.clear_text_selection();
         app.hits = hits;
         return;
@@ -725,6 +728,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.pending_discard.is_some() {
         draw_discard_confirmation(frame, app);
     }
+    if app.pending_terminal_replace.is_some() {
+        draw_terminal_replace_confirmation(frame, app, &mut hits);
+    }
     if let Some(selected) = app.layout_menu {
         let labels = app.layout_labels();
         let count = labels.len().min(usize::from(area.height.saturating_sub(3)));
@@ -775,6 +781,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             || app.custom_shell.is_some()
             || app.confirm_quit
             || app.pending_discard.is_some()
+            || app.pending_terminal_replace.is_some()
             || !hits.text_areas.contains(&selection.area);
         if blocked {
             clear_selection = true;
@@ -999,6 +1006,76 @@ fn draw_discard_confirmation(frame: &mut Frame, app: &mut App) {
         _ => "Discard unsaved note? Enter/Y yes · N/Esc cancel".to_owned(),
     };
     draw_confirmation(frame, app, &message, 76);
+}
+
+fn draw_terminal_replace_confirmation(frame: &mut Frame, app: &App, hits: &mut HitRects) {
+    let screen = frame.area();
+    let width = screen.width.min(58);
+    let height = screen.height.min(7);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let palette = app.theme.palette();
+    let style = Style::new().fg(Color::White).bg(palette.surface);
+    frame.render_widget(Clear, area);
+    if width >= 40 && height >= 7 {
+        frame.render_widget(
+            Block::bordered().title(" Replace terminal? ").style(style),
+            area,
+        );
+        let message = Rect::new(area.x + 1, area.y + 1, width.saturating_sub(2), 1);
+        frame.render_widget(
+            Paragraph::new("The current terminal is still running.").style(style),
+            message,
+        );
+        let buttons = [
+            (crate::app::TerminalReplaceChoice::Terminate, " Terminate "),
+            (
+                crate::app::TerminalReplaceChoice::KeepRunning,
+                " Keep running ",
+            ),
+            (crate::app::TerminalReplaceChoice::Cancel, " Cancel "),
+        ];
+        let gap = 2u16;
+        let total = buttons
+            .iter()
+            .map(|(_, label)| UnicodeWidthStr::width(*label) as u16)
+            .sum::<u16>()
+            + gap * (buttons.len() as u16 - 1);
+        let mut x = area.x + width.saturating_sub(total) / 2;
+        let y = area.bottom().saturating_sub(2);
+        let focus = app
+            .pending_terminal_replace
+            .as_ref()
+            .map_or(crate::app::TerminalReplaceChoice::Cancel, |pending| {
+                pending.focus
+            });
+        for (choice, label) in buttons {
+            let button_width = UnicodeWidthStr::width(label) as u16;
+            let rect = Rect::new(x, y, button_width, 1);
+            let button_style = if choice == focus {
+                Style::new()
+                    .fg(Color::Black)
+                    .bg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                style
+            };
+            frame.render_widget(Paragraph::new(label).style(button_style), rect);
+            hits.terminal_replace_buttons.push((choice, rect));
+            x = x.saturating_add(button_width).saturating_add(gap);
+        }
+    } else {
+        let text =
+            "Replace terminal? The current terminal is still running.\n[Terminate] [Keep running] [Cancel]";
+        frame.render_widget(
+            Paragraph::new(text).style(style).wrap(Wrap { trim: true }),
+            area,
+        );
+    }
 }
 
 fn draw_confirmation(frame: &mut Frame, app: &App, message: &str, max_width: u16) {

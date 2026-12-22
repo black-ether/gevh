@@ -490,14 +490,9 @@ impl App {
         self.saved_notes().len() + 1
     }
 
-    pub(crate) fn open_saved_note(
-        &mut self,
-        pane: crate::bsp::PaneId,
-        id: NoteId,
-    ) -> Option<TabId> {
-        // Reuse an already-open authoritative document instead of creating a
-        // second editable copy.
-        let existing = self.win.tabs.iter().find_map(|(&owner, strip)| {
+    /// Find an already-open Notepad tab for this note identity.
+    pub(super) fn open_note_tab(&self, id: &NoteId) -> Option<(crate::bsp::PaneId, TabId)> {
+        self.win.tabs.iter().find_map(|(&owner, strip)| {
             strip.tabs().iter().find_map(|tab| {
                 (tab.kind() == TabKind::Notepad
                     && self
@@ -505,15 +500,37 @@ impl App {
                         .notepads
                         .get(&tab.id())
                         .and_then(|doc| doc.note_id())
-                        == Some(&id))
+                        == Some(id))
                 .then_some((owner, tab.id()))
             })
-        });
-        if let Some((owner, tab)) = existing {
+        })
+    }
+
+    pub(crate) fn open_saved_note(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        id: NoteId,
+    ) -> Option<TabId> {
+        // Reuse an already-open authoritative document instead of creating a
+        // second editable copy.
+        if let Some((owner, tab)) = self.open_note_tab(&id) {
             self.win.layout.set_focus(owner);
             self.activate_tab(owner, tab);
             self.close_tab_menu();
             return Some(tab);
+        }
+        if let (Some((pane, _)), Some(target)) = (self.tab_menu, self.tab_menu_target_tab()) {
+            return match self.begin_tab_replacement(
+                pane,
+                target,
+                ReplacementDestination::SavedNote(id),
+            ) {
+                Ok(tab) => tab,
+                Err(error) => {
+                    self.report_tab_replacement_error(error);
+                    None
+                }
+            };
         }
         let loaded = load_note(self.notes_directory.as_deref(), &id);
         let title = loaded.title.clone().unwrap_or_else(|| "Notepad".to_owned());
@@ -521,22 +538,6 @@ impl App {
         let missing = doc.document().missing;
         let doc_title = doc.document().title.clone();
         doc.clamp_cursor();
-        if let (Some((pane, _)), Some(target)) = (self.tab_menu, self.tab_menu_target_tab()) {
-            let Some(index) = self.prepare_tab_replacement(pane, target) else {
-                self.close_tab_menu();
-                return None;
-            };
-            let tab_id = self.win.allocate_tab_id();
-            let tab = Tab::new(tab_id, TabKind::Notepad);
-            self.win.layout.set_focus(pane);
-            let inserted = self.commit_tab_replacement(pane, target, index, tab)?;
-            self.win.notepads.insert(inserted, doc);
-            self.win.empty_notepads.remove(&pane);
-            if missing {
-                self.feedback = Some(format!("Note file missing or unreadable · {doc_title}"));
-            }
-            return Some(inserted);
-        }
         self.ensure_strip(pane);
         if missing {
             self.feedback = Some(format!("Note file missing or unreadable · {doc_title}"));
@@ -560,17 +561,13 @@ impl App {
         pane: crate::bsp::PaneId,
         target: Tab,
     ) -> Option<TabId> {
-        let index = self.prepare_tab_replacement(pane, target)?;
-        let tab_id = self.win.allocate_tab_id();
-        let tab = Tab::new(tab_id, TabKind::Notepad);
-        self.win.layout.set_focus(pane);
-        let inserted = self.commit_tab_replacement(pane, target, index, tab)?;
-        self.win.notepads.insert(
-            inserted,
-            NotepadDoc::new_persistent(NoteId::generate(), "Notepad".to_owned()),
-        );
-        self.win.empty_notepads.remove(&pane);
-        Some(inserted)
+        match self.begin_tab_replacement(pane, target, ReplacementDestination::NewNote) {
+            Ok(tab) => tab,
+            Err(error) => {
+                self.report_tab_replacement_error(error);
+                None
+            }
+        }
     }
 
     pub(crate) fn open_note_menu(&mut self) {

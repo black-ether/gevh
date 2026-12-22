@@ -333,7 +333,9 @@ impl App {
 
     /// Replace the clicked tab with a freshly spawned shell. The previous
     /// resource follows replacement lifecycle rules (notes flushed, shells
-    /// detached, Session views cleaned up); spawn failure retains the tab.
+    /// detached or confirmed-terminated, Session views cleaned up); spawn
+    /// failure retains the tab. Spawning waits until any running-terminal
+    /// replacement confirmation is resolved.
     pub(super) fn replace_clicked_with_shell(
         &mut self,
         path: &std::path::Path,
@@ -346,35 +348,15 @@ impl App {
             self.close_tab_menu();
             return Err("Tab is no longer available".into());
         };
-        if let TabKind::Shell(old) = target.kind() {
-            if self.terminal_shell(old).as_deref() == Some(path)
-                && self.terminal_options(old) == *options
-            {
-                self.win.layout.set_focus(pane);
-                self.activate_tab(pane, target.id());
-                self.close_tab_menu();
-                return Ok(());
-            }
-        }
-        let Some(index) = self.prepare_tab_replacement(pane, target) else {
-            self.close_tab_menu();
-            return Err("the current note could not be saved".into());
-        };
-        let tab = self
-            .spawn_shell_with_options(path, options)
-            .map_err(|error| error.to_string())?;
-        let shell_id = self.allocate_shell(tab);
-        let tab_id = self.win.allocate_tab_id();
-        let new_tab = Tab::new(tab_id, TabKind::Shell(shell_id));
-        self.win.layout.set_focus(pane);
-        if self
-            .commit_tab_replacement(pane, target, index, new_tab)
-            .is_none()
-        {
-            self.ws.remove_terminal(shell_id);
-            return Err("the tab could not be replaced".into());
-        }
-        Ok(())
+        self.begin_tab_replacement(
+            pane,
+            target,
+            ReplacementDestination::Shell {
+                path: path.to_path_buf(),
+                options: options.clone(),
+            },
+        )
+        .map(|_| ())
     }
 
     pub(super) fn spawn_shell(
@@ -446,7 +428,7 @@ impl App {
         id
     }
 
-    fn allocate_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
+    pub(super) fn allocate_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
         let id = self.ws.allocate_shell_id();
         self.ws.insert_shell_process(id, tab);
         id

@@ -350,6 +350,9 @@ impl App {
             self.notepad_scroll_drag = None;
             self.feedback = None;
         }
+        if self.handle_terminal_replace_mouse(m) {
+            return;
+        }
         if self
             .export_prompt
             .as_ref()
@@ -473,6 +476,7 @@ impl App {
         if self.settings_open
             || self.confirm_quit
             || self.pending_discard.is_some()
+            || self.pending_terminal_replace.is_some()
             || self.custom_shell.is_some()
             || self.layout_name.is_some()
             || self.note_rename.is_some()

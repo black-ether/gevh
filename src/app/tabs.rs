@@ -217,36 +217,337 @@ impl App {
             self.close_tab_menu();
             return;
         }
-        let Some(index) = self.prepare_tab_replacement(pane, target) else {
+        if let Err(error) =
+            self.begin_tab_replacement(pane, target, ReplacementDestination::Kind(kind))
+        {
+            self.report_tab_replacement_error(error);
+        }
+    }
+
+    /// Start a tab replacement, first asking for confirmation when removing
+    /// the final visible placement of a running terminal would detach or
+    /// terminate it. Returns `Ok(None)` when the confirmation is pending.
+    pub(super) fn begin_tab_replacement(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        target: Tab,
+        destination: ReplacementDestination,
+    ) -> Result<Option<TabId>, String> {
+        let Some(current) = self
+            .win
+            .tab_strip(pane)
+            .and_then(|strip| strip.tab(target.id()))
+        else {
+            return Err("Tab is no longer available".into());
+        };
+        if current.kind() != target.kind() {
+            return Err("Tab is no longer available".into());
+        }
+        // Selecting the same terminal activates it; it is not a replacement.
+        if let (TabKind::Shell(shell), ReplacementDestination::Shell { path, options }) =
+            (current.kind(), &destination)
+        {
+            if self.terminal_shell(shell).as_deref() == Some(path.as_path())
+                && self.terminal_options(shell) == *options
+            {
+                self.win.layout.set_focus(pane);
+                self.activate_tab(pane, current.id());
+                self.close_tab_menu();
+                return Ok(Some(current.id()));
+            }
+        }
+        // An already-open note reuses its authoritative tab; no replacement
+        // occurs, so no terminal confirmation is needed.
+        if let ReplacementDestination::SavedNote(id) = &destination {
+            if let Some((owner, tab)) = self.open_note_tab(id) {
+                self.win.layout.set_focus(owner);
+                self.activate_tab(owner, tab);
+                self.close_tab_menu();
+                return Ok(Some(tab));
+            }
+        }
+        if self.replacement_needs_terminal_confirmation(current) {
+            let TabKind::Shell(shell) = current.kind() else {
+                unreachable!("confirmation only applies to terminal tabs");
+            };
             self.close_tab_menu();
+            self.pending_terminal_replace = Some(PendingTerminalReplace {
+                pane,
+                tab: current.id(),
+                shell,
+                destination,
+                focus: TerminalReplaceChoice::Cancel,
+            });
+            return Ok(None);
+        }
+        self.apply_tab_replacement(pane, current.id(), current.kind(), destination, false)
+    }
+
+    /// Whether replacing `target` would remove the final visible placement of a
+    /// terminal process that is still running.
+    fn replacement_needs_terminal_confirmation(&mut self, target: Tab) -> bool {
+        let TabKind::Shell(shell) = target.kind() else {
+            return false;
+        };
+        if !self
+            .ws
+            .shells
+            .get_mut(&shell)
+            .is_some_and(|tab| !tab.exited())
+        {
+            return false;
+        }
+        let placements = self
+            .win
+            .tabs
+            .values()
+            .flat_map(|strip| strip.tabs().iter())
+            .filter(|tab| tab.kind() == TabKind::Shell(shell))
+            .count();
+        placements == 1
+    }
+
+    pub(super) fn respond_terminal_replace(&mut self, choice: TerminalReplaceChoice) {
+        let Some(pending) = self.pending_terminal_replace.take() else {
             return;
         };
-        let new_tab = match kind {
-            pane::Kind::Wall => {
-                let session = self.inspection_session_in(pane);
-                let view = self.allocate_session_view(session);
-                let id = self.win.allocate_tab_id();
-                Tab::session(id, view, 0)
+        if choice == TerminalReplaceChoice::Cancel {
+            return;
+        }
+        let terminate = choice == TerminalReplaceChoice::Terminate;
+        if let Err(error) = self.apply_tab_replacement(
+            pending.pane,
+            pending.tab,
+            TabKind::Shell(pending.shell),
+            pending.destination,
+            terminate,
+        ) {
+            if self.feedback.is_none() {
+                self.feedback = Some(format!("Cannot replace tab · {error}"));
             }
-            pane::Kind::Detail => {
-                let id = self.win.allocate_tab_id();
-                Tab::new(id, TabKind::Detail)
-            }
-            pane::Kind::Answer => {
-                let id = self.win.allocate_tab_id();
-                Tab::new(id, TabKind::Answer)
-            }
-            pane::Kind::System => {
-                let id = self.win.allocate_tab_id();
-                Tab::new(id, TabKind::System)
-            }
-            pane::Kind::Notepad
-            | pane::Kind::Shell(_)
-            | pane::Kind::SessionTab(_)
-            | pane::Kind::Empty => return,
+        }
+    }
+
+    pub(crate) fn handle_terminal_replace_key(&mut self, key: KeyEvent) -> bool {
+        let Some(pending) = self.pending_terminal_replace.as_ref() else {
+            return false;
         };
-        self.win.layout.set_focus(pane);
-        let _ = self.commit_tab_replacement(pane, target, index, new_tab);
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, KeyModifiers::NONE) => {
+                self.pending_terminal_replace = None;
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                let focus = pending.focus;
+                self.respond_terminal_replace(focus);
+            }
+            (KeyCode::Left | KeyCode::BackTab, _) => {
+                if let Some(pending) = self.pending_terminal_replace.as_mut() {
+                    pending.focus = pending.focus.previous();
+                }
+            }
+            (KeyCode::Right | KeyCode::Tab, _) => {
+                if let Some(pending) = self.pending_terminal_replace.as_mut() {
+                    pending.focus = pending.focus.next();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn handle_terminal_replace_mouse(&mut self, m: MouseEvent) -> bool {
+        if self.pending_terminal_replace.is_none() {
+            return false;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            let point = (m.column, m.row).into();
+            if let Some(&(choice, _)) = self
+                .hits
+                .terminal_replace_buttons
+                .iter()
+                .find(|(_, rect)| rect.contains(point))
+            {
+                self.respond_terminal_replace(choice);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn report_tab_replacement_error(&mut self, error: String) {
+        if self.feedback.is_none() {
+            self.feedback = Some(format!("Cannot replace tab · {error}"));
+        }
+        self.close_tab_menu();
+    }
+
+    fn validate_replacement_destination(
+        &self,
+        pane: crate::bsp::PaneId,
+        target: Tab,
+        destination: &ReplacementDestination,
+    ) -> Result<(), String> {
+        match destination {
+            ReplacementDestination::Kind(kind) => {
+                if !matches!(
+                    kind,
+                    pane::Kind::Wall | pane::Kind::Detail | pane::Kind::Answer | pane::Kind::System
+                ) || !self.supports_tab_in(pane, *kind)
+                {
+                    return Err("Replacement destination is no longer available".into());
+                }
+                let existing = self.win.tab_strip(pane).and_then(|strip| {
+                    let tabs = strip.tabs();
+                    tabs.iter()
+                        .find(|tab| tab.id() != target.id() && tab.legacy_kind() == *kind)
+                        .or_else(|| {
+                            (*kind == pane::Kind::Wall)
+                                .then(|| {
+                                    tabs.iter().find(|tab| {
+                                        tab.id() != target.id()
+                                            && matches!(tab.kind(), TabKind::Session(_))
+                                    })
+                                })
+                                .flatten()
+                        })
+                        .map(|tab| tab.id())
+                });
+                if existing.is_some() {
+                    return Err("Replacement destination is already open".into());
+                }
+            }
+            ReplacementDestination::Shell { .. } | ReplacementDestination::NewNote => {}
+            ReplacementDestination::SavedNote(id) => {
+                if self.saved_notes().iter().all(|note| &note.id != id) {
+                    return Err("Replacement note is no longer available".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_tab_replacement(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        target_id: TabId,
+        expected_kind: TabKind,
+        destination: ReplacementDestination,
+        terminate_original: bool,
+    ) -> Result<Option<TabId>, String> {
+        if !self.win.layout.contains(pane) {
+            return Err("Pane is no longer available".into());
+        }
+        let Some(target) = self
+            .win
+            .tab_strip(pane)
+            .and_then(|strip| strip.tab(target_id))
+        else {
+            return Err("Tab is no longer available".into());
+        };
+        if target.kind() != expected_kind {
+            return Err("Tab changed before replacement".into());
+        }
+        if let TabKind::Shell(shell) = expected_kind {
+            if !self.shell_resource_exists(shell) {
+                return Err("Terminal is no longer available".into());
+            }
+        }
+        self.validate_replacement_destination(pane, target, &destination)?;
+        match destination {
+            ReplacementDestination::Kind(kind) => {
+                let Some(index) = self.prepare_tab_replacement(pane, target) else {
+                    return Err("the current note could not be saved".into());
+                };
+                let new_tab = match kind {
+                    pane::Kind::Wall => {
+                        let session = self.inspection_session_in(pane);
+                        let view = self.allocate_session_view(session);
+                        let id = self.win.allocate_tab_id();
+                        Tab::session(id, view, 0)
+                    }
+                    pane::Kind::Detail => {
+                        let id = self.win.allocate_tab_id();
+                        Tab::new(id, TabKind::Detail)
+                    }
+                    pane::Kind::Answer => {
+                        let id = self.win.allocate_tab_id();
+                        Tab::new(id, TabKind::Answer)
+                    }
+                    pane::Kind::System => {
+                        let id = self.win.allocate_tab_id();
+                        Tab::new(id, TabKind::System)
+                    }
+                    _ => return Err("Replacement destination is no longer available".into()),
+                };
+                self.win.layout.set_focus(pane);
+                self.commit_tab_replacement(pane, target, index, new_tab, terminate_original)
+                    .map(Some)
+                    .ok_or_else(|| "the tab could not be replaced".into())
+            }
+            ReplacementDestination::Shell { path, options } => {
+                let Some(index) = self.prepare_tab_replacement(pane, target) else {
+                    return Err("the current note could not be saved".into());
+                };
+                let tab = self
+                    .spawn_shell_with_options(&path, &options)
+                    .map_err(|error| error.to_string())?;
+                let shell_id = self.allocate_shell(tab);
+                let tab_id = self.win.allocate_tab_id();
+                let new_tab = Tab::new(tab_id, TabKind::Shell(shell_id));
+                self.win.layout.set_focus(pane);
+                if let Some(inserted) =
+                    self.commit_tab_replacement(pane, target, index, new_tab, terminate_original)
+                {
+                    Ok(Some(inserted))
+                } else {
+                    self.ws.remove_terminal(shell_id);
+                    Err("the tab could not be replaced".into())
+                }
+            }
+            ReplacementDestination::NewNote => {
+                let Some(index) = self.prepare_tab_replacement(pane, target) else {
+                    return Err("the current note could not be saved".into());
+                };
+                let tab_id = self.win.allocate_tab_id();
+                let tab = Tab::new(tab_id, TabKind::Notepad);
+                self.win.layout.set_focus(pane);
+                let Some(inserted) =
+                    self.commit_tab_replacement(pane, target, index, tab, terminate_original)
+                else {
+                    return Err("the tab could not be replaced".into());
+                };
+                self.win.notepads.insert(
+                    inserted,
+                    NotepadDoc::new_persistent(NoteId::generate(), "Notepad".to_owned()),
+                );
+                self.win.empty_notepads.remove(&pane);
+                Ok(Some(inserted))
+            }
+            ReplacementDestination::SavedNote(id) => {
+                let Some(index) = self.prepare_tab_replacement(pane, target) else {
+                    return Err("the current note could not be saved".into());
+                };
+                let loaded = super::notes::load_note(self.notes_directory.as_deref(), &id);
+                let title = loaded.title.clone().unwrap_or_else(|| "Notepad".to_owned());
+                let mut doc = NotepadDoc::from_loaded(id, title, loaded);
+                let missing = doc.document().missing;
+                let doc_title = doc.document().title.clone();
+                doc.clamp_cursor();
+                let tab_id = self.win.allocate_tab_id();
+                let tab = Tab::new(tab_id, TabKind::Notepad);
+                self.win.layout.set_focus(pane);
+                let Some(inserted) =
+                    self.commit_tab_replacement(pane, target, index, tab, terminate_original)
+                else {
+                    return Err("the tab could not be replaced".into());
+                };
+                self.win.notepads.insert(inserted, doc);
+                self.win.empty_notepads.remove(&pane);
+                if missing {
+                    self.feedback = Some(format!("Note file missing or unreadable · {doc_title}"));
+                }
+                Ok(Some(inserted))
+            }
+        }
     }
 
     /// Save dirty content that would otherwise be lost before replacing a tab.
@@ -267,16 +568,20 @@ impl App {
     }
 
     /// Replace one tab in place with a fresh identity, preserving its pane,
-    /// position and surrounding tab order. Shells are detached rather than
-    /// terminated; note content was flushed by `prepare_tab_replacement`;
-    /// Session cleanup follows the existing close rules while retaining the
-    /// workspace record because the pane still carries replacement content.
+    /// position and surrounding tab order. By default shells are detached
+    /// rather than terminated; a confirmed Terminate action passes
+    /// `terminate_original` so the existing shutdown path removes the old
+    /// process before the replacement tab is inserted. Note content was
+    /// flushed by `prepare_tab_replacement`; Session cleanup follows the
+    /// existing close rules while retaining the workspace record because the
+    /// pane still carries replacement content.
     pub(super) fn commit_tab_replacement(
         &mut self,
         pane: crate::bsp::PaneId,
         target: Tab,
         index: usize,
         new_tab: Tab,
+        terminate_original: bool,
     ) -> Option<TabId> {
         let old_kind = target.kind();
         let closing_session = match old_kind {
@@ -286,10 +591,12 @@ impl App {
         self.remove_tab(pane, target.id())?;
         self.clear_tab_dependent_state(pane, old_kind);
         if let TabKind::Shell(shell) = old_kind {
-            // Never terminate a running shell through tab replacement: removing
-            // its only placement detaches it, preserving identity and process.
-            // A restored reservation that never started has no process to keep.
-            if self.win.pending_shells.contains_key(&shell) && !self.shell_placed(shell) {
+            if terminate_original {
+                // Reuse the existing shutdown path, which also clears any
+                // remaining placement and dependent state for this shell.
+                self.terminate_terminal(shell);
+            } else if self.win.pending_shells.contains_key(&shell) && !self.shell_placed(shell) {
+                // A restored reservation that never started has no process.
                 self.win.pending_shells.remove(&shell);
             }
         }
