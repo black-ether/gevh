@@ -7,6 +7,9 @@ use crossterm::event::{
 };
 
 impl InputModes {
+    /// Encode one logical paste operation for the child. When the child has
+    /// negotiated bracketed paste, the whole payload is framed once; otherwise
+    /// it is delivered as raw text. Newlines are never converted to key events.
     fn paste(self, text: &str) -> Vec<u8> {
         if self.paste {
             format!("\x1b[200~{text}\x1b[201~").into_bytes()
@@ -92,6 +95,8 @@ impl PtyTab {
     pub(crate) fn key(&mut self, key: KeyEvent) {
         self.write(InputOrigin::Key, &encode_key(key, self.modes()));
     }
+    /// Deliver one complete text payload to this terminal in a single write
+    /// and flush. Reusable for future programmatic text delivery.
     pub(crate) fn paste(&mut self, text: &str) {
         self.write(InputOrigin::Paste, &self.modes().paste(text));
     }

@@ -6,10 +6,7 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind,
-};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
 use ratatui::Terminal;
 
@@ -208,7 +205,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Standard alt-screen init: raw mode, alternate screen and a panic hook that restores the
     // terminal. (An inline viewport was tried first; it needs a cursor-position query, which is
     // one more thing to go wrong inside multiplexers and test harnesses, for no visual gain.)
-    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste,)?;
+    let mut host_input = gevh::host_input::HostInput::new()?;
+    execute!(io::stdout(), EnableBracketedPaste,)?;
+    host_input.enable_mouse_capture()?;
     let mut terminal = ratatui::init();
 
     // Only the demo creates example files for clickable links. The guard
@@ -283,7 +282,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(path) = options.gev {
         if let Err(error) = app.launch_gev(&path) {
-            execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
+            host_input.disable_mouse_capture()?;
+            execute!(io::stdout(), DisableBracketedPaste)?;
             ratatui::restore();
             return Err(error.into());
         }
@@ -291,6 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let res = run(
         &mut terminal,
         &mut app,
+        &mut host_input,
         preferences.as_deref(),
         shortcut_preferences.as_deref(),
         layout_preferences.as_deref(),
@@ -299,7 +300,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("gevh: cannot save note at shutdown: {error}");
     }
 
-    execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
+    host_input.disable_mouse_capture()?;
+    execute!(io::stdout(), DisableBracketedPaste)?;
     ratatui::restore();
     res
 }
@@ -821,6 +823,7 @@ fn layout_to_persist(app: &App, before_event: Option<&str>, quitting: bool) -> S
 fn run<B: ratatui::backend::Backend + io::Write>(
     terminal: &mut Terminal<B>,
     app: &mut App,
+    input: &mut gevh::host_input::HostInput,
     preferences: Option<&std::path::Path>,
     shortcut_preferences: Option<&std::path::Path>,
     layout_preferences: Option<&std::path::Path>,
@@ -902,7 +905,7 @@ where
         } else {
             poll_for.min(poll_real)
         };
-        let input_ready = pending.is_some() || event::poll(poll_for)?;
+        let input_ready = pending.is_some() || input.poll(poll_for)?;
         // Imported clicks must refer to the frame the user saw, even if a
         // new record would move a tile or change the Live file link.
         let defer_tick = input_ready && app.snapshot().is_some();
@@ -912,7 +915,7 @@ where
         if input_ready {
             let ev = match pending.take() {
                 Some(ev) => ev,
-                None => event::read()?,
+                None => input.read()?,
             };
             // A quit key terminates shells as part of shutdown. Keep the layout
             // from before that cleanup so the final save cannot erase the tabs.
@@ -954,7 +957,13 @@ where
                         |m| {
                             app.handle_mouse(m, h);
                         },
-                        || event::poll(Duration::ZERO)?.then(event::read).transpose(),
+                        || {
+                            if input.poll(Duration::ZERO)? {
+                                input.read().map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        },
                     )?;
                     dirty |= structural;
                 }

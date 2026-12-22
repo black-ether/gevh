@@ -11,6 +11,7 @@ mod detail_settings;
 mod execution;
 pub mod export;
 mod git_metadata;
+pub mod host_input;
 mod layout;
 mod metrics;
 mod pty;

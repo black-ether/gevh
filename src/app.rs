@@ -2572,6 +2572,8 @@ mod tab_strip_tests;
 #[cfg(test)]
 mod terminal_recording_tests;
 #[cfg(test)]
+mod terminal_paste_tests;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod view_tests;

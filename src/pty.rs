@@ -7,6 +7,9 @@
 
 mod emulator;
 mod input;
+#[cfg(test)]
+mod paste_tests;
+
 pub(crate) mod recording;
 pub(crate) mod retention;
 
@@ -637,7 +640,7 @@ impl PtyTab {
         }
     }
 
-    #[cfg(all(test, feature = "alacritty"))]
+    #[cfg(test)]
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
         if let Ok(mut emulator) = self.emulator.lock() {
             emulator.feed(bytes);
