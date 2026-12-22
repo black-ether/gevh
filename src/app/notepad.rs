@@ -546,7 +546,207 @@ pub(crate) enum PendingDiscard {
     },
 }
 
+/// One available terminal destination derived from the workspace and its
+/// existing strip placement. Ephemeral presentation data, not a registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotepadPasteDestination {
+    pub(crate) shell: ShellId,
+    pub(crate) label: String,
+}
+
 impl App {
+    /// Existing available terminal instances in stable ShellId order, using
+    /// their display names. Duplicate names are disambiguated with the first
+    /// existing pane/tab placement; shared shells appear once by ShellId.
+    pub(crate) fn notepad_paste_destinations(&self) -> Vec<NotepadPasteDestination> {
+        let mut placements: std::collections::BTreeMap<ShellId, (crate::bsp::PaneId, usize)> =
+            std::collections::BTreeMap::new();
+        let mut panes: Vec<crate::bsp::PaneId> = self.win.tabs.keys().copied().collect();
+        panes.sort_unstable();
+        for pane in panes {
+            let Some(strip) = self.win.tab_strip(pane) else {
+                continue;
+            };
+            for (index, tab) in strip.tabs().iter().enumerate() {
+                if let TabKind::Shell(shell) = tab.kind() {
+                    placements.entry(shell).or_insert((pane, index + 1));
+                }
+            }
+        }
+        let entries: Vec<(ShellId, String, Option<(crate::bsp::PaneId, usize)>)> = self
+            .ws
+            .shells
+            .iter()
+            .filter(|(_, tab)| tab.exit.is_none())
+            .map(|(&shell, _)| {
+                let name = self
+                    .terminal_title(shell)
+                    .unwrap_or_else(|| format!("#{shell}"));
+                (shell, name, placements.get(&shell).copied())
+            })
+            .collect();
+        let mut name_counts = std::collections::BTreeMap::new();
+        for (_, name, _) in &entries {
+            *name_counts.entry(name.clone()).or_insert(0usize) += 1;
+        }
+        entries
+            .into_iter()
+            .map(|(shell, name, placement)| {
+                let label = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
+                    match placement {
+                        Some((pane, tab)) => {
+                            format!("{name} · pane {} tab {tab}", pane.saturating_add(1))
+                        }
+                        None => format!("{name} · detached"),
+                    }
+                } else {
+                    name
+                };
+                NotepadPasteDestination { shell, label }
+            })
+            .collect()
+    }
+
+    fn notepad_paste_destination_available(&self, shell: ShellId) -> bool {
+        self.ws
+            .shells
+            .get(&shell)
+            .is_some_and(|tab| tab.exit.is_none())
+    }
+
+    /// The currently selected terminal identity, defaulting to the first
+    /// available terminal only while no explicit destination has been chosen.
+    /// A chosen destination that closes stays invalid rather than redirecting.
+    pub(crate) fn notepad_selected_paste_target(&self) -> Option<ShellId> {
+        match self.notepad_paste_target {
+            Some(shell) => self
+                .notepad_paste_destination_available(shell)
+                .then_some(shell),
+            None => self
+                .notepad_paste_destinations()
+                .into_iter()
+                .next()
+                .map(|destination| destination.shell),
+        }
+    }
+
+    pub(crate) fn notepad_paste_target_unavailable(&self) -> bool {
+        self.notepad_paste_target.is_some() && self.notepad_selected_paste_target().is_none()
+    }
+
+    pub(crate) fn open_notepad_paste_menu(&mut self, pane: crate::bsp::PaneId) -> bool {
+        if self
+            .notepad_paste_menu
+            .is_some_and(|menu| menu.pane == pane)
+        {
+            self.notepad_paste_menu = None;
+            return true;
+        }
+        let destinations = self.notepad_paste_destinations();
+        if destinations.is_empty() {
+            self.notepad_paste_menu = None;
+            self.feedback = Some("Paste unavailable · no terminal destination".into());
+            return false;
+        }
+        let selected = self
+            .notepad_paste_target
+            .and_then(|shell| destinations.iter().position(|d| d.shell == shell))
+            .unwrap_or(0);
+        self.notepad_paste_menu = Some(NotepadPasteMenu { pane, selected });
+        self.feedback = None;
+        true
+    }
+
+    pub(crate) fn choose_notepad_paste_destination(&mut self, shell: ShellId) {
+        self.notepad_paste_menu = None;
+        if self.notepad_paste_destination_available(shell) {
+            self.notepad_paste_target = Some(shell);
+            self.feedback = None;
+        } else {
+            self.feedback = Some("Paste destination unavailable".into());
+        }
+    }
+
+    pub(crate) fn handle_notepad_paste_menu_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = self.notepad_paste_menu else {
+            return false;
+        };
+        let destinations = self.notepad_paste_destinations();
+        let count = destinations.len();
+        match key.code {
+            KeyCode::Esc => self.notepad_paste_menu = None,
+            KeyCode::Up => {
+                if let Some(menu) = self.notepad_paste_menu.as_mut() {
+                    menu.selected = menu.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if let Some(menu) = self.notepad_paste_menu.as_mut() {
+                    menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(destination) =
+                    destinations.get(menu.selected.min(count.saturating_sub(1)))
+                {
+                    self.choose_notepad_paste_destination(destination.shell);
+                } else {
+                    self.notepad_paste_menu = None;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Route the complete current Notepad text (including unsaved edits) to
+    /// the selected terminal through `PtyTab::paste`, without touching the
+    /// clipboard, appending a key or modifying the document.
+    pub(crate) fn paste_notepad_to_terminal(&mut self, pane: crate::bsp::PaneId) -> bool {
+        let Some(text) = self.notepad_text_in(pane) else {
+            return false;
+        };
+        if text.is_empty() {
+            self.feedback = Some("Nothing to paste · note is empty".into());
+            return false;
+        }
+        let target = match self.notepad_paste_target {
+            Some(shell) if self.notepad_paste_destination_available(shell) => shell,
+            Some(_) => {
+                self.feedback = Some("Paste unavailable · destination closed".into());
+                return false;
+            }
+            None => {
+                let Some(destination) = self.notepad_paste_destinations().into_iter().next() else {
+                    self.feedback = Some("Paste unavailable · no terminal destination".into());
+                    return false;
+                };
+                self.notepad_paste_target = Some(destination.shell);
+                destination.shell
+            }
+        };
+        let multiline = text.contains(['\n', '\r']);
+        let label = self
+            .terminal_title(target)
+            .unwrap_or_else(|| "terminal".to_owned());
+        let Some(tab) = self.ws.shells.get_mut(&target) else {
+            self.feedback = Some("Paste unavailable · destination closed".into());
+            return false;
+        };
+        if tab.exit.is_some() {
+            self.feedback = Some("Paste unavailable · destination closed".into());
+            return false;
+        }
+        if multiline && !tab.bracketed_paste() {
+            self.feedback =
+                Some("Multiline paste refused · terminal has not enabled bracketed paste".into());
+            return false;
+        }
+        tab.paste(&text);
+        self.feedback = Some(format!("Pasted note to {label}"));
+        true
+    }
+
     pub(crate) fn add_notepad_tab(&mut self, pane: crate::bsp::PaneId) -> TabId {
         self.ensure_strip(pane);
         let tab_id = self.win.allocate_tab_id();
@@ -581,6 +781,7 @@ impl App {
             && self.detail_settings_menu.is_none()
             && self.session_search.is_none()
             && self.bottom_menu.is_none()
+            && self.notepad_paste_menu.is_none()
     }
 
     fn apply_notepad<T>(
@@ -960,8 +1161,7 @@ impl App {
         }
     }
 
-    pub fn focused_notepad_text(&self) -> Option<String> {
-        let pane = self.win.layout.focus();
+    fn notepad_text_in(&self, pane: crate::bsp::PaneId) -> Option<String> {
         match self.kind_in(pane) {
             pane::Kind::Notepad => self
                 .effective_tab_id(pane)
@@ -975,6 +1175,10 @@ impl App {
             ),
             _ => None,
         }
+    }
+
+    pub fn focused_notepad_text(&self) -> Option<String> {
+        self.notepad_text_in(self.win.layout.focus())
     }
 
     pub fn focused_notepad_selected_text(&self) -> Option<String> {

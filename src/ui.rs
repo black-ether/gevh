@@ -630,6 +630,85 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         hits.file_links.clear();
     }
+    if let Some(menu) = app.notepad_paste_menu {
+        let destinations = app.notepad_paste_destinations();
+        let count = destinations.len();
+        let width = destinations
+            .iter()
+            .map(|destination| UnicodeWidthStr::width(destination.label.as_str()))
+            .max()
+            .unwrap_or(12)
+            .saturating_add(3)
+            .clamp(18, 44) as u16;
+        let width = width.min(area.width);
+        let max_rows = usize::from(area.height.saturating_sub(4)).max(1);
+        let visible = count.min(max_rows).max(1);
+        let height = visible as u16 + 2;
+        let anchor = hits
+            .notepad_paste_selectors
+            .iter()
+            .find(|(pane, _)| *pane == menu.pane)
+            .map(|(_, rect)| *rect);
+        let x = anchor
+            .map_or(area.right().saturating_sub(width), |rect| {
+                rect.x.min(area.right().saturating_sub(width))
+            })
+            .max(area.x);
+        let y = anchor
+            .map_or(area.y + 1, |rect| {
+                (rect.y + 1).min(area.bottom().saturating_sub(height))
+            })
+            .max(area.y);
+        let popup = Rect::new(x, y, width, height);
+        let selected = menu.selected.min(count.saturating_sub(1));
+        let first = if count <= visible {
+            0
+        } else {
+            (selected + 1).saturating_sub(visible)
+        };
+        let rows = if count == 0 {
+            vec![Line::from(" No terminals")]
+        } else {
+            destinations
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(visible)
+                .map(|(index, destination)| {
+                    let label = trunc(&destination.label, usize::from(width.saturating_sub(4)));
+                    let line = Line::from(format!(" {label}"));
+                    if index == selected {
+                        line.style(Style::new().fg(palette.background).bg(palette.accent))
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(rows)
+                .block(Block::bordered().title(" Paste to "))
+                .style(Style::new().fg(Color::White).bg(palette.surface)),
+            popup,
+        );
+        hits.notepad_paste_menu = Some((popup, first));
+        for (offset, destination) in destinations
+            .iter()
+            .skip(first)
+            .take(visible)
+            .enumerate()
+        {
+            let row_y = popup.y + 1 + offset as u16;
+            if row_y < popup.bottom().saturating_sub(1) {
+                hits.notepad_paste_menu_rows.push((
+                    Rect::new(popup.x + 1, row_y, popup.width.saturating_sub(2), 1),
+                    destination.shell,
+                ));
+            }
+        }
+        hits.file_links.clear();
+    }
     if app.confirm_quit {
         draw_quit_confirmation(frame, app);
     }
@@ -2918,6 +2997,10 @@ fn draw_notepad(
         .views
         .ids()
         .any(|view| app.win.views.get(view).session.is_some());
+    let paste_destinations = app.notepad_paste_destinations();
+    let paste_target = app.notepad_selected_paste_target();
+    let paste_target_unavailable = app.notepad_paste_target_unavailable();
+    let paste_menu_open = app.notepad_paste_menu.is_some_and(|menu| menu.pane == pane);
     let Some(doc) = app.active_notepad_for_draw(pane) else {
         return;
     };
@@ -2960,16 +3043,88 @@ fn draw_notepad(
                 }
             }
         };
-        let style = Style::new()
-            .fg(if dirty { palette.accent } else { palette.muted })
-            .bg(bg);
-        f.buffer_mut().set_stringn(
-            body.x,
-            body.y,
-            &label,
-            usize::from(body.width),
-            style,
-        );
+        let paste_enabled = paste_target.is_some() && !doc.text().is_empty();
+        let paste_label = " Paste ";
+        let paste_width = UnicodeWidthStr::width(paste_label) as u16;
+        let target_label = if paste_target_unavailable {
+            " Destination unavailable ▾ ".to_owned()
+        } else if let Some(shell) = paste_target {
+            let name = paste_destinations
+                .iter()
+                .find(|destination| destination.shell == shell)
+                .map_or("terminal", |destination| destination.label.as_str());
+            format!(" To: {name} ▾ ")
+        } else if paste_destinations.is_empty() {
+            " No terminal ▾ ".to_owned()
+        } else {
+            " Select terminal ▾ ".to_owned()
+        };
+        let mut controls_left = body.right();
+        if body.width >= paste_width {
+            let paste = Rect::new(body.right() - paste_width, body.y, paste_width, 1);
+            let available = body.width.saturating_sub(paste_width + 1);
+            if available >= 4 {
+                let rendered = trunc(&target_label, usize::from(available));
+                let selector_width = UnicodeWidthStr::width(rendered.as_str()) as u16;
+                let selector = Rect::new(
+                    paste.x.saturating_sub(1 + selector_width),
+                    body.y,
+                    selector_width,
+                    1,
+                );
+                let selector_style = if paste_target.is_some() {
+                    Style::new().fg(palette.accent).bg(bg)
+                } else {
+                    Style::new().fg(palette.muted).bg(bg)
+                };
+                let selector_style = if paste_menu_open {
+                    selector_style.add_modifier(Modifier::BOLD)
+                } else {
+                    selector_style
+                };
+                f.buffer_mut().set_stringn(
+                    selector.x,
+                    selector.y,
+                    &rendered,
+                    usize::from(selector.width),
+                    selector_style,
+                );
+                hits.notepad_paste_selectors.push((pane, selector));
+                controls_left = selector.x;
+            } else {
+                controls_left = paste.x;
+            }
+            let paste_style = if paste_enabled {
+                Style::new()
+                    .fg(palette.accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(palette.muted).bg(bg)
+            };
+            f.buffer_mut().set_stringn(
+                paste.x,
+                paste.y,
+                paste_label,
+                usize::from(paste.width),
+                paste_style,
+            );
+            if paste_enabled {
+                hits.notepad_paste_buttons.push((pane, paste));
+            }
+        }
+        let title_limit = if controls_left < body.right() {
+            controls_left.saturating_sub(body.x).saturating_sub(1)
+        } else {
+            body.width
+        };
+        if title_limit > 0 {
+            let style = Style::new()
+                .fg(if dirty { palette.accent } else { palette.muted })
+                .bg(bg);
+            f.buffer_mut()
+                .set_stringn(body.x, body.y, &label, usize::from(title_limit), style);
+        }
     }
     if editor.width == 0 || editor.height == 0 {
         return;

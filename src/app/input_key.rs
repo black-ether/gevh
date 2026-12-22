@@ -187,6 +187,10 @@ impl App {
             return;
         }
 
+        if self.notepad_paste_menu.is_some() && self.handle_notepad_paste_menu_key(key) {
+            return;
+        }
+
         use crate::shortcuts::Scope;
 
         if self.session_search.is_some()

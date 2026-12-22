@@ -100,6 +100,10 @@ impl PtyTab {
     pub(crate) fn paste(&mut self, text: &str) {
         self.write(InputOrigin::Paste, &self.modes().paste(text));
     }
+    /// Whether the child has negotiated bracketed paste (mode 2004).
+    pub(crate) fn bracketed_paste(&self) -> bool {
+        self.modes().paste
+    }
     pub(crate) fn history_wheel(&mut self, event: Mouse) {
         match event {
             Mouse::ScrollUp => self.scroll_history(3),

@@ -382,6 +382,52 @@ impl App {
             }
             return;
         }
+        if let Some(menu) = self.notepad_paste_menu {
+            let point = (m.column, m.row).into();
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(_, shell)) = self
+                        .hits
+                        .notepad_paste_menu_rows
+                        .iter()
+                        .find(|(rect, _)| rect.contains(point))
+                    {
+                        self.choose_notepad_paste_destination(shell);
+                    } else if self
+                        .hits
+                        .notepad_paste_selectors
+                        .iter()
+                        .any(|(pane, rect)| *pane == menu.pane && rect.contains(point))
+                    {
+                        self.notepad_paste_menu = None;
+                    } else if self
+                        .hits
+                        .notepad_paste_menu
+                        .is_none_or(|(rect, _)| !rect.contains(point))
+                    {
+                        self.notepad_paste_menu = None;
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    if self
+                        .hits
+                        .notepad_paste_menu
+                        .is_some_and(|(rect, _)| rect.contains(point))
+                    {
+                        let count = self.notepad_paste_destinations().len();
+                        if let Some(menu) = self.notepad_paste_menu.as_mut() {
+                            menu.selected = if m.kind == MouseEventKind::ScrollUp {
+                                menu.selected.saturating_sub(1)
+                            } else {
+                                (menu.selected + 1).min(count.saturating_sub(1))
+                            };
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.child_gesture(m) {
             return;
         }
@@ -491,6 +537,30 @@ impl App {
         }
         let point = (m.column, m.row).into();
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some(&(pane, _)) =
+                self.hits
+                    .notepad_paste_selectors
+                    .iter()
+                    .find(|(pane, rect)| {
+                        rect.contains(point)
+                            && matches!(
+                                self.kind_in(*pane),
+                                pane::Kind::Notepad | pane::Kind::Empty
+                            )
+                    })
+            {
+                self.win.layout.set_focus(pane);
+                self.open_notepad_paste_menu(pane);
+                return;
+            }
+            if let Some(&(pane, _)) = self.hits.notepad_paste_buttons.iter().find(|(pane, rect)| {
+                rect.contains(point)
+                    && matches!(self.kind_in(*pane), pane::Kind::Notepad | pane::Kind::Empty)
+            }) {
+                self.win.layout.set_focus(pane);
+                self.paste_notepad_to_terminal(pane);
+                return;
+            }
             if self.hits.timeline_toggle.is_some_and(|r| r.contains(point)) {
                 self.show_timeline = !self.show_timeline;
                 self.bottom_menu = None;

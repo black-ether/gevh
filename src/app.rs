@@ -238,6 +238,13 @@ pub struct DetailSettingsMenu {
     pub scroll: usize,
 }
 
+/// Open Notepad terminal destination picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotepadPasteMenu {
+    pub(crate) pane: crate::bsp::PaneId,
+    pub(crate) selected: usize,
+}
+
 /// Identifies a shell for the lifetime of this workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShellId(u64);
@@ -257,6 +264,10 @@ pub struct HitRects {
     pub(crate) text_areas: Vec<crate::selection::TextArea>,
     /// Editable Notepad/Empty-fallback text areas in the last frame.
     pub(crate) notepad_areas: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) notepad_paste_selectors: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) notepad_paste_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) notepad_paste_menu: Option<(Rect, usize)>,
+    pub(crate) notepad_paste_menu_rows: Vec<(Rect, ShellId)>,
     pub(crate) detail_surfaces: Vec<crate::selection::DetailSurface>,
     pub(crate) timeline_toggle: Option<Rect>,
     pub(crate) timeline_track: Option<Rect>,
@@ -548,6 +559,8 @@ pub struct App {
     /// Persistent Notepad files live here; `None` means tests/unconfigured
     /// sessions have no writable note storage.
     pub(crate) notes_directory: Option<std::path::PathBuf>,
+    pub(crate) notepad_paste_target: Option<ShellId>,
+    pub(crate) notepad_paste_menu: Option<NotepadPasteMenu>,
     pub(crate) note_menu: Option<NoteMenu>,
     pub(crate) note_rename: Option<NoteRename>,
     pub(crate) quit_after_save_failure: bool,
@@ -1001,6 +1014,8 @@ impl App {
             storage_roots_override: None,
             recording_directory_override: None,
             notes_directory: None,
+            notepad_paste_target: None,
+            notepad_paste_menu: None,
             note_menu: None,
             note_rename: None,
             quit_after_save_failure: false,
@@ -2533,6 +2548,8 @@ mod loading_tests;
 mod monitoring_tests;
 #[cfg(test)]
 mod nav_tests;
+#[cfg(test)]
+mod notepad_paste_tests;
 #[cfg(test)]
 mod notepad_tests;
 #[cfg(test)]
