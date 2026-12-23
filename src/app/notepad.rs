@@ -35,9 +35,11 @@ pub(crate) struct NotepadDocument {
     pub(crate) text: String,
     pub(crate) saved_digest: Option<[u8; 32]>,
     pub(crate) disk_digest: Option<[u8; 32]>,
+    pub(crate) availability: NoteAvailability,
     pub(crate) dirty: bool,
     pub(crate) missing: bool,
     pub(crate) conflict: bool,
+    pub(crate) conflict_kind: NoteConflictKind,
     pub(crate) load_error: Option<String>,
     pub(crate) save_error: Option<String>,
     pub(crate) pending_save_at: Option<Instant>,
@@ -51,9 +53,11 @@ impl Default for NotepadDocument {
             text: String::new(),
             saved_digest: None,
             disk_digest: None,
+            availability: NoteAvailability::New,
             dirty: false,
             missing: false,
             conflict: false,
+            conflict_kind: NoteConflictKind::None,
             load_error: None,
             save_error: None,
             pending_save_at: None,
@@ -121,6 +125,7 @@ impl NotepadDoc {
             document: NotepadDocument {
                 id: Some(id),
                 title,
+                availability: NoteAvailability::New,
                 ..NotepadDocument::default()
             },
             ..Self::default()
@@ -135,9 +140,11 @@ impl NotepadDoc {
                 text: loaded.text,
                 saved_digest: loaded.saved_digest,
                 disk_digest: loaded.disk_digest,
+                availability: loaded.availability,
                 dirty: false,
                 missing: loaded.missing,
                 conflict: false,
+                conflict_kind: NoteConflictKind::None,
                 load_error: loaded.load_error,
                 save_error: None,
                 pending_save_at: None,
@@ -175,8 +182,74 @@ impl NotepadDoc {
     pub(crate) fn assign_identity(&mut self, id: NoteId, title: String) {
         self.document.id = Some(id);
         self.document.title = title;
+        self.document.availability = NoteAvailability::New;
         self.document.missing = false;
+        self.document.conflict = false;
+        self.document.conflict_kind = NoteConflictKind::None;
         self.document.load_error = None;
+    }
+
+    pub(crate) fn is_unavailable(&self) -> bool {
+        matches!(
+            self.document.availability,
+            NoteAvailability::Unreadable(_) | NoteAvailability::InvalidUtf8
+        )
+    }
+
+    pub(crate) fn is_editable(&self) -> bool {
+        !self.is_unavailable()
+    }
+
+    pub(crate) fn availability_feedback(&self, title: &str) -> Option<String> {
+        match &self.document.availability {
+            NoteAvailability::Loaded | NoteAvailability::New => None,
+            NoteAvailability::Missing => Some(format!("Note file missing · {title}")),
+            NoteAvailability::Unreadable(error) => {
+                Some(format!("Note file unreadable · {title} · {error}"))
+            }
+            NoteAvailability::InvalidUtf8 => {
+                Some(format!("Note file is not valid UTF-8 · {title}"))
+            }
+        }
+    }
+
+    pub(crate) fn apply_disk_reload(&mut self, text: String, digest: [u8; 32]) {
+        self.document.text = text;
+        self.document.saved_digest = Some(digest);
+        self.document.disk_digest = Some(digest);
+        self.document.availability = NoteAvailability::Loaded;
+        self.document.missing = false;
+        self.document.conflict = false;
+        self.document.conflict_kind = NoteConflictKind::None;
+        self.document.load_error = None;
+        self.document.save_error = None;
+        self.document.pending_save_at = None;
+        self.document.dirty = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.anchor = None;
+        self.preferred_col = None;
+        self.scroll = 0;
+        self.search = NotepadSearchState::default();
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.logical_line_count = logical_line_count(&self.document.text);
+        self.layout = None;
+        let mut cursor = self.cursor.min(self.document.text.len());
+        while cursor > 0 && !self.document.text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        self.cursor = cursor;
+    }
+
+    pub(crate) fn apply_disk_missing(&mut self) {
+        self.document.availability = NoteAvailability::Missing;
+        self.document.missing = true;
+        self.document.conflict = false;
+        self.document.conflict_kind = NoteConflictKind::None;
+        self.document.load_error = Some("note file is missing".into());
+        self.document.save_error = None;
+        self.document.pending_save_at = None;
+        self.refresh_dirty();
     }
 
     pub(crate) fn clamp_cursor(&mut self) {
@@ -272,6 +345,9 @@ impl NotepadDoc {
     }
 
     fn replace_range(&mut self, start: usize, end: usize, inserted: &str) {
+        if !self.is_editable() {
+            return;
+        }
         self.push_undo();
         self.document.text.replace_range(start..end, inserted);
         self.cursor = start + inserted.len();
@@ -282,6 +358,9 @@ impl NotepadDoc {
     }
 
     pub(crate) fn insert_text(&mut self, text: &str) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
         let text = normalize_insert(text);
         if text.is_empty() && self.selected_range().is_none() {
             return false;
@@ -299,6 +378,9 @@ impl NotepadDoc {
     }
 
     pub(crate) fn delete_backward(&mut self) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
         if let Some((start, end)) = self.selected_range() {
             self.replace_range(start, end, "");
             return true;
@@ -313,6 +395,9 @@ impl NotepadDoc {
     }
 
     pub(crate) fn delete_forward(&mut self) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
         if let Some((start, end)) = self.selected_range() {
             self.replace_range(start, end, "");
             return true;
@@ -327,6 +412,9 @@ impl NotepadDoc {
     }
 
     pub(crate) fn cut(&mut self) -> Option<String> {
+        if !self.is_editable() {
+            return None;
+        }
         let text = self.selected_text()?;
         if let Some((start, end)) = self.selected_range() {
             self.replace_range(start, end, "");
@@ -341,6 +429,9 @@ impl NotepadDoc {
     }
 
     pub(crate) fn undo(&mut self) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
         let Some(snapshot) = self.undo.pop() else {
             return false;
         };
@@ -355,6 +446,9 @@ impl NotepadDoc {
     }
 
     pub(crate) fn redo(&mut self) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
         let Some(snapshot) = self.redo.pop() else {
             return false;
         };
@@ -417,6 +511,9 @@ impl NotepadDoc {
     }
 
     pub(crate) fn delete_word_backward(&mut self) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
         if let Some((start, end)) = self.selected_range() {
             self.replace_range(start, end, "");
             return true;
@@ -1094,6 +1191,7 @@ impl App {
             && !self.confirm_quit
             && self.pending_discard.is_none()
             && self.pending_terminal_replace.is_none()
+            && self.note_conflict.is_none()
             && self.tab_menu.is_none()
             && self.layout_menu.is_none()
             && self.layout_name.is_none()
@@ -1436,6 +1534,9 @@ impl App {
     pub(crate) fn handle_notepad_key(&mut self, key: KeyEvent, viewport_h: u16) -> bool {
         let pane = self.win.layout.focus();
         let (width, height) = self.notepad_geometry(pane, viewport_h);
+        let unavailable = self
+            .active_notepad_ref(pane)
+            .is_some_and(NotepadDoc::is_unavailable);
         let modifiers = key.modifiers;
         let shift = modifiers.contains(KeyModifiers::SHIFT);
         let ctrl_f = self
@@ -1493,6 +1594,10 @@ impl App {
         }
         if modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) {
             if key.code == KeyCode::Backspace {
+                if unavailable {
+                    self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                    return true;
+                }
                 self.apply_notepad(pane, |doc| (doc.delete_word_backward(), ()));
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
                 return true;
@@ -1507,14 +1612,7 @@ impl App {
                         .effective_tab_id(pane)
                         .filter(|_| self.kind_in(pane) == pane::Kind::Notepad)
                     {
-                        match self.save_note_tab(tab, true) {
-                            Ok(written) => {
-                                if written {
-                                    self.feedback = Some("Note saved".into());
-                                }
-                            }
-                            Err(_) => {}
-                        }
+                        self.explicit_save_note_tab(tab);
                     }
                     return true;
                 }
@@ -1533,6 +1631,10 @@ impl App {
                     return true;
                 }
                 Some('x') => {
+                    if unavailable {
+                        self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                        return true;
+                    }
                     let mut copied = None;
                     self.apply_notepad(pane, |doc| {
                         copied = doc.cut();
@@ -1544,18 +1646,35 @@ impl App {
                     self.ensure_notepad_cursor_visible(pane, viewport_h);
                     return true;
                 }
-                Some('v') => return true,
+                Some('v') => {
+                    if unavailable {
+                        self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                    }
+                    return true;
+                }
                 Some('z') if shift => {
+                    if unavailable {
+                        self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                        return true;
+                    }
                     self.apply_notepad(pane, |doc| (doc.redo(), ()));
                     self.ensure_notepad_cursor_visible(pane, viewport_h);
                     return true;
                 }
                 Some('z') => {
+                    if unavailable {
+                        self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                        return true;
+                    }
                     self.apply_notepad(pane, |doc| (doc.undo(), ()));
                     self.ensure_notepad_cursor_visible(pane, viewport_h);
                     return true;
                 }
                 Some('y') => {
+                    if unavailable {
+                        self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                        return true;
+                    }
                     self.apply_notepad(pane, |doc| (doc.redo(), ()));
                     self.ensure_notepad_cursor_visible(pane, viewport_h);
                     return true;
@@ -1568,27 +1687,47 @@ impl App {
         }
         match key.code {
             KeyCode::Char(character) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                if unavailable {
+                    self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                    return true;
+                }
                 let text = character.to_string();
                 self.apply_notepad(pane, |doc| (doc.insert_text(&text), ()));
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
                 true
             }
             KeyCode::Enter if !modifiers.contains(KeyModifiers::CONTROL) => {
+                if unavailable {
+                    self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                    return true;
+                }
                 self.apply_notepad(pane, |doc| (doc.insert_text("\n"), ()));
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
                 true
             }
             KeyCode::Tab if !modifiers.contains(KeyModifiers::CONTROL) => {
+                if unavailable {
+                    self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                    return true;
+                }
                 self.apply_notepad(pane, |doc| (doc.insert_text("\t"), ()));
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
                 true
             }
             KeyCode::Backspace => {
+                if unavailable {
+                    self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                    return true;
+                }
                 self.apply_notepad(pane, |doc| (doc.delete_backward(), ()));
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
                 true
             }
             KeyCode::Delete => {
+                if unavailable {
+                    self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+                    return true;
+                }
                 self.apply_notepad(pane, |doc| (doc.delete_forward(), ()));
                 self.ensure_notepad_cursor_visible(pane, viewport_h);
                 true
@@ -1647,6 +1786,13 @@ impl App {
 
     pub(crate) fn handle_notepad_paste(&mut self, text: &str) {
         let pane = self.win.layout.focus();
+        if self
+            .active_notepad_ref(pane)
+            .is_some_and(NotepadDoc::is_unavailable)
+        {
+            self.feedback = Some(notes::NOTE_UNAVAILABLE_FEEDBACK.into());
+            return;
+        }
         let edited = self.apply_notepad(pane, |doc| (doc.insert_text(text), ()));
         if let Some(()) = edited {
             self.ensure_notepad_cursor_visible(pane, 10);

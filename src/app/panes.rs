@@ -115,17 +115,37 @@ impl App {
     /// Ctrl-W closes the focused pane or requests confirmation to quit.
     pub(super) fn close_focused_pane(&mut self) {
         let focused = self.win.layout.focus();
+        self.close_pane_requested(focused);
+    }
+
+    pub(crate) fn close_pane_requested(&mut self, pane: crate::bsp::PaneId) {
+        if !self.win.layout.contains(pane) {
+            return;
+        }
         if self.win.layout.pane_count() <= 1 {
             self.confirm_quit = true;
             return;
         }
-        if self.pane_has_unsaved_notepad(focused)
-            && !self.flush_pane_notes(focused)
-        {
-            self.pending_discard = Some(PendingDiscard::ClosePane { pane: focused });
-            return;
+        if self.pane_has_unsaved_notepad(pane) {
+            match self.flush_pane_notes_checked(pane) {
+                Ok(()) => {}
+                Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
+                    self.pending_discard = Some(PendingDiscard::ClosePane { pane });
+                    self.open_note_conflict(
+                        tab,
+                        kind,
+                        disk,
+                        Some(NoteConflictContinuation::ClosePane { pane }),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    self.pending_discard = Some(PendingDiscard::ClosePane { pane });
+                    return;
+                }
+            }
         }
-        self.close_pane_confirmed(focused);
+        self.close_pane_confirmed(pane);
     }
 
     /// Close one pane after any unsaved-content confirmation has been resolved.

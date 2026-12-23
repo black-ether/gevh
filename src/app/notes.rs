@@ -73,6 +73,192 @@ pub(crate) struct SavedNote {
     pub(crate) title: String,
 }
 
+/// Availability of the persisted file represented by a Notepad document.
+///
+/// This is deliberately separate from the in-memory dirty flag and from the
+/// runtime external-conflict state. An existing unreadable or invalid-UTF-8
+/// file is never represented as a missing file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoteAvailability {
+    /// Successfully loaded or saved UTF-8 document.
+    Loaded,
+    /// New document identity with no file written yet.
+    New,
+    /// Saved document whose file is genuinely absent.
+    Missing,
+    /// Existing path could not be read.
+    Unreadable(String),
+    /// Existing file bytes are not valid UTF-8.
+    InvalidUtf8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NoteConflictKind {
+    #[default]
+    None,
+    Modified,
+    Deleted,
+}
+
+/// Current state of the note file observed during an explicit save or action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoteDiskContent {
+    Missing,
+    Text {
+        text: String,
+        digest: [u8; 32],
+    },
+    InvalidUtf8 {
+        digest: [u8; 32],
+    },
+    Unreadable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoteSaveError {
+    Conflict {
+        kind: NoteConflictKind,
+        disk: NoteDiskContent,
+        message: String,
+    },
+    Unavailable {
+        availability: NoteAvailability,
+        message: String,
+    },
+    Io(String),
+}
+
+impl NoteSaveError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Conflict { message, .. }
+            | Self::Unavailable { message, .. }
+            | Self::Io(message) => message,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoteConflictChoice {
+    SaveAsNew,
+    Overwrite,
+    Reload,
+    Discard,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoteConflictStage {
+    Choose,
+    ConfirmOverwrite,
+    ConfirmReload,
+}
+
+/// Destructive workspace action retained while a conflict is resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoteConflictContinuation {
+    CloseTab {
+        pane: crate::bsp::PaneId,
+        tab: TabId,
+    },
+    ClosePane {
+        pane: crate::bsp::PaneId,
+    },
+    ReplaceTab {
+        pane: crate::bsp::PaneId,
+        target: TabId,
+        destination: ReplacementDestination,
+        terminate_original: bool,
+    },
+    ApplyLayout {
+        saved: String,
+        presets: Option<Vec<(String, String)>>,
+        open_terminals: bool,
+    },
+    BuiltInLayout(usize),
+    Quit,
+}
+
+/// Context retained while restoring a preset layout across conflict resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutRestoreContext {
+    pub(crate) presets_after: Option<Vec<(String, String)>>,
+    pub(crate) open_terminals: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NoteConflictPrompt {
+    pub(crate) tab: TabId,
+    pub(crate) stage: NoteConflictStage,
+    pub(crate) focus: NoteConflictChoice,
+    pub(crate) unavailable: bool,
+    pub(crate) conflict_kind: NoteConflictKind,
+    pub(crate) expected_disk: NoteDiskContent,
+    pub(crate) continuation: Option<NoteConflictContinuation>,
+    pub(crate) notice: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+impl NoteConflictPrompt {
+    pub(crate) fn reload_enabled(&self) -> bool {
+        if self.stage != NoteConflictStage::Choose {
+            return true;
+        }
+        if self.unavailable {
+            return true;
+        }
+        matches!(self.expected_disk, NoteDiskContent::Text { .. })
+    }
+
+    pub(crate) fn choice_enabled(&self, choice: NoteConflictChoice) -> bool {
+        match self.stage {
+            NoteConflictStage::Choose => match choice {
+                NoteConflictChoice::SaveAsNew => true,
+                NoteConflictChoice::Overwrite => !self.unavailable,
+                NoteConflictChoice::Reload => self.reload_enabled(),
+                NoteConflictChoice::Discard => self.continuation.is_some(),
+                NoteConflictChoice::Cancel => true,
+            },
+            NoteConflictStage::ConfirmOverwrite => {
+                matches!(choice, NoteConflictChoice::Overwrite | NoteConflictChoice::Cancel)
+            }
+            NoteConflictStage::ConfirmReload => {
+                matches!(choice, NoteConflictChoice::Reload | NoteConflictChoice::Cancel)
+            }
+        }
+    }
+
+    pub(crate) fn all_choices(&self) -> Vec<NoteConflictChoice> {
+        match self.stage {
+            NoteConflictStage::Choose => {
+                let mut choices = vec![NoteConflictChoice::SaveAsNew];
+                if !self.unavailable {
+                    choices.push(NoteConflictChoice::Overwrite);
+                }
+                choices.push(NoteConflictChoice::Reload);
+                if self.continuation.is_some() {
+                    choices.push(NoteConflictChoice::Discard);
+                }
+                choices.push(NoteConflictChoice::Cancel);
+                choices
+            }
+            NoteConflictStage::ConfirmOverwrite => {
+                vec![NoteConflictChoice::Overwrite, NoteConflictChoice::Cancel]
+            }
+            NoteConflictStage::ConfirmReload => {
+                vec![NoteConflictChoice::Reload, NoteConflictChoice::Cancel]
+            }
+        }
+    }
+
+    pub(crate) fn available_choices(&self) -> Vec<NoteConflictChoice> {
+        self.all_choices()
+            .into_iter()
+            .filter(|choice| self.choice_enabled(*choice))
+            .collect()
+    }
+}
+
 /// Result of loading a note file from disk.
 #[derive(Clone, Debug)]
 pub(crate) struct LoadedNote {
@@ -81,6 +267,7 @@ pub(crate) struct LoadedNote {
     pub(crate) saved_digest: Option<[u8; 32]>,
     pub(crate) disk_digest: Option<[u8; 32]>,
     pub(crate) missing: bool,
+    pub(crate) availability: NoteAvailability,
     pub(crate) load_error: Option<String>,
 }
 
@@ -188,6 +375,23 @@ pub(crate) fn read_title(dir: &Path, id: &NoteId) -> Option<String> {
     })
 }
 
+pub(crate) fn probe_note_file(dir: Option<&Path>, id: &NoteId) -> NoteDiskContent {
+    let Some(dir) = dir else {
+        return NoteDiskContent::Unreadable("notes storage unavailable".into());
+    };
+    match std::fs::read(note_path(dir, id)) {
+        Ok(bytes) => {
+            let digest = digest(&bytes);
+            match String::from_utf8(bytes) {
+                Ok(text) => NoteDiskContent::Text { text, digest },
+                Err(_) => NoteDiskContent::InvalidUtf8 { digest },
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => NoteDiskContent::Missing,
+        Err(error) => NoteDiskContent::Unreadable(error.to_string()),
+    }
+}
+
 pub(crate) fn load_note(dir: Option<&Path>, id: &NoteId) -> LoadedNote {
     let title = dir.and_then(|dir| read_title(dir, id));
     let Some(dir) = dir else {
@@ -196,7 +400,8 @@ pub(crate) fn load_note(dir: Option<&Path>, id: &NoteId) -> LoadedNote {
             text: String::new(),
             saved_digest: None,
             disk_digest: None,
-            missing: true,
+            missing: false,
+            availability: NoteAvailability::Unreadable("notes storage unavailable".into()),
             load_error: Some("notes storage unavailable".into()),
         };
     };
@@ -211,6 +416,7 @@ pub(crate) fn load_note(dir: Option<&Path>, id: &NoteId) -> LoadedNote {
                     saved_digest: Some(digest),
                     disk_digest: Some(digest),
                     missing: false,
+                    availability: NoteAvailability::Loaded,
                     load_error: None,
                 },
                 Err(_) => LoadedNote {
@@ -218,7 +424,8 @@ pub(crate) fn load_note(dir: Option<&Path>, id: &NoteId) -> LoadedNote {
                     text: String::new(),
                     saved_digest: None,
                     disk_digest: None,
-                    missing: true,
+                    missing: false,
+                    availability: NoteAvailability::InvalidUtf8,
                     load_error: Some("note file is not valid UTF-8".into()),
                 },
             }
@@ -229,6 +436,7 @@ pub(crate) fn load_note(dir: Option<&Path>, id: &NoteId) -> LoadedNote {
             saved_digest: None,
             disk_digest: None,
             missing: true,
+            availability: NoteAvailability::Missing,
             load_error: Some("note file is missing".into()),
         },
         Err(error) => LoadedNote {
@@ -236,7 +444,8 @@ pub(crate) fn load_note(dir: Option<&Path>, id: &NoteId) -> LoadedNote {
             text: String::new(),
             saved_digest: None,
             disk_digest: None,
-            missing: true,
+            missing: false,
+            availability: NoteAvailability::Unreadable(format!("cannot read note file: {error}")),
             load_error: Some(format!("cannot read note file: {error}")),
         },
     }
@@ -273,13 +482,21 @@ pub(crate) fn list_saved_notes(dir: Option<&Path>) -> Vec<SavedNote> {
     notes
 }
 
-fn current_file_digest(dir: &Path, id: &NoteId) -> io::Result<Option<[u8; 32]>> {
-    match std::fs::read(note_path(dir, id)) {
-        Ok(bytes) => Ok(Some(digest(&bytes))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+fn conflict_kind_for(baseline: Option<[u8; 32]>, disk: &NoteDiskContent) -> Option<NoteConflictKind> {
+    match (baseline, disk) {
+        (Some(base), NoteDiskContent::Text { digest, .. }) if *digest == base => None,
+        (Some(_), NoteDiskContent::Missing) => Some(NoteConflictKind::Deleted),
+        (Some(_), NoteDiskContent::Text { .. }) => Some(NoteConflictKind::Modified),
+        (Some(_), NoteDiskContent::InvalidUtf8 { .. }) => Some(NoteConflictKind::Modified),
+        (None, NoteDiskContent::Missing) => None,
+        (None, NoteDiskContent::Text { .. }) => Some(NoteConflictKind::Modified),
+        (None, NoteDiskContent::InvalidUtf8 { .. }) => Some(NoteConflictKind::Modified),
+        (_, NoteDiskContent::Unreadable(_)) => None,
     }
 }
+
+pub(crate) const NOTE_UNAVAILABLE_FEEDBACK: &str =
+    "Note file unavailable · Ctrl+S to retry load or save as new note";
 
 impl App {
     /// Configure the persistent notes directory. Callers pass
@@ -310,7 +527,11 @@ impl App {
 
     /// Save one note immediately. Returns `Ok(true)` when bytes or metadata
     /// were written, `Ok(false)` for a clean/transient note with nothing to do.
-    pub(crate) fn save_note_tab(&mut self, tab: TabId, force: bool) -> Result<bool, String> {
+    pub(crate) fn save_note_tab(
+        &mut self,
+        tab: TabId,
+        force: bool,
+    ) -> Result<bool, NoteSaveError> {
         let Some(doc) = self.win.notepads.get(&tab) else {
             return Ok(false);
         };
@@ -325,14 +546,40 @@ impl App {
             }
             return Ok(false);
         }
-        if doc.document().missing && !dirty && doc.text().is_empty() {
-            let message = "note file is missing or unreadable".to_owned();
-            self.feedback = Some(format!("Cannot save note · {message}"));
-            return Err(message);
+        let availability = doc.document().availability.clone();
+        if matches!(
+            availability,
+            NoteAvailability::Unreadable(_) | NoteAvailability::InvalidUtf8
+        ) {
+            if let Some(doc) = self.win.notepads.get_mut(&tab) {
+                doc.document_mut().pending_save_at = None;
+            }
+            let message = match &availability {
+                NoteAvailability::InvalidUtf8 => "note file is not valid UTF-8".to_owned(),
+                NoteAvailability::Unreadable(error) => {
+                    format!("note file is unreadable: {error}")
+                }
+                _ => "note file is unavailable".to_owned(),
+            };
+            return Err(NoteSaveError::Unavailable {
+                availability,
+                message,
+            });
+        }
+        if matches!(availability, NoteAvailability::Missing) && !dirty && doc.text().is_empty()
+        {
+            if let Some(doc) = self.win.notepads.get_mut(&tab) {
+                doc.document_mut().pending_save_at = None;
+            }
+            return Err(NoteSaveError::Unavailable {
+                availability: NoteAvailability::Missing,
+                message: "note file is missing".into(),
+            });
         }
         let Some(dir) = self.notes_directory.clone() else {
-            self.record_note_failure(tab, "notes storage unavailable".into(), false);
-            return Err("Notes storage unavailable".into());
+            let message = "Notes storage unavailable".to_owned();
+            self.record_note_failure(tab, message.clone(), false);
+            return Err(NoteSaveError::Io(message));
         };
         let title = self
             .win
@@ -346,48 +593,75 @@ impl App {
             .get(&tab)
             .map(|doc| doc.text().to_owned())
             .unwrap_or_default();
-        let baseline = self
-            .win
-            .notepads
-            .get(&tab)
-            .and_then(|doc| doc.document().disk_digest);
-        let disk = match current_file_digest(&dir, &id) {
-            Ok(disk) => disk,
-            Err(error) => {
-                let message = format!("Cannot inspect note file: {error}");
-                self.record_note_failure(tab, message.clone(), false);
-                return Err(message);
-            }
+        let baseline = if matches!(availability, NoteAvailability::Loaded) {
+            self.win
+                .notepads
+                .get(&tab)
+                .and_then(|doc| doc.document().disk_digest)
+        } else {
+            None
         };
-        if disk != baseline {
-            let message = "External change detected · note not saved".to_owned();
+        let disk = probe_note_file(Some(&dir), &id);
+        if let NoteDiskContent::Unreadable(error) = &disk {
+            let message = format!("Cannot inspect note file: {error}");
+            self.record_note_failure(tab, message.clone(), false);
+            return Err(NoteSaveError::Io(message));
+        }
+        if let Some(kind) = conflict_kind_for(baseline, &disk) {
+            let message = match kind {
+                NoteConflictKind::Deleted => "External deletion detected · note not saved",
+                _ => "External change detected · note not saved",
+            }
+            .to_owned();
             if let Some(doc) = self.win.notepads.get_mut(&tab) {
                 let document = doc.document_mut();
                 document.conflict = true;
+                document.conflict_kind = kind;
+                document.missing = matches!(kind, NoteConflictKind::Deleted)
+                    || matches!(document.availability, NoteAvailability::Missing);
                 document.pending_save_at = None;
                 document.save_error = Some(message.clone());
             }
-            self.feedback = Some(format!("Cannot save note · external change detected ({title})"));
-            return Err(message);
+            self.feedback = Some(match kind {
+                NoteConflictKind::Deleted => {
+                    format!("Cannot save note · external deletion detected ({title})")
+                }
+                _ => format!("Cannot save note · external change detected ({title})"),
+            });
+            return Err(NoteSaveError::Conflict {
+                kind,
+                disk,
+                message,
+            });
+        }
+        // The file still matches the recorded baseline. Any stale conflict
+        // indication is cleared before an ordinary write attempt.
+        if let Some(doc) = self.win.notepads.get_mut(&tab) {
+            let document = doc.document_mut();
+            document.conflict = false;
+            document.conflict_kind = NoteConflictKind::None;
+            document.pending_save_at = None;
         }
         // Write metadata first: if it fails, the content file is untouched and
         // a retry sees the same baseline. The content write is atomic.
         if let Err(error) = write_meta(&dir, &id, &title) {
             let message = format!("Cannot save note metadata: {error}");
             self.record_note_failure(tab, message.clone(), false);
-            return Err(message);
+            return Err(NoteSaveError::Io(message));
         }
         if let Err(error) = write_atomic(&note_path(&dir, &id), text.as_bytes()) {
             let message = format!("Cannot save note file: {error}");
             self.record_note_failure(tab, message.clone(), false);
-            return Err(message);
+            return Err(NoteSaveError::Io(message));
         }
         let digest = text_digest(&text);
         if let Some(doc) = self.win.notepads.get_mut(&tab) {
             let document = doc.document_mut();
             document.saved_digest = Some(digest);
             document.disk_digest = Some(digest);
+            document.availability = NoteAvailability::Loaded;
             document.conflict = false;
+            document.conflict_kind = NoteConflictKind::None;
             document.missing = false;
             document.load_error = None;
             document.save_error = None;
@@ -415,14 +689,22 @@ impl App {
         self.feedback = Some(format!("Cannot save note ({title}) · {message}"));
     }
 
-    pub(crate) fn flush_note_tab(&mut self, tab: TabId) -> bool {
-        match self.save_note_tab(tab, false) {
-            Ok(_) => true,
-            Err(_) => false,
-        }
+    pub(crate) fn flush_note_tab_checked(
+        &mut self,
+        tab: TabId,
+    ) -> Result<bool, NoteSaveError> {
+        self.save_note_tab(tab, false)
     }
 
-    pub(crate) fn flush_pane_notes(&mut self, pane: crate::bsp::PaneId) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn flush_note_tab(&mut self, tab: TabId) -> bool {
+        self.flush_note_tab_checked(tab).is_ok()
+    }
+
+    pub(crate) fn flush_pane_notes_checked(
+        &mut self,
+        pane: crate::bsp::PaneId,
+    ) -> Result<(), (TabId, NoteSaveError)> {
         let tabs: Vec<TabId> = self
             .win
             .tab_strip(pane)
@@ -431,25 +713,49 @@ impl App {
             .filter(|tab| tab.kind() == TabKind::Notepad)
             .map(|tab| tab.id())
             .collect();
-        let mut ok = true;
+        let mut failure = None;
         for tab in tabs {
-            if !self.flush_note_tab(tab) {
-                ok = false;
+            if let Err(error) = self.flush_note_tab_checked(tab) {
+                failure.get_or_insert((tab, error));
             }
         }
-        ok
+        failure.map_or(Ok(()), Err)
     }
 
-    pub fn flush_all_notes(&mut self) -> Result<(), String> {
+    #[allow(dead_code)]
+    pub(crate) fn flush_pane_notes(&mut self, pane: crate::bsp::PaneId) -> bool {
+        self.flush_pane_notes_checked(pane).is_ok()
+    }
+
+    pub(crate) fn flush_all_notes_checked(&mut self) -> Result<(), (TabId, NoteSaveError)> {
         let mut tabs: Vec<TabId> = self.win.notepads.keys().copied().collect();
         tabs.sort();
         let mut failure = None;
         for tab in tabs {
             if let Err(error) = self.save_note_tab(tab, false) {
-                failure.get_or_insert(error);
+                failure.get_or_insert((tab, error));
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    pub fn flush_all_notes(&mut self) -> Result<(), String> {
+        self.flush_all_notes_checked()
+            .map_err(|(_, error)| error.message().to_owned())
+    }
+
+    pub(crate) fn explicit_save_note_tab(&mut self, tab: TabId) {
+        match self.save_note_tab(tab, true) {
+            Ok(true) => self.feedback = Some("Note saved".into()),
+            Ok(false) => {}
+            Err(NoteSaveError::Conflict { kind, disk, .. }) => {
+                self.open_note_conflict(tab, kind, disk, None);
+            }
+            Err(NoteSaveError::Unavailable { availability, .. }) => {
+                self.open_note_unavailable(tab, availability, None);
+            }
+            Err(NoteSaveError::Io(_)) => {}
+        }
     }
 
     /// Save any notes whose debounce timer is due, and report whether visible
@@ -474,6 +780,701 @@ impl App {
             }
         }
         changed
+    }
+
+    pub(crate) fn open_note_conflict(
+        &mut self,
+        tab: TabId,
+        kind: NoteConflictKind,
+        disk: NoteDiskContent,
+        continuation: Option<NoteConflictContinuation>,
+    ) {
+        self.note_conflict = Some(NoteConflictPrompt {
+            tab,
+            stage: NoteConflictStage::Choose,
+            focus: NoteConflictChoice::Cancel,
+            unavailable: false,
+            conflict_kind: kind,
+            expected_disk: disk,
+            continuation,
+            notice: None,
+            error: None,
+        });
+    }
+
+    pub(crate) fn open_note_unavailable(
+        &mut self,
+        tab: TabId,
+        availability: NoteAvailability,
+        continuation: Option<NoteConflictContinuation>,
+    ) {
+        let expected_disk = match availability {
+            NoteAvailability::Missing => NoteDiskContent::Missing,
+            NoteAvailability::InvalidUtf8 => NoteDiskContent::InvalidUtf8 { digest: [0; 32] },
+            NoteAvailability::Unreadable(error) => NoteDiskContent::Unreadable(error),
+            _ => NoteDiskContent::Missing,
+        };
+        self.note_conflict = Some(NoteConflictPrompt {
+            tab,
+            stage: NoteConflictStage::Choose,
+            focus: NoteConflictChoice::Cancel,
+            unavailable: true,
+            conflict_kind: NoteConflictKind::None,
+            expected_disk,
+            continuation,
+            notice: None,
+            error: None,
+        });
+    }
+
+    pub(crate) fn handle_note_conflict_key(&mut self, key: KeyEvent) -> bool {
+        let Some(prompt) = self.note_conflict.as_ref() else {
+            return false;
+        };
+        let stage = prompt.stage;
+        match stage {
+            NoteConflictStage::Choose => match (key.code, key.modifiers) {
+                (KeyCode::Esc, KeyModifiers::NONE) => self.cancel_note_conflict(),
+                (KeyCode::Left | KeyCode::BackTab | KeyCode::Up, _) => {
+                    self.move_note_conflict_focus(false)
+                }
+                (
+                    KeyCode::Right | KeyCode::Tab | KeyCode::Down,
+                    _,
+                ) => self.move_note_conflict_focus(true),
+                (KeyCode::Enter, KeyModifiers::NONE) => {
+                    let focus = self
+                        .note_conflict
+                        .as_ref()
+                        .map_or(NoteConflictChoice::Cancel, |prompt| prompt.focus);
+                    self.activate_note_conflict_choice(focus);
+                }
+                (KeyCode::Char(character), KeyModifiers::NONE) => {
+                    let choice = match character.to_ascii_lowercase() {
+                        's' => Some(NoteConflictChoice::SaveAsNew),
+                        'o' => Some(NoteConflictChoice::Overwrite),
+                        'r' => Some(NoteConflictChoice::Reload),
+                        'd' => Some(NoteConflictChoice::Discard),
+                        'n' => Some(NoteConflictChoice::Cancel),
+                        _ => None,
+                    };
+                    if let Some(choice) = choice.filter(|choice| {
+                        self.note_conflict
+                            .as_ref()
+                            .is_some_and(|prompt| prompt.choice_enabled(*choice))
+                    }) {
+                        self.activate_note_conflict_choice(choice);
+                    }
+                }
+                _ => {}
+            },
+            NoteConflictStage::ConfirmOverwrite | NoteConflictStage::ConfirmReload => {
+                match (key.code, key.modifiers) {
+                    (
+                        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N'),
+                        KeyModifiers::NONE,
+                    ) => self.cancel_note_conflict(),
+                    (KeyCode::Char('y') | KeyCode::Char('Y'), KeyModifiers::NONE) => {
+                        if stage == NoteConflictStage::ConfirmOverwrite {
+                            self.confirm_note_overwrite();
+                        } else {
+                            self.confirm_note_reload();
+                        }
+                    }
+                    (
+                        KeyCode::Left
+                        | KeyCode::BackTab
+                        | KeyCode::Right
+                        | KeyCode::Tab
+                        | KeyCode::Up
+                        | KeyCode::Down,
+                        _,
+                    ) => self.move_note_conflict_focus(true),
+                    (KeyCode::Enter, KeyModifiers::NONE) => {
+                        let focus = self
+                            .note_conflict
+                            .as_ref()
+                            .map_or(NoteConflictChoice::Cancel, |prompt| prompt.focus);
+                        match focus {
+                            NoteConflictChoice::Overwrite
+                                if stage == NoteConflictStage::ConfirmOverwrite =>
+                            {
+                                self.confirm_note_overwrite()
+                            }
+                            NoteConflictChoice::Reload
+                                if stage == NoteConflictStage::ConfirmReload =>
+                            {
+                                self.confirm_note_reload()
+                            }
+                            NoteConflictChoice::Cancel => self.cancel_note_conflict(),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn handle_note_conflict_mouse(&mut self, m: MouseEvent) -> bool {
+        if self.note_conflict.is_none() {
+            return false;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            let point = (m.column, m.row).into();
+            if let Some(&(choice, _)) = self
+                .hits
+                .note_conflict_buttons
+                .iter()
+                .find(|(_, rect)| rect.contains(point))
+            {
+                self.activate_note_conflict_choice(choice);
+            }
+        }
+        true
+    }
+
+    fn move_note_conflict_focus(&mut self, forward: bool) {
+        let Some(prompt) = self.note_conflict.as_mut() else {
+            return;
+        };
+        let choices = prompt.available_choices();
+        if choices.is_empty() {
+            return;
+        }
+        let index = choices
+            .iter()
+            .position(|choice| *choice == prompt.focus)
+            .unwrap_or(if forward { choices.len() - 1 } else { 0 });
+        let next = if forward {
+            (index + 1) % choices.len()
+        } else {
+            (index + choices.len() - 1) % choices.len()
+        };
+        prompt.focus = choices[next];
+    }
+
+    fn activate_note_conflict_choice(&mut self, choice: NoteConflictChoice) {
+        let Some(prompt) = self.note_conflict.as_ref() else {
+            return;
+        };
+        if !prompt.choice_enabled(choice) {
+            return;
+        }
+        let stage = prompt.stage;
+        if stage == NoteConflictStage::ConfirmOverwrite {
+            match choice {
+                NoteConflictChoice::Overwrite => self.confirm_note_overwrite(),
+                NoteConflictChoice::Cancel => self.cancel_note_conflict(),
+                _ => {}
+            }
+            return;
+        }
+        if stage == NoteConflictStage::ConfirmReload {
+            match choice {
+                NoteConflictChoice::Reload => self.confirm_note_reload(),
+                NoteConflictChoice::Cancel => self.cancel_note_conflict(),
+                _ => {}
+            }
+            return;
+        }
+        match choice {
+            NoteConflictChoice::Cancel => self.cancel_note_conflict(),
+            NoteConflictChoice::Discard => self.discard_note_conflict(),
+            NoteConflictChoice::SaveAsNew => self.save_note_as_new_from_prompt(),
+            NoteConflictChoice::Overwrite => {
+                let Some(prompt) = self.note_conflict.clone() else {
+                    return;
+                };
+                let Some(doc) = self.win.notepads.get(&prompt.tab) else {
+                    self.cancel_note_conflict();
+                    return;
+                };
+                let Some(id) = doc.document().id.clone() else {
+                    self.cancel_note_conflict();
+                    return;
+                };
+                let probe = probe_note_file(self.notes_directory.as_deref(), &id);
+                if let NoteDiskContent::Unreadable(error) = &probe {
+                    if let Some(prompt) = self.note_conflict.as_mut() {
+                        prompt.error = Some(format!("Cannot inspect note file: {error}"));
+                        prompt.focus = NoteConflictChoice::Cancel;
+                    }
+                    return;
+                }
+                if probe != prompt.expected_disk {
+                    let kind = if matches!(probe, NoteDiskContent::Missing) {
+                        NoteConflictKind::Deleted
+                    } else {
+                        NoteConflictKind::Modified
+                    };
+                    self.update_conflict_after_disk_change(prompt.tab, kind);
+                    if let Some(active) = self.note_conflict.as_mut() {
+                        active.expected_disk = probe;
+                        active.conflict_kind = kind;
+                        active.stage = NoteConflictStage::Choose;
+                        active.focus = NoteConflictChoice::Cancel;
+                        active.notice =
+                            Some("Note file changed again · review and choose again".into());
+                        active.error = None;
+                    }
+                    return;
+                }
+                if let Some(prompt) = self.note_conflict.as_mut() {
+                    prompt.stage = NoteConflictStage::ConfirmOverwrite;
+                    prompt.focus = NoteConflictChoice::Cancel;
+                    prompt.notice = None;
+                    prompt.error = None;
+                }
+            }
+            NoteConflictChoice::Reload => {
+                let unavailable = self
+                    .note_conflict
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.unavailable);
+                if unavailable {
+                    self.confirm_note_reload();
+                } else if let Some(prompt) = self.note_conflict.as_mut() {
+                    prompt.stage = NoteConflictStage::ConfirmReload;
+                    prompt.focus = NoteConflictChoice::Cancel;
+                    prompt.notice = None;
+                    prompt.error = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_note_conflict(&mut self) {
+        let Some(prompt) = self.note_conflict.take() else {
+            return;
+        };
+        match prompt.continuation {
+            Some(NoteConflictContinuation::CloseTab { .. })
+            | Some(NoteConflictContinuation::ClosePane { .. }) => {
+                self.pending_discard = None;
+            }
+            Some(NoteConflictContinuation::Quit) => {
+                self.confirm_quit = false;
+                self.quit_after_save_failure = false;
+                self.pending_discard = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn update_conflict_after_disk_change(&mut self, tab: TabId, kind: NoteConflictKind) {
+        let message = match kind {
+            NoteConflictKind::Deleted => "External deletion detected · note not saved",
+            _ => "External change detected · note not saved",
+        };
+        if let Some(doc) = self.win.notepads.get_mut(&tab) {
+            let document = doc.document_mut();
+            document.conflict = true;
+            document.conflict_kind = kind;
+            document.missing = matches!(kind, NoteConflictKind::Deleted)
+                || matches!(document.availability, NoteAvailability::Missing);
+            document.pending_save_at = None;
+            document.save_error = Some(message.into());
+        }
+    }
+
+    fn save_note_as_new_from_prompt(&mut self) {
+        let Some(mut prompt) = self.note_conflict.take() else {
+            return;
+        };
+        let Some(doc) = self.win.notepads.get(&prompt.tab) else {
+            return;
+        };
+        let title = doc.document().title.clone();
+        let text = doc.text().to_owned();
+        let new_title = format!("{title} (copy)");
+        let new_id = NoteId::generate();
+        let Some(dir) = self.notes_directory.clone() else {
+            let message = "Cannot save as new note: notes storage unavailable".to_owned();
+            if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                doc.document_mut().save_error = Some(message.clone());
+            }
+            self.feedback = Some(message.clone());
+            prompt.error = Some(message);
+            prompt.stage = NoteConflictStage::Choose;
+            prompt.focus = NoteConflictChoice::Cancel;
+            self.note_conflict = Some(prompt);
+            return;
+        };
+        let result = write_meta(&dir, &new_id, &new_title)
+            .and_then(|_| write_atomic(&note_path(&dir, &new_id), text.as_bytes()));
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(meta_path(&dir, &new_id));
+            let message = format!("Cannot save as new note: {error}");
+            if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                doc.document_mut().save_error = Some(message.clone());
+            }
+            self.feedback = Some(message.clone());
+            prompt.error = Some(message);
+            prompt.stage = NoteConflictStage::Choose;
+            prompt.focus = NoteConflictChoice::Cancel;
+            self.note_conflict = Some(prompt);
+            return;
+        }
+        let digest = text_digest(&text);
+        if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+            let document = doc.document_mut();
+            document.id = Some(new_id);
+            document.title = new_title.clone();
+            document.saved_digest = Some(digest);
+            document.disk_digest = Some(digest);
+            document.availability = NoteAvailability::Loaded;
+            document.conflict = false;
+            document.conflict_kind = NoteConflictKind::None;
+            document.missing = false;
+            document.load_error = None;
+            document.save_error = None;
+            document.pending_save_at = None;
+            doc.refresh_dirty();
+        }
+        self.feedback = Some(format!("Saved as new note · {new_title}"));
+        self.resume_note_conflict_continuation(prompt.continuation);
+    }
+
+    fn confirm_note_overwrite(&mut self) {
+        let Some(mut prompt) = self.note_conflict.take() else {
+            return;
+        };
+        let Some(doc) = self.win.notepads.get(&prompt.tab) else {
+            return;
+        };
+        let Some(id) = doc.document().id.clone() else {
+            return;
+        };
+        let title = doc.document().title.clone();
+        let text = doc.text().to_owned();
+        let dir = self.notes_directory.clone();
+        let probe = probe_note_file(dir.as_deref(), &id);
+        if let NoteDiskContent::Unreadable(error) = &probe {
+            let message = format!("Cannot inspect note file: {error}");
+            if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                doc.document_mut().pending_save_at = None;
+                doc.document_mut().save_error = Some(message.clone());
+            }
+            self.feedback = Some(format!("Cannot save note · {message}"));
+            prompt.error = Some(message);
+            prompt.stage = NoteConflictStage::Choose;
+            prompt.focus = NoteConflictChoice::Cancel;
+            self.note_conflict = Some(prompt);
+            return;
+        }
+        if probe != prompt.expected_disk {
+            let kind = if matches!(probe, NoteDiskContent::Missing) {
+                NoteConflictKind::Deleted
+            } else {
+                NoteConflictKind::Modified
+            };
+            self.update_conflict_after_disk_change(prompt.tab, kind);
+            prompt.expected_disk = probe;
+            prompt.conflict_kind = kind;
+            prompt.stage = NoteConflictStage::Choose;
+            prompt.focus = NoteConflictChoice::Cancel;
+            prompt.notice = Some("Note file changed again · review and choose again".into());
+            prompt.error = None;
+            self.note_conflict = Some(prompt);
+            return;
+        }
+        let Some(dir) = dir else {
+            let message = "Notes storage unavailable".to_owned();
+            if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                doc.document_mut().save_error = Some(message.clone());
+            }
+            self.feedback = Some(format!("Cannot save note · {message}"));
+            prompt.error = Some(message);
+            prompt.stage = NoteConflictStage::Choose;
+            prompt.focus = NoteConflictChoice::Cancel;
+            self.note_conflict = Some(prompt);
+            return;
+        };
+        if let Err(error) = write_meta(&dir, &id, &title) {
+            let message = format!("Cannot save note metadata: {error}");
+            if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                doc.document_mut().pending_save_at = None;
+                doc.document_mut().save_error = Some(message.clone());
+            }
+            self.feedback = Some(format!("Cannot save note · {message}"));
+            prompt.error = Some(message);
+            prompt.stage = NoteConflictStage::Choose;
+            prompt.focus = NoteConflictChoice::Cancel;
+            self.note_conflict = Some(prompt);
+            return;
+        }
+        if let Err(error) = write_atomic(&note_path(&dir, &id), text.as_bytes()) {
+            let message = format!("Cannot save note file: {error}");
+            if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                doc.document_mut().pending_save_at = None;
+                doc.document_mut().save_error = Some(message.clone());
+            }
+            self.feedback = Some(format!("Cannot save note · {message}"));
+            prompt.error = Some(message);
+            prompt.stage = NoteConflictStage::Choose;
+            prompt.focus = NoteConflictChoice::Cancel;
+            self.note_conflict = Some(prompt);
+            return;
+        }
+        let digest = text_digest(&text);
+        if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+            let document = doc.document_mut();
+            document.saved_digest = Some(digest);
+            document.disk_digest = Some(digest);
+            document.availability = NoteAvailability::Loaded;
+            document.conflict = false;
+            document.conflict_kind = NoteConflictKind::None;
+            document.missing = false;
+            document.load_error = None;
+            document.save_error = None;
+            document.pending_save_at = None;
+            doc.refresh_dirty();
+        }
+        self.feedback = Some("Note saved · external file overwritten".into());
+        self.resume_note_conflict_continuation(prompt.continuation);
+    }
+
+    fn confirm_note_reload(&mut self) {
+        let Some(mut prompt) = self.note_conflict.take() else {
+            return;
+        };
+        let Some(doc) = self.win.notepads.get(&prompt.tab) else {
+            return;
+        };
+        let Some(id) = doc.document().id.clone() else {
+            return;
+        };
+        let unavailable = prompt.unavailable;
+        let probe = probe_note_file(self.notes_directory.as_deref(), &id);
+        match probe {
+            NoteDiskContent::Text { text, digest } => {
+                if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                    doc.apply_disk_reload(text, digest);
+                }
+                self.feedback = Some(if unavailable {
+                    "Note loaded from disk".into()
+                } else {
+                    "Note reloaded from disk".into()
+                });
+                self.resume_note_conflict_continuation(prompt.continuation);
+            }
+            NoteDiskContent::Missing => {
+                if unavailable {
+                    if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                        doc.apply_disk_missing();
+                    }
+                    self.feedback =
+                        Some("Note file is missing · edit to create it or save as a new note".into());
+                    self.resume_note_conflict_continuation(prompt.continuation);
+                } else {
+                    self.update_conflict_after_disk_change(
+                        prompt.tab,
+                        NoteConflictKind::Deleted,
+                    );
+                    prompt.expected_disk = NoteDiskContent::Missing;
+                    prompt.conflict_kind = NoteConflictKind::Deleted;
+                    prompt.stage = NoteConflictStage::Choose;
+                    prompt.focus = NoteConflictChoice::Cancel;
+                    prompt.notice = None;
+                    prompt.error = Some("Cannot reload · note file is missing".into());
+                    self.note_conflict = Some(prompt);
+                }
+            }
+            NoteDiskContent::InvalidUtf8 { digest } => {
+                if unavailable {
+                    if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                        let document = doc.document_mut();
+                        document.availability = NoteAvailability::InvalidUtf8;
+                        document.missing = false;
+                        document.load_error = Some("note file is not valid UTF-8".into());
+                        document.pending_save_at = None;
+                        document.save_error = None;
+                    }
+                    prompt.stage = NoteConflictStage::Choose;
+                    prompt.focus = NoteConflictChoice::Cancel;
+                    prompt.notice = None;
+                    prompt.error = Some("Still unavailable · note file is not valid UTF-8".into());
+                    self.note_conflict = Some(prompt);
+                } else {
+                    self.update_conflict_after_disk_change(
+                        prompt.tab,
+                        NoteConflictKind::Modified,
+                    );
+                    prompt.expected_disk = NoteDiskContent::InvalidUtf8 { digest };
+                    prompt.conflict_kind = NoteConflictKind::Modified;
+                    prompt.stage = NoteConflictStage::Choose;
+                    prompt.focus = NoteConflictChoice::Cancel;
+                    prompt.notice = None;
+                    prompt.error =
+                        Some("Cannot reload · note file is not valid UTF-8".into());
+                    self.note_conflict = Some(prompt);
+                }
+            }
+            NoteDiskContent::Unreadable(error) => {
+                if unavailable {
+                    if let Some(doc) = self.win.notepads.get_mut(&prompt.tab) {
+                        let document = doc.document_mut();
+                        document.availability =
+                            NoteAvailability::Unreadable(format!("cannot read note file: {error}"));
+                        document.missing = false;
+                        document.load_error =
+                            Some(format!("cannot read note file: {error}"));
+                        document.pending_save_at = None;
+                        document.save_error = None;
+                    }
+                    prompt.stage = NoteConflictStage::Choose;
+                    prompt.focus = NoteConflictChoice::Cancel;
+                    prompt.notice = None;
+                    prompt.error =
+                        Some(format!("Still unavailable · cannot read note file: {error}"));
+                    self.note_conflict = Some(prompt);
+                } else {
+                    prompt.stage = NoteConflictStage::Choose;
+                    prompt.focus = NoteConflictChoice::Cancel;
+                    prompt.notice = None;
+                    prompt.error =
+                        Some(format!("Cannot reload · cannot read note file: {error}"));
+                    self.note_conflict = Some(prompt);
+                }
+            }
+        }
+    }
+
+    fn discard_note_conflict(&mut self) {
+        let Some(prompt) = self.note_conflict.take() else {
+            return;
+        };
+        let Some(continuation) = prompt.continuation else {
+            return;
+        };
+        match continuation {
+            NoteConflictContinuation::CloseTab { pane, tab } => {
+                self.pending_discard = None;
+                if let Some(target) = self
+                    .win
+                    .tab_strip(pane)
+                    .and_then(|strip| strip.tab(tab))
+                {
+                    self.close_tab_confirmed(pane, target);
+                }
+            }
+            NoteConflictContinuation::ClosePane { pane } => {
+                self.pending_discard = None;
+                self.close_pane_confirmed(pane);
+            }
+            NoteConflictContinuation::ReplaceTab {
+                pane,
+                target,
+                destination,
+                terminate_original,
+            } => {
+                let Some(kind) = self
+                    .win
+                    .tab_strip(pane)
+                    .and_then(|strip| strip.tab(target))
+                    .map(|tab| tab.kind())
+                else {
+                    return;
+                };
+                if let Err(error) = self.apply_tab_replacement_with(
+                    pane,
+                    target,
+                    kind,
+                    destination,
+                    terminate_original,
+                    true,
+                ) {
+                    if self.feedback.is_none() {
+                        self.feedback = Some(format!("Cannot replace tab · {error}"));
+                    }
+                }
+            }
+            NoteConflictContinuation::ApplyLayout {
+                saved,
+                presets,
+                open_terminals,
+            } => {
+                let context = LayoutRestoreContext {
+                    presets_after: presets,
+                    open_terminals,
+                };
+                if self
+                    .restore_layout_inner(&saved, true, Some(context))
+                    .is_none()
+                    && self.feedback.is_none()
+                {
+                    self.feedback = Some("Cannot replace layout".into());
+                }
+            }
+            NoteConflictContinuation::BuiltInLayout(index) => {
+                self.apply_built_in_layout(index);
+            }
+            NoteConflictContinuation::Quit => {
+                self.quit_after_save_failure = true;
+                self.accept_quit_confirmation();
+            }
+        }
+    }
+
+    fn resume_note_conflict_continuation(
+        &mut self,
+        continuation: Option<NoteConflictContinuation>,
+    ) {
+        let Some(continuation) = continuation else {
+            return;
+        };
+        match continuation {
+            NoteConflictContinuation::CloseTab { pane, tab } => {
+                self.pending_discard = None;
+                self.close_tab_requested(pane, tab);
+            }
+            NoteConflictContinuation::ClosePane { pane } => {
+                self.pending_discard = None;
+                self.close_pane_requested(pane);
+            }
+            NoteConflictContinuation::ReplaceTab {
+                pane,
+                target,
+                destination,
+                terminate_original,
+            } => {
+                let Some(kind) = self
+                    .win
+                    .tab_strip(pane)
+                    .and_then(|strip| strip.tab(target))
+                    .map(|tab| tab.kind())
+                else {
+                    return;
+                };
+                if let Err(error) = self.apply_tab_replacement_with(
+                    pane,
+                    target,
+                    kind,
+                    destination,
+                    terminate_original,
+                    false,
+                ) {
+                    if self.feedback.is_none() {
+                        self.feedback = Some(format!("Cannot replace tab · {error}"));
+                    }
+                }
+            }
+            NoteConflictContinuation::ApplyLayout {
+                saved,
+                presets,
+                open_terminals,
+            } => {
+                let context = LayoutRestoreContext {
+                    presets_after: presets,
+                    open_terminals,
+                };
+                let _ = self.restore_layout_inner(&saved, false, Some(context));
+            }
+            NoteConflictContinuation::BuiltInLayout(index) => self.choose_layout(index),
+            NoteConflictContinuation::Quit => self.accept_quit_confirmation(),
+        }
     }
 
     pub(crate) fn next_note_wakeup(&self) -> Option<Duration> {
@@ -534,13 +1535,12 @@ impl App {
         }
         let loaded = load_note(self.notes_directory.as_deref(), &id);
         let title = loaded.title.clone().unwrap_or_else(|| "Notepad".to_owned());
-        let mut doc = NotepadDoc::from_loaded(id.clone(), title, loaded);
-        let missing = doc.document().missing;
-        let doc_title = doc.document().title.clone();
+        let mut doc = NotepadDoc::from_loaded(id.clone(), title.clone(), loaded);
+        let load_feedback = doc.availability_feedback(&title);
         doc.clamp_cursor();
         self.ensure_strip(pane);
-        if missing {
-            self.feedback = Some(format!("Note file missing or unreadable · {doc_title}"));
+        if let Some(message) = load_feedback {
+            self.feedback = Some(message);
         }
         self.win.layout.set_focus(pane);
         let tab_id = self.win.allocate_tab_id();

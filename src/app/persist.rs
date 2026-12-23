@@ -605,7 +605,17 @@ impl App {
 
     /// Restores a saved layout. `None` means the whole file was rejected and nothing changed.
     pub fn restore_layout(&mut self, saved: &str) -> Option<()> {
+        self.restore_layout_inner(saved, false, None)
+    }
+
+    pub(crate) fn restore_layout_inner(
+        &mut self,
+        saved: &str,
+        skip_flush: bool,
+        context: Option<LayoutRestoreContext>,
+    ) -> Option<()> {
         let normalized = saved.replace("\r\n", "\n");
+        let continuation_saved = normalized.clone();
         let saved = normalized.as_str();
         let mut sections = saved.split("\n[preset ");
         let saved = sections.next()?;
@@ -662,9 +672,26 @@ impl App {
                 }
             }
         }
-        if let Err(error) = self.flush_all_notes() {
-            self.feedback = Some(format!("Cannot replace layout · {error}"));
-            return None;
+        if !skip_flush {
+            match self.flush_all_notes_checked() {
+                Ok(()) => {}
+                Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
+                    let continuation = NoteConflictContinuation::ApplyLayout {
+                        saved: continuation_saved,
+                        presets: context.as_ref().and_then(|context| context.presets_after.clone()),
+                        open_terminals: context
+                            .as_ref()
+                            .is_some_and(|context| context.open_terminals),
+                    };
+                    self.open_note_conflict(tab, kind, disk, Some(continuation));
+                    return None;
+                }
+                Err((_, error)) => {
+                    self.feedback =
+                        Some(format!("Cannot replace layout · {}", error.message()));
+                    return None;
+                }
+            }
         }
         // Shared shells that already exist survive layout replacement. When a
         // saved shared group matches one of them exactly, reuse that live shell
@@ -831,6 +858,14 @@ impl App {
         // Restored Session tabs already carry fresh views; a mode is not part of a
         // layout file.
         self.sync_session_views();
+        if let Some(context) = context {
+            if let Some(presets) = context.presets_after {
+                self.layout_presets = presets;
+            }
+            if context.open_terminals {
+                self.open_restored_terminals();
+            }
+        }
         Some(())
     }
 
@@ -881,34 +916,49 @@ impl App {
             if let Some((_, saved)) = self.layout_presets.get(index - 4) {
                 let saved = saved.clone();
                 let presets = self.layout_presets.clone();
-                if self.restore_layout(&saved).is_some() {
-                    self.layout_presets = presets;
-                    // A preset remembers its terminals too; they come back as fresh shells.
-                    self.open_restored_terminals();
-                }
+                let context = LayoutRestoreContext {
+                    presets_after: Some(presets),
+                    open_terminals: true,
+                };
+                // A preset remembers its terminals too; they come back as fresh shells.
+                let _ = self.restore_layout_inner(&saved, false, Some(context));
             }
         } else {
-            if let Err(error) = self.flush_all_notes() {
-                self.feedback = Some(format!("Cannot replace layout · {error}"));
-                return;
-            }
-            self.replace_layout(crate::bsp::Layout::new(0));
-            self.install_initial_strip();
-            match index {
-                1 | 2 => {
-                    let dir = if index == 1 {
-                        crate::bsp::Dir::Horizontal
-                    } else {
-                        crate::bsp::Dir::Vertical
-                    };
-                    if let Some(id) = self.win.layout.split(0, dir, 0.5) {
-                        self.set_kind_in(id, pane::Kind::Detail);
-                    }
-                    self.win.layout.set_focus(0);
+            match self.flush_all_notes_checked() {
+                Ok(()) => self.apply_built_in_layout(index),
+                Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
+                    self.open_note_conflict(
+                        tab,
+                        kind,
+                        disk,
+                        Some(NoteConflictContinuation::BuiltInLayout(index)),
+                    );
                 }
-                3 => self.open_prompt_workspace(),
-                _ => {}
+                Err((_, error)) => {
+                    self.feedback =
+                        Some(format!("Cannot replace layout · {}", error.message()));
+                }
             }
+        }
+    }
+
+    pub(crate) fn apply_built_in_layout(&mut self, index: usize) {
+        self.replace_layout(crate::bsp::Layout::new(0));
+        self.install_initial_strip();
+        match index {
+            1 | 2 => {
+                let dir = if index == 1 {
+                    crate::bsp::Dir::Horizontal
+                } else {
+                    crate::bsp::Dir::Vertical
+                };
+                if let Some(id) = self.win.layout.split(0, dir, 0.5) {
+                    self.set_kind_in(id, pane::Kind::Detail);
+                }
+                self.win.layout.set_focus(0);
+            }
+            3 => self.open_prompt_workspace(),
+            _ => {}
         }
         self.sync_session_views();
     }

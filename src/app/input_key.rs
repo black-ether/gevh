@@ -301,6 +301,10 @@ impl App {
             }
         }
 
+        if self.note_conflict.is_some() {
+            self.handle_note_conflict_key(key);
+            return;
+        }
         if self.pending_terminal_replace.is_some() {
             self.handle_terminal_replace_key(key);
             return;

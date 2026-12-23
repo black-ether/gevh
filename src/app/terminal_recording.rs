@@ -126,6 +126,7 @@ impl App {
     pub(crate) fn cancel_quit_confirmation(&mut self) {
         self.confirm_quit = false;
         self.pending_discard = None;
+        self.note_conflict = None;
         self.quit_retention_triggered = false;
         self.quit_after_save_failure = false;
     }
@@ -135,13 +136,27 @@ impl App {
     /// discard them explicitly.
     pub(crate) fn accept_quit_confirmation(&mut self) {
         if !self.quit_after_save_failure {
-            if let Err(error) = self.flush_all_notes() {
-                self.quit_after_save_failure = true;
-                self.confirm_quit = true;
-                self.feedback = Some(format!(
-                    "Cannot save notes at quit · {error} · confirm quit again to discard"
-                ));
-                return;
+            match self.flush_all_notes_checked() {
+                Ok(()) => {}
+                Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
+                    self.confirm_quit = true;
+                    self.open_note_conflict(
+                        tab,
+                        kind,
+                        disk,
+                        Some(NoteConflictContinuation::Quit),
+                    );
+                    return;
+                }
+                Err((_, error)) => {
+                    self.quit_after_save_failure = true;
+                    self.confirm_quit = true;
+                    self.feedback = Some(format!(
+                        "Cannot save notes at quit · {} · confirm quit again to discard",
+                        error.message()
+                    ));
+                    return;
+                }
             }
         }
         self.quit_after_save_failure = false;

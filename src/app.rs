@@ -26,7 +26,11 @@ pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
 pub(crate) use notepad::{
     cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard,
 };
-pub(crate) use notes::{NoteId, NoteMenu, NoteRename, NoteTabConfig};
+pub(crate) use notes::{
+    LayoutRestoreContext, NoteAvailability, NoteConflictChoice, NoteConflictContinuation,
+    NoteConflictKind, NoteConflictPrompt, NoteConflictStage, NoteDiskContent, NoteId, NoteMenu,
+    NoteRename, NoteSaveError, NoteTabConfig,
+};
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
 #[allow(unused_imports)]
@@ -347,6 +351,8 @@ pub struct HitRects {
     pub loading: Option<Rect>,
     /// Buttons of the running-terminal replacement confirmation popup.
     pub(crate) terminal_replace_buttons: Vec<(TerminalReplaceChoice, Rect)>,
+    /// Buttons of the Notepad conflict/unavailable resolution popup.
+    pub(crate) note_conflict_buttons: Vec<(NoteConflictChoice, Rect)>,
 }
 
 #[derive(Clone, Default)]
@@ -609,6 +615,8 @@ pub struct App {
     pub detail_settings_menu: Option<DetailSettingsMenu>,
     /// Pending confirmation before replacing the last placement of a running terminal.
     pub(crate) pending_terminal_replace: Option<PendingTerminalReplace>,
+    /// Open Notepad conflict, unavailable-file or confirmation dialog.
+    pub(crate) note_conflict: Option<NoteConflictPrompt>,
     /// Persistent Notepad presentation settings shared across notes.
     pub(crate) notepad_settings: NotepadSettings,
     /// Open Notepad settings popup, when any.
@@ -1097,6 +1105,7 @@ impl App {
             confirm_quit: false,
             pending_discard: None,
             pending_terminal_replace: None,
+            note_conflict: None,
             bottom_values: [0; 3],
             bottom_menu: None,
             layout_menu: None,
@@ -2471,6 +2480,7 @@ impl App {
             || self.confirm_quit
             || self.pending_discard.is_some()
             || self.pending_terminal_replace.is_some()
+            || self.note_conflict.is_some()
         {
             return;
         }
@@ -2684,6 +2694,8 @@ mod notepad_paste_tests;
 mod notepad_usability_tests;
 #[cfg(test)]
 mod notepad_tests;
+#[cfg(test)]
+mod note_conflict_tests;
 #[cfg(test)]
 mod notes_tests;
 #[cfg(test)]

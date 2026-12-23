@@ -13,7 +13,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
     cursor_row, cursor_visual_col, App, DiscoverHits, Glyphs, Harness, HitRects, LoadingSession,
-    PromptInput, Scrollbar, SettingsPage, StorageButton,
+    NoteAvailability, NoteConflictChoice, NoteConflictKind, NoteConflictPrompt, NoteConflictStage,
+    NoteDiskContent, PromptInput, Scrollbar, SettingsPage, StorageButton,
 };
 use crate::appearance::{tint, BrickWeight, Palette, Tone};
 use crate::data::{Io, Status};
@@ -74,6 +75,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         if app.pending_terminal_replace.is_some() {
             draw_terminal_replace_confirmation(frame, app, &mut hits);
+        }
+        if app.note_conflict.is_some() {
+            draw_note_conflict_prompt(frame, app, &mut hits);
         }
         app.clear_text_selection();
         app.hits = hits;
@@ -731,6 +735,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.pending_terminal_replace.is_some() {
         draw_terminal_replace_confirmation(frame, app, &mut hits);
     }
+    if app.note_conflict.is_some() {
+        draw_note_conflict_prompt(frame, app, &mut hits);
+    }
     if let Some(selected) = app.layout_menu {
         let labels = app.layout_labels();
         let count = labels.len().min(usize::from(area.height.saturating_sub(3)));
@@ -782,6 +789,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             || app.confirm_quit
             || app.pending_discard.is_some()
             || app.pending_terminal_replace.is_some()
+            || app.note_conflict.is_some()
             || !hits.text_areas.contains(&selection.area);
         if blocked {
             clear_selection = true;
@@ -1076,6 +1084,211 @@ fn draw_terminal_replace_confirmation(frame: &mut Frame, app: &App, hits: &mut H
             area,
         );
     }
+}
+
+fn note_conflict_choice_label(
+    prompt: &NoteConflictPrompt,
+    choice: NoteConflictChoice,
+) -> &'static str {
+    match choice {
+        NoteConflictChoice::SaveAsNew => "Save as new note",
+        NoteConflictChoice::Overwrite => {
+            if matches!(prompt.expected_disk, NoteDiskContent::Missing) {
+                "Recreate original file"
+            } else {
+                "Overwrite external file"
+            }
+        }
+        NoteConflictChoice::Reload => {
+            if prompt.unavailable {
+                "Retry load"
+            } else if !prompt.reload_enabled() {
+                "Reload (unavailable)"
+            } else {
+                "Reload from disk"
+            }
+        }
+        NoteConflictChoice::Discard => "Discard and continue",
+        NoteConflictChoice::Cancel => "Cancel",
+    }
+}
+
+fn note_conflict_message(app: &App, prompt: &NoteConflictPrompt) -> String {
+    let title = app
+        .win
+        .notepads
+        .get(&prompt.tab)
+        .map(|doc| doc.document().title.clone())
+        .unwrap_or_else(|| "Notepad".into());
+    let mut lines = Vec::new();
+    if prompt.unavailable {
+        let availability = app
+            .win
+            .notepads
+            .get(&prompt.tab)
+            .map(|doc| doc.document().availability.clone());
+        match &availability {
+            Some(NoteAvailability::InvalidUtf8) => lines.push(format!(
+                "Note \"{title}\" is not valid UTF-8 and was not loaded."
+            )),
+            Some(NoteAvailability::Unreadable(error)) => {
+                lines.push(format!("Note \"{title}\" exists but could not be read."));
+                lines.push(error.clone());
+            }
+            Some(NoteAvailability::Missing) => {
+                lines.push(format!("Note \"{title}\" is missing."))
+            }
+            _ => lines.push(format!("Note \"{title}\" is unavailable.")),
+        }
+        if matches!(availability, Some(NoteAvailability::Missing)) {
+            lines.push("No empty replacement was created.".into());
+        } else {
+            lines.push("The original file is preserved.".into());
+        }
+    } else {
+        match prompt.stage {
+            NoteConflictStage::Choose => {
+                match &prompt.expected_disk {
+                    NoteDiskContent::Missing => lines.push(format!(
+                        "Note \"{title}\" was deleted outside gevh."
+                    )),
+                    NoteDiskContent::InvalidUtf8 { .. } => lines.push(format!(
+                        "Note \"{title}\" changed outside gevh to invalid UTF-8."
+                    )),
+                    _ => lines.push(format!("Note \"{title}\" changed outside gevh.")),
+                }
+                lines.push(
+                    "Both the external file and your editor content are preserved.".into(),
+                );
+                if !prompt.reload_enabled() {
+                    lines.push(
+                        "Reload is unavailable because no readable disk version exists.".into(),
+                    );
+                }
+            }
+            NoteConflictStage::ConfirmOverwrite => {
+                if matches!(prompt.expected_disk, NoteDiskContent::Missing) {
+                    lines.push(format!(
+                        "Recreate \"{title}\" with the current editor content?"
+                    ));
+                    lines.push("The original file is currently absent.".into());
+                } else {
+                    lines.push(format!(
+                        "Overwrite external changes to \"{title}\" with the current editor content?"
+                    ));
+                    lines.push("The external version will be replaced.".into());
+                }
+            }
+            NoteConflictStage::ConfirmReload => {
+                lines.push(format!(
+                    "Discard unsaved editor content and reload \"{title}\" from disk?"
+                ));
+                lines.push("The current editor content and history will be replaced.".into());
+            }
+        }
+    }
+    if let Some(notice) = &prompt.notice {
+        lines.push(String::new());
+        lines.push(notice.clone());
+    }
+    if let Some(error) = &prompt.error {
+        lines.push(String::new());
+        lines.push(error.clone());
+    }
+    lines.join("\n")
+}
+
+fn draw_note_conflict_prompt(frame: &mut Frame, app: &App, hits: &mut HitRects) {
+    let Some(prompt) = app.note_conflict.as_ref() else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen.width.min(72);
+    let choices = prompt.all_choices();
+    let desired_height = (choices.len() as u16 + 8).max(10);
+    let height = screen.height.min(desired_height);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let palette = app.theme.palette();
+    let style = Style::new().fg(Color::White).bg(palette.surface);
+    let muted = style.fg(palette.muted);
+    let title = if prompt.unavailable {
+        " Note unavailable "
+    } else {
+        match prompt.stage {
+            NoteConflictStage::Choose => " Resolve note conflict ",
+            NoteConflictStage::ConfirmOverwrite => " Confirm overwrite ",
+            NoteConflictStage::ConfirmReload => " Confirm reload ",
+        }
+    };
+    frame.render_widget(Clear, area);
+    if width < 24 || height < 6 {
+        frame.render_widget(
+            Paragraph::new(format!("{} · Esc cancel", title.trim()))
+                .style(style)
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+    frame.render_widget(Block::bordered().title(title).style(style), area);
+    let inner_x = area.x + 1;
+    let inner_y = area.y + 1;
+    let inner_width = width.saturating_sub(2);
+    let hint_height = 1;
+    let message_height = height
+        .saturating_sub(2 + choices.len() as u16 + hint_height)
+        .max(1);
+    let message = note_conflict_message(app, prompt);
+    frame.render_widget(
+        Paragraph::new(message)
+            .style(style)
+            .wrap(Wrap { trim: false }),
+        Rect::new(inner_x, inner_y, inner_width, message_height),
+    );
+    let mut y = inner_y + message_height;
+    for choice in choices {
+        let enabled = prompt.choice_enabled(choice);
+        let focused = prompt.focus == choice;
+        let label = note_conflict_choice_label(prompt, choice);
+        let button_style = if !enabled {
+            muted
+        } else if focused {
+            Style::new()
+                .fg(Color::Black)
+                .bg(palette.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
+        let rect = Rect::new(inner_x, y, inner_width, 1);
+        frame.render_widget(
+            Paragraph::new(format!(" {label}")).style(button_style),
+            rect,
+        );
+        if enabled {
+            hits.note_conflict_buttons.push((choice, rect));
+        }
+        y = y.saturating_add(1);
+    }
+    let hint = if prompt.stage == NoteConflictStage::Choose {
+        "Left/Right select · Enter confirm · Esc cancel"
+    } else {
+        "Left/Right select · Enter confirm · Y confirm · Esc cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(hint).style(muted),
+        Rect::new(
+            inner_x,
+            area.bottom().saturating_sub(2),
+            inner_width,
+            1,
+        ),
+    );
 }
 
 fn draw_confirmation(frame: &mut Frame, app: &App, message: &str, max_width: u16) {
@@ -3113,23 +3326,29 @@ fn draw_notepad(
             crate::app::pane::Kind::Notepad => {
                 let document = doc.document();
                 let status = if document.conflict {
-                    " · external change · unsaved"
+                    match document.conflict_kind {
+                        NoteConflictKind::Deleted => " · external deletion · unsaved",
+                        _ => " · external change · unsaved",
+                    }
                 } else if document.save_error.is_some() {
                     " · save failed · unsaved"
-                } else if document.missing {
-                    " · missing or unreadable"
-                } else if doc.is_dirty() {
-                    " · unsaved"
-                } else if document.saved_digest.is_some() {
-                    " · saved"
                 } else {
-                    ""
+                    match &document.availability {
+                        NoteAvailability::InvalidUtf8 => " · invalid UTF-8 · unavailable",
+                        NoteAvailability::Unreadable(_) => " · unreadable · unavailable",
+                        NoteAvailability::Missing if doc.is_dirty() => " · missing · unsaved",
+                        NoteAvailability::Missing => " · missing",
+                        _ if doc.is_dirty() => " · unsaved",
+                        _ if document.saved_digest.is_some() => " · saved",
+                        _ => "",
+                    }
                 };
                 (
                     format!(" {}{status}", document.title),
                     document.conflict
                         || document.save_error.is_some()
-                        || doc.is_dirty(),
+                        || doc.is_dirty()
+                        || doc.is_unavailable(),
                 )
             }
             _ => {
@@ -3292,6 +3511,25 @@ fn draw_notepad(
         body.height.saturating_sub(header_height),
     );
     if after_header.width == 0 || after_header.height == 0 {
+        return;
+    }
+    let unavailable_message = match &doc.document().availability {
+        NoteAvailability::InvalidUtf8 => Some(
+            "Note file is not valid UTF-8.\nThe original file was preserved.\nPress Ctrl+S to retry loading or save as a new note."
+                .to_owned(),
+        ),
+        NoteAvailability::Unreadable(error) => Some(format!(
+            "Note file is unreadable.\n{error}\nThe original file was preserved.\nPress Ctrl+S to retry loading or save as a new note."
+        )),
+        _ => None,
+    };
+    if let Some(message) = unavailable_message {
+        f.render_widget(
+            Paragraph::new(message)
+                .style(Style::new().fg(palette.muted).bg(bg))
+                .wrap(Wrap { trim: false }),
+            after_header,
+        );
         return;
     }
     let search_open = doc.search_open();

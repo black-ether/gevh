@@ -433,6 +433,25 @@ impl App {
         destination: ReplacementDestination,
         terminate_original: bool,
     ) -> Result<Option<TabId>, String> {
+        self.apply_tab_replacement_with(
+            pane,
+            target_id,
+            expected_kind,
+            destination,
+            terminate_original,
+            false,
+        )
+    }
+
+    pub(super) fn apply_tab_replacement_with(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        target_id: TabId,
+        expected_kind: TabKind,
+        destination: ReplacementDestination,
+        terminate_original: bool,
+        allow_unsaved_note: bool,
+    ) -> Result<Option<TabId>, String> {
         if !self.win.layout.contains(pane) {
             return Err("Pane is no longer available".into());
         }
@@ -452,11 +471,37 @@ impl App {
             }
         }
         self.validate_replacement_destination(pane, target, &destination)?;
+        let index = self
+            .win
+            .tab_strip(pane)
+            .and_then(|strip| strip.position(target.id()))
+            .ok_or_else(|| "Tab is no longer available".to_owned())?;
+        if !allow_unsaved_note
+            && target.kind() == TabKind::Notepad
+            && self.notepad_tab_dirty(target.id())
+        {
+            match self.flush_note_tab_checked(target.id()) {
+                Ok(_) => {}
+                Err(NoteSaveError::Conflict { kind, disk, .. }) => {
+                    self.close_tab_menu();
+                    self.open_note_conflict(
+                        target.id(),
+                        kind,
+                        disk,
+                        Some(NoteConflictContinuation::ReplaceTab {
+                            pane,
+                            target: target.id(),
+                            destination,
+                            terminate_original,
+                        }),
+                    );
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.message().to_owned()),
+            }
+        }
         match destination {
             ReplacementDestination::Kind(kind) => {
-                let Some(index) = self.prepare_tab_replacement(pane, target) else {
-                    return Err("the current note could not be saved".into());
-                };
                 let new_tab = match kind {
                     pane::Kind::Wall => {
                         let session = self.inspection_session_in(pane);
@@ -484,9 +529,6 @@ impl App {
                     .ok_or_else(|| "the tab could not be replaced".into())
             }
             ReplacementDestination::Shell { path, options } => {
-                let Some(index) = self.prepare_tab_replacement(pane, target) else {
-                    return Err("the current note could not be saved".into());
-                };
                 let tab = self
                     .spawn_shell_with_options(&path, &options)
                     .map_err(|error| error.to_string())?;
@@ -504,9 +546,6 @@ impl App {
                 }
             }
             ReplacementDestination::NewNote => {
-                let Some(index) = self.prepare_tab_replacement(pane, target) else {
-                    return Err("the current note could not be saved".into());
-                };
                 let tab_id = self.win.allocate_tab_id();
                 let tab = Tab::new(tab_id, TabKind::Notepad);
                 self.win.layout.set_focus(pane);
@@ -523,14 +562,10 @@ impl App {
                 Ok(Some(inserted))
             }
             ReplacementDestination::SavedNote(id) => {
-                let Some(index) = self.prepare_tab_replacement(pane, target) else {
-                    return Err("the current note could not be saved".into());
-                };
                 let loaded = super::notes::load_note(self.notes_directory.as_deref(), &id);
                 let title = loaded.title.clone().unwrap_or_else(|| "Notepad".to_owned());
-                let mut doc = NotepadDoc::from_loaded(id, title, loaded);
-                let missing = doc.document().missing;
-                let doc_title = doc.document().title.clone();
+                let mut doc = NotepadDoc::from_loaded(id, title.clone(), loaded);
+                let load_feedback = doc.availability_feedback(&title);
                 doc.clamp_cursor();
                 let tab_id = self.win.allocate_tab_id();
                 let tab = Tab::new(tab_id, TabKind::Notepad);
@@ -542,29 +577,12 @@ impl App {
                 };
                 self.win.notepads.insert(inserted, doc);
                 self.win.empty_notepads.remove(&pane);
-                if missing {
-                    self.feedback = Some(format!("Note file missing or unreadable · {doc_title}"));
+                if let Some(message) = load_feedback {
+                    self.feedback = Some(message);
                 }
                 Ok(Some(inserted))
             }
         }
-    }
-
-    /// Save dirty content that would otherwise be lost before replacing a tab.
-    /// Returns the target's strip index only when removal is safe.
-    pub(super) fn prepare_tab_replacement(
-        &mut self,
-        pane: crate::bsp::PaneId,
-        target: Tab,
-    ) -> Option<usize> {
-        let index = self.win.tab_strip(pane)?.position(target.id())?;
-        if target.kind() == TabKind::Notepad
-            && self.notepad_tab_dirty(target.id())
-            && !self.flush_note_tab(target.id())
-        {
-            return None;
-        }
-        Some(index)
     }
 
     /// Replace one tab in place with a fresh identity, preserving its pane,
@@ -573,8 +591,8 @@ impl App {
     /// placement; otherwise a running final placement stays detached while an
     /// exited or unavailable final placement releases its resource, and any
     /// remaining placement keeps the resource alive. Note content was flushed
-    /// by `prepare_tab_replacement`; Session cleanup follows the close rules
-    /// while retaining the workspace record.
+    /// before replacement; Session cleanup follows the close rules while
+    /// retaining the workspace record.
     pub(super) fn commit_tab_replacement(
         &mut self,
         pane: crate::bsp::PaneId,
@@ -1260,15 +1278,35 @@ impl App {
         let Some(active) = self.effective_tab(pane) else {
             return;
         };
-        if active.kind() == TabKind::Notepad
-            && self.notepad_tab_dirty(active.id())
-            && !self.flush_note_tab(active.id())
-        {
-            self.pending_discard = Some(PendingDiscard::CloseTab {
-                pane,
-                tab: active.id(),
-            });
+        self.close_tab_requested(pane, active.id());
+    }
+
+    pub(crate) fn close_tab_requested(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        tab: TabId,
+    ) {
+        let Some(active) = self.win.tab_strip(pane).and_then(|strip| strip.tab(tab)) else {
             return;
+        };
+        if active.kind() == TabKind::Notepad && self.notepad_tab_dirty(tab) {
+            match self.flush_note_tab_checked(tab) {
+                Ok(_) => {}
+                Err(NoteSaveError::Conflict { kind, disk, .. }) => {
+                    self.pending_discard = Some(PendingDiscard::CloseTab { pane, tab });
+                    self.open_note_conflict(
+                        tab,
+                        kind,
+                        disk,
+                        Some(NoteConflictContinuation::CloseTab { pane, tab }),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    self.pending_discard = Some(PendingDiscard::CloseTab { pane, tab });
+                    return;
+                }
+            }
         }
         self.close_tab_confirmed(pane, active);
     }

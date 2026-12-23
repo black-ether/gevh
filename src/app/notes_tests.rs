@@ -296,6 +296,13 @@ fn external_modification_conflict_preserves_both_copies_and_recovers() {
     assert!(app.win.notepads.get(&tab).unwrap().document().conflict);
     let rendered = draw_text(&mut app, 110, 24);
     assert!(rendered.contains("external change"), "{rendered}");
+    assert!(app.note_conflict.is_some(), "explicit save offers conflict recovery");
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.note_conflict.is_none());
+    assert_eq!(
+        app.focused_notepad_text().as_deref(),
+        Some("v1 + local edit")
+    );
 
     // Restoring the external file to the recorded baseline allows a retry.
     std::fs::write(&path, "v1").unwrap();
@@ -529,7 +536,21 @@ fn missing_and_unreadable_note_files_do_not_block_restore_or_create_files() {
         .filter(|doc| doc.note_id().is_some())
         .collect();
     assert_eq!(docs.len(), 2);
-    assert!(docs.iter().all(|doc| doc.document().missing));
+    let missing_doc = docs
+        .iter()
+        .find(|doc| doc.note_id() == Some(&missing_id))
+        .expect("missing note restored");
+    let invalid_doc = docs
+        .iter()
+        .find(|doc| doc.note_id() == Some(&unreadable_id))
+        .expect("invalid note restored");
+    assert!(missing_doc.document().missing);
+    assert_eq!(missing_doc.document().availability, NoteAvailability::Missing);
+    assert!(!invalid_doc.document().missing);
+    assert_eq!(
+        invalid_doc.document().availability,
+        NoteAvailability::InvalidUtf8
+    );
     assert!(docs.iter().all(|doc| doc.text().is_empty()));
     assert_eq!(reopened.kind_in(detail_pane), pane::Kind::Detail);
     reopened.flush_all_notes().unwrap();
