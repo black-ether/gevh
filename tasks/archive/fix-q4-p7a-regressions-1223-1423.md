@@ -3,7 +3,7 @@
 ## Report
 
 - Outcome: done
-- Implementation SHA: pending implementation commit (recorded in the archived closing record)
+- Implementation SHA: `6f3bfc1f591def627ed853facefcad282a1ce0e8`
 - What changed:
   - `src/app/managed.rs`: updated `growing_pty` to assert the waiting record's `Lifecycle::Waiting` / `Waiting for recording` data state and the intended absence of waiting-placeholder bottom-status text in the rendered frame; kept the timeline/playback and live-detail checks.
   - `tests/fixtures/context-window.jsonl`, `src/context/tests.rs`, `src/session/content_tests.rs`, `docs/playback/README.md`: pointed the context-window tool call at the existing tracked `Cargo.toml` instead of the deleted `PLAN.md`, preserving argument/result separation and file-link coverage.
@@ -25,6 +25,7 @@
 
 - Agent: Pi (coding agent)
 - Started: 2026-12-23 14:23 +0800
+- Completed: 2026-12-23 14:54 +0800
 
 ## Original prompt (verbatim)
 
