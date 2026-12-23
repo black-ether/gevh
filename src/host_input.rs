@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -73,20 +73,78 @@ impl HostInput {
         }
         crossterm::event::read()
     }
+
+    /// Take a host-input notice, such as a rejected oversized paste, for the
+    /// application to show as feedback. The legacy path has no notices.
+    pub fn take_notice(&mut self) -> Option<String> {
+        #[cfg(windows)]
+        if let Some(windows) = self.windows.as_mut() {
+            return windows.notices.pop_front();
+        }
+        None
+    }
 }
 
 #[derive(Default)]
 struct PasteState {
     data: Vec<u8>,
     scan: usize,
+    rejected: bool,
 }
 
+/// How long a lone ESC waits for the rest of a possible escape sequence or
+/// Alt-modified printable character before it is delivered as Escape. Local
+/// terminal and ConPTY sequences arrive together or within a few milliseconds;
+/// 40 ms keeps Escape/dialog close responsive while still accepting those
+/// sequences and ordinary Alt+key input. Tests drive this with simulated time.
+pub(crate) const ESCAPE_DISAMBIGUATION: Duration = Duration::from_millis(40);
+
+/// Maximum bytes buffered for an incomplete control sequence (CSI/SS3/Alt
+/// prefix). Valid keyboard, focus and mouse sequences are far shorter; longer
+/// input is malformed and discarded until its terminating final byte or ESC.
+pub(crate) const MAX_CONTROL_SEQUENCE_BYTES: usize = 256;
+
+/// Maximum bracketed-paste payload accepted from the host. This preserves very
+/// large legitimate multiline paste (including 10,000-line prompts) while
+/// bounding a paste whose closing delimiter never arrives.
+pub(crate) const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
+
+const PASTE_TERMINATOR: &[u8] = b"\x1b[201~";
+
 /// Incremental parser for the VT input stream received from a host terminal.
-#[derive(Default)]
+///
+/// A lone ESC is held only for [`ESCAPE_DISAMBIGUATION`] using the monotonic
+/// clock supplied by poll/read or simulated by tests. Complete sequences and
+/// Alt+printable bytes received inside that interval decode normally; after it
+/// the ESC is emitted as Escape. ESC followed by ESC emits the first Escape
+/// immediately so an Escape followed by an arrow sequence is not corrupted.
+/// The byte stream cannot distinguish standalone Escape followed quickly by a
+/// printable character from Alt+character, nor a double Escape from Alt+Escape:
+/// those share the same bytes and are documented ambiguities.
 pub(crate) struct InputParser {
     buffer: Vec<u8>,
     paste: Option<PasteState>,
     events: VecDeque<Event>,
+    notices: VecDeque<String>,
+    escape_started: Option<Instant>,
+    discarding_control: bool,
+    max_control_bytes: usize,
+    max_paste_bytes: usize,
+}
+
+impl Default for InputParser {
+    fn default() -> Self {
+        Self {
+            buffer: Vec::new(),
+            paste: None,
+            events: VecDeque::new(),
+            notices: VecDeque::new(),
+            escape_started: None,
+            discarding_control: false,
+            max_control_bytes: MAX_CONTROL_SEQUENCE_BYTES,
+            max_paste_bytes: MAX_PASTE_BYTES,
+        }
+    }
 }
 
 impl InputParser {
@@ -94,38 +152,107 @@ impl InputParser {
         Self::default()
     }
 
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Event> {
+    pub(crate) fn push_at(&mut self, bytes: &[u8], now: Instant) -> Vec<Event> {
+        // Resolve an ESC whose interval already expired before interpreting
+        // newly arrived bytes, so it cannot combine with a later unrelated key.
+        self.expire_escape(now);
         if self.paste.is_some() {
             self.feed_paste(bytes);
         } else {
             self.buffer.extend_from_slice(bytes);
         }
-        self.process();
+        self.process(now);
         self.events.drain(..).collect()
     }
 
+    /// Resolve time-based parser state. Produces an Escape event when a lone
+    /// pending ESC has reached its disambiguation deadline.
+    pub(crate) fn advance_at(&mut self, now: Instant) -> Vec<Event> {
+        self.expire_escape(now);
+        self.process(now);
+        self.events.drain(..).collect()
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.escape_started
+            .map(|start| start + ESCAPE_DISAMBIGUATION)
+    }
+
+    pub(crate) fn take_notice(&mut self) -> Option<String> {
+        self.notices.pop_front()
+    }
+
+    fn expire_escape(&mut self, now: Instant) {
+        if self.paste.is_some() || self.discarding_control {
+            return;
+        }
+        let Some(start) = self.escape_started else {
+            return;
+        };
+        if now.saturating_duration_since(start) < ESCAPE_DISAMBIGUATION {
+            return;
+        }
+        self.escape_started = None;
+        if self.buffer.first() != Some(&0x1b) {
+            return;
+        }
+        if self.buffer.len() >= 2 && matches!(self.buffer[1], b'[' | b'O') {
+            return;
+        }
+        self.buffer.remove(0);
+        self.events.push_back(key(KeyCode::Esc, KeyModifiers::NONE));
+    }
+
     fn feed_paste(&mut self, bytes: &[u8]) {
-        let Some(paste) = self.paste.as_mut() else {
+        let Some(mut paste) = self.paste.take() else {
             self.buffer.extend_from_slice(bytes);
             return;
         };
+        if paste.rejected {
+            paste.data.extend_from_slice(bytes);
+            if let Some(pos) = find_subslice(&paste.data, PASTE_TERMINATOR) {
+                let remainder = paste.data[pos + PASTE_TERMINATOR.len()..].to_vec();
+                self.buffer.extend_from_slice(&remainder);
+                return;
+            }
+            keep_terminator_tail(&mut paste.data);
+            self.paste = Some(paste);
+            return;
+        }
         paste.data.extend_from_slice(bytes);
         let start = paste.scan.min(paste.data.len());
-        let terminator = b"\x1b[201~";
-        if let Some(relative) = find_subslice(&paste.data[start..], terminator) {
+        if let Some(relative) = find_subslice(&paste.data[start..], PASTE_TERMINATOR) {
             let pos = start + relative;
             let data = std::mem::take(&mut paste.data);
-            let payload = String::from_utf8_lossy(&data[..pos]).into_owned();
-            let remainder = data[pos + terminator.len()..].to_vec();
-            self.paste = None;
-            self.events.push_back(Event::Paste(payload));
+            let remainder = data[pos + PASTE_TERMINATOR.len()..].to_vec();
+            let payload = &data[..pos];
+            if payload.len() > self.max_paste_bytes {
+                self.notices.push_back(format!(
+                    "Paste rejected · host paste exceeds {} byte limit",
+                    self.max_paste_bytes
+                ));
+            } else {
+                self.events
+                    .push_back(Event::Paste(String::from_utf8_lossy(payload).into_owned()));
+            }
             self.buffer.extend_from_slice(&remainder);
-        } else {
-            paste.scan = paste.data.len().saturating_sub(terminator.len() - 1);
+            return;
         }
+        if paste.data.len() > self.max_paste_bytes {
+            self.notices.push_back(format!(
+                "Paste rejected · host paste exceeds {} byte limit",
+                self.max_paste_bytes
+            ));
+            paste.rejected = true;
+            keep_terminator_tail(&mut paste.data);
+            paste.scan = 0;
+        } else {
+            paste.scan = paste.data.len().saturating_sub(PASTE_TERMINATOR.len() - 1);
+        }
+        self.paste = Some(paste);
     }
 
-    fn process(&mut self) {
+    fn process(&mut self, now: Instant) {
         loop {
             if self.paste.is_some() {
                 if self.buffer.is_empty() {
@@ -135,11 +262,60 @@ impl InputParser {
                 self.feed_paste(&bytes);
                 continue;
             }
+            if self.discarding_control {
+                if self.buffer.is_empty() {
+                    break;
+                }
+                let mut consume = 0usize;
+                let mut finished = false;
+                while consume < self.buffer.len() {
+                    let byte = self.buffer[consume];
+                    if byte == 0x1b {
+                        finished = true;
+                        break;
+                    }
+                    consume += 1;
+                    if byte == 0x18 || byte == 0x1a || (0x40..=0x7e).contains(&byte) {
+                        finished = true;
+                        break;
+                    }
+                }
+                if consume > 0 {
+                    self.buffer.drain(..consume);
+                }
+                if finished {
+                    self.discarding_control = false;
+                    continue;
+                }
+                break;
+            }
             if self.buffer.is_empty() {
+                self.escape_started = None;
                 break;
             }
             match parse_one(&self.buffer) {
-                Step::NeedMore => break,
+                Step::NeedMore => {
+                    if self.buffer.starts_with(b"\x1b")
+                        && self.buffer.len() >= self.max_control_bytes
+                    {
+                        self.buffer.clear();
+                        self.escape_started = None;
+                        self.discarding_control = true;
+                        continue;
+                    }
+                    if self.buffer[0] == 0x1b {
+                        let control_prefix =
+                            self.buffer.len() >= 2 && matches!(self.buffer[1], b'[' | b'O');
+                        if control_prefix {
+                            self.escape_started = None;
+                        } else {
+                            self.escape_started.get_or_insert(now);
+                        }
+                    } else {
+                        self.escape_started = None;
+                    }
+                    break;
+                }
                 Step::Drop(count) => {
                     self.buffer.drain(..count.max(1));
                 }
@@ -150,9 +326,18 @@ impl InputParser {
                 Step::EnterPaste(count) => {
                     self.buffer.drain(..count);
                     self.paste = Some(PasteState::default());
+                    self.escape_started = None;
                 }
             }
         }
+    }
+}
+
+fn keep_terminator_tail(data: &mut Vec<u8>) {
+    let keep = PASTE_TERMINATOR.len() - 1;
+    if data.len() > keep {
+        let tail = data.split_off(data.len() - keep);
+        *data = tail;
     }
 }
 
@@ -185,41 +370,23 @@ fn parse_one(buffer: &[u8]) -> Step {
         0x1b => parse_escape(buffer),
         _ => match parse_plain_key(buffer) {
             Plain::NeedMore => Step::NeedMore,
-            Plain::Invalid(count) => Step::Drop(count),
+            Plain::Invalid(count) => Step::Drop(count.max(1)),
             Plain::Key(count, event) => Step::Event(count, event),
         },
     }
 }
 
 fn parse_escape(buffer: &[u8]) -> Step {
-    if buffer.len() == 1 {
+    if buffer.len() < 2 {
         return Step::NeedMore;
     }
     match buffer[1] {
         b'[' => parse_csi(buffer),
-        b'O' => {
-            if buffer.len() < 3 {
-                return Step::NeedMore;
-            }
-            let code = match buffer[2] {
-                b'A' => Some(KeyCode::Up),
-                b'B' => Some(KeyCode::Down),
-                b'C' => Some(KeyCode::Right),
-                b'D' => Some(KeyCode::Left),
-                b'H' => Some(KeyCode::Home),
-                b'F' => Some(KeyCode::End),
-                b'P' => Some(KeyCode::F(1)),
-                b'Q' => Some(KeyCode::F(2)),
-                b'R' => Some(KeyCode::F(3)),
-                b'S' => Some(KeyCode::F(4)),
-                _ => None,
-            };
-            match code {
-                Some(code) => Step::Event(3, key(code, KeyModifiers::NONE)),
-                None => Step::Drop(3),
-            }
-        }
-        0x1b => Step::Event(2, key(KeyCode::Esc, KeyModifiers::NONE)),
+        b'O' => parse_ss3(buffer),
+        // A second ESC starts a new potential sequence. Emit the first as
+        // Escape without consuming the second, so ESC followed by an arrow
+        // sequence (ESC ESC [ A) preserves both Escape and the arrow.
+        0x1b => Step::Event(1, key(KeyCode::Esc, KeyModifiers::NONE)),
         _ => match parse_plain_key(&buffer[1..]) {
             Plain::NeedMore => Step::NeedMore,
             Plain::Invalid(count) => Step::Drop(1 + count),
@@ -233,12 +400,85 @@ fn parse_escape(buffer: &[u8]) -> Step {
     }
 }
 
+fn parse_ss3(buffer: &[u8]) -> Step {
+    if buffer.len() < 3 {
+        return Step::NeedMore;
+    }
+    let mut seen_intermediate = false;
+    let mut malformed = false;
+    let mut index = 2;
+    while index < buffer.len() {
+        let byte = buffer[index];
+        match byte {
+            0x1b => return Step::Drop(index),
+            0x18 | 0x1a => return Step::Drop(index + 1),
+            0x30..=0x3f if !seen_intermediate => index += 1,
+            0x30..=0x3f => {
+                malformed = true;
+                index += 1;
+            }
+            0x20..=0x2f => {
+                seen_intermediate = true;
+                index += 1;
+            }
+            0x40..=0x7e => {
+                let end = index + 1;
+                if malformed || seen_intermediate {
+                    return Step::Drop(end);
+                }
+                let body = &buffer[2..index];
+                let code = ss3_code(byte);
+                return match code {
+                    Some(code) => {
+                        let modifiers = if body.is_empty() {
+                            KeyModifiers::NONE
+                        } else {
+                            modifiers_from_params(body)
+                        };
+                        Step::Event(end, key(code, modifiers))
+                    }
+                    None => Step::Drop(end),
+                };
+            }
+            _ => return Step::Drop(index + 1),
+        }
+    }
+    Step::NeedMore
+}
+
+fn ss3_code(final_byte: u8) -> Option<KeyCode> {
+    match final_byte {
+        b'A' => Some(KeyCode::Up),
+        b'B' => Some(KeyCode::Down),
+        b'C' => Some(KeyCode::Right),
+        b'D' => Some(KeyCode::Left),
+        b'H' => Some(KeyCode::Home),
+        b'F' => Some(KeyCode::End),
+        b'P' => Some(KeyCode::F(1)),
+        b'Q' => Some(KeyCode::F(2)),
+        b'R' => Some(KeyCode::F(3)),
+        b'S' => Some(KeyCode::F(4)),
+        _ => None,
+    }
+}
+
 fn parse_csi(buffer: &[u8]) -> Step {
     if buffer.len() < 3 {
         return Step::NeedMore;
     }
     // X10 mouse is ESC [ M followed by three raw bytes; M is also a CSI final.
     if buffer[2] == b'M' {
+        let mut index = 3;
+        while index < buffer.len().min(6) {
+            let byte = buffer[index];
+            if byte == 0x1b {
+                return Step::Drop(index);
+            }
+            if byte == 0x18 || byte == 0x1a {
+                return Step::Drop(index + 1);
+            }
+            index += 1;
+        }
         if buffer.len() < 6 {
             return Step::NeedMore;
         }
@@ -247,19 +487,39 @@ fn parse_csi(buffer: &[u8]) -> Step {
             None => Step::Drop(6),
         };
     }
-    let Some(end) = buffer[2..]
-        .iter()
-        .position(|byte| (0x40..=0x7e).contains(byte))
-        .map(|index| index + 3)
-    else {
-        return Step::NeedMore;
-    };
-    let sequence = &buffer[..end];
-    if sequence == b"\x1b[200~" {
-        return Step::EnterPaste(end);
+    let mut seen_intermediate = false;
+    let mut malformed = false;
+    let mut index = 2;
+    while index < buffer.len() {
+        let byte = buffer[index];
+        match byte {
+            // ESC aborts the current sequence and starts a fresh one; drop only
+            // the malformed prefix so a following valid sequence is preserved.
+            0x1b => return Step::Drop(index),
+            0x18 | 0x1a => return Step::Drop(index + 1),
+            0x30..=0x3f if !seen_intermediate => index += 1,
+            0x30..=0x3f => {
+                malformed = true;
+                index += 1;
+            }
+            0x20..=0x2f => {
+                seen_intermediate = true;
+                index += 1;
+            }
+            0x40..=0x7e => {
+                let end = index + 1;
+                if malformed || seen_intermediate {
+                    return Step::Drop(end);
+                }
+                return parse_csi_complete(end, byte, &buffer[2..index]);
+            }
+            _ => return Step::Drop(index + 1),
+        }
     }
-    let final_byte = sequence[sequence.len() - 1];
-    let body = &sequence[2..sequence.len() - 1];
+    Step::NeedMore
+}
+
+fn parse_csi_complete(end: usize, final_byte: u8, body: &[u8]) -> Step {
     match final_byte {
         b'M' | b'm' if body.starts_with(b"<") => match parse_sgr_mouse(body, final_byte) {
             Some(mouse) => Step::Event(end, Event::Mouse(mouse)),
@@ -285,13 +545,25 @@ fn parse_csi(buffer: &[u8]) -> Step {
             let modifiers = modifiers_from_params(body);
             Step::Event(end, key(code, modifiers))
         }
-        b'Z' => Step::Event(end, key(KeyCode::BackTab, KeyModifiers::SHIFT)),
-        b'~' => match parse_special_key(body) {
-            Some((code, modifiers)) => Step::Event(end, key(code, modifiers)),
-            None => Step::Drop(end),
-        },
-        b'I' => Step::Event(end, Event::FocusGained),
-        b'O' => Step::Event(end, Event::FocusLost),
+        b'Z' => {
+            let modifiers = if body.is_empty() {
+                KeyModifiers::SHIFT
+            } else {
+                modifiers_from_params(body)
+            };
+            Step::Event(end, key(KeyCode::BackTab, modifiers))
+        }
+        b'~' => {
+            if body == b"200" {
+                return Step::EnterPaste(end);
+            }
+            match parse_special_key(body) {
+                Some((code, modifiers)) => Step::Event(end, key(code, modifiers)),
+                None => Step::Drop(end),
+            }
+        }
+        b'I' if body.is_empty() => Step::Event(end, Event::FocusGained),
+        b'O' if body.is_empty() => Step::Event(end, Event::FocusLost),
         _ => Step::Drop(end),
     }
 }
@@ -454,6 +726,13 @@ fn parse_plain_key(buffer: &[u8]) -> Plain {
             return Plain::Key(1, key(KeyCode::Char('j'), KeyModifiers::CONTROL));
         }
         b'\t' => return Plain::Key(1, key(KeyCode::Tab, KeyModifiers::NONE)),
+        // Windows Terminal sends 0x08 for both Ctrl+Backspace and Ctrl+H. The
+        // legacy console path distinguished them, but the VT byte stream does
+        // not; decode it as Ctrl+Backspace so the application and Notepad
+        // word-delete shortcut remains reachable rather than unreachable.
+        0x08 => {
+            return Plain::Key(1, key(KeyCode::Backspace, KeyModifiers::CONTROL));
+        }
         0x7f => return Plain::Key(1, key(KeyCode::Backspace, KeyModifiers::NONE)),
         0 => {
             return Plain::Key(1, key(KeyCode::Char(' '), KeyModifiers::CONTROL));
@@ -519,6 +798,19 @@ struct WindowsInput {
     last_size: (u16, u16),
     parser: InputParser,
     pending: VecDeque<Event>,
+    notices: VecDeque<String>,
+}
+
+#[cfg(windows)]
+fn wait_millis(duration: Duration) -> u32 {
+    if duration.is_zero() {
+        return 0;
+    }
+    let mut millis = duration.as_millis();
+    if duration.subsec_nanos() != 0 {
+        millis += 1;
+    }
+    millis.min(u128::from(u32::MAX)) as u32
 }
 
 #[cfg(windows)]
@@ -550,7 +842,20 @@ impl WindowsInput {
             last_size,
             parser: InputParser::new(),
             pending: VecDeque::new(),
+            notices: VecDeque::new(),
         }))
+    }
+
+    fn collect_notices(&mut self) {
+        while let Some(notice) = self.parser.take_notice() {
+            self.notices.push_back(notice);
+        }
+    }
+
+    fn advance_parser(&mut self) {
+        let events = self.parser.advance_at(Instant::now());
+        self.pending.extend(events);
+        self.collect_notices();
     }
 
     fn check_resize(&mut self) {
@@ -583,8 +888,11 @@ impl WindowsInput {
             return Err(error);
         }
         if read > 0 {
-            let events = self.parser.push(&buffer[..read as usize]);
+            let events = self
+                .parser
+                .push_at(&buffer[..read as usize], Instant::now());
             self.pending.extend(events);
+            self.collect_notices();
         }
         Ok(())
     }
@@ -593,18 +901,28 @@ impl WindowsInput {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         self.check_resize();
+        self.advance_parser();
         if !self.pending.is_empty() {
             return Ok(true);
         }
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         loop {
+            let now = Instant::now();
+            self.advance_parser();
+            self.check_resize();
+            if !self.pending.is_empty() {
+                return Ok(true);
+            }
             let remaining = timeout.saturating_sub(start.elapsed());
-            let millis = if remaining.is_zero() {
-                0
-            } else {
-                remaining.as_millis().min(u128::from(u32::MAX)) as u32
-            };
-            let result = unsafe { WaitForSingleObject(self.handle, millis) };
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let wait = self
+                .parser
+                .deadline()
+                .map(|deadline| deadline.saturating_duration_since(now))
+                .map_or(remaining, |deadline| deadline.min(remaining));
+            let result = unsafe { WaitForSingleObject(self.handle, wait_millis(wait)) };
             if result == WAIT_OBJECT_0 {
                 self.read_available()?;
                 self.check_resize();
@@ -612,29 +930,31 @@ impl WindowsInput {
                     return Ok(true);
                 }
             } else if result == WAIT_TIMEOUT {
-                self.check_resize();
-                return Ok(!self.pending.is_empty());
+                // Loop to resolve an ESC deadline or the overall timeout.
             } else {
                 return Err(io::Error::last_os_error());
-            }
-            if !remaining.is_zero() && start.elapsed() >= timeout {
-                self.check_resize();
-                return Ok(!self.pending.is_empty());
             }
         }
     }
 
     fn read(&mut self) -> io::Result<Event> {
-        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         loop {
             self.check_resize();
+            self.advance_parser();
             if let Some(event) = self.pending.pop_front() {
                 return Ok(event);
             }
-            let result = unsafe { WaitForSingleObject(self.handle, u32::MAX) };
+            let now = Instant::now();
+            let millis = self.parser.deadline().map_or(u32::MAX, |deadline| {
+                wait_millis(deadline.saturating_duration_since(now))
+            });
+            let result = unsafe { WaitForSingleObject(self.handle, millis) };
             if result == WAIT_OBJECT_0 {
                 self.read_available()?;
+            } else if result == WAIT_TIMEOUT {
+                // Loop to resolve an ESC deadline.
             } else {
                 return Err(io::Error::last_os_error());
             }
@@ -658,12 +978,27 @@ mod tests {
     use crossterm::event::KeyEventKind;
 
     fn parse_chunks(chunks: &[&[u8]]) -> Vec<Event> {
+        let base = Instant::now();
         let mut parser = InputParser::new();
         let mut events = Vec::new();
-        for chunk in chunks {
-            events.extend(parser.push(chunk));
+        for (index, chunk) in chunks.iter().enumerate() {
+            events.extend(parser.push_at(chunk, base + Duration::from_millis(index as u64)));
         }
         events
+    }
+
+    fn timed(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    fn key_pairs(events: &[Event]) -> Vec<(KeyCode, KeyModifiers)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Key(key) => Some((key.code, key.modifiers)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn paste_text(events: &[Event]) -> Option<&str> {
@@ -671,6 +1006,314 @@ mod tests {
             [Event::Paste(text)] => Some(text),
             _ => None,
         }
+    }
+
+    #[test]
+    fn lone_escape_resolves_after_bounded_interval() {
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        assert!(parser.push_at(b"\x1b", base).is_empty());
+        assert!(matches!(
+            parser.deadline(),
+            Some(deadline) if deadline == base + ESCAPE_DISAMBIGUATION
+        ));
+        assert!(parser
+            .advance_at(base + ESCAPE_DISAMBIGUATION - Duration::from_millis(1))
+            .is_empty());
+        let events = parser.advance_at(base + ESCAPE_DISAMBIGUATION);
+        assert_eq!(key_pairs(&events), vec![(KeyCode::Esc, KeyModifiers::NONE)]);
+        assert!(parser.deadline().is_none());
+    }
+
+    #[test]
+    fn escape_then_printable_before_timeout_is_alt_modified() {
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        assert!(parser.push_at(b"\x1b", base).is_empty());
+        let events = parser.push_at(b"x", timed(base, 10));
+        assert_eq!(
+            key_pairs(&events),
+            vec![(KeyCode::Char('x'), KeyModifiers::ALT)]
+        );
+    }
+
+    #[test]
+    fn escape_then_printable_after_timeout_is_two_unmodified_events() {
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        assert!(parser.push_at(b"\x1b", base).is_empty());
+        let events = parser.push_at(
+            b"x",
+            base + ESCAPE_DISAMBIGUATION + Duration::from_millis(1),
+        );
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Char('x'), KeyModifiers::NONE),
+            ]
+        );
+
+        let mut expired = InputParser::new();
+        assert!(expired.push_at(b"\x1b", base).is_empty());
+        assert_eq!(
+            key_pairs(&expired.advance_at(base + ESCAPE_DISAMBIGUATION)),
+            vec![(KeyCode::Esc, KeyModifiers::NONE)]
+        );
+        assert_eq!(
+            key_pairs(&expired.push_at(b"y", timed(base, 200))),
+            vec![(KeyCode::Char('y'), KeyModifiers::NONE)]
+        );
+
+        let mut multibyte = InputParser::new();
+        assert!(multibyte.push_at(b"\x1b", base).is_empty());
+        assert!(multibyte.push_at(&[0xc3], timed(base, 10)).is_empty());
+        let events = multibyte.advance_at(base + ESCAPE_DISAMBIGUATION);
+        assert_eq!(key_pairs(&events), vec![(KeyCode::Esc, KeyModifiers::NONE)]);
+        assert_eq!(
+            key_pairs(&multibyte.push_at(&[0xa9], timed(base, 100))),
+            vec![(KeyCode::Char('é'), KeyModifiers::NONE)]
+        );
+    }
+
+    #[test]
+    fn double_escape_is_not_collapsed() {
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        let first = parser.push_at(b"\x1b\x1b", base);
+        assert_eq!(key_pairs(&first), vec![(KeyCode::Esc, KeyModifiers::NONE)]);
+        let second = parser.advance_at(base + ESCAPE_DISAMBIGUATION);
+        assert_eq!(key_pairs(&second), vec![(KeyCode::Esc, KeyModifiers::NONE)]);
+    }
+
+    #[test]
+    fn escape_followed_by_complete_arrow_preserves_both_events() {
+        let events = parse_chunks(&[b"\x1b\x1b[A"]);
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Up, KeyModifiers::NONE),
+            ]
+        );
+
+        let base = Instant::now();
+        let mut split = InputParser::new();
+        assert!(split.push_at(b"\x1b", base).is_empty());
+        let events = split.push_at(b"\x1b[A", timed(base, 5));
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Up, KeyModifiers::NONE),
+            ]
+        );
+    }
+
+    #[test]
+    fn valid_sequences_fragmented_across_reads_are_preserved() {
+        let events = parse_chunks(&[b"\x1b", b"[", b"1;", b"5", b"C", b"\x1b", b"O", b"P"]);
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::Right, KeyModifiers::CONTROL),
+                (KeyCode::F(1), KeyModifiers::NONE),
+            ]
+        );
+
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        assert!(parser.push_at(b"\x1b", base).is_empty());
+        assert!(parser.push_at(b"[", timed(base, 10)).is_empty());
+        assert!(parser.advance_at(base + Duration::from_secs(2)).is_empty());
+        let events = parser.push_at(b"1;5D", base + Duration::from_secs(2));
+        assert_eq!(
+            key_pairs(&events),
+            vec![(KeyCode::Left, KeyModifiers::CONTROL)]
+        );
+    }
+
+    #[test]
+    fn malformed_csi_followed_by_valid_csi_recovers() {
+        assert_eq!(
+            key_pairs(&parse_chunks(&[b"\x1b[\x1b[A"])),
+            vec![(KeyCode::Up, KeyModifiers::NONE)]
+        );
+        assert_eq!(
+            key_pairs(&parse_chunks(&[b"\x1b[12;\x1b[1;5D"])),
+            vec![(KeyCode::Left, KeyModifiers::CONTROL)]
+        );
+        assert_eq!(
+            key_pairs(&parse_chunks(&[b"\x1b[", b"\x1b[A"])),
+            vec![(KeyCode::Up, KeyModifiers::NONE)]
+        );
+        assert_eq!(
+            key_pairs(&parse_chunks(&[b"\x1b[ 2A\x1b[B"])),
+            vec![(KeyCode::Down, KeyModifiers::NONE)]
+        );
+    }
+
+    #[test]
+    fn unsupported_complete_sequences_preserve_following_ordinary_input() {
+        let cases: [&[u8]; 4] = [b"\x1b[?25hok", b"\x1b[999~ab", b"\x1bOZcd", b"\x1b[200xhi"];
+        for stream in cases {
+            let events = parse_chunks(&[stream]);
+            let chars: Vec<_> = key_pairs(&events)
+                .into_iter()
+                .filter_map(|(code, modifiers)| match code {
+                    KeyCode::Char(ch) if modifiers.is_empty() => Some(ch),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                chars.len() == 2 && chars.iter().all(|ch| ch.is_ascii_lowercase()),
+                "{stream:?} produced {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_control_sequence_buffer_is_bounded_and_recovers() {
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        parser.max_control_bytes = 16;
+        let mut chunk = b"\x1b[".to_vec();
+        chunk.extend(std::iter::repeat_n(b'1', 64));
+        assert!(parser.push_at(&chunk, base).is_empty());
+        assert!(parser.buffer.len() <= parser.max_control_bytes);
+        assert!(parser.discarding_control);
+        let events = parser.push_at(b"\x1b[A", timed(base, 5));
+        assert_eq!(key_pairs(&events), vec![(KeyCode::Up, KeyModifiers::NONE)]);
+        assert!(!parser.discarding_control);
+    }
+
+    #[test]
+    fn unterminated_bracketed_paste_is_bounded_and_rejected() {
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        parser.max_paste_bytes = 1024;
+        let mut payload = b"\x1b[200~".to_vec();
+        payload.extend(std::iter::repeat_n(b'a', 600));
+        assert!(parser.push_at(&payload, base).is_empty());
+        assert!(parser.take_notice().is_none());
+        let mut more = vec![b'b'; 600];
+        more.extend_from_slice(b"\x1b[201~ok");
+        let events = parser.push_at(&more, timed(base, 10));
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::Char('o'), KeyModifiers::NONE),
+                (KeyCode::Char('k'), KeyModifiers::NONE),
+            ]
+        );
+        let notice = parser.take_notice().expect("rejection notice");
+        assert!(notice.contains("Paste rejected"), "{notice}");
+        assert!(!events.iter().any(|event| matches!(event, Event::Paste(_))));
+    }
+
+    #[test]
+    fn oversized_paste_rejection_recovers_for_following_input_and_paste() {
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        parser.max_paste_bytes = 64;
+        let mut stream = b"\x1b[200~".to_vec();
+        stream.extend(std::iter::repeat_n(b'x', 100));
+        stream.extend_from_slice(b"\x1b[201~ok\x1b[200~good\x1b[201~");
+        let mut events = Vec::new();
+        let mut notices = Vec::new();
+        for (index, chunk) in stream.chunks(7).enumerate() {
+            let new = parser.push_at(chunk, timed(base, index as u64 * 5));
+            events.extend(new);
+            while let Some(notice) = parser.take_notice() {
+                notices.push(notice);
+            }
+        }
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::Char('o'), KeyModifiers::NONE),
+                (KeyCode::Char('k'), KeyModifiers::NONE),
+            ]
+        );
+        assert!(events.contains(&Event::Paste("good".into())));
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            Event::Paste(text) if text.contains('x')
+        )));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("Paste rejected"));
+    }
+
+    #[test]
+    fn large_valid_multiline_paste_preserves_content_without_timeout() {
+        let mut payload = String::new();
+        for line in 0..10_000 {
+            if line % 97 == 0 {
+                payload.push('\n');
+            }
+            payload.push_str(&format!("  line {line:05}\tcafé αβ😀\n"));
+        }
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        let mut stream = b"\x1b[200~".to_vec();
+        stream.extend_from_slice(payload.as_bytes());
+        stream.extend_from_slice(b"\x1b[201~");
+        let mut events = Vec::new();
+        for (index, chunk) in stream.chunks(4096).enumerate() {
+            events.extend(parser.push_at(chunk, timed(base, index as u64 * 100)));
+        }
+        assert_eq!(events.len(), 1, "{:?}", events.len());
+        match &events[0] {
+            Event::Paste(text) => {
+                assert_eq!(text, &payload);
+                assert!(text.lines().count() >= 10_000);
+            }
+            other => panic!("expected one paste: {other:?}"),
+        }
+        assert!(!events.iter().any(|event| matches!(event, Event::Key(_))));
+    }
+
+    #[test]
+    fn utf8_split_across_read_boundaries_is_preserved() {
+        let text = "café αβ😀";
+        let bytes = text.as_bytes();
+        let chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+        let events = parse_chunks(&chunks);
+        let chars: Vec<_> = key_pairs(&events)
+            .into_iter()
+            .map(|(code, modifiers)| match code {
+                KeyCode::Char(ch) => {
+                    if ch.is_uppercase() {
+                        assert_eq!(modifiers, KeyModifiers::SHIFT);
+                    }
+                    ch
+                }
+                other => panic!("expected char, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(chars.into_iter().collect::<String>(), text);
+
+        let base = Instant::now();
+        let mut parser = InputParser::new();
+        assert!(parser.push_at(b"\x1b", base).is_empty());
+        assert!(parser.push_at(&[0xc3], timed(base, 5)).is_empty());
+        let events = parser.push_at(&[0xa9], timed(base, 10));
+        assert_eq!(
+            key_pairs(&events),
+            vec![(KeyCode::Char('é'), KeyModifiers::ALT)]
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_delimiters_split_across_reads_are_preserved() {
+        let events = parse_chunks(&[b"\x1b[2", b"00~abc\x1b[20", b"1~z"]);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(paste_text(&events[..1]), Some("abc"));
+        assert_eq!(
+            key_pairs(&events[1..]),
+            vec![(KeyCode::Char('z'), KeyModifiers::NONE)]
+        );
     }
 
     #[test]
@@ -744,6 +1387,63 @@ mod tests {
                 assert_eq!((mouse.column, mouse.row), (9, 4));
             }
             other => panic!("expected mouse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn focus_and_alternative_mouse_forms_survive_vt_input() {
+        let events = parse_chunks(&[b"\x1b[I\x1b[O\x1b[M\x20\x21\x22\x1b[32;2;3M"]);
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(matches!(events[0], Event::FocusGained));
+        assert!(matches!(events[1], Event::FocusLost));
+        match &events[2] {
+            Event::Mouse(mouse) => {
+                assert_eq!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+                assert_eq!((mouse.column, mouse.row), (0, 1));
+            }
+            other => panic!("expected X10 mouse: {other:?}"),
+        }
+        match &events[3] {
+            Event::Mouse(mouse) => {
+                assert_eq!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+                assert_eq!((mouse.column, mouse.row), (1, 2));
+            }
+            other => panic!("expected RXVT mouse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn supported_modifier_key_sequences_decode() {
+        let cases: [(&[u8], KeyCode, KeyModifiers); 17] = [
+            (b"\x1b[1;3D", KeyCode::Left, KeyModifiers::ALT),
+            (b"\x1b[1;5C", KeyCode::Right, KeyModifiers::CONTROL),
+            (
+                b"\x1b[1;6D",
+                KeyCode::Left,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            (b"\x1b[1;2A", KeyCode::Up, KeyModifiers::SHIFT),
+            (b"\x1b[1;2B", KeyCode::Down, KeyModifiers::SHIFT),
+            (b"\x1b[1;5H", KeyCode::Home, KeyModifiers::CONTROL),
+            (b"\x1b[1;5F", KeyCode::End, KeyModifiers::CONTROL),
+            (b"\x1b[1;2H", KeyCode::Home, KeyModifiers::SHIFT),
+            (b"\x1b[1;2F", KeyCode::End, KeyModifiers::SHIFT),
+            (b"\x1b[5;2~", KeyCode::PageUp, KeyModifiers::SHIFT),
+            (b"\x1b[Z", KeyCode::BackTab, KeyModifiers::SHIFT),
+            (b"\x1bx", KeyCode::Char('x'), KeyModifiers::ALT),
+            (b"\x1b\x7f", KeyCode::Backspace, KeyModifiers::ALT),
+            (b"\x08", KeyCode::Backspace, KeyModifiers::CONTROL),
+            (b"\x0a", KeyCode::Char('j'), KeyModifiers::CONTROL),
+            (b"\x0d", KeyCode::Enter, KeyModifiers::NONE),
+            (b"\x1b[1;2P", KeyCode::F(1), KeyModifiers::SHIFT),
+        ];
+        for (bytes, code, modifiers) in cases {
+            let events = parse_chunks(&[bytes]);
+            assert_eq!(
+                key_pairs(&events),
+                vec![(code, modifiers)],
+                "{bytes:?} produced {events:?}"
+            );
         }
     }
 }

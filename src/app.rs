@@ -2435,6 +2435,12 @@ impl App {
             .move_sel_linear(dir, viewport_h, slots, imported);
     }
 
+    /// Show a host-input notice, such as a rejected oversized Windows paste,
+    /// using the normal bottom feedback line.
+    pub fn show_feedback(&mut self, message: impl Into<String>) {
+        self.feedback = Some(message.into());
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
         self.clear_text_selection();
         if self.notepad_search_focused() && self.handle_notepad_search_paste(text) {

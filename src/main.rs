@@ -906,6 +906,10 @@ where
             poll_for.min(poll_real)
         };
         let input_ready = pending.is_some() || input.poll(poll_for)?;
+        if let Some(notice) = input.take_notice() {
+            app.show_feedback(notice);
+            dirty = true;
+        }
         // Imported clicks must refer to the frame the user saw, even if a
         // new record would move a tile or change the Live file link.
         let defer_tick = input_ready && app.snapshot().is_some();
@@ -917,6 +921,10 @@ where
                 Some(ev) => ev,
                 None => input.read()?,
             };
+            if let Some(notice) = input.take_notice() {
+                app.show_feedback(notice);
+                dirty = true;
+            }
             // A quit key terminates shells as part of shutdown. Keep the layout
             // from before that cleanup so the final save cannot erase the tabs.
             let layout_before_event = layout_preferences.map(|_| app.layout_preferences());
