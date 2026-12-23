@@ -605,13 +605,13 @@ impl App {
 
     /// Restores a saved layout. `None` means the whole file was rejected and nothing changed.
     pub fn restore_layout(&mut self, saved: &str) -> Option<()> {
-        self.restore_layout_inner(saved, false, None)
+        self.restore_layout_inner(saved, &NoteDiscardSet::new(), None)
     }
 
     pub(crate) fn restore_layout_inner(
         &mut self,
         saved: &str,
-        skip_flush: bool,
+        discarded: &NoteDiscardSet,
         context: Option<LayoutRestoreContext>,
     ) -> Option<()> {
         let normalized = saved.replace("\r\n", "\n");
@@ -672,25 +672,28 @@ impl App {
                 }
             }
         }
-        if !skip_flush {
-            match self.flush_all_notes_checked() {
-                Ok(()) => {}
-                Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
-                    let continuation = NoteConflictContinuation::ApplyLayout {
+        match self.flush_all_notes_checked_with(discarded) {
+            Ok(()) => {}
+            Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
+                let continuation = NoteConflictContinuation::new(
+                    NoteConflictAction::ApplyLayout {
                         saved: continuation_saved,
-                        presets: context.as_ref().and_then(|context| context.presets_after.clone()),
+                        presets: context
+                            .as_ref()
+                            .and_then(|context| context.presets_after.clone()),
                         open_terminals: context
                             .as_ref()
                             .is_some_and(|context| context.open_terminals),
-                    };
-                    self.open_note_conflict(tab, kind, disk, Some(continuation));
-                    return None;
-                }
-                Err((_, error)) => {
-                    self.feedback =
-                        Some(format!("Cannot replace layout · {}", error.message()));
-                    return None;
-                }
+                    },
+                    discarded,
+                );
+                self.open_note_conflict(tab, kind, disk, Some(continuation));
+                return None;
+            }
+            Err((_, error)) => {
+                self.feedback =
+                    Some(format!("Cannot replace layout · {}", error.message()));
+                return None;
             }
         }
         // Shared shells that already exist survive layout replacement. When a
@@ -907,6 +910,10 @@ impl App {
     }
 
     pub(super) fn choose_layout(&mut self, index: usize) {
+        self.choose_layout_with(index, &NoteDiscardSet::new());
+    }
+
+    pub(super) fn choose_layout_with(&mut self, index: usize, discarded: &NoteDiscardSet) {
         self.layout_menu = None;
         if index == 4 + self.layout_presets.len() {
             self.layout_name = Some(CustomShell::default());
@@ -921,17 +928,20 @@ impl App {
                     open_terminals: true,
                 };
                 // A preset remembers its terminals too; they come back as fresh shells.
-                let _ = self.restore_layout_inner(&saved, false, Some(context));
+                let _ = self.restore_layout_inner(&saved, discarded, Some(context));
             }
         } else {
-            match self.flush_all_notes_checked() {
+            match self.flush_all_notes_checked_with(discarded) {
                 Ok(()) => self.apply_built_in_layout(index),
                 Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
                     self.open_note_conflict(
                         tab,
                         kind,
                         disk,
-                        Some(NoteConflictContinuation::BuiltInLayout(index)),
+                        Some(NoteConflictContinuation::new(
+                            NoteConflictAction::BuiltInLayout(index),
+                            discarded,
+                        )),
                     );
                 }
                 Err((_, error)) => {

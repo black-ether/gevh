@@ -439,7 +439,7 @@ impl App {
             expected_kind,
             destination,
             terminate_original,
-            false,
+            &NoteDiscardSet::new(),
         )
     }
 
@@ -450,7 +450,7 @@ impl App {
         expected_kind: TabKind,
         destination: ReplacementDestination,
         terminate_original: bool,
-        allow_unsaved_note: bool,
+        discarded: &NoteDiscardSet,
     ) -> Result<Option<TabId>, String> {
         if !self.win.layout.contains(pane) {
             return Err("Pane is no longer available".into());
@@ -476,11 +476,8 @@ impl App {
             .tab_strip(pane)
             .and_then(|strip| strip.position(target.id()))
             .ok_or_else(|| "Tab is no longer available".to_owned())?;
-        if !allow_unsaved_note
-            && target.kind() == TabKind::Notepad
-            && self.notepad_tab_dirty(target.id())
-        {
-            match self.flush_note_tab_checked(target.id()) {
+        if target.kind() == TabKind::Notepad && self.notepad_tab_dirty(target.id()) {
+            match self.flush_note_tab_checked_exempt(target.id(), discarded) {
                 Ok(_) => {}
                 Err(NoteSaveError::Conflict { kind, disk, .. }) => {
                     self.close_tab_menu();
@@ -488,12 +485,15 @@ impl App {
                         target.id(),
                         kind,
                         disk,
-                        Some(NoteConflictContinuation::ReplaceTab {
-                            pane,
-                            target: target.id(),
-                            destination,
-                            terminate_original,
-                        }),
+                        Some(NoteConflictContinuation::new(
+                            NoteConflictAction::ReplaceTab {
+                                pane,
+                                target: target.id(),
+                                destination,
+                                terminate_original,
+                            },
+                            discarded,
+                        )),
                     );
                     return Ok(None);
                 }
@@ -1281,16 +1281,21 @@ impl App {
         self.close_tab_requested(pane, active.id());
     }
 
-    pub(crate) fn close_tab_requested(
+    pub(crate) fn close_tab_requested(&mut self, pane: crate::bsp::PaneId, tab: TabId) {
+        self.close_tab_requested_with(pane, tab, &NoteDiscardSet::new());
+    }
+
+    pub(crate) fn close_tab_requested_with(
         &mut self,
         pane: crate::bsp::PaneId,
         tab: TabId,
+        discarded: &NoteDiscardSet,
     ) {
         let Some(active) = self.win.tab_strip(pane).and_then(|strip| strip.tab(tab)) else {
             return;
         };
         if active.kind() == TabKind::Notepad && self.notepad_tab_dirty(tab) {
-            match self.flush_note_tab_checked(tab) {
+            match self.flush_note_tab_checked_exempt(tab, discarded) {
                 Ok(_) => {}
                 Err(NoteSaveError::Conflict { kind, disk, .. }) => {
                     self.pending_discard = Some(PendingDiscard::CloseTab { pane, tab });
@@ -1298,7 +1303,10 @@ impl App {
                         tab,
                         kind,
                         disk,
-                        Some(NoteConflictContinuation::CloseTab { pane, tab }),
+                        Some(NoteConflictContinuation::new(
+                            NoteConflictAction::CloseTab { pane, tab },
+                            discarded,
+                        )),
                     );
                     return;
                 }

@@ -7,6 +7,7 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,7 +157,7 @@ pub(crate) enum NoteConflictStage {
 
 /// Destructive workspace action retained while a conflict is resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum NoteConflictContinuation {
+pub(crate) enum NoteConflictAction {
     CloseTab {
         pane: crate::bsp::PaneId,
         tab: TabId,
@@ -177,6 +178,31 @@ pub(crate) enum NoteConflictContinuation {
     },
     BuiltInLayout(usize),
     Quit,
+}
+
+/// Stable note identities explicitly authorized for discard during one
+/// pending destructive operation.
+pub(crate) type NoteDiscardSet = BTreeSet<NoteId>;
+
+/// Destructive workspace action plus the discard authorizations accumulated
+/// for that same pending operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NoteConflictContinuation {
+    action: NoteConflictAction,
+    discarded: NoteDiscardSet,
+}
+
+impl NoteConflictContinuation {
+    pub(crate) fn new(action: NoteConflictAction, discarded: &NoteDiscardSet) -> Self {
+        Self {
+            action,
+            discarded: discarded.clone(),
+        }
+    }
+
+    fn authorize_discard(&mut self, id: NoteId) {
+        self.discarded.insert(id);
+    }
 }
 
 /// Context retained while restoring a preset layout across conflict resolution.
@@ -696,6 +722,28 @@ impl App {
         self.save_note_tab(tab, false)
     }
 
+    fn note_discard_authorized(&self, tab: TabId, discarded: &NoteDiscardSet) -> bool {
+        self.win
+            .notepads
+            .get(&tab)
+            .and_then(|doc| doc.note_id())
+            .is_some_and(|id| discarded.contains(id))
+    }
+
+    pub(crate) fn flush_note_tab_checked_exempt(
+        &mut self,
+        tab: TabId,
+        discarded: &NoteDiscardSet,
+    ) -> Result<bool, NoteSaveError> {
+        if self.note_discard_authorized(tab, discarded) {
+            // Authorization only exempts this document from saving for the
+            // pending operation; its dirty state and editor content remain
+            // untouched until the operation itself completes.
+            return Ok(false);
+        }
+        self.flush_note_tab_checked(tab)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn flush_note_tab(&mut self, tab: TabId) -> bool {
         self.flush_note_tab_checked(tab).is_ok()
@@ -704,6 +752,14 @@ impl App {
     pub(crate) fn flush_pane_notes_checked(
         &mut self,
         pane: crate::bsp::PaneId,
+    ) -> Result<(), (TabId, NoteSaveError)> {
+        self.flush_pane_notes_checked_with(pane, &NoteDiscardSet::new())
+    }
+
+    pub(crate) fn flush_pane_notes_checked_with(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        discarded: &NoteDiscardSet,
     ) -> Result<(), (TabId, NoteSaveError)> {
         let tabs: Vec<TabId> = self
             .win
@@ -715,7 +771,7 @@ impl App {
             .collect();
         let mut failure = None;
         for tab in tabs {
-            if let Err(error) = self.flush_note_tab_checked(tab) {
+            if let Err(error) = self.flush_note_tab_checked_exempt(tab, discarded) {
                 failure.get_or_insert((tab, error));
             }
         }
@@ -728,11 +784,18 @@ impl App {
     }
 
     pub(crate) fn flush_all_notes_checked(&mut self) -> Result<(), (TabId, NoteSaveError)> {
+        self.flush_all_notes_checked_with(&NoteDiscardSet::new())
+    }
+
+    pub(crate) fn flush_all_notes_checked_with(
+        &mut self,
+        discarded: &NoteDiscardSet,
+    ) -> Result<(), (TabId, NoteSaveError)> {
         let mut tabs: Vec<TabId> = self.win.notepads.keys().copied().collect();
         tabs.sort();
         let mut failure = None;
         for tab in tabs {
-            if let Err(error) = self.save_note_tab(tab, false) {
+            if let Err(error) = self.flush_note_tab_checked_exempt(tab, discarded) {
                 failure.get_or_insert((tab, error));
             }
         }
@@ -1049,12 +1112,12 @@ impl App {
         let Some(prompt) = self.note_conflict.take() else {
             return;
         };
-        match prompt.continuation {
-            Some(NoteConflictContinuation::CloseTab { .. })
-            | Some(NoteConflictContinuation::ClosePane { .. }) => {
+        match prompt.continuation.map(|continuation| continuation.action) {
+            Some(NoteConflictAction::CloseTab { .. })
+            | Some(NoteConflictAction::ClosePane { .. }) => {
                 self.pending_discard = None;
             }
-            Some(NoteConflictContinuation::Quit) => {
+            Some(NoteConflictAction::Quit) => {
                 self.confirm_quit = false;
                 self.quit_after_save_failure = false;
                 self.pending_discard = None;
@@ -1346,95 +1409,40 @@ impl App {
         let Some(prompt) = self.note_conflict.take() else {
             return;
         };
-        let Some(continuation) = prompt.continuation else {
+        let Some(id) = self
+            .win
+            .notepads
+            .get(&prompt.tab)
+            .and_then(|doc| doc.note_id().cloned())
+        else {
+            self.note_conflict = Some(prompt);
+            self.cancel_note_conflict();
             return;
         };
-        match continuation {
-            NoteConflictContinuation::CloseTab { pane, tab } => {
-                self.pending_discard = None;
-                if let Some(target) = self
-                    .win
-                    .tab_strip(pane)
-                    .and_then(|strip| strip.tab(tab))
-                {
-                    self.close_tab_confirmed(pane, target);
-                }
-            }
-            NoteConflictContinuation::ClosePane { pane } => {
-                self.pending_discard = None;
-                self.close_pane_confirmed(pane);
-            }
-            NoteConflictContinuation::ReplaceTab {
-                pane,
-                target,
-                destination,
-                terminate_original,
-            } => {
-                let Some(kind) = self
-                    .win
-                    .tab_strip(pane)
-                    .and_then(|strip| strip.tab(target))
-                    .map(|tab| tab.kind())
-                else {
-                    return;
-                };
-                if let Err(error) = self.apply_tab_replacement_with(
-                    pane,
-                    target,
-                    kind,
-                    destination,
-                    terminate_original,
-                    true,
-                ) {
-                    if self.feedback.is_none() {
-                        self.feedback = Some(format!("Cannot replace tab · {error}"));
-                    }
-                }
-            }
-            NoteConflictContinuation::ApplyLayout {
-                saved,
-                presets,
-                open_terminals,
-            } => {
-                let context = LayoutRestoreContext {
-                    presets_after: presets,
-                    open_terminals,
-                };
-                if self
-                    .restore_layout_inner(&saved, true, Some(context))
-                    .is_none()
-                    && self.feedback.is_none()
-                {
-                    self.feedback = Some("Cannot replace layout".into());
-                }
-            }
-            NoteConflictContinuation::BuiltInLayout(index) => {
-                self.apply_built_in_layout(index);
-            }
-            NoteConflictContinuation::Quit => {
-                self.quit_after_save_failure = true;
-                self.accept_quit_confirmation();
-            }
-        }
+        let Some(mut continuation) = prompt.continuation else {
+            return;
+        };
+        continuation.authorize_discard(id);
+        self.resume_note_conflict_continuation(Some(continuation));
     }
 
     fn resume_note_conflict_continuation(
         &mut self,
         continuation: Option<NoteConflictContinuation>,
     ) {
-        let Some(continuation) = continuation else {
+        let Some(NoteConflictContinuation { action, discarded }) = continuation else {
             return;
         };
-        match continuation {
-            NoteConflictContinuation::CloseTab { pane, tab } => {
+        match action {
+            NoteConflictAction::CloseTab { pane, tab } => {
                 self.pending_discard = None;
-                self.close_tab_requested(pane, tab);
+                self.close_tab_requested_with(pane, tab, &discarded);
             }
-            NoteConflictContinuation::ClosePane { pane } => {
+            NoteConflictAction::ClosePane { pane } => {
                 self.pending_discard = None;
-                self.close_pane_requested(pane);
+                self.close_pane_requested_with(pane, &discarded);
             }
-            NoteConflictContinuation::ReplaceTab {
+            NoteConflictAction::ReplaceTab {
                 pane,
                 target,
                 destination,
@@ -1454,14 +1462,14 @@ impl App {
                     kind,
                     destination,
                     terminate_original,
-                    false,
+                    &discarded,
                 ) {
                     if self.feedback.is_none() {
                         self.feedback = Some(format!("Cannot replace tab · {error}"));
                     }
                 }
             }
-            NoteConflictContinuation::ApplyLayout {
+            NoteConflictAction::ApplyLayout {
                 saved,
                 presets,
                 open_terminals,
@@ -1470,10 +1478,12 @@ impl App {
                     presets_after: presets,
                     open_terminals,
                 };
-                let _ = self.restore_layout_inner(&saved, false, Some(context));
+                let _ = self.restore_layout_inner(&saved, &discarded, Some(context));
             }
-            NoteConflictContinuation::BuiltInLayout(index) => self.choose_layout(index),
-            NoteConflictContinuation::Quit => self.accept_quit_confirmation(),
+            NoteConflictAction::BuiltInLayout(index) => {
+                self.choose_layout_with(index, &discarded)
+            }
+            NoteConflictAction::Quit => self.accept_quit_confirmation_with(&discarded),
         }
     }
 

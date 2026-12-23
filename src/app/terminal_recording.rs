@@ -135,8 +135,12 @@ impl App {
     /// fails the documents stay in memory and the user must confirm again to
     /// discard them explicitly.
     pub(crate) fn accept_quit_confirmation(&mut self) {
+        self.accept_quit_confirmation_with(&NoteDiscardSet::new());
+    }
+
+    pub(crate) fn accept_quit_confirmation_with(&mut self, discarded: &NoteDiscardSet) {
         if !self.quit_after_save_failure {
-            match self.flush_all_notes_checked() {
+            match self.flush_all_notes_checked_with(discarded) {
                 Ok(()) => {}
                 Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
                     self.confirm_quit = true;
@@ -144,7 +148,10 @@ impl App {
                         tab,
                         kind,
                         disk,
-                        Some(NoteConflictContinuation::Quit),
+                        Some(NoteConflictContinuation::new(
+                            NoteConflictAction::Quit,
+                            discarded,
+                        )),
                     );
                     return;
                 }

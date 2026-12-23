@@ -27,9 +27,9 @@ pub(crate) use notepad::{
     cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard,
 };
 pub(crate) use notes::{
-    LayoutRestoreContext, NoteAvailability, NoteConflictChoice, NoteConflictContinuation,
-    NoteConflictKind, NoteConflictPrompt, NoteConflictStage, NoteDiskContent, NoteId, NoteMenu,
-    NoteRename, NoteSaveError, NoteTabConfig,
+    LayoutRestoreContext, NoteAvailability, NoteConflictAction, NoteConflictChoice,
+    NoteConflictContinuation, NoteConflictKind, NoteConflictPrompt, NoteConflictStage,
+    NoteDiscardSet, NoteDiskContent, NoteId, NoteMenu, NoteRename, NoteSaveError, NoteTabConfig,
 };
 use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;

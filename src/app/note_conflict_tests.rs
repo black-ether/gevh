@@ -113,6 +113,80 @@ fn split_empty_pane(app: &mut App, from: crate::bsp::PaneId) -> crate::bsp::Pane
     pane
 }
 
+struct ConflictNote {
+    pane: crate::bsp::PaneId,
+    tab: TabId,
+    id: NoteId,
+    path: std::path::PathBuf,
+    local: String,
+    external: String,
+}
+
+fn add_conflict_note(
+    app: &mut App,
+    notes: &std::path::Path,
+    pane: crate::bsp::PaneId,
+    label: &str,
+) -> ConflictNote {
+    app.win.layout.set_focus(pane);
+    let tab = app.add_notepad_tab(pane);
+    let base = format!("{label} local");
+    app.handle_paste(&base);
+    let id = app
+        .win
+        .notepads
+        .get(&tab)
+        .and_then(|doc| doc.note_id().cloned())
+        .expect("persistent note id");
+    let path = note_file(notes, &id);
+    ctrl(app, 's');
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
+    let external = format!("{label} external");
+    std::fs::write(&path, &external).unwrap();
+    let local = format!("{base}+dirty");
+    app.handle_paste("+dirty");
+    let doc = app.win.notepads.get(&tab).unwrap();
+    assert_eq!(doc.text(), local);
+    assert!(doc.is_dirty());
+    ConflictNote {
+        pane,
+        tab,
+        id,
+        path,
+        local,
+        external,
+    }
+}
+
+fn assert_conflict_note_intact(app: &App, note: &ConflictNote) {
+    let doc = app
+        .win
+        .notepads
+        .get(&note.tab)
+        .expect("conflicting note remains open");
+    assert_eq!(doc.note_id(), Some(&note.id));
+    assert_eq!(doc.text(), note.local);
+    assert!(doc.is_dirty());
+    assert!(doc.document().conflict);
+    assert_eq!(
+        std::fs::read_to_string(&note.path).unwrap(),
+        note.external
+    );
+    assert!(app.win.layout.contains(note.pane));
+}
+
+fn two_notes_in_one_pane(
+    app: &mut App,
+    notes: &std::path::Path,
+    pane: crate::bsp::PaneId,
+) -> (ConflictNote, ConflictNote) {
+    empty_pane(app, pane);
+    let first = add_conflict_note(app, notes, pane, "A");
+    let second = add_conflict_note(app, notes, pane, "B");
+    app.activate_tab(pane, first.tab);
+    (first, second)
+}
+
 fn open_conflicting_note(
     notes: &std::path::Path,
     external: &str,
@@ -1276,4 +1350,493 @@ fn conflict_modal_mouse_buttons_cancel_and_confirm() {
     );
     assert!(app.note_conflict.is_none());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1 + local");
+}
+
+#[test]
+fn multi_note_quit_discard_prompts_for_remaining_conflicting_note() {
+    let dir = TestDir::new("note-quit-two-discard");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let left = app.win.layout.focus();
+    empty_pane(&mut app, left);
+    app.handle_paste("A local");
+    let tab_a = focused_note_tab(&app);
+    let id_a = focused_note_id(&app);
+    ctrl(&mut app, 's');
+    let path_a = note_file(&notes, &id_a);
+    std::fs::write(&path_a, "A external").unwrap();
+    app.handle_paste("+dirty");
+
+    let right = split_empty_pane(&mut app, left);
+    app.handle_paste("B local");
+    let tab_b = focused_note_tab(&app);
+    let id_b = focused_note_id(&app);
+    ctrl(&mut app, 's');
+    let path_b = note_file(&notes, &id_b);
+    std::fs::write(&path_b, "B external").unwrap();
+    app.handle_paste("+dirty");
+    assert_eq!(app.win.layout.focus(), right);
+    assert_ne!(tab_a, tab_b);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    let first = app.note_conflict.as_ref().expect("first quit conflict").tab;
+    assert_eq!(first, tab_a);
+    prompt_choice(&mut app, 'd');
+    assert!(!app.quit, "quit executed after discarding only first note");
+    let prompt = app.note_conflict.as_ref().expect("second conflict prompt");
+    assert_eq!(prompt.tab, tab_b);
+    assert_eq!(app.focused_notepad_text().as_deref(), Some("B local+dirty"));
+    assert!(app.win.notepads.get(&tab_a).unwrap().is_dirty());
+    assert!(app.win.notepads.get(&tab_b).unwrap().is_dirty());
+    assert_eq!(std::fs::read_to_string(&path_a).unwrap(), "A external");
+    assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "B external");
+}
+
+#[test]
+fn multi_note_quit_discard_both_completes_once() {
+    let dir = TestDir::new("note-quit-discard-both");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, pane);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert!(!app.quit);
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    prompt_choice(&mut app, 'd');
+
+    assert!(app.quit);
+    assert!(!app.confirm_quit);
+    assert!(!app.quit_after_save_failure);
+    assert!(app.note_conflict.is_none());
+    assert!(app.pending_discard.is_none());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.external);
+    assert_eq!(saved_text_files(&notes).len(), 2);
+}
+
+#[test]
+fn multi_note_quit_discard_then_cancel_preserves_both_editors() {
+    let dir = TestDir::new("note-quit-discard-cancel");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, pane);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    press(&mut app, KeyCode::Esc);
+
+    assert!(!app.quit);
+    assert!(!app.confirm_quit);
+    assert!(!app.quit_after_save_failure);
+    assert!(app.note_conflict.is_none());
+    assert!(app.pending_discard.is_none());
+    assert_conflict_note_intact(&app, &a);
+    assert_conflict_note_intact(&app, &b);
+    assert_eq!(app.win.notepads.len(), 2);
+}
+
+#[test]
+fn multi_note_quit_resolve_first_prompts_for_second_and_completes() {
+    let dir = TestDir::new("note-quit-resolve-first");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, pane);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    // Save as new resolves the first note without overwriting its original file.
+    prompt_choice(&mut app, 's');
+    assert!(!app.quit);
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    prompt_choice(&mut app, 'o');
+    prompt_choice(&mut app, 'y');
+
+    assert!(app.quit);
+    assert!(app.note_conflict.is_none());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.local);
+    let new_files: Vec<_> = saved_text_files(&notes)
+        .into_iter()
+        .filter(|file| file != &a.path && file != &b.path)
+        .collect();
+    assert_eq!(new_files.len(), 1);
+    assert_eq!(std::fs::read_to_string(&new_files[0]).unwrap(), a.local);
+    let b_doc = app.win.notepads.get(&b.tab).unwrap();
+    assert!(!b_doc.is_dirty());
+    assert!(!b_doc.document().conflict);
+}
+
+#[test]
+fn three_note_quit_mixed_discard_overwrite_reload() {
+    let dir = TestDir::new("note-quit-three-mixed");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    empty_pane(&mut app, pane);
+    let a = add_conflict_note(&mut app, &notes, pane, "A");
+    let b = add_conflict_note(&mut app, &notes, pane, "B");
+    let c = add_conflict_note(&mut app, &notes, pane, "C");
+    app.activate_tab(pane, a.tab);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    prompt_choice(&mut app, 'o');
+    prompt_choice(&mut app, 'y');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, c.tab);
+    prompt_choice(&mut app, 'r');
+    prompt_choice(&mut app, 'y');
+
+    assert!(app.quit);
+    assert!(app.note_conflict.is_none());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.local);
+    assert_eq!(std::fs::read_to_string(&c.path).unwrap(), c.external);
+    let a_doc = app.win.notepads.get(&a.tab).unwrap();
+    assert_eq!(a_doc.text(), a.local);
+    assert!(a_doc.is_dirty());
+    assert!(a_doc.document().conflict);
+    let b_doc = app.win.notepads.get(&b.tab).unwrap();
+    assert_eq!(b_doc.text(), b.local);
+    assert!(!b_doc.is_dirty());
+    assert!(!b_doc.document().conflict);
+    let c_doc = app.win.notepads.get(&c.tab).unwrap();
+    assert_eq!(c_doc.text(), c.external);
+    assert!(!c_doc.is_dirty());
+    assert!(!c_doc.document().conflict);
+}
+
+#[test]
+fn ordinary_save_failure_after_authorized_discard_does_not_complete_quit() {
+    let dir = TestDir::new("note-quit-ordinary-failure-after-discard");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    empty_pane(&mut app, pane);
+    let a = add_conflict_note(&mut app, &notes, pane, "A");
+
+    let b_tab = app.add_notepad_tab(pane);
+    app.handle_paste("B base");
+    let b_id = focused_note_id(&app);
+    ctrl(&mut app, 's');
+    let b_path = note_file(&notes, &b_id);
+    assert_eq!(std::fs::read_to_string(&b_path).unwrap(), "B base");
+    let b_meta = meta_file(&notes, &b_id);
+    std::fs::remove_file(&b_meta).unwrap();
+    std::fs::create_dir(&b_meta).unwrap();
+    app.handle_paste("+dirty");
+    assert_eq!(
+        app.win.notepads.get(&b_tab).unwrap().text(),
+        "B base+dirty"
+    );
+    assert!(app.win.notepads.get(&b_tab).unwrap().is_dirty());
+    app.activate_tab(pane, a.tab);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+
+    assert!(!app.quit);
+    assert!(app.confirm_quit);
+    assert!(app.quit_after_save_failure);
+    assert!(app.note_conflict.is_none());
+    assert!(app
+        .feedback
+        .as_deref()
+        .is_some_and(|feedback| feedback.contains("Cannot save notes at quit")));
+    assert_conflict_note_intact(&app, &a);
+    let b_doc = app.win.notepads.get(&b_tab).unwrap();
+    assert_eq!(b_doc.text(), "B base+dirty");
+    assert!(b_doc.is_dirty());
+    assert!(b_doc.document().save_error.is_some());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b_path).unwrap(), "B base");
+    assert!(b_meta.is_dir());
+}
+
+#[test]
+fn cancelled_multi_note_discard_requires_fresh_authorization_on_new_operation() {
+    let dir = TestDir::new("note-quit-cancel-then-new");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, pane);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    press(&mut app, KeyCode::Esc);
+    assert_conflict_note_intact(&app, &a);
+    assert_conflict_note_intact(&app, &b);
+
+    // A new operation must not inherit the cancelled operation's discard for A.
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert!(!app.quit);
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    assert_conflict_note_intact(&app, &a);
+    assert_conflict_note_intact(&app, &b);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.quit);
+    assert_conflict_note_intact(&app, &a);
+    assert_conflict_note_intact(&app, &b);
+}
+
+#[test]
+fn stale_document_identity_does_not_authorize_changed_note_discard() {
+    let dir = TestDir::new("note-quit-stale-identity");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, pane);
+
+    app.confirm_quit = true;
+    app.accept_quit_confirmation();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+
+    let replacement_id = NoteId::parse("replacement-document").unwrap();
+    app.win
+        .notepads
+        .get_mut(&a.tab)
+        .unwrap()
+        .document_mut()
+        .id = Some(replacement_id.clone());
+    prompt_choice(&mut app, 'd');
+
+    assert!(!app.quit, "stale identity authorized the changed note");
+    let prompt = app
+        .note_conflict
+        .as_ref()
+        .expect("changed note must still be guarded");
+    assert_eq!(prompt.tab, a.tab);
+    assert_eq!(prompt.conflict_kind, NoteConflictKind::Deleted);
+    assert!(!note_file(&notes, &replacement_id).exists());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.external);
+    assert_eq!(app.win.notepads.get(&a.tab).unwrap().text(), a.local);
+    assert_eq!(app.win.notepads.get(&b.tab).unwrap().text(), b.local);
+    assert!(app.win.notepads.get(&a.tab).unwrap().is_dirty());
+    assert!(app.win.notepads.get(&b.tab).unwrap().is_dirty());
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.quit);
+}
+
+#[test]
+fn multi_note_pane_close_discard_prompts_and_cancel_preserves_both() {
+    let dir = TestDir::new("note-pane-discard-cancel");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let left = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, left);
+    let right = split_empty_pane(&mut app, left);
+    app.win.layout.set_focus(left);
+
+    app.close_focused_pane();
+    assert!(app.pending_discard.is_some());
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    assert!(app.pending_discard.is_some());
+    press(&mut app, KeyCode::Esc);
+
+    assert!(app.note_conflict.is_none());
+    assert!(app.pending_discard.is_none());
+    assert_eq!(app.win.layout.pane_count(), 2);
+    assert_eq!(app.win.layout.focus(), left);
+    assert_conflict_note_intact(&app, &a);
+    assert_conflict_note_intact(&app, &b);
+    assert!(app.win.tab_strip(right).is_some());
+}
+
+#[test]
+fn multi_note_pane_close_discard_both_completes_once() {
+    let dir = TestDir::new("note-pane-discard-both");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let left = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, left);
+    let right = split_empty_pane(&mut app, left);
+    app.win.layout.set_focus(left);
+
+    app.close_focused_pane();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    assert_eq!(app.win.layout.pane_count(), 2);
+    prompt_choice(&mut app, 'd');
+
+    assert!(app.note_conflict.is_none());
+    assert!(app.pending_discard.is_none());
+    assert_eq!(app.win.layout.pane_count(), 1);
+    assert!(app.win.tab_strip(left).is_none());
+    assert!(app.win.tab_strip(right).is_some());
+    assert!(app.win.notepads.is_empty());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.external);
+    assert_eq!(saved_text_files(&notes).len(), 2);
+}
+
+#[test]
+fn multi_note_pane_close_discard_first_resolves_second() {
+    let dir = TestDir::new("note-pane-discard-resolve");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let left = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, left);
+    let right = split_empty_pane(&mut app, left);
+    app.win.layout.set_focus(left);
+
+    app.close_focused_pane();
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    prompt_choice(&mut app, 'o');
+    prompt_choice(&mut app, 'y');
+
+    assert!(app.note_conflict.is_none());
+    assert!(app.pending_discard.is_none());
+    assert_eq!(app.win.layout.pane_count(), 1);
+    assert!(app.win.tab_strip(left).is_none());
+    assert!(app.win.tab_strip(right).is_some());
+    assert!(app.win.notepads.is_empty());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.local);
+}
+
+#[test]
+fn multi_note_saved_layout_restore_discard_prompts_and_completes_once() {
+    let dir = TestDir::new("note-layout-restore-discard");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let left = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, left);
+    let target_layout = App::new().layout_preferences();
+
+    assert!(app.restore_layout(&target_layout).is_none());
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    assert_eq!(app.win.notepads.len(), 2);
+    prompt_choice(&mut app, 'd');
+
+    assert!(app.note_conflict.is_none());
+    assert!(app.pending_discard.is_none());
+    assert_eq!(app.win.layout.pane_count(), 1);
+    assert_ne!(app.kind_in(left), pane::Kind::Notepad);
+    assert!(app.win.notepads.is_empty());
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.external);
+}
+
+#[test]
+fn multi_note_built_in_layout_discard_then_cancel_preserves_layout_and_editors() {
+    let dir = TestDir::new("note-builtin-discard-cancel");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, pane);
+    let before = app.layout_preferences();
+
+    app.choose_layout(0);
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    press(&mut app, KeyCode::Esc);
+
+    assert!(app.note_conflict.is_none());
+    assert_eq!(app.layout_preferences(), before);
+    assert_conflict_note_intact(&app, &a);
+    assert_conflict_note_intact(&app, &b);
+    assert_eq!(app.win.notepads.len(), 2);
+}
+
+#[test]
+fn multi_note_preset_restore_discard_first_resolves_second() {
+    let dir = TestDir::new("note-preset-discard-resolve");
+    let notes = dir.join("notes");
+    let mut app = app_with_notes(&notes);
+    let pane = app.win.layout.focus();
+    let (a, b) = two_notes_in_one_pane(&mut app, &notes, pane);
+    app.layout_presets
+        .push(("Target".into(), App::new().layout_preferences()));
+
+    app.choose_layout(4);
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, a.tab);
+    prompt_choice(&mut app, 'd');
+    assert_eq!(app.note_conflict.as_ref().unwrap().tab, b.tab);
+    prompt_choice(&mut app, 'o');
+    prompt_choice(&mut app, 'y');
+
+    assert!(app.note_conflict.is_none());
+    assert_eq!(app.win.layout.pane_count(), 1);
+    assert_ne!(app.kind_in(pane), pane::Kind::Notepad);
+    assert!(app.win.notepads.is_empty());
+    assert_eq!(app.layout_presets.len(), 1);
+    assert_eq!(app.layout_presets[0].0, "Target");
+    assert_eq!(std::fs::read_to_string(&a.path).unwrap(), a.external);
+    assert_eq!(std::fs::read_to_string(&b.path).unwrap(), b.local);
+}
+
+#[test]
+fn single_note_tab_close_and_replacement_discard_behavior_unchanged() {
+    let dir = TestDir::new("note-single-close-replace-discard");
+    let notes = dir.join("notes");
+    let (mut app, tab, _id, path) = open_conflicting_note(&notes, "external close");
+    press(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('w'), KeyModifiers::ALT);
+    assert!(app.note_conflict.is_some());
+    prompt_choice(&mut app, 'd');
+    assert!(app.note_conflict.is_none());
+    assert!(app.pending_discard.is_none());
+    assert!(!app
+        .win
+        .tab_strip(app.win.layout.focus())
+        .unwrap()
+        .contains(tab));
+    assert!(app.win.notepads.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "external close");
+    assert_eq!(saved_text_files(&notes), vec![path.clone()]);
+
+    let dir2 = TestDir::new("note-single-replace-discard");
+    let notes2 = dir2.join("notes");
+    let (mut app2, tab2, _id2, path2) = open_conflicting_note(&notes2, "external replace");
+    press(&mut app2, KeyCode::Esc);
+    let pane = app2.win.layout.focus();
+    let target = app2.win.tab_strip(pane).unwrap().tab(tab2).unwrap();
+    let pending = app2
+        .begin_tab_replacement(
+            pane,
+            target,
+            ReplacementDestination::Kind(pane::Kind::Detail),
+        )
+        .unwrap();
+    assert!(pending.is_none());
+    assert!(app2.note_conflict.is_some());
+    prompt_choice(&mut app2, 'd');
+    assert!(app2.note_conflict.is_none());
+    assert_eq!(app2.kind_in(pane), pane::Kind::Detail);
+    assert!(app2.win.notepads.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&path2).unwrap(),
+        "external replace"
+    );
+    assert_eq!(saved_text_files(&notes2), vec![path2]);
 }

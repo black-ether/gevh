@@ -119,6 +119,14 @@ impl App {
     }
 
     pub(crate) fn close_pane_requested(&mut self, pane: crate::bsp::PaneId) {
+        self.close_pane_requested_with(pane, &NoteDiscardSet::new());
+    }
+
+    pub(crate) fn close_pane_requested_with(
+        &mut self,
+        pane: crate::bsp::PaneId,
+        discarded: &NoteDiscardSet,
+    ) {
         if !self.win.layout.contains(pane) {
             return;
         }
@@ -127,7 +135,7 @@ impl App {
             return;
         }
         if self.pane_has_unsaved_notepad(pane) {
-            match self.flush_pane_notes_checked(pane) {
+            match self.flush_pane_notes_checked_with(pane, discarded) {
                 Ok(()) => {}
                 Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
                     self.pending_discard = Some(PendingDiscard::ClosePane { pane });
@@ -135,7 +143,10 @@ impl App {
                         tab,
                         kind,
                         disk,
-                        Some(NoteConflictContinuation::ClosePane { pane }),
+                        Some(NoteConflictContinuation::new(
+                            NoteConflictAction::ClosePane { pane },
+                            discarded,
+                        )),
                     );
                     return;
                 }
