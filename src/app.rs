@@ -2697,6 +2697,8 @@ mod recording_browser_tests;
 #[cfg(test)]
 mod repository_metadata_tests;
 #[cfg(test)]
+mod resource_lifecycle_tests;
+#[cfg(test)]
 mod retention_tests;
 #[cfg(test)]
 mod round_detail_tests;

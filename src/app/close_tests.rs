@@ -303,7 +303,10 @@ fn closing_final_session_tab_keeps_pane_as_explicit_empty_state() {
     assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
     assert_eq!(app.kind_in(pane), pane::Kind::Empty);
     assert!(!app.tab_is_open(pane, pane::Kind::Wall));
-    assert!(app.ws.get(session_id).is_none());
+    assert!(
+        app.ws.get(session_id).is_some(),
+        "closing the final view retains the session record"
+    );
     assert!(!app.can_close_focused_tab());
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();

@@ -533,7 +533,11 @@ fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
         app.close_focused_tab();
         assert_eq!(open_shell_tabs(&app, original), expected);
         assert_eq!(app.kind_in(other), Kind::Shell(survivor));
-        assert!(!app.ws.shells.contains_key(&removed));
+        assert!(
+            app.ws.shells.contains_key(&removed),
+            "another shared placement keeps the terminal alive"
+        );
+        assert!(app.tab_is_open(other, Kind::Shell(removed)));
     }
 
     let new_shell = open_shared_shell(&mut app);
@@ -656,20 +660,17 @@ fn closing_a_pane_detaches_its_owned_shell_and_only_unselected_active_shared_she
         assert!(app.shell_scroll_drag.is_none());
         assert!(app.tab_menu.is_none());
         assert!(app.hits.tabs.is_empty());
-        let expected = if selected_elsewhere {
+        if selected_elsewhere {
             assert_eq!(app.kind(), Kind::Shell(shared));
-            vec![survivor, owned, shared]
         } else {
             assert_eq!(app.kind(), Kind::Shell(survivor));
-            vec![survivor, owned]
-        };
-        assert_eq!(app.ws.shells.keys().copied().collect::<Vec<_>>(), expected);
-        let expected_tabs = if selected_elsewhere {
-            vec![survivor, shared]
-        } else {
-            vec![survivor]
-        };
-        assert_eq!(open_shell_tabs(&app, 0), expected_tabs);
+        }
+        assert_eq!(
+            app.ws.shells.keys().copied().collect::<Vec<_>>(),
+            vec![survivor, owned, shared],
+            "a shared shell stays alive while another pane still places it"
+        );
+        assert_eq!(open_shell_tabs(&app, 0), vec![survivor, shared]);
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),

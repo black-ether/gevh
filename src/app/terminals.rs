@@ -119,18 +119,13 @@ impl App {
         self.hits = HitRects::default();
     }
 
-    /// Terminate a shell only when no pane tab selects it any more. Used when
-    /// closing one terminal tab or an explicitly shared pane attachment.
+    /// Terminate a shell only when no tab placement selects it any more. Used
+    /// when closing one terminal tab or an explicitly shared pane attachment.
     pub(super) fn remove_unused_shell(&mut self, shell_id: ShellId) {
-        let shell_kind = TabKind::Shell(shell_id);
-        // Another pane still selecting this shell keeps it alive, matching the
-        // explicit-attachment rule that closing one tab releases it only when
-        // no pane selects it.
-        if self.win.tabs.values().any(|strip| {
-            strip
-                .active_tab()
-                .is_some_and(|tab| tab.kind() == shell_kind)
-        }) {
+        // Every placement counts, active or not: closing one attachment keeps
+        // the terminal alive while any other pane or inactive tab still names
+        // it. Explicit termination bypasses this and removes every placement.
+        if self.shell_placed(shell_id) {
             return;
         }
         self.terminate_terminal(shell_id);

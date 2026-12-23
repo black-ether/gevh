@@ -130,7 +130,7 @@ impl App {
 
     /// Close one pane after any unsaved-content confirmation has been resolved.
     pub(crate) fn close_pane_confirmed(&mut self, focused: crate::bsp::PaneId) {
-        let (active_shell, pane_shells) = {
+        let (active_shell, pane_shells, closing_sessions) = {
             let strip = self.win.tab_strip(focused);
             let active = strip
                 .and_then(TabStrip::active_tab)
@@ -146,7 +146,17 @@ impl App {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            (active, shells)
+            let mut sessions = strip
+                .into_iter()
+                .flat_map(|strip| strip.tabs().iter())
+                .filter_map(|tab| match tab.kind() {
+                    TabKind::Session(view) => self.win.views.get(view).session,
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            sessions.sort_unstable();
+            sessions.dedup();
+            (active, shells, sessions)
         };
         if !self.win.layout.close(focused) {
             self.confirm_quit = true;
@@ -162,22 +172,26 @@ impl App {
             self.notepad_drag = None;
         }
         // Closing a panel detaches its pane-owned terminals: their tabs leave
-        // with the strip and their workspace resources keep running. The
-        // test-only shared shells keep their existing lifecycle and are
-        // released only when no surviving pane selects them.
-        let shared_to_check: Vec<_> = self
+        // with the strip and their workspace resources keep running. Shared
+        // shells are released only when no surviving placement names them.
+        let mut shared_to_check: Vec<_> = self
             .ws
             .shells
             .keys()
-            .rev()
+            .chain(self.ws.missing_shells.keys())
             .copied()
             .filter(|&shell_id| {
                 self.ws.is_shared(shell_id)
                     && (pane_shells.contains(&shell_id) || active_shell == Some(shell_id))
             })
             .collect();
+        shared_to_check.sort_unstable();
+        shared_to_check.dedup();
         for shell_id in shared_to_check {
             self.remove_unused_shell(shell_id);
+        }
+        for session in closing_sessions {
+            self.purge_session_dependents_if_unused(session);
         }
         self.sync_session_views();
         self.invalidate_pane_geometry();

@@ -463,9 +463,14 @@ fn exited_terminal_replaces_without_confirmation() {
     assert_eq!(strip.tabs().len(), 1);
     assert_eq!(strip.tabs()[0].kind(), TabKind::Detail);
     assert_ne!(strip.tabs()[0].id(), shell_tab);
-    assert!(app.ws.shells.contains_key(&shell));
-    assert!(app.ws.shells.get_mut(&shell).unwrap().exited());
-    assert_eq!(app.detached_terminals(), [shell]);
+    assert!(
+        !app.ws.shells.contains_key(&shell),
+        "replacing the final exited placement releases its resource"
+    );
+    assert!(
+        app.detached_terminals().is_empty(),
+        "no detached entry for a replaced exited terminal"
+    );
 }
 
 #[test]

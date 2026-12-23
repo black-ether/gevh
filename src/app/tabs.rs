@@ -568,13 +568,13 @@ impl App {
     }
 
     /// Replace one tab in place with a fresh identity, preserving its pane,
-    /// position and surrounding tab order. By default shells are detached
-    /// rather than terminated; a confirmed Terminate action passes
-    /// `terminate_original` so the existing shutdown path removes the old
-    /// process before the replacement tab is inserted. Note content was
-    /// flushed by `prepare_tab_replacement`; Session cleanup follows the
-    /// existing close rules while retaining the workspace record because the
-    /// pane still carries replacement content.
+    /// position and surrounding tab order. A confirmed Terminate action passes
+    /// `terminate_original` so the existing shutdown path removes every old
+    /// placement; otherwise a running final placement stays detached while an
+    /// exited or unavailable final placement releases its resource, and any
+    /// remaining placement keeps the resource alive. Note content was flushed
+    /// by `prepare_tab_replacement`; Session cleanup follows the close rules
+    /// while retaining the workspace record.
     pub(super) fn commit_tab_replacement(
         &mut self,
         pane: crate::bsp::PaneId,
@@ -595,14 +595,17 @@ impl App {
                 // Reuse the existing shutdown path, which also clears any
                 // remaining placement and dependent state for this shell.
                 self.terminate_terminal(shell);
-            } else if self.win.pending_shells.contains_key(&shell) && !self.shell_placed(shell) {
-                // A restored reservation that never started has no process.
-                self.win.pending_shells.remove(&shell);
-            }
-        }
-        if let Some(session) = closing_session {
-            if !self.session_has_open_view(session) {
-                self.purge_session_dependents(session);
+            } else if !self.shell_placed(shell) {
+                let running = self
+                    .ws
+                    .shells
+                    .get_mut(&shell)
+                    .is_some_and(|tab| !tab.exited());
+                if !running {
+                    // A final exited, unavailable or never-started placement
+                    // releases its resource instead of becoming detached.
+                    self.terminate_terminal(shell);
+                }
             }
         }
         let new_id = new_tab.id();
@@ -611,6 +614,9 @@ impl App {
             return None;
         }
         strip.activate(new_id);
+        if let Some(session) = closing_session {
+            self.purge_session_dependents_if_unused(session);
+        }
         self.close_tab_menu();
         self.sync_session_views();
         self.hits = HitRects::default();
@@ -996,6 +1002,14 @@ impl App {
             })
     }
 
+    /// Purge dependent Detail/Answer/search state once no open Session view
+    /// represents `session`; the workspace record itself is always retained.
+    pub(super) fn purge_session_dependents_if_unused(&mut self, session: SessionId) {
+        if !self.session_has_open_view(session) {
+            self.purge_session_dependents(session);
+        }
+    }
+
     fn pane_has_session_tab(&self, pane: crate::bsp::PaneId) -> bool {
         self.win.tab_strip(pane).is_some_and(|strip| {
             strip
@@ -1286,7 +1300,6 @@ impl App {
                     .copied()
             })
             .map(Tab::id);
-        let had_fallback = fallback.is_some();
         if let Some(fallback) = fallback {
             self.activate_tab(pane, fallback);
         }
@@ -1296,19 +1309,14 @@ impl App {
         self.clear_tab_dependent_state(pane, removed.kind());
         if let TabKind::Shell(shell_id) = removed.kind() {
             // Closing a Terminal tab terminates its process; an explicitly
-            // shared shell stays while another pane still selects it.
+            // shared shell stays while another placement still names it.
             self.remove_unused_shell(shell_id);
         }
         if let Some(session) = closing_session {
-            if !self.session_has_open_view(session) {
-                // Closing the final Session view drops every dependent Detail
-                // target, cached document and selection. The workspace record
-                // itself is released only when this was the pane's final tab.
-                self.purge_session_dependents(session);
-                if !had_fallback {
-                    self.remove_session_record(session);
-                }
-            }
+            // Closing the final Session view drops every dependent Detail
+            // target, cached document and selection, but closing a view never
+            // deletes the workspace record.
+            self.purge_session_dependents_if_unused(session);
         }
         // Every other view keeps its state; the closed tab's view is gone.
         self.sync_session_views();
