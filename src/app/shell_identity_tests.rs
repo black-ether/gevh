@@ -572,7 +572,10 @@ fn removing_first_middle_and_last_keeps_survivor_order_and_input_routing() {
             .iter()
             .any(|line| {
                 let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
-                text.trim() == "H12_ROUTED"
+                // As with SELECTION_DONE above: the output may share a
+                // line with the POSIX prompt; exclude the echoed command.
+                let text = text.trim();
+                text.ends_with("H12_ROUTED") && !text.starts_with("echo")
             })
     };
     let deadline = Instant::now() + Duration::from_secs(5);

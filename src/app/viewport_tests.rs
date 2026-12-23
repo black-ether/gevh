@@ -805,7 +805,13 @@ fn a_hidden_shell_keeps_running_while_its_neighbour_is_zoomed() {
             .iter()
             .any(|line| {
                 let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
-                text.trim() == "ZOOM_BACKGROUND"
+                // The marker output may share a line with the POSIX prompt
+                // ("# ZOOM_BACKGROUND") when the shell read the pasted
+                // command from its input buffer before printing a prompt;
+                // the echoed command line itself is excluded by the
+                // "echo" prefix check.
+                let text = text.trim();
+                text.ends_with("ZOOM_BACKGROUND") && !text.starts_with("echo")
             })
     };
     let deadline = Instant::now() + Duration::from_secs(10);
