@@ -131,7 +131,7 @@ $env:GEVH_REVEAL_CPS = '10'
 .\target\release\gevh.exe --session gev tests/fixtures/gev/direct/events.jsonl
 ```
 
-Use 0.25 for the untimed compaction fixtures. Check the PLAN.md file target on the first call in context-window and compare inputs before and after compaction. The gev recordings cover only milliseconds and may finish in a single visible frame. Check the direct round and the retrieval between the two NEED rounds after EOF. To test fallback icons, set `$env:GEVH_ASCII = '1'` and reopen the Codex fixture.
+Use 0.25 for the untimed compaction fixtures. Check the Cargo.toml file target on the first call in context-window and compare inputs before and after compaction. The gev recordings cover only milliseconds and may finish in a single visible frame. Check the direct round and the retrieval between the two NEED rounds after EOF. To test fallback icons, set `$env:GEVH_ASCII = '1'` and reopen the Codex fixture.
 
 Seek across a tool result with a pin active. Check that the result disappears before its arrival, then that the pin waits before the call. Switch between Execution and Context and compare Rounds and Duration. Try a 40-column terminal with ASCII controls. Verify the row updates without resizing.
 

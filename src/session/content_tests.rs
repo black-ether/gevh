@@ -885,12 +885,14 @@ fn context_occurrence_markdown_is_human_readable_and_keeps_occurrence_identity()
         .unwrap();
     assert_eq!(
         call.content_markdown(),
-        "## Action · read_file\n\n- `path`: PLAN.md\n"
+        "## Action · read_file\n\n- `path`: Cargo.toml\n"
     );
-    assert!(!call.markdown().contains("{\\\"path\\\":\\\"PLAN.md\\\"}"));
+    assert!(!call
+        .markdown()
+        .contains("{\\\"path\\\":\\\"Cargo.toml\\\"}"));
     assert!(!call.markdown().contains("\"arguments\""));
     let context = access.markdown_context();
-    assert!(context.contains("- `path`: PLAN.md"));
+    assert!(context.contains("- `path`: Cargo.toml"));
     assert!(context.contains("Completed"));
 }
 

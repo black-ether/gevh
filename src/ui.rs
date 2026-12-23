@@ -3143,26 +3143,63 @@ fn draw_notepad(
         let paste_enabled = paste_target.is_some() && !doc.text().is_empty();
         let paste_label = " Paste ";
         let paste_width = UnicodeWidthStr::width(paste_label) as u16;
-        let target_label = if paste_target_unavailable {
-            " Destination unavailable ▾ ".to_owned()
+        let (target_label, compact_target_label) = if paste_target_unavailable {
+            (
+                " Destination unavailable ▾ ".to_owned(),
+                "Unavailable ▾".to_owned(),
+            )
         } else if let Some(shell) = paste_target {
             let name = paste_destinations
                 .iter()
                 .find(|destination| destination.shell == shell)
                 .map_or("terminal", |destination| destination.label.as_str());
-            format!(" To: {name} ▾ ")
+            (format!(" To: {name} ▾ "), format!("{name} ▾"))
         } else if paste_destinations.is_empty() {
-            " No terminal ▾ ".to_owned()
+            (" No terminal ▾ ".to_owned(), "No terminal ▾".to_owned())
         } else {
-            " Select terminal ▾ ".to_owned()
+            (" Select terminal ▾ ".to_owned(), "Select ▾".to_owned())
         };
+        let settings_label = "\u{f1de}";
+        let settings_width = UnicodeWidthStr::width(settings_label) as u16;
+        const HEADER_BUTTON_GAP: u16 = 2;
+        let title_width = UnicodeWidthStr::width(label.as_str()) as u16;
         let mut controls_left = body.right();
         if body.width >= paste_width {
             let paste = Rect::new(body.right() - paste_width, body.y, paste_width, 1);
-            let available = body.width.saturating_sub(paste_width + 1);
-            if available >= 4 {
-                let rendered = trunc(&target_label, usize::from(available));
-                let selector_width = UnicodeWidthStr::width(rendered.as_str()) as u16;
+            let show_settings = settings_width > 0 && body.width >= 12;
+            let base_controls = paste_width
+                + 1
+                + if show_settings {
+                    HEADER_BUTTON_GAP + settings_width
+                } else {
+                    0
+                };
+            let content_width = body.width.saturating_sub(base_controls);
+            let selector_text = if content_width >= 2 {
+                let keep_full_title = title_width.saturating_add(2) <= content_width;
+                let selector_room = if keep_full_title {
+                    content_width.saturating_sub(title_width + 1)
+                } else {
+                    content_width.saturating_sub(2)
+                };
+                if selector_room == 0 {
+                    String::new()
+                } else if UnicodeWidthStr::width(target_label.as_str()) as u16 <= selector_room {
+                    target_label
+                } else if UnicodeWidthStr::width(compact_target_label.as_str()) as u16
+                    <= selector_room
+                {
+                    compact_target_label
+                } else if selector_room <= 2 {
+                    "▾".to_owned()
+                } else {
+                    trunc(&compact_target_label, usize::from(selector_room))
+                }
+            } else {
+                String::new()
+            };
+            let selector_width = UnicodeWidthStr::width(selector_text.as_str()) as u16;
+            if selector_width > 0 {
                 let selector = Rect::new(
                     paste.x.saturating_sub(1 + selector_width),
                     body.y,
@@ -3182,7 +3219,7 @@ fn draw_notepad(
                 f.buffer_mut().set_stringn(
                     selector.x,
                     selector.y,
-                    &rendered,
+                    &selector_text,
                     usize::from(selector.width),
                     selector_style,
                 );
@@ -3209,39 +3246,31 @@ fn draw_notepad(
             if paste_enabled {
                 hits.notepad_paste_buttons.push((pane, paste));
             }
-        }
-        let settings_label = "\u{f1de}";
-        let settings_width = UnicodeWidthStr::width(settings_label) as u16;
-        const HEADER_BUTTON_GAP: u16 = 2;
-        if settings_width > 0
-            && controls_left
-                >= body
-                    .x
-                    .saturating_add(HEADER_BUTTON_GAP + settings_width)
-        {
-            let settings_button = Rect::new(
-                controls_left.saturating_sub(HEADER_BUTTON_GAP + settings_width),
-                body.y,
-                settings_width,
-                1,
-            );
-            let style = if notepad_settings_open {
-                Style::new()
-                    .fg(palette.accent)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().fg(palette.muted).bg(bg)
-            };
-            f.buffer_mut().set_stringn(
-                settings_button.x,
-                settings_button.y,
-                settings_label,
-                usize::from(settings_width),
-                style,
-            );
-            hits.notepad_settings_buttons.push((pane, settings_button));
-            controls_left = settings_button.x;
+            if show_settings {
+                let settings_button = Rect::new(
+                    controls_left.saturating_sub(HEADER_BUTTON_GAP + settings_width),
+                    body.y,
+                    settings_width,
+                    1,
+                );
+                let style = if notepad_settings_open {
+                    Style::new()
+                        .fg(palette.accent)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(palette.muted).bg(bg)
+                };
+                f.buffer_mut().set_stringn(
+                    settings_button.x,
+                    settings_button.y,
+                    settings_label,
+                    usize::from(settings_width),
+                    style,
+                );
+                hits.notepad_settings_buttons.push((pane, settings_button));
+                controls_left = settings_button.x;
+            }
         }
         let title_limit = if controls_left < body.right() {
             controls_left.saturating_sub(body.x).saturating_sub(1)

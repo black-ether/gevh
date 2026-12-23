@@ -1204,9 +1204,13 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             let id = app.live().unwrap().shell.expect("managed launch shell");
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 32);
             assert_eq!(app.kind(), pane::Kind::Shell(id));
+            assert_eq!(app.live().unwrap().state, Lifecycle::Waiting);
+            assert_eq!(app.live().unwrap().status, "Waiting for recording");
             let mut term = Terminal::new(TestBackend::new(160, 55)).unwrap();
             term.draw(|f| crate::draw(f, &mut app)).unwrap();
-            assert!(term.backend().to_string().contains("Waiting for recording"));
+            let rendered = term.backend().to_string();
+            // Waiting placeholders have no session metadata for the bottom status.
+            assert!(!rendered.contains("Waiting for recording"), "{rendered}");
             assert!(app.hits.timeline_track.is_none() && app.hits.playback_buttons.is_empty());
             let detail = app.hits.live_buttons[0].0;
             app.toggle_live(detail);

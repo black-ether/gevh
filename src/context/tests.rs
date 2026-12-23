@@ -373,12 +373,14 @@ fn input_detail_keeps_call_arguments_and_results_separate() {
     app.view_mut().sel = Some(5);
     let screen = render(&mut app, 120, 24).to_string();
     assert!(
-        screen.contains("read_file") && screen.contains("PLAN.md") && !screen.contains("Completed")
+        screen.contains("read_file")
+            && screen.contains("Cargo.toml")
+            && !screen.contains("Completed")
     );
     assert_eq!(app.hits.file_links.len(), 1);
     app.view_mut().sel = Some(6);
     let screen = render(&mut app, 120, 24).to_string();
-    assert!(screen.contains("Completed") && !screen.contains("PLAN.md"));
+    assert!(screen.contains("Completed") && !screen.contains("Cargo.toml"));
     assert!(app.hits.file_links.is_empty());
 }
 
