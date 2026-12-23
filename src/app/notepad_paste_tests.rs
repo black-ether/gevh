@@ -286,6 +286,15 @@ fn closed_destination_disables_paste_without_redirecting() {
     app.notepad_paste_target = Some(selected);
     assert!(app.paste_notepad_to_terminal(right));
 
+    // PTY delivery is asynchronous (Q4-P7b-C5b): establish that the accepted
+    // paste was actually delivered before closing the destination, instead
+    // of racing the writer thread against termination, which would cancel
+    // the queued operation and leave no input record.
+    assert!(
+        app.ws.shells[&selected].wait_for_input_idle(std::time::Duration::from_secs(5)),
+        "accepted paste was not delivered before the destination closed"
+    );
+
     app.terminate_terminal(selected);
     draw_text(&mut app, 100, 30);
     assert!(app.hits.notepad_paste_buttons.is_empty());

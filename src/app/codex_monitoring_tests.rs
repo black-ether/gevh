@@ -1478,8 +1478,16 @@ fn closing_final_external_session_tab_does_not_kill_harness_or_rebind_on_discove
     assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
     assert_eq!(app.kind_in(pane), pane::Kind::Empty);
     assert!(!app.win.views.contains(view));
-    assert!(app.ws.get(id).is_none());
-    assert!(app.ws.is_removed_recording(&path));
+    // Q4-P7b-C2 superseded the old remove-on-close expectation: closing the
+    // final Session view purges dependents but always retains the workspace
+    // record (see fix-q4-p7b-c2-1223-1631.md and close_tests). The record is
+    // therefore still present and not marked removed; what must not happen
+    // is the harness being killed or a fresh tab/binding appearing.
+    assert!(
+        app.ws.get(id).is_some(),
+        "closing the final view retains the session record"
+    );
+    assert!(!app.ws.is_removed_recording(&path));
 
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
     terminal
@@ -1506,7 +1514,9 @@ fn closing_final_external_session_tab_does_not_kill_harness_or_rebind_on_discove
         app.tick();
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(record_for_thread(&app, "thread-close"), None);
+    // Discovery does not rebind: the retained record keeps its identity and
+    // no new tab is created for it.
+    assert_eq!(record_for_thread(&app, "thread-close"), Some(id));
     assert!(app.win.tab_strip(pane).unwrap().tabs().is_empty());
     assert_eq!(app.kind_in(pane), pane::Kind::Empty);
     assert!(std::fs::metadata(&path).unwrap().len() > 0);

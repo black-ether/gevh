@@ -1202,7 +1202,12 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 app.bind_session_view(view, waiting);
             }
             let id = app.live().unwrap().shell.expect("managed launch shell");
-            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 32);
+            // No Esc keypress here: the pane already shows the shell, so an
+            // Esc would be forwarded straight to the PTY, where a POSIX
+            // shell's line editor holds it as a pending meta prefix and
+            // consumes the first byte of the next pasted command (measured
+            // on Linux/dash: "echo PTY_READY" executed as "cho"). cmd.exe
+            // absorbs a lone Esc harmlessly, which hid this on Windows.
             assert_eq!(app.kind(), pane::Kind::Shell(id));
             assert_eq!(app.live().unwrap().state, Lifecycle::Waiting);
             assert_eq!(app.live().unwrap().status, "Waiting for recording");

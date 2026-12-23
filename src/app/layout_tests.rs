@@ -189,7 +189,21 @@ fn other_shell() -> std::path::PathBuf {
 
 #[cfg(not(windows))]
 fn other_shell() -> std::path::PathBuf {
-    std::path::PathBuf::from("/bin/sh")
+    // The fixture needs a real shell that differs from the detected default:
+    // on hosts whose default already is /bin/sh (e.g. Linux launched under
+    // dash), returning /bin/sh would make the two "types" identical.
+    let default = crate::shell::executable();
+    [
+        "/bin/bash",
+        "/bin/zsh",
+        "/bin/sh",
+        "/usr/bin/bash",
+        "/usr/bin/zsh",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|path| path.is_file() && *path != default)
+    .expect("the test needs a second installed shell distinct from the default")
 }
 
 fn shells_of(app: &App, pane: PaneId) -> Vec<std::path::PathBuf> {
@@ -388,7 +402,10 @@ fn an_unavailable_saved_shell_is_reported_not_replaced() {
         .unwrap();
     let text = terminal.backend().to_string();
     assert!(text.contains("shell unavailable"), "body:\n{text}");
-    assert!(text.contains("missing.exe"));
+    assert!(
+        text.contains(absent.file_name().unwrap().to_str().unwrap()),
+        "body names the missing shell:\n{text}"
+    );
     // The working terminal in the same pane is untouched.
     assert!(app.ws.shells.contains_key(&terminals[0]));
 }

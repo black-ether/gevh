@@ -12,6 +12,12 @@ fn duration_selection_diffs_do_not_leak_attributes_in_conpty() {
     app.open_prompt_workspace();
     app.restore_appearance("color_profile=Duration");
     let mut bytes = Vec::new();
+    // A fresh Terminal per size instead of Terminal::resize: resizing a
+    // Fixed viewport queries the backend size, and the crossterm backend
+    // answers that by interrogating the host terminal (ANSI 18t on Unix),
+    // which fails with WouldBlock in a headless test process. Writing each
+    // size into the same byte stream preserves what this test asserts: the
+    // SGR sequences emitted for every size.
     let mut terminal = Terminal::with_options(
         CrosstermBackend::new(&mut bytes),
         TerminalOptions {
@@ -35,9 +41,23 @@ fn duration_selection_diffs_do_not_leak_attributes_in_conpty() {
             app.settings_open = false;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
         }
-        terminal.resize(Rect::new(0, 0, 97, 24)).unwrap();
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        terminal.resize(Rect::new(0, 0, 110, 28)).unwrap();
+        drop(terminal);
+        let mut smaller = Terminal::with_options(
+            CrosstermBackend::new(&mut bytes),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 97, 24)),
+            },
+        )
+        .unwrap();
+        smaller.draw(|f| draw(f, &mut app)).unwrap();
+        drop(smaller);
+        terminal = Terminal::with_options(
+            CrosstermBackend::new(&mut bytes),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 28)),
+            },
+        )
+        .unwrap();
     }
     drop(terminal);
     let ansi = String::from_utf8(bytes).unwrap();
