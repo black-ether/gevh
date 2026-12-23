@@ -727,6 +727,12 @@ fn recorder_failure_does_not_affect_terminal_and_feedback_is_not_repeated() {
     };
     let (_pane, shell) = spawn_recorded_shell_with(&mut app, Some(dir.to_path_buf()), options);
     wait_for_output(&mut app, shell);
+    // The injected failure fires on the first write after two records.
+    // How many records a shell's startup output forms depends on how the
+    // host terminal chunks it (ConPTY emits several chunks; a POSIX shell
+    // may emit its prompt as one), so drive further records explicitly
+    // instead of assuming startup output alone reaches the threshold.
+    paste_and_wait(&mut app, shell, "REC_TRIGGER");
     wait_status(&mut app, shell, RecordingState::Incomplete);
     let path = app.ws.shells[&shell].recording_path().unwrap();
     let feedback = app.feedback.clone().expect("recording failure feedback");

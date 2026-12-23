@@ -161,10 +161,12 @@ fn terminals_in_two_panes_keep_working_directory_and_environment_separate() {
         !text_b.contains("PWD_A:"),
         "pane B never ran pane A's command"
     );
-    // Environment: A's variable does not leak into B.
-    assert!(text_a
-        .lines()
-        .any(|line| line.trim_start().starts_with("ENV_A:alpha")));
+    // Environment: A's variable does not leak into B. The output may share
+    // a line with the POSIX prompt ("# ENV_A:alpha") when the shell read
+    // the queued commands from its input buffer; the echoed command line
+    // cannot produce this text (it contains the variable name, not its
+    // value), so a containment check is exact here.
+    assert!(text_a.lines().any(|line| line.contains("ENV_A:alpha")));
     assert!(
         !text_b.contains("alpha"),
         "pane B sees pane A's environment:\n{text_b}"
@@ -410,7 +412,12 @@ fn text_selection_copies_with_ctrl_c_then_restores_interrupt() {
         let screen = tab.screen_snapshot();
         if screen.lines.iter().any(|line| {
             let text: String = line.iter().map(|cell| cell.text.as_str()).collect();
-            text.trim() == "SELECTION_DONE"
+            // The marker output may share a line with the POSIX prompt
+            // ("# SELECTION_DONE") when the shell read the queued commands
+            // from its input buffer; the echoed command line itself is
+            // excluded by the "echo" prefix check.
+            let text = text.trim();
+            text.ends_with("SELECTION_DONE") && !text.starts_with("echo")
         }) {
             assert!(screen.history >= 30);
             tab.scroll_to(1);
