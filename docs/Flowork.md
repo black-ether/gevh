@@ -82,7 +82,7 @@ Investigations do not modify production code unless explicitly authorized.
 - Tick requirements only when implemented and verified.
 - Account for required test targets, including those not run.
 - Repeat applicable baseline measurements under comparable conditions.
-- Follow relevant verification and CI invariants in `docs/ENGINEERING.md`.
+- Follow repository-specific verification and CI requirements where applicable.
 
 If local verification cannot cover the risk, dispatch CI on a work branch when authorized.
 
