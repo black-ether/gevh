@@ -302,7 +302,14 @@ fn run_marker(app: &mut App, shell: ShellId, marker: &str) {
     pump_until(
         app,
         shell,
-        |text| text.lines().any(|line| line.trim() == marker),
+        |text| {
+            text.lines().any(|line| {
+                // The marker output may share a line with the POSIX
+                // prompt ("# MARKER"); exclude the echoed command line.
+                let line = line.trim();
+                line.ends_with(marker) && !line.starts_with("echo")
+            })
+        },
         &format!("shell never printed {marker}"),
     );
 }

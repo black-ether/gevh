@@ -521,11 +521,11 @@ fn playback_with_a_real_shell_and_resized_workspace() {
         if app.pump_shells() {
             let snapshot = app.ws.shells[&shell].screen_snapshot();
             if snapshot.lines.iter().any(|line| {
-                line.iter()
-                    .map(|c| c.text.as_str())
-                    .collect::<String>()
-                    .trim()
-                    == "GEVH_PLAYBACK_OK"
+                let text: String = line.iter().map(|c| c.text.as_str()).collect();
+                // The output may share a line with the POSIX prompt
+                // ("# GEVH_PLAYBACK_OK"); exclude the echoed command line.
+                let text = text.trim();
+                text.ends_with("GEVH_PLAYBACK_OK") && !text.starts_with("echo")
             }) {
                 break;
             }
