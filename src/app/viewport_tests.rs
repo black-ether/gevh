@@ -795,7 +795,7 @@ fn a_hidden_shell_keeps_running_while_its_neighbour_is_zoomed() {
 
     {
         let tab = app.ws.shells.get_mut(&shell).unwrap();
-        tab.paste("echo ZOOM_BACKGROUND");
+        tab.paste("echo ZOOM_BACKGROUND").unwrap();
         tab.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
     let painted = |app: &App| {

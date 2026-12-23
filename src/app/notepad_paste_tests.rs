@@ -338,6 +338,138 @@ fn empty_note_disables_paste_and_does_not_write() {
 }
 
 #[test]
+fn notepad_paste_refuses_delimiters_and_control_characters_without_writing() {
+    let dir = temp_dir("notepad-paste-unsafe-content");
+    let mut app = App::new();
+    let left = app.win.layout.focus();
+    let right = app.win.layout.split(left, Dir::Horizontal, 0.5).unwrap();
+    let shell = spawn_tab_in(&mut app, dir.path(), left);
+    let path = recording_path(&app, shell);
+    app.ws
+        .shells
+        .get_mut(&shell)
+        .unwrap()
+        .feed(b"\x1b[?2004h");
+    let cases = [
+        (
+            "safe\n\x1b[201~\necho SYNTHETIC_COMMAND\n",
+            "bracketed-paste delimiter",
+        ),
+        ("\x1b[200~payload", "bracketed-paste delimiter"),
+        ("before\x03after", "U+0003"),
+        ("before\x1bafter", "U+001B"),
+        ("before\x7fafter", "U+007F"),
+        ("before\u{0085}after", "U+0085"),
+        ("before\u{009b}201~after", "U+009B"),
+    ];
+    for (payload, expected) in cases {
+        app.add_notepad_tab(right);
+        app.handle_paste(payload);
+        app.notepad_paste_target = Some(shell);
+        assert_eq!(app.focused_notepad_text().as_deref(), Some(payload));
+        app.feedback = None;
+        assert!(!app.paste_notepad_to_terminal(right), "{payload:?}");
+        assert!(
+            app.feedback
+                .as_deref()
+                .is_some_and(|feedback| feedback.contains(expected)),
+            "expected {expected:?} in feedback for {payload:?}, got {:?}",
+            app.feedback
+        );
+        assert_eq!(app.focused_notepad_text().as_deref(), Some(payload));
+        assert_eq!(app.notepad_paste_target, Some(shell));
+    }
+    drop(app);
+    assert!(inputs(&path).is_empty(), "{:?}", inputs(&path));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn notepad_paste_refuses_unsafe_content_loaded_from_note_file() {
+    let dir = temp_dir("notepad-paste-loaded-unsafe");
+    let notes = dir.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let mut app = App::new();
+    app.configure_notes_directory(notes.clone());
+    let left = app.win.layout.focus();
+    let right = app.win.layout.split(left, Dir::Horizontal, 0.5).unwrap();
+    let shell = spawn_tab_in(&mut app, dir.path(), left);
+    let path = recording_path(&app, shell);
+    app.ws
+        .shells
+        .get_mut(&shell)
+        .unwrap()
+        .feed(b"\x1b[?2004h");
+    let cases = [
+        (
+            "unsafeend",
+            "safe\n\x1b[201~\necho SYNTHETIC_COMMAND\n",
+            "bracketed-paste delimiter",
+        ),
+        ("unsafectrl", "prefix\x03suffix\nline", "U+0003"),
+        ("unsafedel", "prefix\x7fsuffix", "U+007F"),
+        ("unsafec1", "prefix\u{0085}suffix", "U+0085"),
+        ("unsafenul", "prefix\x00suffix", "U+0000"),
+    ];
+    for (stem, content, expected) in cases {
+        let id = NoteId::parse(stem).unwrap();
+        let file = notes.join(format!("{stem}.txt"));
+        std::fs::write(&file, content).unwrap();
+        app.open_saved_note(right, id).expect("open saved note");
+        assert_eq!(app.focused_notepad_text().as_deref(), Some(content));
+        app.notepad_paste_target = Some(shell);
+        app.feedback = None;
+        assert!(!app.paste_notepad_to_terminal(right), "{stem}");
+        assert!(
+            app.feedback
+                .as_deref()
+                .is_some_and(|feedback| feedback.contains(expected)),
+            "expected {expected:?} in feedback for {stem}, got {:?}",
+            app.feedback
+        );
+        assert_eq!(app.focused_notepad_text().as_deref(), Some(content));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    }
+    drop(app);
+    assert!(inputs(&path).is_empty(), "{:?}", inputs(&path));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn notepad_paste_preserves_safe_loaded_newlines_and_unicode() {
+    let dir = temp_dir("notepad-paste-loaded-safe");
+    let notes = dir.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let mut app = App::new();
+    app.configure_notes_directory(notes.clone());
+    let left = app.win.layout.focus();
+    let right = app.win.layout.split(left, Dir::Horizontal, 0.5).unwrap();
+    let shell = spawn_tab_in(&mut app, dir.path(), left);
+    let path = recording_path(&app, shell);
+    app.ws
+        .shells
+        .get_mut(&shell)
+        .unwrap()
+        .feed(b"\x1b[?2004h");
+    let content = "  indented\r\n\tline café αβ😀\rlast\nline";
+    let id = NoteId::parse("safenote").unwrap();
+    std::fs::write(notes.join("safenote.txt"), content).unwrap();
+    app.open_saved_note(right, id).expect("open saved note");
+    app.notepad_paste_target = Some(shell);
+    assert!(app.paste_notepad_to_terminal(right));
+    assert_eq!(app.focused_notepad_text().as_deref(), Some(content));
+    drop(app);
+    assert_eq!(
+        inputs(&path),
+        vec![(
+            "paste".into(),
+            format!("\x1b[200~{content}\x1b[201~").into_bytes()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
 fn multiline_delivery_is_refused_without_bracketed_paste_but_single_line_is_allowed() {
     let dir = temp_dir("notepad-paste-unsafe");
     let mut app = App::new();

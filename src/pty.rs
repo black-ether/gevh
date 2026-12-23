@@ -13,6 +13,7 @@ mod paste_tests;
 pub(crate) mod recording;
 pub(crate) mod retention;
 
+pub(crate) use input::{validate_paste_text, PasteRejection};
 pub(crate) use recording::{
     CaptureOptions, InputOrigin, RecorderOptions, StartInfo, TerminalRecorder,
     TerminalRecorderHandle,
@@ -1003,7 +1004,7 @@ mod recording_transport_tests {
             screen_text(&tab)
         );
 
-        tab.paste("recorded-input");
+        tab.paste("recorded-input").unwrap();
         tab.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         tab.resize(100, 30);
         tab.resize(100, 30);

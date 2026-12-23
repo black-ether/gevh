@@ -1275,7 +1275,8 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                     .shells
                     .get_mut(&id)
                     .unwrap()
-                    .paste("echo PTY_READY\r");
+                    .paste("echo PTY_READY\r")
+                    .unwrap();
                 until(&mut app, |a| {
                     a.ws.shells[&id].screen_snapshot().lines.iter().any(|row| {
                         row.iter()
@@ -1296,7 +1297,8 @@ with open(sys.argv[1],'wb',buffering=0) as out:
                 .shells
                 .get_mut(&id)
                 .unwrap()
-                .paste(if complete { "exit\r" } else { "exit 7\r" });
+                .paste(if complete { "exit\r" } else { "exit 7\r" })
+                .unwrap();
             until(&mut app, |a| a.live().unwrap().reader.is_none());
             assert_eq!(app.detail_id(detail), Some(first));
             let status = &app.live().unwrap().status;

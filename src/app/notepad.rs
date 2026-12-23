@@ -1025,6 +1025,10 @@ impl App {
             self.feedback = Some("Nothing to paste · note is empty".into());
             return false;
         }
+        if let Err(rejection) = crate::pty::validate_paste_text(&text) {
+            self.feedback = Some(format!("Note paste refused · {}", rejection.reason()));
+            return false;
+        }
         let target = match self.notepad_paste_target {
             Some(shell) if self.notepad_paste_destination_available(shell) => shell,
             Some(_) => {
@@ -1040,7 +1044,6 @@ impl App {
                 destination.shell
             }
         };
-        let multiline = text.contains(['\n', '\r']);
         let label = self
             .terminal_title(target)
             .unwrap_or_else(|| "terminal".to_owned());
@@ -1052,12 +1055,16 @@ impl App {
             self.feedback = Some("Paste unavailable · destination closed".into());
             return false;
         }
-        if multiline && !tab.bracketed_paste() {
-            self.feedback =
-                Some("Multiline paste refused · terminal has not enabled bracketed paste".into());
+        let result = tab.paste_notepad(&text);
+        if let Err(rejection) = result {
+            self.feedback = Some(match rejection {
+                crate::pty::PasteRejection::MultilineRequiresBracketedPaste => {
+                    "Multiline paste refused · terminal has not enabled bracketed paste".into()
+                }
+                rejection => format!("Note paste refused · {}", rejection.reason()),
+            });
             return false;
         }
-        tab.paste(&text);
         self.feedback = Some(format!("Pasted note to {label}"));
         true
     }

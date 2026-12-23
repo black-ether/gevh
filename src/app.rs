@@ -2483,8 +2483,13 @@ impl App {
                 self.prompt.paste(text)
             }
             pane::Kind::Shell(shell_id) => {
-                if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
-                    tab.paste(text);
+                let result = self
+                    .ws
+                    .shells
+                    .get_mut(&shell_id)
+                    .map(|tab| tab.paste(text));
+                if let Some(Err(rejection)) = result {
+                    self.feedback = Some(format!("Paste refused · {}", rejection.reason()));
                 }
             }
             pane::Kind::Notepad | pane::Kind::Empty => self.handle_notepad_paste(text),

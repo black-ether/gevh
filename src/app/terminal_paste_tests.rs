@@ -92,6 +92,45 @@ fn spawn_tab_in(app: &mut App, dir: &std::path::Path, pane: crate::bsp::PaneId) 
 }
 
 #[test]
+fn clipboard_paste_to_terminal_refuses_unsafe_content_without_recording() {
+    let dir = temp_dir("paste-clipboard-unsafe");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let shell = spawn_tab_in(&mut app, dir.path(), pane);
+    let path = app.ws.shells[&shell]
+        .recording_path()
+        .unwrap()
+        .to_path_buf();
+    app.ws
+        .shells
+        .get_mut(&shell)
+        .unwrap()
+        .feed(b"\x1b[?2004h");
+    let cases = [
+        ("safe\n\x1b[201~\necho SYNTHETIC_COMMAND\n", "bracketed-paste"),
+        ("\x1b[200~payload", "bracketed-paste"),
+        ("before\x03after", "U+0003"),
+        ("before\x1bafter", "U+001B"),
+        ("before\x7fafter", "U+007F"),
+        ("before\u{0085}after", "U+0085"),
+    ];
+    for (payload, expected) in cases {
+        app.feedback = None;
+        app.handle_paste(payload);
+        assert!(
+            app.feedback
+                .as_deref()
+                .is_some_and(|feedback| feedback.contains(expected)),
+            "expected {expected:?} in feedback for {payload:?}, got {:?}",
+            app.feedback
+        );
+    }
+    drop(app);
+    assert!(inputs(&path).is_empty(), "{:?}", inputs(&path));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
 fn multiple_panes_respect_each_negotiated_paste_mode_and_destination() {
     let dir = temp_dir("paste-panes");
     let mut app = App::new();

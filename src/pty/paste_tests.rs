@@ -113,15 +113,15 @@ fn paste_respects_negotiated_mode_and_changes_during_operation() {
     let mut tab = spawn_recording_tab(dir.path());
     let first = "one\n  two\tcafé αβ😀\n\nthree";
     tab.feed(b"\x1b[?2004h");
-    tab.paste(first);
+    tab.paste(first).unwrap();
     tab.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     tab.feed(b"\x1b[?2004l");
     let second = "raw\nlines\tαβ";
-    tab.paste(second);
+    tab.paste(second).unwrap();
     tab.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     tab.feed(b"\x1b[?2004h");
     let third = "again\nframed";
-    tab.paste(third);
+    tab.paste(third).unwrap();
 
     let (all, inputs) = finish(tab);
     assert!(
@@ -159,7 +159,7 @@ fn multiline_paste_with_mode_disabled_is_exact_raw_payload() {
     let dir = temp_dir("paste-disabled");
     let mut tab = spawn_recording_tab(dir.path());
     let payload = "first\n\n\tsecond café αβ😀\nthird";
-    tab.paste(payload);
+    tab.paste(payload).unwrap();
     let (all, inputs) = finish(tab);
     assert!(
         all.iter().all(|record| record["kind"] != "recording_gap"),
@@ -178,13 +178,96 @@ fn multiline_paste_with_mode_disabled_is_exact_raw_payload() {
 }
 
 #[test]
+fn paste_refuses_unsafe_content_without_writing_or_recording() {
+    let dir = temp_dir("paste-unsafe");
+    let mut tab = spawn_recording_tab(dir.path());
+    tab.feed(b"\x1b[?2004h");
+    let unsafe_payloads = [
+        "safe\n\x1b[201~\necho SYNTHETIC_COMMAND\n",
+        "\x1b[200~payload",
+        "before\x03after",
+        "before\x1bafter",
+        "before\x7fafter",
+        "before\x00after",
+        "before\x07after",
+        "before\x0bafter",
+        "before\x0cafter",
+        "before\u{0085}after",
+        "before\u{009b}201~after",
+    ];
+    for payload in unsafe_payloads {
+        assert!(tab.paste(payload).is_err(), "{payload:?}");
+    }
+    let (all, inputs) = finish(tab);
+    assert!(
+        all.iter().all(|record| record["kind"] != "input"),
+        "unsafe pastes must not produce input records: {all:#?}"
+    );
+    assert!(inputs.is_empty(), "{inputs:?}");
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn paste_preserves_safe_unicode_tabs_indentation_and_newline_forms() {
+    let dir = temp_dir("paste-safe-newlines");
+    let mut tab = spawn_recording_tab(dir.path());
+    let payload = "  indented\r\n\tline café αβ😀\rlast\nline";
+    tab.feed(b"\x1b[?2004h");
+    tab.paste(payload).unwrap();
+    let (all, inputs) = finish(tab);
+    assert!(
+        all.iter().all(|record| record["kind"] != "recording_gap"),
+        "{all:#?}"
+    );
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin == "paste")
+        .collect();
+    assert_eq!(
+        inputs,
+        vec![(
+            "paste".into(),
+            format!("\x1b[200~{payload}\x1b[201~").into_bytes()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn interactive_control_keys_bypass_paste_validation() {
+    let dir = temp_dir("paste-interactive-keys");
+    let mut tab = spawn_recording_tab(dir.path());
+    tab.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    tab.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    tab.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (all, inputs) = finish(tab);
+    assert!(
+        all.iter().all(|record| record["kind"] != "recording_gap"),
+        "{all:#?}"
+    );
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin == "key")
+        .collect();
+    assert_eq!(
+        inputs,
+        vec![
+            ("key".into(), vec![0x03]),
+            ("key".into(), vec![0x1b]),
+            ("key".into(), vec![0x0d]),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
 fn long_multiline_paste_is_one_framed_write_and_one_recording_event() {
     let dir = temp_dir("paste-long");
     let mut tab = spawn_recording_tab(dir.path());
     let payload = long_payload(50 * 1024);
     assert!(payload.len() >= 50 * 1024);
     tab.feed(b"\x1b[?2004h");
-    tab.paste(&payload);
+    tab.paste(&payload).unwrap();
     let (all, inputs) = finish(tab);
     let mut expected = b"\x1b[200~".to_vec();
     expected.extend_from_slice(payload.as_bytes());

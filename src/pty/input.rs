@@ -6,16 +6,70 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseButton, MouseEventKind as Mouse,
 };
 
+/// Why a text paste was refused before any terminal write or recording event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PasteRejection {
+    BracketedPasteDelimiter,
+    ControlCharacter(char),
+    MultilineRequiresBracketedPaste,
+}
+
+impl PasteRejection {
+    /// Short reason suitable for user-facing feedback.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::BracketedPasteDelimiter => "embedded bracketed-paste delimiter".into(),
+            Self::ControlCharacter(character) => {
+                format!("terminal control character U+{:04X}", *character as u32)
+            }
+            Self::MultilineRequiresBracketedPaste => {
+                "multiline text requires bracketed paste".into()
+            }
+        }
+    }
+}
+
+/// Validate text before it is encoded as a paste payload. Printable Unicode,
+/// spaces, tabs and `\r`/`\n` newlines are preserved exactly; C0 controls
+/// (except tab/newline/carriage return), DEL and C1 controls are refused rather
+/// than stripped. Embedded bracketed-paste delimiters are refused explicitly.
+pub(crate) fn validate_paste_text(text: &str) -> Result<(), PasteRejection> {
+    if text.contains("\x1b[200~") || text.contains("\x1b[201~") {
+        return Err(PasteRejection::BracketedPasteDelimiter);
+    }
+    if let Some(character) = text
+        .chars()
+        .find(|character| character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
+    {
+        return Err(PasteRejection::ControlCharacter(character));
+    }
+    Ok(())
+}
+
 impl InputModes {
-    /// Encode one logical paste operation for the child. When the child has
-    /// negotiated bracketed paste, the whole payload is framed once; otherwise
-    /// it is delivered as raw text. Newlines are never converted to key events.
-    fn paste(self, text: &str) -> Vec<u8> {
-        if self.paste {
+    /// Encode one logical paste operation from this single captured mode
+    /// snapshot. When the child has negotiated bracketed paste, the whole
+    /// payload is framed once; otherwise it is delivered as raw text. Newlines
+    /// are never converted to key events. `require_bracketed_multiline` applies
+    /// Notepad's multiline safety policy using the same snapshot as framing.
+    ///
+    /// The child process can still change its mode concurrently with or after
+    /// this snapshot: the snapshot keeps this delivery's check and framing
+    /// consistent, not the child's future mode.
+    fn paste(
+        self,
+        text: &str,
+        require_bracketed_multiline: bool,
+    ) -> Result<Vec<u8>, PasteRejection> {
+        validate_paste_text(text)?;
+        if require_bracketed_multiline && text.contains(['\n', '\r']) && !self.paste {
+            return Err(PasteRejection::MultilineRequiresBracketedPaste);
+        }
+        Ok(if self.paste {
             format!("\x1b[200~{text}\x1b[201~").into_bytes()
         } else {
             text.as_bytes().to_vec()
-        }
+        })
     }
 
     // Coordinates supplied by the workspace are zero-based content cells.
@@ -95,14 +149,19 @@ impl PtyTab {
     pub(crate) fn key(&mut self, key: KeyEvent) {
         self.write(InputOrigin::Key, &encode_key(key, self.modes()));
     }
-    /// Deliver one complete text payload to this terminal in a single write
-    /// and flush. Reusable for future programmatic text delivery.
-    pub(crate) fn paste(&mut self, text: &str) {
-        self.write(InputOrigin::Paste, &self.modes().paste(text));
+    /// Deliver one complete validated text payload to this terminal in a single
+    /// write and flush. Reusable for clipboard and future programmatic paste.
+    pub(crate) fn paste(&mut self, text: &str) -> Result<(), PasteRejection> {
+        let payload = self.modes().paste(text, false)?;
+        self.write(InputOrigin::Paste, &payload);
+        Ok(())
     }
-    /// Whether the child has negotiated bracketed paste (mode 2004).
-    pub(crate) fn bracketed_paste(&self) -> bool {
-        self.modes().paste
+    /// Deliver Notepad text using one captured mode snapshot for both the
+    /// multiline bracketed-paste requirement and payload framing.
+    pub(crate) fn paste_notepad(&mut self, text: &str) -> Result<(), PasteRejection> {
+        let payload = self.modes().paste(text, true)?;
+        self.write(InputOrigin::Paste, &payload);
+        Ok(())
     }
     pub(crate) fn history_wheel(&mut self, event: Mouse) {
         match event {
@@ -312,13 +371,81 @@ mod tests {
         let mut pad = KeyEvent::new(KeyCode::Char('9'), N);
         pad.state = KeyEventState::KEYPAD;
         assert_eq!(encode_key(pad, m), b"\x1bOy");
-        assert_eq!(m.paste("a\nb"), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(
+            m.paste("a\nb", true).unwrap(),
+            b"\x1b[200~a\nb\x1b[201~"
+        );
         emulator.feed(b"\x1b[?1000;1006h");
         assert_eq!(wheel(&emulator).unwrap(), b"\x1b[<65;4;5M");
         emulator.feed(b"\x1b[?1000;1007;1;2004l");
         assert_eq!(wheel(&emulator), None);
-        assert_eq!(emulator.modes().paste("a\nb"), b"a\nb");
+        assert_eq!(emulator.modes().paste("a\nb", false).unwrap(), b"a\nb");
+        assert_eq!(
+            emulator.modes().paste("a\nb", true),
+            Err(PasteRejection::MultilineRequiresBracketedPaste)
+        );
         emulator.feed(b"\x1b[?47l\x1b[?1007h");
         assert_eq!(wheel(&emulator), None);
+    }
+
+    #[test]
+    fn paste_validation_and_snapshot_policy_are_shared() {
+        use super::super::emulator::Emulator;
+        let framed = InputModes {
+            paste: true,
+            ..Default::default()
+        };
+        let raw = InputModes::default();
+        for modes in [framed, raw] {
+            assert_eq!(
+                modes.paste("a\x1b[201~b", false),
+                Err(PasteRejection::BracketedPasteDelimiter)
+            );
+            assert_eq!(
+                modes.paste("a\x1b[200~b", false),
+                Err(PasteRejection::BracketedPasteDelimiter)
+            );
+            assert_eq!(
+                modes.paste("a\x03b", false),
+                Err(PasteRejection::ControlCharacter('\x03'))
+            );
+            assert_eq!(
+                modes.paste("a\x1bb", false),
+                Err(PasteRejection::ControlCharacter('\x1b'))
+            );
+            assert_eq!(
+                modes.paste("a\x7fb", false),
+                Err(PasteRejection::ControlCharacter('\x7f'))
+            );
+            assert_eq!(
+                modes.paste("a\u{0085}b", false),
+                Err(PasteRejection::ControlCharacter('\u{0085}'))
+            );
+            assert_eq!(
+                modes.paste("a\x00b", false),
+                Err(PasteRejection::ControlCharacter('\0'))
+            );
+        }
+        assert!(framed
+            .paste("  café\tαβ😀\r\n\tindent\n", true)
+            .is_ok());
+        assert_eq!(
+            raw.paste("  café\tαβ😀\r\n\tindent\n", true),
+            Err(PasteRejection::MultilineRequiresBracketedPaste)
+        );
+        assert!(raw.paste("  café\tαβ😀", true).is_ok());
+        let mut emulator = Emulator::with_history(4, 40, 10);
+        let disabled = emulator.modes();
+        emulator.feed(b"\x1b[?2004h");
+        let enabled = emulator.modes();
+        assert_eq!(
+            disabled.paste("a\nb", true),
+            Err(PasteRejection::MultilineRequiresBracketedPaste)
+        );
+        assert_eq!(
+            enabled.paste("a\nb", true).unwrap(),
+            b"\x1b[200~a\nb\x1b[201~"
+        );
+        assert_eq!(disabled.paste("single", true).unwrap(), b"single");
     }
 }

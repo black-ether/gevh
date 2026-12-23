@@ -72,7 +72,8 @@ fn paste_and_wait(app: &mut App, shell: ShellId, marker: &str) {
         .shells
         .get_mut(&shell)
         .unwrap()
-        .paste(&format!(" echo {marker}\r"));
+        .paste(&format!(" echo {marker}\r"))
+        .unwrap();
     pump_until(
         app,
         shell,
@@ -293,7 +294,7 @@ fn newly_spawned_terminal_gets_a_new_recording_identity() {
 
 fn run_marker(app: &mut App, shell: ShellId, marker: &str) {
     let tab = app.ws.shells.get_mut(&shell).unwrap();
-    tab.paste(&format!(" echo {marker}"));
+    tab.paste(&format!(" echo {marker}")).unwrap();
     tab.key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
