@@ -91,7 +91,17 @@ impl App {
         for tab in removed {
             self.forget_tab_state(tab);
         }
+        let mut input_feedback = None;
+        if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
+            let _ = tab.close_input();
+            while let Some(message) = tab.take_input_feedback() {
+                input_feedback = Some(message);
+            }
+        }
         self.ws.remove_terminal(shell_id);
+        if let Some(message) = input_feedback {
+            self.feedback = Some(message);
+        }
         self.win.pending_shells.remove(&shell_id);
         if self
             .shell_scroll_drag
@@ -443,7 +453,9 @@ impl App {
     }
 
     pub(super) fn open_shell_with(&mut self, shell: &std::path::Path) {
-        let _ = self.try_open_shell(shell);
+        if let Err(error) = self.try_open_shell(shell) {
+            self.feedback = Some(format!("Cannot open terminal · {error}"));
+        }
     }
 
     pub(super) fn try_open_shell(&mut self, shell: &std::path::Path) -> std::io::Result<()> {

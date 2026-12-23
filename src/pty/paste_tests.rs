@@ -3,6 +3,7 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 fn temp_dir(label: &str) -> crate::temp::TestDir {
     crate::temp::TestDir::new(label)
@@ -74,7 +75,92 @@ fn spawn_recording_tab(dir: &std::path::Path) -> PtyTab {
     .unwrap()
 }
 
+fn spawn_consuming_recording_tab(dir: &std::path::Path) -> PtyTab {
+    let (shell, command) = if cfg!(windows) {
+        let mut command = CommandBuilder::new("cmd.exe");
+        command.args(["/d", "/c", "findstr /r /c:.* >nul"]);
+        (std::path::PathBuf::from("cmd.exe"), command)
+    } else {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "cat >/dev/null"]);
+        (std::path::PathBuf::from("/bin/sh"), command)
+    };
+    PtyTab::spawn_command_with_recording(
+        100,
+        30,
+        &shell,
+        command,
+        Some(dir.to_path_buf()),
+        RecorderOptions::default(),
+    )
+    .unwrap()
+}
+
+fn spawn_nonreading_recording_tab(dir: &std::path::Path, seconds: u32) -> PtyTab {
+    let (shell, command) = if cfg!(windows) {
+        let mut command = CommandBuilder::new("cmd.exe");
+        let count = seconds.max(1);
+        command.args(["/d", "/c", &format!("ping -n {count} 127.0.0.1 >nul")]);
+        (std::path::PathBuf::from("cmd.exe"), command)
+    } else {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", &format!("sleep {seconds}")]);
+        (std::path::PathBuf::from("/bin/sh"), command)
+    };
+    PtyTab::spawn_command_with_recording(
+        100,
+        30,
+        &shell,
+        command,
+        Some(dir.to_path_buf()),
+        RecorderOptions::default(),
+    )
+    .unwrap()
+}
+
+fn spawn_slow_consuming_recording_tab(dir: &std::path::Path) -> PtyTab {
+    let (shell, command) = if cfg!(windows) {
+        let mut command = CommandBuilder::new("cmd.exe");
+        command.args([
+            "/d",
+            "/c",
+            "ping -n 2 127.0.0.1 >nul & findstr /r /c:.* >nul",
+        ]);
+        (std::path::PathBuf::from("cmd.exe"), command)
+    } else {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "sleep 0.2; cat >/dev/null"]);
+        (std::path::PathBuf::from("/bin/sh"), command)
+    };
+    PtyTab::spawn_command_with_recording(
+        100,
+        30,
+        &shell,
+        command,
+        Some(dir.to_path_buf()),
+        RecorderOptions::default(),
+    )
+    .unwrap()
+}
+
+fn wait_for_in_flight(tab: &PtyTab, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if tab.input_status().in_flight.is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn finish(tab: PtyTab) -> (Vec<Value>, Vec<(String, Vec<u8>)>) {
+    assert!(
+        tab.wait_for_input_idle(Duration::from_secs(5)),
+        "terminal input did not drain before recording finish"
+    );
     let path = tab.recording_path().unwrap().to_path_buf();
     drop(tab);
     let records = records(&path);
@@ -263,11 +349,19 @@ fn interactive_control_keys_bypass_paste_validation() {
 #[test]
 fn long_multiline_paste_is_one_framed_write_and_one_recording_event() {
     let dir = temp_dir("paste-long");
-    let mut tab = spawn_recording_tab(dir.path());
+    // Consuming child: this fixture verifies byte-exact delivery, framing and
+    // one recording event rather than OS pipe-buffer capacity.
+    let mut tab = spawn_consuming_recording_tab(dir.path());
     let payload = long_payload(50 * 1024);
     assert!(payload.len() >= 50 * 1024);
     tab.feed(b"\x1b[?2004h");
+    let enqueue_started = Instant::now();
     tab.paste(&payload).unwrap();
+    let enqueue_elapsed = enqueue_started.elapsed();
+    let delivery_started = Instant::now();
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    let delivery_elapsed = delivery_started.elapsed();
+    eprintln!("50KiB framed paste: enqueue={enqueue_elapsed:?} delivery={delivery_elapsed:?}");
     let (all, inputs) = finish(tab);
     let mut expected = b"\x1b[200~".to_vec();
     expected.extend_from_slice(payload.as_bytes());
@@ -286,5 +380,181 @@ fn long_multiline_paste_is_one_framed_write_and_one_recording_event() {
     assert_eq!(pastes.len(), 1);
     assert_eq!(pastes[0].1, expected);
     assert!(!pastes[0].1[6..6 + payload.len()].contains(&b'\r'));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn slow_consuming_child_eventually_receives_exact_ten_thousand_line_paste() {
+    let dir = temp_dir("paste-slow-ten-thousand");
+    let mut tab = spawn_slow_consuming_recording_tab(dir.path());
+    let mut payload = String::new();
+    for line in 0..10_000 {
+        payload.push_str(&format!("line {line}\talpha beta\n"));
+    }
+    tab.feed(b"\x1b[?2004h");
+    let enqueue_started = Instant::now();
+    tab.paste(&payload).unwrap();
+    let enqueue_elapsed = enqueue_started.elapsed();
+    assert!(
+        enqueue_elapsed < Duration::from_millis(500),
+        "large paste enqueue blocked for {enqueue_elapsed:?}"
+    );
+    let delivery_started = Instant::now();
+    assert!(
+        tab.wait_for_input_idle(Duration::from_secs(8)),
+        "slow child did not receive the paste within the external deadline"
+    );
+    let delivery_elapsed = delivery_started.elapsed();
+    eprintln!(
+        "slow ten-thousand-line paste: enqueue={enqueue_elapsed:?} delivery={delivery_elapsed:?}"
+    );
+    let (all, inputs) = finish(tab);
+    assert!(all.iter().all(|record| record["kind"] != "recording_gap"));
+    let pastes: Vec<_> = inputs
+        .iter()
+        .filter(|(origin, _)| origin == "paste")
+        .collect();
+    assert_eq!(pastes.len(), 1);
+    let mut expected = b"\x1b[200~".to_vec();
+    expected.extend_from_slice(payload.as_bytes());
+    expected.extend_from_slice(b"\x1b[201~");
+    assert_eq!(pastes[0].1, expected);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn non_reading_child_does_not_block_enqueue_or_termination() {
+    let dir = temp_dir("paste-nonreading");
+    let mut tab = spawn_nonreading_recording_tab(dir.path(), 5);
+    let payload = "x".repeat(8 * 1024 * 1024);
+    tab.feed(b"\x1b[?2004h");
+    let started = Instant::now();
+    tab.paste(&payload).unwrap();
+    let enqueue = started.elapsed();
+    assert!(
+        enqueue < Duration::from_secs(2),
+        "non-reading child blocked paste enqueue for {enqueue:?}"
+    );
+    let key_started = Instant::now();
+    tab.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert!(
+        key_started.elapsed() < Duration::from_secs(1),
+        "non-reading child blocked interactive key enqueue"
+    );
+    assert!(
+        wait_for_in_flight(&tab, Duration::from_secs(2)),
+        "writer never entered the blocked delivery"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let status = tab.input_status();
+    assert!(!status.writer_finished);
+    let drop_started = Instant::now();
+    drop(tab);
+    let termination = drop_started.elapsed();
+    eprintln!("non-reading child: enqueue={enqueue:?} termination={termination:?}");
+    assert!(
+        termination < Duration::from_secs(3),
+        "termination blocked for {termination:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn child_exit_is_observed_while_delivery_is_blocked() {
+    let dir = temp_dir("paste-child-exit");
+    let mut tab = spawn_nonreading_recording_tab(dir.path(), 2);
+    let payload = "y".repeat(8 * 1024 * 1024);
+    tab.feed(b"\x1b[?2004h");
+    tab.paste(&payload).unwrap();
+    assert!(
+        wait_for_in_flight(&tab, Duration::from_secs(2)),
+        "writer never entered blocked delivery before child exit"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(10);
+    while !tab.exited() {
+        assert!(
+            Instant::now() < deadline,
+            "child exit was not observed independently of the blocked writer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!("child exit observed after {:?}", started.elapsed());
+    let drop_started = Instant::now();
+    drop(tab);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(3),
+        "shutdown after child exit blocked for {:?}",
+        drop_started.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn repeated_blocked_terminals_terminate_within_bounded_time() {
+    let dir = temp_dir("paste-repeated-blocked");
+    let payload = "z".repeat(4 * 1024 * 1024);
+    let before = super::delivery::global_resource_snapshot();
+    for cycle in 0..3 {
+        let mut tab = spawn_nonreading_recording_tab(dir.path(), 5);
+        tab.feed(b"\x1b[?2004h");
+        tab.paste(&payload).unwrap();
+        assert!(
+            wait_for_in_flight(&tab, Duration::from_secs(2)),
+            "cycle {cycle}: writer did not enter blocked delivery"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(tab);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cycle {cycle}: blocked termination took {:?}",
+            started.elapsed()
+        );
+    }
+    let after = super::delivery::global_resource_snapshot();
+    eprintln!(
+        "repeated blocked terminals (3 cycles): registry before={before:?} after={after:?} limit={}",
+        super::delivery::MAX_LIVE_INPUT_WORKERS
+    );
+    assert!(
+        after.2 <= super::delivery::MAX_LIVE_INPUT_WORKERS,
+        "live input workers exceeded process-wide bound: {after:?}"
+    );
+    assert!(
+        after.0.saturating_sub(before.0) <= 3,
+        "repeated blocked terminals accumulated too many abandoned workers: before={before:?} after={after:?}"
+    );
+    assert!(
+        after
+            .1
+            .saturating_sub(before.1)
+            <= 3 * (4 * 1024 * 1024 + 12),
+        "repeated blocked terminals retained too many payload bytes: before={before:?} after={after:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn small_interactive_enqueue_latency_is_nonblocking() {
+    let dir = temp_dir("paste-small-enqueue");
+    let mut tab = spawn_consuming_recording_tab(dir.path());
+    let mut samples = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let started = Instant::now();
+        tab.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        samples.push(started.elapsed());
+    }
+    let total: Duration = samples.iter().sum();
+    let max = samples.iter().max().copied().unwrap_or_default();
+    let delivery_started = Instant::now();
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    let delivery_elapsed = delivery_started.elapsed();
+    eprintln!(
+        "small key enqueue (100): avg={:?} max={max:?} delivery={delivery_elapsed:?}",
+        total / samples.len() as u32
+    );
+    let _ = finish(tab);
     let _ = std::fs::remove_dir_all(dir.path());
 }

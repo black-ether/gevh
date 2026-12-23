@@ -55,6 +55,10 @@ impl App {
                 self.feedback = Some(message);
                 return;
             }
+            if let Some(message) = tab.take_input_feedback() {
+                self.feedback = Some(message);
+                return;
+            }
         }
     }
 

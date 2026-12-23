@@ -1,4 +1,5 @@
 //! Input is negotiated on the reader thread. Never use a rendered frame for modes.
+use super::delivery::InputRejection;
 use super::emulator::{InputModes, MouseEncoding as Encoding, MouseTracking as Tracking};
 use super::recording::InputOrigin;
 use super::PtyTab;
@@ -56,15 +57,24 @@ impl InputModes {
     /// The child process can still change its mode concurrently with or after
     /// this snapshot: the snapshot keeps this delivery's check and framing
     /// consistent, not the child's future mode.
-    fn paste(
+    pub(super) fn check_paste(
         self,
         text: &str,
         require_bracketed_multiline: bool,
-    ) -> Result<Vec<u8>, PasteRejection> {
+    ) -> Result<(), PasteRejection> {
         validate_paste_text(text)?;
         if require_bracketed_multiline && text.contains(['\n', '\r']) && !self.paste {
             return Err(PasteRejection::MultilineRequiresBracketedPaste);
         }
+        Ok(())
+    }
+
+    pub(super) fn paste(
+        self,
+        text: &str,
+        require_bracketed_multiline: bool,
+    ) -> Result<Vec<u8>, PasteRejection> {
+        self.check_paste(text, require_bracketed_multiline)?;
         Ok(if self.paste {
             format!("\x1b[200~{text}\x1b[201~").into_bytes()
         } else {
@@ -139,6 +149,13 @@ impl InputModes {
     }
 }
 
+// Interactive keys, mouse reports and clipboard paste encode from one mode
+// snapshot at acceptance, preserving their existing semantics. The child can
+// still change its mode before the queued write is delivered; that remaining
+// child-side race is inherent to blocking portable-pty writes. Notepad
+// multiline safety is rechecked from the current snapshot immediately before
+// delivery (with framing built from that same snapshot) so a delayed queued
+// paste cannot bypass a disabled bracketed-paste mode.
 impl PtyTab {
     fn modes(&self) -> InputModes {
         self.emulator
@@ -147,20 +164,26 @@ impl PtyTab {
             .unwrap_or_default()
     }
     pub(crate) fn key(&mut self, key: KeyEvent) {
-        self.write(InputOrigin::Key, &encode_key(key, self.modes()));
+        let bytes = encode_key(key, self.modes());
+        let _ = self.write(InputOrigin::Key, bytes);
     }
-    /// Deliver one complete validated text payload to this terminal in a single
-    /// write and flush. Reusable for clipboard and future programmatic paste.
-    pub(crate) fn paste(&mut self, text: &str) -> Result<(), PasteRejection> {
+    /// Queue one complete validated text payload. Clipboard paste keeps the
+    /// existing enqueue-time mode snapshot and final framing; the writer only
+    /// sends the already-encoded bytes.
+    pub(crate) fn paste(&mut self, text: &str) -> Result<(), InputRejection> {
         let payload = self.modes().paste(text, false)?;
-        self.write(InputOrigin::Paste, &payload);
-        Ok(())
+        self.write(InputOrigin::Paste, payload)
     }
-    /// Deliver Notepad text using one captured mode snapshot for both the
-    /// multiline bracketed-paste requirement and payload framing.
-    pub(crate) fn paste_notepad(&mut self, text: &str) -> Result<(), PasteRejection> {
-        let payload = self.modes().paste(text, true)?;
-        self.write(InputOrigin::Paste, &payload);
+    /// Validate Notepad content before acceptance, but defer the final mode
+    /// snapshot, multiline check and framing to the writer immediately before
+    /// delivery so a delayed queued paste cannot bypass a mode change.
+    pub(crate) fn paste_notepad(&mut self, text: &str) -> Result<(), InputRejection> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.modes().check_paste(text, true)?;
+        self.input.enqueue_notepad(text)?;
+        self.scroll_to(0);
         Ok(())
     }
     pub(crate) fn history_wheel(&mut self, event: Mouse) {
@@ -183,11 +206,11 @@ impl PtyTab {
         {
             // Passive motion can cross a viewport scrolled with the host gutter.
             // Report it without returning the reader to the live prompt.
-            if event == Mouse::Moved {
-                self.write_bytes(InputOrigin::Mouse, &bytes);
+            let _ = if event == Mouse::Moved {
+                self.write_bytes(InputOrigin::Mouse, bytes)
             } else {
-                self.write(InputOrigin::Mouse, &bytes);
-            }
+                self.write(InputOrigin::Mouse, bytes)
+            };
             return true;
         }
         // Never turn an unrepresentable mouse coordinate into a host wheel action.

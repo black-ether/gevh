@@ -5,6 +5,7 @@
 //! lifecycle, workspace ownership or pane placement. Alacritty is the default
 //! backend; the `vt100` Cargo feature selects the optional vt100 fallback.
 
+mod delivery;
 mod emulator;
 mod input;
 #[cfg(test)]
@@ -13,22 +14,29 @@ mod paste_tests;
 pub(crate) mod recording;
 pub(crate) mod retention;
 
+pub(crate) use delivery::{CloseReport, InputRejection};
 pub(crate) use input::{validate_paste_text, PasteRejection};
 pub(crate) use recording::{
     CaptureOptions, InputOrigin, RecorderOptions, StartInfo, TerminalRecorder,
-    TerminalRecorderHandle,
 };
 
 use emulator::Emulator;
 pub use emulator::ScreenSnapshot;
 
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+#[cfg(test)]
+use delivery::write_to_pty;
+use delivery::InputDelivery;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 
@@ -189,10 +197,11 @@ pub struct PtyTab {
     /// Title shown in the tab bar, e.g. `sh`.
     pub title: String,
     emulator: Arc<Mutex<Emulator>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input: InputDelivery,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
     rx: Receiver<()>,
+    reader_done: Receiver<()>,
     reader_thread: Option<thread::JoinHandle<()>>,
     terminal_recorder: Option<TerminalRecorder>,
     recording_feedback_reported: bool,
@@ -376,9 +385,6 @@ impl PtyTab {
             initial_rows: size.rows,
             working_directory: cmd.get_cwd().map(|cwd| cwd.to_string_lossy().into_owned()),
         };
-        let terminal_recorder =
-            TerminalRecorder::start(recording_directory, start_info, recorder_options);
-
         let persisted_options = ShellOptions {
             args: launch.args.clone(),
             title: launch.title.clone(),
@@ -387,17 +393,24 @@ impl PtyTab {
             working_directory: cmd.get_cwd().map(PathBuf::from),
         };
 
+        let emulator = Arc::new(Mutex::new(Emulator::new(size.rows, size.cols)));
+        // Reserve the bounded process-wide writer slot before starting the
+        // recorder or child so resource exhaustion cannot leak either.
+        let writer = pair.master.take_writer().map_err(io_err)?;
+        let input = InputDelivery::spawn_global(writer, Arc::clone(&emulator), None)?;
+        let terminal_recorder =
+            TerminalRecorder::start(recording_directory, start_info, recorder_options);
+        input.attach_recorder(terminal_recorder.handle());
+
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         // The slave must be dropped on this side, or EOF never arrives when the child exits.
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
-        let writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(io_err)?));
-
-        let emulator = Arc::new(Mutex::new(Emulator::new(size.rows, size.cols)));
         let (tx, rx) = mpsc::sync_channel(1);
+        let (reader_done_tx, reader_done) = mpsc::channel();
         let emulator_for_thread = Arc::clone(&emulator);
-        let writer_for_thread = Arc::clone(&writer);
+        let input_for_thread = input.handle();
         let recorder_for_thread = terminal_recorder.handle();
         let reader_thread = thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -413,18 +426,15 @@ impl PtyTab {
                         let replies = emulator.take_replies();
                         drop(emulator);
                         if !replies.is_empty() {
-                            let Ok(mut writer) = writer_for_thread.lock() else {
-                                break;
-                            };
-                            if write_to_pty(
-                                &mut **writer,
-                                &replies,
-                                InputOrigin::ProtocolReply,
-                                &recorder_for_thread,
-                            )
-                            .is_err()
+                            // Queue replies without blocking output processing.
+                            // A full reserve drops the reply with feedback rather
+                            // than stalling reads behind input delivery.
+                            if let Err(InputRejection::QueueFull { .. }) =
+                                input_for_thread.enqueue_protocol_reply(replies)
                             {
-                                break;
+                                input_for_thread.note_feedback(
+                                    "Terminal protocol reply dropped · input queue full".into(),
+                                );
                             }
                         }
                         if matches!(tx.try_send(()), Err(TrySendError::Disconnected(()))) {
@@ -433,6 +443,7 @@ impl PtyTab {
                     }
                 }
             }
+            let _ = reader_done_tx.send(());
         });
 
         Ok(Self {
@@ -440,10 +451,11 @@ impl PtyTab {
             seen: Default::default(),
             title,
             emulator,
-            writer,
+            input,
             master: Some(pair.master),
             child,
             rx,
+            reader_done,
             reader_thread: Some(reader_thread),
             terminal_recorder: Some(terminal_recorder),
             recording_feedback_reported: false,
@@ -516,29 +528,44 @@ impl PtyTab {
         }
     }
 
-    fn write(&mut self, origin: InputOrigin, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
+    fn write(&mut self, origin: InputOrigin, bytes: Vec<u8>) -> Result<(), InputRejection> {
+        let result = self.write_bytes(origin, bytes);
+        if result.is_ok() {
+            self.scroll_to(0);
         }
-        self.scroll_to(0);
-        self.write_bytes(origin, bytes);
+        result
     }
 
-    fn write_bytes(&mut self, origin: InputOrigin, bytes: &[u8]) {
+    fn write_bytes(&mut self, origin: InputOrigin, bytes: Vec<u8>) -> Result<(), InputRejection> {
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(mut writer) = self.writer.lock() {
-            match self.terminal_recorder.as_ref() {
-                Some(recorder) => {
-                    let _ = write_to_pty(&mut **writer, bytes, origin, recorder.handle_ref());
-                }
-                None => {
-                    let _ = writer.write_all(bytes);
-                    let _ = writer.flush();
-                }
+        let result = self.input.enqueue_bytes(origin, bytes);
+        if let Err(rejection) = &result {
+            if origin != InputOrigin::Paste {
+                self.input
+                    .note_feedback(format!("Terminal input rejected · {}", rejection.reason()));
             }
         }
+        result
+    }
+
+    pub(crate) fn take_input_feedback(&self) -> Option<String> {
+        self.input.take_feedback()
+    }
+
+    pub(crate) fn close_input(&mut self) -> CloseReport {
+        self.input.close()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn input_status(&self) -> delivery::DeliveryStatus {
+        self.input.status()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_input_idle(&self, timeout: Duration) -> bool {
+        self.input.wait_until_idle(timeout)
     }
 
     #[cfg(test)]
@@ -666,53 +693,27 @@ impl PtyTab {
 
 impl Drop for PtyTab {
     fn drop(&mut self) {
+        // Stop accepting input, cancel queued operations and detach a writer
+        // parked in a portable blocking write before touching process state.
+        let _ = self.input.close();
         let confirmed_status = self.kill();
         // Close the master before joining the reader so it observes EOF after the
         // child is gone; the recorder then finalizes with every read output queued.
         self.master.take();
         if let Some(thread) = self.reader_thread.take() {
-            let _ = thread.join();
+            // A reader whose descendant keeps the slave open must not freeze
+            // the UI either; late output is ignored once the recorder closes.
+            if self
+                .reader_done
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok()
+            {
+                let _ = thread.join();
+            }
         }
         if let Some(recorder) = self.terminal_recorder.take() {
             let _ = recorder.finalize(confirmed_status);
         }
-    }
-}
-
-fn write_to_pty(
-    writer: &mut dyn Write,
-    bytes: &[u8],
-    origin: InputOrigin,
-    recorder: &TerminalRecorderHandle,
-) -> io::Result<()> {
-    let mut written = 0usize;
-    let mut write_error = None;
-    while written < bytes.len() {
-        match writer.write(&bytes[written..]) {
-            Ok(0) => {
-                write_error = Some(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write whole input buffer",
-                ));
-                break;
-            }
-            Ok(count) => {
-                written += count.min(bytes.len() - written);
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                write_error = Some(error);
-                break;
-            }
-        }
-    }
-    if written > 0 {
-        recorder.record_input(origin, &bytes[..written]);
-    }
-    let flush_result = writer.flush();
-    match write_error {
-        Some(error) => Err(error),
-        None => flush_result,
     }
 }
 

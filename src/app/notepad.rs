@@ -1155,9 +1155,9 @@ impl App {
         let result = tab.paste_notepad(&text);
         if let Err(rejection) = result {
             self.feedback = Some(match rejection {
-                crate::pty::PasteRejection::MultilineRequiresBracketedPaste => {
-                    "Multiline paste refused · terminal has not enabled bracketed paste".into()
-                }
+                crate::pty::InputRejection::Paste(
+                    crate::pty::PasteRejection::MultilineRequiresBracketedPaste,
+                ) => "Multiline paste refused · terminal has not enabled bracketed paste".into(),
                 rejection => format!("Note paste refused · {}", rejection.reason()),
             });
             return false;
