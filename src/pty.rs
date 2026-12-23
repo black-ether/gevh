@@ -109,7 +109,13 @@ fn configured(cmd: &CommandBuilder, home: Option<&Path>) -> bool {
             !line.starts_with('#')
                 && (line.contains("log_dir") || line.starts_with('"') && line.contains('\\'))
         }),
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
+        // NotFound and NotADirectory both mean "no readable ai.toml here": the
+        // latter occurs on Unix when a path component (e.g. HOME) is a plain
+        // file, which must not be mistaken for an existing configuration.
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
     }
 }
 
@@ -436,10 +442,11 @@ impl PtyTab {
         } else if let Ok(cwd) = std::env::current_dir() {
             cmd.cwd(cwd);
         }
-        // A bash-style prompt string leaks into `sh`, which prints `\w $` literally. Clearing
-        // PS1 lets the shell fall back to its own default prompt instead.
+        // A bash-style prompt string leaks into `sh`, which prints `\w $` literally. Removing
+        // PS1 lets the shell fall back to its own default prompt instead; setting it to an
+        // empty string would suppress the prompt entirely (dash/sh honour a set-but-empty PS1).
         if matches!(title.as_str(), "sh" | "dash" | "ash") {
-            cmd.env("PS1", "");
+            cmd.env_remove("PS1");
             cmd.env_remove("PROMPT_COMMAND");
         }
 
