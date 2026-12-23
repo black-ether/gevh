@@ -285,6 +285,10 @@ fn blocked_delivery_keeps_ui_responsive_and_termination_reports_cancelled_input(
     let mut app = App::new();
     let pane = app.win.layout.focus();
     let shell = spawn_tab_in(&mut app, dir.path(), pane);
+    let recording_path = app.ws.shells[&shell]
+        .recording_path()
+        .unwrap()
+        .to_path_buf();
     let payload = "a".repeat(8 * 1024 * 1024);
     let started = Instant::now();
     app.handle_paste(&payload);
@@ -321,6 +325,20 @@ fn blocked_delivery_keeps_ui_responsive_and_termination_reports_cancelled_input(
         feedback.contains("cancelled") || feedback.contains("unknown outcome"),
         "expected cancellation/unknown feedback, got {feedback:?}"
     );
+    let all = records(&recording_path);
+    assert!(!all.iter().any(|record| {
+        record["kind"] == "input"
+            && matches!(record["origin"].as_str(), Some("paste" | "key" | "mouse"))
+    }));
+    assert!(all.iter().all(|record| record["kind"] != "recording_gap"));
+    let end = all.last().unwrap();
+    assert_eq!(end["kind"], "recording_end");
+    assert_eq!(end["complete"], false);
+    assert_eq!(end["input_evidence"], "unknown_in_flight");
+    assert!(end["reason"]
+        .as_str()
+        .unwrap()
+        .contains("input delivery outcome unknown"));
     let _ = std::fs::remove_dir_all(dir.path());
 }
 

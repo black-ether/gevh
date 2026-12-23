@@ -9,19 +9,23 @@
 //! budget supports the 16 MiB Windows host paste cap plus bracketed-paste
 //! framing and a small amount of interactive headroom. Terminal protocol
 //! replies get a small extra reserved allowance; FIFO order is never changed.
-//! The process-wide worker registry bounds live and parked writer workers,
-//! retained in-flight payloads and portable writer handles. A writer that is
-//! blocked when its terminal closes is detached, never joined indefinitely,
-//! and its registry slot is reclaimed when the portable write eventually
-//! returns. Recorder handles are cloned into the writer, so a late writer can
-//! never reopen or corrupt a finalized recording: `record_input` is ignored
-//! once recorder shutdown begins.
+//! One process-wide terminal resource registry bounds occupied reservations
+//! across both reader and writer worker lifetimes. A reservation remains held
+//! while either worker lives, including after workspace removal, so detached
+//! readers, parked writers, retained in-flight payloads, portable writer
+//! handles, emulator/scrollback state, recorder handles and delivery shared
+//! state are bounded together. Blocked workers are detached, never joined
+//! indefinitely, and the reservation is released only when both workers have
+//! exited (or startup rollback cancels never-started slots). Recorder handles
+//! are cloned into the writer, so a late writer can never reopen or corrupt a
+//! finalized recording: `record_input` is ignored once recorder shutdown
+//! begins.
 
 use super::emulator::Emulator;
 use super::recording::{InputOrigin, TerminalRecorderHandle};
 use super::PasteRejection;
 use crate::host_input::MAX_PASTE_BYTES;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
@@ -42,10 +46,12 @@ pub(crate) const INPUT_QUEUE_OPS: usize = 1024;
 pub(crate) const PROTOCOL_REPLY_RESERVE_BYTES: usize = 64 * 1024;
 /// Extra operation allowance reserved for terminal-generated protocol replies.
 pub(crate) const PROTOCOL_REPLY_RESERVE_OPS: usize = 64;
-/// Hard process-wide cap on live input writer workers (active plus abandoned).
-/// One abandoned writer retains at most one in-flight operation, bounded by
-/// the base byte budget, so this bounds parked threads, payloads and handles.
-pub(crate) const MAX_LIVE_INPUT_WORKERS: usize = 32;
+/// Hard process-wide cap on occupied terminal resource reservations. Each
+/// reservation covers one terminal resource's reader and writer lifetimes and
+/// remains occupied until both workers exit (including after workspace removal),
+/// so detached readers, parked writers, emulator/scrollback state, recorder
+/// handles and delivery shared state are bounded together.
+pub(crate) const MAX_TERMINAL_RESOURCES: usize = 32;
 const MAX_FEEDBACK_NOTICES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +184,8 @@ struct DeliveryState {
     in_flight: Option<InFlight>,
     closing: bool,
     writer_finished: bool,
+    #[cfg(test)]
+    paused: bool,
     feedback: VecDeque<String>,
     status: DeliveryStatus,
 }
@@ -196,42 +204,64 @@ impl DeliveryShared {
     }
 }
 
-struct WorkerGuard {
+pub(crate) struct ResourceWorkerGuard {
     registry: Arc<WorkerRegistry>,
-    id: u64,
+    reservation_id: u64,
+    worker_id: u64,
 }
 
-impl Drop for WorkerGuard {
+impl Drop for ResourceWorkerGuard {
     fn drop(&mut self) {
-        self.registry.worker_exit(self.id);
+        self.registry
+            .worker_exit(self.reservation_id, self.worker_id);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerToken {
+    reservation_id: u64,
+    worker_id: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AbandonedWorker {
+    reservation_id: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    retained_bytes: usize,
+}
+
+struct ReservationState {
+    pending_workers: usize,
+    live_workers: usize,
+    active_tokens: BTreeSet<u64>,
 }
 
 struct RegistryState {
     live: usize,
     next_id: u64,
-    live_ids: BTreeMap<u64, ()>,
-    abandoned: BTreeMap<u64, usize>,
+    next_worker_id: u64,
+    reservations: BTreeMap<u64, ReservationState>,
+    abandoned: BTreeMap<u64, AbandonedWorker>,
 }
 
 #[derive(Debug)]
-struct WorkerLimitError {
+pub(crate) struct TerminalResourceLimitError {
     limit: usize,
     live: usize,
     abandoned: usize,
 }
 
-impl std::fmt::Display for WorkerLimitError {
+impl std::fmt::Display for TerminalResourceLimitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "terminal input writer limit reached ({}/{} live input writers, {} pending shutdown); wait for blocked terminated terminals to finish before opening another terminal",
+            "terminal resource limit reached ({}/{} live terminal resources, {} pending shutdown); wait for terminated terminals whose readers or input writers are still finishing before opening another terminal",
             self.live, self.limit, self.abandoned
         )
     }
 }
 
-impl std::error::Error for WorkerLimitError {}
+impl std::error::Error for TerminalResourceLimitError {}
 
 struct WorkerRegistry {
     limit: usize,
@@ -246,17 +276,18 @@ impl WorkerRegistry {
             state: Mutex::new(RegistryState {
                 live: 0,
                 next_id: 1,
-                live_ids: BTreeMap::new(),
+                next_worker_id: 1,
+                reservations: BTreeMap::new(),
                 abandoned: BTreeMap::new(),
             }),
             reclaim: Condvar::new(),
         }
     }
 
-    fn acquire(self: &Arc<Self>) -> Result<u64, WorkerLimitError> {
+    fn acquire(&self, pending_workers: usize) -> Result<u64, TerminalResourceLimitError> {
         let mut state = lock(&self.state);
         if state.live >= self.limit {
-            return Err(WorkerLimitError {
+            return Err(TerminalResourceLimitError {
                 limit: self.limit,
                 live: state.live,
                 abandoned: state.abandoned.len(),
@@ -265,36 +296,115 @@ impl WorkerRegistry {
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1).max(1);
         state.live += 1;
-        state.live_ids.insert(id, ());
+        state.reservations.insert(
+            id,
+            ReservationState {
+                pending_workers,
+                live_workers: 0,
+                active_tokens: BTreeSet::new(),
+            },
+        );
         Ok(id)
     }
 
-    fn release_unspawned(&self, id: u64) {
-        self.worker_exit(id);
+    fn claim(self: &Arc<Self>, reservation_id: u64) -> Option<(ResourceWorkerGuard, WorkerToken)> {
+        let mut state = lock(&self.state);
+        let worker_id = state.next_worker_id;
+        {
+            let reservation = state.reservations.get_mut(&reservation_id)?;
+            if reservation.pending_workers == 0 {
+                return None;
+            }
+            reservation.pending_workers -= 1;
+            reservation.live_workers += 1;
+            reservation.active_tokens.insert(worker_id);
+        }
+        state.next_worker_id = state.next_worker_id.wrapping_add(1).max(1);
+        Some((
+            ResourceWorkerGuard {
+                registry: Arc::clone(self),
+                reservation_id,
+                worker_id,
+            },
+            WorkerToken {
+                reservation_id,
+                worker_id,
+            },
+        ))
     }
 
-    fn mark_abandoned(&self, id: u64, retained_bytes: usize) {
+    fn cancel_pending(&self, reservation_id: u64, count: usize) {
         let mut state = lock(&self.state);
-        if state.live_ids.contains_key(&id) {
-            state.abandoned.insert(id, retained_bytes);
+        let mut release = false;
+        if let Some(reservation) = state.reservations.get_mut(&reservation_id) {
+            reservation.pending_workers = reservation.pending_workers.saturating_sub(count);
+            release = reservation.pending_workers == 0 && reservation.live_workers == 0;
+        }
+        if release {
+            if let Some(reservation) = state.reservations.remove(&reservation_id) {
+                debug_assert_eq!(reservation.live_workers, 0);
+                state.live = state.live.saturating_sub(1);
+            }
+            state
+                .abandoned
+                .retain(|_, worker| worker.reservation_id != reservation_id);
             self.reclaim.notify_all();
         }
     }
 
-    fn worker_exit(&self, id: u64) {
+    fn mark_abandoned(&self, token: WorkerToken, retained_bytes: usize) {
         let mut state = lock(&self.state);
-        if state.live_ids.remove(&id).is_some() {
-            state.live = state.live.saturating_sub(1);
+        let active = state
+            .reservations
+            .get(&token.reservation_id)
+            .is_some_and(|reservation| reservation.active_tokens.contains(&token.worker_id));
+        if !active {
+            return;
         }
-        state.abandoned.remove(&id);
+        state.abandoned.insert(
+            token.worker_id,
+            AbandonedWorker {
+                reservation_id: token.reservation_id,
+                retained_bytes,
+            },
+        );
         self.reclaim.notify_all();
     }
 
+    fn worker_exit(&self, reservation_id: u64, worker_id: u64) {
+        let mut state = lock(&self.state);
+        let abandoned_removed = state.abandoned.remove(&worker_id).is_some();
+        let mut release = false;
+        if let Some(reservation) = state.reservations.get_mut(&reservation_id) {
+            if reservation.active_tokens.remove(&worker_id) {
+                reservation.live_workers = reservation.live_workers.saturating_sub(1);
+            }
+            release = reservation.live_workers == 0 && reservation.pending_workers == 0;
+        }
+        if release {
+            if let Some(reservation) = state.reservations.remove(&reservation_id) {
+                debug_assert_eq!(reservation.live_workers, 0);
+                state.live = state.live.saturating_sub(1);
+            }
+            state
+                .abandoned
+                .retain(|_, worker| worker.reservation_id != reservation_id);
+        }
+        if release || abandoned_removed {
+            self.reclaim.notify_all();
+        }
+    }
+
+    #[cfg(test)]
     fn abandoned_snapshot(&self) -> (usize, usize, usize) {
         let state = lock(&self.state);
         (
             state.abandoned.len(),
-            state.abandoned.values().copied().sum(),
+            state
+                .abandoned
+                .values()
+                .map(|worker| worker.retained_bytes)
+                .sum(),
             state.live,
         )
     }
@@ -316,14 +426,140 @@ impl WorkerRegistry {
         }
         true
     }
+
+    #[cfg(test)]
+    fn wait_for_empty(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        while state.live != 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .reclaim
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        true
+    }
 }
 
 static GLOBAL_WORKERS: LazyLock<Arc<WorkerRegistry>> =
-    LazyLock::new(|| Arc::new(WorkerRegistry::new(MAX_LIVE_INPUT_WORKERS)));
+    LazyLock::new(|| Arc::new(WorkerRegistry::new(MAX_TERMINAL_RESOURCES)));
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REGISTRY: std::cell::RefCell<Option<Arc<WorkerRegistry>>> =
+        const { std::cell::RefCell::new(None) };
+    static FAIL_NEXT_INPUT_WRITER_SPAWN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_input_writer_spawn() {
+    FAIL_NEXT_INPUT_WRITER_SPAWN.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_fail_input_writer_spawn() -> bool {
+    FAIL_NEXT_INPUT_WRITER_SPAWN.with(|flag| flag.replace(false))
+}
+
+fn active_registry() -> Arc<WorkerRegistry> {
+    #[cfg(test)]
+    if let Some(registry) = TEST_REGISTRY.with(|slot| slot.borrow().clone()) {
+        return registry;
+    }
+    Arc::clone(&GLOBAL_WORKERS)
+}
+
+#[cfg(test)]
+pub(crate) struct RegistryScope {
+    registry: Arc<WorkerRegistry>,
+    previous: Option<Arc<WorkerRegistry>>,
+}
+
+#[cfg(test)]
+pub(crate) fn registry_scope(limit: usize) -> RegistryScope {
+    let registry = Arc::new(WorkerRegistry::new(limit));
+    let previous = TEST_REGISTRY.with(|slot| slot.borrow_mut().replace(Arc::clone(&registry)));
+    RegistryScope { registry, previous }
+}
+
+#[cfg(test)]
+impl RegistryScope {
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize) {
+        self.registry.abandoned_snapshot()
+    }
+
+    pub(crate) fn wait_for_empty(&self, timeout: Duration) -> bool {
+        self.registry.wait_for_empty(timeout)
+    }
+}
+
+#[cfg(test)]
+impl Drop for RegistryScope {
+    fn drop(&mut self) {
+        TEST_REGISTRY.with(|slot| {
+            slot.borrow_mut().clone_from(&self.previous);
+        });
+    }
+}
+
+/// One terminal resource's shared reservation. The reservation is occupied
+/// from startup until both reader and writer workers have exited, or until
+/// startup rollback cancels pending worker slots after proving neither worker
+/// remains alive.
+#[derive(Clone)]
+pub(crate) struct TerminalResourceReservation {
+    registry: Arc<WorkerRegistry>,
+    id: u64,
+}
+
+impl TerminalResourceReservation {
+    pub(crate) fn acquire_global(
+        pending_workers: usize,
+    ) -> Result<Self, TerminalResourceLimitError> {
+        let registry = active_registry();
+        let id = registry.acquire(pending_workers)?;
+        Ok(Self { registry, id })
+    }
+
+    pub(crate) fn claim_worker(&self) -> Option<(ResourceWorkerGuard, WorkerToken)> {
+        self.registry.claim(self.id)
+    }
+
+    pub(crate) fn cancel_pending_workers(&self, count: usize) {
+        self.registry.cancel_pending(self.id, count);
+    }
+
+    pub(crate) fn mark_abandoned(&self, token: WorkerToken, retained_bytes: usize) {
+        self.registry.mark_abandoned(token, retained_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reservation_id(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(test)]
+    fn acquire_in(
+        registry: &Arc<WorkerRegistry>,
+        pending_workers: usize,
+    ) -> Result<Self, TerminalResourceLimitError> {
+        let id = registry.acquire(pending_workers)?;
+        Ok(Self {
+            registry: Arc::clone(registry),
+            id,
+        })
+    }
+}
 
 #[cfg(test)]
 pub(super) fn global_resource_snapshot() -> (usize, usize, usize) {
-    GLOBAL_WORKERS.abandoned_snapshot()
+    active_registry().abandoned_snapshot()
 }
 
 static NEXT_DELIVERY_ID: AtomicU64 = AtomicU64::new(1);
@@ -346,40 +582,44 @@ impl InputDeliveryHandle {
 
 pub(crate) struct InputDelivery {
     shared: Arc<DeliveryShared>,
-    registry: Arc<WorkerRegistry>,
-    worker_id: u64,
+    resources: TerminalResourceReservation,
+    worker_token: WorkerToken,
     thread: Option<JoinHandle<()>>,
     closed_report: Option<CloseReport>,
 }
 
 impl InputDelivery {
     pub(crate) fn spawn_global(
+        resources: TerminalResourceReservation,
         writer: Box<dyn Write + Send>,
         emulator: Arc<Mutex<Emulator>>,
         recorder: Option<TerminalRecorderHandle>,
     ) -> io::Result<Self> {
-        Self::spawn_with_registry(
+        Self::spawn_with_reservation(
+            resources,
             writer,
             emulator,
             recorder,
             InputLimits::default(),
-            Arc::clone(&GLOBAL_WORKERS),
         )
-        .map_err(|error| io::Error::other(error.to_string()))
     }
 
     pub(crate) fn attach_recorder(&self, recorder: TerminalRecorderHandle) {
         let _ = self.shared.recorder.set(recorder);
     }
 
-    fn spawn_with_registry(
+    fn spawn_with_reservation(
+        resources: TerminalResourceReservation,
         writer: Box<dyn Write + Send>,
         emulator: Arc<Mutex<Emulator>>,
         recorder: Option<TerminalRecorderHandle>,
         limits: InputLimits,
-        registry: Arc<WorkerRegistry>,
-    ) -> Result<Self, WorkerLimitError> {
-        let worker_id = registry.acquire()?;
+    ) -> io::Result<Self> {
+        let Some((guard, worker_token)) = resources.claim_worker() else {
+            return Err(io::Error::other(
+                "terminal resource reservation has no input writer slot",
+            ));
+        };
         let recorder_cell = OnceLock::new();
         if let Some(recorder) = recorder {
             let _ = recorder_cell.set(recorder);
@@ -394,6 +634,8 @@ impl InputDelivery {
                 in_flight: None,
                 closing: false,
                 writer_finished: false,
+                #[cfg(test)]
+                paused: false,
                 feedback: VecDeque::new(),
                 status: DeliveryStatus::default(),
             }),
@@ -403,35 +645,43 @@ impl InputDelivery {
             recorder: recorder_cell,
         });
         let thread_shared = Arc::clone(&shared);
-        let thread_registry = Arc::clone(&registry);
         let delivery_id = NEXT_DELIVERY_ID.fetch_add(1, Ordering::Relaxed);
-        let spawn = thread::Builder::new()
+        #[cfg(test)]
+        if take_fail_input_writer_spawn() {
+            drop(guard);
+            return Err(io::Error::other(
+                "injected input writer thread spawn failure",
+            ));
+        }
+        let thread = thread::Builder::new()
             .name(format!("terminal-input-{delivery_id}"))
             .spawn(move || {
-                let _guard = WorkerGuard {
-                    registry: thread_registry,
-                    id: worker_id,
-                };
+                let _guard = guard;
                 writer_main(writer, thread_shared);
-            });
-        let thread = match spawn {
-            Ok(thread) => Some(thread),
-            Err(_) => {
-                registry.release_unspawned(worker_id);
-                return Err(WorkerLimitError {
-                    limit: registry.limit,
-                    live: registry.abandoned_snapshot().2,
-                    abandoned: registry.abandoned_snapshot().0,
-                });
-            }
-        };
+            })
+            .map_err(|error| {
+                io::Error::other(format!("cannot start terminal input writer: {error}"))
+            })?;
         Ok(Self {
             shared,
-            registry,
-            worker_id,
-            thread,
+            resources,
+            worker_token,
+            thread: Some(thread),
             closed_report: None,
         })
+    }
+
+    #[cfg(test)]
+    fn spawn_with_registry(
+        writer: Box<dyn Write + Send>,
+        emulator: Arc<Mutex<Emulator>>,
+        recorder: Option<TerminalRecorderHandle>,
+        limits: InputLimits,
+        registry: Arc<WorkerRegistry>,
+    ) -> io::Result<Self> {
+        let resources = TerminalResourceReservation::acquire_in(&registry, 1)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Self::spawn_with_reservation(resources, writer, emulator, recorder, limits)
     }
 
     /// Enqueue already-encoded bytes (`Key`, clipboard `Paste`, `Mouse`, or
@@ -622,6 +872,15 @@ impl InputDelivery {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let mut state = self.shared.lock();
+        state.paused = paused;
+        if !paused {
+            self.shared.wake.notify_all();
+        }
+    }
+
     pub(crate) fn close(&mut self) -> CloseReport {
         if let Some(report) = self.closed_report.as_ref() {
             return report.clone();
@@ -685,8 +944,8 @@ impl InputDelivery {
         if in_flight.is_some() {
             // Portable blocking writes cannot be cancelled. Detach the worker
             // and account for its retained operation until it exits.
-            self.registry
-                .mark_abandoned(self.worker_id, report.unknown_in_flight_bytes);
+            self.resources
+                .mark_abandoned(self.worker_token, report.unknown_in_flight_bytes);
             self.thread = self.thread.take();
         } else if let Some(thread) = self.thread.take() {
             // The writer is idle (or already finishing its exit path), so its
@@ -787,6 +1046,13 @@ fn writer_main(mut writer: Box<dyn Write + Send>, shared: Arc<DeliveryShared>) {
         let operation = {
             let mut state = shared.lock();
             loop {
+                #[cfg(test)]
+                while state.paused && !state.closing {
+                    state = shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
                 if let Some(operation) = state.queue.pop_front() {
                     let bytes = operation.accounted_bytes;
                     state.queued_ops = state.queued_ops.saturating_sub(1);

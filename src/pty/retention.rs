@@ -734,6 +734,37 @@ mod tests {
     }
 
     #[test]
+    fn marked_incomplete_input_recording_is_recognized_for_retention() {
+        let dir = temp_dir("input-evidence-marker");
+        let now = now();
+        let recording_id = id(25);
+        let path = write_recording(
+            &dir,
+            &recording_id,
+            &[
+                start_record(&recording_id, 1),
+                json!({
+                    "format": FORMAT_NAME,
+                    "version": FORMAT_VERSION,
+                    "seq": 2,
+                    "timestamp_unix_ms": 1,
+                    "kind": "recording_end",
+                    "complete": false,
+                    "event_count": 1,
+                    "terminal_end_confirmed": true,
+                    "input_evidence": "unknown_in_flight",
+                    "reason": "input delivery outcome unknown at shutdown; input evidence may be incomplete"
+                }),
+            ],
+        );
+        set_age(&path, old_time(now));
+        let report = cleanup_old_recordings(&dir, now, &BTreeSet::new());
+        assert_eq!(report.deleted, 1, "{report:?}");
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn unrelated_files_symlinks_and_unreadable_lock_paths_are_preserved() {
         let dir = temp_dir("scope");
         let outside = temp_dir("scope-outside");

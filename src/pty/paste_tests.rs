@@ -516,10 +516,10 @@ fn repeated_blocked_terminals_terminate_within_bounded_time() {
     let after = super::delivery::global_resource_snapshot();
     eprintln!(
         "repeated blocked terminals (3 cycles): registry before={before:?} after={after:?} limit={}",
-        super::delivery::MAX_LIVE_INPUT_WORKERS
+        super::delivery::MAX_TERMINAL_RESOURCES
     );
     assert!(
-        after.2 <= super::delivery::MAX_LIVE_INPUT_WORKERS,
+        after.2 <= super::delivery::MAX_TERMINAL_RESOURCES,
         "live input workers exceeded process-wide bound: {after:?}"
     );
     assert!(

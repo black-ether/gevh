@@ -13,7 +13,12 @@
 //! `fsync` and does not promise power-loss durability. On a shutdown timeout,
 //! the recorder detaches from the writer but the writer keeps ownership of the
 //! recording file and companion lock until it finishes draining accepted events
-//! and writes an incomplete `recording_end`.
+//! and writes an incomplete `recording_end`. When terminal finalization has an
+//! unresolved in-flight input delivery outcome, `recording_end` carries the
+//! explicit optional `input_evidence = "unknown_in_flight"` marker together
+//! with `complete = false` and an explanatory reason; this is distinct from
+//! confirmed recording loss (`recording_gap`/failure reasons) and confirmed
+//! non-delivery, and never fabricates delivered or lost byte counts.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -35,6 +40,9 @@ pub(crate) const DEFAULT_QUEUE_EVENTS: usize = 256;
 pub(crate) const DEFAULT_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT_REASON: &str = "recorder writer did not finish before the shutdown deadline";
+const INPUT_INCOMPLETE_REASON: &str =
+    "input delivery outcome unknown at shutdown; input evidence may be incomplete";
+const UNKNOWN_INPUT_EVIDENCE: &str = "unknown_in_flight";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,6 +200,7 @@ struct WriterState {
     writer_finished: bool,
     loss_reason: Option<String>,
     abandoned_reason: Option<String>,
+    input_incomplete_reason: Option<String>,
     #[cfg(test)]
     paused: bool,
 }
@@ -376,9 +385,12 @@ impl TerminalRecorderHandle {
             .get_or_insert_with(|| "queue saturation dropped recording events".into());
     }
 
-    fn begin_close(&self, process_status: Option<String>) {
+    fn begin_close(&self, process_status: Option<String>, input_incomplete: bool) {
         let mut state = lock(&self.shared.state);
         if !state.writer_finished && state.closing.is_none() {
+            if input_incomplete && state.input_incomplete_reason.is_none() {
+                state.input_incomplete_reason = Some(INPUT_INCOMPLETE_REASON.into());
+            }
             state.closing = Some(CloseRequest { process_status });
             #[cfg(test)]
             {
@@ -438,6 +450,14 @@ impl TerminalRecorderHandle {
         status.reason = reason;
     }
 
+    fn input_evidence(&self) -> Option<&'static str> {
+        let state = lock(&self.shared.state);
+        state
+            .input_incomplete_reason
+            .as_ref()
+            .map(|_| UNKNOWN_INPUT_EVIDENCE)
+    }
+
     fn mark_writer_finished(&self) {
         let mut state = lock(&self.shared.state);
         state.writer_finished = true;
@@ -448,15 +468,24 @@ impl TerminalRecorderHandle {
     }
 }
 
-fn combined_loss_reason(state: &WriterState) -> Option<String> {
-    match (
+fn combined_incomplete_reason(state: &WriterState) -> Option<String> {
+    let mut reasons: Vec<&str> = Vec::new();
+    for reason in [
         state.loss_reason.as_deref(),
         state.abandoned_reason.as_deref(),
-    ) {
-        (Some(loss), Some(abandoned)) if loss != abandoned => Some(format!("{loss}; {abandoned}")),
-        (Some(loss), _) => Some(loss.to_owned()),
-        (None, Some(abandoned)) => Some(abandoned.to_owned()),
-        (None, None) => None,
+        state.input_incomplete_reason.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("; "))
     }
 }
 
@@ -507,6 +536,7 @@ impl TerminalRecorder {
                     writer_finished: directory.is_none(),
                     loss_reason: None,
                     abandoned_reason: None,
+                    input_incomplete_reason: None,
                     #[cfg(test)]
                     paused: options.paused_writer,
                 }),
@@ -569,13 +599,22 @@ impl TerminalRecorder {
         self.handle.set_paused(paused);
     }
 
-    pub(crate) fn finalize(mut self, process_status: Option<String>) -> RecordingStatus {
-        self.close_inner(process_status);
+    #[cfg(test)]
+    pub(crate) fn finalize(self, process_status: Option<String>) -> RecordingStatus {
+        self.finalize_with_input_outcome(process_status, false)
+    }
+
+    pub(crate) fn finalize_with_input_outcome(
+        mut self,
+        process_status: Option<String>,
+        input_incomplete: bool,
+    ) -> RecordingStatus {
+        self.close_inner(process_status, input_incomplete);
         self.handle.status()
     }
 
-    fn close_inner(&mut self, process_status: Option<String>) {
-        self.handle.begin_close(process_status);
+    fn close_inner(&mut self, process_status: Option<String>, input_incomplete: bool) {
+        self.handle.begin_close(process_status, input_incomplete);
         let Some(thread) = self.thread.take() else {
             return;
         };
@@ -602,7 +641,7 @@ impl TerminalRecorder {
                     if state.abandoned_reason.is_none() {
                         state.abandoned_reason = Some(SHUTDOWN_TIMEOUT_REASON.into());
                     }
-                    timeout_status_reason = combined_loss_reason(&state);
+                    timeout_status_reason = combined_incomplete_reason(&state);
                     timed_out = true;
                     break;
                 }
@@ -636,7 +675,7 @@ impl TerminalRecorder {
 
 impl Drop for TerminalRecorder {
     fn drop(&mut self) {
-        self.close_inner(None);
+        self.close_inner(None, false);
     }
 }
 
@@ -1036,9 +1075,15 @@ fn terminal_end_cleanup(
         }
     };
 
-    let mut written_reason = {
+    let (mut written_reason, input_evidence) = {
         let state = lock(&handle.shared.state);
-        combined_loss_reason(&state)
+        (
+            combined_incomplete_reason(&state),
+            state
+                .input_incomplete_reason
+                .as_ref()
+                .map(|_| UNKNOWN_INPUT_EVIDENCE),
+        )
     };
     let mut written_complete = written_reason.is_none();
     if let Err(error) = write_recording_end(
@@ -1046,6 +1091,7 @@ fn terminal_end_cleanup(
         *seq,
         written_complete,
         terminal_end_confirmed,
+        input_evidence,
         written_reason.as_deref(),
     ) {
         fail_recording(
@@ -1068,7 +1114,7 @@ fn terminal_end_cleanup(
 
     loop {
         let mut state = lock(&handle.shared.state);
-        let latest_reason = combined_loss_reason(&state);
+        let latest_reason = combined_incomplete_reason(&state);
         let latest_complete = latest_reason.is_none();
         if latest_complete == written_complete
             && (latest_complete || latest_reason == written_reason)
@@ -1100,6 +1146,7 @@ fn terminal_end_cleanup(
                 *seq,
                 latest_complete,
                 terminal_end_confirmed,
+                input_evidence,
                 latest_reason.as_deref(),
             )
         });
@@ -1140,6 +1187,7 @@ fn write_recording_end(
     seq: u64,
     complete: bool,
     terminal_end_confirmed: bool,
+    input_evidence: Option<&str>,
     reason: Option<&str>,
 ) -> io::Result<()> {
     let record = Envelope {
@@ -1151,6 +1199,7 @@ fn write_recording_end(
             complete,
             event_count: seq - 1,
             terminal_end_confirmed,
+            input_evidence,
             reason,
         },
     };
@@ -1174,6 +1223,7 @@ fn fail_recording(
     message: &str,
     terminal_end_confirmed: bool,
 ) {
+    let input_evidence = handle.input_evidence();
     let reason = write_failure_marker(
         writer,
         seq,
@@ -1181,6 +1231,7 @@ fn fail_recording(
         operation,
         message,
         terminal_end_confirmed,
+        input_evidence,
     );
     handle.set_status(RecordingState::Incomplete, Some(reason));
     handle.mark_writer_finished();
@@ -1407,6 +1458,7 @@ fn write_failure_marker(
     operation: &str,
     message: &str,
     terminal_end_confirmed: bool,
+    input_evidence: Option<&str>,
 ) -> String {
     // Preserve already-buffered complete records before recovery discards the
     // buffer. For a failed recording_end, never retry flushing it: it could
@@ -1448,6 +1500,7 @@ fn write_failure_marker(
             complete: false,
             event_count,
             terminal_end_confirmed,
+            input_evidence,
             reason: Some(message),
         },
     };
@@ -1543,6 +1596,10 @@ enum Body<'a> {
         complete: bool,
         event_count: u64,
         terminal_end_confirmed: bool,
+        /// Distinguishes unresolved input delivery from confirmed recording
+        /// loss (`recording_gap`/failure reasons) and confirmed non-delivery.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_evidence: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<&'a str>,
     },
@@ -2632,6 +2689,7 @@ mod tests {
             "write",
             "disk full mid-record",
             false,
+            None,
         );
         assert_eq!(reason, "disk full mid-record");
         let records = read_records(&path);
@@ -2725,6 +2783,157 @@ mod tests {
             .is_some_and(|reason| reason.contains("cannot create recording directory")));
         assert!(!destination.exists());
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn input_unknown_marker_persists_through_queue_saturation() {
+        let dir = temp_dir("input-unknown-saturation");
+        let options = RecorderOptions {
+            limits: RecordingLimits {
+                queue_events: 2,
+                queue_bytes: 1024,
+            },
+            paused_writer: true,
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        for chunk in [b"one".as_slice(), b"two", b"three", b"four", b"five"] {
+            handle.record_output(chunk);
+        }
+        let status = recorder.finalize_with_input_outcome(None, true);
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        let reason = status.reason.as_deref().unwrap();
+        assert!(reason.contains("queue saturation"), "{reason}");
+        assert!(
+            reason.contains("input delivery outcome unknown"),
+            "{reason}"
+        );
+        let records = read_records(&path);
+        assert_sequences(&records);
+        assert!(records
+            .iter()
+            .any(|record| record["kind"] == "recording_gap"));
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["input_evidence"], "unknown_in_flight");
+        let end_reason = end["reason"].as_str().unwrap();
+        assert!(end_reason.contains("queue saturation"), "{end_reason}");
+        assert!(
+            end_reason.contains("input delivery outcome unknown"),
+            "{end_reason}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn input_unknown_marker_persists_through_shutdown_timeout_rewrite() {
+        let dir = temp_dir("input-unknown-timeout");
+        let options = RecorderOptions {
+            gate_after_end_write: true,
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        let status = recorder.finalize_with_input_outcome(Some("exited: 0".into()), true);
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        let timeout_reason = status.reason.as_deref().unwrap();
+        assert!(timeout_reason.contains("shutdown deadline"));
+        assert!(timeout_reason.contains("input delivery outcome unknown"));
+        handle.release_gate();
+        assert!(handle.wait_until_writer_finished(Duration::from_secs(5)));
+        let final_status = handle.status();
+        assert_eq!(
+            final_status.state,
+            RecordingState::Incomplete,
+            "{final_status:?}"
+        );
+        let final_reason = final_status.reason.as_deref().unwrap();
+        assert!(final_reason.contains("shutdown deadline"));
+        assert!(final_reason.contains("input delivery outcome unknown"));
+        let records = read_records(&path);
+        assert_sequences(&records);
+        let ends: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["kind"] == "recording_end")
+            .collect();
+        assert_eq!(ends.len(), 1, "{records:#?}");
+        let end = ends[0];
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["terminal_end_confirmed"], true);
+        assert_eq!(end["input_evidence"], "unknown_in_flight");
+        let reason = end["reason"].as_str().unwrap();
+        assert!(reason.contains("shutdown deadline"), "{reason}");
+        assert!(
+            reason.contains("input delivery outcome unknown"),
+            "{reason}"
+        );
+        assert!(!records
+            .iter()
+            .any(|record| record["kind"] == "recording_end" && record["complete"] == true));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn input_unknown_marker_persists_through_write_failure_marker() {
+        let dir = temp_dir("input-unknown-failure");
+        let options = RecorderOptions {
+            paused_writer: true,
+            fail_once_after_records: Some(2),
+            ..Default::default()
+        };
+        let recorder = start_recorder(&dir, options);
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        handle.record_output(b"first");
+        handle.record_output(b"second");
+        let status = recorder.finalize_with_input_outcome(Some("exited: 0".into()), true);
+        assert_eq!(status.state, RecordingState::Incomplete, "{status:?}");
+        let records = read_records(&path);
+        assert_sequences(&records);
+        assert!(records
+            .iter()
+            .any(|record| record["kind"] == "recording_failure"));
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["input_evidence"], "unknown_in_flight");
+        assert!(end["reason"].as_str().unwrap().contains("injected"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn complete_recordings_omit_input_evidence_and_tolerate_old_records() {
+        let dir = temp_dir("input-evidence-compat");
+        let recorder = start_recorder(&dir, RecorderOptions::default());
+        let handle = recorder.handle();
+        let path = recorder.path().unwrap().to_path_buf();
+        handle.record_input(InputOrigin::Paste, b"ok");
+        let status = recorder.finalize(Some("exited: 0".into()));
+        assert_eq!(status.state, RecordingState::Complete, "{status:?}");
+        let records = read_records(&path);
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], true);
+        assert!(end.get("input_evidence").is_none());
+
+        let old_end: Value = serde_json::from_str(
+            "{\"format\":\"gevh-terminal-recording\",\"version\":1,\"seq\":2,\"timestamp_unix_ms\":1,\"kind\":\"recording_end\",\"complete\":true,\"event_count\":1,\"terminal_end_confirmed\":true}",
+        )
+        .unwrap();
+        assert_eq!(old_end["complete"], true);
+        assert!(old_end.get("input_evidence").is_none());
+
+        let marked_end: Value = serde_json::from_str(
+            "{\"format\":\"gevh-terminal-recording\",\"version\":1,\"seq\":2,\"timestamp_unix_ms\":1,\"kind\":\"recording_end\",\"complete\":false,\"event_count\":1,\"terminal_end_confirmed\":true,\"input_evidence\":\"unknown_in_flight\",\"reason\":\"input delivery outcome unknown at shutdown; input evidence may be incomplete\"}",
+        )
+        .unwrap();
+        assert_eq!(marked_end["complete"], false);
+        assert_eq!(marked_end["input_evidence"], "unknown_in_flight");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

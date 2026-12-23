@@ -45,12 +45,21 @@ impl Recording {
         self.handle.clone().unwrap()
     }
 
-    fn finish(&mut self) -> Vec<(String, Vec<u8>)> {
+    fn finalize_with_input_outcome(&mut self, input_incomplete: bool) {
         if let Some(recorder) = self.recorder.take() {
-            let _ = recorder.finalize(None);
+            let _ = recorder.finalize_with_input_outcome(None, input_incomplete);
         }
         self.handle = None;
+    }
+
+    fn finish(&mut self) -> Vec<(String, Vec<u8>)> {
+        self.finalize_with_input_outcome(false);
         read_inputs(&self.path)
+    }
+
+    fn records_with_input_outcome(&mut self, input_incomplete: bool) -> Vec<Value> {
+        self.finalize_with_input_outcome(input_incomplete);
+        read_records(&self.path)
     }
 }
 
@@ -112,6 +121,18 @@ fn read_inputs(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             )
         })
         .collect()
+}
+
+fn read_records(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn reservation(reg: &Arc<WorkerRegistry>, workers: usize) -> TerminalResourceReservation {
+    TerminalResourceReservation::acquire_in(reg, workers).unwrap()
 }
 
 fn emulator() -> Arc<Mutex<Emulator>> {
@@ -759,7 +780,7 @@ fn recorder_finalized_before_late_writer_is_not_reopened_or_corrupted() {
     assert_eq!(report.unknown_in_flight_bytes, 10);
     let before = {
         let recorder = recording.recorder.take().unwrap();
-        let _ = recorder.finalize(None);
+        let _ = recorder.finalize_with_input_outcome(None, true);
         std::fs::read(&recording.path).unwrap()
     };
     recording.handle = None;
@@ -768,12 +789,15 @@ fn recorder_finalized_before_late_writer_is_not_reopened_or_corrupted() {
     assert!(reg.wait_for_no_abandoned(WAIT));
     let after = std::fs::read(&recording.path).unwrap();
     assert_eq!(before, after, "late writer changed a finalized recording");
-    let records: Vec<Value> = std::fs::read_to_string(&recording.path)
+    let records = read_records(&recording.path);
+    let end = records.last().unwrap();
+    assert_eq!(end["kind"], "recording_end");
+    assert_eq!(end["complete"], false);
+    assert_eq!(end["input_evidence"], "unknown_in_flight");
+    assert!(end["reason"]
+        .as_str()
         .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(records.last().unwrap()["kind"], "recording_end");
+        .contains("input delivery outcome unknown"));
     assert!(!records.iter().any(|record| record["kind"] == "input"));
     assert!(records
         .iter()
@@ -815,7 +839,7 @@ fn worker_registry_bounds_live_and_abandoned_resources_and_reclaims() {
     .expect("resource limit must reject another terminal writer");
     let message = error.to_string();
     assert!(
-        message.contains("terminal input writer limit reached"),
+        message.contains("terminal resource limit reached"),
         "{message}"
     );
     assert!(message.contains("2/2"), "{message}");
@@ -857,4 +881,430 @@ fn closing_idle_delivery_releases_worker() {
     assert_eq!(report.cancelled_ops, 0);
     assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
     assert!(delivery.status().writer_finished);
+}
+
+#[test]
+fn blocked_reader_with_completed_writer_retains_reservation() {
+    let reg = registry(2);
+    let res = reservation(&reg, 2);
+    let (writer_guard, _) = res.claim_worker().unwrap();
+    let (reader_guard, reader_token) = res.claim_worker().unwrap();
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 1));
+    drop(writer_guard);
+    res.mark_abandoned(reader_token, 0);
+    assert_eq!(reg.abandoned_snapshot(), (1, 0, 1));
+    drop(reader_guard);
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+}
+
+#[test]
+fn blocked_writer_with_completed_reader_retains_reservation() {
+    let reg = registry(2);
+    let res = reservation(&reg, 2);
+    let (writer_guard, writer_token) = res.claim_worker().unwrap();
+    let (reader_guard, _) = res.claim_worker().unwrap();
+    drop(reader_guard);
+    res.mark_abandoned(writer_token, 5);
+    assert_eq!(reg.abandoned_snapshot(), (1, 5, 1));
+    drop(writer_guard);
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+}
+
+#[test]
+fn both_blocked_workers_retain_one_reservation() {
+    let reg = registry(3);
+    let res = reservation(&reg, 2);
+    let (writer_guard, writer_token) = res.claim_worker().unwrap();
+    let (reader_guard, reader_token) = res.claim_worker().unwrap();
+    res.mark_abandoned(writer_token, 7);
+    res.mark_abandoned(reader_token, 0);
+    assert_eq!(reg.abandoned_snapshot(), (2, 7, 1));
+    drop(writer_guard);
+    assert_eq!(reg.abandoned_snapshot(), (1, 0, 1));
+    drop(reader_guard);
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+}
+
+#[test]
+fn final_worker_exit_releases_reservation_exactly_once() {
+    let reg = registry(3);
+    let first = reservation(&reg, 2);
+    let (w1, _) = first.claim_worker().unwrap();
+    let (r1, _) = first.claim_worker().unwrap();
+    let second = reservation(&reg, 2);
+    let (w2, _) = second.claim_worker().unwrap();
+    let (r2, _) = second.claim_worker().unwrap();
+    assert_eq!(reg.abandoned_snapshot().2, 2);
+    drop(w1);
+    drop(r1);
+    assert_eq!(
+        reg.abandoned_snapshot().2,
+        1,
+        "releasing the first reservation must decrement occupancy exactly once"
+    );
+    drop(w2);
+    assert_eq!(reg.abandoned_snapshot().2, 1);
+    drop(r2);
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+}
+
+#[test]
+fn repeated_abandoned_reader_cycles_cannot_exceed_resource_limit() {
+    let reg = registry(2);
+    let mut blocked = Vec::new();
+    for cycle in 0..2 {
+        let res = reservation(&reg, 2);
+        let (writer_guard, _) = res.claim_worker().unwrap();
+        let (reader_guard, reader_token) = res.claim_worker().unwrap();
+        drop(writer_guard);
+        res.mark_abandoned(reader_token, 0);
+        blocked.push(reader_guard);
+        assert_eq!(reg.abandoned_snapshot().2, cycle + 1);
+    }
+    let error = TerminalResourceReservation::acquire_in(&reg, 2)
+        .err()
+        .expect("resource limit must reject another terminal");
+    let message = error.to_string();
+    assert!(
+        message.contains("terminal resource limit reached"),
+        "{message}"
+    );
+    assert!(message.contains("2/2"), "{message}");
+    assert!(message.contains("readers or input writers"), "{message}");
+
+    drop(blocked.remove(0));
+    assert_eq!(reg.abandoned_snapshot(), (1, 0, 1));
+    let replacement = reservation(&reg, 2);
+    assert_eq!(reg.abandoned_snapshot().2, 2);
+    replacement.cancel_pending_workers(2);
+    assert_eq!(reg.abandoned_snapshot().2, 1);
+    drop(blocked.remove(0));
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+}
+
+#[test]
+fn startup_rollback_waits_for_live_worker_and_releases_cancelled_slots() {
+    let reg = registry(1);
+    let res = reservation(&reg, 2);
+    let (writer_guard, _) = res.claim_worker().unwrap();
+    res.cancel_pending_workers(1);
+    assert_eq!(
+        reg.abandoned_snapshot().2,
+        1,
+        "cancelling the unspawned worker must not release a live worker's reservation"
+    );
+    drop(writer_guard);
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+
+    let unspawned = reservation(&reg, 2);
+    unspawned.cancel_pending_workers(2);
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+}
+
+#[test]
+fn concurrent_final_worker_exit_releases_reservation_once() {
+    use std::sync::Barrier;
+    let reg = registry(4);
+    for _ in 0..40 {
+        let res = reservation(&reg, 2);
+        let (writer_guard, _) = res.claim_worker().unwrap();
+        let (reader_guard, _) = res.claim_worker().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let writer_barrier = Arc::clone(&barrier);
+        let writer = thread::spawn(move || {
+            writer_barrier.wait();
+            drop(writer_guard);
+        });
+        let reader_barrier = Arc::clone(&barrier);
+        let reader = thread::spawn(move || {
+            reader_barrier.wait();
+            drop(reader_guard);
+        });
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn detached_writer_exit_releases_unified_reservation() {
+    let reg = registry(2);
+    let res = reservation(&reg, 2);
+    let (reader_guard, _) = res.claim_worker().unwrap();
+    drop(reader_guard);
+    let (writer, gate, data) = gate_writer();
+    gate.block_next();
+    let mut delivery = InputDelivery::spawn_with_reservation(
+        res,
+        writer,
+        emulator(),
+        None,
+        InputLimits::default(),
+    )
+    .unwrap();
+    delivery
+        .enqueue_bytes(InputOrigin::Paste, b"parked".to_vec())
+        .unwrap();
+    assert!(gate.wait_entered(WAIT));
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 1));
+    let report = delivery.close();
+    assert_eq!(report.unknown_in_flight_origin, Some(InputOrigin::Paste));
+    assert_eq!(reg.abandoned_snapshot(), (1, 6, 1));
+    gate.release();
+    assert!(delivery.wait_for_writer_finished(WAIT));
+    assert!(reg.wait_for_no_abandoned(WAIT));
+    assert_eq!(reg.abandoned_snapshot(), (0, 0, 0));
+    assert_eq!(&*lock(&data), b"parked");
+}
+
+#[test]
+fn successful_delivery_shutdown_remains_complete_with_one_paste_event() {
+    let mut recording = Recording::start("d2-success");
+    let (writer, data) = CaptureWriter::new(None, false);
+    let mut delivery = spawn(
+        Box::new(writer),
+        emulator(),
+        Some(recording.handle()),
+        InputLimits::default(),
+        registry(4),
+    );
+    let payload = b"\x1b[200~ok\x1b[201~".to_vec();
+    delivery
+        .enqueue_bytes(InputOrigin::Paste, payload.clone())
+        .unwrap();
+    assert!(delivery.wait_until_idle(WAIT));
+    assert_eq!(&*lock(&data), &payload);
+    let report = delivery.close();
+    assert_eq!(report.unknown_in_flight_origin, None);
+    let records = recording.records_with_input_outcome(false);
+    let inputs: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["kind"] == "input")
+        .collect();
+    assert_eq!(inputs.len(), 1, "{records:#?}");
+    assert_eq!(inputs[0]["origin"], "paste");
+    assert_eq!(decode_bytes(inputs[0]), payload);
+    assert!(records
+        .iter()
+        .all(|record| record["kind"] != "recording_gap"));
+    let end = records.last().unwrap();
+    assert_eq!(end["kind"], "recording_end");
+    assert_eq!(end["complete"], true);
+    assert!(end.get("input_evidence").is_none());
+}
+
+#[test]
+fn cancelled_queued_input_without_inflight_keeps_complete_recording() {
+    let mut recording = Recording::start("d2-cancelled");
+    let (writer, data) = CaptureWriter::new(None, false);
+    let mut delivery = spawn(
+        Box::new(writer),
+        emulator(),
+        Some(recording.handle()),
+        InputLimits::default(),
+        registry(4),
+    );
+    delivery.set_paused(true);
+    delivery
+        .enqueue_bytes(InputOrigin::Paste, b"queued-payload".to_vec())
+        .unwrap();
+    let status = delivery.status();
+    assert_eq!(status.queued_ops, 1);
+    assert_eq!(status.queued_bytes, 14);
+    assert!(status.in_flight.is_none());
+    let report = delivery.close();
+    assert_eq!(report.cancelled_ops, 1);
+    assert_eq!(report.cancelled_bytes, 14);
+    assert_eq!(report.unknown_in_flight_origin, None);
+    assert!(report.joined_idle_writer);
+    assert!(lock(&data).is_empty());
+    let records = recording.records_with_input_outcome(false);
+    assert!(!records.iter().any(|record| record["kind"] == "input"));
+    let end = records.last().unwrap();
+    assert_eq!(end["kind"], "recording_end");
+    assert_eq!(end["complete"], true);
+    assert!(end.get("input_evidence").is_none());
+}
+
+#[test]
+fn shutdown_with_unresolved_inflight_marks_input_evidence_incomplete() {
+    let mut recording = Recording::start("d2-unknown");
+    let (writer, gate, _data) = gate_writer();
+    gate.block_next();
+    let mut delivery = spawn(
+        writer,
+        emulator(),
+        Some(recording.handle()),
+        InputLimits::default(),
+        registry(4),
+    );
+    delivery
+        .enqueue_bytes(InputOrigin::Paste, b"unknown-payload".to_vec())
+        .unwrap();
+    assert!(gate.wait_entered(WAIT));
+    let report = delivery.close();
+    assert_eq!(report.unknown_in_flight_origin, Some(InputOrigin::Paste));
+    assert_eq!(report.unknown_in_flight_bytes, 15);
+    let records = recording.records_with_input_outcome(true);
+    assert!(!records.iter().any(|record| record["kind"] == "input"));
+    assert!(records
+        .iter()
+        .all(|record| record["kind"] != "recording_gap"));
+    let end = records.last().unwrap();
+    assert_eq!(end["kind"], "recording_end");
+    assert_eq!(end["complete"], false);
+    assert_eq!(end["terminal_end_confirmed"], false);
+    assert_eq!(end["input_evidence"], "unknown_in_flight");
+    assert!(end["reason"]
+        .as_str()
+        .unwrap()
+        .contains("input delivery outcome unknown"));
+    assert!(end["reason"].as_str().unwrap().contains("incomplete"));
+    assert!(end.get("dropped_bytes").is_none());
+    gate.release();
+    assert!(delivery.wait_for_writer_finished(WAIT));
+}
+
+#[test]
+fn partial_delivery_failure_before_shutdown_records_confirmed_prefix_only() {
+    let mut recording = Recording::start("d2-partial");
+    let data = Arc::new(Mutex::new(Vec::new()));
+    let writer = PartialThenFail {
+        data: Arc::clone(&data),
+        calls: 0,
+    };
+    let mut delivery = spawn(
+        Box::new(writer),
+        emulator(),
+        Some(recording.handle()),
+        InputLimits::default(),
+        registry(4),
+    );
+    delivery
+        .enqueue_bytes(InputOrigin::Paste, b"abcdef".to_vec())
+        .unwrap();
+    assert!(delivery.wait_until_idle(WAIT));
+    assert_eq!(*lock(&data), b"abc");
+    let status = delivery.status();
+    assert_eq!(status.partial_ops, 1);
+    assert_eq!(status.partial_undelivered_bytes, 3);
+    let report = delivery.close();
+    assert_eq!(report.unknown_in_flight_origin, None);
+    let records = recording.records_with_input_outcome(false);
+    let inputs: Vec<(String, Vec<u8>)> = records
+        .iter()
+        .filter(|record| record["kind"] == "input")
+        .map(|record| {
+            (
+                record["origin"].as_str().unwrap().to_owned(),
+                decode_bytes(record),
+            )
+        })
+        .collect();
+    assert_eq!(inputs, vec![("paste".into(), b"abc".to_vec())]);
+    let end = records.last().unwrap();
+    assert_eq!(end["kind"], "recording_end");
+    assert_eq!(end["complete"], true);
+    assert!(end.get("input_evidence").is_none());
+}
+
+#[test]
+fn writer_completion_between_close_and_finalize_keeps_incomplete_marker() {
+    let mut recording = Recording::start("d2-before-finalize");
+    let reg = registry(4);
+    let (writer, gate, _data) = gate_writer();
+    gate.block_next();
+    let mut delivery = spawn(
+        writer,
+        emulator(),
+        Some(recording.handle()),
+        InputLimits::default(),
+        Arc::clone(&reg),
+    );
+    delivery
+        .enqueue_bytes(InputOrigin::Paste, b"late-bytes".to_vec())
+        .unwrap();
+    assert!(gate.wait_entered(WAIT));
+    let report = delivery.close();
+    assert_eq!(report.unknown_in_flight_origin, Some(InputOrigin::Paste));
+    gate.release();
+    assert!(delivery.wait_for_writer_finished(WAIT));
+    assert!(reg.wait_for_no_abandoned(WAIT));
+    let records = recording.records_with_input_outcome(true);
+    let pastes: Vec<Vec<u8>> = records
+        .iter()
+        .filter(|record| record["kind"] == "input")
+        .map(decode_bytes)
+        .collect();
+    assert_eq!(pastes, vec![b"late-bytes".to_vec()]);
+    let end = records.last().unwrap();
+    assert_eq!(end["kind"], "recording_end");
+    assert_eq!(end["complete"], false);
+    assert_eq!(end["input_evidence"], "unknown_in_flight");
+    assert!(records
+        .iter()
+        .all(|record| record["kind"] != "recording_gap"));
+}
+
+#[test]
+fn writer_completion_racing_recorder_finalization_preserves_marker_and_integrity() {
+    for iteration in 0..6 {
+        let mut recording = Recording::start(&format!("d2-race-{iteration}"));
+        let reg = registry(4);
+        let (writer, gate, _data) = gate_writer();
+        gate.block_next();
+        let mut delivery = spawn(
+            writer,
+            emulator(),
+            Some(recording.handle()),
+            InputLimits::default(),
+            Arc::clone(&reg),
+        );
+        let payload = b"race-payload".to_vec();
+        delivery
+            .enqueue_bytes(InputOrigin::Paste, payload.clone())
+            .unwrap();
+        assert!(gate.wait_entered(WAIT));
+        let report = delivery.close();
+        assert_eq!(report.unknown_in_flight_origin, Some(InputOrigin::Paste));
+        let recorder = recording.recorder.take().unwrap();
+        recording.handle = None;
+        let finalizer = thread::spawn(move || {
+            recorder.finalize_with_input_outcome(Some("exited: 0".into()), true)
+        });
+        gate.release();
+        let status = finalizer.join().unwrap();
+        assert_eq!(
+            status.state,
+            crate::pty::recording::RecordingState::Incomplete
+        );
+        assert!(delivery.wait_for_writer_finished(WAIT));
+        assert!(reg.wait_for_no_abandoned(WAIT));
+        let records = read_records(&recording.path);
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record["seq"], (index + 1) as u64, "{records:#?}");
+        }
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["kind"] == "recording_end")
+                .count(),
+            1
+        );
+        let end = records.last().unwrap();
+        assert_eq!(end["kind"], "recording_end");
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["terminal_end_confirmed"], true);
+        assert_eq!(end["input_evidence"], "unknown_in_flight");
+        assert!(end["reason"]
+            .as_str()
+            .unwrap()
+            .contains("input delivery outcome unknown"));
+        for input in records.iter().filter(|record| record["kind"] == "input") {
+            assert_eq!(decode_bytes(input), payload);
+        }
+        assert!(records
+            .iter()
+            .all(|record| record["kind"] != "recording_gap"));
+    }
 }

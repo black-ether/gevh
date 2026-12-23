@@ -656,3 +656,96 @@ fn replacing_exited_shared_terminal_preserves_other_placement() {
     assert!(app.tab_is_open(b, Kind::Shell(shell)));
     assert!(app.detached_terminals().is_empty());
 }
+
+#[test]
+fn shared_placements_and_detach_recover_keep_one_terminal_reservation() {
+    let scope = crate::pty::registry_scope(32);
+    let dir = TestDir::new("resource-shared-placement");
+    let mut app = App::new();
+    app.set_recording_directory_override(dir.path().to_path_buf());
+    let (a, _b, shell) = shared_terminal_in_two_panes(&mut app);
+    let reservation_id = app.ws.shells[&shell].resource_reservation_id();
+    assert_eq!(scope.snapshot().2, 1);
+
+    let tab_a = app.tab_id_for_kind(a, Kind::Shell(shell)).unwrap();
+    let target_a = app.win.tab_strip(a).unwrap().tab(tab_a).unwrap();
+    app.close_tab_confirmed(a, target_a);
+    assert!(app.ws.shells.contains_key(&shell));
+    assert_eq!(
+        app.ws.shells[&shell].resource_reservation_id(),
+        reservation_id
+    );
+    assert_eq!(scope.snapshot().2, 1);
+    app.terminate_terminal(shell);
+    assert!(
+        scope.wait_for_empty(Duration::from_secs(3)),
+        "shared terminal termination leaked reservation: {:?}",
+        scope.snapshot()
+    );
+
+    let pane = app.win.layout.focus();
+    let tab = app.spawn_shell(&crate::shell::executable()).unwrap();
+    let reservation_id = tab.resource_reservation_id();
+    let shell = app.insert_shell(tab, pane);
+    app.set_kind_in(pane, Kind::Shell(shell));
+    assert_eq!(scope.snapshot().2, 1);
+    assert!(app.detach_terminal(pane, shell));
+    assert_eq!(
+        app.ws.shells[&shell].resource_reservation_id(),
+        reservation_id
+    );
+    assert_eq!(scope.snapshot().2, 1);
+    assert!(app.attach_terminal(shell));
+    assert_eq!(
+        app.ws.shells[&shell].resource_reservation_id(),
+        reservation_id
+    );
+    assert_eq!(scope.snapshot().2, 1);
+    app.terminate_terminal(shell);
+    assert!(
+        scope.wait_for_empty(Duration::from_secs(3)),
+        "detached/recovered terminal termination leaked reservation: {:?}",
+        scope.snapshot()
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn terminal_open_at_resource_limit_surfaces_feedback_and_recovers() {
+    let scope = crate::pty::registry_scope(1);
+    let dir = TestDir::new("resource-limit-feedback");
+    let mut app = App::new();
+    app.set_recording_directory_override(dir.path().to_path_buf());
+    app.open_shell_with(&crate::shell::executable());
+    assert_eq!(app.ws.shells.len(), 1);
+    let shell = app.focused_shell_id();
+    assert_eq!(scope.snapshot().2, 1);
+    app.feedback = None;
+    app.open_shell_with(&crate::shell::executable());
+    let feedback = app
+        .feedback
+        .as_deref()
+        .expect("terminal-open limit feedback");
+    assert!(feedback.contains("Cannot open terminal"), "{feedback}");
+    assert!(
+        feedback.contains("terminal resource limit reached"),
+        "{feedback}"
+    );
+    assert!(feedback.contains("1/1"), "{feedback}");
+    assert_eq!(app.ws.shells.len(), 1);
+
+    app.terminate_terminal(shell);
+    assert!(
+        scope.wait_for_empty(Duration::from_secs(3)),
+        "termination did not release slot: {:?}",
+        scope.snapshot()
+    );
+    app.feedback = None;
+    app.open_shell_with(&crate::shell::executable());
+    assert_eq!(app.ws.shells.len(), 1);
+    assert_eq!(scope.snapshot().2, 1);
+    let shell = app.focused_shell_id();
+    app.terminate_terminal(shell);
+    assert!(scope.wait_for_empty(Duration::from_secs(3)));
+    let _ = std::fs::remove_dir_all(dir.path());
+}

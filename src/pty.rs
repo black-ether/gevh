@@ -11,9 +11,16 @@ mod input;
 #[cfg(test)]
 mod paste_tests;
 
+#[cfg(test)]
+mod resource_tests;
+
 pub(crate) mod recording;
 pub(crate) mod retention;
 
+#[cfg(test)]
+pub(crate) use delivery::fail_next_input_writer_spawn;
+#[cfg(test)]
+pub(crate) use delivery::registry_scope;
 pub(crate) use delivery::{CloseReport, InputRejection};
 pub(crate) use input::{validate_paste_text, PasteRejection};
 pub(crate) use recording::{
@@ -36,7 +43,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 use delivery::write_to_pty;
-use delivery::InputDelivery;
+use delivery::{InputDelivery, TerminalResourceReservation, WorkerToken};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 
@@ -191,6 +198,23 @@ pub(crate) struct ShellOptions {
     pub(crate) working_directory: Option<PathBuf>,
 }
 
+static NEXT_READER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_READER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_reader_spawn() {
+    FAIL_NEXT_READER_SPAWN.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_fail_reader_spawn() -> bool {
+    FAIL_NEXT_READER_SPAWN.with(|flag| flag.replace(false))
+}
+
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
     pub(crate) seen: std::collections::HashSet<PathBuf>,
@@ -203,6 +227,8 @@ pub struct PtyTab {
     rx: Receiver<()>,
     reader_done: Receiver<()>,
     reader_thread: Option<thread::JoinHandle<()>>,
+    reader_token: Option<WorkerToken>,
+    resources: TerminalResourceReservation,
     terminal_recorder: Option<TerminalRecorder>,
     recording_feedback_reported: bool,
     /// Last size we resized the pty to, so we only call `resize` when it actually changed.
@@ -228,6 +254,18 @@ impl PtyTab {
     #[cfg(test)]
     pub fn dimensions(&self) -> (u16, u16) {
         self.size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_reservation_id(&self) -> u64 {
+        self.resources.reservation_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader_finished(&self) -> bool {
+        self.reader_thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
     }
 
     /// The executable this tab runs. Recorded at spawn so the tab can be persisted by shell.
@@ -328,10 +366,42 @@ impl PtyTab {
         cols: u16,
         rows: u16,
         shell: &std::path::Path,
+        cmd: CommandBuilder,
+        launch: Option<&ShellOptions>,
+        recording_directory: Option<PathBuf>,
+        recorder_options: RecorderOptions,
+    ) -> std::io::Result<Self> {
+        let resources = TerminalResourceReservation::acquire_global(2).map_err(io_err)?;
+        let result = Self::spawn_command_recording_reserved(
+            cols,
+            rows,
+            shell,
+            cmd,
+            launch,
+            recording_directory,
+            recorder_options,
+            resources.clone(),
+        );
+        if result.is_err() {
+            // Startup rollback cancels worker slots that were reserved but
+            // never started. Spawned workers already hold guards; if one is
+            // still alive (for example a detached blocked writer), the
+            // reservation stays occupied until that worker exits.
+            resources.cancel_pending_workers(2);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_command_recording_reserved(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
         mut cmd: CommandBuilder,
         launch: Option<&ShellOptions>,
         recording_directory: Option<PathBuf>,
         recorder_options: RecorderOptions,
+        resources: TerminalResourceReservation,
     ) -> std::io::Result<Self> {
         let pty = portable_pty::native_pty_system();
         let size = PtySize {
@@ -394,10 +464,11 @@ impl PtyTab {
         };
 
         let emulator = Arc::new(Mutex::new(Emulator::new(size.rows, size.cols)));
-        // Reserve the bounded process-wide writer slot before starting the
-        // recorder or child so resource exhaustion cannot leak either.
+        // The terminal reservation was acquired before starting workers,
+        // recorder or child so resource exhaustion cannot leak any of them.
         let writer = pair.master.take_writer().map_err(io_err)?;
-        let input = InputDelivery::spawn_global(writer, Arc::clone(&emulator), None)?;
+        let input =
+            InputDelivery::spawn_global(resources.clone(), writer, Arc::clone(&emulator), None)?;
         let terminal_recorder =
             TerminalRecorder::start(recording_directory, start_info, recorder_options);
         input.attach_recorder(terminal_recorder.handle());
@@ -412,39 +483,56 @@ impl PtyTab {
         let emulator_for_thread = Arc::clone(&emulator);
         let input_for_thread = input.handle();
         let recorder_for_thread = terminal_recorder.handle();
-        let reader_thread = thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        recorder_for_thread.record_output(&buf[..n]);
-                        let Ok(mut emulator) = emulator_for_thread.lock() else {
-                            break;
-                        };
-                        emulator.feed(&buf[..n]);
-                        let replies = emulator.take_replies();
-                        drop(emulator);
-                        if !replies.is_empty() {
-                            // Queue replies without blocking output processing.
-                            // A full reserve drops the reply with feedback rather
-                            // than stalling reads behind input delivery.
-                            if let Err(InputRejection::QueueFull { .. }) =
-                                input_for_thread.enqueue_protocol_reply(replies)
-                            {
-                                input_for_thread.note_feedback(
-                                    "Terminal protocol reply dropped · input queue full".into(),
-                                );
+        let Some((reader_guard, reader_token)) = resources.claim_worker() else {
+            return Err(io::Error::other(
+                "terminal resource reservation has no reader slot",
+            ));
+        };
+        #[cfg(test)]
+        if take_fail_reader_spawn() {
+            drop(reader_guard);
+            return Err(io::Error::other("injected reader thread spawn failure"));
+        }
+        let reader_thread = thread::Builder::new()
+            .name(format!(
+                "terminal-reader-{}",
+                NEXT_READER_ID.fetch_add(1, Ordering::Relaxed)
+            ))
+            .spawn(move || {
+                let _reader_guard = reader_guard;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            recorder_for_thread.record_output(&buf[..n]);
+                            let Ok(mut emulator) = emulator_for_thread.lock() else {
+                                break;
+                            };
+                            emulator.feed(&buf[..n]);
+                            let replies = emulator.take_replies();
+                            drop(emulator);
+                            if !replies.is_empty() {
+                                // Queue replies without blocking output processing.
+                                // A full reserve drops the reply with feedback rather
+                                // than stalling reads behind input delivery.
+                                if let Err(InputRejection::QueueFull { .. }) =
+                                    input_for_thread.enqueue_protocol_reply(replies)
+                                {
+                                    input_for_thread.note_feedback(
+                                        "Terminal protocol reply dropped · input queue full".into(),
+                                    );
+                                }
                             }
-                        }
-                        if matches!(tx.try_send(()), Err(TrySendError::Disconnected(()))) {
-                            break;
+                            if matches!(tx.try_send(()), Err(TrySendError::Disconnected(()))) {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            let _ = reader_done_tx.send(());
-        });
+                let _ = reader_done_tx.send(());
+            })
+            .map_err(|error| io::Error::other(format!("cannot start terminal reader: {error}")))?;
 
         Ok(Self {
             recording_root: None,
@@ -457,6 +545,8 @@ impl PtyTab {
             rx,
             reader_done,
             reader_thread: Some(reader_thread),
+            reader_token: Some(reader_token),
+            resources,
             terminal_recorder: Some(terminal_recorder),
             recording_feedback_reported: false,
             size: (size.cols, size.rows),
@@ -695,7 +785,7 @@ impl Drop for PtyTab {
     fn drop(&mut self) {
         // Stop accepting input, cancel queued operations and detach a writer
         // parked in a portable blocking write before touching process state.
-        let _ = self.input.close();
+        let close_report = self.input.close();
         let confirmed_status = self.kill();
         // Close the master before joining the reader so it observes EOF after the
         // child is gone; the recorder then finalizes with every read output queued.
@@ -709,10 +799,18 @@ impl Drop for PtyTab {
                 .is_ok()
             {
                 let _ = thread.join();
+            } else if let Some(token) = self.reader_token.take() {
+                // The reservation remains occupied by the detached reader's
+                // worker guard until it finally exits and drops the emulator,
+                // recorder handle and delivery shared state.
+                self.resources.mark_abandoned(token, 0);
             }
         }
         if let Some(recorder) = self.terminal_recorder.take() {
-            let _ = recorder.finalize(confirmed_status);
+            let _ = recorder.finalize_with_input_outcome(
+                confirmed_status,
+                close_report.unknown_in_flight_origin.is_some(),
+            );
         }
     }
 }
