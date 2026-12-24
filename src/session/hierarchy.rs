@@ -304,7 +304,7 @@ fn final_answer_at<'a>(
         occurrence,
         activity: answer
             .activity_index
-            .map(|index| &session.activities[index]),
+            .map(|index| session.activities[index].as_ref()),
     }
 }
 
@@ -391,7 +391,7 @@ fn turn_message_at<'a>(session: &'a Session, message: &TurnMessageProjection) ->
             &session.activities[activity_index].details[detail_index],
             message
                 .activity_index
-                .map(|index| &session.activities[index]),
+                .map(|index| session.activities[index].as_ref()),
         ),
         OccurrenceLoc::RoundInput {
             round_activity_index,
@@ -408,7 +408,7 @@ fn turn_message_at<'a>(session: &'a Session, message: &TurnMessageProjection) ->
         activity,
         round: message
             .round_activity_index
-            .map(|index| &session.activities[index]),
+            .map(|index| session.activities[index].as_ref()),
         round_evidence: message.round_evidence,
     }
 }

@@ -1655,16 +1655,16 @@ fn resolved_uses_projection_index_with_duplicate_and_missing_ids() {
     assert!(!session.has_semantic_projection());
     let first_id = session.activities[0].id.clone();
     let duplicate_index = session.activities.len();
-    let mut duplicate = session.activities[0].clone();
+    let mut duplicate = session.activities[0].as_ref().clone();
     duplicate.gaps = vec!["duplicate activity".into()];
-    session.activities.push(duplicate);
+    session.activities.push(duplicate.into());
 
     // Cold resolution builds the canonical projection once without recursion.
     let resolved = session.resolved(&first_id).expect("first activity");
-    assert!(std::ptr::eq(resolved, &session.activities[0]));
+    assert!(std::ptr::eq(resolved, session.activities[0].as_ref()));
     assert!(!std::ptr::eq(
         resolved,
-        &session.activities[duplicate_index]
+        session.activities[duplicate_index].as_ref()
     ));
     assert_eq!(
         session.semantic_projection().activity_index(&first_id),

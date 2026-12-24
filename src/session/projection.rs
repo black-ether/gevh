@@ -733,7 +733,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         .activities
         .iter()
         .enumerate()
-        .map(|(index, activity)| (activity as *const Activity as usize, index))
+        .map(|(index, activity)| (activity.as_ref() as *const Activity as usize, index))
         .collect();
     let execution_order: Vec<usize> = order_refs
         .iter()
@@ -1291,7 +1291,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
             .or_else(|| {
                 associated_activities
                     .clone()
-                    .filter_map(activity_first_ms)
+                    .filter_map(|activity| activity_first_ms(activity.as_ref()))
                     .min()
             });
         let completed_at_ms = if state == TurnState::Open {
@@ -1303,7 +1303,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
                 .or_else(|| {
                     associated_activities
                         .clone()
-                        .filter_map(activity_last_ms)
+                        .filter_map(|activity| activity_last_ms(activity.as_ref()))
                         .max()
                 })
         };

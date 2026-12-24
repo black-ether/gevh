@@ -10,12 +10,12 @@
 
 ## Requirements checklist
 
-- [ ] Record Q5.2a-E1 acceptance and complete its verified checklist in documentation separate from Q5.2b production changes; verify ancestry and record exact starting revision.
-- [ ] Inspect preserved experimental C3 and C5 patches and Q5-D2 audit investigations A, B, C3, C5, G, H.
-- [ ] Capture accepted Q5.2a baseline release measurements and byte-identical artifacts before production edits.
-- [ ] Implement activity ownership (`Vec<Arc<Activity>>`) preserving ordering, identity, indexing, multiplicity, duplicate-ID first-match, serialized representation, projection invalidation/clone semantics and borrowed read access.
-- [ ] Inventory every mutable activity access and add change detection before COW on unchanged paths: both command reconciliation loops, MessageMatch, command parent/evidence, window adoption, round status/conditional fields, Codex and gev finalization, compaction, late evidence/lifecycle transitions.
-- [ ] Establish and test ownership invariants with direct Arc pointer sharing/isolation tests, retained snapshots across ingestion/reconciliation/late evidence/compaction/window adoption/turn transitions/finalization, duplicate IDs, missing references, ambiguous evidence, yielded commands and polls.
+- [x] Record Q5.2a-E1 acceptance and complete its verified checklist in documentation separate from Q5.2b production changes; verify ancestry and record exact starting revision.
+- [x] Inspect preserved experimental C3 and C5 patches and Q5-D2 audit investigations A, B, C3, C5, G, H.
+- [x] Capture accepted Q5.2a baseline release measurements and byte-identical artifacts before production edits.
+- [x] Implement activity ownership (`Vec<Arc<Activity>>`) preserving ordering, identity, indexing, multiplicity, duplicate-ID first-match, serialized representation, projection invalidation/clone semantics and borrowed read access.
+- [x] Inventory every mutable activity access and add change detection before COW on unchanged paths: both command reconciliation loops, MessageMatch, command parent/evidence, window adoption, round status/conditional fields, Codex and gev finalization, compaction, late evidence/lifecycle transitions.
+- [x] Establish and test ownership invariants with direct Arc pointer sharing/isolation tests, retained snapshots across ingestion/reconciliation/late evidence/compaction/window adoption/turn transitions/finalization, duplicate IDs, missing references, ambiguous evidence, yielded commands and polls.
 - [ ] Verify byte-identical Session/raw/content/occurrences/evidence/transcript/round docs/execution metadata/provenance, unchanged Q4/Q4P6 fingerprints, incremental/complete, playback prefix, cold/warm projection, concurrent cold init, Codex/gev adapters, wall/Context projections.
 - [ ] Run complete serial Windows regression suite.
 - [ ] Measure release baseline vs implementation on frozen 45/171/535 recordings: clone latency/bytes/count, disposal, ingestion, reconciliation/finalization, live installation, projection construction, end-to-end live update, retained process memory/peak private commit, genuine mutations, no-op visits, actual detachments, COW allocation volume, unchanged shared activities, large-occurrence mutation cost, exclusive vs shared mutation cost.

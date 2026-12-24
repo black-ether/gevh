@@ -225,18 +225,36 @@ pub fn finish(s: &mut Session) {
         .filter(|a| a.round.is_some())
         .map(|a| a.id.clone())
         .collect();
-    for a in &mut s.activities {
-        if a.links
+    let mut updates: Vec<(usize, bool, Vec<&'static str>)> = Vec::new();
+    for (idx, a) in s.activities.iter().enumerate() {
+        let unresolved = a
+            .links
             .iter()
-            .any(|l| matches!(l,Link::RequestedBy(id) if !models.contains(id)))
-        {
+            .any(|l| matches!(l,Link::RequestedBy(id) if !models.contains(id)));
+        let mut round_gaps: Vec<&'static str> = Vec::new();
+        if a.round.is_some() {
+            for event in ["request_start", "request_end"] {
+                if !a.records.iter().any(|o| o.event == event) {
+                    round_gaps.push(if event == "request_start" {
+                        "missing request_start"
+                    } else {
+                        "missing request_end"
+                    });
+                }
+            }
+        }
+        if unresolved || !round_gaps.is_empty() {
+            updates.push((idx, unresolved, round_gaps));
+        }
+    }
+    for (idx, unresolved, round_gaps) in updates {
+        let a = s.activity_mut(idx);
+        if unresolved {
             a.gaps.push("unresolved request".into());
         }
         if let Some(r) = &mut a.round {
-            for event in ["request_start", "request_end"] {
-                if !a.records.iter().any(|o| o.event == event) {
-                    r.gaps.push(format!("missing {event}"))
-                }
+            for gap in round_gaps {
+                r.gaps.push(gap.into());
             }
         }
     }

@@ -970,7 +970,7 @@ fn round_documents_exclude_supplementary_evidence_and_keep_it_in_one_collection(
             "stdout": "ambiguous-file"
         }),
     );
-    session.activities.push(Activity {
+    session.activities.push(std::sync::Arc::new(Activity {
         id: "ambiguous-file".into(),
         turn: Some("other-turn".into()),
         kind: Kind::FileChange,
@@ -990,7 +990,7 @@ fn round_documents_exclude_supplementary_evidence_and_keep_it_in_one_collection(
         details: vec![detail],
         gaps: vec![],
         round: None,
-    });
+    }));
 
     let access = session.access();
     assert_eq!(access.rounds().count(), 1);
@@ -2889,12 +2889,14 @@ fn metadata_text_for_test(session: &Session, activity: &Activity) -> String {
 }
 
 fn rename_activity_id(session: &mut Session, old: &str, new: &str) {
-    for activity in &mut session.activities {
+    for activity in session.activities.iter_mut() {
+        let activity = std::sync::Arc::make_mut(activity);
         if activity.id == old {
             activity.id = new.to_owned();
         }
     }
-    for activity in &mut session.activities {
+    for activity in session.activities.iter_mut() {
+        let activity = std::sync::Arc::make_mut(activity);
         for link in &mut activity.links {
             match link {
                 Link::Parent { parent, .. } if parent == old => *parent = new.to_owned(),
@@ -3124,6 +3126,7 @@ fn recovered_provenance_index_preserves_multiplicity_ambiguity_and_identity() {
     let second_command = session
         .activities
         .iter_mut()
+        .map(std::sync::Arc::make_mut)
         .find(|activity| activity.id == second_command_id)
         .unwrap();
     for link in &mut second_command.links {
@@ -4706,8 +4709,8 @@ fn turn_and_round_expose_standalone_activities_children_counts_and_final_answers
         gaps: vec![],
         round: None,
     };
-    synthesis.activities.push(linked);
-    synthesis.activities.push(unlinked);
+    synthesis.activities.push(std::sync::Arc::new(linked));
+    synthesis.activities.push(std::sync::Arc::new(unlinked));
     let access = synthesis.access();
     let round = access.round(&model_id).unwrap();
     let standalone: Vec<_> = round
@@ -4810,10 +4813,10 @@ fn contradictory_cross_turn_links_are_ambiguous_and_never_definitive() {
         gaps: vec![],
         round: None,
     };
-    session.activities.push(bad_assistant);
-    session.activities.push(bad_tool);
-    session.activities.push(good_tool);
-    session.activities.push(bad_command);
+    session.activities.push(std::sync::Arc::new(bad_assistant));
+    session.activities.push(std::sync::Arc::new(bad_tool));
+    session.activities.push(std::sync::Arc::new(good_tool));
+    session.activities.push(std::sync::Arc::new(bad_command));
     let access = session.access();
     let ambiguous: BTreeSet<_> = access
         .ambiguous_activities()

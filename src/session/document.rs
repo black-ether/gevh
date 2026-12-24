@@ -1703,6 +1703,7 @@ fn tool_result_retained_across_intervening_round(
     let rounds: Vec<&super::Activity> = session
         .activities
         .iter()
+        .map(|activity| activity.as_ref())
         .filter(|activity| activity.round.is_some())
         .collect();
     let Some(producer_index) = rounds.iter().position(|activity| activity.id == producer) else {

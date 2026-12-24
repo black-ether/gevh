@@ -32,17 +32,55 @@ impl MessageMatch {
     // Either side can arrive first. Reused IDs cannot prove ownership.
     fn reconcile(&mut self, s: &mut Session) {
         let Some(index) = self.activity else { return };
-        let a = &mut s.activities[index];
-        if self.ambiguous || a.message_completion.is_some() {
+        if self.ambiguous || s.activities[index].message_completion.is_some() {
+            let clear = s.activities[index].message_completion.is_some();
             self.ambiguous = true;
-            a.message_completion = None;
+            if clear {
+                s.activity_mut(index).message_completion = None;
+            }
         } else if let Some((turn, record)) = self.completion.take() {
-            if turn.is_none() || a.turn.is_none() || turn == a.turn {
-                a.message_completion = Some(Box::new(record));
+            if turn.is_none()
+                || s.activities[index].turn.is_none()
+                || turn == s.activities[index].turn
+            {
+                s.activity_mut(index).message_completion = Some(Box::new(record));
             } else {
                 self.ambiguous = true;
             }
         }
+    }
+}
+
+fn apply_command_parent(s: &mut Session, index: usize, chosen: Option<(String, Evidence)>) {
+    let unchanged = {
+        let command = &s.activities[index];
+        let mut parents = command
+            .links
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, link)| match link {
+                Link::Parent { parent, evidence } => Some((pos, parent.as_str(), *evidence)),
+                _ => None,
+            });
+        match (parents.next(), parents.next(), chosen.as_ref()) {
+            (None, None, None) => true,
+            (Some((pos, parent, evidence)), None, Some((want, want_evidence))) => {
+                pos + 1 == command.links.len()
+                    && parent == want.as_str()
+                    && evidence == *want_evidence
+            }
+            _ => false,
+        }
+    };
+    if unchanged {
+        return;
+    }
+    let command = s.activity_mut(index);
+    command
+        .links
+        .retain(|link| !matches!(link, Link::Parent { .. }));
+    if let Some((parent, evidence)) = chosen {
+        command.links.push(Link::Parent { parent, evidence });
     }
 }
 
@@ -1363,13 +1401,7 @@ impl State {
         for (index, chosen) in updates {
             let chosen = chosen
                 .map(|(parent_idx, evidence)| (s.activities[parent_idx].id.clone(), evidence));
-            let command = &mut s.activities[index];
-            command
-                .links
-                .retain(|link| !matches!(link, Link::Parent { .. }));
-            if let Some((parent, evidence)) = chosen {
-                command.links.push(Link::Parent { parent, evidence });
-            }
+            apply_command_parent(s, index, chosen);
         }
     }
 
@@ -1548,13 +1580,7 @@ impl State {
             updates.push((index, chosen));
         }
         for (index, chosen) in updates {
-            let command = &mut s.activities[index];
-            command
-                .links
-                .retain(|link| !matches!(link, Link::Parent { .. }));
-            if let Some((parent, evidence)) = chosen {
-                command.links.push(Link::Parent { parent, evidence });
-            }
+            apply_command_parent(s, index, chosen);
         }
     }
 
@@ -1670,7 +1696,7 @@ impl State {
             }
         }
         let i = if let Some(i) = target {
-            s.activities[i].records.push(obs);
+            s.activity_mut(i).records.push(obs);
             i
         } else {
             let i = s.activities.len();
@@ -1686,7 +1712,7 @@ impl State {
                 .push("partial history only, outbound envelope unavailable".into());
             i
         };
-        let a = &mut s.activities[i];
+        let a = s.activity_mut(i);
         if a.turn.is_none() {
             a.turn = turn
         }
@@ -1984,7 +2010,7 @@ impl State {
                         });
                         if let Some(i) = base {
                             self.base_instructions = None;
-                            s.activities[i].records.push(obs(k));
+                            s.activity_mut(i).records.push(obs(k));
                         } else {
                             let message_turn = turn
                                 .clone()
@@ -2027,7 +2053,7 @@ impl State {
                             return;
                         }
                         Ok(Some(i)) => {
-                            let a = &mut s.activities[i];
+                            let a = s.activity_mut(i);
                             historical |= a.records[0].line <= self.compaction;
                             a.records.push(obs(k));
                             i
@@ -2047,7 +2073,7 @@ impl State {
                             i
                         }
                     };
-                    s.activities[i].details.push(o.clone());
+                    s.activity_mut(i).details.push(o.clone());
                     self.reconcile_dirty = true;
                     tool = Some(i);
                 }
@@ -2065,7 +2091,7 @@ impl State {
                             .outputs
                             .last()
                             .map_or(Evidence::Unavailable, |output| output.evidence);
-                        s.activities[j]
+                        s.activity_mut(j)
                             .links
                             .push(Link::Parent { parent, evidence });
                     }
@@ -2079,7 +2105,7 @@ impl State {
                             Evidence::Inferred
                         };
                         let parent = s.activities[i].id.clone();
-                        s.activities[t]
+                        s.activity_mut(t)
                             .links
                             .push(Link::Parent { parent, evidence });
                     }
@@ -2113,12 +2139,20 @@ impl State {
                 self.reconcile_dirty = true;
                 self.current = None;
                 if let Some(old) = id(&p["previous_window_id"]) {
-                    for a in s
+                    let updates: Vec<usize> = s
                         .activities
-                        .iter_mut()
+                        .iter()
+                        .enumerate()
                         .rev()
-                        .take_while(|a| a.records[0].line > self.compaction)
-                    {
+                        .take_while(|(_, a)| a.records[0].line > self.compaction)
+                        .filter_map(|(idx, a)| {
+                            a.round
+                                .as_ref()
+                                .and_then(|r| r.window.is_none().then_some(idx))
+                        })
+                        .collect();
+                    for idx in updates {
+                        let a = s.activity_mut(idx);
                         if let Some(r) = &mut a.round {
                             r.window.get_or_insert_with(|| old.clone());
                         }
@@ -2186,13 +2220,16 @@ impl State {
             #[cfg(not(test))]
             self.reconcile_commands(s);
         }
-        for a in &mut s.activities {
-            if let Some(r) = &mut a.round {
+        let mut updates: Vec<(usize, Vec<&'static str>, Vec<&'static str>)> = Vec::new();
+        for (idx, a) in s.activities.iter().enumerate() {
+            let mut round_gaps: Vec<&'static str> = Vec::new();
+            let mut activity_gaps: Vec<&'static str> = Vec::new();
+            if let Some(r) = &a.round {
                 if r.response_id.is_none() && r.usage.is_none() {
-                    r.gaps.push("unconfirmed response boundary".into())
+                    round_gaps.push("unconfirmed response boundary");
                 }
                 if r.outputs.is_empty() {
-                    r.gaps.push("response items unavailable".into())
+                    round_gaps.push("response items unavailable");
                 }
             }
             if a.kind == Kind::Tool {
@@ -2202,16 +2239,27 @@ impl State {
                         .iter()
                         .any(|o| o.event.ends_with("_output") == result)
                     {
-                        a.gaps.push(
-                            if result {
-                                "missing result"
-                            } else {
-                                "missing call"
-                            }
-                            .into(),
-                        )
+                        activity_gaps.push(if result {
+                            "missing result"
+                        } else {
+                            "missing call"
+                        });
                     }
                 }
+            }
+            if !round_gaps.is_empty() || !activity_gaps.is_empty() {
+                updates.push((idx, round_gaps, activity_gaps));
+            }
+        }
+        for (idx, round_gaps, activity_gaps) in updates {
+            let a = s.activity_mut(idx);
+            if let Some(r) = &mut a.round {
+                for gap in round_gaps {
+                    r.gaps.push(gap.into());
+                }
+            }
+            for gap in activity_gaps {
+                a.gaps.push(gap.into());
             }
         }
     }

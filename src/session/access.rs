@@ -92,7 +92,7 @@ impl<'a> ActivityResource<'a> {
     pub(super) fn at(session: &'a Session, index: usize) -> Self {
         Self {
             session,
-            activity: &session.activities[index],
+            activity: session.activities[index].as_ref(),
             index,
         }
     }
@@ -104,7 +104,7 @@ impl<'a> ActivityResource<'a> {
                 session
                     .activities
                     .iter()
-                    .position(|a| std::ptr::eq(a, activity))
+                    .position(|a| std::ptr::eq(a.as_ref(), activity))
             })
             .unwrap_or(0);
         Self {
@@ -353,7 +353,7 @@ impl<'a> RoundResource<'a> {
                     occurrence,
                     attribution: entry.attribution,
                     input_index,
-                    origin_execution: origin,
+                    origin_execution: origin.map(|activity| activity.as_ref()),
                 })
             })
             .collect();

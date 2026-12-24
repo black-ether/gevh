@@ -5347,7 +5347,8 @@ fn materialize_detail<'a>(
         ProjectedOperation::Command(command) => {
             let native = command
                 .native_index
-                .and_then(|native_index| session.activities.get(native_index));
+                .and_then(|native_index| session.activities.get(native_index))
+                .map(|activity| activity.as_ref());
             let result = command
                 .result
                 .as_ref()

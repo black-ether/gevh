@@ -921,8 +921,10 @@ fn exhaustive_reference_matches_distinct_content_identities_and_multiple_candida
         first_occurrence.content_id.as_deref(),
         first_occurrence.reference.as_deref(),
     );
-    session.activities[second_activity].details[second_detail] = duplicate.clone();
-    session.activities[first_activity].details[first_detail] = duplicate.clone();
+    std::sync::Arc::make_mut(&mut session.activities[second_activity]).details[second_detail] =
+        duplicate.clone();
+    std::sync::Arc::make_mut(&mut session.activities[first_activity]).details[first_detail] =
+        duplicate.clone();
     assert_consumption_matches_reference(&session);
 
     let projection = build(&session);
@@ -952,20 +954,26 @@ fn exhaustive_reference_matches_direct_retained_membership_and_result_groups() {
             source: source.to_owned(),
             ..Default::default()
         };
-        session.activities.push(model_round_activity(
-            "round-0",
-            1,
-            vec![first],
-            Vec::new(),
-            vec![observation(1, "message")],
-        ));
-        session.activities.push(model_round_activity(
-            "round-1",
-            2,
-            vec![second],
-            Vec::new(),
-            vec![observation(2, "message")],
-        ));
+        session.activities.push(
+            model_round_activity(
+                "round-0",
+                1,
+                vec![first],
+                Vec::new(),
+                vec![observation(1, "message")],
+            )
+            .into(),
+        );
+        session.activities.push(
+            model_round_activity(
+                "round-1",
+                2,
+                vec![second],
+                Vec::new(),
+                vec![observation(2, "message")],
+            )
+            .into(),
+        );
         let links = vec![round_link(None, false), round_link(None, false)];
         let (consumed, _) = direct_consumption_matches_reference(
             &session,
@@ -985,39 +993,42 @@ fn exhaustive_reference_matches_direct_retained_membership_and_result_groups() {
         source: "codex:test".to_owned(),
         ..Default::default()
     };
-    session.activities.push(model_round_activity(
-        "round-0",
-        1,
-        vec![occurrence(1, "user", Some("request"), None)],
-        Vec::new(),
-        vec![observation(1, "message")],
-    ));
-    session.activities.push(tool_activity(
-        "tool-0",
-        10,
-        Some("round-0"),
-        vec![result.clone()],
-    ));
-    session.activities.push(tool_activity(
-        "tool-1",
-        10,
-        Some("round-0"),
-        vec![result.clone()],
-    ));
-    session.activities.push(model_round_activity(
-        "round-1",
-        11,
-        vec![result.clone()],
-        Vec::new(),
-        vec![observation(11, "message")],
-    ));
-    session.activities.push(model_round_activity(
-        "round-usage",
-        12,
-        Vec::new(),
-        Vec::new(),
-        vec![observation(12, "token_usage_record")],
-    ));
+    session.activities.push(
+        model_round_activity(
+            "round-0",
+            1,
+            vec![occurrence(1, "user", Some("request"), None)],
+            Vec::new(),
+            vec![observation(1, "message")],
+        )
+        .into(),
+    );
+    session
+        .activities
+        .push(tool_activity("tool-0", 10, Some("round-0"), vec![result.clone()]).into());
+    session
+        .activities
+        .push(tool_activity("tool-1", 10, Some("round-0"), vec![result.clone()]).into());
+    session.activities.push(
+        model_round_activity(
+            "round-1",
+            11,
+            vec![result.clone()],
+            Vec::new(),
+            vec![observation(11, "message")],
+        )
+        .into(),
+    );
+    session.activities.push(
+        model_round_activity(
+            "round-usage",
+            12,
+            Vec::new(),
+            Vec::new(),
+            vec![observation(12, "token_usage_record")],
+        )
+        .into(),
+    );
     let links = vec![
         round_link(None, false),
         round_link(Some(0), false),
@@ -1050,26 +1061,29 @@ fn exhaustive_reference_matches_direct_retained_membership_and_result_groups() {
         source: "codex:test".to_owned(),
         ..Default::default()
     };
-    inferred_session.activities.push(model_round_activity(
-        "round-0",
-        1,
-        vec![occurrence(1, "user", Some("request"), None)],
-        Vec::new(),
-        vec![observation(1, "message")],
-    ));
-    inferred_session.activities.push(tool_activity(
-        "tool-0",
-        10,
-        Some("round-0"),
-        vec![result.clone()],
-    ));
-    inferred_session.activities.push(model_round_activity(
-        "round-usage",
-        11,
-        Vec::new(),
-        Vec::new(),
-        vec![observation(11, "token_usage_record")],
-    ));
+    inferred_session.activities.push(
+        model_round_activity(
+            "round-0",
+            1,
+            vec![occurrence(1, "user", Some("request"), None)],
+            Vec::new(),
+            vec![observation(1, "message")],
+        )
+        .into(),
+    );
+    inferred_session
+        .activities
+        .push(tool_activity("tool-0", 10, Some("round-0"), vec![result.clone()]).into());
+    inferred_session.activities.push(
+        model_round_activity(
+            "round-usage",
+            11,
+            Vec::new(),
+            Vec::new(),
+            vec![observation(11, "token_usage_record")],
+        )
+        .into(),
+    );
     let links = vec![
         round_link(None, false),
         round_link(Some(0), false),

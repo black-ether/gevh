@@ -2697,6 +2697,7 @@ mod tests {
         let tool = s
             .activities
             .iter_mut()
+            .map(std::sync::Arc::make_mut)
             .find(|a| a.kind == Kind::Tool)
             .unwrap();
         tool.records[0].observed_at = Some("1797076103295".into());
@@ -3167,7 +3168,7 @@ mod tests {
                 && text.contains("Session diagnostic")
         );
         assert_eq!(heat_duration(&view(&s, &s.activities[0])), None);
-        let a = &mut s.activities[0];
+        let a = std::sync::Arc::make_mut(&mut s.activities[0]);
         a.records[0].duration_ms = Some(0);
         a.records[0]
             .native

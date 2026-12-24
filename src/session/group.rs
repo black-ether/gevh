@@ -247,7 +247,12 @@ pub(crate) fn activity_ownership<'a>(
     // ID-keyed map/set semantics even if a caller constructs duplicates.
     let mut slot_by_id: HashMap<&'a str, usize> = HashMap::new();
     let mut slot_ids: Vec<&'a str> = Vec::new();
-    for activity in session.activities.iter().chain(order.iter().copied()) {
+    for activity in session
+        .activities
+        .iter()
+        .map(|a| a.as_ref())
+        .chain(order.iter().copied())
+    {
         let id = activity.id.as_str();
         if !slot_by_id.contains_key(id) {
             let slot = slot_ids.len();
@@ -1944,7 +1949,7 @@ mod tests {
             round: None,
         };
         let answer_id = answer.id.clone();
-        session.activities.push(answer);
+        session.activities.push(answer.into());
         let cancelled = session.activity(
             Kind::Model,
             None,
@@ -2988,7 +2993,7 @@ mod tests {
 
     fn ownership_session(activities: Vec<Activity>) -> Session {
         Session {
-            activities,
+            activities: activities.into_iter().map(std::sync::Arc::new).collect(),
             ..Default::default()
         }
     }
@@ -3604,12 +3609,12 @@ mod tests {
         assert!(session.semantic_projection().ownership.owners.is_empty());
         assert!(session.has_semantic_projection());
 
-        session.activities.push(ownership_model(
+        session.activities.push(std::sync::Arc::new(ownership_model(
             "model",
             Some("t1"),
             vec![occurrence.clone()],
             10,
-        ));
+        )));
         session.invalidate_semantic_projection();
         assert!(!session.has_semantic_projection());
         let late = assert_ownership_matches_reference(&session, "after late model");
@@ -3620,14 +3625,16 @@ mod tests {
         let mut cloned = session.clone();
         assert!(!cloned.has_semantic_projection());
         assert_eq!(cloned.semantic_projection().ownership, late);
-        cloned.activities.push(ownership_activity(
-            "competing-user",
-            Some("t1"),
-            Kind::User,
-            vec![occurrence],
-            vec![],
-            vec![ownership_obs(2, "message")],
-        ));
+        cloned
+            .activities
+            .push(std::sync::Arc::new(ownership_activity(
+                "competing-user",
+                Some("t1"),
+                Kind::User,
+                vec![occurrence],
+                vec![],
+                vec![ownership_obs(2, "message")],
+            )));
         cloned.invalidate_semantic_projection();
         let revised = assert_ownership_matches_reference(&cloned, "cloned revision");
         assert!(!revised.owners.contains_key("user"));

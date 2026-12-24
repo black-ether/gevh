@@ -15,7 +15,7 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
 {"type":"response_item","payload":{"type":"message","role":"user","content":"end"}}
 "#);
     let mut s = r.finish();
-    let links = std::mem::take(&mut s.activities[1].links);
+    let links = std::mem::take(&mut std::sync::Arc::make_mut(&mut s.activities[1]).links);
     let mut app = App::from_session(s);
     let view = app.view().id();
     app.refresh_layout(view, 3);
@@ -25,7 +25,8 @@ fn imported_reprojection_tracks_selection_scroll_follow_and_pin() {
     app.view_mut().sel = Some(0);
     app.toggle_detail_pin(0);
     app.prepare_detail(1).viewport.scroll = 7;
-    app.installed_snapshot_mut().unwrap().activities[1].links = links;
+    std::sync::Arc::make_mut(&mut app.installed_snapshot_mut().unwrap().activities[1]).links =
+        links;
     app.sync_wall();
     assert_eq!(app.wall_ids(), wall.as_slice());
     assert_eq!(app.win.views.get(view).sel, Some(0));

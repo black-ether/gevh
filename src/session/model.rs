@@ -466,7 +466,7 @@ pub struct Session {
     pub records: Vec<Observation>,
     pub turns: BTreeMap<String, Vec<Observation>>,
     pub diagnostics: Vec<(usize, String)>,
-    pub activities: Vec<Activity>,
+    pub activities: Vec<Arc<Activity>>,
     #[serde(skip)]
     pub content: BTreeMap<String, Arc<Value>>,
     #[serde(skip)]
@@ -577,7 +577,7 @@ impl Session {
             .position(|a| a.id == id)
             .unwrap_or_else(|| {
                 let round = (kind == Kind::Model).then(Round::default);
-                self.activities.push(Activity {
+                self.activities.push(Arc::new(Activity {
                     id,
                     turn,
                     kind,
@@ -587,22 +587,25 @@ impl Session {
                     details: vec![],
                     gaps: vec![],
                     round,
-                });
+                }));
                 self.activities.len() - 1
             });
-        let a = &mut self.activities[index];
+        let a = self.activity_mut(index);
         a.records.push(record);
         a
     }
+    pub(crate) fn activity_mut(&mut self, index: usize) -> &mut Activity {
+        Arc::make_mut(&mut self.activities[index])
+    }
     pub fn resolve(&self, id: &str) -> Option<&Activity> {
-        self.activities.iter().find(|a| a.id == id)
+        self.activities.iter().find(|a| a.id == id).map(Arc::as_ref)
     }
     pub(crate) fn resolved(&self, id: &str) -> Option<&Activity> {
         let index = self.semantic_projection().activity_index(id)?;
-        self.activities.get(index)
+        self.activities.get(index).map(Arc::as_ref)
     }
     pub fn execution(&self) -> impl Iterator<Item = &Activity> {
-        self.activities.iter()
+        self.activities.iter().map(Arc::as_ref)
     }
     /// Activities in chronological Execution order.
     ///
@@ -649,7 +652,9 @@ impl Session {
             .chunk_by(|a, b| a.records[0].line == b.records[0].line)
         {
             let start = order.len();
-            order.extend(row);
+            for activity in row {
+                order.push(activity.as_ref());
+            }
             if let Some(model) = row.iter().position(|a| a.round.is_some()) {
                 if let Some(child) = row[..model].iter().position(|a| {
                     a.links
@@ -661,9 +666,9 @@ impl Session {
                 }
             }
         }
-        let anchors: Vec<Option<u64>> = order.iter().map(|activity| anchor(activity)).collect();
+        let anchors: Vec<Option<u64>> = order.iter().copied().map(anchor).collect();
         let mut timed: Vec<(u64, usize, &Activity)> = Vec::new();
-        for (index, activity) in order.iter().enumerate() {
+        for (index, activity) in order.iter().copied().enumerate() {
             if activity.kind != Kind::Command {
                 continue;
             }

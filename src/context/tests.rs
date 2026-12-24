@@ -120,7 +120,12 @@ fn origin_uses_observation_and_compaction_instead_of_text_identity() {
 #[test]
 fn recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent() {
     let mut s = load("gev/need/events.jsonl");
-    s.activities[0].round.as_mut().unwrap().inputs[0].evidence = session::Evidence::HashVerified;
+    std::sync::Arc::make_mut(&mut s.activities[0])
+        .round
+        .as_mut()
+        .unwrap()
+        .inputs[0]
+        .evidence = session::Evidence::HashVerified;
     let mut app = App::from_session(s);
     app.toggle_wall();
     app.view_mut().sel = Some(6);
@@ -862,7 +867,7 @@ fn references_use_recorded_inputs_and_latest_at_equal_lengths_after_compaction()
     let mut rounds: Vec<_> = session
         .activities
         .iter_mut()
-        .filter_map(|a| a.round.as_mut())
+        .filter_map(|a| std::sync::Arc::make_mut(a).round.as_mut())
         .collect();
     assert_eq!(
         rounds.iter().map(|r| r.inputs.len()).collect::<Vec<_>>(),
@@ -901,7 +906,7 @@ fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
     for (i, r) in session
         .activities
         .iter_mut()
-        .filter_map(|a| a.round.as_mut())
+        .filter_map(|a| std::sync::Arc::make_mut(a).round.as_mut())
         .enumerate()
     {
         r.usage = Some(serde_json::json!({"input_tokens":90_000-i*1000,"total_tokens":100_000}));
@@ -1018,7 +1023,7 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
     for (r, (len, input)) in session
         .activities
         .iter_mut()
-        .filter_map(|a| a.round.as_mut())
+        .filter_map(|a| std::sync::Arc::make_mut(a).round.as_mut())
         .zip([(2, 30700), (31, 58600), (42, 106900), (2, 0)])
     {
         r.inputs.resize(len, r.inputs[0].clone());
@@ -1039,7 +1044,7 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
         .unwrap()
         .activities
         .iter_mut()
-        .filter_map(|a| a.round.as_mut())
+        .filter_map(|a| std::sync::Arc::make_mut(a).round.as_mut())
         .next_back()
         .unwrap();
     latest.usage = Some(serde_json::json!({"total_tokens":999999}));
@@ -1062,7 +1067,7 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
         .unwrap()
         .activities
         .iter_mut()
-        .filter_map(|a| a.round.as_mut())
+        .filter_map(|a| std::sync::Arc::make_mut(a).round.as_mut())
     {
         r.usage = None;
     }
@@ -1077,7 +1082,7 @@ fn crowded_labels_keep_the_latest_and_never_overprint() {
     for (i, r) in session
         .activities
         .iter_mut()
-        .filter_map(|a| a.round.as_mut())
+        .filter_map(|a| std::sync::Arc::make_mut(a).round.as_mut())
         .enumerate()
     {
         r.usage = Some(serde_json::json!({"input_tokens":106_616+i*100}));
