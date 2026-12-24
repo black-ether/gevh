@@ -1678,7 +1678,7 @@ fn resolved_uses_projection_index_with_duplicate_and_missing_ids() {
 
 #[test]
 fn document_and_markdown_lookup_paths_do_not_recurse_on_cold_sessions() {
-    let mut document_session = load("codex", "greeting-codex.jsonl");
+    let document_session = load("codex", "greeting-codex.jsonl");
     assert!(!document_session.has_semantic_projection());
     let view = document_session
         .semantic_activity(&document_session.activities[0].id)
@@ -1687,13 +1687,13 @@ fn document_and_markdown_lookup_paths_do_not_recurse_on_cold_sessions() {
     let _ = crate::session::document::content(&document_session, &view);
     assert!(document_session.has_semantic_projection());
 
-    let mut markdown_session = load("codex", "greeting-codex.jsonl");
+    let markdown_session = load("codex", "greeting-codex.jsonl");
     assert!(!markdown_session.has_semantic_projection());
     let id = markdown_session.activities[0].id.clone();
     assert!(markdown_session.markdown().activity(&id).is_some());
     assert!(markdown_session.has_semantic_projection());
 
-    let mut execution_session = load("codex", "greeting-codex.jsonl");
+    let execution_session = load("codex", "greeting-codex.jsonl");
     assert!(!execution_session.has_semantic_projection());
     let activity = execution_session.activities[0].clone();
     let _ = crate::execution::metadata(&execution_session, &activity);

@@ -7,6 +7,7 @@
 - Branch: `q5-architecture`
 - Baseline: `11b4e0d51fa3ebe92d2b4504c3916792ca8d383a`
 - Implementation revision: this closing commit on `q5-architecture`
+- Acceptance: Q5.1a-E1 accepted (accepted prerequisite `39119c1bde335a2472c97975a70a6d91c2d85ce0`). Follow-up closeout removed three unused `mut` bindings in Q5.1a tests and completed this checklist; no production behavior changed in the closeout.
 
 ## Report
 
@@ -125,11 +126,11 @@ Await independent evaluation.
 
 ## Requirements checklist
 
-- [ ] Inspect preserved F1 patch and current source; preserve audit reports.
-- [ ] Inject reusable execution-order/activity lookup in document, execution and Markdown paths; retain canonical projection build order; verify no projection-init recursion.
-- [ ] Preserve ordering, duplicate-ID/missing-reference behavior, public API and playback reveal boundaries.
-- [ ] Capture baseline release evidence-export measurements and frozen recording hashes before production edits.
-- [ ] Verify byte-identical evidence/transcript/round documents, unchanged ordering/activity/fingerprints, incremental vs complete equivalence, playback prefixes, edge cases and no recursion.
-- [ ] Run focused tests and complete serial Windows regression suite.
-- [ ] Measure comparable post-change evidence export and report remaining repeated calls.
-- [ ] Commit implementation and record locally without audit-report archival/relocation; no push/merge.
+- [x] Inspect preserved F1 patch and current source; preserve audit reports.
+- [x] Inject reusable execution-order/activity lookup in document, execution and Markdown paths; retain canonical projection build order; verify no projection-init recursion.
+- [x] Preserve ordering, duplicate-ID/missing-reference behavior, public API and playback reveal boundaries.
+- [x] Capture baseline release evidence-export measurements and frozen recording hashes before production edits.
+- [x] Verify byte-identical evidence/transcript/round documents, unchanged ordering/activity/fingerprints, incremental vs complete equivalence, playback prefixes, edge cases and no recursion.
+- [x] Run focused tests and complete serial Windows regression suite.
+- [x] Measure comparable post-change evidence export and report remaining repeated calls.
+- [x] Commit implementation and record locally without audit-report archival/relocation; no push/merge.
