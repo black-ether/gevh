@@ -7,6 +7,7 @@
 - Accepted prerequisite: `39119c1bde335a2472c97975a70a6d91c2d85ce0` (Q5.1a-E1 accepted)
 - F2 starting revision: `bc8430c27269eafbda6cdab20e652d99735461e8`
 - Implementation revision: this closing commit on `q5-architecture`
+- Acceptance: Q5.1b-E1 accepted (accepted implementation `a829d6f6117f8f4e0eb9cf4acaf966e879cc540f`). The Q5.2a prerequisite closeout adds a direct regression assertion for explicit-empty provenance index presence and completes this verified checklist; no production behavior or provenance index representation changed.
 - Completed: 2026-12-24 20:02 +0800
 
 ## Report

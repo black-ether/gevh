@@ -2837,6 +2837,16 @@ fn exhaustive_provenance_for_test(session: &Session, id: &str) -> Vec<String> {
 fn assert_provenance_index_matches_exhaustive(session: &Session) -> Vec<(String, Vec<String>)> {
     let access = session.access();
     let _projection = session.semantic_projection();
+    for execution in access.executions() {
+        let id = execution.id();
+        assert!(
+            session
+                .semantic_projection()
+                .recovered_provenance
+                .contains_key(id),
+            "index missing explicit entry for execution {id}"
+        );
+    }
     let mut nonempty = Vec::new();
     for activity in &session.activities {
         let expected = exhaustive_provenance_for_test(session, &activity.id);
@@ -3037,6 +3047,31 @@ fn recovered_provenance_index_matches_exhaustive_on_fixtures() {
             })
             .count(),
         4
+    );
+}
+
+#[test]
+fn recovered_provenance_index_has_explicit_empty_execution_entries() {
+    let session = load("codex", "codex.jsonl");
+    let projection = session.semantic_projection();
+    let mut executions = 0usize;
+    let mut empty_entries = 0usize;
+    for execution in session.access().executions() {
+        executions += 1;
+        let id = execution.id();
+        let entry = projection
+            .recovered_provenance
+            .get(id)
+            .unwrap_or_else(|| panic!("missing explicit provenance entry for execution {id}"));
+        assert_eq!(entry, &exhaustive_provenance_for_test(&session, id));
+        if entry.is_empty() {
+            empty_entries += 1;
+        }
+    }
+    assert!(executions > 0, "fixture should contain executions");
+    assert!(
+        empty_entries > 0,
+        "fixture should exercise explicit empty execution entries"
     );
 }
 
