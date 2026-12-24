@@ -6,6 +6,18 @@
 - Branch: `q5-architecture`
 - Baseline: `e33eca0dbffb84efdff5b3f46ac7b3ac7d92e0b9`
 
+## Current report
+
+- **Outcome**: done — vt100 fallback removed; Alacritty is the sole terminal emulator backend. Implementation awaits independent evaluation.
+- **Implementation revision**: `4c90926a343217dbbedb1b86e9e2c2befccc6838` (branch `q5-architecture`).
+- **What changed**: removed `src/pty/emulator/vt100.rs`, the `vt100` dependency, and all backend Cargo features; made `alacritty_terminal =0.26.0` unconditional; regenerated `Cargo.lock` removing only the `vt100` package (228 → 227); removed compile-time backend selection and `supports_scrollback_selection` with simplified call sites; deleted obsolete feature gates and vt100 expectation branches while retaining all tests; updated `README.md`, `docs/TERMINAL.md`, and `MAP.md`. Production Rust net -214 lines; test Rust net -31 lines.
+- **How**: followed the audit sequence directly in place on the existing branch and Cargo target (`--jobs 1`, serial tests); preserved `Emulator`, normalized screen/input types, Alacritty compatibility shims, and historical records.
+- **Verification**: baseline and post-change `cargo test --all-targets --jobs 1 -- --test-threads=1` passed (1021 lib + 10 main + 1 integration, 24 ignored, 0 failed), including all 12 emulator conformance tests, the previously gated scrollback selection tests, mouse/input, bracketed paste, asynchronous delivery, recording and lifecycle tests. `cargo build --release --jobs 1` passed. Clippy and formatting match the existing baseline findings exactly (29 pre-existing clippy errors; same pre-existing fmt diff hunks in 14 files), with no unrelated cleanup. `Cargo.lock` diff is vt100-only; active-source/config/docs sweep is clean. No manual Windows or cross-platform verification was performed.
+- **Left over**: owner manual Windows acceptance checklist below; pre-existing clippy/fmt findings; independent evaluation. No next Q5 phase started.
+
+Completed: 2026-12-24 12:07 +0800
+- Branch: `q5-architecture`
+
 ## Original prompt
 
 # Q5.0 — Terminal backend consolidation
