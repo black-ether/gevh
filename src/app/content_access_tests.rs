@@ -132,7 +132,7 @@ fn access_and_markdown_agree_with_existing_detail_information() {
                 .iter()
                 .chain(original.round.iter().flat_map(|round| &round.outputs))
             {
-                assert!(markdown.contains(&occurrence.role));
+                assert!(markdown.contains(occurrence.role.as_str()));
                 assert!(markdown.contains(occurrence.evidence.as_str()));
                 assert!(markdown.contains(&format!("line {}", occurrence.line)));
             }
@@ -265,7 +265,7 @@ fn context_occurrence_access_matches_detail_input_metadata() {
             assert!(markdown.contains(&format!("Line: {}", input.item.line)));
             assert!(markdown.contains(input.item.evidence.as_str()));
             if let Some(id) = &input.item.content_id {
-                assert!(markdown.contains(id));
+                assert!(markdown.contains(id.as_str()));
             }
             if let Some(origin) = input.origin {
                 assert!(markdown.contains(&format!("Origin: interval {:02}", origin + 1)));

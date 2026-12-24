@@ -2313,9 +2313,9 @@ mod tests {
             .find(|a| {
                 a.kind == Kind::Tool
                     && a.details.iter().any(|o| {
-                        o.content_id
-                            .as_ref()
-                            .is_some_and(|id| session.content[id]["call_id"] == "empty")
+                        o.content_id.as_ref().is_some_and(|id| {
+                            session.content_value(id.as_str()).unwrap()["call_id"] == "empty"
+                        })
                     })
             })
             .unwrap();
@@ -2333,9 +2333,9 @@ mod tests {
             .find(|a| {
                 a.kind == Kind::Tool
                     && a.details.iter().any(|o| {
-                        o.content_id
-                            .as_ref()
-                            .is_some_and(|id| session.content[id]["call_id"] == "e")
+                        o.content_id.as_ref().is_some_and(|id| {
+                            session.content_value(id.as_str()).unwrap()["call_id"] == "e"
+                        })
                     })
             })
             .unwrap();
@@ -2896,7 +2896,7 @@ mod tests {
                     && a.details.iter().any(|o| {
                         o.content_id
                             .as_deref()
-                            .and_then(|id| session.content.get(id))
+                            .and_then(|id| session.content_value(id))
                             .is_some_and(|v| v["name"] == name)
                     })
             })
@@ -2938,11 +2938,11 @@ mod tests {
         Occurrence {
             line,
             role: role.into(),
-            content_id: content_id.map(str::to_owned),
+            content_id: content_id.map(Into::into),
             evidence,
             phase: None,
             status: None,
-            reference: reference.map(str::to_owned),
+            reference: reference.map(Into::into),
         }
     }
 

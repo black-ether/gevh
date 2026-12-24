@@ -1,8 +1,11 @@
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -50,15 +53,135 @@ impl Evidence {
     }
 }
 
+/// Shared immutable text for occurrence descriptor fields.
+///
+/// Cloning shares the existing allocation; no global interning or registry is
+/// involved. Equality, ordering, hashing, formatting and JSON serialization
+/// match the underlying `str`/`String` values exactly.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedStr(Arc<str>);
+
+impl SharedStr {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for SharedStr {
+    fn default() -> Self {
+        Self(Arc::from(""))
+    }
+}
+
+impl Deref for SharedStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SharedStr {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(value: &str) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl From<String> for SharedStr {
+    fn from(value: String) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl From<Arc<str>> for SharedStr {
+    fn from(value: Arc<str>) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for SharedStr {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl PartialEq<str> for SharedStr {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SharedStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedStr {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<SharedStr> for str {
+    fn eq(&self, other: &SharedStr) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<SharedStr> for &str {
+    fn eq(&self, other: &SharedStr) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<SharedStr> for String {
+    fn eq(&self, other: &SharedStr) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Occurrence {
     pub line: usize,
-    pub role: String,
-    pub content_id: Option<String>,
+    pub role: SharedStr,
+    pub content_id: Option<SharedStr>,
     pub evidence: Evidence,
-    pub phase: Option<String>,
-    pub status: Option<String>,
-    pub reference: Option<String>,
+    pub phase: Option<SharedStr>,
+    pub status: Option<SharedStr>,
+    pub reference: Option<SharedStr>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -345,9 +468,9 @@ pub struct Session {
     pub diagnostics: Vec<(usize, String)>,
     pub activities: Vec<Activity>,
     #[serde(skip)]
-    pub content: BTreeMap<String, Value>,
+    pub content: BTreeMap<String, Arc<Value>>,
     #[serde(skip)]
-    pub raw_records: BTreeMap<usize, Value>,
+    pub raw_records: BTreeMap<usize, Arc<Value>>,
     #[serde(skip)]
     pub(crate) semantic_projection: ProjectionCell,
 }
@@ -386,6 +509,14 @@ impl Session {
         self.semantic_projection = ProjectionCell::default();
     }
 
+    pub(crate) fn content_value(&self, id: &str) -> Option<&Value> {
+        self.content.get(id).map(Arc::as_ref)
+    }
+
+    pub(crate) fn raw_record_value(&self, line: usize) -> Option<&Value> {
+        self.raw_records.get(&line).map(Arc::as_ref)
+    }
+
     #[cfg(test)]
     pub(crate) fn has_semantic_projection(&self) -> bool {
         self.semantic_projection.inner.get().is_some()
@@ -412,8 +543,10 @@ impl Session {
         };
         if !value.is_null() {
             let id = digest(&serde_json::to_vec(&value).unwrap());
-            self.content.entry(id.clone()).or_insert(value);
-            item.content_id = Some(id);
+            self.content
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(value));
+            item.content_id = Some(id.into());
             item.evidence = Evidence::Recorded;
         }
         item
@@ -589,7 +722,10 @@ impl Session {
             items
                 .iter()
                 .map(|o| {
-                    let content = o.content_id.as_ref().and_then(|id| self.content.get(id));
+                    let content = o
+                        .content_id
+                        .as_deref()
+                        .and_then(|id| self.content_value(id));
                     serde_json::json!({"occurrence":o,"content":content})
                 })
                 .collect(),

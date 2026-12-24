@@ -131,8 +131,10 @@ fn replacement_child_usage_revision_and_open_tail() {
     assert_eq!(r.window.as_deref(), Some("next"));
     assert_eq!(r.inputs.len(), 1);
     assert_eq!(
-        s.content[r.inputs[0].content_id.as_ref().unwrap()],
-        "summary"
+        s.content_value(r.inputs[0].content_id.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        Some("summary")
     );
     assert_eq!(r.usage.as_ref().unwrap()["input_tokens"], 4);
     assert_eq!(s.activities[3].gaps, ["missing result"]);

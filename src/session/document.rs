@@ -676,8 +676,7 @@ fn provenance_injected(value: &Value) -> bool {
 pub(crate) fn message_injected(session: &Session, line: usize, text: &str) -> bool {
     is_injected_text(text)
         || session
-            .raw_records
-            .get(&line)
+            .raw_record_value(line)
             .is_some_and(provenance_injected)
 }
 
@@ -2251,8 +2250,16 @@ fn duration_label(source: semantic::DurationSource) -> &'static str {
 fn occurrence_key(occurrence: &Occurrence) -> (usize, String, String) {
     (
         occurrence.line,
-        occurrence.content_id.clone().unwrap_or_default(),
-        occurrence.reference.clone().unwrap_or_default(),
+        occurrence
+            .content_id
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned(),
+        occurrence
+            .reference
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned(),
     )
 }
 

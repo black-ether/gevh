@@ -1033,14 +1033,14 @@ fn poll_status(poll: &PollOperation<'_>, parsed_from_script: bool) -> Status {
 
 fn recorded_command_script<'a>(session: &'a Session, activity: &'a Activity) -> Option<&'a str> {
     activity.details.iter().rev().find_map(|occurrence| {
-        let value = session.content.get(occurrence.content_id.as_deref()?)?;
+        let value = session.content_value(occurrence.content_id.as_deref()?)?;
         super::semantic::command_script(value)
     })
 }
 
 fn recorded_command_cwd<'a>(session: &'a Session, activity: &'a Activity) -> Option<&'a str> {
     activity.details.iter().rev().find_map(|occurrence| {
-        let value = session.content.get(occurrence.content_id.as_deref()?)?;
+        let value = session.content_value(occurrence.content_id.as_deref()?)?;
         value.get("cwd").and_then(Value::as_str)
     })
 }
@@ -1056,7 +1056,7 @@ fn output_content_values<'a>(
             occurrence.role.ends_with("_output") || activity.kind == Kind::Retrieval
         })
         .filter_map(|occurrence| {
-            let value = session.content.get(occurrence.content_id.as_deref()?)?;
+            let value = session.content_value(occurrence.content_id.as_deref()?)?;
             Some((value, occurrence.evidence))
         })
         .collect()
@@ -3535,7 +3535,7 @@ fn response_process_id(activity: &Activity) -> Option<String> {
 
 fn recorded_command_value<'a>(session: &'a Session, activity: &'a Activity) -> Option<&'a Value> {
     activity.details.iter().rev().find_map(|occurrence| {
-        let value = session.content.get(occurrence.content_id.as_deref()?)?;
+        let value = session.content_value(occurrence.content_id.as_deref()?)?;
         value.get("command").map(|_| value)
     })
 }
@@ -3599,7 +3599,7 @@ impl RawSource {
                 start,
                 end,
             } => {
-                let value = session.content.get(content_id).unwrap_or(&Value::Null);
+                let value = session.content_value(content_id).unwrap_or(&Value::Null);
                 let base = match field {
                     RawField::Input => value.get("input").and_then(Value::as_str),
                     RawField::Arguments => value.get("arguments").and_then(Value::as_str),
@@ -3656,7 +3656,7 @@ enum ResultSource {
 fn result_content(session: &Session, activity_index: usize, detail_index: usize) -> Option<&Value> {
     let activity = session.activities.get(activity_index)?;
     let occurrence = activity.details.get(detail_index)?;
-    session.content.get(occurrence.content_id.as_deref()?)
+    session.content_value(occurrence.content_id.as_deref()?)
 }
 
 fn result_source_line(session: &Session, source: &ResultSource) -> Option<usize> {
@@ -3916,7 +3916,7 @@ fn parse_output_projected(
         let Some(content) = occurrence
             .content_id
             .as_deref()
-            .and_then(|id| session.content.get(id))
+            .and_then(|id| session.content_value(id))
         else {
             continue;
         };
@@ -3981,7 +3981,7 @@ fn direct_wrapper_projected(session: &Session, activity_index: usize) -> Option<
         let Some(content) = occurrence
             .content_id
             .as_deref()
-            .and_then(|id| session.content.get(id))
+            .and_then(|id| session.content_value(id))
         else {
             continue;
         };
@@ -4015,7 +4015,7 @@ fn call_occurrence_with_id<'a>(
         .iter()
         .find(|occurrence| occurrence.role.ends_with("_call"))?;
     let content_id = occurrence.content_id.as_deref()?;
-    let value = session.content.get(content_id)?;
+    let value = session.content_value(content_id)?;
     Some((value, occurrence.evidence, content_id))
 }
 

@@ -71,8 +71,8 @@ fn wall_matches_each_headless_input_including_gaps_and_replacements() {
                     input
                         .item
                         .content_id
-                        .as_ref()
-                        .and_then(|id| s.content.get(id))
+                        .as_deref()
+                        .and_then(|id| s.content_value(id))
                         .unwrap_or(&serde_json::Value::Null),
                     &v["content"]
                 );
@@ -95,8 +95,10 @@ fn origin_uses_observation_and_compaction_instead_of_text_identity() {
     assert_eq!(get(3, 1).item.content_id, get(2, 6).item.content_id);
     assert!(get(3, 1).prior.is_none());
     assert_eq!(
-        s.content[get(3, 0).item.content_id.as_ref().unwrap()],
-        "Summary of earlier work"
+        s.content_value(get(3, 0).item.content_id.as_deref().unwrap())
+            .unwrap()
+            .as_str(),
+        Some("Summary of earlier work")
     );
     let mut app = App::from_session(s);
     app.toggle_wall();

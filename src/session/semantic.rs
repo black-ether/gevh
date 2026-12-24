@@ -296,7 +296,7 @@ impl Session {
     }
 
     fn value<'a>(&'a self, o: &Occurrence) -> Option<&'a Value> {
-        self.content.get(o.content_id.as_ref()?)
+        self.content_value(o.content_id.as_deref()?)
     }
 
     fn text<'a>(&'a self, o: &'a Occurrence) -> Text<'a> {

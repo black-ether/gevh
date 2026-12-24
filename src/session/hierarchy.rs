@@ -255,7 +255,7 @@ impl<'a> FinalAnswer<'a> {
         self.occurrence
             .content_id
             .as_deref()
-            .and_then(|id| self.session.content.get(id))
+            .and_then(|id| self.session.content_value(id))
     }
     pub fn evidence(&self) -> Evidence {
         self.occurrence.evidence
@@ -347,7 +347,7 @@ impl<'a> TurnMessage<'a> {
         self.occurrence
             .content_id
             .as_deref()
-            .and_then(|id| self.session.content.get(id))
+            .and_then(|id| self.session.content_value(id))
     }
     pub fn activity(&self) -> Option<ActivityResource<'a>> {
         self.activity.map(|activity| {
@@ -675,7 +675,8 @@ impl<'a> ExecutionResource<'a> {
             .details
             .iter()
             .find(|occurrence| occurrence.role.ends_with("_call"))?;
-        self.session.content.get(occurrence.content_id.as_deref()?)
+        self.session
+            .content_value(occurrence.content_id.as_deref()?)
     }
     pub fn arguments(&self) -> Option<&'a Value> {
         let invocation = self.invocation()?;
@@ -688,7 +689,8 @@ impl<'a> ExecutionResource<'a> {
         let occurrence = self.activity.details.iter().rev().find(|occurrence| {
             occurrence.role.ends_with("_output") || self.activity.kind == Kind::Retrieval
         })?;
-        self.session.content.get(occurrence.content_id.as_deref()?)
+        self.session
+            .content_value(occurrence.content_id.as_deref()?)
     }
     fn projected(&self) -> Option<&'a super::operations::ProjectedExecution> {
         self.session.semantic_projection().execution(self.index)

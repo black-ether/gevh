@@ -17,6 +17,8 @@ pub(crate) mod playback;
 pub(crate) mod projection;
 pub mod semantic;
 #[cfg(test)]
+mod shared_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod transcript_tests;
@@ -44,6 +46,7 @@ pub use operations::{
     QuestionState, SleepOperation, UnsupportedOperation, WriteOperation,
 };
 use serde_json::Value;
+use std::sync::Arc;
 use std::{
     fs::File,
     io::{self, Read},
@@ -323,7 +326,7 @@ impl Ingestor {
                     Some(state) => state.read(s, n, &row, self.policy),
                 }
                 if row["type"] != "world_state" {
-                    s.raw_records.insert(n, row);
+                    s.raw_records.insert(n, Arc::new(row));
                 }
             }
             _ => s.diagnostics.push((n, "malformed record".into())),

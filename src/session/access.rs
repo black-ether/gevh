@@ -76,7 +76,7 @@ impl<'a> OccurrenceResource<'a> {
         self.occurrence
             .content_id
             .as_deref()
-            .and_then(|id| self.session.content.get(id))
+            .and_then(|id| self.session.content_value(id))
     }
 }
 
@@ -215,7 +215,7 @@ impl<'a> ActivityResource<'a> {
         self.semantic().content
     }
     pub fn raw_record(&self, line: usize) -> Option<&'a Value> {
-        self.session.raw_records.get(&line)
+        self.session.raw_record_value(line)
     }
     /// Markdown document for this activity, including its metadata and evidence.
     pub fn markdown(&self) -> String {
@@ -490,7 +490,7 @@ impl<'a> ContextOccurrence<'a> {
         self.occurrence
             .content_id
             .as_deref()
-            .and_then(|id| self.session.content.get(id))
+            .and_then(|id| self.session.content_value(id))
     }
     /// Typed semantic content projected for this occurrence alone.
     pub fn semantic(&self) -> SemanticActivity<'a> {
@@ -556,7 +556,7 @@ impl<'a> ConsumedInput<'a> {
         self.occurrence
             .content_id
             .as_deref()
-            .and_then(|id| self.session.content.get(id))
+            .and_then(|id| self.session.content_value(id))
     }
     pub fn round_number(&self) -> usize {
         self.round_number
@@ -688,10 +688,10 @@ impl<'a> SessionAccess<'a> {
         self.round(round_id)?.occurrence(direction, index)
     }
     pub fn content(&self, content_id: &str) -> Option<&'a Value> {
-        self.session.content.get(content_id)
+        self.session.content_value(content_id)
     }
     pub fn raw_record(&self, line: usize) -> Option<&'a Value> {
-        self.session.raw_records.get(&line)
+        self.session.raw_record_value(line)
     }
     pub fn markdown(&self) -> super::MarkdownSerializer<'a> {
         super::MarkdownSerializer::new(self.session)

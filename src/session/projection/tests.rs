@@ -664,12 +664,12 @@ fn occurrence(
 ) -> Occurrence {
     Occurrence {
         line,
-        role: role.to_owned(),
-        content_id: content_id.map(str::to_owned),
+        role: role.into(),
+        content_id: content_id.map(Into::into),
         evidence: Evidence::Recorded,
         phase: None,
         status: None,
-        reference: reference.map(str::to_owned),
+        reference: reference.map(Into::into),
     }
 }
 

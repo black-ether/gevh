@@ -2983,9 +2983,9 @@ mod tests {
             .find(|a| a.gaps.iter().any(|gap| gap == "missing result"))
             .unwrap();
         assert_eq!(Status::from(view(&s, tool).status), Status::Incomplete);
-        let id = tool.details[0].content_id.clone().unwrap();
+        let id = tool.details[0].content_id.as_deref().unwrap().to_owned();
         let key = tool.id.clone();
-        s.content.get_mut(&id).unwrap()["arguments"] =
+        std::sync::Arc::make_mut(s.content.get_mut(&id).unwrap())["arguments"] =
             "\x1b]52;c;AAAA\x07https://invalid.example/".into();
         let text = detail(&s, s.resolve(&key).unwrap()).join(" ");
         assert!(!text.chars().any(char::is_control));

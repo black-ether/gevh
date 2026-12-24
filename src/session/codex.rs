@@ -76,8 +76,8 @@ fn item(s: &mut Session, n: usize, p: &Value) -> Occurrence {
         _ => Value::Null,
     };
     let mut o = s.item(n, role, value);
-    o.phase = id(&p["phase"]);
-    o.status = id(&p["status"]);
+    o.phase = id(&p["phase"]).map(SharedStr::from);
+    o.status = id(&p["status"]).map(SharedStr::from);
     o
 }
 
@@ -135,7 +135,7 @@ fn command_start_ms(a: &Activity) -> Option<u64> {
 }
 
 fn occurrence_value<'a>(s: &'a Session, o: &'a Occurrence) -> Option<&'a Value> {
-    o.content_id.as_deref().and_then(|id| s.content.get(id))
+    o.content_id.as_deref().and_then(|id| s.content_value(id))
 }
 
 #[cfg(test)]
@@ -1961,7 +1961,7 @@ impl State {
                     self.window = window;
                 }
                 let mut o = item(s, n, p);
-                o.reference = seq.map(|v| format!("history:{v}"));
+                o.reference = seq.map(|v| SharedStr::from(format!("history:{v}")));
                 let mut message = None;
                 if !historical && k == "message" {
                     let kind = match o.role.as_str() {
@@ -1978,7 +1978,7 @@ impl State {
                                         && s.activities[i].details[0]
                                             .content_id
                                             .as_ref()
-                                            .and_then(|id| s.content.get(id))
+                                            .and_then(|id| s.content_value(id))
                                             == parts[0].get("text")
                                 })
                         });
@@ -1999,8 +1999,10 @@ impl State {
                                 .push(o.clone());
                             if matches!(o.role.as_str(), "assistant" | "user") {
                                 if let Some(key) = id(&p["id"]) {
-                                    let pair =
-                                        self.messages.entry((o.role.clone(), key)).or_default();
+                                    let pair = self
+                                        .messages
+                                        .entry((o.role.as_str().to_owned(), key))
+                                        .or_default();
                                     pair.ambiguous |= pair.activity.is_some();
                                     pair.activity.get_or_insert(index);
                                     pair.reconcile(s);

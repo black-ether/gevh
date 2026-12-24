@@ -69,7 +69,7 @@ struct Stamp {
 
 impl<'a> ObservationRef<'a> {
     fn new(s: &'a Session, line: usize) -> Self {
-        let row = s.raw_records.get(&line).unwrap_or(&Value::Null);
+        let row = s.raw_record_value(line).unwrap_or(&Value::Null);
         let value = if row["timestamp"].is_null() {
             &row["ts"]
         } else {
@@ -126,8 +126,8 @@ pub(super) fn tool_interval(s: &Session, a: &Activity) -> Option<Duration> {
     {
         return None;
     }
-    let start = s.raw_records.get(&call.line)?;
-    let end = s.raw_records.get(&result.line)?;
+    let start = s.raw_record_value(call.line)?;
+    let end = s.raw_record_value(result.line)?;
     if end["payload"]["output"].is_null() {
         return None;
     }
@@ -279,7 +279,7 @@ fn sampled_input(s: &Session, a: &Activity, r: &Round) -> Result<usize, TimingGa
         if input.line <= window_start {
             continue;
         }
-        let row = s.raw_records.get(&input.line).ok_or(UncertainHistory)?;
+        let row = s.raw_record_value(input.line).ok_or(UncertainHistory)?;
         let seq = row["metadata"]["history_sequence"]
             .as_u64()
             .ok_or(UncertainHistory)?;
@@ -368,7 +368,7 @@ pub(super) fn project<'a>(
     let input = sampled_input(s, a, r);
     let start = input.and_then(|line| {
         for o in &a.records {
-            let row = s.raw_records.get(&o.line).ok_or(UncertainHistory)?;
+            let row = s.raw_record_value(o.line).ok_or(UncertainHistory)?;
             let bound = row["metadata"]["sampled_through_sequence"].as_u64();
             if !compatible(s, a, r, row)
                 || [&row["payload"], &row["metadata"]]
