@@ -5459,6 +5459,89 @@ fn materialize_detail<'a>(
     }
 }
 
+fn recovered_provenance_lines(evidence: &[Evidence]) -> Vec<String> {
+    let Some(&first) = evidence.first() else {
+        return Vec::new();
+    };
+    let mixed = evidence.iter().any(|value| *value != first);
+    let noun = if evidence.len() > 1 {
+        "Recovered commands"
+    } else {
+        "Recovered command"
+    };
+    vec![if mixed {
+        format!("{noun} · invocation-level evidence · expression ownership unresolved")
+    } else {
+        format!("{noun} · invocation-level evidence · {first:?} · expression ownership unresolved")
+    }]
+}
+
+pub(crate) fn recovered_provenance_index(
+    session: &Session,
+    executions: &[ProjectedExecution],
+    activity_by_id: &BTreeMap<String, usize>,
+    execution_by_activity: &[Option<usize>],
+) -> BTreeMap<String, Vec<String>> {
+    let mut index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // An activity id that names an execution resolves to that execution's own
+    // recovered commands, including an empty result, before any target scan.
+    for (position, execution) in executions.iter().enumerate() {
+        let activity_index = execution.activity_index;
+        let invocation_id = &session.activities[activity_index].id;
+        if activity_by_id.get(invocation_id).copied() != Some(activity_index)
+            || execution_by_activity.get(activity_index).copied().flatten() != Some(position)
+        {
+            continue;
+        }
+        let all: Vec<Evidence> = execution
+            .operations
+            .iter()
+            .filter_map(|operation| {
+                let ProjectedOperation::Command(command) = operation else {
+                    return None;
+                };
+                command
+                    .recovered_native
+                    .then_some(command.invocation_evidence)
+            })
+            .collect();
+        index.insert(invocation_id.clone(), recovered_provenance_lines(&all));
+    }
+    // Otherwise the first execution in execution order with recovered native
+    // evidence for the invocation or native activity id supplies the result.
+    for execution in executions {
+        let invocation_id = &session.activities[execution.activity_index].id;
+        let mut all = Vec::new();
+        let mut by_native: BTreeMap<&str, Vec<Evidence>> = BTreeMap::new();
+        for operation in &execution.operations {
+            let ProjectedOperation::Command(command) = operation else {
+                continue;
+            };
+            if !command.recovered_native {
+                continue;
+            }
+            let evidence = command.invocation_evidence;
+            all.push(evidence);
+            let native_id = command
+                .native_index
+                .and_then(|native_index| session.activities.get(native_index))
+                .map(|activity| activity.id.as_str());
+            if let Some(native_id) = native_id.filter(|native_id| *native_id != invocation_id) {
+                by_native.entry(native_id).or_default().push(evidence);
+            }
+        }
+        if !all.is_empty() && !index.contains_key(invocation_id) {
+            index.insert(invocation_id.clone(), recovered_provenance_lines(&all));
+        }
+        for (target, evidence) in by_native {
+            if !index.contains_key(target) {
+                index.insert(target.to_owned(), recovered_provenance_lines(&evidence));
+            }
+        }
+    }
+    index
+}
+
 pub(crate) fn materialize_operations<'a>(
     session: &'a Session,
     execution: &'a ProjectedExecution,

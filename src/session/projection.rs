@@ -134,6 +134,7 @@ pub(crate) struct SemanticProjection {
     pub(crate) usage: super::hierarchy::UsageSummary,
     pub(crate) ownership: group::ActivityOwnership,
     progress_numbers: BTreeMap<usize, usize>,
+    pub(crate) recovered_provenance: BTreeMap<String, Vec<String>>,
 }
 
 impl SemanticProjection {
@@ -1413,6 +1414,12 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         .enumerate()
         .map(|(index, line)| (line, index + 1))
         .collect();
+    let recovered_provenance = operations::recovered_provenance_index(
+        session,
+        &executions,
+        &activity_by_id,
+        &execution_by_activity,
+    );
     SemanticProjection {
         execution_order,
         activity_by_id,
@@ -1431,6 +1438,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         usage,
         ownership,
         progress_numbers,
+        recovered_provenance,
     }
 }
 

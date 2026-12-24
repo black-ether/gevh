@@ -714,12 +714,15 @@ impl<'a> ExecutionResource<'a> {
         self.operations().count()
     }
     /// Provenance notice for recovered invocation-level native commands.
+    #[cfg(test)]
     pub(crate) fn recovered_command_provenance(&self) -> Vec<String> {
         self.recovered_provenance(None)
     }
+    #[cfg(test)]
     pub(crate) fn recovered_command_provenance_for(&self, activity_id: &str) -> Vec<String> {
         self.recovered_provenance(Some(activity_id))
     }
+    #[cfg(test)]
     fn recovered_provenance(&self, activity_id: Option<&str>) -> Vec<String> {
         let recovered: Vec<Evidence> = self
             .operations()

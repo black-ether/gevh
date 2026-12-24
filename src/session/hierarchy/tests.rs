@@ -5,6 +5,7 @@ use crate::session::{
     QuestionState, Session,
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -2819,6 +2820,530 @@ await eval(load('x'))('echo two');"#,
     }
 }
 
+fn exhaustive_provenance_for_test(session: &Session, id: &str) -> Vec<String> {
+    let access = session.access();
+    access
+        .execution(id)
+        .map(|execution| execution.recovered_command_provenance())
+        .or_else(|| {
+            access.executions().find_map(|execution| {
+                let lines = execution.recovered_command_provenance_for(id);
+                (!lines.is_empty()).then_some(lines)
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn assert_provenance_index_matches_exhaustive(session: &Session) -> Vec<(String, Vec<String>)> {
+    let access = session.access();
+    let _projection = session.semantic_projection();
+    let mut nonempty = Vec::new();
+    for activity in &session.activities {
+        let expected = exhaustive_provenance_for_test(session, &activity.id);
+        let actual = session
+            .semantic_projection()
+            .recovered_provenance
+            .get(&activity.id)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "provenance mismatch for {}", activity.id);
+        if !actual.is_empty() {
+            nonempty.push((activity.id.clone(), actual));
+        }
+    }
+    for key in session.semantic_projection().recovered_provenance.keys() {
+        assert!(
+            session
+                .activities
+                .iter()
+                .any(|activity| &activity.id == key),
+            "index contains unknown target {key}"
+        );
+    }
+    assert!(exhaustive_provenance_for_test(session, "missing-provenance-id").is_empty());
+    assert!(session
+        .semantic_projection()
+        .recovered_provenance
+        .get("missing-provenance-id")
+        .is_none_or(Vec::is_empty));
+    let _ = access;
+    nonempty
+}
+
+fn metadata_text_for_test(session: &Session, activity: &Activity) -> String {
+    crate::execution::metadata(session, activity)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn rename_activity_id(session: &mut Session, old: &str, new: &str) {
+    for activity in &mut session.activities {
+        if activity.id == old {
+            activity.id = new.to_owned();
+        }
+    }
+    for activity in &mut session.activities {
+        for link in &mut activity.links {
+            match link {
+                Link::Parent { parent, .. } if parent == old => *parent = new.to_owned(),
+                Link::RequestedBy(parent) if parent == old => *parent = new.to_owned(),
+                _ => (),
+            }
+        }
+    }
+    session.invalidate_semantic_projection();
+}
+
+fn two_recovered_commands_session() -> Session {
+    let input = r#"await eval(load('missing'))('first');
+await eval(load('missing'))('second');"#;
+    let rows = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "start"),
+        custom_call_row(2, "call-multi", input),
+        custom_output_row(3, "call-multi", exec_output(vec![input_text("43545")])),
+        owned_command_row(
+            4,
+            "native-a",
+            "first",
+            "C:/repo",
+            Some(43545),
+            "call-multi",
+            2050,
+            2150,
+            "completed",
+            0,
+            "first done",
+        ),
+        owned_command_row(
+            5,
+            "native-b",
+            "second",
+            "C:/repo",
+            Some(43546),
+            "call-multi",
+            2060,
+            2160,
+            "completed",
+            0,
+            "second done",
+        ),
+        usage("r1", 10, 2),
+    ];
+    codex_rows(&rows)
+}
+
+fn two_recovered_executions_session() -> Session {
+    let rows = vec![
+        user(1, "first"),
+        custom_call_row(2, "call-one", r#"await eval(load('missing'))('one');"#),
+        custom_output_row(3, "call-one", exec_output(vec![input_text("111")])),
+        owned_command_row(
+            4,
+            "native-one",
+            "one",
+            "C:/repo",
+            Some(111),
+            "call-one",
+            2050,
+            2150,
+            "completed",
+            0,
+            "one done",
+        ),
+        custom_call_row(5, "call-two", r#"await eval(load('missing'))('two');"#),
+        custom_output_row(6, "call-two", exec_output(vec![input_text("222")])),
+        owned_command_row(
+            7,
+            "native-two",
+            "two",
+            "C:/repo",
+            Some(222),
+            "call-two",
+            2060,
+            2160,
+            "completed",
+            0,
+            "two done",
+        ),
+        usage("r1", 10, 2),
+    ];
+    codex_rows(&rows)
+}
+
+#[test]
+fn recovered_provenance_index_matches_exhaustive_on_fixtures() {
+    for (adapter, file) in [
+        ("codex", "codex.jsonl"),
+        ("codex", "greeting-codex.jsonl"),
+        ("codex", "window.jsonl"),
+        ("codex", "context-window.jsonl"),
+        ("gev", "gev/direct/events.jsonl"),
+        ("gev", "gev/need/events.jsonl"),
+    ] {
+        let session = load(adapter, file);
+        assert_provenance_index_matches_exhaustive(&session);
+    }
+    // Explicit turn boundaries retain each recovered command's provenance.
+    let rows = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        user(1, "first turn"),
+        custom_call_row(2, "call-turn-1", r#"await eval(load('missing'))('one');"#),
+        custom_output_row(3, "call-turn-1", exec_output(vec![input_text("111")])),
+        owned_command_row(
+            4,
+            "native-turn-1",
+            "one",
+            "C:/repo",
+            Some(111),
+            "call-turn-1",
+            2050,
+            2150,
+            "completed",
+            0,
+            "one done",
+        ),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+        user(5, "second turn"),
+        custom_call_row(6, "call-turn-2", r#"await eval(load('missing'))('two');"#),
+        custom_output_row(7, "call-turn-2", exec_output(vec![input_text("222")])),
+        owned_command_row(
+            8,
+            "native-turn-2",
+            "two",
+            "C:/repo",
+            Some(222),
+            "call-turn-2",
+            2060,
+            2160,
+            "completed",
+            0,
+            "two done",
+        ),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2"}}),
+        usage("r1", 10, 2),
+    ];
+    let turns = codex_rows(&rows);
+    let nonempty = assert_provenance_index_matches_exhaustive(&turns);
+    assert_eq!(turns.access().turns().count(), 2);
+    assert_eq!(
+        nonempty
+            .iter()
+            .filter(|(_, lines)| {
+                lines[0].starts_with("Recovered command · invocation-level evidence · Recorded")
+            })
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn recovered_provenance_index_preserves_multiplicity_ambiguity_and_identity() {
+    let mut session = two_recovered_commands_session();
+    let access = session.access();
+    let execution_id = access
+        .executions()
+        .next()
+        .expect("execution")
+        .id()
+        .to_owned();
+    let command_ids: Vec<String> = access
+        .executions()
+        .next()
+        .expect("execution")
+        .commands()
+        .map(|command| command.id().to_owned())
+        .collect();
+    assert_eq!(command_ids.len(), 2);
+    let before = assert_provenance_index_matches_exhaustive(&session);
+    assert!(before.iter().any(|(id, lines)| {
+        id == &execution_id
+            && lines == &vec![
+                "Recovered commands · invocation-level evidence · Recorded · expression ownership unresolved".to_owned(),
+            ]
+    }));
+    for command_id in &command_ids {
+        let projection = session.semantic_projection();
+        assert_eq!(
+            projection.recovered_provenance.get(command_id),
+            Some(&vec![
+                "Recovered command · invocation-level evidence · Recorded · expression ownership unresolved".to_owned()
+            ])
+        );
+    }
+    let execution_activity = session
+        .activities
+        .iter()
+        .find(|activity| activity.id == execution_id)
+        .unwrap();
+    assert!(metadata_text_for_test(&session, execution_activity)
+        .contains("Recovered commands · invocation-level evidence · Recorded · expression ownership unresolved"));
+
+    // Mixing evidence from two recovered commands in one execution removes
+    // the concrete evidence label instead of choosing one arbitrarily.
+    let second_command_id = command_ids[1].clone();
+    let _ = access;
+    let second_command = session
+        .activities
+        .iter_mut()
+        .find(|activity| activity.id == second_command_id)
+        .unwrap();
+    for link in &mut second_command.links {
+        if let Link::Parent { evidence, .. } = link {
+            *evidence = Evidence::Inferred;
+        }
+    }
+    session.invalidate_semantic_projection();
+    let after = assert_provenance_index_matches_exhaustive(&session);
+    assert!(after.iter().any(|(id, lines)| {
+        id == &execution_id
+            && lines
+                == &vec![
+                "Recovered commands · invocation-level evidence · expression ownership unresolved"
+                    .to_owned(),
+            ]
+    }));
+    let projection = session.semantic_projection();
+    assert_eq!(
+        projection.recovered_provenance.get(&command_ids[0]),
+        Some(&vec![
+            "Recovered command · invocation-level evidence · Recorded · expression ownership unresolved".to_owned()
+        ])
+    );
+    assert_eq!(
+        projection.recovered_provenance.get(&command_ids[1]),
+        Some(&vec![
+            "Recovered command · invocation-level evidence · Inferred · expression ownership unresolved".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn recovered_provenance_index_preserves_duplicate_native_and_invocation_ids() {
+    // Duplicate native identifiers target the first matching execution in
+    // execution order while retaining per-command multiplicity.
+    let mut session = two_recovered_executions_session();
+    let (first_execution, second_execution, first_command, second_command) = {
+        let access = session.access();
+        let executions: Vec<_> = access.executions().collect();
+        let first_execution = executions
+            .iter()
+            .find(|execution| execution.call_id().as_deref() == Some("call-one"))
+            .unwrap()
+            .id()
+            .to_owned();
+        let second_execution = executions
+            .iter()
+            .find(|execution| execution.call_id().as_deref() == Some("call-two"))
+            .unwrap()
+            .id()
+            .to_owned();
+        let first_command = access
+            .execution(&first_execution)
+            .unwrap()
+            .commands()
+            .next()
+            .unwrap()
+            .id()
+            .to_owned();
+        let second_command = access
+            .execution(&second_execution)
+            .unwrap()
+            .commands()
+            .next()
+            .unwrap()
+            .id()
+            .to_owned();
+        (
+            first_execution,
+            second_execution,
+            first_command,
+            second_command,
+        )
+    };
+    rename_activity_id(&mut session, &first_command, "duplicate-native");
+    rename_activity_id(&mut session, &second_command, "duplicate-native");
+    assert_provenance_index_matches_exhaustive(&session);
+    let duplicate_native = session
+        .semantic_projection()
+        .recovered_provenance
+        .get("duplicate-native")
+        .cloned()
+        .expect("duplicate native target");
+    assert_eq!(duplicate_native.len(), 1);
+    assert!(
+        duplicate_native[0].starts_with("Recovered command · invocation-level evidence · Recorded")
+    );
+
+    // Duplicate invocation identifiers collapse resolution to the first
+    // source-order activity with that identifier.
+    rename_activity_id(&mut session, &second_execution, &first_execution);
+    assert_provenance_index_matches_exhaustive(&session);
+    let duplicate_invocation = session
+        .semantic_projection()
+        .recovered_provenance
+        .get(&first_execution)
+        .cloned()
+        .expect("first invocation target");
+    assert!(duplicate_invocation[0].starts_with("Recovered commands"));
+    let first_activity = session
+        .activities
+        .iter()
+        .find(|activity| activity.id == first_execution)
+        .unwrap();
+    assert!(metadata_text_for_test(&session, first_activity).contains(&duplicate_invocation[0]));
+    // Missing references and identifiers resolve to no notice.
+    assert!(exhaustive_provenance_for_test(&session, "absent-id").is_empty());
+}
+
+#[test]
+fn recovered_provenance_index_handles_late_association_and_playback_prefix() {
+    let mut rows = vec![
+        user(1, "late"),
+        custom_call_row(2, "call-late", r#"await eval(load('missing'))('late');"#),
+        custom_output_row(3, "call-late", exec_output(vec![input_text("43545")])),
+        usage("r1", 1, 1),
+        owned_command_row(
+            4,
+            "native-late",
+            "late",
+            "C:/repo",
+            Some(43545),
+            "call-late",
+            2050,
+            2150,
+            "completed",
+            0,
+            "done",
+        ),
+    ];
+    let mut reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    for row in &rows[..4] {
+        reader.push(format!("{row}\n").as_bytes());
+    }
+    let before = reader.snapshot().clone();
+    let invocation_id = before.access().executions().next().unwrap().id().to_owned();
+    assert_provenance_index_matches_exhaustive(&before);
+    assert!(exhaustive_provenance_for_test(&before, &invocation_id).is_empty());
+    reader.push(format!("{}\n", rows[4]).as_bytes());
+    let live = reader.snapshot();
+    assert_provenance_index_matches_exhaustive(live);
+    assert!(!exhaustive_provenance_for_test(live, &invocation_id).is_empty());
+    // The older snapshot revision keeps its own (empty) provenance index.
+    assert!(exhaustive_provenance_for_test(&before, &invocation_id).is_empty());
+    let finalized = reader.finish();
+    assert_provenance_index_matches_exhaustive(&finalized);
+    assert!(!finalized
+        .semantic_projection()
+        .recovered_provenance
+        .get(&invocation_id)
+        .is_none_or(Vec::is_empty));
+    assert!(before
+        .semantic_projection()
+        .recovered_provenance
+        .get(&invocation_id)
+        .is_none_or(Vec::is_empty));
+
+    // Playback prefixes before the late command row lack provenance; prefixes
+    // that include it rebuild the indexed notice identically.
+    let text: String = rows
+        .iter_mut()
+        .enumerate()
+        .map(|(index, row)| {
+            row["timestamp"] = json!(format!("2026-01-01T00:00:{index:02}.000Z"));
+            format!("{row}\n")
+        })
+        .collect();
+    let dir = crate::temp::TestDir::new("recovered-provenance-playback");
+    let path = dir.join("recording.jsonl");
+    std::fs::write(&path, &text).unwrap();
+    let offline = import("codex", &path).unwrap();
+    assert_provenance_index_matches_exhaustive(&offline);
+    let (mut playback, finished) = Playback::load("codex", &path).unwrap();
+    let mut finalized = Some(finished);
+    let total = text.lines().count();
+    let positions: Vec<Option<Duration>> = (1..=total)
+        .map(|line| playback.position(line).map(|(at, _)| at))
+        .collect();
+    for (line, expect_provenance) in [(4usize, false), (total, true)] {
+        let at = positions[line - 1].unwrap_or(Duration::ZERO);
+        playback.seek(at, &mut finalized);
+        let due = positions
+            .iter()
+            .filter(|position| position.is_some_and(|position| position <= at))
+            .count();
+        let mut prefix = Ingestor::new("codex", &path).unwrap();
+        let mut start = 0usize;
+        for row in playback_positions(text.as_bytes(), due) {
+            prefix.push(&text.as_bytes()[start..row]);
+            start = row;
+        }
+        let expected = if due == total {
+            prefix.finish()
+        } else {
+            prefix.snapshot().clone()
+        };
+        let actual = playback.open().or(finalized.as_ref()).unwrap();
+        assert_provenance_index_matches_exhaustive(actual);
+        assert_provenance_index_matches_exhaustive(&expected);
+        let actual_id = actual.access().executions().next().unwrap().id().to_owned();
+        assert_eq!(
+            !exhaustive_provenance_for_test(actual, &actual_id).is_empty(),
+            expect_provenance,
+            "playback line {line}"
+        );
+    }
+}
+
+#[test]
+fn recovered_provenance_index_cold_init_concurrency_and_invalidation() {
+    let session = two_recovered_commands_session();
+    assert!(!session.has_semantic_projection());
+    let invocation = session
+        .activities
+        .iter()
+        .find(|activity| matches!(activity.kind, Kind::Tool))
+        .unwrap();
+    let metadata = metadata_text_for_test(&session, invocation);
+    assert!(session.has_semantic_projection());
+    assert!(metadata.contains("Recovered commands · invocation-level evidence · Recorded"));
+    let expected = assert_provenance_index_matches_exhaustive(&session);
+    assert!(!expected.is_empty());
+
+    let cold = two_recovered_commands_session();
+    assert!(!cold.has_semantic_projection());
+    let barrier = std::sync::Barrier::new(4);
+    let results: Vec<(usize, BTreeMap<String, Vec<String>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let session = &cold;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let projection = session.semantic_projection();
+                    (
+                        projection as *const _ as usize,
+                        projection.recovered_provenance.clone(),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    let pointer = results[0].0;
+    for (thread_pointer, index) in &results {
+        assert_eq!(*thread_pointer, pointer);
+        assert_eq!(index, &results[0].1);
+    }
+    assert_provenance_index_matches_exhaustive(&cold);
+}
+
 #[test]
 fn recovered_native_command_requires_corroborated_yielded_identity() {
     let input = r#"await eval(load('missing'))('run');"#;
@@ -2948,6 +3473,7 @@ fn recovered_native_command_requires_corroborated_yielded_identity() {
     assert_eq!(command.yielded_session_id(), None);
     assert_eq!(execution.unresolved_results().len(), 1);
     assert_eq!(execution.unresolved_results()[0].text(), Some("99999"));
+    assert_provenance_index_matches_exhaustive(&session);
 }
 
 #[test]
@@ -3027,6 +3553,7 @@ fn polls_use_process_identity_without_false_yield_and_prefer_explicit_session_id
     );
     assert_eq!(poll.referenced_process_id().as_deref(), Some("45706"));
     assert!(!poll.reference_ambiguous());
+    assert_provenance_index_matches_exhaustive(&session);
 
     let rows = vec![
         user(1, "reuse identity"),
@@ -3139,6 +3666,7 @@ fn polls_use_process_identity_without_false_yield_and_prefer_explicit_session_id
             .map(|activity| activity.id().to_owned())
     );
     assert!(!poll.reference_ambiguous());
+    assert_provenance_index_matches_exhaustive(&session);
 }
 
 #[test]
