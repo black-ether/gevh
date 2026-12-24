@@ -224,8 +224,8 @@ impl App {
         let polls = self.ws.poll_live_readers();
         let mut changed = false;
         for (session, polled) in polls {
-            if polled.installed {
-                self.sync_session(session);
+            if let Some(prepared) = polled.prepared {
+                self.install_live_prepared_session(session, prepared);
             }
             changed |= polled.changed;
         }

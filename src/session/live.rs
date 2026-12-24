@@ -2,8 +2,9 @@
 use super::{io, File, Ingestor, PathBuf, Read, Session};
 use std::{
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -100,99 +101,347 @@ impl Stream {
     }
 }
 
-pub enum Update {
-    Snapshot(Session),
-    Finished(Session, bool),
+/// One immutable snapshot with its prepared projection and worker revision.
+///
+/// `revision` is monotonic within one live reader lifecycle, so the UI can
+/// reject stale or out-of-order prepared results before installation.
+pub struct PreparedSnapshot<P> {
+    pub snapshot: Session,
+    pub prepared: P,
+    pub revision: u64,
+}
+
+pub enum Update<P = ()> {
+    Snapshot(PreparedSnapshot<P>),
+    Finished(PreparedSnapshot<P>, bool),
     Error(io::Error),
 }
 
-type Slot = Arc<Mutex<Option<Update>>>;
+type Slot<P> = Arc<Mutex<Option<Update<P>>>>;
 
-pub struct Reader {
-    slot: Slot,
-    finish: Option<mpsc::Sender<()>>,
-    worker: Option<thread::JoinHandle<()>>,
+enum RawJob {
+    Snapshot {
+        snapshot: Session,
+        revision: u64,
+    },
+    Finished {
+        snapshot: Session,
+        revision: u64,
+        partial: bool,
+    },
+    Error {
+        error: io::Error,
+    },
 }
 
-impl Reader {
+impl RawJob {
+    fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Snapshot { .. })
+    }
+}
+
+struct MailboxState {
+    pending: Option<RawJob>,
+    closed: bool,
+    cancelled: bool,
+}
+
+/// One-slot latest-wins handoff from the reader/ingestion worker to the
+/// projection preparation worker. Pending work is strictly bounded by one job;
+/// a terminal final/error job is never replaced by an ordinary snapshot.
+struct Mailbox {
+    state: Mutex<MailboxState>,
+    cv: Condvar,
+}
+
+impl Mailbox {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MailboxState {
+                pending: None,
+                closed: false,
+                cancelled: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn send_latest(&self, job: RawJob) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled
+            || state.closed
+            || state.pending.as_ref().is_some_and(RawJob::is_terminal)
+        {
+            return false;
+        }
+        state.pending = Some(job);
+        self.cv.notify_one();
+        true
+    }
+
+    fn send_terminal(&self, job: RawJob) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled
+            || state.closed
+            || state.pending.as_ref().is_some_and(RawJob::is_terminal)
+        {
+            return false;
+        }
+        state.pending = Some(job);
+        self.cv.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.cancelled = true;
+        state.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn take(&self, cancel: &AtomicBool) -> Option<RawJob> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.cancelled || cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            if let Some(job) = state.pending.take() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    fn discard_pending(&self) {
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            state.pending.take()
+        };
+        drop(pending);
+    }
+}
+
+pub struct Reader<P = ()> {
+    slot: Slot<P>,
+    mailbox: Arc<Mailbox>,
+    cancel: Arc<AtomicBool>,
+    finish: Option<mpsc::Sender<()>>,
+    ingestion: Option<thread::JoinHandle<()>>,
+    projection: Option<thread::JoinHandle<()>>,
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "recording preparation panicked".into()
+    }
+}
+
+impl<P: Send + 'static> Reader<P> {
     /// Resolve once, allowing a managed child to create the file after startup.
+    ///
+    /// The existing `"recording"` worker keeps reading/ingesting and handoff
+    /// cadence; a separate bounded `"recording-projections"` worker runs
+    /// `prepare` over one latest-wins pending snapshot at a time. Snapshot and
+    /// prepared value are transferred and installed together without another
+    /// clone. Preparation panics publish an observable `Update::Error`.
     pub fn start(
         adapter: &'static str,
         mut resolve: impl FnMut() -> io::Result<Option<PathBuf>> + Send + 'static,
+        prepare: impl Fn(&Session) -> P + Send + 'static,
     ) -> io::Result<Self> {
-        let slot = Slot::default();
-        let out = slot.clone();
+        let slot = Slot::<P>::default();
+        let mailbox = Arc::new(Mailbox::new());
+        let cancel = Arc::new(AtomicBool::new(false));
         let (finish, rx) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("recording".into())
+
+        let out = slot.clone();
+        let worker_mail = mailbox.clone();
+        let worker_cancel = cancel.clone();
+        let projection = thread::Builder::new()
+            .name("recording-projections".into())
             .spawn(move || {
-                let publish = |update| *out.lock().unwrap() = Some(update);
-                let mut run = || -> io::Result<()> {
-                    let mut stream = None;
-                    let mut exiting = false;
-                    let mut delay = Duration::ZERO;
-                    let mut published = None;
-                    let mut last = Instant::now();
-                    loop {
-                        match rx.recv_timeout(delay) {
-                            Ok(()) => exiting = true,
-                            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                            Err(RecvTimeoutError::Timeout) => {}
-                        }
-                        delay = POLL;
-                        if stream.is_none() {
-                            if let Some(path) = resolve()? {
-                                stream = Some(Stream::open(adapter, path)?);
-                            } else if exiting {
-                                return Err(io::Error::other("exited without recording"));
-                            } else {
-                                continue;
+                let publish = |update: Update<P>| *out.lock().unwrap() = Some(update);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    while let Some(job) = worker_mail.take(&worker_cancel) {
+                        match job {
+                            RawJob::Snapshot { snapshot, revision } => {
+                                let prepared = prepare(&snapshot);
+                                if worker_cancel.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                publish(Update::Snapshot(PreparedSnapshot {
+                                    snapshot,
+                                    prepared,
+                                    revision,
+                                }));
+                            }
+                            RawJob::Finished {
+                                snapshot,
+                                revision,
+                                partial,
+                            } => {
+                                let prepared = prepare(&snapshot);
+                                if worker_cancel.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                publish(Update::Finished(
+                                    PreparedSnapshot {
+                                        snapshot,
+                                        prepared,
+                                        revision,
+                                    },
+                                    partial,
+                                ));
+                                return;
+                            }
+                            RawJob::Error { error } => {
+                                if !worker_cancel.load(Ordering::SeqCst) {
+                                    publish(Update::Error(error));
+                                }
+                                worker_cancel.store(true, Ordering::SeqCst);
+                                return;
                             }
                         }
-                        let s = stream.as_mut().unwrap();
-                        let more = s.batch(exiting)?;
-                        if more {
-                            delay = Duration::ZERO
-                        }
-                        if exiting && !more {
-                            let partial = !s.input.tail.is_empty();
-                            publish(Update::Finished(
-                                stream.take().unwrap().input.finish(),
-                                partial,
-                            ));
-                            return Ok(());
-                        }
-                        if published != Some(s.input.line) && (!more || last.elapsed() >= POLL) {
-                            publish(Update::Snapshot(s.input.snapshot().clone()));
-                            published = Some(s.input.line);
-                            last = Instant::now();
-                        }
                     }
-                };
-                if let Err(e) = run() {
-                    publish(Update::Error(e))
+                }));
+                if let Err(payload) = outcome {
+                    if !worker_cancel.load(Ordering::SeqCst) {
+                        publish(Update::Error(io::Error::other(format!(
+                            "recording projection worker panicked: {}",
+                            panic_message(payload)
+                        ))));
+                    }
+                    worker_cancel.store(true, Ordering::SeqCst);
                 }
+                worker_mail.discard_pending();
+                worker_mail.close();
             })?;
+
+        let worker_mail = mailbox.clone();
+        let worker_cancel = cancel.clone();
+        let ingestion = thread::Builder::new()
+            .name("recording".into())
+            .spawn(move || {
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+                        let mut stream = None;
+                        let mut exiting = false;
+                        let mut delay = Duration::ZERO;
+                        let mut published = None;
+                        let mut last = Instant::now();
+                        let mut revision = 0u64;
+                        loop {
+                            if worker_cancel.load(Ordering::SeqCst) {
+                                return Ok(());
+                            }
+                            match rx.recv_timeout(delay) {
+                                Ok(()) => exiting = true,
+                                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                                Err(RecvTimeoutError::Timeout) => {}
+                            }
+                            if worker_cancel.load(Ordering::SeqCst) {
+                                return Ok(());
+                            }
+                            delay = POLL;
+                            if stream.is_none() {
+                                if let Some(path) = resolve()? {
+                                    stream = Some(Stream::open(adapter, path)?);
+                                } else if exiting {
+                                    return Err(io::Error::other("exited without recording"));
+                                } else {
+                                    continue;
+                                }
+                            }
+                            let s = stream.as_mut().unwrap();
+                            let more = s.batch(exiting)?;
+                            if more {
+                                delay = Duration::ZERO
+                            }
+                            if exiting && !more {
+                                let partial = !s.input.tail.is_empty();
+                                let snapshot = stream.take().unwrap().input.finish();
+                                revision = revision.wrapping_add(1);
+                                worker_mail.send_terminal(RawJob::Finished {
+                                    snapshot,
+                                    revision,
+                                    partial,
+                                });
+                                return Ok(());
+                            }
+                            if published != Some(s.input.line) && (!more || last.elapsed() >= POLL)
+                            {
+                                let snapshot = s.input.snapshot().clone();
+                                revision = revision.wrapping_add(1);
+                                if !worker_mail.send_latest(RawJob::Snapshot { snapshot, revision })
+                                {
+                                    return Ok(());
+                                }
+                                published = Some(s.input.line);
+                                last = Instant::now();
+                            }
+                        }
+                    }));
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        worker_mail.send_terminal(RawJob::Error { error });
+                    }
+                    Err(payload) => {
+                        worker_mail.send_terminal(RawJob::Error {
+                            error: io::Error::other(format!(
+                                "recording worker panicked: {}",
+                                panic_message(payload)
+                            )),
+                        });
+                    }
+                }
+                worker_mail.close();
+            })?;
+
         Ok(Self {
             slot,
+            mailbox,
+            cancel,
             finish: Some(finish),
-            worker: Some(worker),
+            ingestion: Some(ingestion),
+            projection: Some(projection),
         })
     }
+}
+
+impl<P> Reader<P> {
     pub fn finish(&self) {
         if let Some(tx) = &self.finish {
             let _ = tx.send(());
         }
     }
-    pub fn take(&self) -> Option<Update> {
+    pub fn take(&self) -> Option<Update<P>> {
         self.slot.try_lock().ok()?.take()
     }
 }
 
-impl Drop for Reader {
+impl<P> Drop for Reader<P> {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.mailbox.cancel();
         self.finish.take();
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.ingestion.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.projection.take() {
             let _ = worker.join();
         }
     }
@@ -246,7 +495,7 @@ mod tests {
         std::fs::write(&path, b"{}\n").unwrap();
         let start = || {
             let file = path.clone();
-            Reader::start("gev", move || Ok(Some(file.clone()))).unwrap()
+            Reader::start("gev", move || Ok(Some(file.clone())), |_| ()).unwrap()
         };
         let wait = |r: &Reader| {
             for _ in 0..200 {
@@ -271,7 +520,7 @@ mod tests {
     fn idle_probe() {
         let path = std::path::PathBuf::from("tests/fixtures/gev/direct/events.jsonl");
         thread::sleep(Duration::from_secs(2));
-        let r = Reader::start("gev", move || Ok(Some(path.clone()))).unwrap();
+        let r = Reader::start("gev", move || Ok(Some(path.clone())), |_| ()).unwrap();
         thread::sleep(Duration::from_secs(10));
         assert!(matches!(r.take(), Some(Update::Snapshot(_))));
         let start = Instant::now();
@@ -295,5 +544,228 @@ mod tests {
             }
             assert!(s.batch(false).is_err());
         }
+    }
+
+    #[test]
+    fn prepared_snapshot_is_built_once_before_publication_and_latest_wins() {
+        let (_fixture, path) = fixture("prepared-latest-wins");
+        let text = fs::read_to_string("tests/fixtures/greeting-codex.jsonl").unwrap();
+        let lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+        let initial = lines[..2].concat();
+        fs::write(&path, initial).unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_path = path.clone();
+        let worker_started = started.clone();
+        let worker_release = release.clone();
+        let worker_calls = calls.clone();
+        let reader = Reader::<usize>::start(
+            "codex",
+            move || Ok(Some(worker_path.clone())),
+            move |session| {
+                let n = worker_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    worker_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while !worker_release.load(std::sync::atomic::Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                session.raw_records.len()
+            },
+        )
+        .unwrap();
+        let wait_start = Instant::now();
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Append many records while the first preparation is still running.
+        // The one-slot publication must not accumulate one pending update per
+        // record; the next prepared revision carries the complete evidence.
+        {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            for line in &lines[2..] {
+                file.write_all(line.as_bytes()).unwrap();
+            }
+            file.flush().unwrap();
+        }
+        assert!(
+            reader.slot.lock().unwrap().is_none(),
+            "nothing is published while the first preparation is in flight"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        let expect = super::super::import("codex", &path)
+            .unwrap()
+            .raw_records
+            .len();
+        let wait_start = Instant::now();
+        loop {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            let built = calls.load(std::sync::atomic::Ordering::SeqCst);
+            let has_latest = reader.slot.lock().unwrap().as_ref().is_some_and(|update| {
+                matches!(
+                    update,
+                    Update::Snapshot(prepared)
+                        if prepared.revision == 2
+                            && prepared.snapshot.raw_records.len() == expect
+                )
+            });
+            if built >= 2 && has_latest {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let update = reader.take().expect("latest prepared revision pending");
+        match update {
+            Update::Snapshot(prepared) => {
+                assert_eq!(prepared.revision, 2);
+                assert_eq!(prepared.prepared, expect);
+                assert_eq!(prepared.snapshot.raw_records.len(), expect);
+            }
+            _ => panic!("expected snapshot update"),
+        }
+        assert!(
+            reader.take().is_none(),
+            "only one pending update is retained"
+        );
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) <= 3,
+            "many appended records must coalesce into bounded preparation work"
+        );
+        assert!(reader.slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn finish_during_preparation_delivers_final_prepared_revision() {
+        let (_fixture, path) = fixture("prepared-finish");
+        let text = fs::read_to_string("tests/fixtures/greeting-codex.jsonl").unwrap();
+        let lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+        fs::write(&path, lines[..2].concat()).unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_path = path.clone();
+        let worker_started = started.clone();
+        let worker_release = release.clone();
+        let worker_calls = calls.clone();
+        let reader = Reader::<usize>::start(
+            "codex",
+            move || Ok(Some(worker_path.clone())),
+            move |session| {
+                let n = worker_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    worker_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while !worker_release.load(std::sync::atomic::Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                session.raw_records.len()
+            },
+        )
+        .unwrap();
+        let wait_start = Instant::now();
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            for line in &lines[2..] {
+                file.write_all(line.as_bytes()).unwrap();
+            }
+            file.flush().unwrap();
+        }
+        reader.finish();
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        let expected = super::super::import("codex", &path)
+            .unwrap()
+            .raw_records
+            .len();
+        let mut last_revision = 0u64;
+        let mut saw_final = false;
+        let wait_start = Instant::now();
+        while !saw_final {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            let Some(update) = reader.take() else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            match update {
+                Update::Snapshot(prepared) => {
+                    assert!(prepared.revision > last_revision);
+                    last_revision = prepared.revision;
+                }
+                Update::Finished(prepared, partial) => {
+                    assert!(!partial);
+                    assert!(prepared.revision > last_revision);
+                    assert_eq!(prepared.snapshot.raw_records.len(), expected);
+                    assert_eq!(prepared.prepared, expected);
+                    saw_final = true;
+                }
+                Update::Error(error) => panic!("unexpected error: {error}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+        assert!(reader.take().is_none(), "finalization is terminal");
+    }
+
+    #[test]
+    fn panicking_preparation_publishes_error_and_does_not_hang() {
+        let (_fixture, path) = fixture("prepared-panic");
+        let text = fs::read_to_string("tests/fixtures/greeting-codex.jsonl").unwrap();
+        fs::write(&path, text).unwrap();
+        let reader_path = path.clone();
+        let reader = Reader::<()>::start(
+            "codex",
+            move || Ok(Some(reader_path.clone())),
+            |_| panic!("projection preparation failed"),
+        )
+        .unwrap();
+        let wait_start = Instant::now();
+        let error = loop {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            match reader.take() {
+                Some(Update::Error(error)) => break error.to_string(),
+                Some(_) => continue,
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        assert!(
+            error.contains("panicked") && error.contains("projection preparation failed"),
+            "unexpected error: {error}"
+        );
+        drop(reader);
+    }
+
+    #[test]
+    fn drop_during_preparation_cancels_within_bounded_time() {
+        let (_fixture, path) = fixture("prepared-drop");
+        let text = fs::read_to_string("tests/fixtures/greeting-codex.jsonl").unwrap();
+        fs::write(&path, text).unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_path = path.clone();
+        let worker_started = started.clone();
+        let reader = Reader::<()>::start(
+            "codex",
+            move || Ok(Some(worker_path.clone())),
+            move |_| {
+                worker_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(80));
+            },
+        )
+        .unwrap();
+        let wait_start = Instant::now();
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let drop_start = Instant::now();
+        drop(reader);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "drop waited too long: {:?}",
+            drop_start.elapsed()
+        );
     }
 }

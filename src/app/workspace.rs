@@ -996,6 +996,19 @@ impl Workspace {
         Some(lengths_changed)
     }
 
+    /// Atomically install one prepared live revision into its existing live
+    /// record, validating session identity, lifecycle and worker revision.
+    pub(crate) fn install_live_prepared(
+        &mut self,
+        session: SessionId,
+        prepared: PreparedLive,
+    ) -> Option<bool> {
+        self.sessions
+            .records
+            .get_mut(&session)?
+            .install_live_prepared(session, prepared)
+    }
+
     /// Attach live following to an existing record for the same canonical
     /// recording, preserving its SessionId and installed snapshot. Used by
     /// explicit manual following of an inspected snapshot and by automatic
@@ -1185,7 +1198,7 @@ impl Workspace {
                     .records
                     .get_mut(&id)
                     .and_then(SessionRecord::live_mut)
-                    .map(|live| live.poll(false));
+                    .map(|live| live.poll(id, false));
                 if let Some(polled) = live {
                     polls.push((id, polled));
                 }
@@ -1197,7 +1210,7 @@ impl Workspace {
                 .records
                 .get_mut(&id)
                 .and_then(SessionRecord::live_mut)
-                .map(|live| live.poll(shell_exited))
+                .map(|live| live.poll(id, shell_exited))
             {
                 polls.push((id, polled));
             }
@@ -1380,6 +1393,12 @@ impl Sessions {
     }
 }
 
+/// Test-only count of canonical projection constructions, used to prove that
+/// prepared live/recorded installation never rebuilds on the UI thread.
+#[cfg(test)]
+pub(crate) static PROJECTION_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The derived, mode-independent view of one session's installed snapshot.
 #[derive(Default)]
 pub(crate) struct Projection {
@@ -1401,6 +1420,8 @@ impl Projection {
     /// Build the complete mode-independent projection for one snapshot,
     /// including the canonical semantic projection cached on that snapshot.
     pub(crate) fn build(snapshot: &Snapshot) -> Self {
+        #[cfg(test)]
+        PROJECTION_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let wall = crate::session::wall_projection(snapshot);
         let context = Context::new(snapshot);
         // Exactly one Round wall brick per model inference round, in
@@ -1657,6 +1678,51 @@ impl SessionRecord {
         let lengths_changed = self.projection.lengths_changed_from(&next);
         self.projection = next;
         lengths_changed
+    }
+
+    /// Atomically install a prepared live revision: immutable snapshot,
+    /// already-initialized semantic/wall/Context projections, worker revision
+    /// and lifecycle kind all belong to this same record. Stale, out-of-order,
+    /// wrong-session, removed and non-live installations are rejected. Returns
+    /// whether Context row dot lengths changed for view reindex.
+    pub(crate) fn install_live_prepared(
+        &mut self,
+        session: SessionId,
+        prepared: PreparedLive,
+    ) -> Option<bool> {
+        if self.id != session || prepared.session != session {
+            return None;
+        }
+        let live = match &mut self.source {
+            SessionSource::Live(live) => live,
+            _ => return None,
+        };
+        if prepared.reader_revision <= live.installed_sequence
+            || live.last_kind.is_some_and(LiveRevisionKind::is_finished)
+        {
+            return None;
+        }
+        match prepared.kind {
+            LiveRevisionKind::Snapshot => {
+                if live.reader.is_none() || live.pending_finished {
+                    return None;
+                }
+            }
+            LiveRevisionKind::Finished { .. } => {
+                if live.reader.is_some() || !live.pending_finished {
+                    return None;
+                }
+            }
+        }
+        let lengths_changed = self.projection.lengths_changed_from(&prepared.projection);
+        let old_snapshot = live.installed.replace(prepared.snapshot);
+        let old_projection = std::mem::replace(&mut self.projection, prepared.projection);
+        live.installed_sequence = prepared.reader_revision;
+        live.last_kind = Some(prepared.kind);
+        live.pending_finished = false;
+        self.revision = self.revision.wrapping_add(1);
+        drop((old_snapshot, old_projection));
+        Some(lengths_changed)
     }
 
     /// Number of slots in `mode`'s projection.
@@ -2044,7 +2110,7 @@ pub(crate) struct LiveBinding {
     /// recording is associated with one; an association, never an identity.
     /// Shell-independent recordings (Codex rollouts) have none.
     pub(crate) shell: Option<ShellId>,
-    pub(crate) reader: Option<Reader>,
+    pub(crate) reader: Option<Reader<Projection>>,
     harness: &'static str,
     /// The harness's own native identity (thread id when recorded). Evidence
     /// and display only, never identity.
@@ -2056,6 +2122,12 @@ pub(crate) struct LiveBinding {
     pub(crate) seconds: u64,
     /// The reader's latest published snapshot.
     pub(crate) installed: Option<Snapshot>,
+    /// Highest worker revision installed for this reader lifecycle.
+    installed_sequence: u64,
+    /// Lifecycle kind of the last installed prepared revision.
+    last_kind: Option<LiveRevisionKind>,
+    /// True after a final prepared revision was taken and awaits installation.
+    pending_finished: bool,
 }
 
 /// What a live binding is doing. Completion, process exit and recording failure
@@ -2069,10 +2141,36 @@ pub(crate) enum Lifecycle {
     Disconnected,
 }
 
-/// What one poll changed, so the caller knows whether to rebuild the projection.
+/// Whether a prepared live revision is an ordinary snapshot or the worker's
+/// final finished snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveRevisionKind {
+    Snapshot,
+    Finished { partial: bool },
+}
+
+impl LiveRevisionKind {
+    fn is_finished(self) -> bool {
+        matches!(self, Self::Finished { .. })
+    }
+}
+
+/// One atomically installable prepared live revision. The immutable snapshot
+/// and its derived projection correspond to the same worker revision; session
+/// identity and lifecycle kind validate installation at the record boundary.
+pub(crate) struct PreparedLive {
+    pub(crate) session: SessionId,
+    pub(crate) reader_revision: u64,
+    pub(crate) kind: LiveRevisionKind,
+    pub(crate) snapshot: Snapshot,
+    pub(crate) projection: Projection,
+}
+
+/// What one poll changed: a state change and/or one prepared live revision
+/// waiting for atomic installation by the owner after view capture.
 pub(crate) struct LivePoll {
     pub(crate) changed: bool,
-    pub(crate) installed: bool,
+    pub(crate) prepared: Option<PreparedLive>,
 }
 
 impl LiveBinding {
@@ -2088,6 +2186,9 @@ impl LiveBinding {
             start: Instant::now(),
             seconds: 0,
             installed: None,
+            installed_sequence: 0,
+            last_kind: None,
+            pending_finished: false,
         }
     }
 
@@ -2105,11 +2206,24 @@ impl LiveBinding {
             start: Instant::now(),
             seconds: 0,
             installed: None,
+            installed_sequence: 0,
+            last_kind: None,
+            pending_finished: false,
         }
     }
 
     pub(crate) fn snapshot(&self) -> Option<&Snapshot> {
         self.installed.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn installed_sequence(&self) -> u64 {
+        self.installed_sequence
+    }
+
+    #[cfg(test)]
+    pub(crate) fn installed_kind(&self) -> Option<LiveRevisionKind> {
+        self.last_kind
     }
 
     // Explicit registration needs no directory resolver.
@@ -2121,11 +2235,16 @@ impl LiveBinding {
         // failed registration leaves the candidate recoverable for discovery.
         std::fs::File::open(&path)?;
         let source = path.clone();
-        self.reader = Some(Reader::start(self.harness, move || {
-            Ok(Some(source.clone()))
-        })?);
+        self.reader = Some(Reader::start(
+            self.harness,
+            move || Ok(Some(source.clone())),
+            Projection::build,
+        )?);
         self.path = Some(path);
         self.state = Lifecycle::Following;
+        self.installed_sequence = 0;
+        self.last_kind = None;
+        self.pending_finished = false;
         Ok(())
     }
 
@@ -2136,10 +2255,12 @@ impl LiveBinding {
         }
     }
 
-    /// Drain the reader and install whatever it published.
+    /// Drain the reader and hand one prepared revision to the record owner.
     ///
+    /// The snapshot is not installed here: the owner captures view state first
+    /// and installs snapshot, projection and revision atomically together.
     /// Loss of the shell ends observation but never proves harness completion.
-    pub(crate) fn poll(&mut self, shell_exited: bool) -> LivePoll {
+    pub(crate) fn poll(&mut self, session: SessionId, shell_exited: bool) -> LivePoll {
         if self.state == Lifecycle::Following && shell_exited {
             if let Some(reader) = &self.reader {
                 reader.finish();
@@ -2152,14 +2273,20 @@ impl LiveBinding {
         let Some(update) = self.reader.as_ref().and_then(Reader::take) else {
             return LivePoll {
                 changed,
-                installed: false,
+                prepared: None,
             };
         };
-        let session = match update {
-            Update::Snapshot(session) => {
+        let (prepared, kind) = match update {
+            Update::Snapshot(prepared) => {
+                if prepared.revision <= self.installed_sequence {
+                    return LivePoll {
+                        changed,
+                        prepared: None,
+                    };
+                }
                 if self.state == Lifecycle::Following
                     && self.harness == "gev"
-                    && gev::ended(&session)
+                    && gev::ended(&prepared.snapshot)
                 {
                     if let Some(reader) = &self.reader {
                         reader.finish();
@@ -2167,14 +2294,22 @@ impl LiveBinding {
                     self.state = Lifecycle::Draining;
                 }
                 self.status = "Monitoring".into();
-                session
+                self.pending_finished = false;
+                (prepared, LiveRevisionKind::Snapshot)
             }
-            Update::Finished(session, partial) => {
+            Update::Finished(prepared, partial) => {
+                if prepared.revision <= self.installed_sequence {
+                    return LivePoll {
+                        changed,
+                        prepared: None,
+                    };
+                }
                 self.reader = None;
                 self.status = if self.harness == "gev"
                     && !partial
-                    && gev::ended(&session)
-                    && !session
+                    && gev::ended(&prepared.snapshot)
+                    && !prepared
+                        .snapshot
                         .diagnostics
                         .iter()
                         .any(|(_, message)| message == "malformed record")
@@ -2186,24 +2321,31 @@ impl LiveBinding {
                     "Disconnected · incomplete recording"
                 }
                 .into();
-                session
+                self.pending_finished = true;
+                (prepared, LiveRevisionKind::Finished { partial })
             }
             Update::Error(error) => {
                 self.reader = None;
                 self.state = Lifecycle::Disconnected;
                 self.status = format!("Recording error · {error}");
+                self.pending_finished = false;
                 return LivePoll {
                     changed: true,
-                    installed: false,
+                    prepared: None,
                 };
             }
         };
-        self.native_id = session.native_id().map(str::to_owned);
-        self.installed = Some(session);
+        self.native_id = prepared.snapshot.native_id().map(str::to_owned);
         changed = true;
         LivePoll {
             changed,
-            installed: true,
+            prepared: Some(PreparedLive {
+                session,
+                reader_revision: prepared.revision,
+                kind,
+                snapshot: prepared.snapshot,
+                projection: prepared.prepared,
+            }),
         }
     }
 }

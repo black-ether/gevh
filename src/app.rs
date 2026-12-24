@@ -1853,6 +1853,30 @@ impl App {
         }
     }
 
+    /// Atomically install one prepared live revision into its stable record
+    /// and reindex bound views without rebuilding semantic/wall/Context
+    /// projections on the UI thread.
+    pub(crate) fn install_live_prepared_session(
+        &mut self,
+        session: SessionId,
+        prepared: workspace::PreparedLive,
+    ) -> bool {
+        if self.ws.get(session).is_none() || prepared.session != session {
+            return false;
+        }
+        let ids = self.session_view_ids(session);
+        for &view_id in &ids {
+            self.remember_wall_anchor(view_id);
+        }
+        let before = self.capture_session_views(&ids);
+        let Some(lengths_changed) = self.ws.install_live_prepared(session, prepared) else {
+            return false;
+        };
+        self.apply_session_reindex(session, before, lengths_changed);
+        self.hits = HitRects::default();
+        true
+    }
+
     /// Atomically install a prepared background result into its existing
     /// stable record and reindex bound views without rebuilding projections.
     pub(crate) fn install_prepared_session(
@@ -2668,6 +2692,8 @@ mod workspace;
 mod automatic_tab_lifecycle_tests;
 #[cfg(test)]
 mod automatic_tabs_tests;
+#[cfg(test)]
+mod background_live_tests;
 #[cfg(test)]
 mod close_tests;
 #[cfg(test)]
