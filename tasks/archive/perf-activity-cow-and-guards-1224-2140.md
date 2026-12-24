@@ -7,6 +7,7 @@
 - Accepted prerequisite: `73220b09e3a6cd54fe4b4a0847511fc29fce2d6a` (Q5.2a-E1 accepted)
 - Baseline / starting revision: `73220b09e3a6cd54fe4b4a0847511fc29fce2d6a`
 - Implementation revision: `7171ece` (production/test commit; verification and closing record commit follows on `q5-architecture`)
+- Acceptance: Q5.2b-E1 accepted (accepted implementation `7171ece60a9e8a3ee7b29dc43b14266c05e56d92`). The Q5.2c prerequisite closeout records acceptance and confirms the verified checklist is complete; no Q5.2b production behavior, storage representation or test behavior changed.
 
 - Completed: 2026-12-24 22:40 +0800
 
