@@ -6360,32 +6360,6 @@ fn display_title(title: &crate::session::SessionTitle) -> &str {
     title.text().unwrap_or("Untitled")
 }
 
-/// Fit a status label into `free` columns, truncating only its metadata
-/// segment. Returns `None` when the fixed parts leave no useful room.
-#[allow(dead_code)]
-fn fit_status(prefix: &str, meta: &str, suffix: &str, free: u16) -> Option<String> {
-    let base = prefix.width() + suffix.width();
-    let free = usize::from(free);
-    if base >= free {
-        return None;
-    }
-    let budget = free - base;
-    if budget < 4 || (!meta.is_empty() && budget < 12) {
-        return None;
-    }
-    let shown = if meta.width() <= budget {
-        meta.to_owned()
-    } else {
-        trunc(meta, budget)
-    };
-    Some(format!("{prefix}{shown}{suffix}"))
-}
-
-#[allow(dead_code)]
-fn native_id_label(snapshot: &crate::session::Session) -> Option<String> {
-    snapshot.native_id().map(crate::session::short_session_id)
-}
-
 fn trunc(s: &str, max: usize) -> String {
     if UnicodeWidthStr::width(s) <= max {
         return s.to_string();

@@ -1941,29 +1941,6 @@ pub(crate) fn content_playback_detail_with_settings(
 }
 
 #[allow(dead_code)]
-pub(crate) fn grouped_playback_detail(
-    s: &Session,
-    view: &SemanticActivity<'_>,
-    group: &crate::session::InferenceGroup,
-    palette: &Palette,
-    player: Option<&crate::session::playback::Playback>,
-    rate: u32,
-) -> (Vec<Line<'static>>, bool) {
-    let expansion = BTreeMap::new();
-    let reveals = BTreeSet::new();
-    let detail = grouped_playback_detail_interactive(
-        s,
-        view,
-        group,
-        palette,
-        player,
-        rate,
-        (&expansion, &reveals, None),
-    );
-    (detail.lines, detail.pending)
-}
-
-#[allow(dead_code)]
 pub(crate) fn grouped_playback_detail_interactive(
     s: &Session,
     view: &SemanticActivity<'_>,
@@ -2020,28 +1997,6 @@ pub(crate) fn grouped_playback_detail_with_settings(
         pending,
         sections: body.sections,
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn action_playback_detail_interactive(
-    s: &Session,
-    view: &SemanticActivity<'_>,
-    group: &crate::session::ActionGroup,
-    palette: &Palette,
-    player: Option<&crate::session::playback::Playback>,
-    rate: u32,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
-) -> GroupedDetail {
-    action_playback_detail_with_settings(
-        s,
-        view,
-        group,
-        palette,
-        player,
-        rate,
-        &DetailSettings::default(),
-        sections,
-    )
 }
 
 pub(crate) fn action_playback_detail_with_settings(
@@ -2279,24 +2234,6 @@ pub(crate) fn round_file(
         }
     }
     None
-}
-
-#[allow(dead_code)]
-pub(crate) fn supplementary_playback_detail_interactive(
-    s: &Session,
-    palette: &Palette,
-    player: Option<&crate::session::playback::Playback>,
-    rate: u32,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
-) -> GroupedDetail {
-    supplementary_playback_detail_with_settings(
-        s,
-        palette,
-        player,
-        rate,
-        &DetailSettings::default(),
-        sections,
-    )
 }
 
 pub(crate) fn supplementary_playback_detail_with_settings(

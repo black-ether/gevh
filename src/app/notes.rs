@@ -744,18 +744,6 @@ impl App {
         self.flush_note_tab_checked(tab)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn flush_note_tab(&mut self, tab: TabId) -> bool {
-        self.flush_note_tab_checked(tab).is_ok()
-    }
-
-    pub(crate) fn flush_pane_notes_checked(
-        &mut self,
-        pane: crate::bsp::PaneId,
-    ) -> Result<(), (TabId, NoteSaveError)> {
-        self.flush_pane_notes_checked_with(pane, &NoteDiscardSet::new())
-    }
-
     pub(crate) fn flush_pane_notes_checked_with(
         &mut self,
         pane: crate::bsp::PaneId,
@@ -776,11 +764,6 @@ impl App {
             }
         }
         failure.map_or(Ok(()), Err)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn flush_pane_notes(&mut self, pane: crate::bsp::PaneId) -> bool {
-        self.flush_pane_notes_checked(pane).is_ok()
     }
 
     pub(crate) fn flush_all_notes_checked(&mut self) -> Result<(), (TabId, NoteSaveError)> {

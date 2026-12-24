@@ -996,40 +996,6 @@ impl Workspace {
         Some(lengths_changed)
     }
 
-    /// Import one selected recording as a full recorded snapshot. The file is
-    /// read only after selection; an already registered canonical path returns
-    /// the existing session without a duplicate record or re-import.
-    #[allow(dead_code)]
-    pub(crate) fn register_recorded_snapshot(
-        &mut self,
-        adapter: &'static str,
-        path: PathBuf,
-    ) -> Result<(SessionId, Vec<SessionId>), String> {
-        let key = canonical_recording_path(&path);
-        if let Some(id) = self.session_for_recording(&key) {
-            return Ok((id, Vec::new()));
-        }
-        let (playback, snapshot) =
-            Playback::load(adapter, &path).map_err(|error| error.to_string())?;
-        if snapshot.activities.is_empty() {
-            return Err(format!(
-                "no {adapter} activities found ({} diagnostics), check the file and adapter",
-                snapshot.diagnostics.len()
-            ));
-        }
-        let (id, placeholders) = self.insert_session(
-            SessionSource::Recorded(RecordedSession {
-                playback,
-                installed: Some(snapshot),
-            }),
-            Some(key.clone()),
-            WaitingRetirement::MatchingShell(None),
-            DefaultPolicy::Registration,
-        );
-        self.removed_recordings.remove(&key);
-        Ok((id, placeholders))
-    }
-
     /// Attach live following to an existing record for the same canonical
     /// recording, preserving its SessionId and installed snapshot. Used by
     /// explicit manual following of an inspected snapshot and by automatic

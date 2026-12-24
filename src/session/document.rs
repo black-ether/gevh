@@ -319,11 +319,6 @@ impl Document {
         });
     }
 
-    #[allow(dead_code)]
-    fn push_section(&mut self, title: &str, collapsed: bool, reveal: Option<RevealSpec>) {
-        self.push_section_kind(title, None, 1, collapsed, reveal);
-    }
-
     fn push_subsection(
         &mut self,
         title: &str,
@@ -450,11 +445,6 @@ impl Document {
                 block.section_key = format!("{title}\u{1f}{count}");
             }
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn apply_section_expansion(&mut self, expansion: &BTreeMap<String, bool>) {
-        self.apply_detail_settings(&DetailSettings::default(), expansion);
     }
 
     fn enabled_execution_field(settings: &DetailSettings, field: ExecutionField) -> bool {
