@@ -6,7 +6,8 @@
 - Branch: `q5-architecture`
 - Accepted prerequisite: `a829d6f6117f8f4e0eb9cf4acaf966e879cc540f` (Q5.1b-E1 accepted)
 - Q5.1b closeout revision / Q5.2a starting revision: `dd48f282073ba7648bbd458ec71468d432bac11a`
-- Implementation revision: this closing commit on `q5-architecture`
+- Implementation revision: `73220b09e3a6cd54fe4b4a0847511fc29fce2d6a`
+- Acceptance: Q5.2a-E1 accepted (accepted implementation `73220b09e3a6cd54fe4b4a0847511fc29fce2d6a`). The Q5.2b prerequisite closeout records acceptance and confirms the verified checklist is complete; no Q5.2a production behavior, storage representation or test behavior changed.
 - Completed: 2026-12-24 21:23 +0800
 
 ## Report
