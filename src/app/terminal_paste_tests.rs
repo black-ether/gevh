@@ -68,7 +68,10 @@ fn inputs(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn spawn_sleep_tab(dir: &std::path::Path) -> PtyTab {
+fn spawn_sleep_tab_with_options(
+    dir: &std::path::Path,
+    options: crate::pty::RecorderOptions,
+) -> PtyTab {
     let (shell, command) = if cfg!(windows) {
         let mut command = portable_pty::CommandBuilder::new("cmd.exe");
         command.args(["/d", "/c", "ping -n 5 127.0.0.1 >nul"]);
@@ -78,19 +81,44 @@ fn spawn_sleep_tab(dir: &std::path::Path) -> PtyTab {
         command.args(["-c", "sleep 5"]);
         (std::path::PathBuf::from("/bin/sh"), command)
     };
-    PtyTab::spawn_command_with_recording(
-        80,
-        24,
-        &shell,
-        command,
-        Some(dir.to_path_buf()),
-        crate::pty::RecorderOptions::default(),
+    PtyTab::spawn_command_with_recording(80, 24, &shell, command, Some(dir.to_path_buf()), options)
+        .unwrap()
+}
+
+fn spawn_sleep_tab(dir: &std::path::Path) -> PtyTab {
+    spawn_sleep_tab_with_options(dir, crate::pty::RecorderOptions::default())
+}
+
+/// Non-reading child whose terminal output is intentionally not recorded.
+/// The blocked 8 MiB paste can be echoed by the PTY host; recording that
+/// unrelated echo would fill the bounded recorder queue and legitimately
+/// produce `recording_gap` evidence instead of testing blocked input delivery.
+fn spawn_blocked_input_tab(dir: &std::path::Path) -> PtyTab {
+    spawn_sleep_tab_with_options(
+        dir,
+        crate::pty::RecorderOptions {
+            capture: crate::pty::CaptureOptions {
+                input: true,
+                output: false,
+            },
+            ..Default::default()
+        },
     )
-    .unwrap()
 }
 
 fn spawn_tab_in(app: &mut App, dir: &std::path::Path, pane: crate::bsp::PaneId) -> ShellId {
     let tab = spawn_sleep_tab(dir);
+    let id = app.insert_shell(tab, pane);
+    app.set_kind_in(pane, pane::Kind::Shell(id));
+    id
+}
+
+fn spawn_blocked_input_tab_in(
+    app: &mut App,
+    dir: &std::path::Path,
+    pane: crate::bsp::PaneId,
+) -> ShellId {
+    let tab = spawn_blocked_input_tab(dir);
     let id = app.insert_shell(tab, pane);
     app.set_kind_in(pane, pane::Kind::Shell(id));
     id
@@ -284,7 +312,7 @@ fn blocked_delivery_keeps_ui_responsive_and_termination_reports_cancelled_input(
     let dir = temp_dir("delivery-app-blocked");
     let mut app = App::new();
     let pane = app.win.layout.focus();
-    let shell = spawn_tab_in(&mut app, dir.path(), pane);
+    let shell = spawn_blocked_input_tab_in(&mut app, dir.path(), pane);
     let recording_path = app.ws.shells[&shell]
         .recording_path()
         .unwrap()
@@ -347,7 +375,7 @@ fn application_shutdown_with_blocked_delivery_returns_promptly() {
     let dir = temp_dir("delivery-app-shutdown");
     let mut app = App::new();
     let pane = app.win.layout.focus();
-    let shell = spawn_tab_in(&mut app, dir.path(), pane);
+    let shell = spawn_blocked_input_tab_in(&mut app, dir.path(), pane);
     let payload = "b".repeat(8 * 1024 * 1024);
     app.handle_paste(&payload);
     assert!(wait_in_flight(
