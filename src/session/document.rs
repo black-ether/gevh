@@ -692,7 +692,7 @@ fn message_category_for(session: &Session, role: Role, line: usize, text: &str) 
 /// Format the human-readable content of one semantic activity.
 pub(crate) fn content(session: &Session, view: &SemanticActivity<'_>) -> Document {
     let record = session
-        .resolve(view.id)
+        .resolved(view.id)
         .and_then(|activity| activity.records.last())
         .map_or(0, |record| record.line);
     let policy = DisplayPolicy::for_session(session);
@@ -835,7 +835,7 @@ impl Document {
             self.metrics("Coverage · response items unavailable".into(), None);
         }
         if !model.inputs.is_empty() {
-            let turn = &session.resolve(id).unwrap().turn;
+            let turn = &session.resolved(id).unwrap().turn;
             for message in &model.inputs {
                 let role = match message.role {
                     Role::System => "system",
@@ -875,7 +875,7 @@ impl Document {
         for reasoning in &model.reasoning {
             self.reasoning(reasoning, policy);
         }
-        let order = session.execution_order();
+        let projection = session.semantic_projection();
         for message in &model.outputs {
             let (title, _) = output_heading(message);
             if let Some(child) = session.execution().find(|activity| {
@@ -884,9 +884,10 @@ impl Document {
                         && occurrence.content_id.as_deref() == message.body.content_id
                 })
             }) {
-                let index = order
+                let index = projection
+                    .execution_order
                     .iter()
-                    .position(|activity| activity.id == child.id)
+                    .position(|&index| session.activities[index].id == child.id)
                     .unwrap();
                 self.metrics(format!("{title} · #{}", index + 1), None);
             } else {
@@ -1556,7 +1557,7 @@ fn push_member(
     member: &GroupMember,
     policy: DisplayPolicy,
 ) {
-    let Some(activity) = session.resolve(&member.id) else {
+    let Some(activity) = session.resolved(&member.id) else {
         return;
     };
     let Some(view) = session.semantic_activity(&member.id) else {
@@ -1684,7 +1685,7 @@ fn tool_result_retained_across_intervening_round(
         matches += 1;
         for link in &activity.links {
             if let Link::Parent { parent, .. } = link {
-                if session.resolve(parent).is_some_and(|round| {
+                if session.resolved(parent).is_some_and(|round| {
                     round.round.is_some()
                         && !super::group::turn_conflict(
                             activity.turn.as_deref(),
@@ -1839,7 +1840,7 @@ fn push_retained_occurrence(
 }
 
 fn push_retained_member(document: &mut Document, session: &Session, member: &GroupMember) {
-    let Some(activity) = session.resolve(&member.id) else {
+    let Some(activity) = session.resolved(&member.id) else {
         return;
     };
     let Some(view) = session.semantic_activity(&member.id) else {
@@ -1895,7 +1896,7 @@ pub(crate) fn action(session: &Session, group: &ActionGroup) -> Document {
     let tool_view = session.semantic_activity(&group.tool);
     let command_view = session.semantic_activity(&group.command);
     let record = session
-        .resolve(&group.command)
+        .resolved(&group.command)
         .and_then(|activity| activity.records.last())
         .map_or(0, |record| record.line);
     let mut combined = false;
@@ -1942,7 +1943,7 @@ pub(crate) fn action(session: &Session, group: &ActionGroup) -> Document {
 
 /// Compose the grouped semantic document for one inference round.
 pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> Document {
-    let model_activity = session.resolve(&group.model);
+    let model_activity = session.resolved(&group.model);
     let Some(model_view) = session.semantic_activity(&group.model) else {
         let mut document = Document::new();
         document.text("No content recorded", None);
@@ -1989,11 +1990,11 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
         .collect();
     for member in &input_members {
         let line = session
-            .resolve(&member.id)
+            .resolved(&member.id)
             .and_then(|a| a.records.first().map(|r| r.line))
             .map_or(member.line, |first| first.min(member.line));
         let retained = session
-            .resolve(&member.id)
+            .resolved(&member.id)
             .and_then(|a| a.details.last())
             .is_some_and(|occurrence| {
                 retained_from_earlier_round(session, &group.model, occurrence)
@@ -2006,7 +2007,7 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
         for occurrence in &round.inputs {
             let covered = input_members
                 .iter()
-                .filter_map(|member| session.resolve(&member.id))
+                .filter_map(|member| session.resolved(&member.id))
                 .any(|activity| super::group::owns_input(activity, occurrence));
             if covered {
                 continue;
@@ -2105,7 +2106,7 @@ pub(crate) fn inference<'a>(session: &'a Session, group: &'a InferenceGroup) -> 
             .members
             .iter()
             .filter(|m| m.relation == MemberRelation::Output)
-            .filter_map(|m| session.resolve(&m.id))
+            .filter_map(|m| session.resolved(&m.id))
             .filter_map(|a| a.details.last())
             .any(|occurrence| {
                 occurrence.line == message.body.line

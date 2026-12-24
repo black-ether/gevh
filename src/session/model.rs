@@ -464,6 +464,10 @@ impl Session {
     pub fn resolve(&self, id: &str) -> Option<&Activity> {
         self.activities.iter().find(|a| a.id == id)
     }
+    pub(crate) fn resolved(&self, id: &str) -> Option<&Activity> {
+        let index = self.semantic_projection().activity_index(id)?;
+        self.activities.get(index)
+    }
     pub fn execution(&self) -> impl Iterator<Item = &Activity> {
         self.activities.iter()
     }

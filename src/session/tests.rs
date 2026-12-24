@@ -1646,3 +1646,56 @@ fn escaped_code_mode_command_string_matches_exact_decoded_script() {
     assert_eq!(execution.commands().count(), 1);
     assert_eq!(execution.commands().next().unwrap().id(), matching.id);
 }
+
+#[test]
+fn resolved_uses_projection_index_with_duplicate_and_missing_ids() {
+    let mut session = load("codex", "greeting-codex.jsonl");
+    assert!(!session.has_semantic_projection());
+    let first_id = session.activities[0].id.clone();
+    let duplicate_index = session.activities.len();
+    let mut duplicate = session.activities[0].clone();
+    duplicate.gaps = vec!["duplicate activity".into()];
+    session.activities.push(duplicate);
+
+    // Cold resolution builds the canonical projection once without recursion.
+    let resolved = session.resolved(&first_id).expect("first activity");
+    assert!(std::ptr::eq(resolved, &session.activities[0]));
+    assert!(!std::ptr::eq(
+        resolved,
+        &session.activities[duplicate_index]
+    ));
+    assert_eq!(
+        session.semantic_projection().activity_index(&first_id),
+        Some(0)
+    );
+
+    // Public resolve preserves its first-in-source-order duplicate behavior.
+    let public = session.resolve(&first_id).expect("first activity");
+    assert!(std::ptr::eq(public, resolved));
+    assert!(session.resolved("missing-activity-id").is_none());
+    assert!(session.resolve("missing-activity-id").is_none());
+}
+
+#[test]
+fn document_and_markdown_lookup_paths_do_not_recurse_on_cold_sessions() {
+    let mut document_session = load("codex", "greeting-codex.jsonl");
+    assert!(!document_session.has_semantic_projection());
+    let view = document_session
+        .semantic_activity(&document_session.activities[0].id)
+        .expect("semantic activity");
+    assert!(!document_session.has_semantic_projection());
+    let _ = crate::session::document::content(&document_session, &view);
+    assert!(document_session.has_semantic_projection());
+
+    let mut markdown_session = load("codex", "greeting-codex.jsonl");
+    assert!(!markdown_session.has_semantic_projection());
+    let id = markdown_session.activities[0].id.clone();
+    assert!(markdown_session.markdown().activity(&id).is_some());
+    assert!(markdown_session.has_semantic_projection());
+
+    let mut execution_session = load("codex", "greeting-codex.jsonl");
+    assert!(!execution_session.has_semantic_projection());
+    let activity = execution_session.activities[0].clone();
+    let _ = crate::execution::metadata(&execution_session, &activity);
+    assert!(execution_session.has_semantic_projection());
+}

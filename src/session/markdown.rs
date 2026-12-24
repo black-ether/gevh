@@ -794,8 +794,8 @@ fn write_relationships(
             }
         }
     }
-    for child in access.session().execution_order() {
-        for (parent, evidence) in child.links.iter().filter_map(|link| match link {
+    for child in access.activities() {
+        for (parent, evidence) in child.links().iter().filter_map(|link| match link {
             Link::Parent { parent, evidence } => Some((parent, *evidence)),
             Link::RequestedBy(parent) => Some((parent, Evidence::Recorded)),
             _ => None,
@@ -806,8 +806,8 @@ fn write_relationships(
                     out,
                     &format!(
                         "- Child: {:?} · {} · {}",
-                        child.kind,
-                        inline_code(&child.id),
+                        child.kind(),
+                        inline_code(child.id()),
                         evidence.as_str()
                     ),
                 );
@@ -1277,7 +1277,7 @@ pub(crate) fn grouped_content_with_settings(
     settings: &DetailSettings,
     expansion: &BTreeMap<String, bool>,
 ) -> Option<String> {
-    session.resolve(&group.model)?;
+    session.resolved(&group.model)?;
     let mut document = document::inference(session, group);
     document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
@@ -1617,8 +1617,8 @@ pub(crate) fn action_content_with_settings(
     settings: &DetailSettings,
     expansion: &BTreeMap<String, bool>,
 ) -> Option<String> {
-    session.resolve(&group.tool)?;
-    session.resolve(&group.command)?;
+    session.resolved(&group.tool)?;
+    session.resolved(&group.command)?;
     let mut document = document::action(session, group);
     document.apply_detail_settings(settings, expansion);
     let mut out = String::new();

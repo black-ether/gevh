@@ -1921,7 +1921,7 @@ pub(crate) fn content_playback_detail_with_settings(
             player,
             rate,
             pending: false,
-            activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
+            activity: Some(s.resolved(view.id).expect("activity from current snapshot")),
             session: None,
         }),
         focused_section: sections.2.map(str::to_owned),
@@ -1980,7 +1980,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
             player,
             rate,
             pending: false,
-            activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
+            activity: Some(s.resolved(view.id).expect("activity from current snapshot")),
             session: None,
         }),
         focused_section: sections.2.map(str::to_owned),
@@ -2017,7 +2017,7 @@ pub(crate) fn action_playback_detail_with_settings(
             player,
             rate,
             pending: false,
-            activity: Some(s.resolve(view.id).expect("activity from current snapshot")),
+            activity: Some(s.resolved(view.id).expect("activity from current snapshot")),
             session: None,
         }),
         focused_section: sections.2.map(str::to_owned),
@@ -2288,7 +2288,7 @@ pub(crate) fn action_metadata(
     group: &crate::session::ActionGroup,
 ) -> Vec<Line<'static>> {
     let mut lines = metadata(s, tool);
-    if let Some(command) = s.resolve(&group.command) {
+    if let Some(command) = s.resolved(&group.command) {
         lines.push(Line::default());
         lines.push(Line::raw(format!(
             "Member Command · {} · {:?}",
@@ -2314,7 +2314,7 @@ pub(crate) fn grouped_metadata(
         )));
     }
     for member in &group.members {
-        let Some(activity) = s.resolve(&member.id) else {
+        let Some(activity) = s.resolved(&member.id) else {
             continue;
         };
         lines.push(Line::default());
@@ -2535,11 +2535,12 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
         occurrence_metadata(&mut lines, o);
     }
     let mut related = Some(a);
-    let order = s.execution_order();
+    let projection = s.semantic_projection();
     let reference = |id: &str| {
-        order
+        projection
+            .execution_order
             .iter()
-            .position(|a| a.id == id)
+            .position(|&index| s.activities[index].id == id)
             .map_or_else(|| id.to_owned(), |i| format!("#{} · {id}", i + 1))
     };
     // Commands can be nested under a tool under a model. Never infer from adjacency.
@@ -2566,7 +2567,7 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
             .links
             .iter()
             .find_map(parent)
-            .and_then(|(id, _)| s.resolve(id));
+            .and_then(|(id, _)| s.resolved(id));
     }
     for r in &a.records {
         lines.push(format!("Recorded · line {} · {}", r.line, r.event));
