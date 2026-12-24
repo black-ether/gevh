@@ -694,7 +694,6 @@ fn closing_a_pane_detaches_its_owned_shell_and_only_unselected_active_shared_she
     }
 }
 
-#[cfg(feature = "alacritty")]
 fn send_mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) {
     app.handle_mouse(
         MouseEvent {
@@ -707,7 +706,6 @@ fn send_mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16, modifi
     );
 }
 
-#[cfg(feature = "alacritty")]
 fn marker_position(
     app: &App,
     shell: ShellId,
@@ -733,7 +731,6 @@ fn marker_position(
     );
 }
 
-#[cfg(feature = "alacritty")]
 fn drag_select(app: &mut App, start: (u16, u16), end: (u16, u16), modifiers: KeyModifiers) {
     send_mouse(
         app,
@@ -758,7 +755,6 @@ fn drag_select(app: &mut App, start: (u16, u16), end: (u16, u16), modifiers: Key
     );
 }
 
-#[cfg(feature = "alacritty")]
 #[test]
 fn scrollback_selection_handles_wheel_autoscroll_pane_bounds_and_copy() {
     let mut app = App::new();
@@ -933,7 +929,6 @@ fn scrollback_selection_handles_wheel_autoscroll_pane_bounds_and_copy() {
         .is_some_and(|selection| !selection.dragging));
 }
 
-#[cfg(feature = "alacritty")]
 fn quiet_terminal(app: &mut App, pane: crate::bsp::PaneId) -> ShellId {
     #[cfg(windows)]
     let shell_path = std::path::PathBuf::from(std::env::var_os("ComSpec").unwrap());
@@ -955,7 +950,6 @@ fn quiet_terminal(app: &mut App, pane: crate::bsp::PaneId) -> ShellId {
     shell
 }
 
-#[cfg(feature = "alacritty")]
 #[test]
 fn scrollback_selection_lifecycle_resize_alternate_screen_and_detach() {
     let mut app = App::new();
@@ -1092,7 +1086,6 @@ fn scrollback_selection_lifecycle_resize_alternate_screen_and_detach() {
     assert!(app.terminal_selection.is_none());
 }
 
-#[cfg(feature = "alacritty")]
 #[test]
 fn child_mouse_tracking_and_shift_override_keep_host_selection_priority() {
     let mut app = App::new();

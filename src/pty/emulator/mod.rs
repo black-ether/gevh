@@ -3,22 +3,13 @@
 //! The PTY reader owns an `Emulator` under a mutex. This boundary accepts raw
 //! terminal bytes, returns emulator-generated PTY replies, resizes and scrolls,
 //! and exposes normalized screen cells, cursor state and input modes. Backend
-//! types and implementation details stay in the private backend modules.
+//! types and implementation details stay in the private backend module.
 
 use ratatui::style::Color;
 
-#[cfg(feature = "alacritty")]
 mod alacritty;
-#[cfg(feature = "vt100")]
-#[cfg_attr(feature = "alacritty", allow(dead_code))]
-mod vt100;
 
-#[cfg(feature = "alacritty")]
 use alacritty::Engine as Backend;
-#[cfg(all(not(feature = "alacritty"), feature = "vt100"))]
-use vt100::Engine as Backend;
-#[cfg(not(any(feature = "alacritty", feature = "vt100")))]
-compile_error!("enable either the default `alacritty` feature or the `vt100` fallback feature");
 
 #[cfg(test)]
 mod tests;
@@ -95,12 +86,6 @@ impl Emulator {
 
     pub fn modes(&self) -> InputModes {
         self.backend.modes()
-    }
-
-    /// Whether this backend tracks terminal selections in grid/scrollback
-    /// coordinates instead of rendered screen cells.
-    pub const fn supports_scrollback_selection() -> bool {
-        cfg!(feature = "alacritty")
     }
 
     pub fn begin_selection(&mut self, row: u16, col: u16) {

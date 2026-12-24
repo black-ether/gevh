@@ -81,7 +81,7 @@ Dependency direction:
 | `src/answer.rs` | Markdown/HTML to styled terminal lines with inert attributes |
 | `src/appearance.rs` | Palettes, themes, color/weight settings, platform config path and atomic preference save |
 | `src/shortcuts.rs` | Default bindings, scoped resolution, settings search/rebind and serialization |
-| `src/pty.rs`, `src/pty/input.rs` | PTY lifecycle, background output reader, `vt100` screen snapshots, input encoding and scrollback |
+| `src/pty.rs`, `src/pty/input.rs` | PTY lifecycle, background output reader, terminal emulator via `pty::emulator`, input encoding and scrollback |
 | `src/shell.rs` | Launching-shell detection, installed-shell discovery, labels and fallback selection |
 | `src/metrics.rs` | Background CPU/RAM/GPU/disk/network sampling with optional readings |
 | `src/data.rs` | Synthetic demo session/event model, deterministic fixtures and demo files |

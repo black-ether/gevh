@@ -35,14 +35,7 @@ cargo run --release -- --session gev tests/fixtures/gev/need/events.jsonl
 cargo run --release -- --help       # usage, no terminal needed
 ```
 
-Pins are copied from `gev-editor` and exact: `ratatui =0.30.2` (`crossterm_0_29`), `crossterm =0.29.0`, `unicode-width =0.2.3`. Further dependencies provide grapheme boundaries (`unicode-segmentation`), PTYs (`portable-pty`), terminal parsing (`alacritty_terminal` by default, optional `vt100` fallback), Markdown rendering (`pulldown-cmark`) and Windows system APIs (`windows-sys`). See `Cargo.toml` and `Cargo.lock`.
-
-The default build uses the Alacritty emulator. To build or run with the optional vt100 fallback instead:
-
-```sh
-cargo build --release --no-default-features --features vt100
-cargo run --release --no-default-features --features vt100
-```
+Pins are copied from `gev-editor` and exact: `ratatui =0.30.2` (`crossterm_0_29`), `crossterm =0.29.0`, `unicode-width =0.2.3`. Further dependencies provide grapheme boundaries (`unicode-segmentation`), PTYs (`portable-pty`), terminal parsing (`alacritty_terminal`), Markdown rendering (`pulldown-cmark`) and Windows system APIs (`windows-sys`). See `Cargo.toml` and `Cargo.lock`.
 
 Other binaries:
 

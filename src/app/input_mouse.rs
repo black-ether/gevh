@@ -188,15 +188,8 @@ impl App {
             .saturating_sub(area.y)
             .min(area.height.saturating_sub(1));
         self.clear_text_selection();
-        let started = self.ws.shells.get_mut(&shell).is_some_and(|tab| {
-            if tab.supports_scrollback_selection() {
-                tab.begin_selection(row, col);
-                true
-            } else {
-                false
-            }
-        });
-        if started {
+        if let Some(tab) = self.ws.shells.get_mut(&shell) {
+            tab.begin_selection(row, col);
             self.terminal_selection =
                 Some(crate::selection::TerminalSelection::new(pane, shell, area));
         }
@@ -993,11 +986,7 @@ impl App {
                     return;
                 }
                 if m.kind == MouseEventKind::Down(MouseButton::Left)
-                    && self
-                        .ws
-                        .shells
-                        .get(&shell)
-                        .is_some_and(|tab| tab.supports_scrollback_selection())
+                    && self.ws.shells.contains_key(&shell)
                 {
                     self.begin_terminal_selection(pane, shell, area.rect, m);
                     return;

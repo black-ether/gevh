@@ -1,4 +1,4 @@
-//! Shared deterministic conformance cases for both emulator backends.
+//! Shared deterministic conformance cases for the terminal emulator.
 //! The fixtures mirror the reusable byte streams from the Q1.0 replay harness.
 
 use ratatui::style::{Color, Modifier};
@@ -124,23 +124,12 @@ fn wrap_and_resize_preserve_backend_reflow_contract() {
     assert_eq!(snapshot.lines.len(), 4);
     assert!(snapshot.lines.iter().all(|line| line.len() == 6));
     let rows = viewport_text(&snapshot);
-    #[cfg(not(feature = "alacritty"))]
-    {
-        assert_eq!(rows, ["012345", "ABCDEF", "end", ""]);
-        assert_eq!(snapshot.history, 0);
-    }
-    #[cfg(feature = "alacritty")]
-    {
-        assert_eq!(rows, ["CDEFGH", "IJ", "end", ""]);
-        assert_eq!(snapshot.history, 2);
-    }
+    assert_eq!(rows, ["CDEFGH", "IJ", "end", ""]);
+    assert_eq!(snapshot.history, 2);
 
     emulator.resize(30, 4);
     let snapshot = emulator.snapshot();
     let first = row_text(&snapshot.lines[0]);
-    #[cfg(not(feature = "alacritty"))]
-    assert_eq!(first, "012345");
-    #[cfg(feature = "alacritty")]
     assert_eq!(first, "0123456789ABCDEFGHIJ");
 
     emulator.resize(30, 8);
@@ -215,16 +204,8 @@ fn alternate_screen_47_and_1049_restore_primary_screen_and_cursor() {
     assert!(emulator.modes().alternate);
     let snapshot = emulator.snapshot();
     let rows = viewport_text(&snapshot);
-    #[cfg(not(feature = "alacritty"))]
-    {
-        assert_eq!(rows, ["ALT1", "ALT2", "", ""]);
-        assert_eq!(snapshot.cursor, Some((4, 1)));
-    }
-    #[cfg(feature = "alacritty")]
-    {
-        assert_eq!(rows, ["", "", "ALT1", "ALT2"]);
-        assert_eq!(snapshot.cursor, Some((4, 3)));
-    }
+    assert_eq!(rows, ["", "", "ALT1", "ALT2"]);
+    assert_eq!(snapshot.cursor, Some((4, 3)));
     emulator.feed(b"\x1b[?1049l");
     let snapshot = emulator.snapshot();
     assert!(!emulator.modes().alternate);
@@ -239,7 +220,6 @@ fn alternate_screen_47_and_1049_restore_primary_screen_and_cursor() {
     assert_eq!(emulator.snapshot().cursor, Some((2, 1)));
 }
 
-#[cfg(feature = "alacritty")]
 fn select_range(emulator: &mut Emulator, start: (u16, u16), end: (u16, u16)) -> Option<String> {
     emulator.begin_selection(start.0, start.1);
     emulator.extend_selection(end.0, end.1);
@@ -247,7 +227,6 @@ fn select_range(emulator: &mut Emulator, start: (u16, u16), end: (u16, u16)) -> 
     emulator.selection_text()
 }
 
-#[cfg(feature = "alacritty")]
 #[test]
 fn selection_spans_multiple_viewports_and_survives_scroll_and_live_output() {
     let mut emulator = Emulator::with_history(5, 40, 100);
@@ -282,7 +261,6 @@ fn selection_spans_multiple_viewports_and_survives_scroll_and_live_output() {
     assert_eq!(emulator.selection_text().as_deref(), Some(base.as_str()));
 }
 
-#[cfg(feature = "alacritty")]
 #[test]
 fn selection_forward_backward_joins_wrapped_lines_and_preserves_unicode() {
     let long = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -312,7 +290,6 @@ fn selection_forward_backward_joins_wrapped_lines_and_preserves_unicode() {
     assert_eq!(lines, "A界e\u{301}Z\nne");
 }
 
-#[cfg(feature = "alacritty")]
 #[test]
 fn selection_clamps_on_partial_eviction_and_clears_on_full_eviction() {
     let mut emulator = Emulator::with_history(5, 40, 10);
@@ -344,7 +321,6 @@ fn selection_clamps_on_partial_eviction_and_clears_on_full_eviction() {
         .all(|row| row.iter().all(|cell| !cell.selected)));
 }
 
-#[cfg(feature = "alacritty")]
 #[test]
 fn selection_survives_height_resize_and_clears_on_width_and_alternate_screen() {
     let mut emulator = Emulator::with_history(6, 40, 100);

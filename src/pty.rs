@@ -1,9 +1,9 @@
 //! A shell backed by a PTY, read through a background thread and parsed by the
 //! terminal emulator boundary in `pty::emulator`.
 //!
-//! The emulator is replaceable without changing portable-pty transport, process
-//! lifecycle, workspace ownership or pane placement. Alacritty is the default
-//! backend; the `vt100` Cargo feature selects the optional vt100 fallback.
+//! The emulator sits behind a narrow boundary without changing portable-pty
+//! transport, process lifecycle, workspace ownership or pane placement.
+//! Alacritty is the sole terminal emulator backend.
 
 mod delivery;
 mod emulator;
@@ -720,10 +720,6 @@ impl PtyTab {
         if let Ok(mut emulator) = self.emulator.lock() {
             emulator.scroll(rows);
         }
-    }
-
-    pub(crate) const fn supports_scrollback_selection(&self) -> bool {
-        Emulator::supports_scrollback_selection()
     }
 
     pub(crate) fn begin_selection(&mut self, row: u16, col: u16) {
