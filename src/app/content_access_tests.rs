@@ -230,48 +230,78 @@ fn access_and_markdown_agree_with_existing_detail_information() {
 
 #[test]
 fn context_occurrence_access_matches_detail_input_metadata() {
-    let s = load("gev", "gev/need/events.jsonl");
-    let index = crate::context::Context::new(&s);
-    let access = s.access();
-    let palette = crate::appearance::Theme::default().palette();
-    for round in access.rounds() {
-        for occurrence in round.inputs() {
-            let slot = index
-                .slot(round.id(), None)
-                .and_then(|dot| dot.checked_sub(round.round().inputs.len()))
-                .map(|start| start + occurrence.index())
-                .unwrap();
-            let input = index.input(&s, slot).expect("context input");
-            let view = s.semantic_input(input.model, input.item);
-            let detail: Vec<String> =
-                crate::execution::input_detail(&s, input, &view, &palette, false, None)
-                    .iter()
-                    .map(|line| line.to_string())
-                    .collect();
-            let detail = detail.join("\n");
-            assert_eq!(occurrence.round_number(), input.number);
-            assert_eq!(occurrence.index(), input.index);
-            assert_eq!(occurrence.line(), input.item.line);
-            assert_eq!(occurrence.role(), input.item.role);
-            assert_eq!(occurrence.evidence(), input.item.evidence);
-            assert_eq!(occurrence.content_id(), input.item.content_id.as_deref());
-            assert_eq!(occurrence.origin(), input.origin);
-            assert_eq!(occurrence.prior(), input.prior);
-            assert!(detail.contains(&format!("Round {:02}", input.number)));
-            assert!(detail.contains(&format!("input {}", input.index + 1)));
-            let markdown = occurrence.markdown();
-            assert!(markdown.contains(&format!("Round: {}", input.number)));
-            assert!(markdown.contains(&format!("Position: {}", input.index + 1)));
-            assert!(markdown.contains(&format!("Line: {}", input.item.line)));
-            assert!(markdown.contains(input.item.evidence.as_str()));
-            if let Some(id) = &input.item.content_id {
-                assert!(markdown.contains(id.as_str()));
-            }
-            if let Some(origin) = input.origin {
-                assert!(markdown.contains(&format!("Origin: interval {:02}", origin + 1)));
-            }
-            if let Some(first) = input.prior {
-                assert!(markdown.contains(&format!("also in round {first:02}")));
+    for (adapter, file) in [
+        ("codex", "context-retention.jsonl"),
+        ("codex", "context-window.jsonl"),
+        ("codex", "window.jsonl"),
+        ("codex", "codex.jsonl"),
+        ("gev", "gev/direct/events.jsonl"),
+        ("gev", "gev/need/events.jsonl"),
+        ("gev", "broken.jsonl"),
+    ] {
+        let s = load(adapter, file);
+        let index = crate::context::Context::new(&s);
+        let access = s.access();
+        let palette = crate::appearance::Theme::default().palette();
+        for round in access.rounds() {
+            for occurrence in round.inputs() {
+                let slot = index
+                    .slot(round.id(), None)
+                    .and_then(|dot| dot.checked_sub(round.round().inputs.len()))
+                    .map(|start| start + occurrence.index())
+                    .unwrap();
+                let input = index.input(&s, slot).expect("context input");
+                let view = s.semantic_input(input.model, input.item);
+                let detail: Vec<String> =
+                    crate::execution::input_detail(&s, input, &view, &palette, false, None)
+                        .iter()
+                        .map(|line| line.to_string())
+                        .collect();
+                let detail = detail.join("\n");
+                assert_eq!(occurrence.round_number(), input.number, "{file}");
+                assert_eq!(occurrence.index(), input.index, "{file}");
+                assert_eq!(occurrence.line(), input.item.line, "{file}");
+                assert_eq!(occurrence.role(), input.item.role, "{file}");
+                assert_eq!(occurrence.evidence(), input.item.evidence, "{file}");
+                assert_eq!(
+                    occurrence.content_id(),
+                    input.item.content_id.as_deref(),
+                    "{file}"
+                );
+                assert_eq!(occurrence.origin(), input.origin, "{file}");
+                assert_eq!(occurrence.prior(), input.prior, "{file}");
+                assert!(detail.contains(&format!("Round {:02}", input.number)));
+                assert!(detail.contains(&format!("input {}", input.index + 1)));
+                let markdown = occurrence.markdown();
+                assert!(markdown.contains(&format!("Round: {}", input.number)));
+                assert!(markdown.contains(&format!("Position: {}", input.index + 1)));
+                assert!(markdown.contains(&format!("Line: {}", input.item.line)));
+                assert!(markdown.contains(input.item.evidence.as_str()));
+                if let Some(id) = &input.item.content_id {
+                    assert!(markdown.contains(id.as_str()));
+                }
+                if let Some(origin) = input.origin {
+                    assert!(markdown.contains(&format!("Origin: interval {:02}", origin + 1)));
+                }
+                match input.prior {
+                    Some(first) => {
+                        assert!(detail.contains(&format!("also in round {first:02}")));
+                        assert!(markdown.contains(&format!("also in round {first:02}")));
+                        if input.item.evidence == crate::session::Evidence::Unavailable {
+                            assert!(detail.contains("Unavailable position also in round"));
+                            assert!(
+                                markdown.contains("Retention: unavailable position also in round")
+                            );
+                        } else {
+                            assert!(detail.contains("Retained · "));
+                            assert!(markdown.contains("Retention: retained · "));
+                        }
+                    }
+                    None => {
+                        assert!(detail.contains("Prior retention unknown"));
+                        assert!(markdown.contains("Retention: prior retention unknown"));
+                    }
+                }
             }
         }
     }

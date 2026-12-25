@@ -212,6 +212,71 @@ fn private_reference() {
 }
 
 #[test]
+fn context_retention_is_consistent_across_playback_prefixes() {
+    let expected = [
+        vec![None],
+        vec![Some(1), None, None],
+        vec![Some(1), Some(2), Some(2), None, None],
+        vec![Some(1), Some(2), Some(2), Some(3), Some(3), None, None],
+    ];
+    let check = |session: &crate::session::Session, rounds: usize| {
+        assert_eq!(session.access().rounds().count(), rounds);
+        let context = crate::context::Context::new(session);
+        for (round_index, round) in session.access().rounds().enumerate() {
+            let start = context.rows[round_index].start;
+            for (input_index, occurrence) in round.inputs().enumerate() {
+                let input = context.input(session, start + input_index).unwrap();
+                assert_eq!(
+                    input.prior,
+                    expected[round_index][input_index],
+                    "interactive round {} input {}",
+                    round_index + 1,
+                    input_index + 1
+                );
+                assert_eq!(
+                    occurrence.prior(),
+                    input.prior,
+                    "document round {} input {}",
+                    round_index + 1,
+                    input_index + 1
+                );
+                let markdown = occurrence.markdown();
+                match input.prior {
+                    Some(first) => assert!(markdown.contains(&format!(
+                        "Retention: retained · {} · also in round {first:02}",
+                        input.item.evidence.as_str()
+                    ))),
+                    None => {
+                        assert!(markdown.contains("Retention: prior retention unknown"))
+                    }
+                }
+            }
+        }
+    };
+    let path = Path::new("tests/fixtures/context-retention.jsonl");
+    let (mut playback, finalized) = Playback::load("codex", path).unwrap();
+    let mut finalized = Some(finalized);
+    playback.seek(playback.records[3].at, &mut finalized);
+    let old_prefix = playback.open().expect("round 2 prefix").clone();
+    check(&old_prefix, 2);
+    playback.seek(playback.records[5].at, &mut finalized);
+    check(playback.open().expect("round 3 prefix"), 3);
+    let total = playback.total().unwrap().0;
+    playback.seek(total, &mut finalized);
+    let complete = playback
+        .open()
+        .or(finalized.as_ref())
+        .expect("complete snapshot");
+    check(complete, 4);
+    let imported = import("codex", path).unwrap();
+    assert_eq!(
+        complete.access().markdown_context(),
+        imported.access().markdown_context()
+    );
+    check(&old_prefix, 2);
+}
+
+#[test]
 fn playback_reveals_only_observed_content_and_flushes_at_eof() {
     use serde_json::json;
     let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();

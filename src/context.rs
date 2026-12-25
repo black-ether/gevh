@@ -8,9 +8,6 @@ pub(crate) struct Context {
     /// (round index, recorded input tokens), in display priority order.
     pub references: Vec<(usize, u64)>,
     replacements: Vec<usize>,
-    // History references identify individual source records. Store one first
-    // membership per source line, independent of how many snapshots retain it.
-    first_round: std::collections::HashMap<usize, usize>,
 }
 
 pub(crate) struct Row {
@@ -57,14 +54,6 @@ impl Context {
                     line: a.records[0].line,
                     input_lines: r.inputs.iter().map(|o| o.line).collect(),
                 });
-                for item in &r.inputs {
-                    if item.reference.is_some() {
-                        index
-                            .first_round
-                            .entry(item.line)
-                            .or_insert(index.rows.len());
-                    }
-                }
                 index.count = dot + 1;
             }
         }
@@ -139,8 +128,7 @@ impl Context {
             prior: item
                 .reference
                 .as_ref()
-                .and_then(|_| self.first_round.get(&item.line).copied())
-                .filter(|&first| first <= n),
+                .and_then(|_| s.semantic_projection().prior_round(item.line, n + 1)),
         })
     }
 

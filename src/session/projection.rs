@@ -123,6 +123,10 @@ pub(crate) struct SemanticProjection {
     pub(crate) turn_by_id: BTreeMap<String, usize>,
     pub(crate) rounds: Vec<RoundProjection>,
     pub(crate) round_by_activity: Vec<Option<usize>>,
+    /// Earliest one-based round number whose inputs contained a referenced
+    /// occurrence for a source line. Kept on the revision projection so both
+    /// document access and Context presentation share one retention result.
+    context_first_round: HashMap<usize, usize>,
     pub(crate) associations: Vec<AssociationProjection>,
     pub(crate) round_links: Vec<RoundLinkProjection>,
     pub(crate) unassociated: Vec<usize>,
@@ -156,6 +160,18 @@ impl SemanticProjection {
     }
     pub(crate) fn progress_number(&self, line: usize) -> Option<usize> {
         self.progress_numbers.get(&line).copied()
+    }
+    /// Earliest round whose inputs retained a referenced occurrence of `line`,
+    /// provided it is strictly earlier than `round_number`.
+    ///
+    /// Retention follows existing source-line/reference evidence, not equal
+    /// content. It is not reset by compaction; replacement occurrences without
+    /// references never qualify.
+    pub(crate) fn prior_round(&self, line: usize, round_number: usize) -> Option<usize> {
+        self.context_first_round
+            .get(&line)
+            .copied()
+            .filter(|&first| first < round_number)
     }
 }
 
@@ -1033,12 +1049,20 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
     // Rounds in authoritative order.
     let mut rounds: Vec<RoundProjection> = Vec::new();
     let mut round_by_activity: Vec<Option<usize>> = vec![None; session.activities.len()];
+    let mut context_first_round: HashMap<usize, usize> = HashMap::new();
     for (activity_index, activity) in session.activities.iter().enumerate() {
         let Some(round) = activity.round.as_ref() else {
             continue;
         };
         let round_index = rounds.len();
         round_by_activity[activity_index] = Some(round_index);
+        for occurrence in &round.inputs {
+            if occurrence.reference.is_some() {
+                context_first_round
+                    .entry(occurrence.line)
+                    .or_insert(round_index + 1);
+            }
+        }
         rounds.push(RoundProjection {
             activity_index,
             number: round_index + 1,
@@ -1427,6 +1451,7 @@ pub(crate) fn build(session: &Session) -> SemanticProjection {
         turn_by_id,
         rounds,
         round_by_activity,
+        context_first_round,
         associations,
         round_links,
         unassociated,

@@ -1095,3 +1095,294 @@ fn crowded_labels_keep_the_latest_and_never_overprint() {
     assert_eq!(text.matches('↑').count(), 1);
     assert!(text.contains("↑106.9k"), "{text}");
 }
+
+#[test]
+fn retention_requires_a_strictly_earlier_round() {
+    let s = load("context-retention.jsonl");
+    let context = Context::new(&s);
+    let access = s.access();
+    let expected = [
+        vec![None],
+        vec![Some(1), None, None],
+        vec![Some(1), Some(2), Some(2), None, None],
+        vec![Some(1), Some(2), Some(2), Some(3), Some(3), None, None],
+    ];
+    for (round_index, round) in access.rounds().enumerate() {
+        let start = context.rows[round_index].start;
+        for (input_index, occurrence) in round.inputs().enumerate() {
+            let input = context
+                .input(&s, start + input_index)
+                .expect("context input");
+            assert_eq!(
+                input.prior,
+                expected[round_index][input_index],
+                "interactive retention round {} input {} line {}",
+                round_index + 1,
+                input_index + 1,
+                occurrence.line()
+            );
+            assert_eq!(
+                occurrence.prior(),
+                input.prior,
+                "markdown retention round {} input {} line {}",
+                round_index + 1,
+                input_index + 1,
+                occurrence.line()
+            );
+            let markdown = occurrence.markdown();
+            match input.prior {
+                Some(first) => assert!(markdown.contains(&format!("also in round {first:02}"))),
+                None => assert!(markdown.contains("Retention: prior retention unknown")),
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_occurrences_in_one_round_keep_strict_prior_classification() {
+    let mut s = load("context-retention.jsonl");
+    let round_id = s.access().rounds().nth(1).unwrap().id().to_owned();
+    let index = s.activities.iter().position(|a| a.id == round_id).unwrap();
+    let round = std::sync::Arc::make_mut(&mut s.activities[index])
+        .round
+        .as_mut()
+        .unwrap();
+    let retained = round.inputs[0].clone();
+    let fresh = round.inputs[1].clone();
+    round.inputs.push(retained);
+    round.inputs.push(fresh);
+    s.invalidate_semantic_projection();
+
+    let context = Context::new(&s);
+    let start = context.rows[1].start;
+    let inputs: Vec<_> = (0..context.rows[1].dot - start)
+        .map(|i| context.input(&s, start + i).unwrap())
+        .collect();
+    assert_eq!(inputs.len(), 5);
+    assert_eq!((inputs[0].item.line, inputs[0].prior), (1, Some(1)));
+    assert_eq!((inputs[1].item.line, inputs[1].prior), (2, None));
+    assert_eq!((inputs[2].item.line, inputs[2].prior), (3, None));
+    assert_eq!((inputs[3].item.line, inputs[3].prior), (1, Some(1)));
+    assert_eq!((inputs[4].item.line, inputs[4].prior), (2, None));
+
+    let round = s.access().round(&round_id).unwrap();
+    let occurrences: Vec<_> = round.inputs().collect();
+    assert_eq!(occurrences.len(), 5);
+    assert_eq!(
+        (occurrences[3].line(), occurrences[3].prior()),
+        (1, Some(1))
+    );
+    assert_eq!((occurrences[4].line(), occurrences[4].prior()), (2, None));
+    let markdown = round.markdown();
+    assert!(markdown.contains("Input 4 ·"));
+    assert!(markdown.contains("Input 5 ·"));
+    assert_eq!(markdown.matches("also in round 01").count(), 2);
+}
+
+#[test]
+fn retention_preserves_missing_reference_and_unavailable_evidence_rules() {
+    let mut s = load("context-retention.jsonl");
+    let round_id = s.access().rounds().nth(1).unwrap().id().to_owned();
+    let index = s.activities.iter().position(|a| a.id == round_id).unwrap();
+    let round = std::sync::Arc::make_mut(&mut s.activities[index])
+        .round
+        .as_mut()
+        .unwrap();
+    round.inputs[0].evidence = session::Evidence::Unavailable;
+    round.inputs[1].reference = None;
+    round.inputs[2].evidence = session::Evidence::Unavailable;
+    s.invalidate_semantic_projection();
+
+    let context = Context::new(&s);
+    let start = context.rows[1].start;
+    let retained = context.input(&s, start).unwrap();
+    let missing_reference = context.input(&s, start + 1).unwrap();
+    let unavailable_new = context.input(&s, start + 2).unwrap();
+    assert_eq!(retained.prior, Some(1));
+    assert_eq!(missing_reference.prior, None);
+    assert_eq!(unavailable_new.prior, None);
+
+    let access = s.access();
+    let round = access.round(&round_id).unwrap();
+    let occurrences: Vec<_> = round.inputs().collect();
+    assert_eq!(occurrences[0].prior(), Some(1));
+    assert_eq!(occurrences[1].prior(), None);
+    assert_eq!(occurrences[2].prior(), None);
+
+    let markdown = round.markdown();
+    assert!(markdown.contains("Retention: unavailable position also in round 01"));
+    assert_eq!(
+        markdown
+            .matches("Retention: prior retention unknown")
+            .count(),
+        3
+    );
+    assert_eq!(
+        occurrences[1]
+            .markdown()
+            .matches("Retention: prior retention unknown")
+            .count(),
+        1
+    );
+    assert_eq!(
+        occurrences[2]
+            .markdown()
+            .matches("Retention: prior retention unknown")
+            .count(),
+        1
+    );
+    let palette = crate::appearance::Theme::default().palette();
+    let detail = |input: crate::context::Input<'_>| {
+        let view = s.semantic_input(input.model, input.item);
+        crate::execution::input_detail(&s, input, &view, &palette, false, None)
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let detail_retained = detail(retained);
+    assert!(detail_retained.contains("Unavailable position also in round 01"));
+    assert!(detail(missing_reference).contains("Prior retention unknown"));
+    assert!(detail(unavailable_new).contains("Prior retention unknown"));
+}
+
+#[test]
+fn compaction_reintroduction_keeps_reference_evidence_semantics() {
+    let s = load("context-window.jsonl");
+    let context = Context::new(&s);
+    let start = context.rows[3].start;
+    let replacement_a = context.input(&s, start).unwrap();
+    let replacement_b = context.input(&s, start + 1).unwrap();
+    assert_eq!(replacement_a.item.line, replacement_b.item.line);
+    assert!(replacement_a.item.reference.is_none());
+    assert!(replacement_b.item.reference.is_none());
+    assert_eq!(replacement_a.prior, None);
+    assert_eq!(replacement_b.prior, None);
+    let access = s.access();
+    let prior = access.rounds().nth(2).unwrap();
+    let earlier = prior.inputs().last().unwrap();
+    assert_eq!(earlier.line(), 7);
+    assert_eq!(
+        earlier.content_id(),
+        replacement_b.item.content_id.as_deref()
+    );
+    assert_eq!(earlier.prior(), None);
+    let round4 = access.rounds().nth(3).unwrap();
+    assert_eq!(
+        round4
+            .occurrence(crate::session::ContextDirection::Input, 1)
+            .unwrap()
+            .prior(),
+        None
+    );
+
+    let mut reintroduced = load("context-window.jsonl");
+    let round_id = reintroduced
+        .access()
+        .rounds()
+        .nth(3)
+        .unwrap()
+        .id()
+        .to_owned();
+    let index = reintroduced
+        .activities
+        .iter()
+        .position(|a| a.id == round_id)
+        .unwrap();
+    let round = std::sync::Arc::make_mut(&mut reintroduced.activities[index])
+        .round
+        .as_mut()
+        .unwrap();
+    round.inputs[0].line = 7;
+    round.inputs[0].reference = Some("history:7".into());
+    reintroduced.invalidate_semantic_projection();
+
+    let context = Context::new(&reintroduced);
+    let start = context.rows[3].start;
+    assert_eq!(context.input(&reintroduced, start).unwrap().prior, Some(3));
+    assert_eq!(context.input(&reintroduced, start + 1).unwrap().prior, None);
+    let occurrence = reintroduced
+        .access()
+        .context_occurrence(&round_id, crate::session::ContextDirection::Input, 0)
+        .unwrap();
+    assert_eq!(occurrence.prior(), Some(3));
+}
+
+#[test]
+fn published_snapshot_keeps_retention_from_its_own_revision() {
+    let path = Path::new("tests/fixtures/context-retention.jsonl");
+    let bytes = std::fs::read(path).unwrap();
+    let split = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(3)
+        .map(|(index, _)| index + 1)
+        .unwrap();
+    let mut reader = crate::session::Ingestor::new("codex", path).unwrap();
+    reader.push(&bytes[..split]);
+    let old = reader.snapshot().clone();
+    assert_eq!(old.access().rounds().count(), 2);
+    let old_markdown = old.access().markdown_context();
+    let old_context = Context::new(&old);
+    assert_eq!(
+        old_context
+            .input(&old, old_context.rows[0].start)
+            .unwrap()
+            .prior,
+        None
+    );
+    assert_eq!(
+        old_context
+            .input(&old, old_context.rows[1].start)
+            .unwrap()
+            .prior,
+        Some(1)
+    );
+    let old_round2 = old.access().rounds().nth(1).unwrap();
+    assert_eq!(
+        old.access()
+            .context_occurrence(old_round2.id(), crate::session::ContextDirection::Input, 0)
+            .unwrap()
+            .prior(),
+        Some(1)
+    );
+
+    reader.push(&bytes[split..]);
+    let new = reader.finish();
+    assert_eq!(new.access().rounds().count(), 4);
+    let new_context = Context::new(&new);
+    assert_eq!(
+        new_context
+            .input(&new, new_context.rows[3].start + 3)
+            .unwrap()
+            .prior,
+        Some(3)
+    );
+    assert_eq!(
+        new_context
+            .input(&new, new_context.rows[3].start + 6)
+            .unwrap()
+            .prior,
+        None
+    );
+
+    // The previously published snapshot remains isolated from later ingestion.
+    assert_eq!(old.access().rounds().count(), 2);
+    assert_eq!(old.access().markdown_context(), old_markdown);
+    let old_context_after = Context::new(&old);
+    assert_eq!(
+        old_context_after
+            .input(&old, old_context_after.rows[0].start)
+            .unwrap()
+            .prior,
+        None
+    );
+    assert_eq!(
+        old_context_after
+            .input(&old, old_context_after.rows[1].start)
+            .unwrap()
+            .prior,
+        Some(1)
+    );
+}

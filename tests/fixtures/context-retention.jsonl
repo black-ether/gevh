@@ -1,0 +1,8 @@
+{"type":"response_item","metadata":{"history_sequence":1,"turn_id":"turn-1"},"payload":{"type":"message","role":"user","content":"alpha"}}
+{"type":"response_item","metadata":{"history_sequence":2,"turn_id":"turn-1","sampled_through_sequence":1},"payload":{"type":"function_call","response_id":"r1","call_id":"c1","name":"read","arguments":"{}"}}
+{"type":"response_item","metadata":{"history_sequence":3,"turn_id":"turn-1"},"payload":{"type":"function_call_output","call_id":"c1","output":"result"}}
+{"type":"response_item","metadata":{"history_sequence":4,"turn_id":"turn-1","sampled_through_sequence":3},"payload":{"type":"message","role":"assistant","response_id":"r2","content":"beta"}}
+{"type":"response_item","metadata":{"history_sequence":5,"turn_id":"turn-2"},"payload":{"type":"message","role":"user","content":"gamma"}}
+{"type":"response_item","metadata":{"history_sequence":6,"turn_id":"turn-2","sampled_through_sequence":5},"payload":{"type":"message","role":"assistant","response_id":"r3","content":"delta"}}
+{"type":"response_item","metadata":{"history_sequence":7,"turn_id":"turn-2"},"payload":{"type":"message","role":"user","content":"alpha"}}
+{"type":"response_item","metadata":{"history_sequence":8,"turn_id":"turn-2","sampled_through_sequence":7},"payload":{"type":"message","role":"assistant","response_id":"r4","content":"epsilon"}}

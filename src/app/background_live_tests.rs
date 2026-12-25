@@ -910,3 +910,128 @@ fn app_registration_observes_first_and_second_worker_spawn_failure() {
         );
     }
 }
+
+#[test]
+fn successive_live_revisions_update_retention_without_changing_published_snapshots() {
+    let (_dir, path, all) = temp_prefix("live-retention", "context-retention.jsonl", 4);
+    let mut app = new_app();
+    let id = register_live(&mut app, &path);
+    wait_until(&mut app, |app| {
+        app.ws.get(id).is_some_and(|record| {
+            record.snapshot().is_some_and(|snapshot| {
+                snapshot.access().rounds().count() == 2 && snapshot.has_semantic_projection()
+            })
+        })
+    });
+    let old = app.ws.get(id).unwrap().snapshot().unwrap().clone();
+    let old_markdown = old.access().markdown_context();
+    let old_context = crate::context::Context::new(&old);
+    assert_eq!(
+        old_context
+            .input(&old, old_context.rows[0].start)
+            .unwrap()
+            .prior,
+        None
+    );
+    assert_eq!(
+        old_context
+            .input(&old, old_context.rows[1].start)
+            .unwrap()
+            .prior,
+        Some(1)
+    );
+
+    let revision = app.ws.get(id).unwrap().snapshot_revision();
+    append_lines(&path, &all[4..6]);
+    wait_until(&mut app, |app| {
+        app.ws.get(id).is_some_and(|record| {
+            record.snapshot().is_some_and(|snapshot| {
+                snapshot.access().rounds().count() == 3 && snapshot.has_semantic_projection()
+            }) && record.snapshot_revision() > revision
+        })
+    });
+    let mid = app.ws.get(id).unwrap().snapshot().unwrap().clone();
+    let mid_revision = app.ws.get(id).unwrap().snapshot_revision();
+    let mid_context = crate::context::Context::new(&mid);
+    assert_eq!(
+        mid_context
+            .input(&mid, mid_context.rows[2].start + 3)
+            .unwrap()
+            .prior,
+        None
+    );
+    assert_eq!(
+        mid_context
+            .input(&mid, mid_context.rows[2].start + 4)
+            .unwrap()
+            .prior,
+        None
+    );
+    let mid_round3 = mid.access().rounds().nth(2).unwrap();
+    assert_eq!(
+        mid.access()
+            .context_occurrence(mid_round3.id(), crate::session::ContextDirection::Input, 0)
+            .unwrap()
+            .prior(),
+        Some(1)
+    );
+
+    append_lines(&path, &all[6..]);
+    wait_until(&mut app, |app| {
+        app.ws.get(id).is_some_and(|record| {
+            record.snapshot().is_some_and(|snapshot| {
+                snapshot.access().rounds().count() == 4 && snapshot.has_semantic_projection()
+            }) && record.snapshot_revision() > mid_revision
+        })
+    });
+    let record = app.ws.get(id).unwrap();
+    assert!(record.snapshot_revision() > mid_revision);
+    let new = record.snapshot().unwrap();
+    let new_context = crate::context::Context::new(new);
+    assert_eq!(
+        new_context
+            .input(new, new_context.rows[3].start + 3)
+            .unwrap()
+            .prior,
+        Some(3)
+    );
+    assert_eq!(
+        new_context
+            .input(new, new_context.rows[3].start + 6)
+            .unwrap()
+            .prior,
+        None
+    );
+    assert_eq!(
+        record
+            .projection()
+            .context
+            .input(new, new_context.rows[3].start + 3)
+            .unwrap()
+            .prior,
+        Some(3)
+    );
+    let round4 = new.access().rounds().nth(3).unwrap();
+    assert_eq!(round4.inputs().nth(3).unwrap().prior(), Some(3));
+    assert_eq!(round4.inputs().nth(6).unwrap().prior(), None);
+
+    // Earlier published snapshots keep their own revision's retention.
+    assert_eq!(old.access().rounds().count(), 2);
+    assert_eq!(old.access().markdown_context(), old_markdown);
+    let old_again = crate::context::Context::new(&old);
+    assert_eq!(
+        old_again
+            .input(&old, old_again.rows[0].start)
+            .unwrap()
+            .prior,
+        None
+    );
+    assert_eq!(mid.access().rounds().count(), 3);
+    assert_eq!(
+        mid_context
+            .input(&mid, mid_context.rows[1].start)
+            .unwrap()
+            .prior,
+        Some(1)
+    );
+}

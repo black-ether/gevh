@@ -464,27 +464,13 @@ impl<'a> ContextOccurrence<'a> {
                 .count()
         })
     }
-    /// The earliest round whose inputs retained this referenced occurrence.
+    /// The earliest strictly earlier round whose inputs retained this
+    /// referenced occurrence.
     pub fn prior(&self) -> Option<usize> {
         self.occurrence.reference.as_ref()?;
-        let mut number = 0usize;
-        for activity in &self.session.activities {
-            let Some(round) = &activity.round else {
-                continue;
-            };
-            number += 1;
-            if number > self.round_number {
-                break;
-            }
-            if round
-                .inputs
-                .iter()
-                .any(|input| input.reference.is_some() && input.line == self.occurrence.line)
-            {
-                return Some(number);
-            }
-        }
-        None
+        self.session
+            .semantic_projection()
+            .prior_round(self.occurrence.line, self.round_number)
     }
     pub fn content(&self) -> Option<&'a Value> {
         self.occurrence
