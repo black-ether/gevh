@@ -340,7 +340,28 @@ enum ArtifactContents {
     Special,
 }
 
-fn scan_artifact_contents(root: &Path) -> io::Result<ArtifactContents> {
+fn is_runtime_endpoint_socket(
+    path: &Path,
+    root: &Path,
+    purpose: &str,
+    metadata: &fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        purpose == app_data::TMP_RUNTIME
+            && path.parent() == Some(root)
+            && path.file_name().and_then(|name| name.to_str()) == Some("terminal.sock")
+            && metadata.file_type().is_socket()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, root, purpose, metadata);
+        false
+    }
+}
+
+fn scan_artifact_contents(root: &Path, purpose: &str) -> io::Result<ArtifactContents> {
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -355,6 +376,9 @@ fn scan_artifact_contents(root: &Path) -> io::Result<ArtifactContents> {
                 stack.push(path);
             } else if metadata.is_file() {
                 total = total.saturating_add(metadata.len());
+            } else if is_runtime_endpoint_socket(&path, root, purpose, &metadata) {
+                // A private Unix-domain endpoint socket is expected inside a
+                // crashed IPC runtime artifact; it has no file content bytes.
             } else {
                 return Ok(ArtifactContents::Special);
             }
@@ -525,7 +549,7 @@ fn inspect_artifact(root: &Path, path: &Path, purpose: &'static str) -> Inspecti
             ))
         }
     };
-    let bytes = match scan_artifact_contents(path) {
+    let bytes = match scan_artifact_contents(path, purpose) {
         Ok(ArtifactContents::Plain(bytes)) => bytes,
         Ok(ArtifactContents::ContainsLink) => return Inspection::Skipped,
         Ok(ArtifactContents::Special) => return Inspection::Skipped,
@@ -743,7 +767,7 @@ fn revalidate_artifact(artifact: &PreparedArtifact) -> Result<(), String> {
             path.display()
         ));
     }
-    match scan_artifact_contents(path) {
+    match scan_artifact_contents(path, artifact.purpose) {
         Ok(ArtifactContents::Plain(bytes)) if bytes == artifact.bytes => {}
         Ok(ArtifactContents::Plain(_)) => {
             return Err(format!(
@@ -968,6 +992,55 @@ mod tests {
         assert!(
             gev_marked.join("readonly.txt").exists(),
             "gev scratch is read-only"
+        );
+        drop(active);
+    }
+
+    #[test]
+    fn runtime_ipc_endpoint_artifacts_are_cleaned_only_when_inactive() {
+        let base = TestDir::new("storage-ipc");
+        let roots = roots(&base);
+        fs::create_dir_all(&roots.temp.runtime).unwrap();
+
+        let active = RuntimeDir::test_in(&roots.temp.runtime, "ipc-active");
+        fs::write(active.path().join("descriptor.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        let _active_socket =
+            std::os::unix::net::UnixListener::bind(active.path().join("terminal.sock")).unwrap();
+
+        let stale = RuntimeDir::test_in(&roots.temp.runtime, "ipc-stale");
+        fs::write(stale.path().join("descriptor.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        {
+            let listener =
+                std::os::unix::net::UnixListener::bind(stale.path().join("terminal.sock")).unwrap();
+            drop(listener);
+        }
+        let stale_path = stale.abandon();
+
+        #[cfg(unix)]
+        let wrong_path = {
+            let wrong_socket = RuntimeDir::test_in(&roots.temp.runtime, "ipc-wrong-socket");
+            let listener =
+                std::os::unix::net::UnixListener::bind(wrong_socket.path().join("other.sock"))
+                    .unwrap();
+            drop(listener);
+            wrong_socket.abandon()
+        };
+
+        let preview = preview_cleanup(&roots);
+        assert_eq!(preview.candidates, 1, "{preview:?}");
+        #[cfg(unix)]
+        assert!(preview.skipped >= 2, "{preview:?}");
+        let report = clean_inactive_artifacts(&roots);
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert!(!stale_path.exists(), "stale IPC artifact is removed");
+        assert!(active.path().exists(), "active IPC artifact is preserved");
+        #[cfg(unix)]
+        assert!(
+            wrong_path.exists(),
+            "unexpected special file preserves artifact"
         );
         drop(active);
     }

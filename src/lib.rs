@@ -12,6 +12,7 @@ mod execution;
 pub mod export;
 mod git_metadata;
 pub mod host_input;
+pub mod ipc;
 mod layout;
 mod metrics;
 mod notepad_settings;

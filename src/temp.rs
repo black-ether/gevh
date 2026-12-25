@@ -302,22 +302,19 @@ pub(crate) struct RuntimeDir {
 
 impl RuntimeDir {
     pub(crate) fn try_new(tag: &str) -> io::Result<Self> {
+        Self::try_new_in(&runtime_root(), tag)
+    }
+
+    pub(crate) fn try_new_in(root: &Path, tag: &str) -> io::Result<Self> {
         Ok(Self {
-            artifact: Artifact::create(&runtime_root(), tag, app_data::TMP_RUNTIME)?,
+            artifact: Artifact::create(root, tag, app_data::TMP_RUNTIME)?,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn test_in(root: &Path, tag: &str) -> Self {
-        Self::try_in(root, tag).unwrap_or_else(|error| {
+        Self::try_new_in(root, tag).unwrap_or_else(|error| {
             panic!("create runtime artifact under {}: {error}", root.display())
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_in(root: &Path, tag: &str) -> io::Result<Self> {
-        Ok(Self {
-            artifact: Artifact::create(root, tag, app_data::TMP_RUNTIME)?,
         })
     }
 

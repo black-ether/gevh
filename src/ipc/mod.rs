@@ -1,0 +1,39 @@
+//! Local-only IPC transport and instance discovery for terminal access.
+//!
+//! The transport boundary is local stream framing over Unix domain sockets or
+//! Windows named pipes. Transport workers only parse/validate/serialize and
+//! exchange bounded messages with a non-blocking dispatcher; they never access
+//! application, workspace or emulator state.
+//!
+//! Same-user trust boundary: endpoint authorization restricts access to
+//! processes running as the current local user. Terminal content can be
+//! sensitive and is not encrypted between processes of the same user.
+
+mod client;
+mod discovery;
+mod identity;
+mod protocol;
+mod server;
+mod transport;
+
+pub use client::{
+    request_capture, request_list, ClientError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+};
+pub use discovery::{
+    discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
+    DiscoveryOutcome, InstanceDescriptor,
+};
+pub use identity::{InstanceId, QualifiedIdError, QualifiedTerminalId};
+pub use protocol::{
+    Operation, OperationResult, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalList,
+    WireError, WireErrorCode, MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES,
+    MAX_DISCOVERY_ENTRIES, MAX_LIST_RESPONSE_BYTES, MAX_PENDING_REQUESTS, MAX_PENDING_RESPONSES,
+    MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_TRANSPORT_WORKERS, PROTOCOL_VERSION,
+};
+pub use server::{
+    PendingOperation, RespondOutcome, ServerDispatcher, ServerError, TerminalServer,
+    DEFAULT_CONNECTION_DEADLINE,
+};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,757 @@
+//! Versioned, length-prefixed JSON wire protocol.
+//!
+//! Wire types are deliberately separate from the transport-neutral domain
+//! types. Conversions validate identity and bounds at the boundary.
+
+use std::io::{self, Write};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use super::identity::{InstanceId, QualifiedIdError, QualifiedTerminalId};
+use super::transport::LocalStream;
+use crate::{
+    TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions, TerminalPlacement,
+    TerminalScreenRow, TerminalStatus, TerminalSummary,
+};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Hard protocol and transport bounds. Each bound is independent.
+pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024;
+/// Serialized response frame cap (body bytes, excluding the 4-byte prefix).
+pub const MAX_RESPONSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// List responses have a tighter independent serialized-size bound.
+pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
+pub const MAX_DISCOVERY_ENTRIES: usize = 256;
+pub const MAX_DESCRIPTOR_BYTES: usize = 4096;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 4;
+pub const MAX_TRANSPORT_WORKERS: usize = 4;
+pub const MAX_PENDING_REQUESTS: usize = 32;
+pub const MAX_PENDING_RESPONSES: usize = 8;
+
+/// Transport-neutral parsed operation passed to a dispatcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operation {
+    List,
+    Capture { terminal: QualifiedTerminalId },
+}
+
+/// Transport-neutral domain result returned by a dispatcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationResult {
+    List(Vec<TerminalSummary>),
+    Capture(TerminalCapture),
+}
+
+/// Domain-level list result with qualified external identities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminal {
+    pub qualified_id: QualifiedTerminalId,
+    pub summary: TerminalSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminalList {
+    pub instance_id: InstanceId,
+    pub terminals: Vec<RemoteTerminal>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminalCapture {
+    pub instance_id: InstanceId,
+    pub qualified_id: QualifiedTerminalId,
+    pub capture: TerminalCapture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireErrorCode {
+    BadRequest,
+    UnsupportedVersion,
+    InstanceMismatch,
+    UnknownOperation,
+    InvalidTerminalId,
+    UnknownTerminal,
+    UnavailableTerminal,
+    EmulatorUnavailable,
+    CaptureGeometryLimit,
+    CaptureWorkLimit,
+    CaptureTextLimit,
+    CaptureAllocationFailed,
+    TooLarge,
+    Busy,
+    Internal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireError {
+    pub code: WireErrorCode,
+    pub message: String,
+}
+
+impl WireError {
+    pub fn new(code: WireErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn protocol(code: WireErrorCode, message: &'static str) -> Self {
+        Self::new(code, message)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WireRequest {
+    pub v: u16,
+    pub instance_id: InstanceId,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl WireRequest {
+    pub(super) fn list(instance_id: &InstanceId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            op: "list".into(),
+            id: None,
+        }
+    }
+
+    pub(super) fn capture(terminal: &QualifiedTerminalId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: terminal.instance_id().clone(),
+            op: "capture".into(),
+            id: Some(terminal.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireStatus {
+    Running,
+    Exited,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireDimensions {
+    columns: u16,
+    rows: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum WirePlacement {
+    Attached { placements: usize },
+    Detached,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireTerminalSummary {
+    id: QualifiedTerminalId,
+    title: String,
+    status: WireStatus,
+    dimensions: Option<WireDimensions>,
+    placement: WirePlacement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireCursor {
+    column: u16,
+    row: u16,
+    visible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireScreenRow {
+    text: String,
+    wrapped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireCapture {
+    terminal: WireTerminalSummary,
+    cursor: WireCursor,
+    alternate: bool,
+    rows: Vec<WireScreenRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum WireResult {
+    List { terminals: Vec<WireTerminalSummary> },
+    Capture { capture: WireCapture },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WireResponse {
+    pub v: u16,
+    pub instance_id: InstanceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<WireResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<WireError>,
+}
+
+impl WireResponse {
+    pub(super) fn error(instance_id: &InstanceId, error: WireError) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            result: None,
+            error: Some(error),
+        }
+    }
+
+    pub(super) fn result(
+        instance_id: &InstanceId,
+        operation: &Operation,
+        result: Result<OperationResult, TerminalAccessError>,
+    ) -> Self {
+        match result {
+            Ok(OperationResult::List(terminals)) if matches!(operation, Operation::List) => Self {
+                v: PROTOCOL_VERSION,
+                instance_id: instance_id.clone(),
+                result: Some(WireResult::List {
+                    terminals: terminals
+                        .into_iter()
+                        .map(|summary| WireTerminalSummary::from_domain(instance_id, summary))
+                        .collect(),
+                }),
+                error: None,
+            },
+            Ok(OperationResult::Capture(capture))
+                if matches!(operation, Operation::Capture { .. }) =>
+            {
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::Capture {
+                        capture: WireCapture::from_domain(instance_id, capture),
+                    }),
+                    error: None,
+                }
+            }
+            Ok(_) => Self::error(
+                instance_id,
+                WireError::new(
+                    WireErrorCode::Internal,
+                    "dispatcher returned a mismatched result",
+                ),
+            ),
+            Err(error) => Self::error(instance_id, access_error_to_wire(error)),
+        }
+    }
+}
+
+impl WireTerminalSummary {
+    fn from_domain(instance_id: &InstanceId, summary: TerminalSummary) -> Self {
+        let id = QualifiedTerminalId::new(instance_id.clone(), summary.id);
+        Self {
+            id,
+            title: summary.title,
+            status: match summary.status {
+                TerminalStatus::Running => WireStatus::Running,
+                TerminalStatus::Exited => WireStatus::Exited,
+                TerminalStatus::Unavailable => WireStatus::Unavailable,
+            },
+            dimensions: summary.dimensions.map(|dimensions| WireDimensions {
+                columns: dimensions.columns,
+                rows: dimensions.rows,
+            }),
+            placement: match summary.placement {
+                TerminalPlacement::Attached { placements } => {
+                    WirePlacement::Attached { placements }
+                }
+                TerminalPlacement::Detached => WirePlacement::Detached,
+            },
+        }
+    }
+
+    fn into_domain(
+        self,
+        expected: &InstanceId,
+    ) -> Result<(QualifiedTerminalId, TerminalSummary), String> {
+        if self.id.instance_id() != expected {
+            return Err("terminal summary belongs to another instance".into());
+        }
+        let status = match self.status {
+            WireStatus::Running => TerminalStatus::Running,
+            WireStatus::Exited => TerminalStatus::Exited,
+            WireStatus::Unavailable => TerminalStatus::Unavailable,
+        };
+        let dimensions = self.dimensions.map(|dimensions| TerminalDimensions {
+            columns: dimensions.columns,
+            rows: dimensions.rows,
+        });
+        let placement = match self.placement {
+            WirePlacement::Attached { placements } => TerminalPlacement::Attached { placements },
+            WirePlacement::Detached => TerminalPlacement::Detached,
+        };
+        let qualified = self.id;
+        let shell_id = qualified.shell_id();
+        Ok((
+            qualified,
+            TerminalSummary {
+                id: shell_id,
+                title: self.title,
+                status,
+                dimensions,
+                placement,
+            },
+        ))
+    }
+}
+
+impl WireCapture {
+    fn from_domain(instance_id: &InstanceId, capture: TerminalCapture) -> Self {
+        Self {
+            terminal: WireTerminalSummary::from_domain(instance_id, capture.terminal),
+            cursor: WireCursor {
+                column: capture.cursor.column,
+                row: capture.cursor.row,
+                visible: capture.cursor.visible,
+            },
+            alternate: capture.alternate,
+            rows: capture
+                .rows
+                .into_iter()
+                .map(|row| WireScreenRow {
+                    text: row.text,
+                    wrapped: row.wrapped,
+                })
+                .collect(),
+        }
+    }
+
+    fn into_domain(
+        self,
+        expected: &InstanceId,
+    ) -> Result<(QualifiedTerminalId, TerminalCapture), String> {
+        let (qualified, terminal) = self.terminal.into_domain(expected)?;
+        Ok((
+            qualified,
+            TerminalCapture {
+                terminal,
+                cursor: TerminalCursor {
+                    column: self.cursor.column,
+                    row: self.cursor.row,
+                    visible: self.cursor.visible,
+                },
+                alternate: self.alternate,
+                rows: self
+                    .rows
+                    .into_iter()
+                    .map(|row| TerminalScreenRow {
+                        text: row.text,
+                        wrapped: row.wrapped,
+                    })
+                    .collect(),
+            },
+        ))
+    }
+}
+
+pub(super) fn access_error_to_wire(error: TerminalAccessError) -> WireError {
+    match error {
+        TerminalAccessError::UnknownTerminal { .. } => {
+            WireError::new(WireErrorCode::UnknownTerminal, error.to_string())
+        }
+        TerminalAccessError::UnavailableTerminal { .. } => {
+            WireError::new(WireErrorCode::UnavailableTerminal, error.to_string())
+        }
+        TerminalAccessError::EmulatorUnavailable { .. } => {
+            WireError::new(WireErrorCode::EmulatorUnavailable, error.to_string())
+        }
+        TerminalAccessError::CaptureGeometryLimit { .. } => {
+            WireError::new(WireErrorCode::CaptureGeometryLimit, error.to_string())
+        }
+        TerminalAccessError::CaptureWorkLimit { .. } => {
+            WireError::new(WireErrorCode::CaptureWorkLimit, error.to_string())
+        }
+        TerminalAccessError::CaptureTextLimit { .. } => {
+            WireError::new(WireErrorCode::CaptureTextLimit, error.to_string())
+        }
+        TerminalAccessError::CaptureAllocationFailed { .. } => {
+            WireError::new(WireErrorCode::CaptureAllocationFailed, error.to_string())
+        }
+    }
+}
+
+pub(super) fn validate_request(
+    request: WireRequest,
+    server_instance: &InstanceId,
+) -> Result<Operation, WireError> {
+    if request.v != PROTOCOL_VERSION {
+        return Err(WireError::new(
+            WireErrorCode::UnsupportedVersion,
+            format!(
+                "unsupported protocol version {} (server uses {PROTOCOL_VERSION})",
+                request.v
+            ),
+        ));
+    }
+    if &request.instance_id != server_instance {
+        return Err(WireError::new(
+            WireErrorCode::InstanceMismatch,
+            "request targets a different gevh instance",
+        ));
+    }
+    match request.op.as_str() {
+        "list" => {
+            if request.id.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "list request must not include a terminal id",
+                ));
+            }
+            Ok(Operation::List)
+        }
+        "capture" => {
+            let id = request.id.ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::BadRequest,
+                    "capture request requires a terminal id",
+                )
+            })?;
+            let terminal = QualifiedTerminalId::parse(&id).map_err(|error| match error {
+                QualifiedIdError::Malformed => {
+                    WireError::new(WireErrorCode::InvalidTerminalId, error.to_string())
+                }
+                QualifiedIdError::InstanceMismatch => {
+                    WireError::new(WireErrorCode::InstanceMismatch, error.to_string())
+                }
+            })?;
+            if terminal.instance_id() != server_instance {
+                return Err(WireError::new(
+                    WireErrorCode::InstanceMismatch,
+                    "terminal identifier belongs to another gevh instance",
+                ));
+            }
+            Ok(Operation::Capture { terminal })
+        }
+        other => Err(WireError::new(
+            WireErrorCode::UnknownOperation,
+            format!("unknown operation {other:?}"),
+        )),
+    }
+}
+
+pub(super) fn encode_request(request: &WireRequest) -> Result<Vec<u8>, WireError> {
+    let bytes = serde_json::to_vec(request)
+        .map_err(|error| WireError::new(WireErrorCode::Internal, error.to_string()))?;
+    if bytes.len() > MAX_REQUEST_FRAME_BYTES {
+        return Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "request exceeds the request frame bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode_request(body: &[u8]) -> Result<WireRequest, WireError> {
+    if body.len() > MAX_REQUEST_FRAME_BYTES {
+        return Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "request exceeds the request frame bound",
+        ));
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| WireError::new(WireErrorCode::BadRequest, error.to_string()))
+}
+
+pub(super) fn serialize_response(
+    response: &WireResponse,
+    limit: usize,
+) -> Result<Vec<u8>, WireError> {
+    let mut writer = LimitedWriter::new(limit);
+    match serde_json::to_writer(&mut writer, response) {
+        Ok(()) if !writer.exceeded => Ok(writer.buffer),
+        Ok(()) => Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "response exceeds the serialized response bound",
+        )),
+        Err(_) if writer.exceeded => Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "response exceeds the serialized response bound",
+        )),
+        Err(error) => Err(WireError::new(WireErrorCode::Internal, error.to_string())),
+    }
+}
+
+pub(super) fn response_limit(operation: &Operation) -> usize {
+    match operation {
+        Operation::List => MAX_LIST_RESPONSE_BYTES,
+        Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
+    }
+}
+
+struct LimitedWriter {
+    buffer: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl LimitedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.limit.saturating_sub(self.buffer.len()) {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "response limit exceeded",
+            ));
+        }
+        self.buffer.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) enum ResponseOutcome {
+    List(RemoteTerminalList),
+    Capture(RemoteTerminalCapture),
+}
+
+pub(super) fn decode_response(
+    body: &[u8],
+    expected_instance: &InstanceId,
+    expected_operation: &Operation,
+) -> Result<ResponseOutcome, WireError> {
+    if body.len() > MAX_RESPONSE_FRAME_BYTES {
+        return Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "response exceeds the global response bound",
+        ));
+    }
+    let response: WireResponse = serde_json::from_slice(body)
+        .map_err(|error| WireError::new(WireErrorCode::BadRequest, error.to_string()))?;
+    if response.v != PROTOCOL_VERSION {
+        return Err(WireError::new(
+            WireErrorCode::UnsupportedVersion,
+            "response protocol version mismatch",
+        ));
+    }
+    if &response.instance_id != expected_instance {
+        return Err(WireError::new(
+            WireErrorCode::InstanceMismatch,
+            "response came from a different gevh instance",
+        ));
+    }
+    match (response.result, response.error) {
+        (None, Some(error)) => Err(error),
+        (Some(result), None) => match (result, expected_operation) {
+            (WireResult::List { terminals }, Operation::List) => {
+                let mut mapped = Vec::with_capacity(terminals.len());
+                for terminal in terminals {
+                    let (qualified_id, summary) = terminal
+                        .into_domain(expected_instance)
+                        .map_err(|message| WireError::new(WireErrorCode::BadRequest, message))?;
+                    mapped.push(RemoteTerminal {
+                        qualified_id,
+                        summary,
+                    });
+                }
+                Ok(ResponseOutcome::List(RemoteTerminalList {
+                    instance_id: expected_instance.clone(),
+                    terminals: mapped,
+                }))
+            }
+            (WireResult::Capture { capture }, Operation::Capture { .. }) => {
+                let (qualified_id, capture) = capture
+                    .into_domain(expected_instance)
+                    .map_err(|message| WireError::new(WireErrorCode::BadRequest, message))?;
+                Ok(ResponseOutcome::Capture(RemoteTerminalCapture {
+                    instance_id: expected_instance.clone(),
+                    qualified_id,
+                    capture,
+                }))
+            }
+            _ => Err(WireError::new(
+                WireErrorCode::BadRequest,
+                "response operation does not match request",
+            )),
+        },
+        (Some(_), Some(_)) | (None, None) => Err(WireError::new(
+            WireErrorCode::BadRequest,
+            "response must contain exactly one result or error",
+        )),
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum FrameError {
+    Deadline,
+    Closed,
+    Incomplete,
+    TooLarge { declared: usize },
+    Empty,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline => f.write_str("frame deadline exceeded"),
+            Self::Closed => f.write_str("connection closed"),
+            Self::Incomplete => f.write_str("incomplete frame"),
+            Self::TooLarge { declared } => write!(f, "frame body of {declared} bytes is too large"),
+            Self::Empty => f.write_str("empty frame is invalid"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn read_exact_deadline(
+    stream: &dyn LocalStream,
+    mut buffer: &mut [u8],
+    deadline: Instant,
+    frame_started: bool,
+) -> Result<(), FrameError> {
+    let mut read_any = false;
+    while !buffer.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(FrameError::Deadline);
+        }
+        match stream.read(buffer, deadline) {
+            Ok(0) => {
+                return Err(if frame_started || read_any {
+                    FrameError::Incomplete
+                } else {
+                    FrameError::Closed
+                })
+            }
+            Ok(read) => {
+                if read > buffer.len() {
+                    return Err(FrameError::Io(io::Error::other(
+                        "transport returned an oversized read",
+                    )));
+                }
+                read_any = true;
+                buffer = &mut buffer[read..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if is_timeout(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(FrameError::Deadline);
+                }
+            }
+            Err(error) => {
+                return Err(FrameError::Io(error));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_all_deadline(
+    stream: &dyn LocalStream,
+    mut buffer: &[u8],
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    while !buffer.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(FrameError::Deadline);
+        }
+        match stream.write(buffer, deadline) {
+            Ok(0) => return Err(FrameError::Closed),
+            Ok(written) => {
+                if written > buffer.len() {
+                    return Err(FrameError::Io(io::Error::other(
+                        "transport returned an oversized write",
+                    )));
+                }
+                buffer = &buffer[written..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if is_timeout(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(FrameError::Deadline);
+                }
+            }
+            Err(error) => {
+                return Err(FrameError::Io(error));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one framed body. The declared length is validated before allocating.
+pub(super) fn read_frame(
+    stream: &dyn LocalStream,
+    max_body: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FrameError> {
+    let mut header = [0u8; 4];
+    read_exact_deadline(stream, &mut header, deadline, false)?;
+    let declared = u32::from_be_bytes(header) as usize;
+    if declared == 0 {
+        return Err(FrameError::Empty);
+    }
+    if declared > max_body {
+        return Err(FrameError::TooLarge { declared });
+    }
+    let mut body = Vec::new();
+    body.try_reserve_exact(declared)
+        .map_err(|_| FrameError::Io(io::Error::other("cannot reserve frame body")))?;
+    body.resize(declared, 0);
+    read_exact_deadline(stream, &mut body, deadline, true)?;
+    Ok(body)
+}
+
+/// Write one framed body with a 4-byte big-endian length prefix.
+pub(super) fn write_frame(
+    stream: &dyn LocalStream,
+    body: &[u8],
+    max_body: usize,
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    if body.is_empty() || body.len() > max_body {
+        return Err(FrameError::TooLarge {
+            declared: body.len(),
+        });
+    }
+    let length = u32::try_from(body.len()).map_err(|_| FrameError::TooLarge {
+        declared: body.len(),
+    })?;
+    let header = length.to_be_bytes();
+    write_all_deadline(stream, &header, deadline)?;
+    write_all_deadline(stream, body, deadline)
+}

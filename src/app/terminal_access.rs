@@ -145,6 +145,21 @@ impl std::fmt::Display for TerminalAccessError {
 
 impl std::error::Error for TerminalAccessError {}
 
+impl ShellId {
+    /// Checked decimal identity parsing for external transport boundaries.
+    /// Accepts only canonical decimal digits (no sign, whitespace, or leading
+    /// zeroes except `0`) and does not allocate a workspace resource.
+    pub(crate) fn parse_decimal(text: &str) -> Option<Self> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        if text.len() > 1 && text.starts_with('0') {
+            return None;
+        }
+        text.parse::<u64>().ok().map(ShellId)
+    }
+}
+
 impl App {
     /// Enumerate existing terminal resources (live processes and unavailable
     /// placeholders), in creation order. Shared resources appear once because
