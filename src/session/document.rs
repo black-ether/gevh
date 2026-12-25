@@ -6,7 +6,9 @@
 
 use super::access::{ActivityResource, ConsumedInput, ContextOccurrence, RoundResource};
 use super::group::{ActionGroup, GroupMember, InferenceGroup, MemberRelation};
-use super::hierarchy::{FinalAnswer, RoundChild};
+use super::hierarchy::{
+    FinalAnswer, RoundChild, TurnMessage, TurnResource, TurnState, UsageSummary,
+};
 use super::operations::{
     ApprovalOperation, ApprovalState, CommandOperation, ExecutionOperation, GenericOperation,
     OperationResult, PollKind, QuestionOperation, QuestionState,
@@ -4338,6 +4340,251 @@ fn push_round_header(document: &mut Document, round: &RoundResource<'_>) {
         }]),
         None,
     );
+}
+
+fn turn_state_name(state: TurnState) -> &'static str {
+    match state {
+        TurnState::Completed => "Completed",
+        TurnState::Failed => "Failed",
+        TurnState::Interrupted => "Interrupted",
+        TurnState::Open => "Open",
+    }
+}
+
+fn turn_timestamp(ms: u64) -> String {
+    let Some(stamp) =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+    else {
+        return "Unavailable".into();
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} UTC",
+        stamp.year(),
+        u8::from(stamp.month()),
+        stamp.day(),
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second(),
+        stamp.millisecond()
+    )
+}
+
+fn turn_duration_source_label(source: semantic::DurationSource) -> &'static str {
+    match source {
+        semantic::DurationSource::Recorded => "Recorded",
+        semantic::DurationSource::Timestamps => "From timestamps",
+        semantic::DurationSource::InferredWrapper => "Inferred wrapper",
+    }
+}
+
+fn turn_duration_text(turn: &TurnResource<'_>) -> String {
+    let Some((duration, source)) = turn.duration() else {
+        return "Unavailable".into();
+    };
+    let inferred = matches!(
+        source,
+        semantic::DurationSource::Timestamps | semantic::DurationSource::InferredWrapper
+    );
+    format!("{}{}", if inferred { "≈" } else { "" }, elapsed(duration))
+}
+
+fn turn_usage_text(summary: &UsageSummary) -> String {
+    if !summary.is_available() {
+        return "Unavailable".into();
+    }
+    let parts: Vec<_> = [
+        ("input", summary.input),
+        ("output", summary.output),
+        ("cached input", summary.cached_input),
+        ("cache write", summary.cache_write),
+        ("reasoning", summary.reasoning),
+        ("total", summary.total),
+    ]
+    .into_iter()
+    .filter_map(|(label, count)| count.map(|count| format!("{count} {label}")))
+    .collect();
+    if parts.is_empty() {
+        return "Unavailable".into();
+    }
+    let mut text = parts.join(" · ");
+    if summary.partial {
+        text.push_str(" · partial");
+    }
+    text
+}
+
+fn render_turn_message(
+    document: &mut Document,
+    session: &Session,
+    message: TurnMessage<'_>,
+    title: &str,
+    kind: SectionKind,
+    policy: DisplayPolicy,
+) {
+    let view = message.semantic();
+    let unavailable = message.content_id().is_none()
+        || matches!(&view.content, Content::Message(data) if data.body.parts.is_none());
+    if unavailable {
+        document.push_section_kind(
+            &format!("{title} · unavailable"),
+            Some(kind),
+            1,
+            false,
+            None,
+        );
+        document.text("Content unavailable", None);
+        return;
+    }
+    if let Content::Message(data) = &view.content {
+        let stats = message_stats(data);
+        let category = presentation_category(session, &view);
+        let collapsed = policy.collapse(category, stats.0, stats.1);
+        push_message_block_compact(document, data, title, kind, collapsed);
+    } else {
+        document.push_section_kind(title, Some(kind), 1, false, None);
+        render_compact_content(document, session, &view, message.line(), policy);
+    }
+}
+
+/// Compose one concise, turn-oriented Detail document from the shared turn
+/// projection. Child rounds are referenced by stable identity only; their
+/// documents are never eagerly materialized or concatenated here.
+pub(crate) fn turn(session: &Session, turn: &TurnResource<'_>) -> Document {
+    let policy = DisplayPolicy::for_session(session);
+    let mut document = Document::new();
+    let state = turn.state();
+    let state_field = if state == TurnState::Completed {
+        SummaryField::ResponseStatus
+    } else {
+        SummaryField::ResponseStatusExceptional
+    };
+    document.push(
+        BlockKind::Summary(vec![
+            SummaryPart {
+                field: SummaryField::Identity,
+                text: format!("Turn {:02} · {}", turn.number(), turn.id()),
+            },
+            SummaryPart {
+                field: SummaryField::Duration,
+                text: turn_duration_text(turn),
+            },
+            SummaryPart {
+                field: state_field,
+                text: turn_state_name(state).to_owned(),
+            },
+        ]),
+        None,
+    );
+    document.push(
+        BlockKind::Summary(vec![SummaryPart {
+            field: SummaryField::TokenUsage,
+            text: format!("Tokens · {}", turn_usage_text(&turn.usage_summary())),
+        }]),
+        None,
+    );
+    let started = turn
+        .started_at_ms()
+        .map(turn_timestamp)
+        .unwrap_or_else(|| "Unavailable".into());
+    let duration = match turn.duration() {
+        Some((value, source)) => format!(
+            "{} · {}",
+            elapsed(value),
+            turn_duration_source_label(source)
+        ),
+        None => "Unavailable".into(),
+    };
+    document.metrics(
+        format!(
+            "State {} · Started {started} · Duration {duration}",
+            turn_state_name(state)
+        ),
+        None,
+    );
+    let counts = turn.counts();
+    document.metrics(
+        format!(
+            "Rounds {} · Executions {} · Commands {}",
+            counts.rounds, counts.executions, counts.commands
+        ),
+        None,
+    );
+
+    match turn.initial_request() {
+        Some(message) => render_turn_message(
+            &mut document,
+            session,
+            message,
+            "User request",
+            SectionKind::UserInput,
+            policy,
+        ),
+        None => {
+            document.push_section_kind(
+                "User request · unavailable",
+                Some(SectionKind::UserInput),
+                1,
+                false,
+                None,
+            );
+            document.text("Request unavailable", None);
+        }
+    }
+    for message in turn.steering() {
+        render_turn_message(
+            &mut document,
+            session,
+            message,
+            "Steering",
+            SectionKind::Steering,
+            policy,
+        );
+    }
+
+    document.push_section_kind("Child rounds", None, 1, false, None);
+    let mut child_rounds = 0usize;
+    for round in turn.rounds() {
+        child_rounds += 1;
+        document.metrics(
+            format!("Round {:02} · {}", round.number(), round.id()),
+            None,
+        );
+    }
+    if child_rounds == 0 {
+        document.metrics("No child rounds recorded".into(), None);
+    }
+
+    match turn.final_answer() {
+        Some(answer) => {
+            let semantic = answer.semantic();
+            let unavailable = answer.content_id().is_none()
+                || matches!(&semantic.content, Content::Message(data) if data.body.parts.is_none());
+            if unavailable {
+                document.push_section_kind(
+                    "Final answer · unavailable",
+                    Some(SectionKind::FinalAnswer),
+                    1,
+                    false,
+                    None,
+                );
+                document.text("Content unavailable", None);
+            } else {
+                render_final_answer(&mut document, session, &answer, policy);
+            }
+        }
+        None => {
+            document.push_section_kind(
+                "Final answer · unavailable",
+                Some(SectionKind::FinalAnswer),
+                1,
+                false,
+                None,
+            );
+            document.text("No final answer recorded", None);
+        }
+    }
+    document.assign_section_keys();
+    document
 }
 
 impl Document {

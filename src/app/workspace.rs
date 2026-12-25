@@ -1499,6 +1499,45 @@ impl Projection {
         let round = session.access().activity(id)?.owner_round_id()?;
         self.brick_slot(round)
     }
+
+    /// Turn slot for a stable Turn identity, read from the shared projection.
+    pub(crate) fn turn_slot(&self, session: &crate::session::Session, id: &str) -> Option<usize> {
+        session.semantic_projection().turn_by_id.get(id).copied()
+    }
+
+    pub(crate) fn turn_slot_for_round(
+        &self,
+        session: &crate::session::Session,
+        round_id: &str,
+    ) -> Option<usize> {
+        let turn = session.access().round(round_id)?.turn_id()?;
+        self.turn_slot(session, turn)
+    }
+
+    pub(crate) fn round_belongs_to_turn(
+        &self,
+        session: &crate::session::Session,
+        round_id: &str,
+        turn_id: &str,
+    ) -> bool {
+        session
+            .access()
+            .round(round_id)
+            .is_some_and(|round| round.turn_id() == Some(turn_id))
+    }
+
+    pub(crate) fn first_round_for_turn<'a>(
+        &self,
+        session: &'a crate::session::Session,
+        turn_id: &str,
+    ) -> Option<&'a str> {
+        session
+            .access()
+            .turn(turn_id)?
+            .rounds()
+            .next()
+            .map(|round| round.id())
+    }
 }
 
 /// One session. The record is the authoritative owner of everything the session
@@ -1730,6 +1769,9 @@ impl SessionRecord {
         match mode {
             WallMode::Round => self.projection.wall_ids.len(),
             WallMode::Context => self.projection.context.count,
+            WallMode::Turn => self
+                .snapshot()
+                .map_or(0, |snapshot| snapshot.semantic_projection().turns.len()),
         }
     }
 
@@ -1760,6 +1802,19 @@ impl SessionRecord {
                     )
                 }
             }
+            WallMode::Turn => {
+                if let Some(snapshot) = self.snapshot() {
+                    DetailId::Turn(snapshot.semantic_projection().turns[i].id.clone())
+                } else {
+                    DetailId::Demo(
+                        self.demo()
+                            .expect("the demo session is current")
+                            .session
+                            .events[i]
+                            .id,
+                    )
+                }
+            }
         }
     }
 
@@ -1771,9 +1826,15 @@ impl SessionRecord {
             }
             (WallMode::Context, DetailId::Imported(id)) => self.projection.context.slot(id, None),
             (WallMode::Round, DetailId::Imported(id)) => self.projection.brick_slot(id),
+            (WallMode::Turn, DetailId::Turn(id)) => self
+                .snapshot()
+                .and_then(|snapshot| snapshot.semantic_projection().turn_by_id.get(id).copied()),
             (_, DetailId::Demo(_))
             | (WallMode::Round, DetailId::Input { .. })
-            | (_, DetailId::Supplementary) => None,
+            | (WallMode::Turn, DetailId::Input { .. })
+            | (WallMode::Turn, DetailId::Imported(_))
+            | (_, DetailId::Supplementary)
+            | (_, DetailId::Turn(_)) => None,
         }
     }
 

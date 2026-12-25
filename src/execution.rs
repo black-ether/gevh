@@ -2271,6 +2271,152 @@ pub(crate) fn supplementary_playback_detail_with_settings(
     }
 }
 
+pub(crate) fn turn_playback_detail_with_settings(
+    s: &Session,
+    turn: crate::session::TurnResource<'_>,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    settings: &DetailSettings,
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+) -> GroupedDetail {
+    let mut body = Body {
+        lines: vec![],
+        maps: Vec::new(),
+        palette,
+        reveal: player.map(|player| Reveal {
+            player,
+            rate,
+            pending: false,
+            activity: None,
+            session: Some(s),
+        }),
+        focused_section: sections.2.map(str::to_owned),
+        sections: Vec::new(),
+        current_block: usize::MAX,
+    };
+    let mut document = document::turn(s, &turn);
+    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    body.document(&document);
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    GroupedDetail {
+        lines: body.lines,
+        maps: body.maps,
+        sections: body.sections,
+        pending,
+    }
+}
+
+fn turn_duration_metadata(turn: &crate::session::TurnResource<'_>) -> String {
+    use semantic::DurationSource::*;
+    let Some((duration, source)) = turn.duration() else {
+        return "Duration · Unavailable".into();
+    };
+    let label = match source {
+        Recorded => "Recorded",
+        Timestamps => "From timestamps",
+        InferredWrapper => "Inferred wrapper",
+    };
+    format!("Duration · {} · {label}", elapsed(duration))
+}
+
+/// Bounded evidence summary for one Turn. It describes the turn itself and its
+/// direct messages/final answers without materializing child Round documents.
+pub(crate) fn turn_metadata(
+    s: &Session,
+    turn: crate::session::TurnResource<'_>,
+) -> Vec<Line<'static>> {
+    let mut lines = vec!["Metadata".to_owned()];
+    lines.push(format!(
+        "Turn {:02} · {} · {}",
+        turn.number(),
+        turn.id(),
+        turn.state().as_str()
+    ));
+    if let Some(started) = turn.started_at_ms() {
+        lines.push(format!("Started {}", timestamp(&started.to_string())));
+    } else {
+        lines.push("Started Unavailable".into());
+    }
+    if let Some(completed) = turn.completed_at_ms() {
+        lines.push(format!("Completed {}", timestamp(&completed.to_string())));
+    }
+    lines.push(turn_duration_metadata(&turn));
+    let summary = turn.usage_summary();
+    if summary.is_available() {
+        lines.push(format!("Tokens · {}", full_usage_text(&summary.tokens())));
+    } else {
+        lines.push("Tokens · Unavailable".into());
+    }
+    if summary.partial {
+        let detail = if summary.rounds_missing_usage > 0 {
+            format!(
+                "{} of {} rounds recorded",
+                summary.rounds_with_usage, summary.rounds_total
+            )
+        } else {
+            "some fields missing".into()
+        };
+        lines.push(format!("Usage · partial · {detail}"));
+    }
+    let counts = turn.counts();
+    lines.push(format!(
+        "Rounds {} · Executions {} · Commands {}",
+        counts.rounds, counts.executions, counts.commands
+    ));
+    lines.push(format!("Source {}", s.source));
+    for observation in turn.observations() {
+        lines.push(format!(
+            "Observed · line {} · {}",
+            observation.line, observation.event
+        ));
+        if let Some(observed_at) = &observation.observed_at {
+            lines.push(format!("  observed_at = {observed_at}"));
+        }
+        if let Some(duration_ms) = observation.duration_ms {
+            lines.push(format!("  duration_ms = {duration_ms}"));
+        }
+        for (key, value) in &observation.native {
+            if !value.is_null() {
+                lines.push(format!("  {key} = {value}"));
+            }
+        }
+    }
+    for (index, message) in turn.requests().enumerate() {
+        lines.push(format!(
+            "Request {} · line {} · {}",
+            index + 1,
+            message.line(),
+            message.role()
+        ));
+        let mut fields = Vec::new();
+        occurrence_metadata(&mut fields, message.occurrence());
+        for field in fields {
+            lines.push(format!("  {field}"));
+        }
+        if let Some(round) = message.round_id() {
+            lines.push(format!("  Round {round} · {:?}", message.round_evidence()));
+        }
+    }
+    for (index, answer) in turn.final_answers().enumerate() {
+        lines.push(format!(
+            "Final answer {} · line {} · Round {}",
+            index + 1,
+            answer.line(),
+            answer.round().number()
+        ));
+        let mut fields = Vec::new();
+        occurrence_metadata(&mut fields, answer.occurrence());
+        for field in fields {
+            lines.push(format!("  {field}"));
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| Line::raw(clean(&line)))
+        .collect()
+}
+
 pub(crate) fn supplementary_metadata(s: &Session) -> Vec<Line<'static>> {
     let mut lines = session_metadata(s);
     lines.push(Line::default());

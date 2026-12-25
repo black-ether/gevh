@@ -565,6 +565,9 @@ impl<'a> TurnResource<'a> {
     pub fn duration(&self) -> Option<(Duration, DurationSource)> {
         self.projected().duration
     }
+    pub fn markdown(&self) -> String {
+        self.session.markdown().turn(self.id).unwrap_or_default()
+    }
     pub fn timing(&self) -> Timing<'a> {
         let projected = self.projected();
         let first = self

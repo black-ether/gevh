@@ -894,7 +894,9 @@ impl App {
                     SearchResource::Activity(id.clone())
                 }
             }
-            DetailId::Demo(_) | DetailId::Input { .. } => return DocHighlights::default(),
+            DetailId::Demo(_) | DetailId::Input { .. } | DetailId::Turn(_) => {
+                return DocHighlights::default()
+            }
         };
         self.search_highlights_for(&resource)
     }

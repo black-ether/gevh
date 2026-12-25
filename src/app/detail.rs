@@ -24,6 +24,8 @@ pub(crate) enum DetailId {
     },
     /// Explicit supplementary collection for evidence without round ownership.
     Supplementary,
+    /// Stable semantic Turn identity within its session.
+    Turn(String),
 }
 
 /// An activity or input reference together with the session it names.
@@ -516,6 +518,12 @@ impl App {
                 record.projection().brick_slot(round)
             }
             DetailId::Supplementary => record.snapshot().map(|_| 0),
+            DetailId::Turn(id) => record
+                .snapshot()?
+                .semantic_projection()
+                .turn_by_id
+                .get(id)
+                .copied(),
         }
     }
 
@@ -729,7 +737,7 @@ impl App {
     /// Whether the continuous Round Detail presentation applies to this pane.
     /// It stays off in Context mode, for pinned panes, and without a snapshot.
     pub(crate) fn detail_flow_active(&self, pane: crate::bsp::PaneId) -> bool {
-        if !self.detail_settings.flow || self.detail_mode().is_context() {
+        if !self.detail_settings.flow || self.detail_mode() != WallMode::Round {
             return false;
         }
         if self
@@ -775,6 +783,30 @@ impl App {
         }
     }
 
+    fn live_turn_id(&self, session: SessionId) -> Option<String> {
+        let record = self.ws.get(session)?;
+        let snapshot = record.snapshot()?;
+        let id = match record.projection().live_id.as_ref()? {
+            DetailId::Imported(id) => id.as_str(),
+            _ => return None,
+        };
+        let activity = snapshot.access().activity(id)?;
+        let turn = activity
+            .owner_turn_id()
+            .or_else(|| activity.turn())
+            .or_else(|| {
+                snapshot
+                    .access()
+                    .round(id)
+                    .and_then(|round| round.turn_id())
+            })?;
+        snapshot
+            .semantic_projection()
+            .turn_by_id
+            .contains_key(turn)
+            .then(|| turn.to_owned())
+    }
+
     pub(crate) fn flow_session_anchor(&self, session: SessionId) -> String {
         crate::session::flow::session_anchor(&session.to_string())
     }
@@ -808,6 +840,11 @@ impl App {
         if detail.is_some_and(|v| v.live) {
             let session = self.detail_source_session()?;
             let record = self.ws.get(session)?;
+            if self.detail_mode() == WallMode::Turn {
+                return self
+                    .live_turn_id(session)
+                    .map(|turn| DetailTarget::new(session, DetailId::Turn(turn)));
+            }
             if self.detail_flow_active(pane) {
                 let target = if let Some(round) = self.live_round_id(session) {
                     DetailTarget::new(session, DetailId::Imported(round))
@@ -909,7 +946,7 @@ impl App {
         height: u16,
         palette: &crate::appearance::Palette,
     ) -> bool {
-        if !self.detail_settings.flow || self.detail_mode().is_context() {
+        if !self.detail_settings.flow || self.detail_mode() != WallMode::Round {
             return false;
         }
         let Some(tab) = self.detail_tab_id(pane) else {
@@ -1260,7 +1297,7 @@ impl App {
                 event = self.detail_id(pane);
             }
         }
-        let flow_setting = self.detail_settings.flow && !self.detail_mode().is_context();
+        let flow_setting = self.detail_settings.flow && self.detail_mode() == WallMode::Round;
         let tab = self.ensure_detail_tab(pane);
         let view = self.win.details.entry(tab).or_default();
         if flow_setting && view.pinned.is_none() {
@@ -1373,6 +1410,27 @@ impl App {
             .unwrap_or_default();
         if matches!(target.id, DetailId::Supplementary) {
             let mut document = crate::session::document::supplementary(snapshot);
+            document.apply_detail_settings_with_reveals(
+                &self.detail_settings,
+                &BTreeMap::new(),
+                &reveals,
+            );
+            sections.extend(
+                document
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        crate::session::document::BlockKind::Section(_) => {
+                            Some((block.section_key.clone(), block.collapsed))
+                        }
+                        _ => None,
+                    }),
+            );
+        } else if let DetailId::Turn(id) = &target.id {
+            let Some(turn) = snapshot.access().turn(id) else {
+                return Vec::new();
+            };
+            let mut document = crate::session::document::turn(snapshot, &turn);
             document.apply_detail_settings_with_reveals(
                 &self.detail_settings,
                 &BTreeMap::new(),
@@ -1521,7 +1579,7 @@ impl App {
         let Some(snapshot) = record.snapshot() else {
             return;
         };
-        if matches!(target.id, DetailId::Supplementary) {
+        if matches!(target.id, DetailId::Supplementary | DetailId::Turn(_)) {
             return;
         }
         let Some(path) = (if let DetailId::Input { round, source } = &target.id {
@@ -1605,6 +1663,10 @@ impl App {
             Supplementary {
                 session: SessionId,
             },
+            Turn {
+                session: SessionId,
+                id: String,
+            },
         }
 
         let base_expansion = self
@@ -1658,6 +1720,10 @@ impl App {
             DetailId::Supplementary => Resource::Supplementary {
                 session: target.session,
             },
+            DetailId::Turn(id) => Resource::Turn {
+                session: target.session,
+                id: id.clone(),
+            },
         };
         let section_expansion = {
             let prefix = if self.detail_flow_active(pane) {
@@ -1694,7 +1760,8 @@ impl App {
                 Resource::Activity { session, .. }
                 | Resource::ContextRound { session, .. }
                 | Resource::ContextOccurrence { session, .. }
-                | Resource::Supplementary { session } => *session,
+                | Resource::Supplementary { session }
+                | Resource::Turn { session, .. } => *session,
             })
             .ok_or_else(|| "session unavailable".to_owned())?;
         let in_context = self.detail_mode().is_context();
@@ -1771,6 +1838,24 @@ impl App {
                     )
                 }
             }
+            Resource::Turn { id, .. } => {
+                let turn = snapshot
+                    .access()
+                    .turn(id)
+                    .ok_or_else(|| "selected turn unavailable".to_owned())?;
+                if include_metadata {
+                    access
+                        .markdown_turn(id)
+                        .ok_or_else(|| "selected turn unavailable".to_owned())?
+                } else {
+                    crate::session::turn_content_with_settings(
+                        snapshot,
+                        turn,
+                        &self.detail_settings,
+                        &section_expansion,
+                    )
+                }
+            }
             Resource::ContextOccurrence {
                 round,
                 direction,
@@ -1794,7 +1879,10 @@ impl App {
                 return Ok(body);
             }
         }
-        if matches!(resource, Resource::Supplementary { .. }) {
+        if matches!(
+            resource,
+            Resource::Supplementary { .. } | Resource::Turn { .. }
+        ) {
             return Ok(body);
         }
         let summary = match &resource {
@@ -1826,6 +1914,7 @@ impl App {
                     !in_context,
                 )
             }
+            Resource::Turn { .. } => Vec::new(),
             Resource::ContextOccurrence {
                 round,
                 direction,
@@ -1879,6 +1968,7 @@ impl App {
                 }
             }
             DetailId::Supplementary => true,
+            DetailId::Turn(id) => snapshot.access().turn(id).is_some(),
         }
     }
 

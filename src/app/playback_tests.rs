@@ -256,10 +256,11 @@ fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
         );
         assert!(app.detail_view(pane).unwrap().live);
     }
-    app.toggle_wall();
+    let view = app.view().id();
+    app.switch_wall_mode_in(view, WallMode::Round);
     frame(&mut app, 100);
     assert_eq!(app.view().mode, WallMode::Round);
-    app.toggle_wall();
+    app.switch_wall_mode_in(view, WallMode::Context);
     frame(&mut app, 80);
     assert_eq!(app.view().left, left);
     assert!(app.view().scroll <= app.hits.wall_max_scroll);

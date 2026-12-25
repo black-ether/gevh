@@ -37,6 +37,7 @@ pub(crate) use markdown::{
     round_content_with_expansion, round_content_with_settings, round_document_activity,
     session_content_with_settings, supplementary_content_with_expansion,
     supplementary_content_with_settings, supplementary_document, transcript_with_settings,
+    turn_content_with_settings,
 };
 pub use model::*;
 pub use operations::{

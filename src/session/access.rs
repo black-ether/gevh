@@ -697,6 +697,12 @@ impl<'a> SessionAccess<'a> {
     pub fn markdown_context_round_content(&self, id: &str) -> Option<String> {
         self.markdown().context_round_content(id)
     }
+    pub fn markdown_turn(&self, id: &str) -> Option<String> {
+        self.markdown().turn(id)
+    }
+    pub fn markdown_turn_content(&self, id: &str) -> Option<String> {
+        self.markdown().turn_content(id)
+    }
     pub fn markdown_context(&self) -> String {
         self.markdown().context()
     }

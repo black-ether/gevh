@@ -288,13 +288,13 @@ fn switching_display_mode_restores_each_views_saved_position() {
     assert!(!context_position.2);
 
     // Execution comes back at the position it was left in.
-    click(&mut app, mode);
+    app.switch_wall_mode_in(left_view, WallMode::Round);
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(left_view).mode, WallMode::Round);
     assert_eq!(position(&app, left_view), execution_position);
 
     // Context comes back at its own position.
-    click(&mut app, mode);
+    app.switch_wall_mode_in(left_view, WallMode::Context);
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(left_view).mode, WallMode::Context);
     assert_eq!(position(&app, left_view), context_position);

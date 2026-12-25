@@ -1664,6 +1664,56 @@ impl App {
                     preferred,
                 )
             }
+            (WallMode::Round, WallMode::Turn) => {
+                let id = projection.wall_ids.get(slot)?;
+                projection.turn_slot_for_round(snapshot, id)
+            }
+            (WallMode::Context, WallMode::Turn) => {
+                let id = projection.context.execution_id(snapshot, slot)?;
+                let round = projection.round_slot_for_activity(snapshot, id)?;
+                projection.turn_slot_for_round(snapshot, projection.wall_ids.get(round)?)
+            }
+            (WallMode::Turn, WallMode::Round) => {
+                let DetailId::Turn(turn_id) = record.slot_id(WallMode::Turn, slot) else {
+                    return None;
+                };
+                if let Some(DetailTarget {
+                    id: DetailId::Imported(round_id),
+                    ..
+                }) = saved_target
+                {
+                    if projection.round_belongs_to_turn(snapshot, round_id, &turn_id) {
+                        if let Some(saved) = projection.brick_slot(round_id) {
+                            return Some(saved);
+                        }
+                    }
+                }
+                let round = projection.first_round_for_turn(snapshot, &turn_id)?;
+                projection.brick_slot(round)
+            }
+            (WallMode::Turn, WallMode::Context) => {
+                let DetailId::Turn(turn_id) = record.slot_id(WallMode::Turn, slot) else {
+                    return None;
+                };
+                if let Some(saved) = saved_target {
+                    let (round, source) = match &saved.id {
+                        DetailId::Input { round, source } => (round.as_str(), Some(*source)),
+                        DetailId::Imported(id) if projection.context.slot(id, None).is_some() => {
+                            (id.as_str(), None)
+                        }
+                        _ => ("", None),
+                    };
+                    if !round.is_empty()
+                        && projection.round_belongs_to_turn(snapshot, round, &turn_id)
+                    {
+                        if let Some(saved) = projection.context.slot(round, source) {
+                            return Some(saved);
+                        }
+                    }
+                }
+                let round = projection.first_round_for_turn(snapshot, &turn_id)?;
+                projection.context.slot(round, None)
+            }
             _ => None,
         }
     }
@@ -1802,16 +1852,18 @@ impl App {
                 }
             }
         }
-        let (exec_slots, context_slots) = {
+        let (exec_slots, context_slots, turn_slots) = {
             let record = self.ws.get(session).expect("the record exists");
             (
                 record.slots_in_mode(WallMode::Round),
                 record.slots_in_mode(WallMode::Context),
+                record.slots_in_mode(WallMode::Turn),
             )
         };
         let slots_for = |mode: WallMode| match mode {
             WallMode::Round => exec_slots,
             WallMode::Context => context_slots,
+            WallMode::Turn => turn_slots,
         };
         for view_before in before {
             let view_id = view_before.view_id;
@@ -2774,6 +2826,8 @@ mod terminal_recording_tests;
 mod terminal_paste_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod turn_wall_tests;
 #[cfg(test)]
 mod view_tests;
 #[cfg(test)]

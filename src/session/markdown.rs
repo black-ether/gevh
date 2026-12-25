@@ -187,6 +187,130 @@ impl<'a> MarkdownSerializer<'a> {
         Some(out)
     }
 
+    /// Complete Markdown document for one Turn, including its direct evidence
+    /// and child round references. Child Round documents are never concatenated.
+    pub fn turn(&self, id: &str) -> Option<String> {
+        let turn = self.access.turn(id)?;
+        let mut out = String::new();
+        heading(
+            &mut out,
+            1,
+            &format!(
+                "Turn {:02} · {}",
+                turn.number(),
+                turn_state_label(turn.state())
+            ),
+        );
+        push_line(&mut out, &format!("- Turn ID: {}", inline_code(turn.id())));
+        push_line(
+            &mut out,
+            &format!("- State: {}", turn_state_label(turn.state())),
+        );
+        push_line(
+            &mut out,
+            &format!(
+                "- Started: {}",
+                turn.started_at_ms()
+                    .map(|ms| timestamp(&ms.to_string()))
+                    .unwrap_or_else(|| "Unavailable".into())
+            ),
+        );
+        if let Some(completed) = turn.completed_at_ms() {
+            push_line(
+                &mut out,
+                &format!("- Completed: {}", timestamp(&completed.to_string())),
+            );
+        }
+        push_line(
+            &mut out,
+            &format!(
+                "- Duration: {}",
+                match turn.duration() {
+                    Some((duration, source)) => format!(
+                        "{} · {}",
+                        elapsed(duration),
+                        match source {
+                            semantic::DurationSource::Recorded => "Recorded",
+                            semantic::DurationSource::Timestamps => "From timestamps",
+                            semantic::DurationSource::InferredWrapper => "Inferred wrapper",
+                        }
+                    ),
+                    None => "Unavailable".into(),
+                }
+            ),
+        );
+        let summary = turn.usage_summary();
+        push_line(
+            &mut out,
+            &format!("- Tokens: {}", usage_summary_text(&summary)),
+        );
+        if summary.partial {
+            let detail = if summary.rounds_missing_usage > 0 {
+                format!(
+                    "{} of {} rounds recorded",
+                    summary.rounds_with_usage, summary.rounds_total
+                )
+            } else {
+                "some fields missing".into()
+            };
+            push_line(&mut out, &format!("- Usage: partial · {detail}"));
+        }
+        let counts = turn.counts();
+        push_line(
+            &mut out,
+            &format!(
+                "- Rounds: {} · Executions: {} · Commands: {}",
+                counts.rounds, counts.executions, counts.commands
+            ),
+        );
+        push_line(
+            &mut out,
+            &format!("- Source: {}", inline_code(&self.access.session().source)),
+        );
+        out.push('\n');
+        let document = document::turn(self.access.session(), &turn);
+        write_document(&mut out, &document, 2, true);
+        heading(&mut out, 2, "Evidence");
+        for message in turn.requests() {
+            write_occurrence_fields(&mut out, message.occurrence());
+            if let Some(round) = message.round_id() {
+                push_line(
+                    &mut out,
+                    &format!(
+                        "  - Round: {} · {:?}",
+                        inline_code(round),
+                        message.round_evidence()
+                    ),
+                );
+            }
+            out.push('\n');
+        }
+        for answer in turn.final_answers() {
+            write_occurrence_fields(&mut out, answer.occurrence());
+            out.push('\n');
+        }
+        for observation in turn.observations() {
+            push_line(
+                &mut out,
+                &format!(
+                    "- Observed: line {} · {}",
+                    observation.line, observation.event
+                ),
+            );
+        }
+        Some(out)
+    }
+
+    /// Concise Turn Detail body using default presentation settings.
+    pub fn turn_content(&self, id: &str) -> Option<String> {
+        let turn = self.access.turn(id)?;
+        let mut document = document::turn(self.access.session(), &turn);
+        document.apply_detail_settings(&DetailSettings::default(), &BTreeMap::new());
+        let mut out = String::new();
+        write_document(&mut out, &document, 2, true);
+        Some(out)
+    }
+
     /// Readable full-session transcript composed sequentially from the shared
     /// semantic resources and Detail document builders with default settings.
     pub fn transcript(&self) -> String {
@@ -1446,6 +1570,21 @@ pub(crate) fn round_content_with_settings(
     expansion: &BTreeMap<String, bool>,
 ) -> String {
     let mut document = document::round(session, &round);
+    document.apply_detail_settings(settings, expansion);
+    let mut out = String::new();
+    write_document(&mut out, &document, 2, false);
+    out
+}
+
+/// Markdown for the concise Turn Detail document using the caller's
+/// disclosure state. Child Round documents stay out of the Turn document.
+pub(crate) fn turn_content_with_settings(
+    session: &Session,
+    turn: TurnResource<'_>,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
+    let mut document = document::turn(session, &turn);
     document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);

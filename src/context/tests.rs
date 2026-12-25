@@ -42,8 +42,15 @@ fn click(app: &mut App, rect: Rect) {
 }
 
 fn toggle(app: &mut App) {
-    let rect = app.hits.mode_buttons[0].1;
-    click(app, rect);
+    // Context tests exercise the two established wall modes directly; the
+    // mode control itself cycles all listed modes (including Turn).
+    let id = app.view().id();
+    let target = if app.view().mode == WallMode::Round {
+        WallMode::Context
+    } else {
+        WallMode::Round
+    };
+    app.switch_wall_mode_in(id, target);
 }
 
 #[test]
@@ -276,13 +283,13 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
     // The Round brick maps to its Context dot, and an input maps to its owning
     // Round brick while the preferred occurrence survives repeated switches.
     app.view_mut().sel = Some(round_two);
-    app.toggle_wall();
+    toggle(&mut app);
     assert_eq!(app.view().sel, Some(app.context().rows[1].dot));
     let input = app.context().rows[1].start + 4;
     app.view_mut().sel = Some(input);
-    app.toggle_wall();
+    toggle(&mut app);
     assert_eq!(app.view().sel, Some(round_two));
-    app.toggle_wall();
+    toggle(&mut app);
     assert_eq!(app.view().sel, Some(input));
     // Find an input owned by a round; its Round brick retains the preferred
     // occurrence across repeated mode switches.
@@ -313,13 +320,13 @@ fn selection_maps_observations_and_retains_the_preferred_result() {
         .and_then(|id| projection.round_slot_for_activity(snapshot, id))
         .unwrap();
     app.view_mut().sel = Some(owned);
-    app.toggle_wall();
+    toggle(&mut app);
     assert_eq!(app.view().sel, Some(owner));
-    app.toggle_wall();
+    toggle(&mut app);
     assert_eq!(app.view().sel, Some(owned));
-    app.toggle_wall();
+    toggle(&mut app);
     assert_eq!(app.view().sel, Some(owner));
-    app.toggle_wall();
+    toggle(&mut app);
     assert_eq!(app.view().sel, Some(owned));
 }
 
@@ -332,7 +339,7 @@ fn selection_reveals_same_round_in_both_viewports() {
         let execution = app.wall_ids().iter().position(|id| *id == last.id).unwrap();
         app.view_mut().sel = Some(execution);
         for expected in [dot, execution] {
-            app.toggle_wall();
+            toggle(&mut app);
             render(&mut app, 40, 14);
             assert_eq!(app.view().sel, Some(expected));
             assert!(

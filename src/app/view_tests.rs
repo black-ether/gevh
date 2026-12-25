@@ -130,7 +130,7 @@ fn two_panes_render_different_modes_in_one_frame() {
         .all(|(slot, _)| *slot < app.context().count));
 
     // Leaving Context on the right leaves the left pane where it was.
-    click(&mut app, button);
+    app.switch_wall_mode_in(right_view, WallMode::Round);
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(right_view).mode, WallMode::Round);
     assert_eq!(app.win.views.get(right_view).slots, app.wall_ids().len());

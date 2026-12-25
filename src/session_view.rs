@@ -43,6 +43,7 @@ pub(crate) enum WallMode {
     #[default]
     Round,
     Context,
+    Turn,
 }
 
 impl WallMode {
@@ -52,12 +53,13 @@ impl WallMode {
     pub(crate) const Execution: Self = Self::Round;
 
     /// Every mode in switching order. New modes are appended here.
-    pub(crate) const ALL: [Self; 2] = [Self::Round, Self::Context];
+    pub(crate) const ALL: [Self; 3] = [Self::Round, Self::Context, Self::Turn];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Round => "Round",
             Self::Context => "Context",
+            Self::Turn => "Turn",
         }
     }
 
@@ -65,6 +67,7 @@ impl WallMode {
         match self {
             Self::Round => "Rnd",
             Self::Context => "Ctx",
+            Self::Turn => "Trn",
         }
     }
 
@@ -72,6 +75,7 @@ impl WallMode {
         match self {
             Self::Round => "R",
             Self::Context => "C",
+            Self::Turn => "T",
         }
     }
 
@@ -86,6 +90,10 @@ impl WallMode {
 
     pub(crate) fn is_context(self) -> bool {
         self == Self::Context
+    }
+
+    pub(crate) fn is_turn(self) -> bool {
+        self == Self::Turn
     }
 }
 
