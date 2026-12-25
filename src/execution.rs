@@ -2417,6 +2417,102 @@ pub(crate) fn turn_metadata(
         .collect()
 }
 
+pub(crate) fn execution_playback_detail_with_settings(
+    s: &Session,
+    execution: crate::session::ExecutionResource<'_>,
+    palette: &Palette,
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+    settings: &DetailSettings,
+    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+) -> GroupedDetail {
+    let mut body = Body {
+        lines: vec![],
+        maps: Vec::new(),
+        palette,
+        reveal: player.map(|player| Reveal {
+            player,
+            rate,
+            pending: false,
+            activity: None,
+            session: Some(s),
+        }),
+        focused_section: sections.2.map(str::to_owned),
+        sections: Vec::new(),
+        current_block: usize::MAX,
+    };
+    let mut document = document::execution(s, &execution);
+    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    body.document(&document);
+    let pending = body.reveal.is_some_and(|r| r.pending);
+    GroupedDetail {
+        lines: body.lines,
+        maps: body.maps,
+        sections: body.sections,
+        pending,
+    }
+}
+
+/// Bounded evidence summary for one semantic Execution and its associated
+/// commands. Nested command raw records and unresolved result payloads remain
+/// available here without duplicating them in the ordinary Detail body.
+pub(crate) fn execution_metadata(
+    s: &Session,
+    execution: crate::session::ExecutionResource<'_>,
+) -> Vec<Line<'static>> {
+    let mut lines = vec!["Metadata".to_owned()];
+    lines.push(format!("Execution ID {}", execution.id()));
+    lines.push(format!(
+        "Kind {:?} · Status {:?}",
+        execution.kind(),
+        execution.status()
+    ));
+    if let Some(invocation) = execution.invocation_id() {
+        lines.push(format!("Invocation ID {invocation}"));
+    } else {
+        lines.push("Invocation ID Unavailable".into());
+    }
+    if let Some(round) = execution.round() {
+        if let Some(turn) = round.parent_turn() {
+            lines.push(format!("Turn {:02} · {}", turn.number(), turn.id()));
+        } else if let Some(turn) = round.turn_id() {
+            lines.push(format!("Turn {turn}"));
+        } else {
+            lines.push("Turn · unavailable".into());
+        }
+        lines.push(format!("Round {:02} · {}", round.number(), round.id()));
+    } else {
+        if let Some(turn) = execution.turn() {
+            lines.push(format!("Turn {turn}"));
+        } else {
+            lines.push("Turn · unavailable".into());
+        }
+        lines.push("Round · unavailable".into());
+    }
+    lines.push(format!(
+        "Association evidence {:?} · Invocation evidence {:?} · Result evidence {}",
+        execution.association_evidence(),
+        execution.invocation_evidence(),
+        execution
+            .result_evidence()
+            .map(|evidence| format!("{evidence:?}"))
+            .unwrap_or_else(|| "Unavailable".into())
+    ));
+    let base = metadata(s, execution.activity().activity());
+    for line in base.into_iter().skip(1) {
+        lines.push(line.to_string());
+    }
+    for command in execution.commands() {
+        lines.push(String::new());
+        lines.push(format!("Command · {}", command.id()));
+        let command_metadata = metadata(s, command.activity());
+        for line in command_metadata.into_iter().skip(1) {
+            lines.push(line.to_string());
+        }
+    }
+    lines.into_iter().map(Line::raw).collect()
+}
+
 pub(crate) fn supplementary_metadata(s: &Session) -> Vec<Line<'static>> {
     let mut lines = session_metadata(s);
     lines.push(Line::default());

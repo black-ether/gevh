@@ -950,7 +950,10 @@ impl<'a> ExecutionResource<'a> {
         self.command_rows().len()
     }
     pub fn markdown(&self) -> String {
-        self.activity().markdown()
+        self.session
+            .markdown()
+            .execution_detail(self.id())
+            .unwrap_or_default()
     }
 }
 

@@ -691,6 +691,9 @@ impl<'a> SessionAccess<'a> {
     pub fn markdown_execution(&self) -> String {
         self.markdown().execution()
     }
+    pub fn markdown_execution_detail(&self, id: &str) -> Option<String> {
+        self.markdown().execution_detail(id)
+    }
     pub fn markdown_context_round(&self, id: &str) -> Option<String> {
         self.markdown().context_round(id)
     }

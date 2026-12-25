@@ -1714,6 +1714,70 @@ impl App {
                 let round = projection.first_round_for_turn(snapshot, &turn_id)?;
                 projection.context.slot(round, None)
             }
+            (WallMode::Round, WallMode::Execution) => {
+                let round_id = projection.wall_ids.get(slot)?;
+                if let Some(DetailTarget {
+                    id: DetailId::Execution(execution_id),
+                    ..
+                }) = saved_target
+                {
+                    if projection.execution_belongs_to_round(snapshot, execution_id, round_id) {
+                        if let Some(saved) = projection.execution_slot(snapshot, execution_id) {
+                            return Some(saved);
+                        }
+                    }
+                }
+                projection.execution_slot_for_round(snapshot, round_id)
+            }
+            (WallMode::Context, WallMode::Execution) => {
+                let activity_id = projection.context.execution_id(snapshot, slot)?;
+                if let Some(saved) = projection.execution_slot(snapshot, activity_id) {
+                    return Some(saved);
+                }
+                let round = projection.round_slot_for_activity(snapshot, activity_id)?;
+                projection.execution_slot_for_round(snapshot, projection.wall_ids.get(round)?)
+            }
+            (WallMode::Turn, WallMode::Execution) => {
+                let DetailId::Turn(turn_id) = record.slot_id(WallMode::Turn, slot) else {
+                    return None;
+                };
+                if let Some(DetailTarget {
+                    id: DetailId::Execution(execution_id),
+                    ..
+                }) = saved_target
+                {
+                    if let Some(saved) = projection.execution_slot(snapshot, execution_id) {
+                        if projection.execution_belongs_to_turn(snapshot, saved, &turn_id) {
+                            return Some(saved);
+                        }
+                    }
+                }
+                projection.first_execution_for_turn(snapshot, &turn_id)
+            }
+            (WallMode::Execution, WallMode::Round) => {
+                let DetailId::Execution(execution_id) = record.slot_id(WallMode::Execution, slot)
+                else {
+                    return None;
+                };
+                let round = projection.execution_round_id(snapshot, &execution_id)?;
+                projection.brick_slot(round)
+            }
+            (WallMode::Execution, WallMode::Context) => {
+                let DetailId::Execution(execution_id) = record.slot_id(WallMode::Execution, slot)
+                else {
+                    return None;
+                };
+                let round = projection.execution_round_id(snapshot, &execution_id)?;
+                projection.context.slot(round, None)
+            }
+            (WallMode::Execution, WallMode::Turn) => {
+                let DetailId::Execution(execution_id) = record.slot_id(WallMode::Execution, slot)
+                else {
+                    return None;
+                };
+                let turn = projection.execution_turn_id(snapshot, &execution_id)?;
+                projection.turn_slot(snapshot, turn)
+            }
             _ => None,
         }
     }
@@ -1852,18 +1916,20 @@ impl App {
                 }
             }
         }
-        let (exec_slots, context_slots, turn_slots) = {
+        let (exec_slots, context_slots, turn_slots, execution_slots) = {
             let record = self.ws.get(session).expect("the record exists");
             (
                 record.slots_in_mode(WallMode::Round),
                 record.slots_in_mode(WallMode::Context),
                 record.slots_in_mode(WallMode::Turn),
+                record.slots_in_mode(WallMode::Execution),
             )
         };
         let slots_for = |mode: WallMode| match mode {
             WallMode::Round => exec_slots,
             WallMode::Context => context_slots,
             WallMode::Turn => turn_slots,
+            WallMode::Execution => execution_slots,
         };
         for view_before in before {
             let view_id = view_before.view_id;
@@ -2758,6 +2824,8 @@ mod detached_tests;
 mod detail_settings_tests;
 #[cfg(test)]
 mod detail_tests;
+#[cfg(test)]
+mod execution_wall_tests;
 #[cfg(test)]
 mod flow_detail_tests;
 #[cfg(test)]

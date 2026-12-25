@@ -44,22 +44,19 @@ pub(crate) enum WallMode {
     Round,
     Context,
     Turn,
+    Execution,
 }
 
 impl WallMode {
-    /// Compatibility alias for saved layouts/configuration that still name the
-    /// retired Execution mode. New code and saved modes use Round.
-    #[allow(non_upper_case_globals, dead_code)]
-    pub(crate) const Execution: Self = Self::Round;
-
     /// Every mode in switching order. New modes are appended here.
-    pub(crate) const ALL: [Self; 3] = [Self::Round, Self::Context, Self::Turn];
+    pub(crate) const ALL: [Self; 4] = [Self::Round, Self::Context, Self::Turn, Self::Execution];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Round => "Round",
             Self::Context => "Context",
             Self::Turn => "Turn",
+            Self::Execution => "Execution",
         }
     }
 
@@ -68,6 +65,7 @@ impl WallMode {
             Self::Round => "Rnd",
             Self::Context => "Ctx",
             Self::Turn => "Trn",
+            Self::Execution => "Exec",
         }
     }
 
@@ -76,6 +74,7 @@ impl WallMode {
             Self::Round => "R",
             Self::Context => "C",
             Self::Turn => "T",
+            Self::Execution => "E",
         }
     }
 
@@ -94,6 +93,10 @@ impl WallMode {
 
     pub(crate) fn is_turn(self) -> bool {
         self == Self::Turn
+    }
+
+    pub(crate) fn is_execution(self) -> bool {
+        self == Self::Execution
     }
 }
 
@@ -122,8 +125,9 @@ pub(crate) struct WallState {
     pub(crate) reveal_mapped: bool,
     /// Geometry cache for this view's mode, size and projection length.
     pub(crate) flow: Flow,
-    /// Slots in this mode: activities on the Execution wall, round inputs on
-    /// the Context wall. Derived from the record's shared projection when a snapshot
+    /// Slots in this mode: activity bricks on the Round wall, inputs on the
+    /// Context wall, turns on the Turn wall and semantic executions on the
+    /// Execution wall. Derived from the record's shared projection when a snapshot
     /// is installed. The live demo wall uses the demo record's arrival count
     /// instead, because its length is a clock reading rather than a projection.
     pub(crate) slots: usize,

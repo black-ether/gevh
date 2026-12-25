@@ -4729,6 +4729,86 @@ fn turn_and_round_expose_standalone_activities_children_counts_and_final_answers
 }
 
 #[test]
+fn execution_wall_excludes_ambiguous_and_unassociated_tool_evidence() {
+    let mut session = Session::default();
+    let observation = |line| Observation {
+        line,
+        ordinal: None,
+        event: "message".into(),
+        observed_at: None,
+        duration_ms: None,
+        native: Default::default(),
+    };
+    session.activity(
+        Kind::Model,
+        Some("turn-a".into()),
+        "round-a".into(),
+        observation(1),
+    );
+    let model_b = session
+        .activity(
+            Kind::Model,
+            Some("turn-b".into()),
+            "round-b".into(),
+            observation(2),
+        )
+        .id
+        .clone();
+    let tool = |id: &str, turn: Option<&str>, parent: Option<&str>, line: usize| Activity {
+        id: id.into(),
+        turn: turn.map(str::to_owned),
+        kind: Kind::Tool,
+        records: vec![observation(line)],
+        message_completion: None,
+        links: parent
+            .map(|parent| {
+                vec![Link::Parent {
+                    parent: parent.into(),
+                    evidence: Evidence::Recorded,
+                }]
+            })
+            .unwrap_or_default(),
+        details: vec![],
+        gaps: vec![],
+        round: None,
+    };
+    session.activities.push(std::sync::Arc::new(tool(
+        "bad-tool",
+        Some("turn-a"),
+        Some(&model_b),
+        3,
+    )));
+    session.activities.push(std::sync::Arc::new(tool(
+        "good-tool",
+        Some("turn-b"),
+        Some(&model_b),
+        4,
+    )));
+    session
+        .activities
+        .push(std::sync::Arc::new(tool("orphan-tool", None, None, 5)));
+    let access = session.access();
+    assert_eq!(access.executions().count(), 3);
+    assert!(access.ambiguous_activities().any(|a| a.id() == "bad-tool"));
+    assert!(access
+        .unassociated_activities()
+        .any(|a| a.id() == "orphan-tool"));
+    let projection = session.semantic_projection();
+    assert_eq!(projection.execution_wall_count(), 1);
+    let only = projection.execution_wall_activity(0).unwrap();
+    assert_eq!(session.activities[only].id, "good-tool");
+    assert_eq!(projection.execution_wall_slot_for_id("bad-tool"), None);
+    assert_eq!(projection.execution_wall_slot_for_id("orphan-tool"), None);
+    assert_eq!(projection.execution_wall_slot_for_id("good-tool"), Some(0));
+    let supplementary = crate::session::document::supplementary_activities(&session);
+    for id in ["bad-tool", "orphan-tool"] {
+        assert!(supplementary
+            .iter()
+            .any(|(_, activity)| activity.id() == id));
+    }
+}
+
+#[test]
 fn contradictory_cross_turn_links_are_ambiguous_and_never_definitive() {
     let mut session = Session::default();
     let observation = |line| Observation {

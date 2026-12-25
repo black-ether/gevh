@@ -26,6 +26,8 @@ pub(crate) enum DetailId {
     Supplementary,
     /// Stable semantic Turn identity within its session.
     Turn(String),
+    /// Stable semantic Execution identity within its session.
+    Execution(String),
 }
 
 /// An activity or input reference together with the session it names.
@@ -524,6 +526,10 @@ impl App {
                 .turn_by_id
                 .get(id)
                 .copied(),
+            DetailId::Execution(id) => record
+                .snapshot()?
+                .semantic_projection()
+                .execution_wall_slot_for_id(id),
         }
     }
 
@@ -807,6 +813,17 @@ impl App {
             .then(|| turn.to_owned())
     }
 
+    fn live_execution_id(&self, session: SessionId) -> Option<String> {
+        let record = self.ws.get(session)?;
+        let snapshot = record.snapshot()?;
+        let projection = snapshot.semantic_projection();
+        let count = projection.execution_wall_count();
+        let activity = count
+            .checked_sub(1)
+            .and_then(|slot| projection.execution_wall_activity(slot))?;
+        Some(snapshot.activities[activity].id.clone())
+    }
+
     pub(crate) fn flow_session_anchor(&self, session: SessionId) -> String {
         crate::session::flow::session_anchor(&session.to_string())
     }
@@ -844,6 +861,11 @@ impl App {
                 return self
                     .live_turn_id(session)
                     .map(|turn| DetailTarget::new(session, DetailId::Turn(turn)));
+            }
+            if self.detail_mode() == WallMode::Execution {
+                return self
+                    .live_execution_id(session)
+                    .map(|execution| DetailTarget::new(session, DetailId::Execution(execution)));
             }
             if self.detail_flow_active(pane) {
                 let target = if let Some(round) = self.live_round_id(session) {
@@ -1447,6 +1469,27 @@ impl App {
                         _ => None,
                     }),
             );
+        } else if let DetailId::Execution(id) = &target.id {
+            let Some(execution) = snapshot.access().execution(id) else {
+                return Vec::new();
+            };
+            let mut document = crate::session::document::execution(snapshot, &execution);
+            document.apply_detail_settings_with_reveals(
+                &self.detail_settings,
+                &BTreeMap::new(),
+                &reveals,
+            );
+            sections.extend(
+                document
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        crate::session::document::BlockKind::Section(_) => {
+                            Some((block.section_key.clone(), block.collapsed))
+                        }
+                        _ => None,
+                    }),
+            );
         } else if let DetailId::Imported(id) = &target.id {
             if snapshot.resolve(id).is_none() {
                 return Vec::new();
@@ -1582,6 +1625,25 @@ impl App {
         if matches!(target.id, DetailId::Supplementary | DetailId::Turn(_)) {
             return;
         }
+        if let DetailId::Execution(id) = &target.id {
+            let Some(execution) = snapshot.access().execution(id) else {
+                return;
+            };
+            let path =
+                crate::execution::file(snapshot, execution.activity().activity()).or_else(|| {
+                    execution
+                        .commands()
+                        .find_map(|command| crate::execution::file(snapshot, command.activity()))
+                });
+            let Some(path) = path else {
+                return;
+            };
+            #[cfg(windows)]
+            let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+            #[cfg(not(windows))]
+            self.open_path(&crate::ui::file_url(&path.to_string_lossy()));
+            return;
+        }
         let Some(path) = (if let DetailId::Input { round, source } = &target.id {
             let Some(slot) = record.projection().context.slot(round, Some(*source)) else {
                 return;
@@ -1667,6 +1729,10 @@ impl App {
                 session: SessionId,
                 id: String,
             },
+            Execution {
+                session: SessionId,
+                id: String,
+            },
         }
 
         let base_expansion = self
@@ -1724,6 +1790,10 @@ impl App {
                 session: target.session,
                 id: id.clone(),
             },
+            DetailId::Execution(id) => Resource::Execution {
+                session: target.session,
+                id: id.clone(),
+            },
         };
         let section_expansion = {
             let prefix = if self.detail_flow_active(pane) {
@@ -1761,7 +1831,8 @@ impl App {
                 | Resource::ContextRound { session, .. }
                 | Resource::ContextOccurrence { session, .. }
                 | Resource::Supplementary { session }
-                | Resource::Turn { session, .. } => *session,
+                | Resource::Turn { session, .. }
+                | Resource::Execution { session, .. } => *session,
             })
             .ok_or_else(|| "session unavailable".to_owned())?;
         let in_context = self.detail_mode().is_context();
@@ -1856,6 +1927,24 @@ impl App {
                     )
                 }
             }
+            Resource::Execution { id, .. } => {
+                let execution = snapshot
+                    .access()
+                    .execution(id)
+                    .ok_or_else(|| "selected execution unavailable".to_owned())?;
+                if include_metadata {
+                    access
+                        .markdown_execution_detail(id)
+                        .ok_or_else(|| "selected execution unavailable".to_owned())?
+                } else {
+                    crate::session::execution_content_with_settings(
+                        snapshot,
+                        execution,
+                        &self.detail_settings,
+                        &section_expansion,
+                    )
+                }
+            }
             Resource::ContextOccurrence {
                 round,
                 direction,
@@ -1881,7 +1970,7 @@ impl App {
         }
         if matches!(
             resource,
-            Resource::Supplementary { .. } | Resource::Turn { .. }
+            Resource::Supplementary { .. } | Resource::Turn { .. } | Resource::Execution { .. }
         ) {
             return Ok(body);
         }
@@ -1914,7 +2003,7 @@ impl App {
                     !in_context,
                 )
             }
-            Resource::Turn { .. } => Vec::new(),
+            Resource::Turn { .. } | Resource::Execution { .. } => Vec::new(),
             Resource::ContextOccurrence {
                 round,
                 direction,
@@ -1969,6 +2058,7 @@ impl App {
             }
             DetailId::Supplementary => true,
             DetailId::Turn(id) => snapshot.access().turn(id).is_some(),
+            DetailId::Execution(id) => snapshot.access().execution(id).is_some(),
         }
     }
 

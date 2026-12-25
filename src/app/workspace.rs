@@ -1505,6 +1505,83 @@ impl Projection {
         session.semantic_projection().turn_by_id.get(id).copied()
     }
 
+    /// Execution wall slot for an existing execution identity.
+    pub(crate) fn execution_slot(
+        &self,
+        session: &crate::session::Session,
+        id: &str,
+    ) -> Option<usize> {
+        session.semantic_projection().execution_wall_slot_for_id(id)
+    }
+
+    pub(crate) fn execution_slot_for_round(
+        &self,
+        session: &crate::session::Session,
+        round_id: &str,
+    ) -> Option<usize> {
+        let execution = session.access().round(round_id)?.executions().next()?;
+        self.execution_slot(session, execution.id())
+    }
+
+    pub(crate) fn first_execution_for_turn(
+        &self,
+        session: &crate::session::Session,
+        turn_id: &str,
+    ) -> Option<usize> {
+        let count = session.semantic_projection().execution_wall_count();
+        (0..count).find(|&slot| self.execution_belongs_to_turn(session, slot, turn_id))
+    }
+
+    pub(crate) fn execution_round_id<'a>(
+        &self,
+        session: &'a crate::session::Session,
+        execution_id: &str,
+    ) -> Option<&'a str> {
+        session.access().execution(execution_id)?.round_id()
+    }
+
+    pub(crate) fn execution_turn_id<'a>(
+        &self,
+        session: &'a crate::session::Session,
+        execution_id: &str,
+    ) -> Option<&'a str> {
+        let projection = session.semantic_projection();
+        let index = projection.activity_index(execution_id)?;
+        let association = &projection.associations[index];
+        if association.ambiguous {
+            return None;
+        }
+        association
+            .turn_index
+            .map(|turn_index| projection.turns[turn_index].id.as_str())
+    }
+
+    pub(crate) fn execution_belongs_to_round(
+        &self,
+        session: &crate::session::Session,
+        execution_id: &str,
+        round_id: &str,
+    ) -> bool {
+        self.execution_round_id(session, execution_id) == Some(round_id)
+    }
+
+    pub(crate) fn execution_belongs_to_turn(
+        &self,
+        session: &crate::session::Session,
+        slot: usize,
+        turn_id: &str,
+    ) -> bool {
+        let projection = session.semantic_projection();
+        let Some(activity_index) = projection.execution_wall_activity(slot) else {
+            return false;
+        };
+        let association = &projection.associations[activity_index];
+        !association.ambiguous
+            && association
+                .turn_index
+                .is_some_and(|turn_index| projection.turns[turn_index].id == turn_id)
+    }
+
     pub(crate) fn turn_slot_for_round(
         &self,
         session: &crate::session::Session,
@@ -1772,6 +1849,9 @@ impl SessionRecord {
             WallMode::Turn => self
                 .snapshot()
                 .map_or(0, |snapshot| snapshot.semantic_projection().turns.len()),
+            WallMode::Execution => self.snapshot().map_or(0, |snapshot| {
+                snapshot.semantic_projection().execution_wall_count()
+            }),
         }
     }
 
@@ -1815,6 +1895,14 @@ impl SessionRecord {
                     )
                 }
             }
+            WallMode::Execution => {
+                let snapshot = self.snapshot().expect("an execution wall has a snapshot");
+                let activity_index = snapshot
+                    .semantic_projection()
+                    .execution_wall_activity(i)
+                    .expect("execution wall slot exists");
+                DetailId::Execution(snapshot.activities[activity_index].id.clone())
+            }
         }
     }
 
@@ -1829,12 +1917,22 @@ impl SessionRecord {
             (WallMode::Turn, DetailId::Turn(id)) => self
                 .snapshot()
                 .and_then(|snapshot| snapshot.semantic_projection().turn_by_id.get(id).copied()),
+            (WallMode::Execution, DetailId::Execution(id)) => {
+                self.snapshot().and_then(|snapshot| {
+                    snapshot
+                        .semantic_projection()
+                        .execution_wall_slot_for_id(id)
+                })
+            }
             (_, DetailId::Demo(_))
             | (WallMode::Round, DetailId::Input { .. })
             | (WallMode::Turn, DetailId::Input { .. })
             | (WallMode::Turn, DetailId::Imported(_))
+            | (WallMode::Execution, DetailId::Input { .. })
+            | (WallMode::Execution, DetailId::Imported(_))
             | (_, DetailId::Supplementary)
-            | (_, DetailId::Turn(_)) => None,
+            | (_, DetailId::Turn(_))
+            | (_, DetailId::Execution(_)) => None,
         }
     }
 

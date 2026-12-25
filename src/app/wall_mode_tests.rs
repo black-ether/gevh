@@ -74,30 +74,46 @@ fn switching_repeatedly_between_modes_keeps_each_modes_inspection_state() {
         turn.follow = false;
     }
     frame(&mut app, &mut terminal);
+    app.switch_wall_mode_in(view, WallMode::Execution);
+    frame(&mut app, &mut terminal);
+    {
+        let execution_mode = app.win.views.get_mut(view).state_mut(WallMode::Execution);
+        execution_mode.size = Size::Small;
+        execution_mode.sel = None;
+        execution_mode.scroll = 0;
+        execution_mode.follow = true;
+    }
+    frame(&mut app, &mut terminal);
 
-    let execution_before = fields(&app, view, WallMode::Round);
+    let round_before = fields(&app, view, WallMode::Round);
     let context_before = fields(&app, view, WallMode::Context);
     let turn_before = fields(&app, view, WallMode::Turn);
-    assert_eq!(execution_before.0, Size::Compact);
+    let execution_before = fields(&app, view, WallMode::Execution);
+    assert_eq!(round_before.0, Size::Compact);
     assert_eq!(context_before.0, Size::Large);
     assert_eq!(turn_before.0, Size::Micro);
-    assert_ne!(execution_before.3, context_before.3);
+    assert_eq!(execution_before.0, Size::Small);
+    assert_ne!(round_before.3, context_before.3);
     assert_ne!(context_before.3, turn_before.3);
+    assert_ne!(turn_before.3, execution_before.3);
 
     for expected in [
         WallMode::Round,
         WallMode::Context,
         WallMode::Turn,
+        WallMode::Execution,
         WallMode::Round,
         WallMode::Context,
         WallMode::Turn,
+        WallMode::Execution,
     ] {
         app.toggle_wall_in(view);
         frame(&mut app, &mut terminal);
         assert_eq!(app.win.views.get(view).mode, expected);
-        assert_eq!(fields(&app, view, WallMode::Round), execution_before);
+        assert_eq!(fields(&app, view, WallMode::Round), round_before);
         assert_eq!(fields(&app, view, WallMode::Context), context_before);
         assert_eq!(fields(&app, view, WallMode::Turn), turn_before);
+        assert_eq!(fields(&app, view, WallMode::Execution), execution_before);
         assert_eq!(
             app.win.views.get(view).flow.count,
             app.slots(app.win.views.get(view))
@@ -139,6 +155,12 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
         turn.sel = None;
         turn.scroll = 0;
         turn.follow = false;
+        let execution = view.state_mut(WallMode::Execution);
+        execution.size = Size::Large;
+        execution.sel = None;
+        execution.scroll = 0;
+        execution.follow = true;
+        execution.initialized = true;
     }
     {
         let view = app.win.views.get_mut(right_view);
@@ -157,6 +179,11 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
         turn.sel = None;
         turn.scroll = 0;
         turn.follow = true;
+        let execution = view.state_mut(WallMode::Execution);
+        execution.size = Size::Micro;
+        execution.sel = None;
+        execution.scroll = 0;
+        execution.follow = true;
     }
     app.switch_wall_mode_in(left_view, WallMode::Turn);
     app.win
@@ -170,6 +197,7 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
     let left_execution = fields(&app, left_view, WallMode::Round);
     let left_context = fields(&app, left_view, WallMode::Context);
     let left_turn = fields(&app, left_view, WallMode::Turn);
+    let left_execution_mode = fields(&app, left_view, WallMode::Execution);
     assert_ne!(
         left_execution.0,
         app.win.views.get(right_view).state(WallMode::Round).size
@@ -182,8 +210,21 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
         left_turn.0,
         app.win.views.get(right_view).state(WallMode::Turn).size
     );
+    assert_ne!(
+        left_execution_mode.0,
+        app.win
+            .views
+            .get(right_view)
+            .state(WallMode::Execution)
+            .size
+    );
 
-    for expected in [WallMode::Round, WallMode::Context, WallMode::Turn] {
+    for expected in [
+        WallMode::Execution,
+        WallMode::Round,
+        WallMode::Context,
+        WallMode::Turn,
+    ] {
         app.toggle_wall_in(left_view);
         frame(&mut app, &mut terminal);
         assert_eq!(app.win.views.get(left_view).mode, expected);
@@ -191,6 +232,10 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
         assert_eq!(fields(&app, left_view, WallMode::Round), left_execution);
         assert_eq!(fields(&app, left_view, WallMode::Context), left_context);
         assert_eq!(fields(&app, left_view, WallMode::Turn), left_turn);
+        assert_eq!(
+            fields(&app, left_view, WallMode::Execution),
+            left_execution_mode
+        );
     }
 }
 

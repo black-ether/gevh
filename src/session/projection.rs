@@ -161,6 +161,59 @@ impl SemanticProjection {
     pub(crate) fn progress_number(&self, line: usize) -> Option<usize> {
         self.progress_numbers.get(&line).copied()
     }
+
+    /// Whether one projected execution is a semantic Execution wall slot.
+    /// Unassociated and ambiguous evidence stays in supplementary collections.
+    fn execution_in_wall(&self, activity_index: usize) -> bool {
+        if self
+            .execution_by_activity
+            .get(activity_index)
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return false;
+        }
+        let Some(association) = self.associations.get(activity_index) else {
+            return false;
+        };
+        !association.ambiguous
+            && (association.turn_index.is_some() || association.round_activity_index.is_some())
+    }
+
+    /// Semantic Executions on the Execution wall, in canonical execution order.
+    pub(crate) fn execution_wall_count(&self) -> usize {
+        self.executions
+            .iter()
+            .filter(|execution| self.execution_in_wall(execution.activity_index))
+            .count()
+    }
+
+    /// Activity index of one wall slot, resolved on demand from the existing
+    /// execution projection without a duplicate index.
+    pub(crate) fn execution_wall_activity(&self, slot: usize) -> Option<usize> {
+        self.executions
+            .iter()
+            .filter(|execution| self.execution_in_wall(execution.activity_index))
+            .nth(slot)
+            .map(|execution| execution.activity_index)
+    }
+
+    /// Wall slot of an existing execution activity identity.
+    pub(crate) fn execution_wall_slot(&self, activity_index: usize) -> Option<usize> {
+        if !self.execution_in_wall(activity_index) {
+            return None;
+        }
+        self.executions
+            .iter()
+            .filter(|execution| self.execution_in_wall(execution.activity_index))
+            .position(|execution| execution.activity_index == activity_index)
+    }
+
+    pub(crate) fn execution_wall_slot_for_id(&self, id: &str) -> Option<usize> {
+        let activity_index = self.activity_index(id)?;
+        self.execution_wall_slot(activity_index)
+    }
     /// Earliest round whose inputs retained a referenced occurrence of `line`,
     /// provided it is strictly earlier than `round_number`.
     ///

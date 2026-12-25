@@ -119,6 +119,160 @@ impl<'a> MarkdownSerializer<'a> {
         out
     }
 
+    /// Complete Markdown document for one semantic Execution, including its
+    /// operations and raw evidence. Large result payloads stay in the explicit
+    /// Evidence/metadata serialization rather than being duplicated by other
+    /// representations.
+    pub fn execution_detail(&self, id: &str) -> Option<String> {
+        let execution = self.access.execution(id)?;
+        let session = self.access.session();
+        let view = execution.semantic();
+        let label = document::presentation_label(session, &view);
+        let mut out = String::new();
+        heading(&mut out, 1, &format!("Execution · {}", one_line(&label)));
+        push_line(
+            &mut out,
+            &format!("- Execution ID: {}", inline_code(execution.id())),
+        );
+        if let Some(invocation) = execution.invocation_id() {
+            push_line(
+                &mut out,
+                &format!("- Invocation ID: {}", inline_code(&invocation)),
+            );
+        }
+        if let Some(round) = execution.round() {
+            if let Some(turn) = round.parent_turn() {
+                push_line(
+                    &mut out,
+                    &format!("- Turn: {:02} · {}", turn.number(), inline_code(turn.id())),
+                );
+            } else if let Some(turn) = round.turn_id() {
+                push_line(&mut out, &format!("- Turn: {}", inline_code(turn)));
+            } else {
+                push_line(&mut out, "- Turn: Unavailable");
+            }
+            push_line(
+                &mut out,
+                &format!(
+                    "- Round: {:02} · {}",
+                    round.number(),
+                    inline_code(round.id())
+                ),
+            );
+        } else {
+            if let Some(turn) = execution.turn() {
+                push_line(&mut out, &format!("- Turn: {}", inline_code(turn)));
+            } else {
+                push_line(&mut out, "- Turn: Unavailable");
+            }
+            push_line(&mut out, "- Round: Unavailable");
+        }
+        push_line(
+            &mut out,
+            &format!("- Status: {}", status_name(execution.status())),
+        );
+        push_line(
+            &mut out,
+            &format!(
+                "- Association evidence: {}",
+                execution.association_evidence().as_str()
+            ),
+        );
+        push_line(
+            &mut out,
+            &format!(
+                "- Invocation evidence: {}",
+                execution.invocation_evidence().as_str()
+            ),
+        );
+        push_line(
+            &mut out,
+            &format!(
+                "- Result evidence: {}",
+                execution
+                    .result_evidence()
+                    .map(|evidence| evidence.as_str())
+                    .unwrap_or("Unavailable")
+            ),
+        );
+        write_activity_metadata(&mut out, &self.access, execution.activity(), &view, true);
+        heading(&mut out, 2, "Content");
+        let document = document::execution(session, &execution);
+        write_document(&mut out, &document, 3, true);
+        heading(&mut out, 2, "Evidence");
+        for occurrence in execution.details() {
+            write_occurrence_fields(&mut out, occurrence);
+            out.push('\n');
+        }
+        for command in execution.commands() {
+            let command_view = command.semantic();
+            heading(
+                &mut out,
+                3,
+                &format!(
+                    "Command · {} · {}",
+                    inline_code(command.id()),
+                    document::presentation_label(session, &command_view)
+                ),
+            );
+            write_activity_metadata(&mut out, &self.access, command, &command_view, false);
+            for occurrence in command.details() {
+                write_occurrence_fields(&mut out, occurrence);
+                out.push('\n');
+            }
+        }
+        heading(&mut out, 3, "Original invocation · raw");
+        if let Some(invocation) = execution.invocation() {
+            write_fenced(
+                &mut out,
+                &serde_json::to_string_pretty(invocation).unwrap_or_default(),
+                "json",
+            );
+        } else {
+            push_line(&mut out, "Invocation content unavailable");
+        }
+        if let Some(wrapper) = execution.wrapper() {
+            if let Some(text) = wrapper.text() {
+                write_fenced(&mut out, text, "text");
+            }
+        }
+        if let Some(result) = execution.result() {
+            heading(&mut out, 3, "Execution result · raw");
+            write_fenced(
+                &mut out,
+                &serde_json::to_string_pretty(result).unwrap_or_default(),
+                "json",
+            );
+        }
+        let unresolved = execution.unresolved_results();
+        if !unresolved.is_empty() {
+            heading(&mut out, 3, "Unresolved result · raw");
+            for result in unresolved {
+                if let Some(value) = result.value() {
+                    write_fenced(
+                        &mut out,
+                        &serde_json::to_string_pretty(value).unwrap_or_default(),
+                        "json",
+                    );
+                } else if let Some(text) = result.text() {
+                    write_fenced(&mut out, text, "text");
+                }
+            }
+        }
+        write_relationships(&mut out, &self.access, execution.activity());
+        Some(out)
+    }
+
+    /// Concise Execution Detail body using default presentation settings.
+    pub fn execution_detail_content(&self, id: &str) -> Option<String> {
+        let execution = self.access.execution(id)?;
+        let mut document = document::execution(self.access.session(), &execution);
+        document.apply_detail_settings(&DetailSettings::default(), &BTreeMap::new());
+        let mut out = String::new();
+        write_document(&mut out, &document, 2, false);
+        Some(out)
+    }
+
     /// Markdown for all Context rounds with their ordered occurrence lists.
     pub fn context(&self) -> String {
         let mut out = String::new();
@@ -336,6 +490,17 @@ fn heading(out: &mut String, level: usize, title: &str) {
     out.push(' ');
     out.push_str(&one_line(title));
     out.push_str("\n\n");
+}
+
+fn status_name(status: super::semantic::Status) -> &'static str {
+    match status {
+        super::semantic::Status::Unknown => "Unknown",
+        super::semantic::Status::Running => "Running",
+        super::semantic::Status::Incomplete => "Incomplete",
+        super::semantic::Status::Completed => "Completed",
+        super::semantic::Status::Failed => "Failed",
+        super::semantic::Status::Cancelled => "Cancelled",
+    }
 }
 
 fn one_line(text: &str) -> String {
@@ -1585,6 +1750,21 @@ pub(crate) fn turn_content_with_settings(
     expansion: &BTreeMap<String, bool>,
 ) -> String {
     let mut document = document::turn(session, &turn);
+    document.apply_detail_settings(settings, expansion);
+    let mut out = String::new();
+    write_document(&mut out, &document, 2, false);
+    out
+}
+
+/// Markdown for the concise Execution Detail document using the caller's
+/// disclosure state.
+pub(crate) fn execution_content_with_settings(
+    session: &Session,
+    execution: super::hierarchy::ExecutionResource<'_>,
+    settings: &DetailSettings,
+    expansion: &BTreeMap<String, bool>,
+) -> String {
+    let mut document = document::execution(session, &execution);
     document.apply_detail_settings(settings, expansion);
     let mut out = String::new();
     write_document(&mut out, &document, 2, false);

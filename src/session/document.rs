@@ -7,7 +7,7 @@
 use super::access::{ActivityResource, ConsumedInput, ContextOccurrence, RoundResource};
 use super::group::{ActionGroup, GroupMember, InferenceGroup, MemberRelation};
 use super::hierarchy::{
-    FinalAnswer, RoundChild, TurnMessage, TurnResource, TurnState, UsageSummary,
+    ExecutionResource, FinalAnswer, RoundChild, TurnMessage, TurnResource, TurnState, UsageSummary,
 };
 use super::operations::{
     ApprovalOperation, ApprovalState, CommandOperation, ExecutionOperation, GenericOperation,
@@ -2444,6 +2444,7 @@ fn render_operation(
     document: &mut Document,
     session: &Session,
     operation: &ExecutionOperation<'_>,
+    result_policy: Option<DisplayPolicy>,
 ) -> Option<OutputGate> {
     let invocation_line = operation.source_line();
     let text_reveal = reveal_text(invocation_line);
@@ -2492,20 +2493,20 @@ fn render_operation(
         document.metrics("Parsed only · no execution evidence".into(), None);
     }
     let gate = if let Some(command) = operation.command() {
-        render_command(document, session, command, invocation_line)
+        render_command(document, session, command, invocation_line, result_policy)
     } else if let Some(poll) = operation.poll() {
-        render_poll(document, poll, invocation_line)
+        render_poll(document, poll, invocation_line, result_policy)
     } else if let Some(question) = operation.question() {
-        render_question(document, question, invocation_line)
+        render_question(document, question, invocation_line, result_policy)
     } else if let Some(approval) = operation.approval() {
         render_approval(document, approval, text_reveal);
         None
     } else if let Some(sleep) = operation.sleep() {
-        render_sleep(document, sleep, invocation_line)
+        render_sleep(document, sleep, invocation_line, result_policy)
     } else if let Some(write) = operation.write() {
-        render_write(document, write, invocation_line)
+        render_write(document, write, invocation_line, result_policy)
     } else if let Some(generic) = operation.generic() {
-        render_generic(document, generic, invocation_line)
+        render_generic(document, generic, invocation_line, result_policy)
     } else if let Some(unsupported) = operation.unsupported() {
         document.code("text", unsupported.raw(), text_reveal);
         None
@@ -2554,6 +2555,7 @@ fn render_command(
     _session: &Session,
     command: &CommandOperation<'_>,
     invocation_line: Option<usize>,
+    result_policy: Option<DisplayPolicy>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     let mut gate: Option<OutputGate> = None;
@@ -2595,7 +2597,7 @@ fn render_command(
     if let Some(result) = command.result() {
         let line = result.source_line();
         merge_gate(&mut gate, line, output_units(&result_display_text(result)));
-        render_result(document, result);
+        render_result_for_policy(document, result, result_policy, "Result");
     }
     // Native command details provide authoritative cwd/exit/duration and the
     // observed shell output when no invocation result already carries it.
@@ -2619,14 +2621,36 @@ fn render_command(
                 .map(|record| record.line)
                 .chain(native.details().iter().map(|occurrence| occurrence.line))
                 .max();
-            if command.result().is_none() {
-                if let Some(parts) = &shell.output {
+            if let Some(parts) = &shell.output {
+                let text = part_display_text(parts);
+                let result_text = command.result().map(result_display_text);
+                let distinct_native = result_policy.is_some()
+                    && result_text
+                        .as_deref()
+                        .is_some_and(|result| result != text && !text.trim().is_empty());
+                if command.result().is_none() || distinct_native {
                     rendered_output = true;
-                    let text = part_display_text(parts);
                     merge_gate(&mut gate, native_line, output_units(&text));
+                    let title = if command.result().is_none() {
+                        "Result"
+                    } else {
+                        "Native output"
+                    };
+                    if let Some(policy) = result_policy {
+                        let stats = text_stats(&text);
+                        let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+                        document.push_section_kind(
+                            title,
+                            Some(SectionKind::ToolResult),
+                            3,
+                            collapsed,
+                            reveal_output(native_line),
+                        );
+                    }
                     render_parts(document, parts, reveal_output(native_line));
                 }
-            } else {
+            }
+            if command.result().is_some() {
                 rendered_output = true;
             }
         }
@@ -2698,6 +2722,7 @@ fn render_poll(
     document: &mut Document,
     poll: &super::operations::PollOperation<'_>,
     invocation_line: Option<usize>,
+    result_policy: Option<DisplayPolicy>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     let kind = match poll.kind() {
@@ -2731,7 +2756,7 @@ fn render_poll(
     if let Some(result) = poll.result() {
         let line = result.source_line();
         merge_gate(&mut gate, line, output_units(&result_display_text(result)));
-        render_result(document, result);
+        render_result_for_policy(document, result, result_policy, "Result");
     }
     let status = match poll.status() {
         semantic::Status::Unknown => "Unknown",
@@ -2753,6 +2778,7 @@ fn render_question(
     document: &mut Document,
     question: &QuestionOperation<'_>,
     invocation_line: Option<usize>,
+    result_policy: Option<DisplayPolicy>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     for (index, item) in question.questions().iter().enumerate() {
@@ -2769,7 +2795,7 @@ fn render_question(
     if let Some(result) = question.result() {
         let line = result.source_line();
         merge_gate(&mut gate, line, output_units(&result_display_text(result)));
-        render_result(document, result);
+        render_result_for_policy(document, result, result_policy, "Result");
     }
     let line = question.result().and_then(OperationResult::source_line);
     let state = match question.state() {
@@ -2800,6 +2826,7 @@ fn render_sleep(
     document: &mut Document,
     sleep: &super::operations::SleepOperation<'_>,
     invocation_line: Option<usize>,
+    result_policy: Option<DisplayPolicy>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     if let Some(duration) = sleep.duration_ms() {
@@ -2809,7 +2836,7 @@ fn render_sleep(
     if let Some(result) = sleep.result() {
         let line = result.source_line();
         merge_gate(&mut gate, line, output_units(&result_display_text(result)));
-        render_result(document, result);
+        render_result_for_policy(document, result, result_policy, "Result");
     }
     let line = sleep.result().and_then(OperationResult::source_line);
     let completed = match sleep.completed() {
@@ -2828,6 +2855,7 @@ fn render_write(
     document: &mut Document,
     write: &super::operations::WriteOperation<'_>,
     invocation_line: Option<usize>,
+    result_policy: Option<DisplayPolicy>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     if let Some(path) = write.path() {
@@ -2845,7 +2873,7 @@ fn render_write(
             result.source_line(),
             output_units(&result_display_text(result)),
         );
-        render_result(document, result);
+        render_result_for_policy(document, result, result_policy, "Result");
     }
     gate
 }
@@ -2854,6 +2882,7 @@ fn render_generic(
     document: &mut Document,
     generic: &GenericOperation<'_>,
     invocation_line: Option<usize>,
+    result_policy: Option<DisplayPolicy>,
 ) -> Option<OutputGate> {
     let text_reveal = reveal_text(invocation_line);
     if let Some(name) = generic.name() {
@@ -2872,15 +2901,42 @@ fn render_generic(
         document.result_status();
     }
     let mut gate = None;
-    for result in generic.results() {
+    let multiple = generic.results().len() > 1;
+    for (index, result) in generic.results().iter().enumerate() {
         merge_gate(
             &mut gate,
             result.source_line(),
             output_units(&result_display_text(result)),
         );
-        render_result(document, result);
+        let title = if multiple {
+            format!("Result {}", index + 1)
+        } else {
+            "Result".to_owned()
+        };
+        render_result_for_policy(document, result, result_policy, &title);
     }
     gate
+}
+
+fn render_result_for_policy(
+    document: &mut Document,
+    result: &OperationResult<'_>,
+    policy: Option<DisplayPolicy>,
+    title: &str,
+) {
+    if let Some(policy) = policy {
+        let text = result_display_text(result);
+        let stats = text_stats(&text);
+        let collapsed = policy.collapse(Category::ToolResult, stats.0, stats.1);
+        document.push_section_kind(
+            title,
+            Some(SectionKind::ToolResult),
+            3,
+            collapsed,
+            reveal_output(result.source_line()),
+        );
+    }
+    render_result(document, result);
 }
 
 fn response_status_text(view: &SemanticActivity<'_>) -> Option<&'static str> {
@@ -3607,7 +3663,7 @@ fn render_execution_titled(
         );
     }
     for operation in &operations {
-        if let Some(gate) = render_operation(document, session, operation) {
+        if let Some(gate) = render_operation(document, session, operation, None) {
             merge_gate(&mut execution_gate, Some(gate.line), gate.units);
         }
     }
@@ -4444,6 +4500,211 @@ fn render_turn_message(
         document.push_section_kind(title, Some(kind), 1, false, None);
         render_compact_content(document, session, &view, message.line(), policy);
     }
+}
+
+/// Compose one execution-oriented Detail document from the shared execution
+/// resource. Operations, commands, polls, results and recovered native
+/// commands appear once; large tool results stay folded by the existing
+/// presentation policy. Raw invocation/wrapper evidence stays collapsed.
+pub(crate) fn execution(session: &Session, execution: &ExecutionResource<'_>) -> Document {
+    let policy = DisplayPolicy::for_session(session);
+    let view = execution.semantic();
+    let status = execution.status();
+    let tool_label = match &view.content {
+        Content::Tool(tool) => tool
+            .name
+            .filter(|name| !name.is_empty())
+            .unwrap_or(view.label),
+        _ => view.label,
+    };
+    let label = tool_label;
+    let mut document = Document::new();
+    let status_field =
+        if status == semantic::Status::Completed || status == semantic::Status::Unknown {
+            SummaryField::ResponseStatus
+        } else {
+            SummaryField::ResponseStatusExceptional
+        };
+    let duration = match execution.duration() {
+        Some((value, source)) => format!("{} · {}", elapsed(value), duration_label(source)),
+        None => "Unavailable".into(),
+    };
+    document.push(
+        BlockKind::Summary(vec![
+            SummaryPart {
+                field: SummaryField::Identity,
+                text: format!("Execution · {label}"),
+            },
+            SummaryPart {
+                field: SummaryField::Duration,
+                text: duration.clone(),
+            },
+            SummaryPart {
+                field: status_field,
+                text: status_name(status).to_owned(),
+            },
+        ]),
+        None,
+    );
+    document.metrics(format!("Execution ID {}", execution.id()), None);
+    if let Some(round) = execution.round() {
+        if let Some(turn) = round.parent_turn() {
+            document.metrics(format!("Turn {:02} · {}", turn.number(), turn.id()), None);
+        } else if let Some(turn) = round.turn_id() {
+            document.metrics(format!("Turn {turn}"), None);
+        } else {
+            document.metrics("Turn · unavailable".into(), None);
+        }
+        document.metrics(
+            format!("Round {:02} · {}", round.number(), round.id()),
+            None,
+        );
+    } else if let Some(turn_id) = execution.turn() {
+        if let Some(turn) = session.access().turn(turn_id) {
+            document.metrics(format!("Turn {:02} · {}", turn.number(), turn.id()), None);
+        } else {
+            document.metrics(format!("Turn {turn_id}"), None);
+        }
+        document.metrics("Round · unavailable".into(), None);
+    } else {
+        document.metrics("Turn · unavailable · Round · unavailable".into(), None);
+    }
+    let invocation = execution
+        .invocation_id()
+        .or_else(|| execution.call_id())
+        .or_else(|| execution.retrieval_id())
+        .unwrap_or_else(|| "Unavailable".into());
+    document.metrics(format!("Tool {tool_label} · Invocation {invocation}"), None);
+    let timing = execution.timing();
+    let mut timing_parts = vec![format!("State {}", status_name(status))];
+    if timing.started_at_ms.is_some() || timing.completed_at_ms.is_some() {
+        let started = timing
+            .started_at_ms
+            .map(turn_timestamp)
+            .unwrap_or_else(|| "Unavailable".into());
+        let completed = timing
+            .completed_at_ms
+            .map(turn_timestamp)
+            .unwrap_or_else(|| "Unavailable".into());
+        timing_parts.push(format!("Started {started}"));
+        timing_parts.push(format!("Completed {completed}"));
+    }
+    timing_parts.push(format!("Duration {duration}"));
+    document.metrics(timing_parts.join(" · "), None);
+    let result_evidence = execution
+        .result_evidence()
+        .map(|evidence| format!("{evidence:?}"))
+        .unwrap_or_else(|| "Unavailable".into());
+    document.metrics(
+        format!(
+            "Evidence · association {:?} · invocation {:?} · result {result_evidence}",
+            execution.association_evidence(),
+            execution.invocation_evidence(),
+        ),
+        None,
+    );
+    if let Some(provenance) = session
+        .semantic_projection()
+        .recovered_provenance
+        .get(execution.id())
+    {
+        for line in provenance {
+            document.metrics(line.clone(), None);
+        }
+    }
+    let mut execution_gate: Option<OutputGate> = None;
+    if let Some(wrapper) = execution.wrapper() {
+        let line = wrapper.source_line();
+        let text = wrapper.text().unwrap_or_default();
+        let wrapper_gate = line.map(|line| OutputGate {
+            line,
+            units: output_units(text),
+        });
+        merge_gate(&mut execution_gate, line, output_units(text));
+        let status_label = wrapper.status().map_or("Unknown", status_name);
+        document.gated_metrics(format!("Wrapper · {status_label}"), wrapper_gate, line);
+        document.tag_last(ExecutionField::Status);
+        if let Some(duration) = wrapper.duration() {
+            document.gated_metrics(
+                format!(
+                    "Wrapper duration · {} · {:?}",
+                    elapsed(duration),
+                    wrapper.evidence()
+                ),
+                wrapper_gate,
+                line,
+            );
+            document.tag_last(ExecutionField::Duration);
+        }
+    }
+    let operations: Vec<_> = execution.operations().collect();
+    if operations.is_empty() {
+        let fallback = content(session, &view);
+        document.append(fallback);
+    } else {
+        for operation in &operations {
+            if let Some(gate) = render_operation(&mut document, session, operation, Some(policy)) {
+                merge_gate(&mut execution_gate, Some(gate.line), gate.units);
+            }
+        }
+    }
+    document.gated_metrics(
+        format!("Execution status · {}", status_name(status)),
+        execution_gate,
+        None,
+    );
+    document.tag_last(ExecutionField::Status);
+    if execution.result_consumption_ambiguous() {
+        let line = execution
+            .details()
+            .iter()
+            .rev()
+            .find(|occurrence| occurrence.role.ends_with("_output"))
+            .map(|occurrence| occurrence.line);
+        merge_gate(&mut execution_gate, line, 0);
+        document.gated_metrics(
+            "Result · consumption ambiguous · see Metadata".into(),
+            execution_gate,
+            None,
+        );
+        document.result_status();
+    }
+    let unresolved = execution.unresolved_results();
+    for (index, result) in unresolved.iter().enumerate() {
+        let title = if unresolved.len() > 1 {
+            format!("Unresolved result {}", index + 1)
+        } else {
+            "Unresolved result".to_owned()
+        };
+        render_result_for_policy(&mut document, result, Some(policy), &title);
+    }
+    if !operations.is_empty() {
+        document.push_subsection(
+            "Original invocation · raw",
+            Some(SectionKind::OriginalInvocation),
+            true,
+            None,
+        );
+        let invocation_line = execution
+            .details()
+            .iter()
+            .find(|occurrence| occurrence.role.ends_with("_call"))
+            .map(|occurrence| occurrence.line)
+            .or_else(|| execution.records().first().map(|record| record.line));
+        if let Some(invocation) = execution.invocation() {
+            let json = serde_json::to_string_pretty(invocation).unwrap_or_default();
+            document.code("json", &json, reveal_text(invocation_line));
+        } else {
+            document.text("Invocation content unavailable", None);
+        }
+        if let Some(wrapper) = execution.wrapper() {
+            if let Some(text) = wrapper.text() {
+                document.output_text(text, reveal_output(wrapper.source_line()));
+            }
+        }
+    }
+    document.assign_section_keys();
+    document
 }
 
 /// Compose one concise, turn-oriented Detail document from the shared turn

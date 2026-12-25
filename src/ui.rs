@@ -1991,6 +1991,8 @@ fn draw_wall_area(
     if app.slots(view) == 0 && record.is_some_and(|record| record.snapshot().is_some()) {
         let message = if mode.is_turn() {
             "No turns identified"
+        } else if mode.is_execution() {
+            "No executions identified"
         } else {
             "No model rounds identified"
         };
@@ -2111,6 +2113,34 @@ fn draw_wall_area(
                         evidence: None,
                         status,
                         expensive: total.is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS),
+                    }
+                } else if mode.is_execution() {
+                    let projection = session.semantic_projection();
+                    let Some(activity_index) = projection.execution_wall_activity(ev_idx) else {
+                        debug_assert!(false, "wall geometry outlived its projection");
+                        continue;
+                    };
+                    let Some(execution) = session
+                        .access()
+                        .execution(&session.activities[activity_index].id)
+                    else {
+                        debug_assert!(false, "projected execution is missing");
+                        continue;
+                    };
+                    let view = execution.semantic();
+                    WallTile {
+                        heat: (app.session_colors.profile
+                            == crate::appearance::ColorProfile::Duration)
+                            .then(|| {
+                                app.session_colors
+                                    .thresholds
+                                    .color(execution.duration().map(|(duration, _)| duration))
+                            }),
+                        group: Some(ev_idx),
+                        brick: crate::execution::brick(&view.content),
+                        evidence: None,
+                        status: execution.status().into(),
+                        expensive: false,
                     }
                 } else {
                     // The geometry and the projection have the same length by
@@ -4686,11 +4716,15 @@ fn draw_detail_content(
         crate::app::DetailId::Turn(id) => Some(id.clone()),
         _ => None,
     });
+    let execution_target = detail_target.as_ref().and_then(|target| match &target.id {
+        crate::app::DetailId::Execution(id) => Some(id.clone()),
+        _ => None,
+    });
     let target_activity = detail_target.and_then(|target| match target.id {
         crate::app::DetailId::Imported(id) => Some(id),
         _ => None,
     });
-    let imported = if supplementary_target || turn_target.is_some() {
+    let imported = if supplementary_target || turn_target.is_some() || execution_target.is_some() {
         None
     } else {
         detail_record.and_then(|record| {
@@ -4725,6 +4759,15 @@ fn draw_detail_content(
         (
             0,
             "Turn".to_owned(),
+            Status::Unknown,
+            None,
+            String::new(),
+            None,
+        )
+    } else if execution_target.is_some() {
+        (
+            0,
+            "Execution".to_owned(),
             Status::Unknown,
             None,
             String::new(),
@@ -4893,16 +4936,19 @@ fn draw_detail_content(
             }
             fixed = yy.saturating_sub(body.y).min(body.height);
         }
-    } else if supplementary_target || turn_target.is_some() {
+    } else if supplementary_target || turn_target.is_some() || execution_target.is_some() {
         let buf = f.buffer_mut();
+        let label = if turn_target.is_some() {
+            "Turn"
+        } else if execution_target.is_some() {
+            "Execution"
+        } else {
+            "Session"
+        };
         buf.set_stringn(
             body.x,
             body.y,
-            if turn_target.is_some() {
-                "Turn"
-            } else {
-                "Session"
-            },
+            label,
             body.width as usize,
             Style::new()
                 .fg(Color::Rgb(235, 238, 246))
@@ -5069,6 +5115,83 @@ fn draw_detail_content(
         if !expanded && app.metadata_section_visible() {
             append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
                 crate::execution::supplementary_metadata(s)
+            });
+            pad_maps(&mut maps, lines.len());
+        }
+        if pending {
+            if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
+                app.playback_frame = Some(
+                    app.playback_frame
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+            }
+        }
+        let highlights = app.detail_search_highlights(pane);
+        draw_detail_text(
+            f,
+            (&mut app.detail_view_mut(pane).viewport, palette),
+            pane,
+            out,
+            bg,
+            hits,
+            (lines, maps, &sections, &highlights),
+            selection_doc_key.clone(),
+            fixed_lines.clone(),
+            body,
+        );
+        return;
+    }
+    if let Some(execution_id) = execution_target.as_deref() {
+        let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
+            app.detail_view_mut(pane).viewport.fit(0, 0);
+            return;
+        };
+        let Some(execution) = s.access().execution(execution_id) else {
+            f.render_widget(
+                Paragraph::new("Execution unavailable").style(placeholder_style),
+                out,
+            );
+            return;
+        };
+        let playback_for_detail = detail_record.and_then(|record| record.playback());
+        let (section_expansion, section_reveals, focused_section) = app
+            .detail_view(pane)
+            .map(|view| {
+                (
+                    view.viewport.section_expansion().clone(),
+                    view.viewport.section_reveals().clone(),
+                    view.viewport.focused_section().map(str::to_owned),
+                )
+            })
+            .unwrap_or_default();
+        let (mut lines, mut maps, mut sections, pending) = if expanded {
+            let lines = crate::execution::execution_metadata(s, execution);
+            let maps = synthetic_maps(lines.len());
+            (lines, maps, Vec::new(), false)
+        } else {
+            let rendered = crate::execution::execution_playback_detail_with_settings(
+                s,
+                execution,
+                &palette,
+                playback_for_detail,
+                app.win.reveal_rate,
+                &app.detail_settings,
+                (
+                    &section_expansion,
+                    &section_reveals,
+                    focused_section.as_deref(),
+                ),
+            );
+            (
+                rendered.lines,
+                rendered.maps,
+                rendered.sections,
+                rendered.pending,
+            )
+        };
+        if !expanded && app.metadata_section_visible() {
+            append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
+                crate::execution::execution_metadata(s, execution)
             });
             pad_maps(&mut maps, lines.len());
         }
