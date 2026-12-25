@@ -740,8 +740,13 @@ fn measure_text_capture_latency_and_allocation() {
                 other => panic!("{label}: unexpected capture result {other:?}"),
             }
         }
+        let text_label = if expect_text_limit {
+            "text limit bytes"
+        } else {
+            "text bytes"
+        };
         println!(
-            "{label}: mean latency {:.1}us, mean lock hold {:.1}us, max lock hold {:.1}us, retained allocation {} bytes, text-or-limit {} bytes",
+            "{label}: mean latency {:.1}us, mean lock hold {:.1}us, max lock hold {:.1}us, retained allocation {} bytes, {text_label} {} bytes",
             total.as_secs_f64() * 1e6 / samples as f64,
             lock_hold.as_secs_f64() * 1e6 / samples as f64,
             max_hold.as_secs_f64() * 1e6,
