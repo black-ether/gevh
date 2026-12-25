@@ -16,10 +16,16 @@ mod tests;
 
 pub(crate) const SCROLLBACK: usize = 2000;
 
-/// Hard bounds for a plain-text screen capture. Oversized geometry or text is
-/// reported as an error, never truncated.
+/// Hard bounds for a plain-text screen capture. Oversized geometry, work or
+/// text is reported as an error, never truncated.
+///
+/// The geometry dimensions and cell count independently bound the emulator
+/// grid scan (including blank screens), while the text-byte bound also bounds
+/// combining-character inspection because validation stops at the first
+/// character that would exceed the remaining text budget.
 pub const MAX_CAPTURE_COLUMNS: usize = 4096;
 pub const MAX_CAPTURE_ROWS: usize = 2048;
+pub const MAX_CAPTURE_CELLS: usize = 2 * 1024 * 1024;
 pub const MAX_CAPTURE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,8 +139,24 @@ impl Emulator {
         max_rows: usize,
         max_text_bytes: usize,
     ) -> Result<ScreenText, TextCaptureError> {
+        self.backend.capture_text_with_limits(
+            max_columns,
+            max_rows,
+            max_columns.saturating_mul(max_rows),
+            max_text_bytes,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn capture_text_with_bounds(
+        &self,
+        max_columns: usize,
+        max_rows: usize,
+        max_cells: usize,
+        max_text_bytes: usize,
+    ) -> Result<ScreenText, TextCaptureError> {
         self.backend
-            .capture_text_with_limits(max_columns, max_rows, max_text_bytes)
+            .capture_text_with_limits(max_columns, max_rows, max_cells, max_text_bytes)
     }
 }
 
@@ -180,6 +202,12 @@ pub enum TextCaptureError {
         max_columns: usize,
         max_rows: usize,
     },
+    CellLimitExceeded {
+        columns: usize,
+        rows: usize,
+        cells: usize,
+        max_cells: usize,
+    },
     TextLimitExceeded {
         limit_bytes: usize,
     },
@@ -200,6 +228,15 @@ impl std::fmt::Display for TextCaptureError {
             } => write!(
                 f,
                 "terminal capture {columns}x{rows} exceeds the {max_columns}x{max_rows} geometry limit"
+            ),
+            Self::CellLimitExceeded {
+                columns,
+                rows,
+                cells,
+                max_cells,
+            } => write!(
+                f,
+                "terminal capture {columns}x{rows} ({cells} cells) exceeds the {max_cells}-cell work limit"
             ),
             Self::TextLimitExceeded { limit_bytes } => {
                 write!(f, "terminal capture exceeds the {limit_bytes}-byte text limit")

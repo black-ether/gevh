@@ -445,6 +445,24 @@ fn capture_errors_preserve_terminal_identity_and_limits() {
     assert_eq!(
         super::terminal_access::capture_error(
             id,
+            TextCaptureError::CellLimitExceeded {
+                columns: 10,
+                rows: 5,
+                cells: 50,
+                max_cells: 32,
+            }
+        ),
+        TerminalAccessError::CaptureWorkLimit {
+            id,
+            columns: 10,
+            rows: 5,
+            cells: 50,
+            max_cells: 32,
+        }
+    );
+    assert_eq!(
+        super::terminal_access::capture_error(
+            id,
             TextCaptureError::TextLimitExceeded { limit_bytes: 64 }
         ),
         TerminalAccessError::CaptureTextLimit {
@@ -514,4 +532,45 @@ fn capture_running_terminal_tracks_progress_alternate_screen_and_resizing() {
         resized.terminal.placement,
         TerminalPlacement::Attached { placements: 1 }
     );
+}
+
+#[test]
+fn list_and_capture_report_the_same_effective_dimensions_at_one_column() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let id = spawn_idle_terminal(&mut app, pane, 1, 4);
+    let listed = app
+        .list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == id)
+        .expect("terminal listed");
+    let captured = app.capture_terminal(id).expect("capture succeeds");
+    assert_eq!(
+        listed.dimensions,
+        Some(TerminalDimensions {
+            columns: 2,
+            rows: 4
+        })
+    );
+    assert_eq!(listed.dimensions, captured.terminal.dimensions);
+    assert_eq!(captured.rows.len(), 4);
+
+    app.ws.shells.get_mut(&id).unwrap().resize(1, 3);
+    let listed = app
+        .list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == id)
+        .expect("terminal listed after resize");
+    let captured = app
+        .capture_terminal(id)
+        .expect("capture succeeds after resize");
+    assert_eq!(
+        listed.dimensions,
+        Some(TerminalDimensions {
+            columns: 2,
+            rows: 3
+        })
+    );
+    assert_eq!(listed.dimensions, captured.terminal.dimensions);
+    assert_eq!(captured.rows.len(), 3);
 }

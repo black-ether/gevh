@@ -411,7 +411,7 @@ impl PtyTab {
         let pty = portable_pty::native_pty_system();
         let size = PtySize {
             rows: rows.max(1),
-            cols: cols.max(1),
+            cols: cols.max(2),
             pixel_width: 0,
             pixel_height: 0,
         };
@@ -598,7 +598,9 @@ impl PtyTab {
 
     /// Resize the pty. Cheap when unchanged; this is called every frame.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let cols = cols.max(1);
+        // Alacritty requires at least two columns to hold full-width glyphs;
+        // keep the tracked pty dimensions identical to the emulator geometry.
+        let cols = cols.max(2);
         let rows = rows.max(1);
         if self.size == (cols, rows) {
             return;

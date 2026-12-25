@@ -584,6 +584,33 @@ fn text_capture_bounds_geometry_and_allocation_without_truncation() {
         Err(super::TextCaptureError::GeometryLimit { rows, .. })
             if rows == super::MAX_CAPTURE_ROWS + 1
     ));
+
+    let cell_bound = Emulator::with_history(2, 5, 0);
+    assert!(matches!(
+        cell_bound.capture_text_with_bounds(5, 2, 9, 100),
+        Err(super::TextCaptureError::CellLimitExceeded {
+            columns,
+            rows,
+            cells,
+            max_cells,
+        }) if columns == 5
+            && rows == 2
+            && cells == 10
+            && max_cells == 9
+    ));
+
+    let mut combining = Emulator::with_history(1, 5, 0);
+    combining.feed(b"e");
+    let mut marks = String::new();
+    marks.push('\u{301}');
+    marks.push_str(&"\u{301}".repeat(200_000));
+    combining.feed(marks.as_bytes());
+    assert_eq!(
+        combining
+            .capture_text_with_bounds(5, 1, 5, 16)
+            .expect_err("oversized combining content stops at the early budget check"),
+        super::TextCaptureError::TextLimitExceeded { limit_bytes: 16 }
+    );
 }
 
 #[test]
@@ -673,28 +700,17 @@ fn measure_text_capture_latency_and_allocation() {
         rows + strings
     }
 
-    for (label, columns, rows) in [
-        ("80x24", 80u16, 24u16),
-        ("200x60", 200, 60),
-        ("400x120", 400, 120),
-    ] {
-        let mut emulator = Emulator::with_history(rows, columns, 2000);
-        let unicode = "界e\u{301}";
-        let mut stream = Vec::new();
-        for row in 0..rows {
-            let prefix = format!("{row:04} representative terminal output ");
-            stream.extend_from_slice(prefix.as_bytes());
-            let remaining = usize::from(columns).saturating_sub(prefix.len() + unicode.len());
-            stream.extend(std::iter::repeat_n(b'.', remaining));
-            stream.extend_from_slice(unicode.as_bytes());
-            if row + 1 < rows {
-                stream.extend_from_slice(b"\r\n");
-            }
-        }
-        emulator.feed(&stream);
+    fn measure(
+        label: &str,
+        columns: u16,
+        rows: u16,
+        fill: impl FnOnce(&mut Emulator),
+        samples: usize,
+        expect_text_limit: bool,
+    ) {
+        let mut emulator = Emulator::with_history(rows, columns, 0);
+        fill(&mut emulator);
         let emulator = Mutex::new(emulator);
-
-        let samples = 50usize;
         let mut total = std::time::Duration::ZERO;
         let mut lock_hold = std::time::Duration::ZERO;
         let mut max_hold = std::time::Duration::ZERO;
@@ -704,17 +720,28 @@ fn measure_text_capture_latency_and_allocation() {
             let call_start = Instant::now();
             let guard = emulator.lock().expect("measurement lock");
             let hold_start = Instant::now();
-            let capture = guard.capture_text().expect("measurement capture");
+            let captured = guard.capture_text();
             let hold = hold_start.elapsed();
             drop(guard);
             total += call_start.elapsed();
             lock_hold += hold;
             max_hold = max_hold.max(hold);
-            allocation = allocated_bytes(&capture);
-            text_bytes = capture.rows.iter().map(|row| row.text.len()).sum();
+            match captured {
+                Ok(capture) if !expect_text_limit => {
+                    allocation = allocated_bytes(&capture);
+                    text_bytes = capture.rows.iter().map(|row| row.text.len()).sum();
+                }
+                Err(super::TextCaptureError::TextLimitExceeded { limit_bytes })
+                    if expect_text_limit =>
+                {
+                    allocation = 0;
+                    text_bytes = limit_bytes;
+                }
+                other => panic!("{label}: unexpected capture result {other:?}"),
+            }
         }
         println!(
-            "{label}: mean latency {:.1}us, mean lock hold {:.1}us, max lock hold {:.1}us, retained allocation {} bytes, text {} bytes",
+            "{label}: mean latency {:.1}us, mean lock hold {:.1}us, max lock hold {:.1}us, retained allocation {} bytes, text-or-limit {} bytes",
             total.as_secs_f64() * 1e6 / samples as f64,
             lock_hold.as_secs_f64() * 1e6 / samples as f64,
             max_hold.as_secs_f64() * 1e6,
@@ -722,4 +749,93 @@ fn measure_text_capture_latency_and_allocation() {
             text_bytes,
         );
     }
+
+    for (label, columns, rows) in [
+        ("80x24", 80u16, 24u16),
+        ("200x60", 200, 60),
+        ("400x120", 400, 120),
+    ] {
+        measure(
+            label,
+            columns,
+            rows,
+            |emulator| {
+                let unicode = "界e\u{301}";
+                let mut stream = Vec::new();
+                for row in 0..rows {
+                    let prefix = format!("{row:04} representative terminal output ");
+                    stream.extend_from_slice(prefix.as_bytes());
+                    let remaining =
+                        usize::from(columns).saturating_sub(prefix.len() + unicode.len());
+                    stream.extend(std::iter::repeat_n(b'.', remaining));
+                    stream.extend_from_slice(unicode.as_bytes());
+                    if row + 1 < rows {
+                        stream.extend_from_slice(b"\r\n");
+                    }
+                }
+                emulator.feed(&stream);
+            },
+            50,
+            false,
+        );
+    }
+
+    let max_columns = super::MAX_CAPTURE_COLUMNS as u16;
+    let max_rows_at_max_columns = (super::MAX_CAPTURE_CELLS / super::MAX_CAPTURE_COLUMNS) as u16;
+    measure(
+        "max-empty 4096x512",
+        max_columns,
+        max_rows_at_max_columns,
+        |_| {},
+        10,
+        false,
+    );
+    let max_rows = super::MAX_CAPTURE_ROWS as u16;
+    let max_columns_at_max_rows = (super::MAX_CAPTURE_CELLS / super::MAX_CAPTURE_ROWS) as u16;
+    measure(
+        "max-empty 1024x2048",
+        max_columns_at_max_rows,
+        max_rows,
+        |_| {},
+        10,
+        false,
+    );
+    measure(
+        "max-filled 4096x512",
+        max_columns,
+        max_rows_at_max_columns,
+        |emulator| {
+            let mut row = Vec::with_capacity(usize::from(max_columns) + 2);
+            for index in 0..usize::from(max_columns) {
+                row.push(if index % 16 == 0 { b'#' } else { b'a' });
+            }
+            let mut stream = Vec::new();
+            for r in 0..max_rows_at_max_columns {
+                stream.extend_from_slice(&row);
+                if r + 1 < max_rows_at_max_columns {
+                    stream.extend_from_slice(b"\r\n");
+                }
+            }
+            emulator.feed(&stream);
+        },
+        5,
+        false,
+    );
+    measure(
+        "max-oversized-combining 4096x512",
+        max_columns,
+        max_rows_at_max_columns,
+        |emulator| {
+            // Put the oversized cell at the final screen cell so the capture
+            // scans the full permitted grid before stopping at the budget.
+            let row = max_rows_at_max_columns - 1;
+            let prefix = format!("\x1b[{};{}H", row + 1, max_columns);
+            emulator.feed(prefix.as_bytes());
+            emulator.feed(b"e");
+            let marks = b"\xcc\x81".repeat(super::MAX_CAPTURE_TEXT_BYTES / 2 + 1);
+            emulator.feed(&marks);
+        },
+        1,
+        true,
+    );
 }

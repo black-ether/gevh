@@ -81,6 +81,13 @@ pub enum TerminalAccessError {
         max_columns: usize,
         max_rows: usize,
     },
+    CaptureWorkLimit {
+        id: ShellId,
+        columns: usize,
+        rows: usize,
+        cells: usize,
+        max_cells: usize,
+    },
     CaptureTextLimit {
         id: ShellId,
         limit_bytes: usize,
@@ -110,6 +117,16 @@ impl std::fmt::Display for TerminalAccessError {
             } => write!(
                 f,
                 "terminal {id} capture {columns}x{rows} exceeds the {max_columns}x{max_rows} geometry limit"
+            ),
+            Self::CaptureWorkLimit {
+                id,
+                columns,
+                rows,
+                cells,
+                max_cells,
+            } => write!(
+                f,
+                "terminal {id} capture {columns}x{rows} ({cells} cells) exceeds the {max_cells}-cell work limit"
             ),
             Self::CaptureTextLimit { id, limit_bytes } => write!(
                 f,
@@ -267,6 +284,18 @@ pub(super) fn capture_error(id: ShellId, error: TextCaptureError) -> TerminalAcc
             rows,
             max_columns,
             max_rows,
+        },
+        TextCaptureError::CellLimitExceeded {
+            columns,
+            rows,
+            cells,
+            max_cells,
+        } => TerminalAccessError::CaptureWorkLimit {
+            id,
+            columns,
+            rows,
+            cells,
+            max_cells,
         },
         TextCaptureError::TextLimitExceeded { limit_bytes } => {
             TerminalAccessError::CaptureTextLimit { id, limit_bytes }

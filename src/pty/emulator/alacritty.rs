@@ -471,6 +471,7 @@ impl Engine {
         self.capture_text_with_limits(
             super::MAX_CAPTURE_COLUMNS,
             super::MAX_CAPTURE_ROWS,
+            super::MAX_CAPTURE_CELLS,
             super::MAX_CAPTURE_TEXT_BYTES,
         )
     }
@@ -479,6 +480,7 @@ impl Engine {
         &self,
         max_columns: usize,
         max_rows: usize,
+        max_cells: usize,
         max_text_bytes: usize,
     ) -> Result<ScreenText, TextCaptureError> {
         let columns = self.cols;
@@ -489,6 +491,22 @@ impl Engine {
                 rows,
                 max_columns,
                 max_rows,
+            });
+        }
+        let cells = columns
+            .checked_mul(rows)
+            .ok_or(TextCaptureError::CellLimitExceeded {
+                columns,
+                rows,
+                cells: usize::MAX,
+                max_cells,
+            })?;
+        if cells > max_cells {
+            return Err(TextCaptureError::CellLimitExceeded {
+                columns,
+                rows,
+                cells,
+                max_cells,
             });
         }
         let Ok(columns_u16) = u16::try_from(columns) else {
@@ -606,17 +624,20 @@ fn push_capture_cell(
     zerowidth: &[char],
     limit: usize,
 ) -> Result<(), TextCaptureError> {
-    let mut cell_bytes = primary.len_utf8();
-    for character in zerowidth {
-        cell_bytes = cell_bytes
-            .checked_add(character.len_utf8())
-            .ok_or(TextCaptureError::TextLimitExceeded { limit_bytes: limit })?;
-    }
-    let next = used_bytes
-        .checked_add(cell_bytes)
-        .ok_or(TextCaptureError::TextLimitExceeded { limit_bytes: limit })?;
-    if next > limit {
+    let mut remaining = limit.saturating_sub(*used_bytes);
+    let primary_bytes = primary.len_utf8();
+    if primary_bytes > remaining {
         return Err(TextCaptureError::TextLimitExceeded { limit_bytes: limit });
+    }
+    remaining -= primary_bytes;
+    let mut cell_bytes = primary_bytes;
+    for character in zerowidth {
+        let bytes = character.len_utf8();
+        if bytes > remaining {
+            return Err(TextCaptureError::TextLimitExceeded { limit_bytes: limit });
+        }
+        remaining -= bytes;
+        cell_bytes += bytes;
     }
     text.try_reserve(cell_bytes)
         .map_err(|_| TextCaptureError::AllocationFailed {
@@ -626,7 +647,7 @@ fn push_capture_cell(
     for character in zerowidth {
         text.push(*character);
     }
-    *used_bytes = next;
+    *used_bytes += cell_bytes;
     Ok(())
 }
 
