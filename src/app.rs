@@ -301,7 +301,7 @@ pub struct HitRects {
     pub layout_menu: Option<(Rect, usize)>,
     pub wall: Rect,
     pub(crate) size_buttons: Vec<(crate::bsp::PaneId, Rect, Size)>,
-    pub(crate) mode_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    pub(crate) mode_buttons: Vec<(crate::bsp::PaneId, Rect, WallMode)>,
     pub wall_scroll: usize,
     pub wall_max_scroll: usize,
     /// (event id, rect) for every tile drawn last frame.
@@ -1529,6 +1529,7 @@ impl App {
     }
 
     /// Advance one view to the next wall mode in [`WallMode::ALL`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn toggle_wall_in(&mut self, view_id: SessionViewId) {
         let target = self.win.views.get(view_id).mode.next();
         self.switch_wall_mode_in(view_id, target);

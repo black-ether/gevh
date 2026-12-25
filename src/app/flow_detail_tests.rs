@@ -171,7 +171,7 @@ fn flow_disabled_returns_to_active_round_ordinary_detail_and_context_is_unchange
     frame(&mut app, &mut terminal);
     let flow_screen = body_text(&app, &terminal, detail);
     assert!(flow_screen.contains("Turn 01 · Round 02"), "{flow_screen}");
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Context);
     frame(&mut app, &mut terminal);
     let context = body_text(&app, &terminal, detail);
     assert!(!context.contains("Turn 01 · Round 02"), "{context}");

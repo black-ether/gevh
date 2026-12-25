@@ -183,7 +183,7 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
     assert_eq!(app.detail_id(pane), Some(id.clone()));
     frame(&mut app, 160);
     assert_eq!(app.hits.file_links.len(), 1);
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Context);
     assert_eq!(app.detail_id(pane), Some(id.clone()));
     assert!(app.detail_input(pane).is_none());
     frame(&mut app, 160);
@@ -225,7 +225,7 @@ fn live_follows_late_results_across_modes_and_pin_waits_for_evidence() {
 fn live_prefers_explicit_activity_and_does_not_move_a_panned_wall() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Context);
     app.view_mut().size = Size::Micro;
     frame(&mut app, 80);
     let (pane, live) = app.hits.live_buttons[0];
@@ -405,14 +405,14 @@ fn session_progress_is_removed_from_default_round_header() {
 fn session_progress_keeps_round_and_source_positions_distinct() {
     let mut app = load("codex.jsonl");
     app.open_prompt_workspace();
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Context);
     app.view_mut().sel = Some(app.context().rows[2].start + 10);
     let context = frame(&mut app, 160);
     println!("{context}");
     assert!(context.contains("Round 03") && context.contains("first seen 00:00:11"));
     let pin = app.hits.detail_pin_buttons[0].1;
     click(&mut app, pin);
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Round);
     let pinned = frame(&mut app, 160);
     let total = app.wall_ids().len();
     let position = app
@@ -473,11 +473,11 @@ fn rendered_playback_states() {
     println!("---paused---\n{paused}");
     app.control_at(Toggle, at(7367));
     app.advance_playback(at(8300));
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Context);
     let context = frame(&mut app, 112);
     assert!(context.contains("#1 Model inference") && context.contains("21.1k"));
     app.control_at(Toggle, at(8300));
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Round);
     app.restore_appearance("color_profile=Duration");
     let track = app.hits.timeline_track.unwrap();
     pointer(
@@ -788,7 +788,7 @@ fn seek_clamps_both_walls_and_keeps_input_pin_by_source() {
     app.view_mut().size = Size::Large;
     app.view_mut().scroll = 12;
     frame(&mut app, 80);
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Context);
     app.view_mut().sel = Some(app.context().rows[2].start + 10);
     frame(&mut app, 160);
     let (pane, pin) = app.hits.detail_pin_buttons[0];
@@ -808,13 +808,13 @@ fn seek_clamps_both_walls_and_keeps_input_pin_by_source() {
         (None, 0, 0)
     );
     assert!(frame(&mut app, 80).contains("Waiting for pinned item"));
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Turn);
     frame(&mut app, 80);
     assert!(app.view().scroll <= app.hits.wall_max_scroll);
     app.seek(Duration::MAX);
     assert_eq!(app.detail_id(pane), input);
     assert!(app.detail_input(pane).is_some());
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Execution);
     assert!(frame(&mut app, 160).contains("first seen 00:00:11"));
 }
 
@@ -906,8 +906,7 @@ fn empty_execution_after_seek_has_no_selectable_slot() {
     assert_eq!(app.view().sel, None);
     app.move_sel(app.view().id(), 1, 8);
     assert_eq!(app.view().sel, None);
-    app.toggle_wall();
-    app.toggle_wall();
+    app.switch_wall_mode_in(app.view().id(), WallMode::Turn);
     app.seek(Duration::from_secs(8));
     assert!(app.view().slots > 0);
     assert_eq!(app.view().sel, Some(0));
@@ -937,8 +936,8 @@ fn seek_and_play_render_the_same_wall_colors_boundaries_and_references() {
             terminal.backend().buffer().clone()
         };
         assert_eq!(render(&mut sought), render(&mut played));
-        played.toggle_wall();
-        sought.toggle_wall();
+        played.switch_wall_mode_in(played.view().id(), WallMode::Context);
+        sought.switch_wall_mode_in(sought.view().id(), WallMode::Context);
         assert_eq!(render(&mut sought), render(&mut played));
     }
 }

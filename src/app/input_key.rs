@@ -845,6 +845,13 @@ impl App {
                     self.set_kind(pane::Kind::Detail);
                 }
             }
+            KeyCode::Char(digit @ '1'..='4')
+                if matches!(self.kind(), pane::Kind::Wall | pane::Kind::SessionTab(_)) =>
+            {
+                if let (Some(view), Some(mode)) = (view, WallMode::from_digit(digit)) {
+                    self.switch_wall_mode_in(view, mode);
+                }
+            }
             KeyCode::Char('o') => {
                 let event = if self.kind() == pane::Kind::Detail {
                     self.detail_event(pane)

@@ -35,9 +35,9 @@ const PAN_STEP: isize = 3;
 
 /// A Session wall presentation mode.
 ///
-/// Modes are ordered and cycled through [`WallMode::ALL`], so switching never assumes
-/// there are only two of them. New modes keep their inspection state in their own
-/// [`WallState`] slot.
+/// Modes are displayed and cycled through [`WallMode::ALL`], so switching never
+/// assumes there are only two of them. New modes keep their inspection state in
+/// their own [`WallState`] slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum WallMode {
     #[default]
@@ -48,8 +48,8 @@ pub(crate) enum WallMode {
 }
 
 impl WallMode {
-    /// Every mode in switching order. New modes are appended here.
-    pub(crate) const ALL: [Self; 4] = [Self::Round, Self::Context, Self::Turn, Self::Execution];
+    /// Every mode in display, number-key and switching order.
+    pub(crate) const ALL: [Self; 4] = [Self::Turn, Self::Round, Self::Execution, Self::Context];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -78,7 +78,14 @@ impl WallMode {
         }
     }
 
+    /// The mode named by number key `1`–`4` in [`WallMode::ALL`] order.
+    pub(crate) fn from_digit(digit: char) -> Option<Self> {
+        let index = usize::try_from(digit.to_digit(10)?.checked_sub(1)?).ok()?;
+        Self::ALL.get(index).copied()
+    }
+
     /// The next mode in [`WallMode::ALL`], wrapping after the last one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next(self) -> Self {
         let index = Self::ALL
             .iter()
@@ -459,13 +466,13 @@ mod tests {
 
     #[test]
     fn wall_modes_cycle_through_every_listed_mode() {
-        let mut mode = WallMode::Round;
+        let mut mode = WallMode::ALL[0];
         let mut seen = Vec::new();
         for _ in 0..WallMode::ALL.len() {
             seen.push(mode);
             mode = mode.next();
         }
         assert_eq!(seen, WallMode::ALL);
-        assert_eq!(mode, WallMode::Round);
+        assert_eq!(mode, WallMode::ALL[0]);
     }
 }

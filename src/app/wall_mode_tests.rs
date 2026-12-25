@@ -98,13 +98,13 @@ fn switching_repeatedly_between_modes_keeps_each_modes_inspection_state() {
     assert_ne!(turn_before.3, execution_before.3);
 
     for expected in [
-        WallMode::Round,
         WallMode::Context,
         WallMode::Turn,
+        WallMode::Round,
         WallMode::Execution,
-        WallMode::Round,
         WallMode::Context,
         WallMode::Turn,
+        WallMode::Round,
         WallMode::Execution,
     ] {
         app.toggle_wall_in(view);
@@ -220,8 +220,8 @@ fn mode_state_is_independent_across_multiple_views_of_one_session() {
     );
 
     for expected in [
-        WallMode::Execution,
         WallMode::Round,
+        WallMode::Execution,
         WallMode::Context,
         WallMode::Turn,
     ] {
@@ -466,4 +466,253 @@ fn existing_appearance_and_layout_preferences_stay_compatible() {
     assert!(prefs.contains("context_size=2x1\n"));
     assert!(!prefs.contains("round_size"));
     assert!(!prefs.contains("turn_size"));
+}
+
+#[test]
+fn wall_modes_display_and_cycle_in_required_order() {
+    assert_eq!(
+        WallMode::ALL,
+        [
+            WallMode::Turn,
+            WallMode::Round,
+            WallMode::Execution,
+            WallMode::Context,
+        ]
+    );
+    assert_eq!(WallMode::default(), WallMode::Round);
+
+    let mut app = App::from_session(imported_session());
+    let mut terminal = Terminal::new(TestBackend::new(200, 24)).unwrap();
+    frame(&mut app, &mut terminal);
+    let view = app.view_id(0, None).unwrap();
+
+    let mut labels: Vec<(u16, WallMode)> = app
+        .hits
+        .mode_buttons
+        .iter()
+        .filter(|(pane, _, _)| *pane == 0)
+        .map(|(_, rect, mode)| (rect.x, *mode))
+        .collect();
+    labels.sort_unstable_by_key(|(x, _)| *x);
+    assert_eq!(
+        labels.iter().map(|(_, mode)| *mode).collect::<Vec<_>>(),
+        WallMode::ALL,
+        "rendered mode labels follow display order"
+    );
+    let first = mode_button_for(&app, 0, WallMode::Turn);
+    let last = mode_button_for(&app, 0, WallMode::Context);
+    let row: String = (first.x..last.right())
+        .map(|x| terminal.backend().buffer()[(x, first.y)].symbol())
+        .collect();
+    assert_eq!(row, "Turn / Round / Execution / Context");
+
+    for mode in WallMode::ALL {
+        let label = mode_button_for(&app, 0, mode);
+        click(&mut app, label);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            app.win.views.get(view).mode,
+            mode,
+            "clicking {mode:?} selects it directly"
+        );
+        let before = inspection(&app, view);
+        click(&mut app, label);
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            inspection(&app, view),
+            before,
+            "clicking the selected {mode:?} label changes nothing"
+        );
+    }
+}
+
+#[test]
+fn direct_label_selection_preserves_per_view_and_per_mode_state() {
+    let mut app = App::from_session(imported_session());
+    let (left, right) = two_panes(&mut app, Kind::Wall);
+    let mut terminal = Terminal::new(TestBackend::new(240, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    let left_view = app.view_id(left, None).unwrap();
+    let right_view = app.view_id(right, None).unwrap();
+
+    let label = mode_button_for(&app, left, WallMode::Turn);
+    click(&mut app, label);
+    frame(&mut app, &mut terminal);
+    {
+        let state = app.win.views.get_mut(left_view).state_mut(WallMode::Turn);
+        state.size = Size::Compact;
+        state.sel = Some(0);
+        state.scroll = 0;
+        state.follow = false;
+    }
+    let label = mode_button_for(&app, right, WallMode::Execution);
+    click(&mut app, label);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Turn);
+    assert_eq!(app.win.views.get(right_view).mode, WallMode::Execution);
+    assert_eq!(
+        fields(&app, left_view, WallMode::Round).3,
+        app.win.views.get(right_view).state(WallMode::Round).follow
+    );
+
+    let left_turn = fields(&app, left_view, WallMode::Turn);
+    let right_round = fields(&app, right_view, WallMode::Round);
+    let right_execution = fields(&app, right_view, WallMode::Execution);
+    let round_label = mode_button_for(&app, left, WallMode::Round);
+    click(&mut app, round_label);
+    frame(&mut app, &mut terminal);
+    let turn_label = mode_button_for(&app, left, WallMode::Turn);
+    click(&mut app, turn_label);
+    frame(&mut app, &mut terminal);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Turn);
+    assert_eq!(fields(&app, left_view, WallMode::Turn), left_turn);
+    assert_eq!(fields(&app, right_view, WallMode::Round), right_round);
+    assert_eq!(
+        fields(&app, right_view, WallMode::Execution),
+        right_execution
+    );
+    assert_eq!(app.win.views.get(right_view).mode, WallMode::Execution);
+}
+
+#[test]
+fn number_keys_select_wall_modes_when_a_session_wall_has_focus() {
+    let mut app = App::from_session(imported_session());
+    let (left, right) = two_panes(&mut app, Kind::Wall);
+    let mut terminal = Terminal::new(TestBackend::new(240, 30)).unwrap();
+    frame(&mut app, &mut terminal);
+    let left_view = app.view_id(left, None).unwrap();
+    let right_view = app.view_id(right, None).unwrap();
+
+    app.win.layout.set_focus(left);
+    for (digit, mode) in [
+        ('1', WallMode::Turn),
+        ('2', WallMode::Round),
+        ('3', WallMode::Execution),
+        ('4', WallMode::Context),
+    ] {
+        key(&mut app, KeyCode::Char(digit));
+        assert_eq!(app.win.views.get(left_view).mode, mode, "key {digit}");
+        assert_eq!(app.win.views.get(right_view).mode, WallMode::Round);
+    }
+
+    app.win.layout.set_focus(right);
+    key(&mut app, KeyCode::Char('3'));
+    assert_eq!(app.win.views.get(right_view).mode, WallMode::Execution);
+    assert_eq!(app.win.views.get(left_view).mode, WallMode::Context);
+    frame(&mut app, &mut terminal);
+    let before = inspection(&app, right_view);
+    key(&mut app, KeyCode::Char('3'));
+    assert_eq!(inspection(&app, right_view), before);
+}
+
+#[test]
+fn wall_number_shortcuts_are_local_and_conflict_free() {
+    use crate::shortcuts::{Scope, Shortcuts};
+
+    let mut shortcuts = Shortcuts::new();
+    for digit in ['1', '2', '3', '4'] {
+        let key = KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE);
+        assert!(
+            shortcuts.resolve(key, Scope::Local).is_some(),
+            "key {digit} is a Local shortcut"
+        );
+        assert!(shortcuts.resolve(key, Scope::Global).is_none());
+        assert!(shortcuts.resolve(key, Scope::Shared).is_none());
+        assert!(shortcuts.resolve(key, Scope::Settings).is_none());
+        assert!(shortcuts.resolve(key, Scope::Prompt).is_none());
+    }
+    let preferences = shortcuts.preferences();
+    let mut originals: Vec<&str> = preferences
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .map(|(original, _)| original)
+        .collect();
+    let total = originals.len();
+    originals.sort_unstable();
+    originals.dedup();
+    assert_eq!(
+        originals.len(),
+        total,
+        "default shortcuts must not conflict"
+    );
+
+    shortcuts.restore_preferences("1 = F5\n");
+    let rebound = shortcuts
+        .resolve(
+            KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE),
+            Scope::Local,
+        )
+        .expect("rebound wall shortcut resolves");
+    assert_eq!(rebound.code, KeyCode::Char('1'));
+}
+
+#[test]
+fn number_keys_do_not_intercept_text_input_or_terminal_focus() {
+    // Notepad edits receive the digits and the Session mode stays unchanged.
+    let mut app = App::from_session(imported_session());
+    let view = app.view_id(0, None).unwrap();
+    app.switch_wall_mode_in(view, WallMode::Execution);
+    app.add_notepad_tab(0);
+    for digit in ['1', '2', '3', '4'] {
+        key(&mut app, KeyCode::Char(digit));
+    }
+    assert_eq!(app.focused_notepad_text().as_deref(), Some("1234"));
+    assert_eq!(app.win.views.get(view).mode, WallMode::Execution);
+
+    // Search query fields receive the digits and do not change the wall mode.
+    let mut app = App::from_session(imported_session());
+    let wall = app.win.layout.focus();
+    let detail = app
+        .win
+        .layout
+        .split(wall, crate::bsp::Dir::Horizontal, 0.5)
+        .unwrap();
+    app.set_kind_in(detail, Kind::Detail);
+    app.win.layout.set_focus(wall);
+    let wall_view = app.view_id(wall, None).unwrap();
+    app.switch_wall_mode_in(wall_view, WallMode::Execution);
+    assert!(app.open_session_search());
+    assert!(app
+        .session_search
+        .as_ref()
+        .is_some_and(|search| search.focused));
+    for digit in ['1', '2', '3', '4'] {
+        key(&mut app, KeyCode::Char(digit));
+    }
+    assert_eq!(
+        app.session_search
+            .as_ref()
+            .unwrap()
+            .input
+            .text
+            .iter()
+            .collect::<String>(),
+        "1234"
+    );
+    assert_eq!(app.win.views.get(wall_view).mode, WallMode::Execution);
+
+    // Editable System prompts receive the digits.
+    let mut app = App::new();
+    app.set_kind(Kind::System);
+    for digit in ['1', '2', '3', '4'] {
+        key(&mut app, KeyCode::Char(digit));
+    }
+    assert_eq!(app.prompt.text.iter().collect::<String>(), "1234");
+
+    // A focused terminal consumes the digits instead of the wall shortcut.
+    let mut app = App::from_session(imported_session());
+    let pane = app.win.layout.focus();
+    let view = app.view_id(pane, None).unwrap();
+    app.switch_wall_mode_in(view, WallMode::Execution);
+    let shell = app.insert_missing_shell(
+        pane,
+        std::path::PathBuf::from("missing-shell"),
+        "unavailable".into(),
+    );
+    app.set_kind(Kind::Shell(shell));
+    for digit in ['1', '2', '3', '4'] {
+        key(&mut app, KeyCode::Char(digit));
+    }
+    assert_eq!(app.kind(), Kind::Shell(shell));
+    assert_eq!(app.win.views.get(view).mode, WallMode::Execution);
 }

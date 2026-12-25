@@ -40,7 +40,7 @@ fn each_session_tab_and_pane_owns_a_distinct_session_view() {
     app.win.layout.set_focus(left);
     app.set_kind_in(left, Kind::SessionTab(2));
     app.toggle_wall_in(second_extra);
-    assert_eq!(app.win.views.get(second_extra).mode, WallMode::Context);
+    assert_eq!(app.win.views.get(second_extra).mode, WallMode::Execution);
     app.close_focused_tab();
     assert_eq!(app.view_id(left, Some(2)), None);
     assert!(!app.win.views.contains(second_extra));
@@ -68,13 +68,7 @@ fn two_panes_render_different_modes_in_one_frame() {
     frame(&mut app, &mut terminal);
 
     // The right pane switches itself to Context through its own mode control.
-    let button = app
-        .hits
-        .mode_buttons
-        .iter()
-        .find(|(pane, _)| *pane == right)
-        .unwrap()
-        .1;
+    let button = mode_button(&app, right);
     click(&mut app, button);
     frame(&mut app, &mut terminal);
 
@@ -155,13 +149,7 @@ fn two_session_tabs_in_one_pane_keep_their_own_modes() {
     assert_ne!(wall, extra);
 
     // S1 opens on Execution; only it switches to Context.
-    let button = app
-        .hits
-        .mode_buttons
-        .iter()
-        .find(|(pane, _)| *pane == 0)
-        .unwrap()
-        .1;
+    let button = mode_button(&app, 0);
     click(&mut app, button);
     frame(&mut app, &mut terminal);
     assert_eq!(app.win.views.get(extra).mode, WallMode::Context);
@@ -229,13 +217,7 @@ fn a_session_update_reindexes_every_view_without_moving_its_position() {
     let (left, right) = two_panes(&mut app, Kind::Wall);
     let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
     frame(&mut app, &mut terminal);
-    let button = app
-        .hits
-        .mode_buttons
-        .iter()
-        .find(|(pane, _)| *pane == right)
-        .unwrap()
-        .1;
+    let button = mode_button(&app, right);
     click(&mut app, button);
     frame(&mut app, &mut terminal);
 

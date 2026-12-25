@@ -157,7 +157,12 @@ fn drawn_tiles_index_the_projection_of_the_mode_they_draw() {
                     assert!(rect.width > 0 && rect.height > 0);
                 }
             }
-            app.toggle_wall();
+            let target = if app.view().mode.is_context() {
+                WallMode::Round
+            } else {
+                WallMode::Context
+            };
+            app.switch_wall_mode_in(app.view().id(), target);
         }
     }
 }

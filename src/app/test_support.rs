@@ -92,13 +92,17 @@ pub(super) fn wheel(app: &mut App, kind: MouseEventKind, pane: PaneId) {
     mouse(app, kind, body.x + 1, body.y + 1);
 }
 
-pub(super) fn mode_button(app: &App, pane: PaneId) -> Rect {
+pub(super) fn mode_button_for(app: &App, pane: PaneId, mode: WallMode) -> Rect {
     app.hits
         .mode_buttons
         .iter()
-        .find(|(id, _)| *id == pane)
-        .map(|(_, rect)| *rect)
-        .unwrap_or_else(|| panic!("pane {pane} drew no mode control"))
+        .find(|(id, _, button_mode)| *id == pane && *button_mode == mode)
+        .map(|(_, rect, _)| *rect)
+        .unwrap_or_else(|| panic!("pane {pane} drew no {mode:?} mode label"))
+}
+
+pub(super) fn mode_button(app: &App, pane: PaneId) -> Rect {
+    mode_button_for(app, pane, WallMode::Context)
 }
 
 pub(super) fn tab_rect(app: &App, pane: PaneId, kind: Kind) -> Rect {

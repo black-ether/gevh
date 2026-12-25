@@ -3236,9 +3236,11 @@ fn draw_pane(
                 });
                 let active_mode = app.win.views.get(view).mode;
                 let mut spans = Vec::new();
+                let mut label_x = button.x;
                 for (index, (mode, label)) in modes.into_iter().zip(labels).enumerate() {
                     if index > 0 {
                         spans.push(Span::styled(" / ", inactive));
+                        label_x = label_x.saturating_add(3);
                     }
                     spans.push(Span::styled(
                         label,
@@ -3248,9 +3250,12 @@ fn draw_pane(
                             inactive
                         },
                     ));
+                    let label_width = label.len() as u16;
+                    hits.mode_buttons
+                        .push((id, Rect::new(label_x, button.y, label_width, 1), mode));
+                    label_x = label_x.saturating_add(label_width);
                 }
                 f.render_widget(Paragraph::new(Line::from(spans)), button);
-                hits.mode_buttons.push((id, button));
             }
         }
     }
@@ -6735,7 +6740,7 @@ mod tests {
                 }
             }
         }
-        app.toggle_wall();
+        app.switch_wall_mode_in(app.view().id(), WallMode::Context);
         term.draw(|f| draw(f, &mut app)).unwrap();
         let context = term.backend().buffer().clone();
         app.session_colors.profile = ColorProfile::Rounds;

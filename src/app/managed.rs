@@ -243,6 +243,7 @@ mod tests {
     use crate::app::workspace::Lifecycle;
     use crate::app::SessionId;
     use crate::session::gev;
+    use crate::session_view::WallMode;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::{thread, time::Duration};
     fn until(app: &mut App, ready: impl Fn(&App) -> bool) {
@@ -1236,7 +1237,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             until(&mut app, |a| a.wall_ids().len() == 1);
             let first = app.detail_id(detail).unwrap();
             app.toggle_detail_pin(detail);
-            app.toggle_wall();
+            app.switch_wall_mode_in(app.view().id(), WallMode::Context);
             assert_eq!(app.context().rows.len(), 1);
             assert_eq!(app.context().count, 3);
             let selected = app.view().sel;
@@ -1268,7 +1269,7 @@ with open(sys.argv[1],'wb',buffering=0) as out:
             );
             term.draw(|f| crate::draw(f, &mut app)).unwrap();
             assert!(term.backend().to_string().contains("Observed"));
-            app.toggle_wall();
+            app.switch_wall_mode_in(app.view().id(), WallMode::Round);
             if complete {
                 let suffix = log[split..].split_once('\n').unwrap().1;
                 file.write_all(suffix.as_bytes()).unwrap();

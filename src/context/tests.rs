@@ -43,7 +43,7 @@ fn click(app: &mut App, rect: Rect) {
 
 fn toggle(app: &mut App) {
     // Context tests exercise the two established wall modes directly; the
-    // mode control itself cycles all listed modes (including Turn).
+    // mode control labels select each listed mode.
     let id = app.view().id();
     let target = if app.view().mode == WallMode::Round {
         WallMode::Context
@@ -108,7 +108,7 @@ fn origin_uses_observation_and_compaction_instead_of_text_identity() {
         Some("Summary of earlier work")
     );
     let mut app = App::from_session(s);
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().sel = None;
     let screen = render(&mut app, 80, 16);
     let fill = |i: usize| {
@@ -134,7 +134,7 @@ fn recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent(
         .inputs[0]
         .evidence = session::Evidence::HashVerified;
     let mut app = App::from_session(s);
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().sel = Some(6);
     app.open_prompt_workspace();
     let screen = render(&mut app, 120, 24);
@@ -154,7 +154,7 @@ fn recorded_copies_stay_neutral_and_missing_or_verified_evidence_is_independent(
             && text.contains("first token")
     );
     let mut app = App::from_session(load("window.jsonl"));
-    app.toggle_wall();
+    toggle(&mut app);
     app.open_prompt_workspace();
     app.view_mut().sel = Some(2);
     let screen = render(&mut app, 128, 24);
@@ -371,7 +371,7 @@ fn empty_context_keeps_demo_untouched() {
     render(&mut app, 80, 16);
     assert!(app.hits.mode_buttons.is_empty());
     let mut app = App::from_session(Session::default());
-    app.toggle_wall();
+    toggle(&mut app);
     let screen = render(&mut app, 80, 16);
     key(&mut app, KeyCode::Right);
     assert!(screen.to_string().contains("No model rounds"));
@@ -383,7 +383,7 @@ fn empty_context_keeps_demo_untouched() {
 fn input_detail_keeps_call_arguments_and_results_separate() {
     let mut app = App::from_session(load("context-window.jsonl"));
     app.open_prompt_workspace();
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().sel = Some(5);
     let screen = render(&mut app, 120, 24).to_string();
     assert!(
@@ -417,7 +417,7 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
     };
     let mut app = App::from_session(snapshot(4));
     app.open_prompt_workspace();
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().sel = Some(2);
     render(&mut app, 90, 18);
     let (pane, button) = app.hits.detail_pin_buttons[0];
@@ -449,7 +449,7 @@ fn later_sampling_shifts_slots_without_retargeting_input_or_pin() {
 #[test]
 fn every_unwrapped_slot_is_selectable_at_all_sizes() {
     let mut app = App::from_session(load("codex.jsonl"));
-    app.toggle_wall();
+    toggle(&mut app);
     for size in Size::ALL {
         app.view_mut().size = size;
         app.view_mut().sel = Some(0);
@@ -537,7 +537,7 @@ fn toolbar_cycle_and_preferences_are_mode_local() {
     reopened.restore_appearance(&prefs);
     assert_eq!(reopened.theme.label(), "Forest");
     assert_eq!(reopened.view().size, Size::Compact);
-    reopened.toggle_wall();
+    toggle(&mut reopened);
     assert_eq!(reopened.view().size, Size::Large);
 }
 
@@ -546,7 +546,7 @@ fn middle_drag_follows_both_axes_in_whole_tiles_and_releases_at_every_size() {
     use MouseButton::Middle;
     use MouseEventKind::{Down, Drag, Up};
     let mut app = App::from_session(load("codex.jsonl"));
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().sel = Some(0);
     for size in Size::ALL {
         app.view_mut().size = size;
@@ -676,7 +676,7 @@ fn manual_pan_survives_reflow_until_navigation_and_stays_in_context() {
 #[test]
 fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
     let mut app = App::from_session(load("codex.jsonl"));
-    app.toggle_wall();
+    toggle(&mut app);
     for size in Size::ALL {
         app.view_mut().size = size;
         app.view_mut().left = 0;
@@ -758,7 +758,7 @@ fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
     app.glyphs = crate::Glyphs::Emoji;
     for context in [false, true] {
         if context {
-            app.toggle_wall();
+            toggle(&mut app);
         }
         app.view_mut().sel = Some(1);
         app.view_mut().follow = false;
@@ -816,7 +816,7 @@ fn round_numbers_expand_past_ninety_nine() {
         reader.push(format!("{row}\n").as_bytes());
     }
     let mut app = App::from_session(reader.finish());
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().size = Size::Micro;
     render(&mut app, 40, 12);
     key(&mut app, KeyCode::End);
@@ -890,7 +890,7 @@ fn references_use_recorded_inputs_and_latest_at_equal_lengths_after_compaction()
     }
     let mut app = App::from_session(session);
     assert_eq!(app.context().references, [(3, 0), (2, 27812)]);
-    app.toggle_wall();
+    toggle(&mut app);
     let frame = render(&mut app, 80, 20);
     let text = axis(&app, &frame);
     assert!(text.contains("↑0") && text.contains("↑27.8k"), "{text}");
@@ -901,7 +901,7 @@ fn references_use_recorded_inputs_and_latest_at_equal_lengths_after_compaction()
     assert!(text.contains("↑0"), "{text}");
     assert!(!text.contains("19.4k"));
     let mut app = App::from_session(load("gev/need/events.jsonl"));
-    app.toggle_wall();
+    toggle(&mut app);
     let frame = render(&mut app, 40, 12);
     assert!(axis(&app, &frame).contains("unavailable"));
 }
@@ -919,7 +919,7 @@ fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
         r.usage = Some(serde_json::json!({"input_tokens":90_000-i*1000,"total_tokens":100_000}));
     }
     let mut app = App::from_session(session);
-    app.toggle_wall();
+    toggle(&mut app);
     let refs = app.context().references.clone();
     assert_eq!(refs.len(), 4);
     assert_eq!(refs[0], (41, 49000));
@@ -967,7 +967,7 @@ fn sampled_markers_share_the_dot_column_and_ignore_vertical_scroll() {
 #[test]
 fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
     let mut app = App::from_session(load("codex.jsonl"));
-    app.toggle_wall();
+    toggle(&mut app);
     key(&mut app, KeyCode::End);
     let latest = app.context().rows.last().unwrap();
     let dot = latest.dot;
@@ -1005,7 +1005,7 @@ fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
 #[test]
 fn narrow_footer_gives_the_latest_count_precedence_over_the_legend() {
     let mut app = App::from_session(load("codex.jsonl"));
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().size = Size::Micro;
     // Three panes leave just seven cells inside the first wall.
     for ratio in [0.5, 0.45] {
@@ -1037,7 +1037,7 @@ fn offscreen_priority_tracks_latest_recorded_input_across_compaction_and_updates
         r.usage = Some(serde_json::json!({"input_tokens":input,"total_tokens":999999}));
     }
     let mut app = App::from_session(session);
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().size = Size::Micro;
     let frame = render(&mut app, 40, 12);
     let text = axis(&app, &frame);
@@ -1095,7 +1095,7 @@ fn crowded_labels_keep_the_latest_and_never_overprint() {
         r.usage = Some(serde_json::json!({"input_tokens":106_616+i*100}));
     }
     let mut app = App::from_session(session);
-    app.toggle_wall();
+    toggle(&mut app);
     app.view_mut().size = Size::Micro;
     let frame = render(&mut app, 40, 12);
     let text = axis(&app, &frame);

@@ -1082,16 +1082,20 @@ impl App {
                     }
                     return;
                 }
-                if let Some(&(pane, _)) = self
-                    .hits
-                    .mode_buttons
-                    .iter()
-                    .find(|(_, r)| r.contains(point))
+                if let Some(&(pane, _, mode)) =
+                    self.hits.mode_buttons.iter().find(|(owner, r, _)| {
+                        r.contains(point)
+                            && matches!(
+                                self.kind_in(*owner),
+                                crate::app::pane::Kind::Wall
+                                    | crate::app::pane::Kind::SessionTab(_)
+                            )
+                    })
                 {
                     self.win.layout.set_focus(pane);
                     if let Some(view) = self.session_view(pane) {
                         self.note_session_input(view);
-                        self.toggle_wall_in(view);
+                        self.switch_wall_mode_in(view, mode);
                     }
                     return;
                 }
