@@ -2,6 +2,7 @@ Agent: DeepSeek-V4.1-Flash-1214 (pi coding agent)
 Start time: 2026-12-25T11:38:04+08:00
 End time: 2026-12-25T12:08:22+08:00
 
+- Q5.4a-E1 verdict: ACCEPT.
 - Outcome: done. Context retention now uses one authoritative revision-scoped calculation that requires a strictly earlier round, shared by interactive Context Detail, SessionAccess/Markdown and internal Context projections. The current-round false retention classification is removed without changing occurrence identity, evidence, ordering, serialization, playback or live-preparation behavior.
 
 ## Requirements checklist
@@ -17,6 +18,7 @@ End time: 2026-12-25T12:08:22+08:00
 - [x] Compare frozen 45-, 171- and 535-round recordings with accepted baseline and classify artifact differences.
 - [x] Measure Context projection construction and access costs in release to ensure no repeated session-wide scans.
 - [x] Record implementation, verification and limitations in task record, commit locally, await independent evaluation.
+- [x] Q5.4a-E1 acceptance recorded: accepted production revision `b72445f493b2d7035549f1ea7e22ee4416e7dc56`, closing record `0dda0e3c55bfa5a55d6f4a81cdd22bcb81a25cad`.
 
 ## What changed
 
