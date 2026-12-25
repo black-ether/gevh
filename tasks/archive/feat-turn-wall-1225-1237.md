@@ -2,6 +2,7 @@ Agent: DeepSeek-V4.1-Flash-1214 (pi coding agent)
 Start time: 2026-12-25T12:37:00+08:00
 End time: 2026-12-25T13:24:45+08:00
 
+- Q5.4b-E1 verdict: ACCEPT.
 - Outcome: done. Turn is now a third selectable wall mode alongside Round and Context over the existing revision-scoped `TurnProjection`. One compact brick represents one semantic Turn, Turn Detail is a concise turn-oriented document with bounded child-round references, and existing Round/Context presentation, artifacts and behavior remain unchanged. No Execution wall was implemented.
 
 ## Requirements checklist
@@ -15,6 +16,7 @@ End time: 2026-12-25T13:24:45+08:00
 - [x] Measure Turn wall preparation, Turn Detail construction and live-update costs in release mode.
 - [x] Run complete serial Windows regression suite, clippy/fmt checks as applicable.
 - [x] Record implementation, verification, measurements and limitations in task record; commit locally; await independent evaluation.
+- [x] Q5.4b-E1 acceptance recorded: accepted production revision `1648eee465c7f80132d03a1bc6db2252a2466ab9`, closing record `b744339c4343e8a1a481a532735cdf8f3a3c5e4e`.
 
 ## What changed
 
