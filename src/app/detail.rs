@@ -338,6 +338,7 @@ pub(crate) struct DetailView {
     pub(crate) pinned: Option<DetailTarget>,
     pub(crate) viewport: TextViewport,
     pub(crate) flow: FlowPane,
+    pub(crate) cache: crate::execution::DetailCache,
 }
 
 fn detail_copy_status_label(view: &crate::session::semantic::SemanticActivity<'_>) -> &'static str {
@@ -586,6 +587,33 @@ impl App {
         })
     }
 
+    /// Complete cache identity for a non-Flow Detail document and layout.
+    pub(crate) fn detail_document_cache_key(
+        &self,
+        pane: crate::bsp::PaneId,
+        width: u16,
+        context: bool,
+        event_index: usize,
+        target: Option<DetailTarget>,
+        palette: crate::appearance::Palette,
+    ) -> Option<crate::execution::DetailDocumentKey> {
+        let selection = self.detail_document_key(pane, false, width, target)?;
+        let view = self.detail_view(pane)?;
+        let focused = view.viewport.focused_section().map(str::to_owned);
+        let record = self.ws.get(selection.session)?;
+        let reveal = crate::execution::detail_reveal_key(record.playback(), self.win.reveal_rate);
+        let live_seconds = record.live().map(|live| live.seconds);
+        Some(crate::execution::DetailDocumentKey {
+            selection,
+            context,
+            palette,
+            focused,
+            reveal,
+            live_seconds,
+            event_index,
+        })
+    }
+
     /// Verify a Detail selection still belongs to the pane's current document.
     pub(crate) fn detail_selection_current(&self) -> bool {
         let Some((pane, key)) = self.selection.as_ref().and_then(|selection| {
@@ -731,7 +759,7 @@ impl App {
                     surface.pane == pane && surface.kind == pane::Kind::Detail && surface.key == key
                 })
                 .and_then(|surface| surface.logical_lines.as_ref())
-                .map(|lines| crate::selection::selected_text_from_lines(lines, &anchor, &end))
+                .map(|lines| lines.selected_text(&anchor, &end))
         };
         if let Some(text) = text {
             if let Some(selection) = self.selection.as_mut() {
@@ -1329,12 +1357,16 @@ impl App {
             view.viewport.set_event_without_reset(event);
         } else {
             let was_flow = view.flow.initialized;
+            let previous_event = view.viewport.event.clone();
             view.flow.reset_navigation();
             view.viewport.clear_flow_scroll();
             if was_flow {
                 view.viewport = TextViewport::default();
             }
-            view.viewport.show(event);
+            view.viewport.show(event.clone());
+            if was_flow || previous_event != event {
+                view.cache.clear();
+            }
         }
         view
     }

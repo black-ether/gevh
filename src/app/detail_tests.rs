@@ -517,3 +517,183 @@ fn answer_viewports_have_independent_wrap_limits_and_page_heights() {
     frame(&mut app, &mut terminal);
     assert_eq!(app.answer_view(right).unwrap().scroll, scroll);
 }
+
+#[test]
+fn nonflow_detail_cache_reuses_document_and_layout_and_invalidates_on_inputs() {
+    use crate::detail_settings::{SectionKind, SectionState};
+    use crate::session_view::WallMode;
+
+    let mut app = App::from_session(imported_session());
+    let wall = app.win.layout.focus();
+    let detail = app.win.layout.split(wall, Dir::Horizontal, 0.58).unwrap();
+    app.set_kind_in(detail, Kind::Detail);
+    let view = app.view().id();
+    app.switch_wall_mode_in(view, WallMode::Context);
+    let slot = app
+        .context()
+        .rows
+        .iter()
+        .find(|row| row.start != row.dot)
+        .expect("fixture needs a context input")
+        .start;
+    app.win.views.get_mut(view).sel = Some(slot);
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    frame(&mut app, &mut terminal);
+    let counts = |app: &App| {
+        let cache = &app.detail_view(detail).expect("detail state").cache;
+        (
+            cache.document_builds(),
+            cache.layout_builds(),
+            cache.cached_layout_count(),
+            cache.retained_bytes(),
+        )
+    };
+    let (docs, layouts, cached_layouts, retained) = counts(&app);
+    assert_eq!(docs, 1, "initial frame builds the document once");
+    assert!(layouts >= 1 && layouts <= 2);
+    assert!(cached_layouts <= 2);
+    assert!(
+        retained > 0,
+        "cache reports retained document/layout memory"
+    );
+
+    // Ordinary repeated redraws do neither document construction nor layout.
+    for _ in 0..5 {
+        frame(&mut app, &mut terminal);
+    }
+    assert_eq!(
+        counts(&app).0,
+        docs,
+        "unchanged redraw rebuilt the document"
+    );
+    assert_eq!(
+        counts(&app).1,
+        layouts,
+        "unchanged redraw recomputed the layout"
+    );
+
+    // Scrolling and text selection are transient presentation state.
+    app.prepare_detail(detail).viewport.scroll = 2;
+    frame(&mut app, &mut terminal);
+    assert_eq!(counts(&app).0, docs);
+    assert_eq!(counts(&app).1, layouts);
+    app.prepare_detail(detail).viewport.scroll = 0;
+    frame(&mut app, &mut terminal);
+    assert_eq!(counts(&app).0, docs);
+    assert_eq!(counts(&app).1, layouts);
+
+    // Context dragging changes wall pan only; the Detail document/layout stay cached.
+    let area = wall_body(&app, wall);
+    let (cx, cy) = (area.x + area.width / 2, area.y + area.height / 2);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Middle), cx, cy);
+    for i in 1..=4u16 {
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Middle),
+            cx.saturating_sub(i * 3),
+            cy.saturating_sub(i),
+        );
+        frame(&mut app, &mut terminal);
+        assert_eq!(counts(&app).0, docs, "Context drag rebuilt the document");
+        assert_eq!(counts(&app).1, layouts, "Context drag recomputed layout");
+    }
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Middle), cx, cy);
+
+    // A width change replaces the document/layout only when width changes.
+    terminal.resize(Rect::new(0, 0, 132, 32)).unwrap();
+    terminal.backend_mut().resize(132, 32);
+    frame(&mut app, &mut terminal);
+    let (docs_w, layouts_w, cached_w, _) = counts(&app);
+    assert_eq!(docs_w, docs + 1, "width change must invalidate document");
+    assert!(layouts_w > layouts, "width change must recompute layout");
+    assert!(cached_w <= 2, "cache keeps at most two width layouts");
+
+    // Disclosure/settings/metadata affect rendered content and invalidate.
+    app.detail_view_mut(detail).viewport.metadata = true;
+    frame(&mut app, &mut terminal);
+    let docs_m = counts(&app).0;
+    assert_eq!(docs_m, docs_w + 1, "metadata view invalidation");
+
+    app.detail_settings
+        .set_section(SectionKind::Metadata, SectionState::Open);
+    frame(&mut app, &mut terminal);
+    let docs_s = counts(&app).0;
+    assert_eq!(docs_s, docs_m + 1, "settings invalidation");
+
+    app.detail_view_mut(detail)
+        .viewport
+        .focus_section_path(&["detail-section".to_owned()]);
+    frame(&mut app, &mut terminal);
+    let docs_e = counts(&app).0;
+    assert_eq!(docs_e, docs_s + 1, "disclosure/reveal invalidation");
+
+    // Snapshot revision replacement invalidates the single retained document.
+    app.ws.default_session_mut().reproject();
+    frame(&mut app, &mut terminal);
+    let docs_r = counts(&app).0;
+    assert_eq!(docs_r, docs_e + 1, "revision invalidation");
+    assert!(counts(&app).2 <= 2, "retained layouts stay bounded");
+
+    // Navigating to another target replaces rather than accumulating caches.
+    let other_slot = app
+        .context()
+        .rows
+        .iter()
+        .find(|row| row.start != row.dot && row.start != slot)
+        .map(|row| row.start)
+        .unwrap_or_else(|| app.context().rows[0].dot);
+    app.win.views.get_mut(view).sel = Some(other_slot);
+    frame(&mut app, &mut terminal);
+    let docs_t = counts(&app).0;
+    assert_eq!(docs_t, docs_r + 1, "target change invalidation");
+    assert!(counts(&app).2 <= 2);
+
+    // Removing the session purges dependent Detail state and its cache.
+    let session = app.ws.default_id_for_test();
+    assert!(app.remove_session_record(session));
+    assert_eq!(
+        app.detail_view(detail)
+            .map_or(0, |view| view.cache.retained_bytes()),
+        0,
+        "session removal released cached detail resources"
+    );
+}
+
+#[test]
+fn independent_detail_panes_keep_independent_nonflow_caches() {
+    use crate::session_view::WallMode;
+
+    let mut app = App::from_session(imported_session());
+    let (left, right) = two_panes(&mut app, Kind::Detail);
+    let view = app.view().id();
+    app.switch_wall_mode_in(view, WallMode::Context);
+    let slot = app
+        .context()
+        .rows
+        .iter()
+        .find(|row| row.start != row.dot)
+        .expect("fixture needs a context input")
+        .start;
+    app.win.views.get_mut(view).sel = Some(slot);
+    let mut terminal = Terminal::new(TestBackend::new(160, 36)).unwrap();
+    frame(&mut app, &mut terminal);
+    let counts = |app: &App, pane| {
+        let cache = &app.detail_view(pane).expect("detail state").cache;
+        (cache.document_builds(), cache.layout_builds())
+    };
+    let left_before = counts(&app, left);
+    let right_before = counts(&app, right);
+    assert_eq!(left_before.0, 1);
+    assert_eq!(right_before.0, 1);
+    app.prepare_detail(left).viewport.scroll = 3;
+    frame(&mut app, &mut terminal);
+    assert_eq!(counts(&app, left), left_before);
+    assert_eq!(counts(&app, right), right_before);
+    let right_key_before = app.detail_view(right).unwrap().cache.retained_bytes();
+    app.ws.default_session_mut().reproject();
+    frame(&mut app, &mut terminal);
+    assert!(counts(&app, left).0 > left_before.0);
+    assert!(counts(&app, right).0 > right_before.0);
+    assert!(app.detail_view(right).unwrap().cache.retained_bytes() > 0);
+    assert!(right_key_before > 0);
+}

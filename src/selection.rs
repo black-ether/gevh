@@ -6,6 +6,7 @@
 //! scrolling never invalidates them; only a changed document key does.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
 use unicode_width::UnicodeWidthStr;
@@ -87,8 +88,50 @@ pub(crate) struct DetailSurfaceRow {
     pub cells: Vec<DetailSurfaceCell>,
 }
 
+/// Selection text for an ordinary Detail surface: fixed header rows captured
+/// from the frame and the cached document's logical body lines. Body text is
+/// shared by Arc so a redraw never clones the full document.
+#[derive(Clone)]
+pub(crate) struct DetailSurfaceText {
+    pub fixed: Vec<String>,
+    pub body: Arc<Vec<String>>,
+}
+
+impl DetailSurfaceText {
+    pub(crate) fn selected_text(&self, start: &DocPosition, end: &DocPosition) -> String {
+        let (start, end) = if end.key() < start.key() {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        let fixed_len = self.fixed.len();
+        if end.line < fixed_len {
+            return selected_text_from_lines(&self.fixed, start, end);
+        }
+        if start.line >= fixed_len {
+            let mut start = start.clone();
+            let mut end = end.clone();
+            start.line -= fixed_len;
+            end.line -= fixed_len;
+            return selected_text_from_lines(&self.body, &start, &end);
+        }
+        let fixed_part = extract_line_range(
+            &self.fixed,
+            start.line,
+            Some(start.char),
+            fixed_len.saturating_sub(1),
+            None,
+        );
+        let body_end_line = end.line - fixed_len;
+        let body_part = extract_line_range(&self.body, 0, None, body_end_line, Some(end.char));
+        let mut lines = fixed_part;
+        lines.extend(body_part);
+        lines.join("\n")
+    }
+}
+
 /// Bounded visible-row mapping for one Detail text area in the last frame.
-/// Ordinary Detail also carries its current logical lines for on-demand copy;
+/// Ordinary Detail also carries its cached logical lines for on-demand copy;
 /// Flow keeps only the visible rows and resolves off-screen text from the cache.
 #[derive(Clone)]
 pub(crate) struct DetailSurface {
@@ -96,7 +139,7 @@ pub(crate) struct DetailSurface {
     pub kind: Kind,
     pub key: DetailDocKey,
     pub rows: Vec<DetailSurfaceRow>,
-    pub logical_lines: Option<Vec<String>>,
+    pub logical_lines: Option<DetailSurfaceText>,
 }
 
 impl DetailSurface {

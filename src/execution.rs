@@ -14,6 +14,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 mod reveal;
@@ -332,13 +333,12 @@ pub(crate) fn wrapped_rows(line: &Line<'static>, width: u16) -> Vec<WrappedRow> 
         let untrimmed_overflow =
             pending_line.is_empty() && word_width + whitespace_width + symbol_width > max;
         if word_found || untrimmed_overflow {
-            if !pending_line.is_empty() {
-                pending_line.extend(pending_whitespace.drain(..));
-                line_width += whitespace_width;
-            }
+            // `trim: false` always retains whitespace, even at the start of a
+            // line; this mirrors ratatui's WordWrapper packing exactly.
+            pending_line.extend(pending_whitespace.drain(..));
+            line_width += whitespace_width;
             pending_line.append(&mut pending_word);
             line_width += word_width;
-            pending_whitespace.clear();
             whitespace_width = 0;
             word_width = 0;
         }
@@ -398,6 +398,272 @@ pub(crate) fn wrapped_rows(line: &Line<'static>, width: u16) -> Vec<WrappedRow> 
         .collect()
 }
 
+/// Stable identity of one prepared non-Flow Detail document. The selection
+/// key already carries session/resource identity, snapshot revision, target,
+/// settings, metadata expansion, disclosure/reveal state and layout width;
+/// the remaining fields cover presentation and playback/live content inputs
+/// that do not affect the selection document identity.
+#[derive(Clone, PartialEq)]
+pub(crate) struct DetailDocumentKey {
+    pub(crate) selection: crate::selection::DetailDocKey,
+    pub(crate) context: bool,
+    pub(crate) palette: Palette,
+    pub(crate) focused: Option<String>,
+    pub(crate) reveal: Option<DetailRevealKey>,
+    pub(crate) live_seconds: Option<u64>,
+    pub(crate) event_index: usize,
+}
+
+/// One non-Flow Detail document and its selection text. Built once until its
+/// key changes; search highlighting and viewport scrolling stay transient.
+pub(crate) struct DetailDocument {
+    pub(crate) key: DetailDocumentKey,
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) maps: Vec<LineMap>,
+    pub(crate) sections: Vec<DetailSection>,
+    pub(crate) pending: bool,
+    pub(crate) logical_lines: Arc<Vec<String>>,
+    pub(crate) header_lines: Vec<String>,
+}
+
+impl DetailDocument {
+    pub(crate) fn new(
+        key: DetailDocumentKey,
+        lines: Vec<Line<'static>>,
+        maps: Vec<LineMap>,
+        sections: Vec<DetailSection>,
+        pending: bool,
+        header_lines: Vec<String>,
+    ) -> Self {
+        let logical_lines = Arc::new(
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect()
+                })
+                .collect(),
+        );
+        Self {
+            key,
+            lines,
+            maps,
+            sections,
+            pending,
+            logical_lines,
+            header_lines,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let text: usize = self
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.len())
+            .sum();
+        let maps: usize = self
+            .maps
+            .iter()
+            .map(|map| map.source.len() * std::mem::size_of::<Option<usize>>())
+            .sum();
+        let logical: usize = self
+            .logical_lines
+            .iter()
+            .map(|line| line.len())
+            .sum::<usize>()
+            + self.logical_lines.len() * std::mem::size_of::<String>();
+        let sections: usize = self
+            .sections
+            .iter()
+            .map(|section| section.key.len() + std::mem::size_of::<DetailSection>())
+            .sum();
+        let header: usize = self
+            .header_lines
+            .iter()
+            .map(|line| line.len() + std::mem::size_of::<String>())
+            .sum();
+        text + maps
+            + logical
+            + sections
+            + header
+            + self.lines.len() * std::mem::size_of::<Line<'static>>()
+            + self.maps.len() * std::mem::size_of::<LineMap>()
+    }
+}
+
+/// Wrapped geometry for one document at one width. The per-line wrapped rows
+/// are reused for painting, search row lookup and selection hit mapping.
+pub(crate) struct DetailLayout {
+    pub(crate) width: u16,
+    pub(crate) heights: Vec<usize>,
+    pub(crate) starts: Vec<usize>,
+    pub(crate) rows: Vec<Vec<WrappedRow>>,
+    pub(crate) content_rows: usize,
+}
+
+impl DetailLayout {
+    fn build(doc: &DetailDocument, width: u16) -> Self {
+        let rows = if width == 0 {
+            vec![Vec::new(); doc.lines.len()]
+        } else {
+            doc.lines
+                .iter()
+                .map(|line| wrapped_rows(line, width))
+                .collect()
+        };
+        let heights: Vec<usize> = rows.iter().map(Vec::len).collect();
+        let mut starts = Vec::with_capacity(heights.len());
+        let mut total = 0usize;
+        for height in &heights {
+            starts.push(total);
+            total += height;
+        }
+        Self {
+            width,
+            heights,
+            starts,
+            rows,
+            content_rows: total,
+        }
+    }
+
+    pub(crate) fn row_for_char(&self, line: usize, target: usize) -> usize {
+        let Some(rows) = self.rows.get(line) else {
+            return 0;
+        };
+        rows.iter()
+            .position(|row| {
+                row.cells
+                    .iter()
+                    .any(|cell| target >= cell.char_start && target < cell.char_end)
+            })
+            .unwrap_or_else(|| rows.len().saturating_sub(1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let cells: usize = self
+            .rows
+            .iter()
+            .flat_map(|rows| rows.iter())
+            .map(|row| {
+                row.cells.len() * std::mem::size_of::<WrappedCell>()
+                    + std::mem::size_of::<WrappedRow>()
+            })
+            .sum();
+        cells
+            + self.heights.len() * std::mem::size_of::<usize>()
+            + self.starts.len() * std::mem::size_of::<usize>()
+            + self.rows.len() * std::mem::size_of::<Vec<WrappedRow>>()
+    }
+}
+
+/// Non-Flow Detail cache owned by one Detail tab. At most one document and two
+/// width layouts (outer width and scrollbar-reduced width) are retained. The
+/// owning view's removal or session purge drops the whole cache; navigation
+/// replaces the single document rather than accumulating revisions.
+#[derive(Default)]
+pub(crate) struct DetailCache {
+    document: Option<Arc<DetailDocument>>,
+    layouts: Vec<Arc<DetailLayout>>,
+    #[cfg(test)]
+    document_builds: usize,
+    #[cfg(test)]
+    layout_builds: usize,
+}
+
+impl DetailCache {
+    pub(crate) fn clear(&mut self) {
+        self.document = None;
+        self.layouts.clear();
+    }
+
+    pub(crate) fn has_document(&self) -> bool {
+        self.document.is_some()
+    }
+
+    pub(crate) fn document(&self, key: &DetailDocumentKey) -> Option<Arc<DetailDocument>> {
+        self.document
+            .as_ref()
+            .filter(|document| &document.key == key)
+            .cloned()
+    }
+
+    pub(crate) fn install_document(&mut self, document: Arc<DetailDocument>) {
+        self.document = Some(document);
+        self.layouts.clear();
+        #[cfg(test)]
+        {
+            self.document_builds += 1;
+        }
+    }
+
+    pub(crate) fn layout(
+        &mut self,
+        document: &Arc<DetailDocument>,
+        width: u16,
+    ) -> Arc<DetailLayout> {
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, document))
+        {
+            if let Some(layout) = self.layouts.iter().find(|layout| layout.width == width) {
+                return layout.clone();
+            }
+        }
+        let layout = Arc::new(DetailLayout::build(document, width));
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, document))
+        {
+            self.layouts.push(layout.clone());
+            if self.layouts.len() > 2 {
+                self.layouts.remove(0);
+            }
+            #[cfg(test)]
+            {
+                self.layout_builds += 1;
+            }
+        }
+        layout
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let document = self
+            .document
+            .as_ref()
+            .map_or(0, |document| document.retained_bytes());
+        let layouts: usize = self
+            .layouts
+            .iter()
+            .map(|layout| layout.retained_bytes())
+            .sum();
+        document + layouts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn document_builds(&self) -> usize {
+        self.document_builds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layout_builds(&self) -> usize {
+        self.layout_builds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_layout_count(&self) -> usize {
+        self.layouts.len()
+    }
+}
+
 /// Locate the visual row of a character index inside one wrapped line,
 /// matching ratatui's Paragraph WordWrapper behavior with `trim: false`.
 pub(crate) fn wrapped_row_for_char(line: &Line<'static>, width: u16, target: usize) -> usize {
@@ -426,11 +692,23 @@ fn symbol_width(symbol: &str) -> u16 {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FlowRevealKey {
+pub(crate) struct DetailRevealKey {
     open: bool,
     playing: bool,
     elapsed_ns: u128,
     rate: u32,
+}
+
+pub(crate) fn detail_reveal_key(
+    player: Option<&crate::session::playback::Playback>,
+    rate: u32,
+) -> Option<DetailRevealKey> {
+    player.map(|player| DetailRevealKey {
+        open: player.open().is_some(),
+        playing: player.playing(),
+        elapsed_ns: player.elapsed().as_nanos(),
+        rate,
+    })
 }
 
 /// Borrowed inputs shared by all bounded Flow document preparations in one
@@ -449,13 +727,8 @@ pub(crate) struct FlowContext<'a> {
 }
 
 impl FlowContext<'_> {
-    fn reveal_key(&self) -> Option<FlowRevealKey> {
-        self.player.map(|player| FlowRevealKey {
-            open: player.open().is_some(),
-            playing: player.playing(),
-            elapsed_ns: player.elapsed().as_nanos(),
-            rate: self.rate,
-        })
+    fn reveal_key(&self) -> Option<DetailRevealKey> {
+        detail_reveal_key(self.player, self.rate)
     }
 }
 
@@ -467,7 +740,7 @@ struct FlowDocKey {
     focused: Option<String>,
     expansion: BTreeMap<String, bool>,
     section_reveals: BTreeSet<String>,
-    reveal: Option<FlowRevealKey>,
+    reveal: Option<DetailRevealKey>,
     palette: Palette,
 }
 

@@ -1228,6 +1228,7 @@ impl App {
                 .is_some_and(|target| placeholders.contains(&target.session))
             {
                 detail.pinned = None;
+                detail.cache.clear();
             }
             if detail
                 .viewport
@@ -1236,6 +1237,7 @@ impl App {
                 .is_none_or(|target| placeholders.contains(&target.session))
             {
                 detail.viewport = Default::default();
+                detail.cache.clear();
             }
         }
     }

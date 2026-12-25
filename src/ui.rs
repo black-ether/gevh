@@ -4531,6 +4531,20 @@ fn draw_search_bar(
     })
 }
 
+enum DetailPlaceholder {
+    Blank,
+    ExecutionUnavailable,
+    TurnUnavailable,
+}
+
+struct DetailBuild {
+    lines: Vec<Line<'static>>,
+    maps: Vec<crate::execution::LineMap>,
+    sections: Vec<crate::execution::DetailSection>,
+    pending: bool,
+    header_lines: Vec<String>,
+}
+
 fn draw_detail_content(
     f: &mut Frame,
     app: &mut App,
@@ -4541,6 +4555,9 @@ fn draw_detail_content(
 ) {
     let in_context = app.detail_mode().is_context();
     let pinned = app.prepare_detail(pane).pinned.is_some();
+    let detail_tab = app
+        .detail_tab_id(pane)
+        .expect("prepared Detail pane has a Detail tab");
     let event_index = app.detail_event_index(pane);
     let detail_session = app.detail_session(pane);
     let (has_snapshot, has_playback, has_live) = detail_session
@@ -4659,10 +4676,18 @@ fn draw_detail_content(
             .is_some_and(|view| view.viewport.metadata)
         && app.prepare_flow_draw(pane, body.width, body.height, &palette)
     {
+        if let Some(view) = app.win.details.get_mut(&detail_tab) {
+            if view.cache.has_document() {
+                view.cache.clear();
+            }
+        }
         draw_flow_detail(f, app, pane, body, bg, &palette, hits);
         return;
     }
     let Some(index) = event_index else {
+        if let Some(view) = app.win.details.get_mut(&detail_tab) {
+            view.cache.clear();
+        }
         if let Some(live) = detail_session
             .and_then(|session| app.ws.get(session))
             .and_then(|record| record.live())
@@ -4747,6 +4772,10 @@ fn draw_detail_content(
             Some((s, view))
         })
     };
+    let has_imported = imported.is_some();
+    let playback_deadline = detail_record
+        .and_then(|record| record.playback())
+        .and_then(|player| player.frame_deadline());
     let demo_clock = detail_record.map_or(0, |record| record.demo_clock());
     let demo_io = detail_record
         .and_then(|record| record.events().get(index))
@@ -4855,38 +4884,274 @@ fn draw_detail_content(
                 .and_then(|id| s.access().round(id))
                 .is_some()
     });
-    let (round_header_lines, mut prepared_round) = if is_round_target {
-        imported
-            .as_ref()
-            .and_then(|(s, _)| {
-                target_activity
-                    .as_deref()
-                    .and_then(|id| s.access().round(id))
-                    .map(|round| {
+
+    let spend = tokens.map_or_else(String::new, |n| {
+        format!(
+            "tokens {}{}  ",
+            short_tokens(n),
+            if n > crate::data::EXPENSIVE_TOKENS {
+                " (!)"
+            } else {
+                ""
+            }
+        )
+    });
+    let state = if let Some(i) = input {
+        format!("{:?}  ", i.item.evidence)
+    } else if let Some((_, view)) = &imported {
+        use crate::session::semantic::Content;
+        let label = match (&view.content, st) {
+            (Content::Message(_), Status::Unknown) => "recorded",
+            (Content::Model(m), Status::Unknown) if m.response_recorded => "Response recorded",
+            (Content::Tool(t), Status::Unknown) if !t.results.is_empty() => "Result recorded",
+            _ => st_label(st),
+        };
+        format!("{label}  ")
+    } else {
+        format!("{} {}  ", st_label(st), demo_io)
+    };
+    let number = input.map_or_else(
+        || format!("#{id} "),
+        |i| format!("R{:02}·{} ", i.number, i.index + 1),
+    );
+    let mut timing = timing;
+    let mut body_timing = None;
+    let title = if imported.is_some() {
+        let available = (body.width as usize).saturating_sub(number.width() + state.width() + 2);
+        if !timing.is_empty() && title.width() + timing.width() > available {
+            body_timing = Some(std::mem::take(&mut timing));
+        }
+        let room = if timing.is_empty() {
+            available + 2 // The two spaces after the status need no room at the right edge.
+        } else {
+            available.saturating_sub(timing.width())
+        };
+        shorten(&title, room.max(10))
+    } else {
+        title
+    };
+
+    let doc_width = body.width;
+    let cache_key = app.detail_document_cache_key(
+        pane,
+        doc_width,
+        in_context,
+        index,
+        app.detail_id(pane),
+        palette,
+    );
+    let cache_key = cache_key.expect("resolved non-Flow Detail has a cache key");
+    let mut deferred = None;
+    let doc = if let Some(cached) = app
+        .detail_view(pane)
+        .and_then(|view| view.cache.document(&cache_key))
+    {
+        cached
+    } else {
+        let built: Result<DetailBuild, DetailPlaceholder> = (|| {
+            let playback_for_detail = detail_record.and_then(|record| record.playback());
+            if supplementary_target {
+                let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
+                    return Err(DetailPlaceholder::Blank);
+                };
+                let (section_expansion, section_reveals, focused_section) = app
+                    .detail_view(pane)
+                    .map(|view| {
+                        (
+                            view.viewport.section_expansion().clone(),
+                            view.viewport.section_reveals().clone(),
+                            view.viewport.focused_section().map(str::to_owned),
+                        )
+                    })
+                    .unwrap_or_default();
+                let (mut lines, mut maps, mut sections, pending) = if expanded {
+                    let lines = crate::execution::supplementary_metadata(s);
+                    let maps = synthetic_maps(lines.len());
+                    (lines, maps, Vec::new(), false)
+                } else {
+                    let rendered = crate::execution::supplementary_playback_detail_with_settings(
+                        s,
+                        &palette,
+                        playback_for_detail,
+                        app.win.reveal_rate,
+                        &app.detail_settings,
+                        (
+                            &section_expansion,
+                            &section_reveals,
+                            focused_section.as_deref(),
+                        ),
+                    );
+                    (
+                        rendered.lines,
+                        rendered.maps,
+                        rendered.sections,
+                        rendered.pending,
+                    )
+                };
+                if !expanded && app.metadata_section_visible() {
+                    append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
+                        crate::execution::supplementary_metadata(s)
+                    });
+                    pad_maps(&mut maps, lines.len());
+                }
+                return Ok(DetailBuild {
+                    lines,
+                    maps,
+                    sections,
+                    pending,
+                    header_lines: Vec::new(),
+                });
+            }
+            if let Some(execution_id) = execution_target.as_deref() {
+                let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
+                    return Err(DetailPlaceholder::Blank);
+                };
+                let Some(execution) = s.access().execution(execution_id) else {
+                    return Err(DetailPlaceholder::ExecutionUnavailable);
+                };
+                let (section_expansion, section_reveals, focused_section) = app
+                    .detail_view(pane)
+                    .map(|view| {
+                        (
+                            view.viewport.section_expansion().clone(),
+                            view.viewport.section_reveals().clone(),
+                            view.viewport.focused_section().map(str::to_owned),
+                        )
+                    })
+                    .unwrap_or_default();
+                let (mut lines, mut maps, mut sections, pending) = if expanded {
+                    let lines = crate::execution::execution_metadata(s, execution);
+                    let maps = synthetic_maps(lines.len());
+                    (lines, maps, Vec::new(), false)
+                } else {
+                    let rendered = crate::execution::execution_playback_detail_with_settings(
+                        s,
+                        execution,
+                        &palette,
+                        playback_for_detail,
+                        app.win.reveal_rate,
+                        &app.detail_settings,
+                        (
+                            &section_expansion,
+                            &section_reveals,
+                            focused_section.as_deref(),
+                        ),
+                    );
+                    (
+                        rendered.lines,
+                        rendered.maps,
+                        rendered.sections,
+                        rendered.pending,
+                    )
+                };
+                if !expanded && app.metadata_section_visible() {
+                    append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
+                        crate::execution::execution_metadata(s, execution)
+                    });
+                    pad_maps(&mut maps, lines.len());
+                }
+                return Ok(DetailBuild {
+                    lines,
+                    maps,
+                    sections,
+                    pending,
+                    header_lines: Vec::new(),
+                });
+            }
+            if let Some(turn_id) = turn_target.as_deref() {
+                let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
+                    return Err(DetailPlaceholder::Blank);
+                };
+                let Some(turn) = s.access().turn(turn_id) else {
+                    return Err(DetailPlaceholder::TurnUnavailable);
+                };
+                let (section_expansion, section_reveals, focused_section) = app
+                    .detail_view(pane)
+                    .map(|view| {
+                        (
+                            view.viewport.section_expansion().clone(),
+                            view.viewport.section_reveals().clone(),
+                            view.viewport.focused_section().map(str::to_owned),
+                        )
+                    })
+                    .unwrap_or_default();
+                let (mut lines, mut maps, mut sections, pending) = if expanded {
+                    let lines = crate::execution::turn_metadata(s, turn);
+                    let maps = synthetic_maps(lines.len());
+                    (lines, maps, Vec::new(), false)
+                } else {
+                    let rendered = crate::execution::turn_playback_detail_with_settings(
+                        s,
+                        turn,
+                        &palette,
+                        playback_for_detail,
+                        app.win.reveal_rate,
+                        &app.detail_settings,
+                        (
+                            &section_expansion,
+                            &section_reveals,
+                            focused_section.as_deref(),
+                        ),
+                    );
+                    (
+                        rendered.lines,
+                        rendered.maps,
+                        rendered.sections,
+                        rendered.pending,
+                    )
+                };
+                if !expanded && app.metadata_section_visible() {
+                    append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
+                        crate::execution::turn_metadata(s, turn)
+                    });
+                    pad_maps(&mut maps, lines.len());
+                }
+                return Ok(DetailBuild {
+                    lines,
+                    maps,
+                    sections,
+                    pending,
+                    header_lines: Vec::new(),
+                });
+            }
+            if let Some((s, view)) = imported.as_ref() {
+                let mut pending = false;
+                let mut progress_row = 0;
+                let action =
+                    detail_record.and_then(|record| record.projection().wall.action(view.id));
+                let group = detail_record.and_then(|record| record.projection().group(view.id));
+                let (section_expansion, section_reveals, focused_section) = app
+                    .detail_view(pane)
+                    .map(|view| {
+                        (
+                            view.viewport.section_expansion().clone(),
+                            view.viewport.section_reveals().clone(),
+                            view.viewport.focused_section().map(str::to_owned),
+                        )
+                    })
+                    .unwrap_or_default();
+                let mut detail_sections = Vec::new();
+                let mut detail_doc_len = None;
+                let round = (!in_context)
+                    .then(|| {
+                        target_activity
+                            .as_deref()
+                            .and_then(|id| s.access().round(id))
+                    })
+                    .flatten();
+                let mut header_lines = Vec::new();
+                let mut prepared_round = None;
+                if is_round_target {
+                    if let Some(round) = round.as_ref() {
                         if expanded {
-                            (
-                                crate::session::document::round_summary_lines(
-                                    &round,
-                                    &app.detail_settings,
-                                ),
-                                None,
-                            )
+                            header_lines = crate::session::document::round_summary_lines(
+                                round,
+                                &app.detail_settings,
+                            );
                         } else {
-                            let playback_for_detail =
-                                detail_record.and_then(|record| record.playback());
-                            let (section_expansion, section_reveals, focused_section) = app
-                                .detail_view(pane)
-                                .map(|view| {
-                                    (
-                                        view.viewport.section_expansion().clone(),
-                                        view.viewport.section_reveals().clone(),
-                                        view.viewport.focused_section().map(str::to_owned),
-                                    )
-                                })
-                                .unwrap_or_default();
                             let (header, rendered) = crate::execution::round_detail_with_header(
                                 s,
-                                round,
+                                *round,
                                 &palette,
                                 playback_for_detail,
                                 app.win.reveal_rate,
@@ -4897,21 +5162,332 @@ fn draw_detail_content(
                                     focused_section.as_deref(),
                                 ),
                             );
-                            (header, Some(rendered))
+                            header_lines = header;
+                            prepared_round = Some(rendered);
                         }
-                    })
+                    }
+                }
+                let (mut lines, mut maps) = if let Some(i) = input {
+                    let lines = crate::execution::input_detail(
+                        s,
+                        i,
+                        view,
+                        &palette,
+                        expanded,
+                        playback_for_detail,
+                    );
+                    let maps = synthetic_maps(lines.len());
+                    (lines, maps)
+                } else if expanded {
+                    let activity = s.resolve(view.id).unwrap();
+                    let lines = if let Some(round) = round.as_ref() {
+                        crate::execution::round_metadata(s, *round)
+                    } else {
+                        match (action, group) {
+                            (Some(action), _) => {
+                                crate::execution::action_metadata(s, activity, action)
+                            }
+                            (None, Some(group)) => {
+                                crate::execution::grouped_metadata(s, activity, group)
+                            }
+                            (None, None) => crate::execution::metadata(s, activity),
+                        }
+                    };
+                    let maps = synthetic_maps(lines.len());
+                    (lines, maps)
+                } else {
+                    let (mut lines, mut maps, unfinished) = if let Some(round) = round.as_ref() {
+                        let rendered = prepared_round.take().unwrap_or_else(|| {
+                            crate::execution::round_detail_with_header(
+                                s,
+                                *round,
+                                &palette,
+                                playback_for_detail,
+                                app.win.reveal_rate,
+                                &app.detail_settings,
+                                (
+                                    &section_expansion,
+                                    &section_reveals,
+                                    focused_section.as_deref(),
+                                ),
+                            )
+                            .1
+                        });
+                        detail_sections = rendered.sections;
+                        (rendered.lines, rendered.maps, rendered.pending)
+                    } else {
+                        match (action, group) {
+                            (Some(action), _) => {
+                                let rendered =
+                                    crate::execution::action_playback_detail_with_settings(
+                                        s,
+                                        view,
+                                        action,
+                                        &palette,
+                                        playback_for_detail,
+                                        app.win.reveal_rate,
+                                        &app.detail_settings,
+                                        (
+                                            &section_expansion,
+                                            &section_reveals,
+                                            focused_section.as_deref(),
+                                        ),
+                                    );
+                                detail_sections = rendered.sections;
+                                (rendered.lines, rendered.maps, rendered.pending)
+                            }
+                            (None, Some(group)) => {
+                                let rendered =
+                                    crate::execution::grouped_playback_detail_with_settings(
+                                        s,
+                                        view,
+                                        group,
+                                        &palette,
+                                        playback_for_detail,
+                                        app.win.reveal_rate,
+                                        &app.detail_settings,
+                                        (
+                                            &section_expansion,
+                                            &section_reveals,
+                                            focused_section.as_deref(),
+                                        ),
+                                    );
+                                detail_sections = rendered.sections;
+                                (rendered.lines, rendered.maps, rendered.pending)
+                            }
+                            (None, None) => {
+                                let rendered =
+                                    crate::execution::content_playback_detail_with_settings(
+                                        s,
+                                        view,
+                                        &palette,
+                                        playback_for_detail,
+                                        app.win.reveal_rate,
+                                        &app.detail_settings,
+                                        (
+                                            &section_expansion,
+                                            &section_reveals,
+                                            focused_section.as_deref(),
+                                        ),
+                                    );
+                                detail_sections = rendered.sections;
+                                (rendered.lines, rendered.maps, rendered.pending)
+                            }
+                        }
+                    };
+                    detail_doc_len = Some(lines.len());
+                    pending = unfinished;
+                    if in_context {
+                        if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
+                            let n = detail_record
+                                .and_then(|record| record.projection().wall_groups.get(index))
+                                .copied()
+                                .unwrap_or(0)
+                                + 1;
+                            let summary: Vec<Line> = std::iter::once(format!(
+                                "Round {n:02} · {} inputs",
+                                round.inputs.len()
+                            ))
+                            .chain(
+                                round
+                                    .gaps
+                                    .iter()
+                                    .map(|g| format!("Coverage · {}", crate::execution::clean(g))),
+                            )
+                            .map(|t| Line::styled(t, Style::new().fg(palette.muted)))
+                            .collect();
+                            let count = summary.len();
+                            lines.splice(0..0, summary);
+                            let mut padding = synthetic_maps(count);
+                            maps.splice(0..0, padding.drain(..));
+                        }
+                    }
+                    if let Some(metrics) = body_timing.as_ref() {
+                        lines.insert(
+                            0,
+                            Line::styled(metrics.clone(), Style::new().fg(palette.muted)),
+                        );
+                        maps.insert(0, crate::execution::LineMap::synthetic());
+                    }
+                    if !in_context && round.is_none() {
+                        let color = app
+                            .session_colors
+                            .thresholds
+                            .color(crate::execution::heat_duration(view));
+                        let rows = crate::execution::execution_timing(view);
+                        progress_row = rows.len();
+                        let timing: Vec<Line> = rows
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, line)| {
+                                Line::styled(
+                                    line,
+                                    Style::new().fg(if i == 0 { color } else { palette.muted }),
+                                )
+                            })
+                            .collect();
+                        let count = timing.len();
+                        lines.splice(0..0, timing);
+                        let mut padding = synthetic_maps(count);
+                        maps.splice(0..0, padding.drain(..));
+                    }
+                    (lines, maps)
+                };
+                if in_context {
+                    let wall_count =
+                        detail_record.map_or(0, |record| record.projection().wall_ids.len());
+                    let progress =
+                        if let Some(live) = detail_record.and_then(|record| record.live()) {
+                            vec![format!(
+                                "Observed · {}/{} · {}s elapsed",
+                                index + 1,
+                                wall_count,
+                                live.seconds
+                            )]
+                        } else {
+                            crate::execution::session_progress(
+                                playback_for_detail,
+                                s.resolve(view.id).unwrap(),
+                                index + 1,
+                                wall_count,
+                                doc_width.saturating_sub(1),
+                            )
+                        };
+                    let progress: Vec<Line> = progress
+                        .into_iter()
+                        .map(|line| Line::styled(line, Style::new().fg(palette.muted)))
+                        .collect();
+                    let count = progress.len();
+                    lines.splice(progress_row..progress_row, progress);
+                    let mut padding = synthetic_maps(count);
+                    maps.splice(
+                        progress_row..progress_row.min(maps.len()),
+                        padding.drain(..),
+                    );
+                }
+                if let Some(doc_len) = detail_doc_len {
+                    let prefix = lines.len().saturating_sub(doc_len);
+                    for section in &mut detail_sections {
+                        section.line += prefix;
+                    }
+                }
+                if !expanded && app.metadata_section_visible() {
+                    append_metadata_section(
+                        &mut lines,
+                        &mut detail_sections,
+                        app,
+                        pane,
+                        &palette,
+                        || {
+                            if let Some(i) = input {
+                                crate::execution::input_detail(
+                                    s,
+                                    i,
+                                    view,
+                                    &palette,
+                                    true,
+                                    playback_for_detail,
+                                )
+                            } else {
+                                let activity = s.resolve(view.id).unwrap();
+                                if let Some(round) = round.as_ref() {
+                                    crate::execution::round_metadata(s, *round)
+                                } else {
+                                    match (action, group) {
+                                        (Some(action), _) => {
+                                            crate::execution::action_metadata(s, activity, action)
+                                        }
+                                        (None, Some(group)) => {
+                                            crate::execution::grouped_metadata(s, activity, group)
+                                        }
+                                        (None, None) => crate::execution::metadata(s, activity),
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    pad_maps(&mut maps, lines.len());
+                }
+                return Ok(DetailBuild {
+                    lines,
+                    maps,
+                    sections: detail_sections,
+                    pending,
+                    header_lines,
+                });
+            }
+            let lines: Vec<Line> = {
+                let ev = detail_record
+                    .and_then(|record| record.events().get(index))
+                    .expect("a resolved demo detail names a live event");
+                let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
+                lines.push(Line::from(Span::styled(
+                    format!("Model context · {} lines", ev.output.len()),
+                    Style::new().fg(app.theme.palette().muted).bg(bg),
+                )));
+                for l in &ev.output {
+                    lines.push(Line::from(Span::styled(
+                        l.clone(),
+                        Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
+                    )));
+                }
+                lines
+            };
+            let maps = synthetic_maps(lines.len());
+            Ok(DetailBuild {
+                lines,
+                maps,
+                sections: Vec::new(),
+                pending: false,
+                header_lines: Vec::new(),
             })
-            .unwrap_or_default()
-    } else {
-        (Vec::new(), None)
+        })();
+        match built {
+            Ok(built) => {
+                let doc = std::sync::Arc::new(crate::execution::DetailDocument::new(
+                    cache_key,
+                    built.lines,
+                    built.maps,
+                    built.sections,
+                    built.pending,
+                    built.header_lines,
+                ));
+                if let Some(view) = app.win.details.get_mut(&detail_tab) {
+                    view.cache.install_document(doc.clone());
+                }
+                doc
+            }
+            Err(kind) => {
+                deferred = Some(kind);
+                if let Some(view) = app.win.details.get_mut(&detail_tab) {
+                    view.cache.clear();
+                }
+                std::sync::Arc::new(crate::execution::DetailDocument::new(
+                    cache_key,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    Vec::new(),
+                ))
+            }
+        }
     };
+    if doc.pending {
+        if let Some(deadline) = playback_deadline {
+            app.playback_frame = Some(
+                app.playback_frame
+                    .map_or(deadline, |current| current.min(deadline)),
+            );
+        }
+    }
+
     let fixed: u16;
-    let mut body_timing = None;
     if is_round_target {
         {
             let buf = f.buffer_mut();
             let mut yy = body.y;
-            for (index, line) in round_header_lines.iter().enumerate() {
+            for (index, line) in doc.header_lines.iter().enumerate() {
                 if yy >= body.bottom() {
                     break;
                 }
@@ -4934,7 +5510,7 @@ fn draw_detail_content(
                     yy,
                     bg,
                     file.as_ref(),
-                    imported.as_ref().map(|_| pane),
+                    has_imported.then_some(pane),
                     hits,
                 );
                 yy += 1;
@@ -4965,54 +5541,6 @@ fn draw_detail_content(
         let buf = f.buffer_mut();
         let mut x = body.x;
         let y = body.y;
-
-        // Row 1: identity, status, direction, spend, elapsed.
-        let spend = tokens.map_or_else(String::new, |n| {
-            format!(
-                "tokens {}{}  ",
-                short_tokens(n),
-                if n > crate::data::EXPENSIVE_TOKENS {
-                    " (!)"
-                } else {
-                    ""
-                }
-            )
-        });
-        let state = if let Some(i) = input {
-            format!("{:?}  ", i.item.evidence)
-        } else if let Some((_, view)) = &imported {
-            use crate::session::semantic::Content;
-            let label = match (&view.content, st) {
-                (Content::Message(_), Status::Unknown) => "recorded",
-                (Content::Model(m), Status::Unknown) if m.response_recorded => "Response recorded",
-                (Content::Tool(t), Status::Unknown) if !t.results.is_empty() => "Result recorded",
-                _ => st_label(st),
-            };
-            format!("{label}  ")
-        } else {
-            format!("{} {}  ", st_label(st), demo_io)
-        };
-        let number = input.map_or_else(
-            || format!("#{id} "),
-            |i| format!("R{:02}·{} ", i.number, i.index + 1),
-        );
-        // In split panes, keep the complete timing together below the fixed rows.
-        let mut timing = timing;
-        let title = if imported.is_some() {
-            let available =
-                (body.width as usize).saturating_sub(number.width() + state.width() + 2);
-            if !timing.is_empty() && title.width() + timing.width() > available {
-                body_timing = Some(std::mem::take(&mut timing));
-            }
-            let room = if timing.is_empty() {
-                available + 2 // The two spaces after the status need no room at the right edge.
-            } else {
-                available.saturating_sub(timing.width())
-            };
-            shorten(&title, room.max(10))
-        } else {
-            title
-        };
         let head = [
             (number, Style::new().fg(status_color(st)).bold()),
             (
@@ -5042,7 +5570,7 @@ fn draw_detail_content(
         if body.height >= 3 {
             let y2 = y + 1;
             let palette = app.theme.palette();
-            if (!imported.is_some() && !supplementary_target) || file.is_some() {
+            if (!has_imported && !supplementary_target) || file.is_some() {
                 draw_detail_file_line(
                     f,
                     palette,
@@ -5051,12 +5579,12 @@ fn draw_detail_content(
                     y2,
                     bg,
                     file.as_ref(),
-                    imported.as_ref().map(|_| pane),
+                    has_imported.then_some(pane),
                     hits,
                 );
             }
         }
-        fixed = if (imported.is_some() || supplementary_target) && body.height < 3 {
+        fixed = if (has_imported || supplementary_target) && body.height < 3 {
             body.height.saturating_sub(1)
         } else {
             2
@@ -5073,535 +5601,57 @@ fn draw_detail_content(
         app.detail_view_mut(pane).viewport.fit(0, 0);
         return;
     }
+    if let Some(kind) = deferred {
+        app.detail_view_mut(pane).viewport.fit(0, 0);
+        match kind {
+            DetailPlaceholder::Blank => {}
+            DetailPlaceholder::ExecutionUnavailable => {
+                f.render_widget(
+                    Paragraph::new("Execution unavailable").style(placeholder_style),
+                    out,
+                );
+            }
+            DetailPlaceholder::TurnUnavailable => {
+                f.render_widget(
+                    Paragraph::new("Turn unavailable").style(placeholder_style),
+                    out,
+                );
+            }
+        }
+        return;
+    }
     let fixed_lines: Vec<String> = (body.y..out.y)
         .map(|y| capture_buffer_row(f.buffer_mut(), body.x, body.right(), y))
         .collect();
-    let selection_doc_key = app.detail_document_key(pane, false, out.width, app.detail_id(pane));
-    if supplementary_target {
-        let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
-            app.detail_view_mut(pane).viewport.fit(0, 0);
+    let selection_doc_key = Some(doc.key.selection.clone());
+    let highlights = app.detail_search_highlights(pane);
+    let (layout, show_bar) = {
+        let Some(view) = app.win.details.get_mut(&detail_tab) else {
             return;
         };
-        let playback_for_detail = detail_record.and_then(|record| record.playback());
-        let (section_expansion, section_reveals, focused_section) = app
-            .detail_view(pane)
-            .map(|view| {
-                (
-                    view.viewport.section_expansion().clone(),
-                    view.viewport.section_reveals().clone(),
-                    view.viewport.focused_section().map(str::to_owned),
-                )
-            })
-            .unwrap_or_default();
-        let (mut lines, mut maps, mut sections, pending) = if expanded {
-            let lines = crate::execution::supplementary_metadata(s);
-            let maps = synthetic_maps(lines.len());
-            (lines, maps, Vec::new(), false)
+        let outer = view.cache.layout(&doc, out.width);
+        let show_bar = outer.content_rows > usize::from(out.height) && out.width > 1;
+        let layout = if show_bar {
+            view.cache.layout(&doc, out.width - 1)
         } else {
-            let rendered = crate::execution::supplementary_playback_detail_with_settings(
-                s,
-                &palette,
-                playback_for_detail,
-                app.win.reveal_rate,
-                &app.detail_settings,
-                (
-                    &section_expansion,
-                    &section_reveals,
-                    focused_section.as_deref(),
-                ),
-            );
-            (
-                rendered.lines,
-                rendered.maps,
-                rendered.sections,
-                rendered.pending,
-            )
+            outer
         };
-        if !expanded && app.metadata_section_visible() {
-            append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
-                crate::execution::supplementary_metadata(s)
-            });
-            pad_maps(&mut maps, lines.len());
-        }
-        if pending {
-            if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
-                app.playback_frame = Some(
-                    app.playback_frame
-                        .map_or(deadline, |current| current.min(deadline)),
-                );
-            }
-        }
-        let highlights = app.detail_search_highlights(pane);
-        draw_detail_text(
-            f,
-            (&mut app.detail_view_mut(pane).viewport, palette),
-            pane,
-            out,
-            bg,
-            hits,
-            (lines, maps, &sections, &highlights),
-            selection_doc_key.clone(),
-            fixed_lines.clone(),
-            body,
-        );
-        return;
-    }
-    if let Some(execution_id) = execution_target.as_deref() {
-        let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
-            app.detail_view_mut(pane).viewport.fit(0, 0);
-            return;
-        };
-        let Some(execution) = s.access().execution(execution_id) else {
-            f.render_widget(
-                Paragraph::new("Execution unavailable").style(placeholder_style),
-                out,
-            );
-            return;
-        };
-        let playback_for_detail = detail_record.and_then(|record| record.playback());
-        let (section_expansion, section_reveals, focused_section) = app
-            .detail_view(pane)
-            .map(|view| {
-                (
-                    view.viewport.section_expansion().clone(),
-                    view.viewport.section_reveals().clone(),
-                    view.viewport.focused_section().map(str::to_owned),
-                )
-            })
-            .unwrap_or_default();
-        let (mut lines, mut maps, mut sections, pending) = if expanded {
-            let lines = crate::execution::execution_metadata(s, execution);
-            let maps = synthetic_maps(lines.len());
-            (lines, maps, Vec::new(), false)
-        } else {
-            let rendered = crate::execution::execution_playback_detail_with_settings(
-                s,
-                execution,
-                &palette,
-                playback_for_detail,
-                app.win.reveal_rate,
-                &app.detail_settings,
-                (
-                    &section_expansion,
-                    &section_reveals,
-                    focused_section.as_deref(),
-                ),
-            );
-            (
-                rendered.lines,
-                rendered.maps,
-                rendered.sections,
-                rendered.pending,
-            )
-        };
-        if !expanded && app.metadata_section_visible() {
-            append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
-                crate::execution::execution_metadata(s, execution)
-            });
-            pad_maps(&mut maps, lines.len());
-        }
-        if pending {
-            if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
-                app.playback_frame = Some(
-                    app.playback_frame
-                        .map_or(deadline, |current| current.min(deadline)),
-                );
-            }
-        }
-        let highlights = app.detail_search_highlights(pane);
-        draw_detail_text(
-            f,
-            (&mut app.detail_view_mut(pane).viewport, palette),
-            pane,
-            out,
-            bg,
-            hits,
-            (lines, maps, &sections, &highlights),
-            selection_doc_key.clone(),
-            fixed_lines.clone(),
-            body,
-        );
-        return;
-    }
-    if let Some(turn_id) = turn_target.as_deref() {
-        let Some(s) = detail_record.and_then(|record| record.snapshot()) else {
-            app.detail_view_mut(pane).viewport.fit(0, 0);
-            return;
-        };
-        let Some(turn) = s.access().turn(turn_id) else {
-            f.render_widget(
-                Paragraph::new("Turn unavailable").style(placeholder_style),
-                out,
-            );
-            return;
-        };
-        let playback_for_detail = detail_record.and_then(|record| record.playback());
-        let (section_expansion, section_reveals, focused_section) = app
-            .detail_view(pane)
-            .map(|view| {
-                (
-                    view.viewport.section_expansion().clone(),
-                    view.viewport.section_reveals().clone(),
-                    view.viewport.focused_section().map(str::to_owned),
-                )
-            })
-            .unwrap_or_default();
-        let (mut lines, mut maps, mut sections, pending) = if expanded {
-            let lines = crate::execution::turn_metadata(s, turn);
-            let maps = synthetic_maps(lines.len());
-            (lines, maps, Vec::new(), false)
-        } else {
-            let rendered = crate::execution::turn_playback_detail_with_settings(
-                s,
-                turn,
-                &palette,
-                playback_for_detail,
-                app.win.reveal_rate,
-                &app.detail_settings,
-                (
-                    &section_expansion,
-                    &section_reveals,
-                    focused_section.as_deref(),
-                ),
-            );
-            (
-                rendered.lines,
-                rendered.maps,
-                rendered.sections,
-                rendered.pending,
-            )
-        };
-        if !expanded && app.metadata_section_visible() {
-            append_metadata_section(&mut lines, &mut sections, app, pane, &palette, || {
-                crate::execution::turn_metadata(s, turn)
-            });
-            pad_maps(&mut maps, lines.len());
-        }
-        if pending {
-            if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
-                app.playback_frame = Some(
-                    app.playback_frame
-                        .map_or(deadline, |current| current.min(deadline)),
-                );
-            }
-        }
-        let highlights = app.detail_search_highlights(pane);
-        draw_detail_text(
-            f,
-            (&mut app.detail_view_mut(pane).viewport, palette),
-            pane,
-            out,
-            bg,
-            hits,
-            (lines, maps, &sections, &highlights),
-            selection_doc_key.clone(),
-            fixed_lines.clone(),
-            body,
-        );
-        return;
-    }
-    if let Some((s, view)) = imported {
-        let mut pending = false;
-        let mut progress_row = 0;
-        let playback_for_detail = detail_record.and_then(|record| record.playback());
-        let action = detail_record.and_then(|record| record.projection().wall.action(view.id));
-        let group = detail_record.and_then(|record| record.projection().group(view.id));
-        let (section_expansion, section_reveals, focused_section) = app
-            .detail_view(pane)
-            .map(|view| {
-                (
-                    view.viewport.section_expansion().clone(),
-                    view.viewport.section_reveals().clone(),
-                    view.viewport.focused_section().map(str::to_owned),
-                )
-            })
-            .unwrap_or_default();
-        let mut detail_sections = Vec::new();
-        let mut detail_doc_len = None;
-        let round = (!in_context)
-            .then(|| {
-                target_activity
-                    .as_deref()
-                    .and_then(|id| s.access().round(id))
-            })
-            .flatten();
-        let (mut lines, mut maps) = if let Some(i) = input {
-            let lines = crate::execution::input_detail(
-                s,
-                i,
-                &view,
-                &palette,
-                expanded,
-                playback_for_detail,
-            );
-            let maps = synthetic_maps(lines.len());
-            (lines, maps)
-        } else if expanded {
-            let activity = s.resolve(view.id).unwrap();
-            let lines = if let Some(round) = round {
-                crate::execution::round_metadata(s, round)
-            } else {
-                match (action, group) {
-                    (Some(action), _) => crate::execution::action_metadata(s, activity, action),
-                    (None, Some(group)) => crate::execution::grouped_metadata(s, activity, group),
-                    (None, None) => crate::execution::metadata(s, activity),
-                }
-            };
-            let maps = synthetic_maps(lines.len());
-            (lines, maps)
-        } else {
-            let (mut lines, mut maps, unfinished) = if let Some(round) = round {
-                let rendered = prepared_round.take().unwrap_or_else(|| {
-                    crate::execution::round_detail_with_header(
-                        s,
-                        round,
-                        &palette,
-                        playback_for_detail,
-                        app.win.reveal_rate,
-                        &app.detail_settings,
-                        (
-                            &section_expansion,
-                            &section_reveals,
-                            focused_section.as_deref(),
-                        ),
-                    )
-                    .1
-                });
-                detail_sections = rendered.sections;
-                (rendered.lines, rendered.maps, rendered.pending)
-            } else {
-                match (action, group) {
-                    (Some(action), _) => {
-                        let rendered = crate::execution::action_playback_detail_with_settings(
-                            s,
-                            &view,
-                            action,
-                            &palette,
-                            playback_for_detail,
-                            app.win.reveal_rate,
-                            &app.detail_settings,
-                            (
-                                &section_expansion,
-                                &section_reveals,
-                                focused_section.as_deref(),
-                            ),
-                        );
-                        detail_sections = rendered.sections;
-                        (rendered.lines, rendered.maps, rendered.pending)
-                    }
-                    (None, Some(group)) => {
-                        let rendered = crate::execution::grouped_playback_detail_with_settings(
-                            s,
-                            &view,
-                            group,
-                            &palette,
-                            playback_for_detail,
-                            app.win.reveal_rate,
-                            &app.detail_settings,
-                            (
-                                &section_expansion,
-                                &section_reveals,
-                                focused_section.as_deref(),
-                            ),
-                        );
-                        detail_sections = rendered.sections;
-                        (rendered.lines, rendered.maps, rendered.pending)
-                    }
-                    (None, None) => {
-                        let rendered = crate::execution::content_playback_detail_with_settings(
-                            s,
-                            &view,
-                            &palette,
-                            playback_for_detail,
-                            app.win.reveal_rate,
-                            &app.detail_settings,
-                            (
-                                &section_expansion,
-                                &section_reveals,
-                                focused_section.as_deref(),
-                            ),
-                        );
-                        detail_sections = rendered.sections;
-                        (rendered.lines, rendered.maps, rendered.pending)
-                    }
-                }
-            };
-            detail_doc_len = Some(lines.len());
-            pending = unfinished;
-            if in_context {
-                if let Some(round) = s.resolve(view.id).and_then(|a| a.round.as_ref()) {
-                    let n = detail_record
-                        .and_then(|record| record.projection().wall_groups.get(index))
-                        .copied()
-                        .unwrap_or(0)
-                        + 1;
-                    let summary: Vec<Line> =
-                        std::iter::once(format!("Round {n:02} · {} inputs", round.inputs.len()))
-                            .chain(
-                                round
-                                    .gaps
-                                    .iter()
-                                    .map(|g| format!("Coverage · {}", crate::execution::clean(g))),
-                            )
-                            .map(|t| Line::styled(t, Style::new().fg(palette.muted)))
-                            .collect();
-                    let count = summary.len();
-                    lines.splice(0..0, summary);
-                    let mut padding = synthetic_maps(count);
-                    maps.splice(0..0, padding.drain(..));
-                }
-            }
-            if let Some(metrics) = body_timing {
-                lines.insert(0, Line::styled(metrics, Style::new().fg(palette.muted)));
-                maps.insert(0, crate::execution::LineMap::synthetic());
-            }
-            if !in_context && round.is_none() {
-                let color = app
-                    .session_colors
-                    .thresholds
-                    .color(crate::execution::heat_duration(&view));
-                let rows = crate::execution::execution_timing(&view);
-                progress_row = rows.len();
-                let timing: Vec<Line> = rows
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, line)| {
-                        Line::styled(
-                            line,
-                            Style::new().fg(if i == 0 { color } else { palette.muted }),
-                        )
-                    })
-                    .collect();
-                let count = timing.len();
-                lines.splice(0..0, timing);
-                let mut padding = synthetic_maps(count);
-                maps.splice(0..0, padding.drain(..));
-            }
-            (lines, maps)
-        };
-        if in_context {
-            let wall_count = detail_record.map_or(0, |record| record.projection().wall_ids.len());
-            let progress = if let Some(live) = detail_record.and_then(|record| record.live()) {
-                vec![format!(
-                    "Observed · {}/{} · {}s elapsed",
-                    index + 1,
-                    wall_count,
-                    live.seconds
-                )]
-            } else {
-                crate::execution::session_progress(
-                    playback_for_detail,
-                    s.resolve(view.id).unwrap(),
-                    index + 1,
-                    wall_count,
-                    out.width.saturating_sub(1),
-                )
-            };
-            let progress: Vec<Line> = progress
-                .into_iter()
-                .map(|line| Line::styled(line, Style::new().fg(palette.muted)))
-                .collect();
-            let count = progress.len();
-            lines.splice(progress_row..progress_row, progress);
-            let mut padding = synthetic_maps(count);
-            maps.splice(
-                progress_row..progress_row.min(maps.len()),
-                padding.drain(..),
-            );
-        }
-        if let Some(doc_len) = detail_doc_len {
-            let prefix = lines.len().saturating_sub(doc_len);
-            for section in &mut detail_sections {
-                section.line += prefix;
-            }
-        }
-        if !expanded && app.metadata_section_visible() {
-            append_metadata_section(
-                &mut lines,
-                &mut detail_sections,
-                app,
-                pane,
-                &palette,
-                || {
-                    if let Some(i) = input {
-                        crate::execution::input_detail(
-                            s,
-                            i,
-                            &view,
-                            &palette,
-                            true,
-                            playback_for_detail,
-                        )
-                    } else {
-                        let activity = s.resolve(view.id).unwrap();
-                        if let Some(round) = round {
-                            crate::execution::round_metadata(s, round)
-                        } else {
-                            match (action, group) {
-                                (Some(action), _) => {
-                                    crate::execution::action_metadata(s, activity, action)
-                                }
-                                (None, Some(group)) => {
-                                    crate::execution::grouped_metadata(s, activity, group)
-                                }
-                                (None, None) => crate::execution::metadata(s, activity),
-                            }
-                        }
-                    }
-                },
-            );
-            pad_maps(&mut maps, lines.len());
-        }
-        if pending {
-            if let Some(deadline) = playback_for_detail.and_then(|player| player.frame_deadline()) {
-                app.playback_frame = Some(
-                    app.playback_frame
-                        .map_or(deadline, |current| current.min(deadline)),
-                );
-            }
-        }
-        let highlights = app.detail_search_highlights(pane);
-        draw_detail_text(
-            f,
-            (&mut app.detail_view_mut(pane).viewport, palette),
-            pane,
-            out,
-            bg,
-            hits,
-            (lines, maps, &detail_sections, &highlights),
-            selection_doc_key.clone(),
-            fixed_lines.clone(),
-            body,
-        );
-        return;
-    }
-    let lines: Vec<Line> = {
-        let ev = detail_record
-            .and_then(|record| record.events().get(index))
-            .expect("a resolved demo detail names a live event");
-        let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
-        lines.push(Line::from(Span::styled(
-            format!("Model context · {} lines", ev.output.len()),
-            Style::new().fg(app.theme.palette().muted).bg(bg),
-        )));
-        for l in &ev.output {
-            lines.push(Line::from(Span::styled(
-                l.clone(),
-                Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
-            )));
-        }
-        lines
+        (layout, show_bar)
     };
-    let maps = synthetic_maps(lines.len());
-    let highlights = crate::execution::DocHighlights::default();
+    let Some(view) = app.win.details.get_mut(&detail_tab) else {
+        return;
+    };
     draw_detail_text(
         f,
-        (&mut app.detail_view_mut(pane).viewport, palette),
+        (&mut view.viewport, palette),
         pane,
         out,
         bg,
         hits,
-        (lines, maps, &[], &highlights),
+        &doc,
+        &layout,
+        show_bar,
+        highlights,
         selection_doc_key,
         fixed_lines,
         body,
@@ -5886,6 +5936,123 @@ fn search_highlight_styles(palette: &Palette) -> (Style, Style) {
     (current, secondary)
 }
 
+fn detail_line_style_at(line: &Line<'static>, target: usize) -> Style {
+    let mut start = 0usize;
+    for span in &line.spans {
+        let end = start + span.content.chars().count();
+        if target >= start && target < end {
+            return Style::default().patch(line.style).patch(span.style);
+        }
+        start = end;
+    }
+    Style::default().patch(line.style)
+}
+
+fn paint_detail_row(
+    buf: &mut Buffer,
+    out: Rect,
+    y: u16,
+    line: &Line<'static>,
+    row: &crate::execution::WrappedRow,
+    x0: u16,
+    styled: Option<&Line<'static>>,
+) {
+    let mut cells = row.cells.iter();
+    let mut next = cells.next();
+    let mut char_index = 0usize;
+    for span in &line.spans {
+        for symbol in span.content.graphemes(true) {
+            let chars = symbol.chars().count();
+            let start = char_index;
+            let end = start + chars;
+            char_index = end;
+            let Some(cell) = next else { return };
+            if cell.char_start != start || cell.char_end != end {
+                continue;
+            }
+            next = cells.next();
+            if cell.width == 0 || symbol.contains(char::is_control) {
+                continue;
+            }
+            let style = if let Some(styled) = styled {
+                detail_line_style_at(styled, start)
+            } else {
+                Style::default().patch(line.style).patch(span.style)
+            };
+            let x = x0.saturating_add(cell.x);
+            if x >= out.right() || y < out.y || y >= out.bottom() {
+                continue;
+            }
+            let symbol = if symbol.is_empty() { " " } else { symbol };
+            buf[(x, y)].set_symbol(symbol).set_style(style);
+        }
+    }
+}
+
+fn paint_detail_document(
+    buf: &mut Buffer,
+    out: Rect,
+    bg: Color,
+    doc: &crate::execution::DetailDocument,
+    layout: &crate::execution::DetailLayout,
+    scroll: usize,
+    (highlights, current_style, secondary_style): (&crate::execution::DocHighlights, Style, Style),
+) {
+    buf.set_style(out, Style::new().bg(bg));
+    if out.width == 0 || out.height == 0 || doc.lines.is_empty() {
+        return;
+    }
+    for row_offset in 0..out.height {
+        let abs = scroll.saturating_add(usize::from(row_offset));
+        if abs >= layout.content_rows {
+            break;
+        }
+        let index = layout
+            .starts
+            .partition_point(|&start| start <= abs)
+            .saturating_sub(1);
+        if index >= doc.lines.len() {
+            continue;
+        }
+        let Some(&start) = layout.starts.get(index) else {
+            continue;
+        };
+        let Some(&height) = layout.heights.get(index) else {
+            continue;
+        };
+        if height == 0 || abs < start || abs >= start.saturating_add(height) {
+            continue;
+        }
+        let local = abs - start;
+        let Some(row) = layout.rows.get(index).and_then(|rows| rows.get(local)) else {
+            continue;
+        };
+        let y = out.y.saturating_add(row_offset);
+        let line = &doc.lines[index];
+        let map = doc.maps.get(index);
+        let highlighted = map.is_some_and(|map| {
+            !highlights.is_empty()
+                && highlights
+                    .spans(map.block)
+                    .is_some_and(|spans| !spans.is_empty())
+        });
+        if highlighted {
+            let map = map.expect("checked above");
+            let mut one = [line.clone()];
+            crate::execution::apply_line_highlights(
+                &mut one,
+                std::slice::from_ref(map),
+                highlights,
+                current_style,
+                secondary_style,
+            );
+            paint_detail_row(buf, out, y, line, row, out.x, Some(&one[0]));
+        } else {
+            paint_detail_row(buf, out, y, line, row, out.x, None);
+        }
+    }
+}
+
 fn draw_detail_text(
     f: &mut Frame,
     (viewport_state, palette): (&mut crate::app::TextViewport, Palette),
@@ -5893,99 +6060,59 @@ fn draw_detail_text(
     mut out: Rect,
     bg: Color,
     hits: &mut HitRects,
-    (mut lines, maps, sections, highlights): (
-        Vec<Line<'static>>,
-        Vec<crate::execution::LineMap>,
-        &[crate::execution::DetailSection],
-        &crate::execution::DocHighlights,
-    ),
+    doc: &crate::execution::DetailDocument,
+    layout: &crate::execution::DetailLayout,
+    show_bar: bool,
+    highlights: crate::execution::DocHighlights,
     mut doc_key: Option<crate::selection::DetailDocKey>,
     fixed_lines: Vec<String>,
     content: Rect,
 ) {
     let (current_style, secondary_style) = search_highlight_styles(&palette);
-    crate::execution::apply_line_highlights(
-        &mut lines,
-        &maps,
-        highlights,
-        current_style,
-        secondary_style,
-    );
-    let height_lines = if sections.is_empty() && viewport_state.search_match.is_none() {
-        Vec::new()
-    } else {
-        lines.clone()
-    };
-    let p = Paragraph::new(lines.clone())
-        .wrap(Wrap { trim: false })
-        .style(Style::new().bg(bg));
-    let viewport = usize::from(out.height);
-    let mut content_height = p.line_count(out.width);
-    let show_bar = content_height > viewport && out.width > 1;
     if show_bar {
         out.width -= 1;
-        content_height = p.line_count(out.width);
     }
+    let viewport = usize::from(out.height);
+    let content_height = layout.content_rows;
     let max_scroll = content_height.saturating_sub(viewport);
     viewport_state.fit(out.height, max_scroll);
-    let heights: Vec<usize> = if !height_lines.is_empty() && out.width > 0 && out.height > 0 {
-        height_lines
-            .iter()
-            .map(|line| {
-                Paragraph::new(line.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(out.width)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let heights_start: Vec<usize> = heights
-        .iter()
-        .scan(0usize, |total, &height| {
-            let start = *total;
-            *total += height;
-            Some(start)
-        })
-        .collect();
     let focused_span = viewport_state.focused_section().and_then(|key| {
-        let section = sections.iter().find(|section| section.key == key)?;
-        let height = heights.get(section.line).copied()?;
+        let section = doc.sections.iter().find(|section| section.key == key)?;
+        let height = layout.heights.get(section.line).copied()?;
         if height == 0 {
             return None;
         }
         // Keep the header and leading content rows visible after a keyboard toggle.
         let follow_lines = if section.collapsed { 1 } else { 2 };
-        let follow: usize = heights
+        let follow: usize = layout
+            .heights
             .iter()
             .skip(section.line + 1)
             .take(follow_lines)
             .sum();
         Some((
-            heights[..section.line].iter().sum::<usize>(),
+            layout.heights[..section.line].iter().sum::<usize>(),
             height + follow,
         ))
     });
     let search_target = viewport_state.search_match.take();
     let mut desired_search_scroll = None;
     if let Some(target) = search_target.as_ref() {
-        if let Some((line_index, char_index)) = crate::execution::locate_match(&maps, target) {
-            if let (Some(&start), Some(&_height)) =
-                (heights_start.get(line_index), heights.get(line_index))
-            {
-                let row = start
-                    + crate::execution::wrapped_row_for_char(
-                        &height_lines[line_index],
-                        out.width,
-                        char_index,
-                    );
-                let current = usize::from(viewport_state.scroll_value()).min(max_scroll);
-                let visible_end = current.saturating_add(viewport);
-                if row < current || row >= visible_end {
-                    desired_search_scroll =
-                        Some(row.saturating_sub((viewport / 3).max(1)).min(max_scroll));
-                } else {
-                    desired_search_scroll = Some(current);
+        if let Some((line_index, char_index)) = crate::execution::locate_match(&doc.maps, target) {
+            if let (Some(&start), Some(&height)) = (
+                layout.starts.get(line_index),
+                layout.heights.get(line_index),
+            ) {
+                if height > 0 {
+                    let row = start + layout.row_for_char(line_index, char_index);
+                    let current = usize::from(viewport_state.scroll_value()).min(max_scroll);
+                    let visible_end = current.saturating_add(viewport);
+                    if row < current || row >= visible_end {
+                        desired_search_scroll =
+                            Some(row.saturating_sub((viewport / 3).max(1)).min(max_scroll));
+                    } else {
+                        desired_search_scroll = Some(current);
+                    }
                 }
             }
         }
@@ -5997,14 +6124,14 @@ fn draw_detail_text(
     } else {
         viewport_state.reveal_section(focused_span, viewport)
     };
-    if !sections.is_empty() && out.width > 0 && out.height > 0 {
+    if !doc.sections.is_empty() && out.width > 0 && out.height > 0 {
         let scroll = usize::from(scroll);
         let visible_end = scroll + usize::from(out.height);
-        for section in sections {
-            let Some(&start) = heights_start.get(section.line) else {
+        for section in &doc.sections {
+            let Some(&start) = layout.starts.get(section.line) else {
                 continue;
             };
-            let Some(&height) = heights.get(section.line) else {
+            let Some(&height) = layout.heights.get(section.line) else {
                 continue;
             };
             if height == 0 {
@@ -6035,17 +6162,18 @@ fn draw_detail_text(
             max_scroll,
         });
     }
-    f.render_widget(p.scroll((scroll, 0)), out);
+    paint_detail_document(
+        f.buffer_mut(),
+        out,
+        bg,
+        doc,
+        layout,
+        usize::from(scroll),
+        (&highlights, current_style, secondary_style),
+    );
     if let Some(key) = doc_key.as_mut() {
         key.width = out.width;
         let fixed_count = fixed_lines.len();
-        let mut logical_lines = fixed_lines.clone();
-        logical_lines.extend(lines.iter().map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        }));
         let mut rows = Vec::new();
         for (index, text) in fixed_lines.iter().enumerate() {
             let y = content.y.saturating_add(index as u16);
@@ -6060,36 +6188,31 @@ fn draw_detail_text(
                 cells: fixed_line_cells(text, content.x),
             });
         }
-        if out.width > 0 && !lines.is_empty() {
-            let surface_heights: Vec<usize> = lines
-                .iter()
-                .map(|line| crate::execution::wrapped_rows(line, out.width).len())
-                .collect();
-            let surface_starts: Vec<usize> = surface_heights
-                .iter()
-                .scan(0usize, |total, &height| {
-                    let start = *total;
-                    *total += height;
-                    Some(start)
-                })
-                .collect();
+        if out.width > 0 && !doc.lines.is_empty() {
             let scroll = usize::from(scroll);
             for y in out.y..out.bottom() {
                 let abs = scroll.saturating_add(usize::from(y - out.y));
-                let index = surface_starts
-                    .partition_point(|&start| start <= abs)
-                    .saturating_sub(1);
-                if index >= lines.len()
-                    || surface_starts.get(index).is_none_or(|&start| abs < start)
-                    || surface_heights
-                        .get(index)
-                        .is_none_or(|&height| abs >= surface_starts[index] + height)
-                {
+                if abs >= layout.content_rows {
                     continue;
                 }
-                let local = abs - surface_starts[index];
-                let wrapped = crate::execution::wrapped_rows(&lines[index], out.width);
-                let Some(row) = wrapped.get(local) else {
+                let index = layout
+                    .starts
+                    .partition_point(|&start| start <= abs)
+                    .saturating_sub(1);
+                if index >= doc.lines.len() {
+                    continue;
+                }
+                let Some(&start) = layout.starts.get(index) else {
+                    continue;
+                };
+                let Some(&height) = layout.heights.get(index) else {
+                    continue;
+                };
+                if height == 0 || abs < start || abs >= start.saturating_add(height) {
+                    continue;
+                }
+                let local = abs - start;
+                let Some(row) = layout.rows.get(index).and_then(|rows| rows.get(local)) else {
                     continue;
                 };
                 rows.push(crate::selection::DetailSurfaceRow {
@@ -6114,7 +6237,10 @@ fn draw_detail_text(
             kind: crate::app::pane::Kind::Detail,
             key: key.clone(),
             rows,
-            logical_lines: Some(logical_lines),
+            logical_lines: Some(crate::selection::DetailSurfaceText {
+                fixed: fixed_lines,
+                body: doc.logical_lines.clone(),
+            }),
         });
     }
 }
@@ -7689,5 +7815,155 @@ mod tests {
         );
         assert_eq!(sections.len(), 1);
         assert!(!sections[0].collapsed);
+    }
+    #[test]
+    fn cached_detail_paint_matches_paragraph_wrapping_and_highlights() {
+        use crate::execution::{
+            DetailDocument, DetailDocumentKey, DocHighlights, HighlightInterval, LineMap,
+        };
+        use crate::selection::DetailDocKey;
+        use ratatui::widgets::Widget;
+
+        let app = App::new();
+        let palette = app.theme.palette();
+        let bg = palette.surface;
+        let red = Style::new().fg(Color::Red);
+        let blue = Style::new().fg(Color::Blue);
+        let lines = vec![
+            Line::raw(""),
+            Line::from(vec![
+                Span::raw("alpha "),
+                Span::styled("beta gamma", red),
+                Span::raw(" delta"),
+            ]),
+            Line::raw("wide 界界 emoji 👩‍💻 end with trailing spaces   "),
+            Line::raw("  indented words that wrap at several widths with whitespace"),
+            Line::from(vec![Span::raw("short"), Span::styled(" line", blue)]),
+        ];
+        let mut maps = synthetic_maps(lines.len());
+        maps[1] = LineMap {
+            block: 0,
+            source: (0..lines[1].width()).map(Some).collect(),
+        };
+        let mut highlights = DocHighlights::default();
+        highlights.insert(
+            0,
+            HighlightInterval {
+                start: 7,
+                end: 15,
+                current: true,
+            },
+        );
+        let session = app.ws.default_id_for_test();
+        for width in 1..=24u16 {
+            let key = DetailDocumentKey {
+                selection: DetailDocKey {
+                    session,
+                    revision: 0,
+                    flow: false,
+                    width,
+                    target: None,
+                    settings: app.detail_settings.clone(),
+                    metadata: false,
+                    expansion: Default::default(),
+                    reveals: Default::default(),
+                },
+                context: false,
+                palette,
+                focused: None,
+                reveal: None,
+                live_seconds: None,
+                event_index: 0,
+            };
+            let doc = std::sync::Arc::new(DetailDocument::new(
+                key,
+                lines.clone(),
+                maps.clone(),
+                Vec::new(),
+                false,
+                Vec::new(),
+            ));
+            let mut cache = crate::execution::DetailCache::default();
+            cache.install_document(doc.clone());
+            let layout = cache.layout(&doc, width);
+            let expected_count = Paragraph::new(lines.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width);
+            assert_eq!(
+                layout.content_rows, expected_count,
+                "layout count differs at width {width}"
+            );
+            let height = 7u16;
+            let area = Rect::new(0, 0, width, height);
+            let total = layout.content_rows;
+            for scroll in 0..=total + 2 {
+                let mut expected = Buffer::empty(area);
+                Paragraph::new(lines.clone())
+                    .wrap(Wrap { trim: false })
+                    .style(Style::new().bg(bg))
+                    .scroll((scroll.min(total) as u16, 0))
+                    .render(area, &mut expected);
+                let mut actual = Buffer::empty(area);
+                let no_highlights = DocHighlights::default();
+                paint_detail_document(
+                    &mut actual,
+                    area,
+                    bg,
+                    &doc,
+                    &layout,
+                    scroll.min(total),
+                    (&no_highlights, Style::default(), Style::default()),
+                );
+                assert_eq!(
+                    actual, expected,
+                    "plain paint differs at width {width} scroll {scroll}"
+                );
+
+                let mut highlighted_lines = lines.clone();
+                crate::execution::apply_line_highlights(
+                    &mut highlighted_lines,
+                    &maps,
+                    &highlights,
+                    Style::new()
+                        .fg(palette.background)
+                        .bg(palette.accent)
+                        .bold(),
+                    Style::new()
+                        .fg(palette.accent)
+                        .bg(palette.raised)
+                        .underlined(),
+                );
+                let mut expected = Buffer::empty(area);
+                Paragraph::new(highlighted_lines)
+                    .wrap(Wrap { trim: false })
+                    .style(Style::new().bg(bg))
+                    .scroll((scroll.min(total) as u16, 0))
+                    .render(area, &mut expected);
+                let mut actual = Buffer::empty(area);
+                paint_detail_document(
+                    &mut actual,
+                    area,
+                    bg,
+                    &doc,
+                    &layout,
+                    scroll.min(total),
+                    (
+                        &highlights,
+                        Style::new()
+                            .fg(palette.background)
+                            .bg(palette.accent)
+                            .bold(),
+                        Style::new()
+                            .fg(palette.accent)
+                            .bg(palette.raised)
+                            .underlined(),
+                    ),
+                );
+                assert_eq!(
+                    actual, expected,
+                    "highlight paint differs at width {width} scroll {scroll}"
+                );
+            }
+        }
     }
 }
