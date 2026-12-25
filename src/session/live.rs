@@ -1,10 +1,11 @@
 //! Follow one append-only recording. Only the owner knows when EOF is permanent.
 use super::{io, File, Ingestor, PathBuf, Read, Session};
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -117,8 +118,6 @@ pub enum Update<P = ()> {
     Error(io::Error),
 }
 
-type Slot<P> = Arc<Mutex<Option<Update<P>>>>;
-
 enum RawJob {
     Snapshot {
         snapshot: Session,
@@ -230,8 +229,324 @@ impl Mailbox {
     }
 }
 
+/// Hard process/application-wide cap on occupied live worker-group
+/// reservations. One reservation covers one live reader's ingestion and
+/// projection worker lifetimes. It is occupied from admission through worker
+/// exit, including after cancellation/removal while either worker is still
+/// running, so active, starting and retiring groups are bounded together and
+/// repeated removal/reopening cannot bypass the bound. Exhaustion fails new
+/// live registration/follow with an observable error and existing discovery
+/// retry behavior; no separate user-facing capacity control is required.
+pub(crate) const MAX_LIVE_WORKER_GROUPS: usize = 32;
+
+#[derive(Debug)]
+pub(crate) struct LiveWorkerLimitError {
+    limit: usize,
+    live: usize,
+}
+
+impl std::fmt::Display for LiveWorkerLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "live session worker limit reached ({}/{} live session worker groups); wait for retired live sessions to finish preparation before following another recording",
+            self.live, self.limit
+        )
+    }
+}
+
+impl std::error::Error for LiveWorkerLimitError {}
+
+struct LiveReservationState {
+    pending_workers: usize,
+    live_workers: usize,
+}
+
+struct LiveRegistryState {
+    live: usize,
+    next_id: u64,
+    reservations: BTreeMap<u64, LiveReservationState>,
+}
+
+struct LiveWorkerRegistry {
+    limit: usize,
+    state: Mutex<LiveRegistryState>,
+    reclaim: Condvar,
+}
+
+fn registry_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl LiveWorkerRegistry {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(LiveRegistryState {
+                live: 0,
+                next_id: 1,
+                reservations: BTreeMap::new(),
+            }),
+            reclaim: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, pending_workers: usize) -> Result<u64, LiveWorkerLimitError> {
+        let mut state = registry_lock(&self.state);
+        if state.live >= self.limit {
+            return Err(LiveWorkerLimitError {
+                limit: self.limit,
+                live: state.live,
+            });
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        state.live += 1;
+        state.reservations.insert(
+            id,
+            LiveReservationState {
+                pending_workers,
+                live_workers: 0,
+            },
+        );
+        Ok(id)
+    }
+
+    fn claim(self: &Arc<Self>, reservation_id: u64) -> Option<LiveWorkerGuard> {
+        let mut state = registry_lock(&self.state);
+        let reservation = state.reservations.get_mut(&reservation_id)?;
+        if reservation.pending_workers == 0 {
+            return None;
+        }
+        reservation.pending_workers -= 1;
+        reservation.live_workers += 1;
+        Some(LiveWorkerGuard {
+            registry: Arc::clone(self),
+            reservation_id,
+        })
+    }
+
+    fn cancel_pending(&self, reservation_id: u64, count: usize) {
+        let mut state = registry_lock(&self.state);
+        let mut release = false;
+        if let Some(reservation) = state.reservations.get_mut(&reservation_id) {
+            reservation.pending_workers = reservation.pending_workers.saturating_sub(count);
+            release = reservation.pending_workers == 0 && reservation.live_workers == 0;
+        }
+        if release {
+            state.reservations.remove(&reservation_id);
+            state.live = state.live.saturating_sub(1);
+            self.reclaim.notify_all();
+        }
+    }
+
+    fn worker_exit(&self, reservation_id: u64) {
+        let mut state = registry_lock(&self.state);
+        let mut release = false;
+        if let Some(reservation) = state.reservations.get_mut(&reservation_id) {
+            reservation.live_workers = reservation.live_workers.saturating_sub(1);
+            release = reservation.pending_workers == 0 && reservation.live_workers == 0;
+        }
+        if release {
+            state.reservations.remove(&reservation_id);
+            state.live = state.live.saturating_sub(1);
+            self.reclaim.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> (usize, usize, usize) {
+        let state = registry_lock(&self.state);
+        (
+            state.live,
+            state.reservations.values().map(|r| r.pending_workers).sum(),
+            state.reservations.values().map(|r| r.live_workers).sum(),
+        )
+    }
+
+    #[cfg(test)]
+    fn wait_for_empty(&self, timeout: Duration) -> bool {
+        self.wait_for_at_most(0, timeout)
+    }
+
+    #[cfg(test)]
+    fn wait_for_at_most(&self, limit: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = registry_lock(&self.state);
+        while state.live > limit {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .reclaim
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        true
+    }
+}
+
+static GLOBAL_LIVE_WORKERS: LazyLock<Arc<LiveWorkerRegistry>> =
+    LazyLock::new(|| Arc::new(LiveWorkerRegistry::new(MAX_LIVE_WORKER_GROUPS)));
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE_REGISTRY: std::cell::RefCell<Option<Arc<LiveWorkerRegistry>>> =
+        const { std::cell::RefCell::new(None) };
+    static FAIL_LIVE_SPAWN_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LIVE_SPAWN_ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn active_live_registry() -> Arc<LiveWorkerRegistry> {
+    #[cfg(test)]
+    if let Some(registry) = TEST_LIVE_REGISTRY.with(|slot| slot.borrow().clone()) {
+        return registry;
+    }
+    Arc::clone(&GLOBAL_LIVE_WORKERS)
+}
+
+#[cfg(test)]
+pub(crate) struct LiveRegistryScope {
+    registry: Arc<LiveWorkerRegistry>,
+    previous: Option<Arc<LiveWorkerRegistry>>,
+}
+
+#[cfg(test)]
+pub(crate) fn live_registry_scope(limit: usize) -> LiveRegistryScope {
+    let registry = Arc::new(LiveWorkerRegistry::new(limit));
+    let previous = TEST_LIVE_REGISTRY.with(|slot| slot.borrow_mut().replace(Arc::clone(&registry)));
+    LiveRegistryScope { registry, previous }
+}
+
+#[cfg(test)]
+impl LiveRegistryScope {
+    /// `(occupied_groups, pending_workers, live_workers)`.
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize) {
+        self.registry.snapshot()
+    }
+
+    pub(crate) fn wait_for_empty(&self, timeout: Duration) -> bool {
+        self.registry.wait_for_empty(timeout)
+    }
+
+    pub(crate) fn wait_for_groups_at_most(&self, limit: usize, timeout: Duration) -> bool {
+        self.registry.wait_for_at_most(limit, timeout)
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveRegistryScope {
+    fn drop(&mut self) {
+        TEST_LIVE_REGISTRY.with(|slot| {
+            slot.borrow_mut().clone_from(&self.previous);
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_live_worker_spawn_at(attempt: usize) {
+    LIVE_SPAWN_ATTEMPT.with(|value| value.set(0));
+    FAIL_LIVE_SPAWN_AT.with(|value| value.set(Some(attempt)));
+}
+
+#[cfg(test)]
+fn take_fail_live_spawn() -> bool {
+    LIVE_SPAWN_ATTEMPT.with(|attempt| {
+        let next = attempt.get() + 1;
+        attempt.set(next);
+        FAIL_LIVE_SPAWN_AT.with(|fail_at| {
+            let fail = fail_at.get() == Some(next);
+            if fail {
+                fail_at.set(None);
+            }
+            fail
+        })
+    })
+}
+
+struct LiveWorkerGuard {
+    registry: Arc<LiveWorkerRegistry>,
+    reservation_id: u64,
+}
+
+impl Drop for LiveWorkerGuard {
+    fn drop(&mut self) {
+        self.registry.worker_exit(self.reservation_id);
+    }
+}
+
+struct LiveWorkerReservation {
+    registry: Arc<LiveWorkerRegistry>,
+    id: u64,
+}
+
+impl LiveWorkerReservation {
+    fn acquire_global(pending_workers: usize) -> Result<Self, LiveWorkerLimitError> {
+        let registry = active_live_registry();
+        let id = registry.acquire(pending_workers)?;
+        Ok(Self { registry, id })
+    }
+
+    fn claim_worker(&self) -> Option<LiveWorkerGuard> {
+        self.registry.claim(self.id)
+    }
+
+    fn cancel_pending_workers(&self, count: usize) {
+        self.registry.cancel_pending(self.id, count);
+    }
+}
+
+/// One-slot prepared publication with cancellation linearized against writes:
+/// after cancellation no further publication is accepted and unread prepared
+/// values are never exposed, while the worker keeps ownership until it exits.
+struct OutputState<P> {
+    pending: Option<Update<P>>,
+    cancelled: bool,
+}
+
+struct Output<P> {
+    state: Mutex<OutputState<P>>,
+}
+
+impl<P> Output<P> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OutputState {
+                pending: None,
+                cancelled: false,
+            }),
+        }
+    }
+
+    fn publish(&self, update: Update<P>) -> bool {
+        let mut state = registry_lock(&self.state);
+        if state.cancelled {
+            return false;
+        }
+        state.pending = Some(update);
+        true
+    }
+
+    fn take(&self) -> Option<Update<P>> {
+        let mut state = self.state.try_lock().ok()?;
+        if state.cancelled {
+            return None;
+        }
+        state.pending.take()
+    }
+
+    fn cancel(&self) {
+        let mut state = registry_lock(&self.state);
+        state.cancelled = true;
+    }
+}
+
 pub struct Reader<P = ()> {
-    slot: Slot<P>,
+    output: Arc<Output<P>>,
     mailbox: Arc<Mailbox>,
     cancel: Arc<AtomicBool>,
     finish: Option<mpsc::Sender<()>>,
@@ -249,6 +564,32 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+fn reclaim_finished_handle(worker: Option<thread::JoinHandle<()>>) {
+    if let Some(worker) = worker {
+        if worker.is_finished() {
+            let _ = worker.join();
+        }
+        // An unfinished handle is dropped/detached; its own worker guard keeps
+        // the reservation occupied until the thread actually exits.
+    }
+}
+
+fn abort_start<P>(
+    cancel: &AtomicBool,
+    mailbox: &Mailbox,
+    output: &Output<P>,
+    finish: Option<mpsc::Sender<()>>,
+    started: Option<thread::JoinHandle<()>>,
+    reservation: &LiveWorkerReservation,
+) {
+    cancel.store(true, Ordering::SeqCst);
+    mailbox.cancel();
+    output.cancel();
+    drop(finish);
+    reclaim_finished_handle(started);
+    reservation.cancel_pending_workers(2);
+}
+
 impl<P: Send + 'static> Reader<P> {
     /// Resolve once, allowing a managed child to create the file after startup.
     ///
@@ -257,36 +598,66 @@ impl<P: Send + 'static> Reader<P> {
     /// `prepare` over one latest-wins pending snapshot at a time. Snapshot and
     /// prepared value are transferred and installed together without another
     /// clone. Preparation panics publish an observable `Update::Error`.
+    ///
+    /// Startup reserves one bounded live worker group before spawning either
+    /// worker. If either spawn fails, already-started work is cancelled and
+    /// detached without waiting, publication is closed, and any still-running
+    /// worker keeps the group reservation until it exits. Retirement cancels
+    /// and detaches unfinished workers without joining them.
     pub fn start(
         adapter: &'static str,
         mut resolve: impl FnMut() -> io::Result<Option<PathBuf>> + Send + 'static,
         prepare: impl Fn(&Session) -> P + Send + 'static,
     ) -> io::Result<Self> {
-        let slot = Slot::<P>::default();
+        let reservation = LiveWorkerReservation::acquire_global(2)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let output = Arc::new(Output::<P>::new());
         let mailbox = Arc::new(Mailbox::new());
         let cancel = Arc::new(AtomicBool::new(false));
         let (finish, rx) = mpsc::channel();
+        let mut finish = Some(finish);
 
-        let out = slot.clone();
+        let out = output.clone();
         let worker_mail = mailbox.clone();
         let worker_cancel = cancel.clone();
+        let Some(projection_guard) = reservation.claim_worker() else {
+            reservation.cancel_pending_workers(2);
+            return Err(io::Error::other(
+                "live worker reservation has no projection slot",
+            ));
+        };
+        #[cfg(test)]
+        if take_fail_live_spawn() {
+            drop(projection_guard);
+            abort_start(
+                &cancel,
+                &mailbox,
+                &output,
+                finish.take(),
+                None,
+                &reservation,
+            );
+            return Err(io::Error::other(
+                "injected live projection worker spawn failure",
+            ));
+        }
         let projection = thread::Builder::new()
             .name("recording-projections".into())
             .spawn(move || {
-                let publish = |update: Update<P>| *out.lock().unwrap() = Some(update);
+                let _guard = projection_guard;
+                let publish = |update: Update<P>| out.publish(update);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     while let Some(job) = worker_mail.take(&worker_cancel) {
                         match job {
                             RawJob::Snapshot { snapshot, revision } => {
                                 let prepared = prepare(&snapshot);
-                                if worker_cancel.load(Ordering::SeqCst) {
-                                    return;
-                                }
-                                publish(Update::Snapshot(PreparedSnapshot {
+                                if !publish(Update::Snapshot(PreparedSnapshot {
                                     snapshot,
                                     prepared,
                                     revision,
-                                }));
+                                })) {
+                                    return;
+                                }
                             }
                             RawJob::Finished {
                                 snapshot,
@@ -294,10 +665,7 @@ impl<P: Send + 'static> Reader<P> {
                                 partial,
                             } => {
                                 let prepared = prepare(&snapshot);
-                                if worker_cancel.load(Ordering::SeqCst) {
-                                    return;
-                                }
-                                publish(Update::Finished(
+                                let _ = publish(Update::Finished(
                                     PreparedSnapshot {
                                         snapshot,
                                         prepared,
@@ -309,7 +677,7 @@ impl<P: Send + 'static> Reader<P> {
                             }
                             RawJob::Error { error } => {
                                 if !worker_cancel.load(Ordering::SeqCst) {
-                                    publish(Update::Error(error));
+                                    let _ = publish(Update::Error(error));
                                 }
                                 worker_cancel.store(true, Ordering::SeqCst);
                                 return;
@@ -319,7 +687,7 @@ impl<P: Send + 'static> Reader<P> {
                 }));
                 if let Err(payload) = outcome {
                     if !worker_cancel.load(Ordering::SeqCst) {
-                        publish(Update::Error(io::Error::other(format!(
+                        let _ = publish(Update::Error(io::Error::other(format!(
                             "recording projection worker panicked: {}",
                             panic_message(payload)
                         ))));
@@ -328,13 +696,58 @@ impl<P: Send + 'static> Reader<P> {
                 }
                 worker_mail.discard_pending();
                 worker_mail.close();
-            })?;
+            });
+        let projection = match projection {
+            Ok(worker) => worker,
+            Err(error) => {
+                let error =
+                    io::Error::other(format!("cannot start live projection worker: {error}"));
+                abort_start(
+                    &cancel,
+                    &mailbox,
+                    &output,
+                    finish.take(),
+                    None,
+                    &reservation,
+                );
+                return Err(error);
+            }
+        };
 
         let worker_mail = mailbox.clone();
         let worker_cancel = cancel.clone();
+        let Some(ingestion_guard) = reservation.claim_worker() else {
+            abort_start(
+                &cancel,
+                &mailbox,
+                &output,
+                finish.take(),
+                Some(projection),
+                &reservation,
+            );
+            return Err(io::Error::other(
+                "live worker reservation has no ingestion slot",
+            ));
+        };
+        #[cfg(test)]
+        if take_fail_live_spawn() {
+            drop(ingestion_guard);
+            abort_start(
+                &cancel,
+                &mailbox,
+                &output,
+                finish.take(),
+                Some(projection),
+                &reservation,
+            );
+            return Err(io::Error::other(
+                "injected live ingestion worker spawn failure",
+            ));
+        }
         let ingestion = thread::Builder::new()
             .name("recording".into())
             .spawn(move || {
+                let _guard = ingestion_guard;
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
                         let mut stream = None;
@@ -409,13 +822,28 @@ impl<P: Send + 'static> Reader<P> {
                     }
                 }
                 worker_mail.close();
-            })?;
-
+            });
+        let ingestion = match ingestion {
+            Ok(worker) => worker,
+            Err(error) => {
+                let error =
+                    io::Error::other(format!("cannot start live ingestion worker: {error}"));
+                abort_start(
+                    &cancel,
+                    &mailbox,
+                    &output,
+                    finish.take(),
+                    Some(projection),
+                    &reservation,
+                );
+                return Err(error);
+            }
+        };
         Ok(Self {
-            slot,
+            output,
             mailbox,
             cancel,
-            finish: Some(finish),
+            finish,
             ingestion: Some(ingestion),
             projection: Some(projection),
         })
@@ -429,21 +857,129 @@ impl<P> Reader<P> {
         }
     }
     pub fn take(&self) -> Option<Update<P>> {
-        self.slot.try_lock().ok()?.take()
+        self.output.take()
+    }
+
+    /// Signal cancellation of both workers and release ownership of any
+    /// completed handles. Unfinished workers are detached and retain their own
+    /// resources plus the live worker-group reservation until actual exit.
+    fn retire(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.mailbox.cancel();
+        self.output.cancel();
+        self.finish.take();
+        reclaim_finished_handle(self.ingestion.take());
+        reclaim_finished_handle(self.projection.take());
+    }
+
+    #[cfg(test)]
+    fn pending_for_test(&self) -> bool {
+        registry_lock(&self.output.state).pending.is_some()
     }
 }
 
 impl<P> Drop for Reader<P> {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
-        self.mailbox.cancel();
-        self.finish.take();
-        if let Some(worker) = self.ingestion.take() {
-            let _ = worker.join();
+        self.retire();
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct PrepareProbeState {
+    calls: usize,
+    blocked: bool,
+    released: bool,
+}
+
+/// Deterministic blocked-preparation probe for tests. The outer handle
+/// releases the gate on drop so a failed test cannot strand a worker forever.
+#[cfg(test)]
+pub(crate) struct PrepareProbe {
+    shared: Arc<(Mutex<PrepareProbeState>, Condvar)>,
+}
+
+#[cfg(test)]
+pub(crate) struct PrepareHook {
+    shared: Arc<(Mutex<PrepareProbeState>, Condvar)>,
+}
+
+#[cfg(test)]
+impl PrepareProbe {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(PrepareProbeState::default()), Condvar::new())),
         }
-        if let Some(worker) = self.projection.take() {
-            let _ = worker.join();
+    }
+
+    pub(crate) fn hook(&self) -> PrepareHook {
+        PrepareHook {
+            shared: Arc::clone(&self.shared),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PrepareProbeState> {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn wait_started(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        while !state.blocked {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .shared
+                .1
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        true
+    }
+
+    pub(crate) fn is_blocked(&self) -> bool {
+        let state = self.lock();
+        state.blocked && !state.released
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.lock().calls
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.lock();
+        state.released = true;
+        self.shared.1.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for PrepareProbe {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+impl PrepareHook {
+    pub(crate) fn block(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.calls += 1;
+        state.blocked = true;
+        cv.notify_all();
+        while !state.released {
+            state = cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.blocked = false;
     }
 }
 
@@ -591,7 +1127,7 @@ mod tests {
             file.flush().unwrap();
         }
         assert!(
-            reader.slot.lock().unwrap().is_none(),
+            !reader.pending_for_test(),
             "nothing is published while the first preparation is in flight"
         );
         release.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -603,14 +1139,17 @@ mod tests {
         loop {
             assert!(wait_start.elapsed() < Duration::from_secs(5));
             let built = calls.load(std::sync::atomic::Ordering::SeqCst);
-            let has_latest = reader.slot.lock().unwrap().as_ref().is_some_and(|update| {
-                matches!(
-                    update,
-                    Update::Snapshot(prepared)
-                        if prepared.revision == 2
-                            && prepared.snapshot.raw_records.len() == expect
-                )
-            });
+            let has_latest = {
+                let state = registry_lock(&reader.output.state);
+                state.pending.as_ref().is_some_and(|update| {
+                    matches!(
+                        update,
+                        Update::Snapshot(prepared)
+                            if prepared.revision == 2
+                                && prepared.snapshot.raw_records.len() == expect
+                    )
+                })
+            };
             if built >= 2 && has_latest {
                 break;
             }
@@ -633,7 +1172,7 @@ mod tests {
             calls.load(std::sync::atomic::Ordering::SeqCst) <= 3,
             "many appended records must coalesce into bounded preparation work"
         );
-        assert!(reader.slot.lock().unwrap().is_none());
+        assert!(!reader.pending_for_test());
     }
 
     #[test]
@@ -739,33 +1278,154 @@ mod tests {
     }
 
     #[test]
-    fn drop_during_preparation_cancels_within_bounded_time() {
+    fn drop_during_blocked_preparation_returns_then_releases_reservation_on_exit() {
+        let scope = live_registry_scope(1);
         let (_fixture, path) = fixture("prepared-drop");
         let text = fs::read_to_string("tests/fixtures/greeting-codex.jsonl").unwrap();
         fs::write(&path, text).unwrap();
-        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = PrepareProbe::new();
+        let hook = probe.hook();
         let worker_path = path.clone();
-        let worker_started = started.clone();
         let reader = Reader::<()>::start(
             "codex",
             move || Ok(Some(worker_path.clone())),
-            move |_| {
-                worker_started.store(true, std::sync::atomic::Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(80));
+            move |_| hook.block(),
+        )
+        .unwrap();
+        assert!(probe.wait_started(Duration::from_secs(5)));
+        let drop_start = Instant::now();
+        drop(reader);
+        let elapsed = drop_start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "drop waited for blocked preparation: {elapsed:?}"
+        );
+        assert!(
+            probe.is_blocked(),
+            "preparation must still be blocked after reader retirement"
+        );
+        assert_eq!(
+            scope.snapshot().0,
+            1,
+            "retired group keeps its reservation while the worker remains blocked"
+        );
+        probe.release();
+        assert!(
+            scope.wait_for_empty(Duration::from_secs(5)),
+            "reservation not released after worker termination: {:?}",
+            scope.snapshot()
+        );
+        assert_eq!(scope.snapshot(), (0, 0, 0));
+        assert_eq!(probe.calls(), 1);
+    }
+
+    #[test]
+    fn first_and_second_worker_spawn_failure_is_observable_and_leaks_nothing() {
+        for fail_at in [1usize, 2] {
+            let scope = live_registry_scope(2);
+            let (_fixture, path) = fixture(&format!("prepared-spawn-{fail_at}"));
+            let probe = PrepareProbe::new();
+            let hook = probe.hook();
+            let worker_path = path.clone();
+            fail_live_worker_spawn_at(fail_at);
+            let result = Reader::<()>::start(
+                "codex",
+                move || Ok(Some(worker_path.clone())),
+                move |_| hook.block(),
+            );
+            let error = result.err().expect("startup failure must be observable");
+            let message = error.to_string();
+            assert!(
+                message.contains("injected live") && message.contains("spawn failure"),
+                "unexpected startup error: {message}"
+            );
+            assert!(
+                scope.wait_for_empty(Duration::from_secs(5)),
+                "startup failure leaked a worker reservation: {:?}",
+                scope.snapshot()
+            );
+            assert_eq!(scope.snapshot(), (0, 0, 0));
+            assert_eq!(probe.calls(), 0, "no preparation job should run");
+        }
+    }
+
+    #[test]
+    fn cancellation_racing_prepared_publication_suppresses_result() {
+        let scope = live_registry_scope(1);
+        let (_fixture, path) = fixture("prepared-cancel-snapshot");
+        let text = fs::read_to_string("tests/fixtures/greeting-codex.jsonl").unwrap();
+        fs::write(&path, text).unwrap();
+        let probe = PrepareProbe::new();
+        let hook = probe.hook();
+        let worker_path = path.clone();
+        let mut reader = Reader::<usize>::start(
+            "codex",
+            move || Ok(Some(worker_path.clone())),
+            move |session| {
+                hook.block();
+                session.raw_records.len()
             },
         )
         .unwrap();
+        assert!(probe.wait_started(Duration::from_secs(5)));
+        reader.retire();
+        assert!(reader.take().is_none());
+        assert!(probe.is_blocked());
+        assert_eq!(scope.snapshot().0, 1);
+        probe.release();
+        assert!(scope.wait_for_empty(Duration::from_secs(5)));
+        assert!(
+            reader.take().is_none(),
+            "prepared result published after cancellation must not be observable"
+        );
+        assert_eq!(probe.calls(), 1);
+    }
+
+    #[test]
+    fn cancellation_racing_final_publication_suppresses_finished() {
+        let scope = live_registry_scope(1);
+        let (_fixture, path) = fixture("prepared-cancel-final");
+        let text = fs::read_to_string("tests/fixtures/greeting-codex.jsonl").unwrap();
+        fs::write(&path, text).unwrap();
+        let probe = PrepareProbe::new();
+        let hook = probe.hook();
+        let worker_path = path.clone();
+        let mut reader = Reader::<usize>::start(
+            "codex",
+            move || Ok(Some(worker_path.clone())),
+            move |session| {
+                hook.block();
+                session.raw_records.len()
+            },
+        )
+        .unwrap();
+        assert!(probe.wait_started(Duration::from_secs(5)));
+        reader.finish();
         let wait_start = Instant::now();
-        while !started.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(wait_start.elapsed() < Duration::from_secs(5));
+        loop {
+            let queued = {
+                let state = reader.mailbox.state.lock().unwrap();
+                matches!(state.pending, Some(RawJob::Finished { .. }))
+            };
+            if queued {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "final job was not queued while preparation stayed blocked"
+            );
             thread::sleep(Duration::from_millis(1));
         }
-        let drop_start = Instant::now();
-        drop(reader);
+        reader.retire();
+        assert!(reader.take().is_none());
+        assert!(probe.is_blocked());
+        assert_eq!(scope.snapshot().0, 1);
+        probe.release();
+        assert!(scope.wait_for_empty(Duration::from_secs(5)));
         assert!(
-            drop_start.elapsed() < Duration::from_secs(1),
-            "drop waited too long: {:?}",
-            drop_start.elapsed()
+            reader.take().is_none(),
+            "final publication after cancellation must not be observable"
         );
+        assert_eq!(probe.calls(), 1);
     }
 }

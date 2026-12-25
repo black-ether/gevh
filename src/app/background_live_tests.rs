@@ -1,11 +1,11 @@
 //! Focused background live projection preparation tests.
 
 use super::*;
-use crate::session::live::Reader;
+use crate::session::live::{self, PrepareProbe, Reader};
 use crate::session::Session;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use workspace::{LiveRevisionKind, PreparedLive, PROJECTION_BUILDS};
@@ -489,50 +489,6 @@ fn live_worker_panic_is_observable_and_clears_reader() {
 }
 
 #[test]
-fn removal_and_shutdown_during_preparation_join_within_bound() {
-    for shutdown in [false, true] {
-        let (_dir, path, _all) = temp_prefix("bg-bounded", "greeting-codex.jsonl", usize::MAX);
-        let started = Arc::new(AtomicBool::new(false));
-        let worker_started = started.clone();
-        let worker_path = path.clone();
-        let reader = Reader::<workspace::Projection>::start(
-            "codex",
-            move || Ok(Some(worker_path.clone())),
-            move |_| {
-                worker_started.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(120));
-                workspace::Projection::default()
-            },
-        )
-        .unwrap();
-        let mut app = new_app();
-        let mut binding = workspace::LiveBinding::monitoring("codex");
-        binding.path = Some(path.clone());
-        binding.state = workspace::Lifecycle::Following;
-        binding.installed = Some(Session::default());
-        binding.reader = Some(reader);
-        let id = app.ws.insert_synthetic(SessionSource::Live(binding));
-        let start = Instant::now();
-        while !started.load(Ordering::SeqCst) {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let close_start = Instant::now();
-        if shutdown {
-            drop(app);
-        } else {
-            assert!(app.remove_session_record(id));
-            assert!(app.ws.get(id).is_none());
-        }
-        assert!(
-            close_start.elapsed() < Duration::from_secs(1),
-            "preparation join waited too long: {:?}",
-            close_start.elapsed()
-        );
-    }
-}
-
-#[test]
 fn live_preparation_and_recorded_loading_are_independent() {
     let (_dir, path, all) = temp_prefix("bg-concurrent", "greeting-codex.jsonl", 5);
     let mut app = new_app();
@@ -587,4 +543,370 @@ fn live_preparation_and_recorded_loading_are_independent() {
         .snapshot()
         .unwrap()
         .has_semantic_projection());
+}
+
+fn insert_blocked_live(app: &mut App, path: &Path, probe: &PrepareProbe) -> SessionId {
+    let hook = probe.hook();
+    let worker_path = path.to_path_buf();
+    let reader = Reader::<workspace::Projection>::start(
+        "codex",
+        move || Ok(Some(worker_path.clone())),
+        move |session| {
+            hook.block();
+            workspace::Projection::build(session)
+        },
+    )
+    .unwrap();
+    let mut binding = workspace::LiveBinding::monitoring("codex");
+    binding.path = Some(path.to_path_buf());
+    binding.state = workspace::Lifecycle::Following;
+    binding.installed = Some(Session::default());
+    binding.reader = Some(reader);
+    app.ws.insert_synthetic(SessionSource::Live(binding))
+}
+
+#[test]
+fn removal_and_shutdown_are_nonblocking_while_preparation_remains_blocked() {
+    for shutdown in [false, true] {
+        let scope = live::live_registry_scope(1);
+        let (_dir, path, _all) = temp_prefix(
+            if shutdown {
+                "bg-shutdown-blocked"
+            } else {
+                "bg-remove-blocked"
+            },
+            "greeting-codex.jsonl",
+            usize::MAX,
+        );
+        let probe = PrepareProbe::new();
+        let mut app = new_app();
+        let id = insert_blocked_live(&mut app, &path, &probe);
+        assert!(probe.wait_started(Duration::from_secs(5)));
+        let start = Instant::now();
+        if shutdown {
+            drop(app);
+        } else {
+            assert!(app.remove_session_record(id));
+            assert!(app.ws.get(id).is_none());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown={shutdown} waited for preparation: {elapsed:?}"
+        );
+        assert!(
+            probe.is_blocked(),
+            "preparation must remain blocked after retirement"
+        );
+        assert_eq!(
+            scope.snapshot().0,
+            1,
+            "retired group keeps its reservation while blocked"
+        );
+        probe.release();
+        assert!(
+            scope.wait_for_empty(Duration::from_secs(5)),
+            "retired worker group not released after exit: {:?}",
+            scope.snapshot()
+        );
+    }
+}
+
+#[test]
+fn stop_following_is_nonblocking_while_preparation_remains_blocked() {
+    let scope = live::live_registry_scope(1);
+    let (_dir, path, _all) =
+        temp_prefix("bg-stop-follow-blocked", "greeting-codex.jsonl", usize::MAX);
+    let probe = PrepareProbe::new();
+    let mut app = new_app();
+    let id = insert_blocked_live(&mut app, &path, &probe);
+    assert!(probe.wait_started(Duration::from_secs(5)));
+    let revision = app.ws.get(id).unwrap().snapshot_revision();
+    let start = Instant::now();
+    assert!(app.stop_following_session(id));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "stop-following waited for preparation: {elapsed:?}"
+    );
+    assert!(
+        probe.is_blocked(),
+        "preparation must remain blocked after stop-following"
+    );
+    let record = app.ws.get(id).unwrap();
+    let active = record.live().unwrap();
+    assert_eq!(active.state, workspace::Lifecycle::Disconnected);
+    assert_eq!(active.status, "Stopped following");
+    assert!(active.reader.is_none());
+    assert_eq!(scope.snapshot().0, 1);
+    probe.release();
+    assert!(scope.wait_for_empty(Duration::from_secs(5)));
+    let _ = app.poll_managed();
+    assert_eq!(app.ws.get(id).unwrap().snapshot_revision(), revision);
+    assert_eq!(
+        app.ws.get(id).unwrap().live().unwrap().state,
+        workspace::Lifecycle::Disconnected
+    );
+}
+
+#[test]
+fn capacity_exhaustion_while_retired_workers_remain_blocked_releases_after_exit() {
+    let scope = live::live_registry_scope(2);
+    let (_dir, path, _all) = temp_prefix("bg-capacity", "greeting-codex.jsonl", usize::MAX);
+    let probe_a = PrepareProbe::new();
+    let mut app_a = new_app();
+    let id_a = insert_blocked_live(&mut app_a, &path, &probe_a);
+    assert!(probe_a.wait_started(Duration::from_secs(5)));
+    assert!(app_a.remove_session_record(id_a));
+    assert_eq!(scope.snapshot().0, 1);
+
+    let probe_b = PrepareProbe::new();
+    let mut app_b = new_app();
+    let id_b = insert_blocked_live(&mut app_b, &path, &probe_b);
+    assert!(probe_b.wait_started(Duration::from_secs(5)));
+    assert!(app_b.remove_session_record(id_b));
+    assert_eq!(scope.snapshot().0, 2);
+
+    let probe_c = PrepareProbe::new();
+    let hook_c = probe_c.hook();
+    let worker_path = path.clone();
+    let error = Reader::<workspace::Projection>::start(
+        "codex",
+        move || Ok(Some(worker_path.clone())),
+        move |session| {
+            hook_c.block();
+            workspace::Projection::build(session)
+        },
+    )
+    .err()
+    .expect("capacity must reject a new live worker group");
+    let message = error.to_string();
+    assert!(
+        message.contains("live session worker limit reached") && message.contains("2/2"),
+        "unexpected capacity error: {message}"
+    );
+    assert_eq!(probe_c.calls(), 0);
+    assert_eq!(scope.snapshot().0, 2);
+
+    probe_a.release();
+    assert!(
+        scope.wait_for_groups_at_most(1, Duration::from_secs(5)),
+        "released retired group still occupied: {:?}",
+        scope.snapshot()
+    );
+    let probe_d = PrepareProbe::new();
+    let mut app_d = new_app();
+    let id_d = insert_blocked_live(&mut app_d, &path, &probe_d);
+    assert!(probe_d.wait_started(Duration::from_secs(5)));
+    assert!(app_d.remove_session_record(id_d));
+    assert_eq!(scope.snapshot().0, 2);
+
+    probe_b.release();
+    probe_d.release();
+    assert!(
+        scope.wait_for_empty(Duration::from_secs(5)),
+        "retired groups not released after exit: {:?}",
+        scope.snapshot()
+    );
+    drop(app_a);
+    drop(app_b);
+    drop(app_d);
+}
+
+#[test]
+fn repeated_removal_and_reopening_stays_within_bound_until_exit() {
+    let scope = live::live_registry_scope(3);
+    let (_dir, path, _all) = temp_prefix("bg-repeat", "greeting-codex.jsonl", usize::MAX);
+    let mut probes = Vec::new();
+    for cycle in 0..5 {
+        let probe = PrepareProbe::new();
+        let mut app = new_app();
+        let id = insert_blocked_live(&mut app, &path, &probe);
+        assert!(probe.wait_started(Duration::from_secs(5)));
+        assert!(app.remove_session_record(id));
+        drop(app);
+        probes.push(probe);
+        assert_eq!(
+            scope.snapshot().0,
+            (cycle + 1).min(3),
+            "unexpected occupied groups at cycle {cycle}"
+        );
+        if probes.len() == 3 {
+            let oldest = probes.remove(0);
+            oldest.release();
+            assert!(
+                scope.wait_for_groups_at_most(2, Duration::from_secs(5)),
+                "released group did not exit at cycle {cycle}: {:?}",
+                scope.snapshot()
+            );
+        }
+    }
+    for probe in &probes {
+        probe.release();
+    }
+    assert!(
+        scope.wait_for_empty(Duration::from_secs(5)),
+        "remaining retired groups not released: {:?}",
+        scope.snapshot()
+    );
+}
+
+#[test]
+fn replacement_reader_isolation_rejects_retired_publication() {
+    let scope = live::live_registry_scope(2);
+    let (_dir, path, _all) = temp_prefix("bg-replacement", "greeting-codex.jsonl", usize::MAX);
+    let expected = crate::session::import("codex", &path).unwrap();
+    let probe = PrepareProbe::new();
+    let mut app = new_app();
+    let id = insert_blocked_live(&mut app, &path, &probe);
+    assert!(probe.wait_started(Duration::from_secs(5)));
+    assert!(app.stop_following_session(id));
+    assert!(app
+        .ws
+        .follow_existing_live(id, path.clone(), "codex")
+        .unwrap());
+    wait_until(&mut app, |app| {
+        app.ws.get(id).is_some_and(|record| {
+            record.snapshot().is_some_and(|snapshot| {
+                snapshot.raw_records.len() == expected.raw_records.len()
+                    && snapshot.has_semantic_projection()
+            })
+        })
+    });
+    let record = app.ws.get(id).unwrap();
+    let replacement_revision = record.snapshot_revision();
+    let replacement_sequence = record.live().unwrap().installed_sequence();
+    let replacement_bytes = serde_json::to_vec(record.snapshot().unwrap()).unwrap();
+    let replacement_wall = record.projection().wall_ids.clone();
+    assert!(record.live().unwrap().reader.is_some());
+    assert_eq!(
+        scope.snapshot().0,
+        2,
+        "retired and replacement readers both occupy groups"
+    );
+
+    probe.release();
+    assert!(
+        scope.wait_for_groups_at_most(1, Duration::from_secs(5)),
+        "retired reader still occupied after exit: {:?}",
+        scope.snapshot()
+    );
+    let _ = app.poll_managed();
+    let record = app.ws.get(id).unwrap();
+    assert_eq!(record.snapshot_revision(), replacement_revision);
+    assert_eq!(
+        record.live().unwrap().installed_sequence(),
+        replacement_sequence
+    );
+    assert_eq!(
+        serde_json::to_vec(record.snapshot().unwrap()).unwrap(),
+        replacement_bytes
+    );
+    assert_eq!(record.projection().wall_ids, replacement_wall);
+    assert!(record.live().unwrap().reader.is_some());
+
+    assert!(app.stop_following_session(id));
+    drop(app);
+    assert!(scope.wait_for_empty(Duration::from_secs(5)));
+}
+
+#[test]
+fn multiple_blocked_live_sessions_and_recorded_loading_are_independent() {
+    let scope = live::live_registry_scope(4);
+    let (_dir_a, path_a, _all_a) =
+        temp_prefix("bg-multi-live-a", "greeting-codex.jsonl", usize::MAX);
+    let (_dir_b, path_b, _all_b) = temp_prefix("bg-multi-live-b", "codex.jsonl", usize::MAX);
+    let probe_a = PrepareProbe::new();
+    let probe_b = PrepareProbe::new();
+    let mut app = new_app();
+    let id_a = insert_blocked_live(&mut app, &path_a, &probe_a);
+    let id_b = insert_blocked_live(&mut app, &path_b, &probe_b);
+    assert!(probe_a.wait_started(Duration::from_secs(5)));
+    assert!(probe_b.wait_started(Duration::from_secs(5)));
+    assert_eq!(scope.snapshot().0, 2);
+    let revision_a = app.ws.get(id_a).unwrap().snapshot_revision();
+    let revision_b = app.ws.get(id_b).unwrap().snapshot_revision();
+
+    let gate = Arc::new(loading::LoadGate::new(
+        loading::LoadGateStage::BeforeProjection,
+    ));
+    app.arm_loading_gate(gate.clone());
+    let load_path = Path::new("tests/fixtures/codex.jsonl").to_path_buf();
+    let load_id = app.inspect_recording_snapshot("codex", &load_path).unwrap();
+    let view = app.pane_session_view(app.win.layout.focus()).unwrap();
+    assert!(app.bind_session_view(view, load_id));
+    gate.wait_reached();
+    assert_eq!(app.active_loading_workers(), 1);
+
+    gate.release();
+    wait_until(&mut app, |app| {
+        app.ws.get(load_id).is_some_and(|record| {
+            record.snapshot().is_some()
+                && record.loading().is_none_or(|loading| !loading.is_active())
+        })
+    });
+    assert_eq!(app.active_loading_workers(), 0);
+    assert!(
+        probe_a.is_blocked() && probe_b.is_blocked(),
+        "recorded loading must not unblock or wait for live preparation"
+    );
+    assert_eq!(app.ws.get(id_a).unwrap().snapshot_revision(), revision_a);
+    assert_eq!(app.ws.get(id_b).unwrap().snapshot_revision(), revision_b);
+
+    probe_a.release();
+    probe_b.release();
+    let expected_a = crate::session::import("codex", &path_a).unwrap();
+    let expected_b = crate::session::import("codex", &path_b).unwrap();
+    wait_until(&mut app, |app| {
+        app.ws.get(id_a).is_some_and(|record| {
+            record.snapshot().is_some_and(|snapshot| {
+                snapshot.raw_records.len() == expected_a.raw_records.len()
+                    && snapshot.has_semantic_projection()
+            })
+        }) && app.ws.get(id_b).is_some_and(|record| {
+            record.snapshot().is_some_and(|snapshot| {
+                snapshot.raw_records.len() == expected_b.raw_records.len()
+                    && snapshot.has_semantic_projection()
+            })
+        })
+    });
+    assert_eq!(
+        scope.snapshot().0,
+        2,
+        "active live readers still own their groups"
+    );
+    drop(app);
+    assert!(
+        scope.wait_for_empty(Duration::from_secs(5)),
+        "shutdown did not release active live groups: {:?}",
+        scope.snapshot()
+    );
+}
+
+#[test]
+fn app_registration_observes_first_and_second_worker_spawn_failure() {
+    for fail_at in [1usize, 2] {
+        let scope = live::live_registry_scope(2);
+        let (_dir, path, _all) =
+            temp_prefix(&format!("bg-spawn-{fail_at}"), "greeting-codex.jsonl", 5);
+        let mut app = new_app();
+        let before = app.session_count();
+        live::fail_live_worker_spawn_at(fail_at);
+        match app.register_monitored("codex", path) {
+            workspace::RegisterOutcome::Failed { message } => {
+                assert!(
+                    message.contains("injected live") && message.contains("spawn failure"),
+                    "unexpected registration error: {message}"
+                );
+            }
+            _ => panic!("expected observable registration failure"),
+        }
+        assert_eq!(app.session_count(), before);
+        assert_eq!(app.live_reader_count(), 0);
+        assert!(
+            scope.wait_for_empty(Duration::from_secs(5)),
+            "failed registration leaked a live worker reservation: {:?}",
+            scope.snapshot()
+        );
+    }
 }
