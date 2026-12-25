@@ -355,3 +355,371 @@ fn selection_survives_height_resize_and_clears_on_width_and_alternate_screen() {
     alternate.feed(b"\x1b[?1049l");
     assert!(alternate.selection_text().is_none());
 }
+
+fn screen_text(emulator: &Emulator) -> super::ScreenText {
+    emulator.capture_text().expect("capture succeeds")
+}
+
+fn captured_rows(capture: &super::ScreenText) -> Vec<&str> {
+    capture.rows.iter().map(|row| row.text.as_str()).collect()
+}
+
+#[test]
+fn text_capture_reflects_overwrites_erases_and_cursor_state() {
+    let mut emulator = Emulator::with_history(5, 10, 10);
+    emulator.feed(b"alpha\r\nbeta\r\ngamma");
+    emulator.feed(b"\x1b[2;1H\x1b[2K");
+    emulator.feed(b"\x1b[1;1HXY");
+    emulator.feed(b"\x1b[3;2HZ");
+
+    let capture = screen_text(&emulator);
+    assert_eq!(captured_rows(&capture), ["XYpha", "", "gZmma", "", ""]);
+    assert_eq!(
+        capture.dimensions,
+        super::TextDimensions {
+            columns: 10,
+            rows: 5
+        }
+    );
+    assert_eq!(
+        capture.cursor,
+        super::TextCursor {
+            column: 2,
+            row: 2,
+            visible: true
+        }
+    );
+    assert!(!capture.alternate);
+}
+
+#[test]
+fn text_capture_shows_final_carriage_return_progress_updates() {
+    let mut emulator = Emulator::with_history(2, 20, 0);
+    emulator.feed(b"progress 10%");
+    emulator.feed(b"\rprogress 100%");
+    assert_eq!(captured_rows(&screen_text(&emulator))[0], "progress 100%");
+    emulator.feed(b"\rdone\x1b[K");
+    let capture = screen_text(&emulator);
+    assert_eq!(captured_rows(&capture), ["done", ""]);
+    assert_eq!(capture.cursor.column, 4);
+}
+
+#[test]
+fn text_capture_follows_alternate_screen_entry_and_exit() {
+    let mut emulator = Emulator::with_history(4, 20, 10);
+    emulator.feed(b"P1\r\nP2");
+    let primary_rows = captured_rows(&screen_text(&emulator))
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let primary_cursor = screen_text(&emulator).cursor;
+
+    emulator.feed(b"\x1b[?1049h\x1b[HALT1\r\nALT2");
+    let alternate = screen_text(&emulator);
+    assert!(alternate.alternate);
+    assert_eq!(captured_rows(&alternate), ["ALT1", "ALT2", "", ""]);
+    assert_eq!(alternate.cursor.row, 1);
+
+    emulator.feed(b"\x1b[?1049l");
+    let restored = screen_text(&emulator);
+    assert!(!restored.alternate);
+    assert_eq!(
+        captured_rows(&restored),
+        primary_rows.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(restored.cursor, primary_cursor);
+}
+
+#[test]
+fn text_capture_preserves_wide_combining_and_whitespace_but_trims_trailing_spaces() {
+    let mut emulator = Emulator::with_history(3, 20, 5);
+    emulator.feed("  A界B e\u{301}  z\u{0336} \r\nnext   \r\n".as_bytes());
+    let capture = screen_text(&emulator);
+    assert_eq!(
+        captured_rows(&capture),
+        ["  A界B e\u{301}  z\u{0336}", "next", ""]
+    );
+    assert_eq!(
+        capture.dimensions,
+        super::TextDimensions {
+            columns: 20,
+            rows: 3
+        }
+    );
+    assert_eq!(
+        capture.cursor,
+        super::TextCursor {
+            column: 0,
+            row: 2,
+            visible: true
+        }
+    );
+}
+
+#[test]
+fn text_capture_reports_wrapped_rows_and_resize_dimensions() {
+    let mut emulator = Emulator::with_history(4, 10, 10);
+    emulator.feed(b"0123456789ABCDEFGHIJ\r\nend\r\n");
+    let capture = screen_text(&emulator);
+    assert_eq!(capture.rows[0].text, "0123456789");
+    assert!(capture.rows[0].wrapped, "{capture:?}");
+    assert_eq!(capture.rows[1].text, "ABCDEFGHIJ");
+    assert!(!capture.rows[1].wrapped, "{capture:?}");
+    assert_eq!(capture.rows[2].text, "end");
+
+    emulator.resize(6, 4);
+    let resized = screen_text(&emulator);
+    assert_eq!(
+        resized.dimensions,
+        super::TextDimensions {
+            columns: 6,
+            rows: 4
+        }
+    );
+    assert_eq!(resized.rows.len(), 4);
+    assert_eq!(resized.rows[0].text, "CDEFGH");
+    assert!(resized.rows[0].wrapped, "{resized:?}");
+    assert_eq!(resized.rows[1].text, "IJ");
+    assert_eq!(resized.rows[2].text, "end");
+
+    emulator.resize(30, 4);
+    let widened = screen_text(&emulator);
+    assert_eq!(widened.dimensions.columns, 30);
+    assert_eq!(widened.rows[0].text, "0123456789ABCDEFGHIJ");
+    assert_eq!(widened.rows[1].text, "end");
+}
+
+#[test]
+fn text_capture_is_independent_of_scrollback_position_and_preserves_selection_and_cursor() {
+    let mut emulator = Emulator::with_history(5, 40, 100);
+    emulator.feed(&numbered_lines("L", 1, 60));
+    let live = screen_text(&emulator);
+    let live_rows: Vec<String> = live.rows.iter().map(|row| row.text.clone()).collect();
+    assert_eq!(live_rows[0], "L057");
+    assert_eq!(live_rows[3], "L060");
+    assert_eq!(live_rows[4], "");
+
+    emulator.scroll_to(12);
+    assert_eq!(emulator.snapshot().scrollback, 12);
+    emulator.begin_selection(0, 0);
+    emulator.extend_selection(0, 4);
+    assert!(emulator.finish_selection());
+    let selection_before = emulator.selection_text().expect("selection text");
+
+    let captured = screen_text(&emulator);
+    assert_eq!(
+        captured
+            .rows
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        live_rows.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert!(captured.cursor.visible);
+    assert_eq!(captured.cursor.row, live.cursor.row);
+    assert_eq!(emulator.snapshot().scrollback, 12);
+    assert_eq!(
+        emulator.selection_text().as_deref(),
+        Some(selection_before.as_str())
+    );
+    assert!(emulator.has_selection_state());
+
+    emulator.feed(b"\x1b[?25l");
+    let hidden = screen_text(&emulator);
+    assert!(!hidden.cursor.visible);
+    assert_eq!(emulator.snapshot().scrollback, 12);
+}
+
+#[test]
+fn text_capture_bounds_geometry_and_allocation_without_truncation() {
+    let mut emulator = Emulator::with_history(2, 5, 0);
+    emulator.feed(b"12345");
+
+    let geometry = emulator
+        .capture_text_with_limits(4, 2, 100)
+        .expect_err("columns exceed the capture bound");
+    assert_eq!(
+        geometry,
+        super::TextCaptureError::GeometryLimit {
+            columns: 5,
+            rows: 2,
+            max_columns: 4,
+            max_rows: 2
+        }
+    );
+    let rows = emulator
+        .capture_text_with_limits(5, 1, 100)
+        .expect_err("rows exceed the capture bound");
+    assert_eq!(
+        rows,
+        super::TextCaptureError::GeometryLimit {
+            columns: 5,
+            rows: 2,
+            max_columns: 5,
+            max_rows: 1
+        }
+    );
+    assert_eq!(
+        emulator
+            .capture_text_with_limits(5, 2, 4)
+            .expect_err("text exceeds the byte bound"),
+        super::TextCaptureError::TextLimitExceeded { limit_bytes: 4 }
+    );
+    let exact = emulator
+        .capture_text_with_limits(5, 2, 5)
+        .expect("an exact-size capture is not truncated or rejected");
+    assert_eq!(captured_rows(&exact), ["12345", ""]);
+
+    let wide = Emulator::with_history(1, (super::MAX_CAPTURE_COLUMNS + 1) as u16, 0);
+    assert!(matches!(
+        wide.capture_text(),
+        Err(super::TextCaptureError::GeometryLimit {
+            columns,
+            ..
+        }) if columns == super::MAX_CAPTURE_COLUMNS + 1
+    ));
+    let tall = Emulator::with_history((super::MAX_CAPTURE_ROWS + 1) as u16, 2, 0);
+    assert!(matches!(
+        tall.capture_text(),
+        Err(super::TextCaptureError::GeometryLimit { rows, .. })
+            if rows == super::MAX_CAPTURE_ROWS + 1
+    ));
+}
+
+#[test]
+fn text_capture_returns_coherent_frames_while_another_thread_feeds_the_emulator() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let emulator = Arc::new(Mutex::new(Emulator::with_history(24, 80, 10)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let frames = Arc::new(AtomicUsize::new(0));
+    let writer = {
+        let emulator = Arc::clone(&emulator);
+        let stop = Arc::clone(&stop);
+        let frames = Arc::clone(&frames);
+        std::thread::spawn(move || {
+            let mut frame = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let mark = if frame % 2 == 0 { b'A' } else { b'B' };
+                let mut bytes = Vec::with_capacity(24 * 81 + 8);
+                bytes.extend_from_slice(b"\x1b[H\x1b[2J");
+                for row in 0..24 {
+                    bytes.extend(std::iter::repeat_n(mark, 79));
+                    if row < 23 {
+                        bytes.extend_from_slice(b"\r\n");
+                    }
+                }
+                emulator.lock().expect("emulator lock").feed(&bytes);
+                frames.fetch_add(1, Ordering::Relaxed);
+                frame += 1;
+            }
+        })
+    };
+
+    while frames.load(Ordering::Relaxed) == 0 {
+        std::thread::yield_now();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut captures = 0usize;
+    let mut saw_a = false;
+    let mut saw_b = false;
+    while (captures < 20 || !saw_a || !saw_b) && Instant::now() < deadline {
+        let capture = emulator
+            .lock()
+            .expect("emulator lock")
+            .capture_text()
+            .expect("capture");
+        assert_eq!(capture.rows.len(), 24);
+        assert!(capture.rows.iter().all(|row| row.text.len() == 79));
+        assert!(capture.rows.iter().all(|row| {
+            let mut chars = row.text.chars();
+            let first = chars.next().expect("non-empty row");
+            chars.all(|character| character == first)
+        }));
+        let all_same = capture
+            .rows
+            .iter()
+            .all(|row| row.text == capture.rows[0].text);
+        assert!(all_same, "capture mixed two frames");
+        saw_a |= capture.rows[0].text.starts_with('A');
+        saw_b |= capture.rows[0].text.starts_with('B');
+        captures += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("writer finishes");
+    assert!(
+        saw_a && saw_b,
+        "capture did not observe both frames; captures={captures} frames={}",
+        frames.load(Ordering::Relaxed)
+    );
+    assert!(captures >= 20, "capture loop did not make progress");
+    assert!(
+        frames.load(Ordering::Relaxed) >= 2,
+        "writer made no progress under capture"
+    );
+}
+
+#[test]
+#[ignore = "measurement: run with --ignored --nocapture"]
+fn measure_text_capture_latency_and_allocation() {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    fn allocated_bytes(capture: &super::ScreenText) -> usize {
+        let rows = capture.rows.capacity() * std::mem::size_of::<super::ScreenTextRow>();
+        let strings: usize = capture.rows.iter().map(|row| row.text.capacity()).sum();
+        rows + strings
+    }
+
+    for (label, columns, rows) in [
+        ("80x24", 80u16, 24u16),
+        ("200x60", 200, 60),
+        ("400x120", 400, 120),
+    ] {
+        let mut emulator = Emulator::with_history(rows, columns, 2000);
+        let unicode = "界e\u{301}";
+        let mut stream = Vec::new();
+        for row in 0..rows {
+            let prefix = format!("{row:04} representative terminal output ");
+            stream.extend_from_slice(prefix.as_bytes());
+            let remaining = usize::from(columns).saturating_sub(prefix.len() + unicode.len());
+            stream.extend(std::iter::repeat_n(b'.', remaining));
+            stream.extend_from_slice(unicode.as_bytes());
+            if row + 1 < rows {
+                stream.extend_from_slice(b"\r\n");
+            }
+        }
+        emulator.feed(&stream);
+        let emulator = Mutex::new(emulator);
+
+        let samples = 50usize;
+        let mut total = std::time::Duration::ZERO;
+        let mut lock_hold = std::time::Duration::ZERO;
+        let mut max_hold = std::time::Duration::ZERO;
+        let mut allocation = 0usize;
+        let mut text_bytes = 0usize;
+        for _ in 0..samples {
+            let call_start = Instant::now();
+            let guard = emulator.lock().expect("measurement lock");
+            let hold_start = Instant::now();
+            let capture = guard.capture_text().expect("measurement capture");
+            let hold = hold_start.elapsed();
+            drop(guard);
+            total += call_start.elapsed();
+            lock_hold += hold;
+            max_hold = max_hold.max(hold);
+            allocation = allocated_bytes(&capture);
+            text_bytes = capture.rows.iter().map(|row| row.text.len()).sum();
+        }
+        println!(
+            "{label}: mean latency {:.1}us, mean lock hold {:.1}us, max lock hold {:.1}us, retained allocation {} bytes, text {} bytes",
+            total.as_secs_f64() * 1e6 / samples as f64,
+            lock_hold.as_secs_f64() * 1e6 / samples as f64,
+            max_hold.as_secs_f64() * 1e6,
+            allocation,
+            text_bytes,
+        );
+    }
+}

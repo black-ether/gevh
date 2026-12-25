@@ -16,6 +16,12 @@ mod tests;
 
 pub(crate) const SCROLLBACK: usize = 2000;
 
+/// Hard bounds for a plain-text screen capture. Oversized geometry or text is
+/// reported as an error, never truncated.
+pub const MAX_CAPTURE_COLUMNS: usize = 4096;
+pub const MAX_CAPTURE_ROWS: usize = 2048;
+pub const MAX_CAPTURE_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MouseTracking {
     #[default]
@@ -115,7 +121,97 @@ impl Emulator {
     pub fn snapshot(&self) -> ScreenSnapshot {
         self.backend.snapshot()
     }
+
+    pub fn capture_text(&self) -> Result<ScreenText, TextCaptureError> {
+        self.backend.capture_text()
+    }
+
+    #[cfg(test)]
+    pub fn capture_text_with_limits(
+        &self,
+        max_columns: usize,
+        max_rows: usize,
+        max_text_bytes: usize,
+    ) -> Result<ScreenText, TextCaptureError> {
+        self.backend
+            .capture_text_with_limits(max_columns, max_rows, max_text_bytes)
+    }
 }
+
+/// Plain-text capture of the live visible screen, independent of the display
+/// scroll offset and without styling or selection state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenText {
+    pub rows: Vec<ScreenTextRow>,
+    pub dimensions: TextDimensions,
+    pub cursor: TextCursor,
+    pub alternate: bool,
+}
+
+/// One physical screen row. `wrapped` reports that the row soft-wraps into the
+/// next row instead of ending at a hard line boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenTextRow {
+    pub text: String,
+    pub wrapped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextDimensions {
+    pub columns: u16,
+    pub rows: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextCursor {
+    pub column: u16,
+    pub row: u16,
+    pub visible: bool,
+}
+
+/// Observable capture failure. Unavailable emulator state is reported rather
+/// than returning a blank screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextCaptureError {
+    EmulatorUnavailable,
+    GeometryLimit {
+        columns: usize,
+        rows: usize,
+        max_columns: usize,
+        max_rows: usize,
+    },
+    TextLimitExceeded {
+        limit_bytes: usize,
+    },
+    AllocationFailed {
+        requested_bytes: usize,
+    },
+}
+
+impl std::fmt::Display for TextCaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmulatorUnavailable => f.write_str("terminal emulator state is unavailable"),
+            Self::GeometryLimit {
+                columns,
+                rows,
+                max_columns,
+                max_rows,
+            } => write!(
+                f,
+                "terminal capture {columns}x{rows} exceeds the {max_columns}x{max_rows} geometry limit"
+            ),
+            Self::TextLimitExceeded { limit_bytes } => {
+                write!(f, "terminal capture exceeds the {limit_bytes}-byte text limit")
+            }
+            Self::AllocationFailed { requested_bytes } => {
+                write!(f, "terminal capture could not allocate {requested_bytes} bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TextCaptureError {}
 
 #[derive(Default)]
 pub struct ScreenSnapshot {

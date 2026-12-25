@@ -37,6 +37,10 @@ use playback::TimelineDrag;
 pub(crate) use search::SearchResult;
 pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
+pub use terminal_access::{
+    TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions,
+    TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
+};
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
 pub(crate) use workspace::{
@@ -2801,6 +2805,7 @@ mod sessions;
 mod storage;
 mod tab_strip;
 mod tabs;
+mod terminal_access;
 mod terminal_recording;
 mod terminals;
 mod window;
@@ -2887,6 +2892,8 @@ mod shortcut_tests;
 mod storage_tests;
 #[cfg(test)]
 mod tab_interaction_tests;
+#[cfg(test)]
+mod terminal_access_tests;
 #[cfg(test)]
 mod terminal_replace_confirmation_tests;
 #[cfg(test)]

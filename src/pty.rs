@@ -28,7 +28,7 @@ pub(crate) use recording::{
 };
 
 use emulator::Emulator;
-pub use emulator::ScreenSnapshot;
+pub use emulator::{ScreenSnapshot, ScreenText, TextCaptureError};
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -257,7 +257,6 @@ impl PtyTab {
     }
 
     /// The size this tab's pty currently believes it has, in `(cols, rows)`.
-    #[cfg(test)]
     pub fn dimensions(&self) -> (u16, u16) {
         self.size
     }
@@ -781,6 +780,17 @@ impl PtyTab {
             .lock()
             .map(|emulator| emulator.snapshot())
             .unwrap_or_default()
+    }
+
+    /// Plain-text capture of the live active screen under one emulator lock.
+    /// Trailing blank spaces are trimmed while physical rows are retained;
+    /// viewport scrollback, selection and dimensions are untouched. Unavailable
+    /// emulator state and oversized captures are returned as errors.
+    pub fn capture_text(&self) -> Result<ScreenText, TextCaptureError> {
+        self.emulator
+            .lock()
+            .map_err(|_| TextCaptureError::EmulatorUnavailable)?
+            .capture_text()
     }
 }
 
@@ -1406,5 +1416,44 @@ mod environment_tests {
         assert!(pane_environment_with_home(&mut missing_home, None).is_err());
         assert!(missing_home.get_env("GEV_AI_LOG_DIR").is_none());
         let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use portable_pty::CommandBuilder;
+
+    #[test]
+    fn capture_text_reports_unavailable_emulator_state_after_lock_poison() {
+        let (shell, command) = if cfg!(windows) {
+            let mut command = CommandBuilder::new("cmd.exe");
+            command.args(["/d", "/c", "exit 0"]);
+            (PathBuf::from("cmd.exe"), command)
+        } else {
+            let mut command = CommandBuilder::new("/bin/sh");
+            command.args(["-c", "exit 0"]);
+            (PathBuf::from("/bin/sh"), command)
+        };
+        let tab = PtyTab::spawn_command_with_recording(
+            80,
+            24,
+            &shell,
+            command,
+            None,
+            RecorderOptions::default(),
+        )
+        .unwrap();
+        let emulator = Arc::clone(&tab.emulator);
+        let joined = thread::spawn(move || {
+            let _guard = emulator.lock().expect("capture test lock");
+            panic!("poison emulator for unavailable-state test");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(
+            tab.capture_text(),
+            Err(TextCaptureError::EmulatorUnavailable)
+        );
     }
 }

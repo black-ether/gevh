@@ -24,7 +24,11 @@ mod storage;
 pub mod temp;
 mod ui;
 
-pub use app::{codex_sessions_dir, pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage, TabId};
+pub use app::{
+    codex_sessions_dir, pane::Kind as PaneKind, App, Glyphs, Mode, SettingsPage, ShellId, TabId,
+    TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions, TerminalPlacement,
+    TerminalScreenRow, TerminalStatus, TerminalSummary,
+};
 pub use app_data::{
     application_data_paths, preference_candidates, ApplicationDataPaths, PreferenceKind,
 };
