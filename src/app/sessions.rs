@@ -64,7 +64,75 @@ impl App {
         if harness == Harness::Codex {
             self.ws.refresh_codex_index();
         }
-        catalog::load(&self.ws, harness)
+        let (mut entries, error) = catalog::load(&self.ws, harness);
+        if harness == Harness::Codex {
+            self.prepare_codex_round_counts(&mut entries);
+        }
+        (entries, error)
+    }
+
+    /// Populate Codex round totals from completed background counts, or queue
+    /// the existing full-import counter off the UI thread for unavailable ones.
+    fn prepare_codex_round_counts(&mut self, entries: &mut [CatalogEntry]) {
+        for entry in entries {
+            if entry.harness != Harness::Codex || entry.rounds.is_some() {
+                continue;
+            }
+            let Some(path) = entry.path.clone() else {
+                continue;
+            };
+            let key = super::workspace::canonical_recording_path(&path);
+            let Some(fingerprint) = catalog::recording_fingerprint(&path) else {
+                continue;
+            };
+            match self.catalog_counts.lookup(&key, fingerprint) {
+                catalog::CachedRounds::Ready(Some(rounds)) => entry.rounds = Some(rounds),
+                catalog::CachedRounds::Ready(None) | catalog::CachedRounds::Pending => {}
+                catalog::CachedRounds::Missing => {
+                    let request = self.loader.reserve_request();
+                    self.loader.submit_catalog_count(request, path, fingerprint);
+                    self.catalog_counts.mark_pending(key, fingerprint);
+                }
+            }
+        }
+    }
+
+    /// Apply one completed background round count. Results for recordings
+    /// that changed since the count started are discarded; completed counts
+    /// are cached across popup lifetimes and update any open Discover row.
+    pub(super) fn apply_catalog_count(
+        &mut self,
+        path: &Path,
+        fingerprint: catalog::RecordingFingerprint,
+        rounds: Option<usize>,
+    ) -> bool {
+        let key = super::workspace::canonical_recording_path(path);
+        if catalog::recording_fingerprint(path) != Some(fingerprint) {
+            return self.catalog_counts.discard_pending(&key, fingerprint);
+        }
+        if !self.catalog_counts.complete(&key, fingerprint, rounds) {
+            return false;
+        }
+        let Some(rounds) = rounds else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(menu) = &mut self.discover_menu {
+            for entries in menu.cache.iter_mut().flatten() {
+                for entry in entries {
+                    if entry.harness == Harness::Codex
+                        && entry.rounds.is_none()
+                        && entry.path.as_deref().is_some_and(|entry_path| {
+                            super::workspace::canonical_recording_path(entry_path) == key
+                        })
+                    {
+                        entry.rounds = Some(rounds);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Open the harness-aware Discover popup from a Session tab's menu. The
@@ -210,7 +278,11 @@ impl App {
         }
         if let Some(path) = &entry.path {
             match remove_catalog_recording(entry.harness, path) {
-                Ok(()) => removed = true,
+                Ok(()) => {
+                    self.catalog_counts
+                        .forget(&super::workspace::canonical_recording_path(path));
+                    removed = true;
+                }
                 Err(error) => {
                     self.set_discover_error(format!("Delete failed: {error}"));
                     return removed;

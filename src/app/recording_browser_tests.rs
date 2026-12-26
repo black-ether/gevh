@@ -153,6 +153,18 @@ fn recording(thread: &str, session: Option<&str>) -> String {
     text
 }
 
+fn multi_turn_recording(thread: &str, turns: usize) -> String {
+    let mut text = meta(thread, None);
+    for index in 0..turns {
+        text.push_str(&turn(
+            thread,
+            &format!("turn-{}", index + 1),
+            1 + index as u64 * 2,
+        ));
+    }
+    text
+}
+
 fn write_index(sessions_root: &Path, lines: &[serde_json::Value]) {
     let index = sessions_root.parent().unwrap().join("session_index.jsonl");
     let body = lines
@@ -1327,6 +1339,17 @@ fn narrow_widths_keep_essential_controls_and_clicks_inside_popup() {
     assert!(frame.contains("Inspect"), "{frame}");
     assert!(frame.contains("Follow"), "{frame}");
     assert!(frame.contains("Refresh"), "{frame}");
+    assert!(frame.contains("unavailable"), "{frame}");
+    assert!(!frame.contains("0 rounds"), "{frame}");
+    until(&mut app, |app| {
+        app.discover_menu
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .all(|entry| entry.rounds.is_some())
+    });
+    let frame = frame_text(&mut app, 40);
     assert!(frame.contains("Narrow tit…"), "{frame}");
     assert!(frame.contains("1 round"), "{frame}");
 
@@ -1644,7 +1667,7 @@ fn discover_popup_is_standalone_gev_first_and_shows_total_rounds() {
     let menu = app.discover_menu.as_ref().unwrap();
     assert_eq!(menu.harness, Harness::Gev);
     assert_eq!(menu.entries().len(), 1);
-    assert_eq!(menu.entries()[0].rounds, 2);
+    assert_eq!(menu.entries()[0].rounds, Some(2));
     let frame = frame_text(&mut app, 120);
     assert!(frame.contains("2 rounds"), "{frame}");
     let hits = app.hits.discover.clone().expect("discover hit rects");
@@ -1661,7 +1684,7 @@ fn discover_popup_is_standalone_gev_first_and_shows_total_rounds() {
     let menu = app.discover_menu.as_ref().unwrap();
     assert_eq!(menu.entries().len(), 1);
     assert_eq!(menu.entries()[0].session, Some(id));
-    assert_eq!(menu.entries()[0].rounds, 2);
+    assert_eq!(menu.entries()[0].rounds, Some(2));
     key(&mut app, KeyCode::Esc);
     assert!(app.discover_menu.is_none() && app.tab_menu.is_none());
     drop(app);
@@ -1785,6 +1808,146 @@ fn discover_rows_trim_long_titles_and_omit_dates() {
     assert!(frame.contains("12345678 · "), "{frame}");
     assert!(frame.contains("· 0 rounds"), "{frame}");
     assert!(!frame.contains("2026-12-15"), "{frame}");
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn codex_round_counts_load_in_background_cache_and_invalidate_on_change() {
+    let base = temp_root("codex-rounds-bg");
+    let sessions = base.join("sessions");
+    let uuid = "56565656-1111-2222-3333-565656565656";
+    let path = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        &format!("rollout-2026-12-17T00-00-00-{uuid}.jsonl"),
+    );
+    std::fs::write(&path, multi_turn_recording(uuid, 2)).unwrap();
+
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions);
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries().len(), 1);
+    assert_eq!(
+        menu.entries()[0].rounds,
+        None,
+        "rows render immediately with unavailable counts"
+    );
+    let frame = frame_text(&mut app, 120);
+    assert!(frame.contains("unavailable"), "{frame}");
+    assert!(!frame.contains("0 rounds"), "{frame}");
+
+    // Let the background count complete while Discover is closed.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.discover_menu.is_none());
+    until(&mut app, |app| !app.loading_busy());
+    app.tick();
+
+    // Reopening and switching harnesses reuses the cached completed count.
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries()[0].rounds, Some(2));
+    let frame = frame_text(&mut app, 120);
+    assert!(frame.contains("2 rounds"), "{frame}");
+
+    // Explicit refresh sees a changed recording, invalidates its cached count,
+    // renders unavailable immediately, then counts the new revision.
+    append(&path, &turn(uuid, "turn-3", 5));
+    key(&mut app, KeyCode::F(5));
+    assert_eq!(
+        app.discover_menu.as_ref().unwrap().entries()[0].rounds,
+        None
+    );
+    let frame = frame_text(&mut app, 120);
+    assert!(frame.contains("unavailable"), "{frame}");
+    assert!(!frame.contains("2 rounds"), "{frame}");
+    until(&mut app, |app| {
+        app.discover_menu.as_ref().unwrap().entries()[0].rounds == Some(3)
+    });
+    let frame = frame_text(&mut app, 120);
+    assert!(frame.contains("3 rounds"), "{frame}");
+
+    // Reopening after another change also invalidates the cached count.
+    append(&path, &turn(uuid, "turn-4", 7));
+    key(&mut app, KeyCode::Esc);
+    open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(
+        app.discover_menu.as_ref().unwrap().entries()[0].rounds,
+        None
+    );
+    until(&mut app, |app| {
+        app.discover_menu.as_ref().unwrap().entries()[0].rounds == Some(4)
+    });
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn retained_sessions_reuse_built_counts_without_synchronous_projection() {
+    let base = temp_root("retained-rounds");
+    let root = base.join("root");
+    copy_dir(Path::new("tests/fixtures/gev/need"), &root.join("need"));
+    let path = root.join("need").join("events.jsonl");
+    let snapshot: Snapshot = crate::session::import("gev", &path).unwrap();
+    assert!(
+        !snapshot.has_semantic_projection(),
+        "fixture starts without a semantic projection"
+    );
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root]);
+    app.ws
+        .insert_synthetic(SessionSource::Static(super::workspace::StaticSession {
+            snapshot,
+        }));
+    let id = recording_id(&app, &path).unwrap();
+    app.ws
+        .get_mut(id)
+        .unwrap()
+        .installed_snapshot_mut()
+        .unwrap()
+        .invalidate_semantic_projection();
+    open_discover(&mut app);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries()[0].session, Some(id));
+    assert_eq!(
+        menu.entries()[0].rounds,
+        None,
+        "catalog loading does not trigger synchronous projection"
+    );
+    assert!(!app
+        .ws
+        .get(id)
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .has_semantic_projection());
+    let frame = frame_text(&mut app, 120);
+    assert!(frame.contains("unavailable"), "{frame}");
+    assert!(!frame.contains("0 rounds"), "{frame}");
+
+    // Once the projection is available, reopening reuses its count directly.
+    let count = app
+        .ws
+        .get(id)
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .access()
+        .info()
+        .round_count;
+    assert_eq!(count, 2);
+    key(&mut app, KeyCode::Esc);
+    open_discover(&mut app);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries()[0].rounds, Some(2));
+    let frame = frame_text(&mut app, 120);
+    assert!(frame.contains("2 rounds"), "{frame}");
     drop(app);
     cleanup(&base);
 }

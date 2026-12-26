@@ -76,8 +76,9 @@ pub(crate) struct CatalogEntry {
     pub(crate) title: crate::session::SessionTitle,
     pub(crate) title_source: CatalogTitleSource,
     pub(crate) date: String,
-    /// Total model rounds represented by this catalog row.
-    pub(crate) rounds: usize,
+    /// Total model rounds represented by this catalog row, or `None` while
+    /// the lightweight Codex count is still unavailable.
+    pub(crate) rounds: Option<usize>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) session: Option<SessionId>,
 }
@@ -177,7 +178,7 @@ fn retained_entry(record: &SessionRecord, harness: Harness) -> CatalogEntry {
         .unwrap_or_else(|| format!("#{}", record.id()));
     let rounds = record
         .snapshot()
-        .map_or(0, |snapshot| snapshot.access().info().round_count);
+        .and_then(|snapshot| snapshot.semantic_round_count_if_built());
     CatalogEntry {
         harness,
         native_id,
@@ -377,7 +378,7 @@ fn load_codex(
                 CatalogTitleSource::None,
             )
         };
-        let rounds = recording_round_count("codex", &path);
+        let rounds = None;
         add_entry(
             entries,
             &mut paths,
@@ -484,7 +485,7 @@ fn load_gev(ws: &Workspace, entries: &mut Vec<CatalogEntry>, error: &mut Option<
                     crate::session::SessionTitle::Unavailable,
                     CatalogTitleSource::None,
                     "Unknown".to_owned(),
-                    0,
+                    None,
                 )
             },
             |meta| {
@@ -497,7 +498,7 @@ fn load_gev(ws: &Workspace, entries: &mut Vec<CatalogEntry>, error: &mut Option<
                     meta.title,
                     source,
                     meta.date.unwrap_or_else(|| "Unknown".into()),
-                    meta.rounds,
+                    Some(meta.rounds),
                 )
             },
         );
@@ -527,10 +528,118 @@ struct GevMetadata {
     rounds: usize,
 }
 
-fn recording_round_count(adapter: &str, path: &Path) -> usize {
+/// Existing full-import round counting used off the UI thread for Codex rows
+/// whose lightweight metadata cannot supply a round total.
+pub(crate) fn recording_round_count(adapter: &str, path: &Path) -> Option<usize> {
     crate::session::import(adapter, path)
+        .ok()
         .map(|session| session.access().info().round_count)
-        .unwrap_or(0)
+}
+
+/// Cheap file identity for invalidating cached background counts when the
+/// recording changes. Size plus modification time catches appends, rewrites
+/// and replacement files without reading content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordingFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+pub(crate) fn recording_fingerprint(path: &Path) -> Option<RecordingFingerprint> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(RecordingFingerprint {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CachedRounds {
+    Ready(Option<usize>),
+    Pending,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountState {
+    Pending,
+    Ready(Option<usize>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedCount {
+    fingerprint: RecordingFingerprint,
+    state: CountState,
+}
+
+/// Completed background round counts keyed by canonical recording path and
+/// invalidated whenever the recording's lightweight fingerprint changes.
+#[derive(Default)]
+pub(crate) struct CountCache {
+    entries: BTreeMap<PathBuf, CachedCount>,
+}
+
+impl CountCache {
+    pub(crate) fn lookup(&mut self, key: &Path, fingerprint: RecordingFingerprint) -> CachedRounds {
+        let Some(entry) = self.entries.get(key).copied() else {
+            return CachedRounds::Missing;
+        };
+        if entry.fingerprint != fingerprint {
+            self.entries.remove(key);
+            return CachedRounds::Missing;
+        }
+        match entry.state {
+            CountState::Pending => CachedRounds::Pending,
+            CountState::Ready(rounds) => CachedRounds::Ready(rounds),
+        }
+    }
+
+    pub(crate) fn mark_pending(&mut self, key: PathBuf, fingerprint: RecordingFingerprint) {
+        self.entries.insert(
+            key,
+            CachedCount {
+                fingerprint,
+                state: CountState::Pending,
+            },
+        );
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        key: &Path,
+        fingerprint: RecordingFingerprint,
+        rounds: Option<usize>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        if entry.fingerprint != fingerprint || entry.state != CountState::Pending {
+            return false;
+        }
+        entry.state = CountState::Ready(rounds);
+        true
+    }
+
+    pub(crate) fn discard_pending(
+        &mut self,
+        key: &Path,
+        fingerprint: RecordingFingerprint,
+    ) -> bool {
+        let matches = self.entries.get(key).is_some_and(|entry| {
+            entry.fingerprint == fingerprint && entry.state == CountState::Pending
+        });
+        if matches {
+            self.entries.remove(key);
+        }
+        matches
+    }
+
+    pub(crate) fn forget(&mut self, key: &Path) {
+        self.entries.remove(key);
+    }
 }
 
 fn json_id(value: Option<&serde_json::Value>) -> Option<String> {

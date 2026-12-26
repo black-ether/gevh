@@ -562,6 +562,15 @@ impl Session {
         self.raw_records.get(&line).map(Arc::as_ref)
     }
 
+    /// Round total from the semantic projection only if it is already built
+    /// for this snapshot revision; never triggers synchronous projection.
+    pub(crate) fn semantic_round_count_if_built(&self) -> Option<usize> {
+        self.semantic_projection
+            .inner
+            .get()
+            .map(|projection| projection.rounds.len())
+    }
+
     #[cfg(test)]
     pub(crate) fn has_semantic_projection(&self) -> bool {
         self.semantic_projection.inner.get().is_some()

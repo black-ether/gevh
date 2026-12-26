@@ -792,8 +792,9 @@ fn draw_discover_popup(
                 continue;
             };
             let rounds = match entry.rounds {
-                1 => "1 round".to_owned(),
-                count => format!("{count} rounds"),
+                None => "unavailable".to_owned(),
+                Some(1) => "1 round".to_owned(),
+                Some(count) => format!("{count} rounds"),
             };
             let short_id = entry.short_id();
             let fixed = format!(" {short_id} ·  · {rounds}");
