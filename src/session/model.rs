@@ -281,6 +281,45 @@ impl SessionTitle {
     pub fn is_available(&self) -> bool {
         !matches!(self, Self::Unavailable)
     }
+
+    /// Resolve an explicit recorded title over an optional recorded user-text
+    /// fallback. Empty recorded title metadata does not override the fallback.
+    pub fn resolved(&self, fallback: Option<&str>) -> Self {
+        match self {
+            Self::Established(title) if !title.trim().is_empty() => self.clone(),
+            _ => match fallback.filter(|text| !text.trim().is_empty()) {
+                Some(text) => Self::Established(text.to_owned()),
+                None => self.clone(),
+            },
+        }
+    }
+
+    /// Single-line presentation text, when a non-empty title is available.
+    /// The recorded title itself is never modified.
+    pub fn normalized_text(&self) -> Option<String> {
+        let normalized = single_line_title(self.text()?);
+        (!normalized.is_empty()).then_some(normalized)
+    }
+}
+
+/// Normalize recorded title text for single-line display only: line breaks,
+/// tabs and repeated surrounding whitespace collapse to single spaces and the
+/// result is trimmed. The original recorded text remains unchanged.
+pub fn single_line_title(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Recorded opened-file Git status state reported by the gev adapter.
@@ -473,6 +512,11 @@ pub struct Session {
     pub raw_records: BTreeMap<usize, Arc<Value>>,
     #[serde(skip)]
     pub(crate) semantic_projection: ProjectionCell,
+    /// First recorded non-empty user question or message, used only as a
+    /// fallback display title when no explicit title is established. It never
+    /// modifies the recorded content or metadata title state.
+    #[serde(skip)]
+    pub(crate) title_fallback: Option<String>,
 }
 
 impl Clone for Session {
@@ -491,6 +535,7 @@ impl Clone for Session {
             content: self.content.clone(),
             raw_records: self.raw_records.clone(),
             semantic_projection: ProjectionCell::default(),
+            title_fallback: self.title_fallback.clone(),
         }
     }
 }
@@ -528,6 +573,15 @@ impl Session {
     /// identifier is invented when both are absent.
     pub fn native_id(&self) -> Option<&str> {
         self.thread_id.as_deref().or(self.session_id.as_deref())
+    }
+
+    /// Effective presentation title: the explicit recorded title state, or the
+    /// first recorded user question/message when no explicit title is
+    /// established. The underlying recorded metadata stays unchanged.
+    pub fn resolved_title(&self) -> SessionTitle {
+        self.metadata
+            .title
+            .resolved(self.title_fallback.as_deref())
     }
 
     // All keys are local to the enclosing source, session and optional thread.

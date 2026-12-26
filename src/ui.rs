@@ -6586,8 +6586,9 @@ fn draw_session_bottom_status(
         .source
         .split_once(':')
         .map_or("session", |(name, _)| name);
-    let title = if snapshot.metadata.title.is_available() {
-        snapshot.metadata.title.clone()
+    let resolved = snapshot.resolved_title();
+    let title = if resolved.is_available() {
+        resolved
     } else {
         app.ws.index_title(record)
     };
@@ -6623,7 +6624,7 @@ fn draw_session_bottom_status(
         push(id.clone(), clickable_id, None, false);
         push(" · ".to_owned(), false, None, false);
     }
-    push(title_text.to_owned(), false, None, true);
+    push(title_text.clone(), false, None, true);
     if let Some(start) = &start_text {
         push(format!(" · {start}"), false, None, false);
     }
@@ -6687,7 +6688,7 @@ fn draw_session_bottom_status(
                 segments.remove(index);
             } else {
                 let available = room - suffix_w;
-                let shown = trunc(title_text, available);
+                let shown = trunc(&title_text, available);
                 segments[index].text = format!("{shown}{suffix}");
             }
         }
@@ -6744,8 +6745,8 @@ fn draw_session_bottom_status(
     let _ = area.x;
 }
 
-fn display_title(title: &crate::session::SessionTitle) -> &str {
-    title.text().unwrap_or("Untitled")
+fn display_title(title: &crate::session::SessionTitle) -> String {
+    title.normalized_text().unwrap_or_else(|| "Untitled".into())
 }
 
 fn trunc(s: &str, max: usize) -> String {

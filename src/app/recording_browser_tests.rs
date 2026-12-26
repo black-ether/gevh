@@ -591,7 +591,7 @@ fn codex_index_titles_correlate_by_thread_id_and_stay_distinct_from_recording_me
 }
 
 #[test]
-fn gev_titles_use_bounded_recording_metadata_and_untitled_fallback() {
+fn gev_titles_resolve_latest_metadata_fallback_and_untitled() {
     let base = temp_root("gev-titles");
     let root = base.join("root");
     let titled = gev_recording(
@@ -625,8 +625,8 @@ fn gev_titles_use_bounded_recording_metadata_and_untitled_fallback() {
             }),
         ],
     );
-    // The metadata reader is bounded: a title beyond the prefix budget is not
-    // read and stays a neutral Untitled fallback.
+    // Later metadata updates are read even after a long event stream, without
+    // importing the recording or loading payload sidecars.
     let far = root.join("four-ffff111122223333");
     std::fs::create_dir_all(&far).unwrap();
     let noise = json!({"kind": "noise", "ts": "2026-12-12T00:00:00.000Z"});
@@ -691,8 +691,12 @@ fn gev_titles_use_bounded_recording_metadata_and_untitled_fallback() {
         .iter()
         .find(|entry| entry.native_id == "ffff111122223333")
         .unwrap();
-    assert_eq!(far.title, SessionTitle::Unavailable);
-    assert_eq!(far.display_title(), "Untitled");
+    assert_eq!(
+        far.title,
+        SessionTitle::Established("Too far to read".into())
+    );
+    assert_eq!(far.title_source, CatalogTitleSource::RecordingMetadata);
+    assert_eq!(far.display_title(), "Too far to read");
 
     let frame = frame_text(&mut app, 140);
     assert!(
@@ -705,6 +709,10 @@ fn gev_titles_use_bounded_recording_metadata_and_untitled_fallback() {
     );
     assert!(
         frame.contains("eeee1111 · Updated title · 2026-12-13"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("ffff1111 · Too far to read · 2026-12-12"),
         "{frame}"
     );
 
@@ -738,6 +746,277 @@ fn gev_titles_use_bounded_recording_metadata_and_untitled_fallback() {
         "dddd111122223333"
     );
     drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn gev_discovery_title_priority_parity_filtering_refresh_and_restart() {
+    let base = temp_root("gev-title-priority");
+    let root = base.join("root");
+    let sid_fallback = "aaaa111122223333";
+    let fallback_path = gev_recording(
+        &root,
+        "one-aaaa111122223333",
+        &[
+            json!({
+                "kind": "session_start",
+                "session_id": sid_fallback,
+                "title": null,
+                "ts": "2026-12-20T08:00:00.000Z"
+            }),
+            json!({
+                "kind": "turn_start",
+                "session_id": sid_fallback,
+                "turn_id": 1,
+                "question": "First user question\nsecond line",
+                "ts": "2026-12-20T08:00:00.001Z"
+            }),
+            json!({
+                "kind": "turn_start",
+                "session_id": sid_fallback,
+                "turn_id": 2,
+                "question": "Later question",
+                "ts": "2026-12-20T08:00:00.002Z"
+            }),
+            // The missing request sidecar is never needed for title discovery.
+            json!({
+                "kind": "request_start",
+                "session_id": sid_fallback,
+                "turn_id": 1,
+                "request_id": 1,
+                "payload": "payloads/missing.json",
+                "ts": "2026-12-20T08:00:00.003Z"
+            }),
+        ],
+    );
+    let sid_payload = "bbbb111122223333";
+    let payload_path = gev_recording(
+        &root,
+        "two-bbbb111122223333",
+        &[
+            json!({
+                "kind": "session_start",
+                "session_id": sid_payload,
+                "title": null,
+                "ts": "2026-12-19T08:00:00.000Z"
+            }),
+            json!({
+                "kind": "request_start",
+                "session_id": sid_payload,
+                "turn_id": 1,
+                "request_id": 1,
+                "payload": "payloads/first.json",
+                "ts": "2026-12-19T08:00:00.001Z"
+            }),
+        ],
+    );
+    let payload_dir = payload_path.parent().unwrap().join("payloads");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(
+        payload_dir.join("first.json"),
+        row(json!({
+            "messages": [
+                {"role": "system", "content": ""},
+                {"role": "user", "content": "Payload user message"}
+            ]
+        })),
+    )
+    .unwrap();
+    let sid_explicit = "cccc111122223333";
+    let explicit_path = gev_recording(
+        &root,
+        "three-cccc111122223333",
+        &[
+            json!({
+                "kind": "session_start",
+                "session_id": sid_explicit,
+                "title": null,
+                "ts": "2026-12-18T08:00:00.000Z"
+            }),
+            json!({
+                "kind": "turn_start",
+                "session_id": sid_explicit,
+                "turn_id": 1,
+                "question": "Fallback question",
+                "ts": "2026-12-18T08:00:00.001Z"
+            }),
+            json!({
+                "kind": "metadata_update",
+                "session_id": sid_explicit,
+                "title": "Recorded title",
+                "ts": "2026-12-18T08:00:00.002Z"
+            }),
+        ],
+    );
+    let sid_updates = "dddd111122223333";
+    gev_recording(
+        &root,
+        "four-dddd111122223333",
+        &[
+            json!({
+                "kind": "session_start",
+                "session_id": sid_updates,
+                "title": "Start title",
+                "ts": "2026-12-17T08:00:00.000Z"
+            }),
+            json!({
+                "kind": "metadata_update",
+                "session_id": sid_updates,
+                "title": "Earlier update",
+                "ts": "2026-12-17T08:00:00.001Z"
+            }),
+            json!({
+                "kind": "metadata_update",
+                "session_id": sid_updates,
+                "title": "Latest update",
+                "ts": "2026-12-17T08:00:00.002Z"
+            }),
+        ],
+    );
+    let sid_incomplete = "eeee111122223333";
+    let incomplete_dir = root.join("five-eeee111122223333");
+    std::fs::create_dir_all(&incomplete_dir).unwrap();
+    let incomplete_path = incomplete_dir.join("events.jsonl");
+    std::fs::write(
+        &incomplete_path,
+        format!(
+            "{}\n{{\"kind\":\"turn_start\",\"session_id\":\"{sid_incomplete}\",\"question\":\"truncated",
+            json!({
+                "kind": "session_start",
+                "session_id": sid_incomplete,
+                "title": null,
+                "ts": "2026-12-16T08:00:00.000Z"
+            })
+        ),
+    )
+    .unwrap();
+    // Empty recordings remain safely ignored.
+    let empty = root.join("six-ffff111122223333");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(empty.join("events.jsonl"), "").unwrap();
+
+    let expected_titles = [
+        (
+            fallback_path.clone(),
+            sid_fallback,
+            "First user question\nsecond line",
+        ),
+        (payload_path.clone(), sid_payload, "Payload user message"),
+        (explicit_path.clone(), sid_explicit, "Recorded title"),
+    ];
+    for expect_restart in [false, true] {
+        let mut app = App::new();
+        app.configure_gev_recordings(vec![root.clone()]);
+        open_discover(&mut app);
+        key(&mut app, KeyCode::Right);
+        let entries = app.discover_menu.as_ref().unwrap().entries();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
+        assert_eq!(app.ws.live_reader_count(), 0);
+        assert!(entries.iter().all(|entry| entry.session.is_none()));
+        for (path, sid, expected) in &expected_titles {
+            let canonical = path.canonicalize().unwrap();
+            let entry = entries
+                .iter()
+                .find(|entry| entry.native_id == *sid)
+                .unwrap();
+            let expected = if expect_restart && *sid == sid_fallback {
+                "Refreshed recorded title"
+            } else {
+                *expected
+            };
+            assert_eq!(entry.path.as_deref(), Some(canonical.as_path()));
+            assert_eq!(entry.title, SessionTitle::Established(expected.into()));
+            // Loaded sessions resolve the same recorded title semantics.
+            let imported = crate::session::import("gev", path).unwrap();
+            assert_eq!(imported.resolved_title(), entry.title);
+            if *sid == sid_fallback && !expect_restart {
+                assert_eq!(imported.metadata.title, SessionTitle::Cleared);
+                assert_eq!(entry.display_title(), "First user question second line");
+                assert_eq!(
+                    imported.resolved_title().normalized_text().as_deref(),
+                    Some("First user question second line")
+                );
+            }
+        }
+        let updates = entries
+            .iter()
+            .find(|entry| entry.native_id == sid_updates)
+            .unwrap();
+        assert_eq!(
+            updates.title,
+            SessionTitle::Established("Latest update".into())
+        );
+        let incomplete = entries
+            .iter()
+            .find(|entry| entry.native_id == sid_incomplete)
+            .unwrap();
+        assert_eq!(incomplete.title.text(), None);
+        assert_eq!(incomplete.display_title(), "Untitled");
+        assert!(!entries.iter().any(|entry| entry
+            .path
+            .as_deref()
+            .is_some_and(|path| path.starts_with(&empty))));
+
+        if !expect_restart {
+            let frame = frame_text(&mut app, 140);
+            assert!(frame.contains("First user question second line"), "{frame}");
+            assert!(frame.contains("Recorded title"), "{frame}");
+            assert!(frame.contains("Latest update"), "{frame}");
+            for c in "first user".chars() {
+                key(&mut app, KeyCode::Char(c));
+            }
+            assert_eq!(app.discover_menu.as_ref().unwrap().matches.len(), 1);
+            ctrl_key(&mut app, KeyCode::Char('u'));
+            for c in "second line".chars() {
+                key(&mut app, KeyCode::Char(c));
+            }
+            assert_eq!(app.discover_menu.as_ref().unwrap().matches.len(), 1);
+            ctrl_key(&mut app, KeyCode::Char('u'));
+            for c in "recorded title".chars() {
+                key(&mut app, KeyCode::Char(c));
+            }
+            assert_eq!(app.discover_menu.as_ref().unwrap().matches.len(), 1);
+            ctrl_key(&mut app, KeyCode::Char('u'));
+
+            // A later metadata update replaces the fallback on refresh.
+            append(
+                &fallback_path,
+                &row(json!({
+                    "kind": "metadata_update",
+                    "session_id": sid_fallback,
+                    "title": "Refreshed recorded title",
+                    "ts": "2026-12-20T08:00:01.000Z"
+                })),
+            );
+            key(&mut app, KeyCode::F(5));
+            let refreshed = app
+                .discover_menu
+                .as_ref()
+                .unwrap()
+                .entries()
+                .iter()
+                .find(|entry| entry.native_id == sid_fallback)
+                .unwrap();
+            assert_eq!(
+                refreshed.title,
+                SessionTitle::Established("Refreshed recorded title".into())
+            );
+            let imported = crate::session::import("gev", &fallback_path).unwrap();
+            assert_eq!(imported.resolved_title(), refreshed.title);
+        } else {
+            // The refreshed title survived the simulated restart.
+            let restarted = entries
+                .iter()
+                .find(|entry| entry.native_id == sid_fallback)
+                .unwrap();
+            assert_eq!(
+                restarted.title,
+                SessionTitle::Established("Refreshed recorded title".into())
+            );
+        }
+        drop(app);
+    }
     cleanup(&base);
 }
 

@@ -1944,12 +1944,13 @@ impl SessionRecord {
             .or_else(|| self.live().and_then(|live| live.native_id.clone()))
     }
 
-    /// The current conversation title metadata, or `Unavailable` when no
+    /// The resolved presentation title: the explicit recorded title, or the
+    /// first recorded user question/message fallback, or `Unavailable` when no
     /// recording metadata exists (including the demo placeholder).
     pub(crate) fn title(&self) -> SessionTitle {
         self.snapshot()
             .map_or(SessionTitle::Unavailable, |snapshot| {
-                snapshot.metadata.title.clone()
+                snapshot.resolved_title()
             })
     }
 

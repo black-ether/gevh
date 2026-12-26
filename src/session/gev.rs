@@ -1,4 +1,5 @@
 use super::*;
+use std::io::BufRead;
 
 // Accept only a plain filename inside this capture's payloads directory.
 fn payload(path: &Path, name: &str) -> Option<Vec<u8>> {
@@ -43,7 +44,7 @@ pub(super) fn pending(row: &Value, bytes: Option<&[u8]>) -> bool {
         })
 }
 
-fn title_metadata(value: &Value) -> Option<SessionTitle> {
+pub(crate) fn title_metadata(value: &Value) -> Option<SessionTitle> {
     match value {
         Value::String(title) if !title.is_empty() => Some(SessionTitle::Established(title.clone())),
         Value::String(_) | Value::Null => Some(SessionTitle::Cleared),
@@ -56,6 +57,112 @@ fn non_empty(value: Option<&Value>) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
+}
+
+/// First non-empty user question recorded by a GEV turn_start event.
+pub(crate) fn user_question(row: &Value) -> Option<&str> {
+    if row["kind"].as_str() != Some("turn_start") {
+        return None;
+    }
+    row.get("question")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// Text of a recorded user message content value, without modifying it.
+pub(crate) fn user_message_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                let part = part
+                    .as_str()
+                    .or_else(|| part.get("text").and_then(Value::as_str))
+                    .or_else(|| part.get("content").and_then(Value::as_str));
+                let Some(part) = part.filter(|part| !part.trim().is_empty()) else {
+                    continue;
+                };
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part);
+            }
+            (!text.trim().is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
+fn set_title_fallback(s: &mut Session, text: &str) {
+    if s.title_fallback.is_none() && !text.trim().is_empty() {
+        s.title_fallback = Some(text.to_owned());
+    }
+}
+
+fn first_request_user_message(path: &Path, row: &Value) -> Option<String> {
+    let bytes = sidecar(path, row)?;
+    let body = serde_json::from_slice::<Value>(&bytes).ok()?;
+    let messages = body["messages"].as_array()?;
+    for message in messages {
+        if message["role"].as_str() != Some("user") {
+            continue;
+        }
+        if let Some(text) = user_message_text(&message["content"]) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+/// First non-empty user message in request payloads for recordings with no
+/// recorded question or explicit title. Only the event stream and accepted
+/// request sidecars are read; a request sidecar is opened only when needed.
+pub(crate) fn first_request_user_message_in(
+    path: &Path,
+    expected_session: Option<&str>,
+) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        let trimmed = match line.strip_suffix(b"\n") {
+            Some(line) => line,
+            None => &line,
+        };
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if !contains_bytes(trimmed, b"\"request_start\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(trimmed) else {
+            continue;
+        };
+        if value["kind"].as_str() != Some("request_start") {
+            continue;
+        }
+        if let (Some(expected), Some(session)) = (
+            expected_session,
+            value["session_id"].as_str().filter(|id| !id.is_empty()),
+        ) {
+            if expected != session {
+                continue;
+            }
+        }
+        if let Some(text) = first_request_user_message(path, &value) {
+            return Some(text);
+        }
+    }
+    None
 }
 
 fn porcelain_char(value: Option<&Value>) -> Option<char> {
@@ -621,6 +728,11 @@ fn native_request(
         if let Some(messages) = body["messages"].as_array() {
             for message in messages {
                 let role = message["role"].as_str().unwrap_or("unknown");
+                if role == "user" {
+                    if let Some(text) = user_message_text(&message["content"]) {
+                        set_title_fallback(s, &text);
+                    }
+                }
                 match role {
                     "tool" => {
                         let call_id = message["tool_call_id"]
@@ -1001,6 +1113,11 @@ pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value)
         }
         "session_end" => s.records.push(obs),
         "turn_start" | "turn_end" => {
+            if event == "turn_start" {
+                if let Some(question) = user_question(p) {
+                    set_title_fallback(s, question);
+                }
+            }
             if let Some(t) = turn {
                 s.turns.entry(t).or_default().push(obs)
             } else {
@@ -1050,6 +1167,14 @@ pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value)
                 obs.native.insert("partial".into(), body["partial"].clone());
                 vec![s.item(n, "assistant", body["content"].clone())]
             } else if let Some(messages) = body["messages"].as_array() {
+                for message in messages {
+                    if message["role"].as_str() == Some("user") {
+                        if let Some(text) = user_message_text(&message["content"]) {
+                            set_title_fallback(s, &text);
+                            break;
+                        }
+                    }
+                }
                 messages
                     .iter()
                     .map(|m| {

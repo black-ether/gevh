@@ -5,7 +5,7 @@
 //! conversation history and never touch live monitoring baselines.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use super::codex_watch;
@@ -13,8 +13,6 @@ use super::workspace::{canonical_recording_path, SessionId, SessionRecord, Works
 
 const MAX_GEV_ROOTS: usize = 256;
 const MAX_GEV_ENTRIES: usize = 8192;
-const MAX_METADATA_BYTES: u64 = 64 * 1024;
-const MAX_METADATA_LINES: usize = 128;
 
 thread_local! {
     static CATALOG_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -92,8 +90,10 @@ impl CatalogEntry {
         }
     }
 
-    pub(crate) fn display_title(&self) -> &str {
-        self.title.text().unwrap_or("Untitled")
+    pub(crate) fn display_title(&self) -> String {
+        self.title
+            .normalized_text()
+            .unwrap_or_else(|| "Untitled".into())
     }
 
     pub(crate) fn matches_filter(&self, needle: &str) -> bool {
@@ -515,52 +515,94 @@ struct GevMetadata {
     date: Option<String>,
 }
 
-/// Bounded prefix read of one gev recording for its authoritative session id,
-/// title metadata and date. Never reads payload sidecars or the whole file.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Metadata-only read of one gev recording: authoritative session id, date,
+/// latest recorded title, or the first recorded user question/message as a
+/// display fallback. Scans event rows without invoking full ingestion or
+/// semantic projection. Request payloads are read only when no explicit title
+/// or recorded user question exists, and response payloads are never read.
 fn gev_metadata(path: &Path) -> Option<GevMetadata> {
     let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file.take(MAX_METADATA_BYTES));
+    let mut reader = BufReader::new(file);
     let mut metadata = GevMetadata {
         session_id: None,
         title: crate::session::SessionTitle::Unavailable,
         date: None,
     };
-    let mut line = String::new();
-    for _ in 0..MAX_METADATA_LINES {
+    let mut fallback: Option<String> = None;
+    let mut header_parsed = false;
+    let mut line = Vec::new();
+    loop {
         line.clear();
-        let read = reader.read_line(&mut line).ok()?;
-        if read == 0 {
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
             break;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
+        let trimmed = match line.strip_suffix(b"\n") {
+            Some(line) => line,
+            None => &line,
+        };
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let interesting = !header_parsed
+            || contains_bytes(trimmed, b"\"session_start\"")
+            || contains_bytes(trimmed, b"\"metadata_update\"")
+            || contains_bytes(trimmed, b"\"turn_start\"");
+        if !interesting {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
             continue;
         };
-        if metadata.date.is_none() {
-            metadata.date = value["ts"].as_str().and_then(iso_date);
+        if !value.is_object() {
+            continue;
         }
-        if metadata.session_id.is_none() {
-            metadata.session_id = value["session_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
-        }
-        let kind = value["kind"].as_str().unwrap_or("");
-        if matches!(kind, "session_start" | "metadata_update") {
-            match value.get("title") {
-                Some(serde_json::Value::String(title)) if !title.is_empty() => {
-                    metadata.title = crate::session::SessionTitle::Established(title.clone());
-                }
-                Some(serde_json::Value::Null) => {
-                    metadata.title = crate::session::SessionTitle::Cleared;
-                }
+        header_parsed = true;
+        if let Some(session) = value["session_id"].as_str().filter(|id| !id.is_empty()) {
+            match &metadata.session_id {
+                Some(existing) if existing != session => continue,
+                None => metadata.session_id = Some(session.to_owned()),
                 _ => {}
             }
         }
-        if metadata.session_id.is_some() && metadata.title.is_available() && metadata.date.is_some()
-        {
-            break;
+        if metadata.date.is_none() {
+            metadata.date = value["ts"].as_str().and_then(iso_date);
+        }
+        let kind = value["kind"].as_str().unwrap_or("");
+        match kind {
+            "session_start" | "metadata_update" => {
+                if let Some(title) = value
+                    .get("title")
+                    .and_then(crate::session::gev::title_metadata)
+                {
+                    metadata.title = title;
+                }
+            }
+            "turn_start" if fallback.is_none() => {
+                fallback = crate::session::gev::user_question(&value).map(str::to_owned);
+            }
+            _ => {}
         }
     }
+    let has_explicit_title = matches!(
+        &metadata.title,
+        crate::session::SessionTitle::Established(title) if !title.trim().is_empty()
+    );
+    if !has_explicit_title && fallback.is_none() {
+        fallback = crate::session::gev::first_request_user_message_in(
+            path,
+            metadata.session_id.as_deref(),
+        );
+    }
+    metadata.title = metadata.title.resolved(fallback.as_deref());
     Some(metadata)
 }
 
