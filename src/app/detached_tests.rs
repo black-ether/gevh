@@ -96,6 +96,26 @@ fn run_in(app: &mut App, pane: crate::bsp::PaneId, shell: ShellId, command: &str
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 10);
 }
 
+fn shell_tabs_in(app: &App, pane: crate::bsp::PaneId) -> Vec<ShellId> {
+    app.win
+        .tab_strip(pane)
+        .into_iter()
+        .flat_map(|strip| strip.tabs().iter())
+        .filter_map(|tab| match tab.kind() {
+            TabKind::Shell(shell) => Some(shell),
+            _ => None,
+        })
+        .collect()
+}
+
+fn placement_of(app: &mut App, shell: ShellId) -> crate::TerminalPlacement {
+    app.list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == shell)
+        .unwrap_or_else(|| panic!("terminal {shell} missing from list"))
+        .placement
+}
+
 fn open_shell(app: &mut App) -> (crate::bsp::PaneId, ShellId) {
     let pane = app.win.layout.focus();
     app.try_open_shell(&crate::shell::executable()).unwrap();
@@ -241,7 +261,7 @@ fn panel_closure_detaches_every_terminal_in_the_panel() {
 }
 
 #[test]
-fn layout_replacement_detaches_old_processes_and_spawns_fresh_slots() {
+fn preset_switches_reuse_live_shells_while_direct_restore_and_restart_stay_fresh() {
     let mut app = App::new();
     let pane = app.win.layout.focus();
     app.try_open_shell(&crate::shell::executable()).unwrap();
@@ -254,14 +274,15 @@ fn layout_replacement_detaches_old_processes_and_spawns_fresh_slots() {
     app.layout_presets.push(("Keep".to_owned(), saved.clone()));
 
     app.choose_layout(0);
-    assert_eq!(app.detached_terminals(), [old]);
+    assert!(app.detached_terminals().is_empty());
     assert!(!app.tab_is_open(pane, Kind::Shell(old)));
+    assert_eq!(app.win.shell_placement_count(old), 1);
     assert!(!app.ws.shells.get_mut(&old).unwrap().exited());
     assert!(screen(&app, old).contains("OLD_SESSION_OUTPUT"));
     let detached_layout = app.current_layout_preferences();
     assert!(
         !detached_layout.contains("terminal"),
-        "a detached process is not written into the layout"
+        "a hidden layout terminal is not written into the active layout"
     );
     let mut plain = App::new();
     plain.restore_layout(&detached_layout).unwrap();
@@ -269,9 +290,18 @@ fn layout_replacement_detaches_old_processes_and_spawns_fresh_slots() {
     assert!(plain.ws.shells.is_empty());
     assert!(plain.detached_terminals().is_empty());
 
+    // Returning to the preset restores the same live process and tab.
+    app.choose_layout(4);
+    assert!(app.detached_terminals().is_empty());
+    assert!(app.tab_is_open(pane, Kind::Shell(old)));
+    assert_eq!(app.kind_in(pane), Kind::Shell(old));
+    assert_eq!(app.ws.shells.keys().copied().collect::<Vec<_>>(), [old]);
+    assert!(screen(&app, old).contains("OLD_SESSION_OUTPUT"));
+    assert_eq!(app.current_layout_preferences(), saved);
+
+    // A direct layout restore (file reload) still spawns fresh slots and
+    // turns the displaced live shell into a genuinely detached resource.
     app.restore_layout(&saved).unwrap();
-    // Reserved restoration slots are tab placements with no resource yet:
-    // they are not detached terminals and the old process is not reused.
     assert_eq!(app.detached_terminals(), [old]);
     let pending: Vec<ShellId> = app.win.pending_shells.keys().copied().collect();
     assert_eq!(pending.len(), 1);
@@ -294,25 +324,13 @@ fn layout_replacement_detaches_old_processes_and_spawns_fresh_slots() {
         "the restored slot is a fresh process, not the detached terminal"
     );
 
-    // Applying the preset detaches the now-displaced fresh terminal and spawns
-    // another fresh process for its saved slot.
-    let body = app.layout_preferences();
-    app.layout_presets.push(("Body".to_owned(), body));
-    app.choose_layout(4);
-    assert!(app.detached_terminals().contains(&reserved));
-    assert!(app.ws.shells.contains_key(&old));
-    assert_eq!(app.pane_terminals(pane).len(), 1);
-    assert_ne!(app.pane_terminals(pane), [reserved]);
-
-    // Detaching does not persist the process description: a new application
-    // built from the saved layout starts only its own fresh slot and has no
-    // share of the detached resource.
+    // Fresh application startup from the persisted layout creates its own
+    // fresh shell and has no share of either earlier live resource.
     let mut reopened = App::new();
     reopened.restore_layout(&saved).unwrap();
     reopened.open_restored_terminals();
     let fresh_ids: Vec<ShellId> = reopened.ws.shells.keys().copied().collect();
     assert_eq!(fresh_ids.len(), 1);
-    assert!(reopened.ws.shells.contains_key(&fresh_ids[0]));
     assert!(reopened.tab_is_open(pane, Kind::Shell(fresh_ids[0])));
     assert!(reopened.detached_terminals().is_empty());
     assert_eq!(reopened.layout_preferences(), saved);
@@ -513,6 +531,289 @@ fn header_indicator_mouse_paths_attach_and_dismiss_detached_terminals() {
     assert!(!app.ws.shells.contains_key(&second));
     assert!(app.ws.shells.contains_key(&first));
     assert!(app.tab_is_open(pane, Kind::Shell(first)));
+}
+
+#[test]
+fn repeated_layout_switches_preserve_live_tabs_activity_identity_and_placement() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let first = app.focused_shell_id();
+    wait_quiet(&mut app, first);
+    app.rename_shell(first, Some("Alpha Build".into())).unwrap();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let second = app.focused_shell_id();
+    wait_quiet(&mut app, second);
+    app.rename_shell(second, Some("Alpha Logs".into())).unwrap();
+    app.set_kind_in(pane, Kind::Shell(first));
+    let alpha_body = app.current_layout_preferences();
+    app.layout_presets
+        .push(("Alpha".to_owned(), alpha_body.clone()));
+
+    let delayed = if flavor(&app, first) == "posix" {
+        "sleep 0.4; echo ALPHA_INACTIVE_DONE"
+    } else {
+        "ping -n 2 127.0.0.1 >nul & echo ALPHA_INACTIVE_DONE"
+    };
+    run_in(&mut app, pane, first, delayed);
+
+    // Leaving the layout hides its live terminals instead of detaching them.
+    app.choose_layout(0);
+    assert!(app.detached_terminals().is_empty());
+    assert!(shell_tabs_in(&app, pane).is_empty());
+    for shell in [first, second] {
+        assert_eq!(
+            placement_of(&mut app, shell),
+            crate::TerminalPlacement::Attached { placements: 1 }
+        );
+        assert!(app.ws.shells.contains_key(&shell));
+        assert!(!app.ws.shells.get_mut(&shell).unwrap().exited());
+    }
+    pump_until(
+        &mut app,
+        |app| screen(app, first).contains("ALPHA_INACTIVE_DONE"),
+        "hidden layout terminal stopped processing output",
+    );
+
+    // Build a second live layout while the first is hidden.
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let beta = app.focused_shell_id();
+    wait_quiet(&mut app, beta);
+    app.rename_shell(beta, Some("Beta Shell".into())).unwrap();
+    let beta_body = app.current_layout_preferences();
+    app.layout_presets
+        .push(("Beta".to_owned(), beta_body.clone()));
+    let all_ids = vec![first, second, beta];
+
+    app.choose_layout(4);
+    assert_eq!(shell_tabs_in(&app, pane), [first, second]);
+    assert_eq!(app.kind(), Kind::Shell(first));
+    assert_eq!(app.terminal_title(first).as_deref(), Some("Alpha Build"));
+    assert_eq!(app.terminal_title(second).as_deref(), Some("Alpha Logs"));
+    assert!(screen(&app, first).contains("ALPHA_INACTIVE_DONE"));
+    assert_eq!(app.ws.shells.keys().copied().collect::<Vec<_>>(), all_ids);
+    assert!(app.detached_terminals().is_empty());
+    assert_eq!(
+        placement_of(&mut app, first),
+        crate::TerminalPlacement::Attached { placements: 1 }
+    );
+    assert_eq!(
+        placement_of(&mut app, second),
+        crate::TerminalPlacement::Attached { placements: 1 }
+    );
+    assert_eq!(
+        placement_of(&mut app, beta),
+        crate::TerminalPlacement::Attached { placements: 1 }
+    );
+    run_in(&mut app, pane, first, "echo ALPHA_ACTIVE_AGAIN");
+    wait_for(&mut app, first, "ALPHA_ACTIVE_AGAIN");
+
+    for cycle in 0..2 {
+        app.choose_layout(5);
+        assert_eq!(shell_tabs_in(&app, pane), [beta], "cycle {cycle}");
+        assert_eq!(app.kind(), Kind::Shell(beta), "cycle {cycle}");
+        assert_eq!(
+            app.terminal_title(beta).as_deref(),
+            Some("Beta Shell"),
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            app.ws.shells.keys().copied().collect::<Vec<_>>(),
+            all_ids,
+            "cycle {cycle}: switch must not terminate, duplicate or recreate"
+        );
+        assert!(app.detached_terminals().is_empty(), "cycle {cycle}");
+        for shell in [first, second, beta] {
+            assert_eq!(
+                placement_of(&mut app, shell),
+                crate::TerminalPlacement::Attached { placements: 1 },
+                "cycle {cycle} shell {shell}"
+            );
+        }
+        assert!(screen(&app, first).contains("ALPHA_ACTIVE_AGAIN"));
+
+        app.choose_layout(4);
+        assert_eq!(shell_tabs_in(&app, pane), [first, second], "cycle {cycle}");
+        assert_eq!(app.kind(), Kind::Shell(first), "cycle {cycle}");
+        assert_eq!(
+            app.terminal_title(first).as_deref(),
+            Some("Alpha Build"),
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            app.terminal_title(second).as_deref(),
+            Some("Alpha Logs"),
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            app.ws.shells.keys().copied().collect::<Vec<_>>(),
+            all_ids,
+            "cycle {cycle}"
+        );
+        assert!(screen(&app, first).contains("ALPHA_INACTIVE_DONE"));
+        assert!(app.detached_terminals().is_empty(), "cycle {cycle}");
+    }
+
+    // Disk persistence keeps only the active layout/presets and fresh startup
+    // spawns fresh processes; hidden live layouts are never persisted.
+    app.choose_layout(5);
+    let persisted = app.layout_preferences();
+    assert_eq!(app.current_layout_preferences(), beta_body);
+    let mut reopened = App::new();
+    reopened.restore_layout(&persisted).unwrap();
+    reopened.open_restored_terminals();
+    assert_eq!(reopened.current_layout_preferences(), beta_body);
+    assert_eq!(reopened.layout_presets.len(), 2);
+    assert_eq!(reopened.ws.shells.len(), 1);
+    let fresh = reopened.ws.shells.keys().copied().next().unwrap();
+    assert_eq!(shell_tabs_in(&reopened, pane), [fresh]);
+    assert!(reopened.detached_terminals().is_empty());
+}
+
+#[test]
+fn closing_a_restored_terminal_terminates_it_and_does_not_resurrect_it() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let shell = app.focused_shell_id();
+    wait_quiet(&mut app, shell);
+    app.rename_shell(shell, Some("Closable".into())).unwrap();
+    let saved = app.current_layout_preferences();
+    app.layout_presets
+        .push(("Closable".to_owned(), saved.clone()));
+
+    app.choose_layout(0);
+    assert!(app.detached_terminals().is_empty());
+    app.choose_layout(4);
+    assert_eq!(shell_tabs_in(&app, pane), [shell]);
+    assert_eq!(app.kind(), Kind::Shell(shell));
+
+    // Closing the restored Terminal tab follows the existing closure policy:
+    // its final placement terminates the process.
+    app.close_focused_tab();
+    assert!(!app.ws.shells.contains_key(&shell));
+    assert!(app.ws.missing_shells.is_empty());
+    assert!(app.win.pending_shells.is_empty());
+    assert!(app.detached_terminals().is_empty());
+    assert!(!app.tab_is_open(pane, Kind::Shell(shell)));
+
+    // Returning to the layout again restores the surviving tabs but never
+    // resurrects the closed terminal or invents a replacement process.
+    app.choose_layout(0);
+    app.choose_layout(4);
+    assert!(app.ws.shells.is_empty());
+    assert!(app.win.pending_shells.is_empty());
+    assert!(shell_tabs_in(&app, pane).is_empty());
+    assert!(app.detached_terminals().is_empty());
+    assert_eq!(app.ws.missing_shells.len(), 0);
+}
+
+#[test]
+fn removed_preset_releases_its_hidden_terminals_to_detached_recovery() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let shell = app.focused_shell_id();
+    wait_quiet(&mut app, shell);
+    let saved = app.current_layout_preferences();
+    app.layout_presets
+        .push(("Removed".to_owned(), saved.clone()));
+
+    app.choose_layout(0);
+    assert!(app.detached_terminals().is_empty());
+    assert_eq!(
+        placement_of(&mut app, shell),
+        crate::TerminalPlacement::Attached { placements: 1 }
+    );
+    assert!(app.ws.shells.contains_key(&shell));
+
+    // The preset definition disappears; its hidden layout must not keep an
+    // orphaned placement alive. The process becomes a genuinely detached
+    // resource and remains recoverable through the existing attach path.
+    app.layout_presets.clear();
+    app.choose_layout(0);
+    assert_eq!(app.detached_terminals(), [shell]);
+    assert_eq!(
+        placement_of(&mut app, shell),
+        crate::TerminalPlacement::Detached
+    );
+    assert!(app.ws.shells.contains_key(&shell));
+    assert!(!app.ws.shells.get_mut(&shell).unwrap().exited());
+    assert!(app.attach_terminal(shell));
+    assert!(app.tab_is_open(pane, Kind::Shell(shell)));
+    assert!(app.detached_terminals().is_empty());
+}
+
+#[test]
+fn shared_restored_terminals_keep_one_resource_and_placement_relationships() {
+    let mut app = App::new();
+    let a = app.win.layout.focus();
+    app.split_focused(crate::bsp::Dir::Horizontal);
+    let b = app.win.layout.focus();
+    let owned_b = app.focused_shell_id();
+    wait_quiet(&mut app, owned_b);
+    app.win.layout.set_focus(a);
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let owned_a = app.focused_shell_id();
+    wait_quiet(&mut app, owned_a);
+    let shared = {
+        let tab = app.spawn_shell(&crate::shell::executable()).unwrap();
+        app.insert_shared_shell(tab)
+    };
+    wait_quiet(&mut app, shared);
+    assert_eq!(shell_tabs_in(&app, a), [owned_a, shared]);
+    assert_eq!(shell_tabs_in(&app, b), [owned_b, shared]);
+    app.set_kind_in(a, Kind::Shell(owned_a));
+    app.set_kind_in(b, Kind::Detail);
+    let saved = app.current_layout_preferences();
+    app.layout_presets
+        .push(("Shared".to_owned(), saved.clone()));
+
+    app.choose_layout(0);
+    assert!(app.ws.is_shared(shared));
+    assert!(app.ws.shells.contains_key(&shared));
+    assert_eq!(shell_tabs_in(&app, 0), [shared]);
+    assert!(app.detached_terminals().is_empty());
+    assert_eq!(
+        placement_of(&mut app, owned_a),
+        crate::TerminalPlacement::Attached { placements: 1 }
+    );
+    assert_eq!(
+        placement_of(&mut app, owned_b),
+        crate::TerminalPlacement::Attached { placements: 1 }
+    );
+
+    app.choose_layout(4);
+    assert_eq!(
+        app.ws.shells.keys().copied().collect::<Vec<_>>(),
+        [owned_b, owned_a, shared]
+    );
+    assert_eq!(shell_tabs_in(&app, a), [owned_a, shared]);
+    assert_eq!(shell_tabs_in(&app, b), [owned_b, shared]);
+    assert!(app.ws.is_shared(shared));
+    assert_eq!(app.kind_in(a), Kind::Shell(owned_a));
+    assert_eq!(app.kind_in(b), Kind::Detail);
+    // Two active pane placements plus the preserved placement in the
+    // inactive built-in layout.
+    assert_eq!(
+        placement_of(&mut app, shared),
+        crate::TerminalPlacement::Attached { placements: 3 }
+    );
+    assert!(app.detached_terminals().is_empty());
+
+    // Closing one restored shared placement follows the existing policy: the
+    // survivor keeps the terminal alive.
+    let shared_tab = app
+        .tab_id_for_kind(a, Kind::Shell(shared))
+        .expect("shared tab in pane A");
+    let target = app.win.tab_strip(a).unwrap().tab(shared_tab).unwrap();
+    app.close_tab_confirmed(a, target);
+    assert!(app.ws.shells.contains_key(&shared));
+    assert!(!app.tab_is_open(a, Kind::Shell(shared)));
+    assert!(app.tab_is_open(b, Kind::Shell(shared)));
+    assert!(app.detached_terminals().is_empty());
+    assert_eq!(shell_tabs_in(&app, b), [owned_b, shared]);
+    assert_ne!(app.current_layout_preferences(), saved);
 }
 
 #[test]

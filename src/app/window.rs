@@ -23,7 +23,7 @@
 //! In L4.1 there is exactly one `WindowState`. Nothing here synchronises windows
 //! or names another window owner.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::*;
 
@@ -44,6 +44,34 @@ impl PendingShell {
             options,
         }
     }
+}
+
+/// In-window identity of a selectable layout. Built-in layouts use their
+/// stable menu index; named presets use their (unique) name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LayoutKey {
+    BuiltIn(usize),
+    Preset(String),
+}
+
+/// One terminal placement preserved inside an inactive layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParkedShell {
+    pub(crate) shell: ShellId,
+    pub(crate) placements: usize,
+}
+
+/// Presentation of a layout that is not currently active. Its terminal slots
+/// keep referring to the same live `ShellId` resources; nothing here owns a
+/// process or duplicates emulator state. The body is the existing layout.conf
+/// vocabulary so re-entry uses the normal validated restoration path. Groups
+/// whose terminal was explicitly terminated while hidden are skipped rather
+/// than resurrected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParkedLayout {
+    pub(crate) body: String,
+    pub(crate) shells: HashMap<u32, ParkedShell>,
+    pub(crate) excluded_groups: BTreeSet<u32>,
 }
 
 /// Everything one window shows and how it is arranged.
@@ -78,6 +106,14 @@ pub(crate) struct WindowState {
     /// not detached terminal resources; placement lives in the strips, not
     /// here.
     pub(super) pending_shells: HashMap<ShellId, PendingShell>,
+    /// Layouts visited in this window and left for another layout. Their
+    /// terminal placements remain live references to the same `ShellId`
+    /// resources until their layout is restored or the shell is terminated.
+    pub(crate) inactive_layouts: HashMap<LayoutKey, ParkedLayout>,
+    /// The layout currently loaded from the layout menu, when it came from a
+    /// menu-addressable built-in or preset. `None` covers the initial/direct
+    /// restored layout.
+    pub(crate) active_layout: Option<LayoutKey>,
     /// The wall is a rolling window: this many block rows are shown at most.
     pub(crate) window_rows: u16,
     /// Detail playback renders ASCII-only transport glyphs.
@@ -100,6 +136,8 @@ impl WindowState {
             notepads: HashMap::new(),
             empty_notepads: HashMap::new(),
             pending_shells: HashMap::new(),
+            inactive_layouts: HashMap::new(),
+            active_layout: None,
             window_rows: 5,
             ascii_playback: std::env::var_os("GEVH_ASCII").is_some()
                 || std::env::var("TERM").is_ok_and(|term| term == "dumb"),
@@ -124,5 +162,38 @@ impl WindowState {
 
     pub(crate) fn tab_strip_mut(&mut self, pane: crate::bsp::PaneId) -> Option<&mut TabStrip> {
         self.tabs.get_mut(&pane)
+    }
+
+    /// Number of explicit terminal tab placements for `shell`, across the
+    /// active layout and every inactive layout visited in this window.
+    pub(crate) fn shell_placement_count(&self, shell: ShellId) -> usize {
+        let kind = TabKind::Shell(shell);
+        let active: usize = self
+            .tabs
+            .values()
+            .map(|strip| strip.tabs().iter().filter(|tab| tab.kind() == kind).count())
+            .sum();
+        // Identical parked copies under multiple layout keys (for example a
+        // preset saved from a built-in layout) describe one hidden placement,
+        // not one per alias.
+        let mut seen: Vec<&ParkedLayout> = Vec::new();
+        let mut inactive = 0usize;
+        for layout in self.inactive_layouts.values() {
+            if seen.contains(&layout) {
+                continue;
+            }
+            seen.push(layout);
+            inactive = inactive.saturating_add(
+                layout
+                    .shells
+                    .iter()
+                    .filter(|(group, placed)| {
+                        !layout.excluded_groups.contains(group) && placed.shell == shell
+                    })
+                    .map(|(_, placed)| placed.placements)
+                    .sum::<usize>(),
+            );
+        }
+        active.saturating_add(inactive)
     }
 }

@@ -33,7 +33,10 @@ pub use discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
     DiscoveryIncomplete, DiscoveryOutcome, InstanceDescriptor,
 };
-pub use identity::{InstanceId, QualifiedIdError, QualifiedTerminalId};
+pub use identity::{
+    InstanceId, QualifiedIdError, QualifiedTerminalId, TerminalReference, TerminalReferenceError,
+    MIN_INSTANCE_PREFIX_LEN,
+};
 pub use protocol::{
     Operation, OperationResult, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalList,
     WireError, WireErrorCode, MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES,

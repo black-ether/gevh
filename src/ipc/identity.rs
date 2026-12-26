@@ -160,6 +160,102 @@ impl fmt::Display for QualifiedIdError {
 
 impl std::error::Error for QualifiedIdError {}
 
+/// Minimum accepted abbreviation of an [`InstanceId`] in a qualified
+/// terminal reference. Full canonical identifiers remain accepted unchanged.
+pub const MIN_INSTANCE_PREFIX_LEN: usize = 8;
+
+/// A qualified terminal identifier as typed by a caller: either the full
+/// canonical `(instance_id, shell_id)` pair or a unique instance-id prefix.
+/// Resolution happens only against verified live discovery; this type never
+/// replaces the canonical [`QualifiedTerminalId`] on the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TerminalReference {
+    instance_prefix: String,
+    shell_id: ShellId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalReferenceError {
+    /// Not `<hex-prefix>:<canonical-shell-id>`.
+    Malformed,
+    /// The instance prefix is shorter than eight hex characters or longer than
+    /// a full instance id.
+    InvalidPrefixLength,
+}
+
+impl fmt::Display for TerminalReferenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("malformed qualified terminal identifier"),
+            Self::InvalidPrefixLength => {
+                write!(
+                    f,
+                    "instance id prefix must be between {MIN_INSTANCE_PREFIX_LEN} and {INSTANCE_ID_LEN} hex characters"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TerminalReferenceError {}
+
+impl TerminalReference {
+    pub fn parse(text: &str) -> Result<Self, TerminalReferenceError> {
+        let (instance, shell) = text
+            .split_once(':')
+            .ok_or(TerminalReferenceError::Malformed)?;
+        if shell.contains(':') {
+            return Err(TerminalReferenceError::Malformed);
+        }
+        if !(MIN_INSTANCE_PREFIX_LEN..=INSTANCE_ID_LEN).contains(&instance.len()) {
+            return Err(TerminalReferenceError::InvalidPrefixLength);
+        }
+        if !instance
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(TerminalReferenceError::Malformed);
+        }
+        let shell_id = ShellId::parse_decimal(shell).ok_or(TerminalReferenceError::Malformed)?;
+        Ok(Self {
+            instance_prefix: instance.to_owned(),
+            shell_id,
+        })
+    }
+
+    pub fn instance_prefix(&self) -> &str {
+        &self.instance_prefix
+    }
+
+    pub fn shell_id(&self) -> ShellId {
+        self.shell_id
+    }
+
+    /// Whether this reference already carries the complete canonical instance
+    /// id rather than an abbreviation.
+    pub fn is_full_instance_id(&self) -> bool {
+        self.instance_prefix.len() == INSTANCE_ID_LEN
+    }
+
+    pub fn resolve(&self, instance_id: &InstanceId) -> QualifiedTerminalId {
+        QualifiedTerminalId::new(instance_id.clone(), self.shell_id)
+    }
+}
+
+impl fmt::Display for TerminalReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.instance_prefix, self.shell_id)
+    }
+}
+
+impl FromStr for TerminalReference {
+    type Err = TerminalReferenceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 impl fmt::Display for QualifiedTerminalId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.instance_id, self.shell_id)

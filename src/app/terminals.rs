@@ -19,13 +19,9 @@ impl App {
         self.ws.allocate_shell_id()
     }
 
-    /// Whether a terminal is placed in any pane's strip.
+    /// Whether a terminal is placed in any active or inactive layout strip.
     pub(super) fn shell_placed(&self, shell_id: ShellId) -> bool {
-        let shell_kind = TabKind::Shell(shell_id);
-        self.win
-            .tabs
-            .values()
-            .any(|strip| strip.tabs().iter().any(|tab| tab.kind() == shell_kind))
+        self.win.shell_placement_count(shell_id) > 0
     }
 
     /// Whether a terminal is placed in a different pane's strip.
@@ -90,6 +86,20 @@ impl App {
         }
         for tab in removed {
             self.forget_tab_state(tab);
+        }
+        // Remove every hidden placement too. The group is recorded as excluded
+        // so restoring that inactive layout cannot recreate a closed terminal.
+        for layout in self.win.inactive_layouts.values_mut() {
+            let groups: Vec<u32> = layout
+                .shells
+                .iter()
+                .filter(|(_, placed)| placed.shell == shell_id)
+                .map(|(group, _)| *group)
+                .collect();
+            for group in groups {
+                layout.shells.remove(&group);
+                layout.excluded_groups.insert(group);
+            }
         }
         let mut input_feedback = None;
         if let Some(tab) = self.ws.shells.get_mut(&shell_id) {

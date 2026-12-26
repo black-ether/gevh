@@ -55,7 +55,7 @@ fn built_in_layout_replacement_detaches_pane_shells_and_keeps_shared_shells() {
 }
 
 #[test]
-fn saved_layout_replacement_detaches_old_shells_and_spawns_fresh_slots() {
+fn applying_the_current_layout_preset_keeps_its_live_shells() {
     use pane::Kind;
 
     let mut app = App::new();
@@ -71,24 +71,18 @@ fn saved_layout_replacement_detaches_old_shells_and_spawns_fresh_slots() {
     assert_eq!(app.win.layout.focus(), owner);
     assert_eq!(app.current_layout_preferences(), saved);
     assert_eq!(app.layout_presets.len(), 1);
-    // The old pane-owned shell is detached, the shared one survives, and the
-    // preset's terminal slot comes back as one fresh shell owned by that pane.
     let shells = app.ws.shells.keys().copied().collect::<Vec<_>>();
-    assert_eq!(shells.len(), 3);
-    let fresh = shells[2];
-    assert_eq!(shells[0], owned);
-    assert_eq!(shells[1], shared);
-    assert!(fresh > shared);
+    assert_eq!(shells, [owned, shared], "no process was recreated");
     assert!(app.ws.is_shared(shared));
-    assert!(!app.ws.is_shared(fresh));
     assert!(app.ws.shells.contains_key(&owned));
     assert!(!app.ws.shells.get_mut(&owned).unwrap().exited());
-    assert_eq!(app.detached_terminals(), [owned]);
-    assert!(app.tab_is_open(owner, Kind::Shell(fresh)));
+    assert!(app.detached_terminals().is_empty());
+    assert!(app.tab_is_open(owner, Kind::Shell(owned)));
     assert!(app.tab_is_open(owner, Kind::Shell(shared)));
-    assert!(!app.tab_is_open(owner, Kind::Shell(owned)));
-    app.try_open_shell(&crate::shell::executable()).unwrap();
-    assert!(app.focused_shell_id() > fresh);
+    assert_eq!(
+        app.win.active_layout,
+        Some(LayoutKey::Preset("Split".into()))
+    );
 }
 
 #[test]
@@ -475,8 +469,10 @@ fn presets_keep_each_terminals_shell() {
 
     app.choose_layout(0);
     assert_eq!(app.ws.shells.len(), 2);
-    assert_eq!(app.detached_terminals(), old_ids);
+    assert!(app.detached_terminals().is_empty());
+    assert_eq!(app.win.shell_placement_count(old_ids[0]), 1);
     assert!(app.ws.shells.get_mut(&old_ids[0]).unwrap().exit.is_none());
+    assert!(!app.tab_is_open(pane, pane::Kind::Shell(old_ids[0])));
     app.choose_layout(4);
 
     assert_eq!(
@@ -485,12 +481,13 @@ fn presets_keep_each_terminals_shell() {
         "the preset restores both types"
     );
     let new_ids = app.pane_terminals(pane);
-    assert_ne!(
+    assert_eq!(
         new_ids, old_ids,
-        "saved terminal slots spawn fresh processes, not the detached ones"
+        "returning to the layout reuses its running terminals"
     );
     assert_eq!(app.current_layout_preferences(), body);
-    assert_eq!(app.ws.shells.len(), 4);
+    assert_eq!(app.ws.shells.len(), 2);
+    assert!(app.detached_terminals().is_empty());
 
     let mut reopened = App::new();
     reopened.restore_layout(&app.layout_preferences()).unwrap();
@@ -690,8 +687,11 @@ fn presets_carry_their_panels_tabs() {
 
     app.choose_layout(0);
     assert_eq!(app.win.layout.pane_count(), 1);
-    assert_eq!(app.detached_terminals(), old_ids);
+    assert!(app.detached_terminals().is_empty());
     assert_eq!(app.ws.shells.len(), 2);
+    assert!(old_ids
+        .iter()
+        .all(|&shell| app.win.shell_placement_count(shell) == 1));
 
     app.choose_layout(4);
     assert_eq!(app.win.layout.pane_count(), 2);
@@ -701,11 +701,13 @@ fn presets_carry_their_panels_tabs() {
         tabs,
         "the preset brings its terminals back"
     );
-    assert_ne!(
+    assert_eq!(
         app.pane_terminals(b),
         old_ids,
-        "the preset's slots are fresh processes, not the detached terminals"
+        "the preset reuses its live terminals instead of spawning duplicates"
     );
+    assert_eq!(app.ws.shells.len(), 2);
+    assert!(app.detached_terminals().is_empty());
 
     let mut reopened = App::new();
     reopened.restore_layout(&app.layout_preferences()).unwrap();

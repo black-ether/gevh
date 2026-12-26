@@ -371,6 +371,11 @@ impl App {
                         prompt.error = Some("Enter a name without [ or ].".into());
                     } else {
                         let saved = self.current_layout_preferences();
+                        // Replacing a preset definition invalidates any live
+                        // preserved presentation of its old saved body.
+                        self.win
+                            .inactive_layouts
+                            .remove(&LayoutKey::Preset(name.to_owned()));
                         if let Some((_, body)) = self
                             .layout_presets
                             .iter_mut()

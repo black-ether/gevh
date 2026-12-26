@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use crate::ipc::{
     discover_instances_in, parse_terminal_command, request_capture, request_list,
     run_terminal_cli_with, stalled_probe_artifact, AppIpc, CliConfig, DiscoveredInstance,
-    InstanceId, QualifiedTerminalId, TerminalCommand, WireErrorCode, APP_IPC_POLL_INTERVAL,
-    EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE,
-    EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
+    InstanceId, QualifiedTerminalId, TerminalCommand, TerminalReference, WireErrorCode,
+    APP_IPC_POLL_INTERVAL, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST, EXIT_STALE,
+    EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
 };
 use crate::pty::{PtyTab, RecorderOptions};
 
@@ -385,6 +385,8 @@ fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
     let instance_id = ipc.instance_id().clone();
     let config = config_for(&root);
     let running_id = format!("{instance_id}:{running}");
+    let short_instance = &instance_id.as_str()[..8];
+    let running_short = format!("{short_instance}:{running}");
 
     let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -393,24 +395,26 @@ fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
     assert_eq!(lines.len(), 4, "{stdout}");
     let running_line = lines
         .iter()
-        .find(|line| line.starts_with(&format!("{running_id}\t")))
+        .find(|line| line.starts_with(&format!("{running_short}\t")))
         .expect("running line");
     assert!(
         running_line.contains("\tUnicode\trunning\t80x24\tattached(1)"),
         "{running_line}"
     );
     let detached_id = format!("{instance_id}:{detached}");
+    let detached_short = format!("{short_instance}:{detached}");
     assert!(lines
         .iter()
-        .any(|line| line.starts_with(&detached_id) && line.ends_with("\tdetached")));
-    let exited_id = format!("{instance_id}:{exited}");
+        .any(|line| line.starts_with(&detached_short) && line.ends_with("\tdetached")));
+    let exited_short = format!("{short_instance}:{exited}");
     assert!(lines
         .iter()
-        .any(|line| line.starts_with(&exited_id) && line.contains("\texited\t")));
+        .any(|line| line.starts_with(&exited_short) && line.contains("\texited\t")));
     let unavailable_id = format!("{instance_id}:{unavailable}");
+    let unavailable_short = format!("{short_instance}:{unavailable}");
     assert!(lines
         .iter()
-        .any(|line| line.starts_with(&unavailable_id) && line.contains("\tunavailable\t-\t")));
+        .any(|line| line.starts_with(&unavailable_short) && line.contains("\tunavailable\t-\t")));
 
     let (code, stdout, stderr) =
         drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
@@ -467,6 +471,17 @@ fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
         .expect("second row");
     assert_eq!(second, first + 1, "physical row order: {stdout:?}");
     assert_eq!(lines.len(), 24, "all physical rows, one line each");
+
+    let (code, short_stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &running_short],
+    );
+    assert_eq!(code, 0, "abbreviated capture stderr: {stderr}");
+    assert_eq!(
+        short_stdout, stdout,
+        "abbreviated capture matches full capture"
+    );
 
     let (code, stdout, stderr) = drive_cli(
         &mut [(&mut ipc, &mut app)],
@@ -578,11 +593,38 @@ fn cli_routes_multiple_instances_by_qualified_identity_and_rejects_stale_ids() {
     assert!(stdout.contains("SECOND_INSTANCE_MARKER"));
     assert!(!stdout.contains("FIRST_INSTANCE_MARKER"));
 
+    let short_a = format!("{}:{term_a}", &ipc_a.instance_id().as_str()[..8]);
+    let short_b = format!("{}:{term_b}", &ipc_b.instance_id().as_str()[..8]);
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", &short_a],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("FIRST_INSTANCE_MARKER"));
+    assert!(!stdout.contains("SECOND_INSTANCE_MARKER"));
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", &short_b],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("SECOND_INSTANCE_MARKER"));
+    assert!(!stdout.contains("FIRST_INSTANCE_MARKER"));
+
     ipc_a.shutdown();
     let (code, stdout, stderr) = drive_cli(
         &mut [(&mut ipc_b, &mut app_b)],
         &config,
         &["capture", &id_a],
+    );
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("stale"), "{stderr}");
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", &short_a],
     );
     assert_eq!(code, EXIT_STALE, "{stderr}");
     assert!(stdout.is_empty());
@@ -609,7 +651,8 @@ fn cli_partial_discovery_and_inventory_deadlines_are_bounded_and_explicit() {
     let start = Instant::now();
     let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
     assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
-    assert!(stdout.contains(&healthy_id), "{stdout}");
+    let healthy_short = format!("{}:{terminal}", &ipc.instance_id().as_str()[..8]);
+    assert!(stdout.contains(&healthy_short), "{stdout}");
     assert!(stderr.contains("discovery incomplete"), "{stderr}");
     assert!(stderr.contains("deadline"), "{stderr}");
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -624,6 +667,26 @@ fn cli_partial_discovery_and_inventory_deadlines_are_bounded_and_explicit() {
     assert_eq!(json["terminals"].as_array().unwrap().len(), 1);
     assert_eq!(json["terminals"][0]["id"], healthy_id);
     assert!(stderr.contains("discovery incomplete"), "{stderr}");
+
+    // A short prefix cannot be resolved safely while discovery is incomplete,
+    // even when it matches the healthy instance; the full canonical id can.
+    let short_capture = format!("{}:{terminal}", &ipc.instance_id().as_str()[..8]);
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &short_capture],
+    );
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("incomplete"), "{stderr}");
+    assert!(stderr.contains("cannot be resolved safely"), "{stderr}");
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &healthy_id],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("HEALTHY_DURING_PARTIAL"), "{stdout}");
 
     drop(stalled);
     drop(ipc);
@@ -809,15 +872,23 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
     assert_eq!(
         parse_terminal_command(&args(&["capture", id])).unwrap(),
         TerminalCommand::Capture {
-            terminal: QualifiedTerminalId::parse(id).unwrap(),
+            terminal: TerminalReference::parse(id).unwrap(),
             json: false
         }
     );
     assert_eq!(
         parse_terminal_command(&args(&["capture", "--json", id])).unwrap(),
         TerminalCommand::Capture {
-            terminal: QualifiedTerminalId::parse(id).unwrap(),
+            terminal: TerminalReference::parse(id).unwrap(),
             json: true
+        }
+    );
+    let short = "01234567:7";
+    assert_eq!(
+        parse_terminal_command(&args(&["capture", short])).unwrap(),
+        TerminalCommand::Capture {
+            terminal: TerminalReference::parse(short).unwrap(),
+            json: false
         }
     );
     assert_eq!(
@@ -835,6 +906,8 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         vec!["capture", id, "extra"],
         vec!["capture", id, "--bad"],
         vec!["capture", "not-an-id"],
+        vec!["capture", "0123456:7"],
+        vec!["capture", "0123456789ABCDEF0123456789abcdef:7"],
     ] {
         assert!(
             parse_terminal_command(&args(&invalid)).is_err(),

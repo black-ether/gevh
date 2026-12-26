@@ -441,17 +441,30 @@ impl App {
     /// Field 7 adds per-terminal persistent configuration (sharing group, arguments, optional tab
     /// name, configured launch directory), never runtime process identities.
     pub(super) fn current_layout_preferences(&self) -> String {
+        self.serialize_layout_body().0
+    }
+
+    /// Serialize the current layout body and report the existing runtime shell
+    /// bound to each layout-local group id. The body is the same persisted
+    /// vocabulary; the binding is runtime-only and never written to disk.
+    fn serialize_layout_body(&self) -> (String, std::collections::HashMap<u32, ParkedShell>) {
         use std::fmt::Write;
 
         let mut output = self.win.layout.preferences();
         output.push('\n');
         let mut shell_groups: std::collections::HashMap<ShellId, u32> =
             std::collections::HashMap::new();
+        let mut shell_placements: std::collections::HashMap<ShellId, usize> =
+            std::collections::HashMap::new();
         let mut next_group = 0u32;
         for pane in self.win.layout.panes(ratatui::layout::Rect::default()) {
             let id = pane.id;
-            let (slots, index, configs, note_configs) =
-                self.serialized_strip(id, &mut shell_groups, &mut next_group);
+            let (slots, index, configs, note_configs) = self.serialized_strip(
+                id,
+                &mut shell_groups,
+                &mut next_group,
+                &mut shell_placements,
+            );
             let extra = slots
                 .iter()
                 .filter_map(|slot| match slot {
@@ -499,7 +512,19 @@ impl App {
                 .unwrap();
             }
         }
-        output
+        let shells = shell_groups
+            .into_iter()
+            .map(|(shell, group)| {
+                (
+                    group,
+                    ParkedShell {
+                        shell,
+                        placements: shell_placements.get(&shell).copied().unwrap_or(0),
+                    },
+                )
+            })
+            .collect();
+        (output, shells)
     }
 
     /// Every persisted tab of a pane in strip order, with the position of the
@@ -515,6 +540,7 @@ impl App {
         id: crate::bsp::PaneId,
         shell_groups: &mut std::collections::HashMap<ShellId, u32>,
         next_group: &mut u32,
+        shell_placements: &mut std::collections::HashMap<ShellId, usize>,
     ) -> (
         Vec<TabSlot>,
         usize,
@@ -568,6 +594,7 @@ impl App {
                                 *next_group += 1;
                                 group
                             });
+                            *shell_placements.entry(shell).or_default() += 1;
                             let config = ShellTabConfig {
                                 group: Some(group),
                                 shared: self.ws.is_shared(shell),
@@ -603,6 +630,84 @@ impl App {
         (slots, index, configs, note_configs)
     }
 
+    /// Snapshot the active layout body together with its live shell bindings.
+    /// Calling this never mutates workspace resources or window presentation.
+    fn parked_snapshot(&self) -> ParkedLayout {
+        let (body, shells) = self.serialize_layout_body();
+        ParkedLayout {
+            body,
+            shells,
+            excluded_groups: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// The current layout as it will be preserved when switching away. Besides
+    /// the active layout identity, identical saved preset bodies are parked
+    /// too, so a preset created from the current live layout can be revisited
+    /// without recreating its shells (including presets saved while in a
+    /// built-in layout).
+    fn parking_entries_before_switch(&self, target: &LayoutKey) -> Vec<(LayoutKey, ParkedLayout)> {
+        let snapshot = self.parked_snapshot();
+        let mut keys = Vec::new();
+        if let Some(active) = &self.win.active_layout {
+            if active != target {
+                keys.push(active.clone());
+            }
+        }
+        for (name, saved) in &self.layout_presets {
+            if saved == &snapshot.body {
+                let key = LayoutKey::Preset(name.clone());
+                if &key != target && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys.into_iter()
+            .map(|key| (key, snapshot.clone()))
+            .collect()
+    }
+
+    fn finish_layout_switch(&mut self, target: LayoutKey, parked: Vec<(LayoutKey, ParkedLayout)>) {
+        if let Some(target_layout) = self.win.inactive_layouts.get(&target).cloned() {
+            self.win
+                .inactive_layouts
+                .retain(|key, layout| key == &target || layout != &target_layout);
+        }
+        self.win.inactive_layouts.remove(&target);
+        for (key, layout) in parked {
+            if key != target {
+                self.win.inactive_layouts.insert(key, layout);
+            }
+        }
+        self.win.active_layout = Some(target);
+    }
+
+    /// Drop preserved layouts whose named preset no longer exists. Their
+    /// terminal resources are not terminated; losing the last placement makes
+    /// them genuinely detached again.
+    fn prune_orphaned_parked_presets(&mut self) {
+        let names: Vec<String> = self
+            .layout_presets
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.win.inactive_layouts.retain(|key, _| match key {
+            LayoutKey::BuiltIn(_) => true,
+            LayoutKey::Preset(name) => names.iter().any(|existing| existing == name),
+        });
+    }
+
+    /// Keep the current live presentation and give it the selected layout
+    /// identity when the saved body already matches it.
+    fn adopt_current_layout(&mut self, target: LayoutKey) {
+        let parked = self.parking_entries_before_switch(&target);
+        self.finish_layout_switch(target, parked);
+    }
+
+    fn current_layout_body_matches(&self, saved: &str) -> bool {
+        self.current_layout_preferences() == saved.replace("\r\n", "\n")
+    }
+
     /// Restores a saved layout. `None` means the whole file was rejected and nothing changed.
     pub fn restore_layout(&mut self, saved: &str) -> Option<()> {
         self.restore_layout_inner(saved, &NoteDiscardSet::new(), None)
@@ -616,6 +721,9 @@ impl App {
     ) -> Option<()> {
         let normalized = saved.replace("\r\n", "\n");
         let continuation_saved = normalized.clone();
+        let layout_target = context
+            .as_ref()
+            .and_then(|context| context.layout_target.clone());
         let saved = normalized.as_str();
         let mut sections = saved.split("\n[preset ");
         let saved = sections.next()?;
@@ -684,6 +792,7 @@ impl App {
                         open_terminals: context
                             .as_ref()
                             .is_some_and(|context| context.open_terminals),
+                        layout_target: layout_target.clone(),
                     },
                     discarded,
                 );
@@ -696,6 +805,18 @@ impl App {
                 return None;
             }
         }
+        // When returning to a preserved layout, its terminal groups resolve to
+        // the same live/failed resources instead of reserving fresh shells.
+        // Groups whose resource was explicitly terminated while hidden are
+        // skipped rather than resurrected.
+        let (reuse_shells, excluded_groups) = layout_target
+            .as_ref()
+            .and_then(|key| self.win.inactive_layouts.get(key))
+            .map(|parked| (parked.shells.clone(), parked.excluded_groups.clone()))
+            .unwrap_or_default();
+        let parked_before = layout_target
+            .as_ref()
+            .map(|target| self.parking_entries_before_switch(target));
         // Shared shells that already exist survive layout replacement. When a
         // saved shared group matches one of them exactly, reuse that live shell
         // instead of spawning a duplicate; otherwise restore it as one fresh
@@ -725,7 +846,7 @@ impl App {
                 self.win.tabs.insert(id, strip);
                 continue;
             }
-            let mut tab_ids = Vec::with_capacity(slots.len());
+            let mut tab_ids: Vec<Option<TabId>> = vec![None; slots.len()];
             for (slot_index, slot) in slots.into_iter().enumerate() {
                 let tab = match slot {
                     TabSlot::Empty => continue,
@@ -779,8 +900,27 @@ impl App {
                             .get(slot_index)
                             .and_then(Clone::clone)
                             .unwrap_or_default();
+                        if config
+                            .group
+                            .is_some_and(|group| excluded_groups.contains(&group))
+                        {
+                            continue;
+                        }
                         let shell = if let Some(group) = config.group {
                             if let Some(&shell) = restored_groups.get(&group) {
+                                shell
+                            } else if let Some(shell) = reuse_shells
+                                .get(&group)
+                                .map(|placed| placed.shell)
+                                .filter(|&shell| {
+                                    self.ws.shells.contains_key(&shell)
+                                        || self.ws.missing_shells.contains_key(&shell)
+                                })
+                            {
+                                if config.shared {
+                                    self.ws.mark_shared_shell(shell);
+                                }
+                                restored_groups.insert(group, shell);
                                 shell
                             } else if config.shared {
                                 let target = path.clone().unwrap_or_else(crate::shell::executable);
@@ -821,13 +961,34 @@ impl App {
                         Tab::new(tab_id, TabKind::Shell(shell))
                     }
                 };
-                tab_ids.push(tab.id());
+                tab_ids[slot_index] = Some(tab.id());
                 strip.push(tab);
             }
-            let Some(active) = tab_ids.get(active_index).copied() else {
-                continue;
-            };
-            strip.activate(active);
+            let active_original = active_index.min(tab_ids.len().saturating_sub(1));
+            let active = tab_ids
+                .get(active_original)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    tab_ids
+                        .iter()
+                        .skip(active_original)
+                        .flatten()
+                        .next()
+                        .copied()
+                })
+                .or_else(|| {
+                    tab_ids
+                        .iter()
+                        .take(active_original)
+                        .rev()
+                        .flatten()
+                        .next()
+                        .copied()
+                });
+            if let Some(active) = active {
+                strip.activate(active);
+            }
             self.win.tabs.insert(id, strip);
         }
         // Shared shells that survived this layout replacement stay displayed in
@@ -867,6 +1028,17 @@ impl App {
             }
             if context.open_terminals {
                 self.open_restored_terminals();
+            }
+        }
+        self.prune_orphaned_parked_presets();
+        match layout_target {
+            Some(target) => self.finish_layout_switch(target, parked_before.unwrap_or_default()),
+            None => {
+                // A direct/startup restore replaces the whole layout history: previously
+                // hidden resources are no longer placed and become detached recoverable
+                // terminals, exactly like displaced active terminals did before.
+                self.win.inactive_layouts.clear();
+                self.win.active_layout = None;
             }
         }
         Some(())
@@ -915,22 +1087,62 @@ impl App {
 
     pub(super) fn choose_layout_with(&mut self, index: usize, discarded: &NoteDiscardSet) {
         self.layout_menu = None;
+        self.prune_orphaned_parked_presets();
         if index == 4 + self.layout_presets.len() {
             self.layout_name = Some(CustomShell::default());
             return;
         }
         if index >= 4 {
-            if let Some((_, saved)) = self.layout_presets.get(index - 4) {
-                let saved = saved.clone();
+            let Some((name, saved)) = self.layout_presets.get(index - 4).cloned() else {
+                return;
+            };
+            let target = LayoutKey::Preset(name);
+            if self.win.active_layout.as_ref() == Some(&target) {
+                return;
+            }
+            let presets = self.layout_presets.clone();
+            if let Some(parked) = self
+                .win
+                .inactive_layouts
+                .get(&target)
+                .map(|p| p.body.clone())
+            {
+                let context = LayoutRestoreContext {
+                    presets_after: Some(presets),
+                    open_terminals: true,
+                    layout_target: Some(target),
+                };
+                let _ = self.restore_layout_inner(&parked, discarded, Some(context));
+            } else if self.current_layout_body_matches(&saved) {
+                self.adopt_current_layout(target);
+            } else {
+                let context = LayoutRestoreContext {
+                    presets_after: Some(presets),
+                    open_terminals: true,
+                    layout_target: Some(target),
+                };
+                let _ = self.restore_layout_inner(&saved, discarded, Some(context));
+            }
+        } else {
+            let target = LayoutKey::BuiltIn(index);
+            if self.win.active_layout.as_ref() == Some(&target) {
+                return;
+            }
+            if let Some(parked) = self
+                .win
+                .inactive_layouts
+                .get(&target)
+                .map(|p| p.body.clone())
+            {
                 let presets = self.layout_presets.clone();
                 let context = LayoutRestoreContext {
                     presets_after: Some(presets),
                     open_terminals: true,
+                    layout_target: Some(target),
                 };
-                // A preset remembers its terminals too; they come back as fresh shells.
-                let _ = self.restore_layout_inner(&saved, discarded, Some(context));
+                let _ = self.restore_layout_inner(&parked, discarded, Some(context));
+                return;
             }
-        } else {
             match self.flush_all_notes_checked_with(discarded) {
                 Ok(()) => self.apply_built_in_layout(index),
                 Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
@@ -953,6 +1165,9 @@ impl App {
     }
 
     pub(crate) fn apply_built_in_layout(&mut self, index: usize) {
+        self.prune_orphaned_parked_presets();
+        let target = LayoutKey::BuiltIn(index);
+        let parked = self.parking_entries_before_switch(&target);
         self.replace_layout(crate::bsp::Layout::new(0));
         self.install_initial_strip();
         match index {
@@ -971,6 +1186,7 @@ impl App {
             _ => {}
         }
         self.sync_session_views();
+        self.finish_layout_switch(target, parked);
     }
 
     pub fn appearance_preferences(&self) -> String {

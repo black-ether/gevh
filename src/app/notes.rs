@@ -175,6 +175,7 @@ pub(crate) enum NoteConflictAction {
         saved: String,
         presets: Option<Vec<(String, String)>>,
         open_terminals: bool,
+        layout_target: Option<LayoutKey>,
     },
     BuiltInLayout(usize),
     Quit,
@@ -210,6 +211,7 @@ impl NoteConflictContinuation {
 pub(crate) struct LayoutRestoreContext {
     pub(crate) presets_after: Option<Vec<(String, String)>>,
     pub(crate) open_terminals: bool,
+    pub(crate) layout_target: Option<LayoutKey>,
 }
 
 #[derive(Clone, Debug)]
@@ -1456,10 +1458,12 @@ impl App {
                 saved,
                 presets,
                 open_terminals,
+                layout_target,
             } => {
                 let context = LayoutRestoreContext {
                     presets_after: presets,
                     open_terminals,
+                    layout_target,
                 };
                 let _ = self.restore_layout_inner(&saved, &discarded, Some(context));
             }

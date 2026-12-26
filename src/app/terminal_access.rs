@@ -259,17 +259,7 @@ impl App {
 }
 
 fn placement_for(win: &WindowState, id: ShellId) -> TerminalPlacement {
-    let placements: usize = win
-        .tabs
-        .values()
-        .map(|strip| {
-            strip
-                .tabs()
-                .iter()
-                .filter(|tab| tab.kind() == TabKind::Shell(id))
-                .count()
-        })
-        .sum();
+    let placements = win.shell_placement_count(id);
     if placements == 0 {
         TerminalPlacement::Detached
     } else {

@@ -576,7 +576,7 @@ pub(crate) enum StorageButton {
 
 pub use catalog::Harness;
 pub use codex_watch::codex_sessions_dir;
-pub(crate) use window::{PendingShell, WindowState};
+pub(crate) use window::{LayoutKey, ParkedLayout, ParkedShell, PendingShell, WindowState};
 
 pub struct App {
     /// Sessions, the one current session and workspace terminal resources.

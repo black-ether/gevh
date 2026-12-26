@@ -15,7 +15,7 @@ use super::discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
     DiscoveryIncomplete,
 };
-use super::identity::{QualifiedIdError, QualifiedTerminalId};
+use super::identity::{InstanceId, QualifiedTerminalId, TerminalReference, TerminalReferenceError};
 use super::protocol::{RemoteTerminal, RemoteTerminalCapture, WireError, WireErrorCode};
 use crate::{
     TerminalCapture, TerminalDimensions, TerminalPlacement, TerminalStatus, TerminalSummary,
@@ -49,12 +49,16 @@ gevh terminal — access terminals of running gevh instances
 
 USAGE:
   gevh terminal list [--json]
-  gevh terminal capture <instance_id>:<shell_id> [--json]
+  gevh terminal capture <instance_prefix>:<shell_id> [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
-`capture` resolves the qualified identity to its owning instance and prints the
-live visible screen as plain UTF-8 text (one physical row per line).
-`--json` prints the structured inventory or capture result.
+The human-readable list uses an eight-character instance prefix, extended when
+needed to distinguish running instances.
+`capture` resolves the full instance id or a unique instance prefix (at least
+eight hex characters) to its owning instance and prints the live visible screen
+as plain UTF-8 text (one physical row per line).
+`--json` prints the structured inventory or capture result with canonical full
+qualified identifiers.
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +68,7 @@ pub enum TerminalCommand {
         json: bool,
     },
     Capture {
-        terminal: QualifiedTerminalId,
+        terminal: TerminalReference,
         json: bool,
     },
 }
@@ -137,27 +141,29 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
                                 "`terminal capture` accepts exactly one qualified terminal id",
                             ));
                         }
-                        let parsed = QualifiedTerminalId::parse(value).map_err(|error| {
-                            CliParseError::new(match error {
-                                QualifiedIdError::Malformed if value.bytes().all(|b| b.is_ascii_digit()) => {
-                                    format!(
-                                        "bare numeric terminal id `{value}` is ambiguous; use <instance_id>:<shell_id>"
-                                    )
+                        let parsed = TerminalReference::parse(value).map_err(|error| {
+                            let message = if value.bytes().all(|b| b.is_ascii_digit()) {
+                                format!(
+                                    "bare numeric terminal id `{value}` is ambiguous; use <instance_prefix>:<shell_id>"
+                                )
+                            } else {
+                                match error {
+                                    TerminalReferenceError::Malformed => format!(
+                                        "invalid qualified terminal id `{value}`; expected <instance_prefix>:<shell_id>"
+                                    ),
+                                    TerminalReferenceError::InvalidPrefixLength => format!(
+                                        "invalid qualified terminal id `{value}`; {error}"
+                                    ),
                                 }
-                                QualifiedIdError::Malformed => format!(
-                                    "invalid qualified terminal id `{value}`; expected <instance_id>:<shell_id>"
-                                ),
-                                QualifiedIdError::InstanceMismatch => {
-                                    "terminal identifier belongs to another instance".to_owned()
-                                }
-                            })
+                            };
+                            CliParseError::new(message)
                         })?;
                         terminal = Some(parsed);
                     }
                 }
             }
             let terminal = terminal.ok_or_else(|| {
-                CliParseError::new("`terminal capture` requires <instance_id>:<shell_id>")
+                CliParseError::new("`terminal capture` requires <instance_prefix>:<shell_id>")
             })?;
             Ok(TerminalCommand::Capture { terminal, json })
         }
@@ -435,6 +441,40 @@ fn classify_list_error(error: &ClientError) -> FailureKind {
     }
 }
 
+/// Shortest instance-id prefixes that distinguish every discovered live
+/// instance, never shorter than the default eight characters.
+fn instance_prefixes(live: &[DiscoveredInstance]) -> std::collections::HashMap<InstanceId, String> {
+    use super::identity::MIN_INSTANCE_PREFIX_LEN;
+    use std::collections::HashMap;
+
+    let mut prefixes = HashMap::new();
+    for (index, instance) in live.iter().enumerate() {
+        let id = instance.instance_id();
+        let text = id.as_str();
+        let minimum = MIN_INSTANCE_PREFIX_LEN.min(text.len());
+        let mut length = minimum;
+        for (other_index, other) in live.iter().enumerate() {
+            if other_index == index {
+                continue;
+            }
+            let other_id = other.instance_id();
+            let common = text
+                .bytes()
+                .zip(other_id.as_str().bytes())
+                .take_while(|(left, right)| left == right)
+                .count();
+            if common >= length {
+                length = (common + 1).min(text.len());
+            }
+        }
+        length = length.max(minimum).min(text.len());
+        prefixes
+            .entry(id.clone())
+            .or_insert_with(|| text[..length].to_owned());
+    }
+    prefixes
+}
+
 fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err: &mut E) -> i32 {
     let discovery = match discover_for_cli(config, err) {
         Ok(discovery) => discovery,
@@ -504,6 +544,11 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
     }
 
     let incomplete = discovery_incomplete.is_some() || !failures.is_empty();
+    let prefixes = if json {
+        std::collections::HashMap::new()
+    } else {
+        instance_prefixes(&live)
+    };
     if json {
         let output = ListJson {
             terminals: terminals
@@ -528,10 +573,15 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
     } else {
         for terminal in &terminals {
             let summary = &terminal.summary;
+            let prefix = prefixes
+                .get(terminal.qualified_id.instance_id())
+                .map(String::as_str)
+                .unwrap_or(terminal.qualified_id.instance_id().as_str());
             if let Err(error) = writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}",
-                terminal.qualified_id,
+                "{}:{}\t{}\t{}\t{}\t{}",
+                prefix,
+                summary.id,
                 summary.title,
                 status_name(summary.status),
                 dimensions_text(summary.dimensions),
@@ -574,9 +624,45 @@ fn wire_failure_exit(error: &WireError) -> i32 {
     }
 }
 
+enum InstanceResolution<'a> {
+    Resolved(&'a DiscoveredInstance),
+    Ambiguous(Vec<&'a DiscoveredInstance>),
+    IncompleteUnsafe,
+    NotFound { incomplete: bool },
+}
+
+fn resolve_terminal_instance<'a>(
+    live: &'a [DiscoveredInstance],
+    target: &TerminalReference,
+    discovery_incomplete: Option<DiscoveryIncomplete>,
+) -> InstanceResolution<'a> {
+    let matches: Vec<&DiscoveredInstance> = live
+        .iter()
+        .filter(|instance| {
+            instance
+                .instance_id()
+                .as_str()
+                .starts_with(target.instance_prefix())
+        })
+        .collect();
+    match matches.len() {
+        0 => InstanceResolution::NotFound {
+            incomplete: discovery_incomplete.is_some(),
+        },
+        1 => {
+            if discovery_incomplete.is_some() && !target.is_full_instance_id() {
+                InstanceResolution::IncompleteUnsafe
+            } else {
+                InstanceResolution::Resolved(matches[0])
+            }
+        }
+        _ => InstanceResolution::Ambiguous(matches),
+    }
+}
+
 fn run_capture<W: Write, E: Write>(
     config: &CliConfig,
-    target: &QualifiedTerminalId,
+    target: &TerminalReference,
     json: bool,
     out: &mut W,
     err: &mut E,
@@ -589,21 +675,46 @@ fn run_capture<W: Write, E: Write>(
     if let Some(incomplete) = discovery_incomplete {
         write_incomplete_line(err, incomplete);
     }
-    let Some(instance) = find_instance(&discovery.live, target) else {
-        if discovery_incomplete.is_some() {
+    let instance = match resolve_terminal_instance(&discovery.live, target, discovery_incomplete) {
+        InstanceResolution::Resolved(instance) => instance,
+        InstanceResolution::Ambiguous(matches) => {
+            let ids = matches
+                .iter()
+                .map(|instance| instance.instance_id().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                err,
+                "gevh: instance prefix `{}` is ambiguous; matches {} running instances ({ids})",
+                target.instance_prefix(),
+                matches.len()
+            );
+            return EXIT_USAGE;
+        }
+        InstanceResolution::IncompleteUnsafe => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {target} cannot be resolved safely while discovery is incomplete; uniqueness cannot be established"
+            );
+            return EXIT_TIMEOUT;
+        }
+        InstanceResolution::NotFound { incomplete: true } => {
             let _ = writeln!(
                 err,
                 "gevh: terminal {target} could not be resolved before the discovery deadline"
             );
             return EXIT_TIMEOUT;
         }
-        let _ = writeln!(
-            err,
-            "gevh: terminal {target} references a stale or unknown gevh instance"
-        );
-        return EXIT_STALE;
+        InstanceResolution::NotFound { incomplete: false } => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {target} references a stale or unknown gevh instance"
+            );
+            return EXIT_STALE;
+        }
     };
-    match request_capture(instance, target, config.capture_timeout) {
+    let target = target.resolve(instance.instance_id());
+    match request_capture(instance, &target, config.capture_timeout) {
         Ok(capture) => write_capture(capture, json, discovery_incomplete, out, err),
         Err(error) => {
             let _ = writeln!(err, "gevh: cannot capture terminal {target}: {error}");
@@ -622,14 +733,6 @@ fn run_capture<W: Write, E: Write>(
             }
         }
     }
-}
-
-fn find_instance<'a>(
-    live: &'a [DiscoveredInstance],
-    target: &QualifiedTerminalId,
-) -> Option<&'a DiscoveredInstance> {
-    live.iter()
-        .find(|instance| instance.instance_id() == target.instance_id())
 }
 
 fn write_capture<W: Write, E: Write>(
@@ -684,4 +787,105 @@ fn capture_json_terminal(
     capture: &TerminalCapture,
 ) -> TerminalJson {
     terminal_json(qualified, &capture.terminal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_instance(id: &str, endpoint: &str) -> DiscoveredInstance {
+        let instance_id = InstanceId::parse(id).expect("valid test instance id");
+        let descriptor = super::super::discovery::InstanceDescriptor {
+            format: super::super::discovery::DESCRIPTOR_FORMAT.to_owned(),
+            protocol_version: super::super::protocol::PROTOCOL_VERSION,
+            instance_id,
+            pid: 1,
+            endpoint: endpoint.to_owned(),
+        };
+        DiscoveredInstance::new(PathBuf::from("fake-runtime"), descriptor)
+    }
+
+    #[test]
+    fn human_prefixes_extend_only_for_colliding_instances() {
+        let single = vec![fake_instance("0123456789abcdef0123456789abcdef", "s")];
+        let prefixes = instance_prefixes(&single);
+        assert_eq!(prefixes[single[0].instance_id()], "01234567");
+        let live = vec![
+            fake_instance("0123456789abcdef0123456789abcdef", "a"),
+            fake_instance("01234567ffffffffffffffffffffffff", "b"),
+            fake_instance("fedcba9876543210fedcba9876543210", "c"),
+        ];
+        let prefixes = instance_prefixes(&live);
+        assert_eq!(
+            prefixes[live[0].instance_id()],
+            "012345678",
+            "collision extends past the shared eight characters"
+        );
+        assert_eq!(prefixes[live[1].instance_id()], "01234567f");
+        assert_eq!(
+            prefixes[live[2].instance_id()],
+            "fedcba98",
+            "unrelated instances keep the eight-character default"
+        );
+
+        let nested = vec![
+            fake_instance("0123456789abcdef0123456789abcdef", "a"),
+            fake_instance("01234567890bcdef0123456789abcdef", "b"),
+        ];
+        let prefixes = instance_prefixes(&nested);
+        assert_eq!(prefixes[nested[0].instance_id()], "0123456789a");
+        assert_eq!(prefixes[nested[1].instance_id()], "01234567890");
+    }
+
+    #[test]
+    fn capture_reference_resolution_handles_full_unique_ambiguous_and_incomplete() {
+        let id_a = "0123456789abcdef0123456789abcdef";
+        let id_b = "01234567ffffffffffffffffffffffff";
+        let id_c = "fedcba9876543210fedcba9876543210";
+        let live = vec![
+            fake_instance(id_a, "a"),
+            fake_instance(id_b, "b"),
+            fake_instance(id_c, "c"),
+        ];
+        let incomplete = Some(DiscoveryIncomplete::Deadline { unchecked: 1 });
+        let resolve = |text: &str, incomplete| {
+            resolve_terminal_instance(&live, &TerminalReference::parse(text).unwrap(), incomplete)
+        };
+
+        assert!(matches!(
+            resolve("01234567:0", None),
+            InstanceResolution::Ambiguous(matches) if matches.len() == 2
+        ));
+        assert!(matches!(
+            resolve("012345678:0", None),
+            InstanceResolution::Resolved(instance) if instance.instance_id().as_str() == id_a
+        ));
+        assert!(matches!(
+            resolve("fedcba98:0", None),
+            InstanceResolution::Resolved(instance) if instance.instance_id().as_str() == id_c
+        ));
+        assert!(matches!(
+            resolve(&format!("{id_b}:0"), None),
+            InstanceResolution::Resolved(instance) if instance.instance_id().as_str() == id_b
+        ));
+        assert!(matches!(
+            resolve("fedcba98:0", incomplete),
+            InstanceResolution::IncompleteUnsafe
+        ));
+        assert!(matches!(
+            resolve(&format!("{id_a}:0"), incomplete),
+            InstanceResolution::Resolved(instance) if instance.instance_id().as_str() == id_a
+        ));
+        assert!(matches!(
+            resolve("00000000:0", None),
+            InstanceResolution::NotFound { incomplete: false }
+        ));
+        assert!(matches!(
+            resolve("00000000:0", incomplete),
+            InstanceResolution::NotFound { incomplete: true }
+        ));
+        assert!(TerminalReference::parse("0123456:0").is_err());
+        assert!(TerminalReference::parse("01234567:00").is_err());
+        assert!(TerminalReference::parse("12345678").is_err());
+    }
 }
