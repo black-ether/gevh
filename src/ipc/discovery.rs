@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::identity::InstanceId;
-use super::protocol::{MAX_DESCRIPTOR_BYTES, MAX_DISCOVERY_ENTRIES, PROTOCOL_VERSION};
+use super::protocol::{
+    self, FrameError, MAX_DESCRIPTOR_BYTES, MAX_DISCOVERY_ENTRIES, MAX_PROBE_RESPONSE_BYTES,
+    MAX_REQUEST_FRAME_BYTES, PROTOCOL_VERSION,
+};
 use super::transport;
 use crate::app_data;
 use crate::pty::recording::{file_stamp, plain_path_stamp};
@@ -83,6 +86,7 @@ pub enum DiscoveryError {
     Io(io::Error),
     InvalidRuntimeRoot(String),
     TooManyEntries { max: usize },
+    Deadline,
 }
 
 impl std::fmt::Display for DiscoveryError {
@@ -93,6 +97,7 @@ impl std::fmt::Display for DiscoveryError {
             Self::TooManyEntries { max } => {
                 write!(f, "runtime directory contains more than {max} entries")
             }
+            Self::Deadline => f.write_str("discovery deadline exceeded"),
         }
     }
 }
@@ -262,11 +267,72 @@ pub fn discover_instances(probe_timeout: Duration) -> Result<DiscoveryOutcome, D
     discover_instances_in(&root, probe_timeout)
 }
 
+fn ensure_before(deadline: Instant) -> Result<(), DiscoveryError> {
+    if Instant::now() >= deadline {
+        Err(DiscoveryError::Deadline)
+    } else {
+        Ok(())
+    }
+}
+
+fn probe_descriptor(
+    descriptor: &InstanceDescriptor,
+    deadline: Instant,
+) -> Result<bool, DiscoveryError> {
+    ensure_before(deadline)?;
+    let stream = match transport::connect(&descriptor.endpoint, deadline) {
+        Ok(stream) => stream,
+        Err(error) => {
+            if Instant::now() >= deadline || error.kind() == io::ErrorKind::TimedOut {
+                return Err(DiscoveryError::Deadline);
+            }
+            return Ok(false);
+        }
+    };
+    let request = protocol::WireRequest::discovery_probe(&descriptor.instance_id);
+    let body = match protocol::encode_request(&request) {
+        Ok(body) => body,
+        Err(_) => {
+            stream.cancel();
+            return Ok(false);
+        }
+    };
+    if let Err(error) =
+        protocol::write_frame(stream.as_ref(), &body, MAX_REQUEST_FRAME_BYTES, deadline)
+    {
+        stream.cancel();
+        if Instant::now() >= deadline || matches!(error, FrameError::Deadline) {
+            return Err(DiscoveryError::Deadline);
+        }
+        return Ok(false);
+    }
+    let body = match protocol::read_frame(stream.as_ref(), MAX_PROBE_RESPONSE_BYTES, deadline) {
+        Ok(body) => body,
+        Err(error) => {
+            stream.cancel();
+            if Instant::now() >= deadline || matches!(error, FrameError::Deadline) {
+                return Err(DiscoveryError::Deadline);
+            }
+            return Ok(false);
+        }
+    };
+    stream.cancel();
+    let compatible = protocol::validate_probe_response(&body, &descriptor.instance_id).is_ok();
+    ensure_before(deadline)?;
+    Ok(compatible)
+}
+
 pub fn discover_instances_in(
     root: &Path,
     probe_timeout: Duration,
 ) -> Result<DiscoveryOutcome, DiscoveryError> {
     let root = std::path::absolute(root)?;
+    if probe_timeout.is_zero() {
+        return Err(DiscoveryError::Deadline);
+    }
+    let deadline = Instant::now()
+        .checked_add(probe_timeout)
+        .ok_or(DiscoveryError::Deadline)?;
     match transport::validate_runtime_root(&root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -283,8 +349,10 @@ pub fn discover_instances_in(
             )))
         }
     }
+    ensure_before(deadline)?;
     let mut paths = Vec::new();
     for entry in fs::read_dir(&root)? {
+        ensure_before(deadline)?;
         let entry = entry?;
         paths.push(entry.path());
         if paths.len() > MAX_DISCOVERY_ENTRIES {
@@ -293,6 +361,7 @@ pub fn discover_instances_in(
             });
         }
     }
+    ensure_before(deadline)?;
     paths.sort();
     let mut outcome = DiscoveryOutcome {
         live: Vec::new(),
@@ -300,30 +369,33 @@ pub fn discover_instances_in(
         skipped: 0,
     };
     for path in paths {
+        ensure_before(deadline)?;
         let descriptor = match read_instance_descriptor(&path) {
             Ok(descriptor) => descriptor,
             Err(_) => {
+                ensure_before(deadline)?;
                 outcome.skipped += 1;
                 continue;
             }
         };
+        ensure_before(deadline)?;
         if validate_descriptor_socket(&descriptor).is_err() {
+            ensure_before(deadline)?;
             outcome.stale += 1;
             continue;
         }
-        let deadline = Instant::now() + probe_timeout;
-        match transport::connect(&descriptor.endpoint, deadline) {
-            Ok(stream) => {
-                stream.cancel();
-                outcome.live.push(DiscoveredInstance {
-                    directory: path,
-                    descriptor,
-                });
-            }
-            Err(_) => {
-                outcome.stale += 1;
-            }
+        ensure_before(deadline)?;
+        if probe_descriptor(&descriptor, deadline)? {
+            ensure_before(deadline)?;
+            outcome.live.push(DiscoveredInstance {
+                directory: path,
+                descriptor,
+            });
+        } else {
+            ensure_before(deadline)?;
+            outcome.stale += 1;
         }
     }
+    ensure_before(deadline)?;
     Ok(outcome)
 }

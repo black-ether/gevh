@@ -25,6 +25,7 @@ pub const MAX_RESPONSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_DISCOVERY_ENTRIES: usize = 256;
 pub const MAX_DESCRIPTOR_BYTES: usize = 4096;
+pub(super) const MAX_PROBE_RESPONSE_BYTES: usize = 4096;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 4;
 pub const MAX_TRANSPORT_WORKERS: usize = 4;
 pub const MAX_PENDING_REQUESTS: usize = 32;
@@ -118,6 +119,18 @@ impl WireRequest {
     pub(super) fn list(instance_id: &InstanceId) -> Self {
         Self {
             v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            op: "list".into(),
+            id: None,
+        }
+    }
+
+    pub(super) fn discovery_probe(instance_id: &InstanceId) -> Self {
+        // Version 0 is intentionally unsupported: a compatible server returns
+        // a structured unsupported_version error carrying its instance id
+        // without dispatching any operation.
+        Self {
+            v: 0,
             instance_id: instance_id.clone(),
             op: "list".into(),
             id: None,
@@ -475,6 +488,39 @@ pub(super) fn decode_request(body: &[u8]) -> Result<WireRequest, WireError> {
         .map_err(|error| WireError::new(WireErrorCode::BadRequest, error.to_string()))
 }
 
+pub(super) fn validate_probe_response(
+    body: &[u8],
+    expected_instance: &InstanceId,
+) -> Result<(), WireError> {
+    if body.len() > MAX_PROBE_RESPONSE_BYTES {
+        return Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "probe response exceeds the probe response bound",
+        ));
+    }
+    let response: WireResponse = serde_json::from_slice(body)
+        .map_err(|error| WireError::new(WireErrorCode::BadRequest, error.to_string()))?;
+    if response.v != PROTOCOL_VERSION {
+        return Err(WireError::new(
+            WireErrorCode::UnsupportedVersion,
+            "probe response protocol version mismatch",
+        ));
+    }
+    if &response.instance_id != expected_instance {
+        return Err(WireError::new(
+            WireErrorCode::InstanceMismatch,
+            "probe response came from a different gevh instance",
+        ));
+    }
+    match (response.result, response.error) {
+        (None, Some(error)) if error.code == WireErrorCode::UnsupportedVersion => Ok(()),
+        _ => Err(WireError::new(
+            WireErrorCode::BadRequest,
+            "probe response did not report unsupported_version",
+        )),
+    }
+}
+
 pub(super) fn serialize_response(
     response: &WireResponse,
     limit: usize,
@@ -545,10 +591,14 @@ pub(super) fn decode_response(
     expected_instance: &InstanceId,
     expected_operation: &Operation,
 ) -> Result<ResponseOutcome, WireError> {
-    if body.len() > MAX_RESPONSE_FRAME_BYTES {
+    let max_body = match expected_operation {
+        Operation::List => MAX_LIST_RESPONSE_BYTES,
+        Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
+    };
+    if body.len() > max_body {
         return Err(WireError::new(
             WireErrorCode::TooLarge,
-            "response exceeds the global response bound",
+            "response exceeds the operation response bound",
         ));
     }
     let response: WireResponse = serde_json::from_slice(body)
@@ -584,10 +634,28 @@ pub(super) fn decode_response(
                     terminals: mapped,
                 }))
             }
-            (WireResult::Capture { capture }, Operation::Capture { .. }) => {
+            (WireResult::Capture { capture }, Operation::Capture { terminal: expected }) => {
+                if capture.terminal.id.instance_id() != expected_instance {
+                    return Err(WireError::new(
+                        WireErrorCode::InstanceMismatch,
+                        "capture response terminal belongs to a different gevh instance",
+                    ));
+                }
+                if &capture.terminal.id != expected {
+                    return Err(WireError::new(
+                        WireErrorCode::BadRequest,
+                        "capture response identifies a different terminal",
+                    ));
+                }
                 let (qualified_id, capture) = capture
                     .into_domain(expected_instance)
                     .map_err(|message| WireError::new(WireErrorCode::BadRequest, message))?;
+                if &qualified_id != expected {
+                    return Err(WireError::new(
+                        WireErrorCode::BadRequest,
+                        "capture response identifies a different terminal",
+                    ));
+                }
                 Ok(ResponseOutcome::Capture(RemoteTerminalCapture {
                     instance_id: expected_instance.clone(),
                     qualified_id,

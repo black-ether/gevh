@@ -27,8 +27,11 @@ pub(super) use platform::{Acceptor, AcceptorWake};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PeerStatus {
+    /// The peer can still receive a response (including read-side half-close).
     Open,
+    /// The peer connection is fully closed/reset and cannot receive a response.
     Closed,
+    /// Unexpected trailing data is available after the complete request frame.
     ExtraData,
 }
 

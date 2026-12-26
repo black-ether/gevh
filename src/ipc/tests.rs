@@ -23,15 +23,54 @@ use super::server::{
 };
 use super::transport::{self, LocalStream, PeerStatus};
 use super::*;
+#[cfg(not(unix))]
 use crate::temp::TestDir;
 use crate::{
     ShellId, TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions,
     TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
 };
 
-fn runtime_root(label: &str) -> (TestDir, PathBuf) {
+#[cfg(unix)]
+struct ShortTestBase {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for ShortTestBase {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn short_test_dir(_label: &str) -> (ShortTestBase, PathBuf) {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!(
+        "/tmp/gevh-q62-c1-t-{}-{unique}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    (ShortTestBase { path: path.clone() }, path)
+}
+
+#[cfg(not(unix))]
+fn short_test_dir(label: &str) -> (TestDir, PathBuf) {
     let base = TestDir::new(label);
-    let root = base.join("runtime");
+    let path = base.path().to_path_buf();
+    (base, path)
+}
+
+fn runtime_root(label: &str) -> (impl Sized, PathBuf) {
+    let (base, base_path) = short_test_dir(label);
+    let root = base_path.join("runtime");
     fs::create_dir_all(&root).unwrap();
     (base, root)
 }
@@ -939,7 +978,7 @@ fn multiple_instances_restart_identity_and_stale_descriptors_are_distinct() {
 fn descriptor_validation_rejects_arbitrary_endpoints_oversized_and_unsafe_files() {
     let (_base, root) = runtime_root("ipc-descriptor-validation");
     #[cfg(unix)]
-    let other_root = TestDir::new("ipc-outside");
+    let (_other_base, other_root) = short_test_dir("ipc-outside");
     fs::create_dir_all(&root).unwrap();
 
     // Endpoint addresses are derived from the runtime directory and cannot be
@@ -1008,6 +1047,7 @@ fn descriptor_validation_rejects_arbitrary_endpoints_oversized_and_unsafe_files(
         let socket_dir = allocate_instance_directory(&root).unwrap();
         let socket_path = socket_dir.path().join("terminal.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(transport::validate_socket_path(&socket_path).is_ok());
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
@@ -1521,4 +1561,623 @@ fn process_thread_count() -> Option<u32> {
     fs::read_dir("/proc/self/task")
         .ok()
         .map(|entries| entries.count() as u32)
+}
+
+#[cfg(unix)]
+mod unix_test_support {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+
+    extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn connect(fd: i32, address: *const u8, length: u32) -> i32;
+        fn fcntl(fd: i32, command: i32, ...) -> i32;
+        fn close(fd: i32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+
+    pub(super) struct StalledListener {
+        _runtime: crate::temp::RuntimeDir,
+        pub(super) instance: DiscoveredInstance,
+        _listener: UnixListener,
+        pending: Vec<i32>,
+    }
+
+    impl Drop for StalledListener {
+        fn drop(&mut self) {
+            for fd in self.pending.drain(..) {
+                // SAFETY: fd was created by socket() above and is still owned here.
+                unsafe { close(fd) };
+            }
+        }
+    }
+
+    fn nonblocking_connect(endpoint: &str) -> (i32, i32) {
+        // SAFETY: AF_UNIX/SOCK_STREAM with no pointer arguments.
+        let fd = unsafe { socket(1, 1, 0) };
+        assert!(fd >= 0);
+        assert!(unsafe { fcntl(fd, 4, 0x800) } >= 0);
+        let bytes = endpoint.as_bytes();
+        assert!(!bytes.is_empty() && bytes.len() < 107);
+        let mut address = [0u8; 110];
+        address[..2].copy_from_slice(&1i16.to_ne_bytes());
+        address[2..2 + bytes.len()].copy_from_slice(bytes);
+        // SAFETY: address is initialized to length bytes of sockaddr_un.
+        let result = unsafe { connect(fd, address.as_ptr(), (2 + bytes.len() + 1) as u32) };
+        let errno = if result == 0 {
+            0
+        } else {
+            io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or_default()
+        };
+        (fd, errno)
+    }
+
+    pub(super) fn stalled_listener(root: &Path) -> StalledListener {
+        let runtime = allocate_instance_directory(root).unwrap();
+        let descriptor = build_descriptor(runtime.path(), InstanceId::generate()).unwrap();
+        let listener = UnixListener::bind(&descriptor.endpoint).unwrap();
+        fs::set_permissions(&descriptor.endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(unsafe { listen(listener.as_raw_fd(), 1) }, 0);
+        let mut pending = Vec::new();
+        let mut saturated = false;
+        for _ in 0..16 {
+            let (fd, errno) = nonblocking_connect(&descriptor.endpoint);
+            if errno == 0 || errno == 11 || errno == 115 {
+                pending.push(fd);
+                if errno != 0 {
+                    saturated = true;
+                    break;
+                }
+            } else {
+                unsafe { close(fd) };
+                panic!("unexpected nonblocking connect error {errno}");
+            }
+        }
+        assert!(saturated, "listener backlog did not saturate");
+        write_instance_descriptor(runtime.path(), &descriptor).unwrap();
+        let instance = DiscoveredInstance::new(runtime.path().to_path_buf(), descriptor);
+        StalledListener {
+            _runtime: runtime,
+            instance,
+            _listener: listener,
+            pending,
+        }
+    }
+
+    pub(super) fn raw_listener_artifact(
+        root: &Path,
+    ) -> (crate::temp::RuntimeDir, InstanceDescriptor, UnixListener) {
+        let runtime = allocate_instance_directory(root).unwrap();
+        let descriptor = build_descriptor(runtime.path(), InstanceId::generate()).unwrap();
+        let listener = UnixListener::bind(&descriptor.endpoint).unwrap();
+        fs::set_permissions(&descriptor.endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        write_instance_descriptor(runtime.path(), &descriptor).unwrap();
+        (runtime, descriptor, listener)
+    }
+
+    pub(super) fn write_framed_request(
+        stream: &mut UnixStream,
+        request: &WireRequest,
+        trailing: Option<u8>,
+    ) -> io::Result<()> {
+        let body = serde_json::to_vec(request).unwrap();
+        let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(&body);
+        if let Some(byte) = trailing {
+            bytes.push(byte);
+        }
+        stream.write_all(&bytes)
+    }
+
+    pub(super) fn read_framed(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header)?;
+        let length = u32::from_be_bytes(header) as usize;
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body)?;
+        Ok(body)
+    }
+
+    pub(super) fn spawn_fake_protocol_listener(
+        listener: UnixListener,
+        response: Option<String>,
+    ) -> JoinHandle<()> {
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_framed(&mut stream);
+            if let Some(body) = response {
+                let header = u32::try_from(body.len()).unwrap().to_be_bytes();
+                let _ = stream.write_all(&header);
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        })
+    }
+}
+
+#[test]
+fn response_decode_rejects_wrong_capture_identity_instance_and_operation() {
+    let instance = InstanceId::generate();
+    let requested = QualifiedTerminalId::new(instance.clone(), shell(7));
+    let wrong_same_instance = QualifiedTerminalId::new(instance.clone(), shell(9));
+    let wrong_instance = QualifiedTerminalId::new(InstanceId::generate(), shell(7));
+    let capture_body = |instance_id: &InstanceId, terminal: &QualifiedTerminalId| {
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance_id.to_string(),
+            "result": {
+                "kind": "capture",
+                "capture": {
+                    "terminal": {
+                        "id": terminal.to_string(),
+                        "title": "sh",
+                        "status": "running",
+                        "dimensions": {"columns": 80, "rows": 24},
+                        "placement": {"kind": "detached"}
+                    },
+                    "cursor": {"column": 0, "row": 0, "visible": true},
+                    "alternate": false,
+                    "rows": []
+                }
+            }
+        })
+        .to_string()
+    };
+    let capture_operation = Operation::Capture {
+        terminal: requested.clone(),
+    };
+    let valid = capture_body(&instance, &requested);
+    assert!(decode_response(valid.as_bytes(), &instance, &capture_operation).is_ok());
+
+    let wrong_terminal = capture_body(&instance, &wrong_same_instance);
+    let error = match decode_response(wrong_terminal.as_bytes(), &instance, &capture_operation) {
+        Err(error) => error,
+        Ok(_) => panic!("capture response for another terminal was accepted"),
+    };
+    assert_eq!(error.code, WireErrorCode::BadRequest, "{error:?}");
+
+    let wrong_instance_body = capture_body(&instance, &wrong_instance);
+    let error = match decode_response(
+        wrong_instance_body.as_bytes(),
+        &instance,
+        &capture_operation,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("capture response for another instance was accepted"),
+    };
+    assert_eq!(error.code, WireErrorCode::InstanceMismatch, "{error:?}");
+
+    let list_body = serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "instance_id": instance.to_string(),
+        "result": {"kind": "list", "terminals": []}
+    })
+    .to_string();
+    let error = match decode_response(list_body.as_bytes(), &instance, &capture_operation) {
+        Err(error) => error,
+        Ok(_) => panic!("capture request accepted a list response"),
+    };
+    assert_eq!(error.code, WireErrorCode::BadRequest, "{error:?}");
+
+    let list_operation = Operation::List;
+    let error = match decode_response(valid.as_bytes(), &instance, &list_operation) {
+        Err(error) => error,
+        Ok(_) => panic!("list request accepted a capture response"),
+    };
+    assert_eq!(error.code, WireErrorCode::BadRequest, "{error:?}");
+
+    let oversized_list = vec![b' '; MAX_LIST_RESPONSE_BYTES + 1];
+    let error = match decode_response(&oversized_list, &instance, &list_operation) {
+        Err(error) => error,
+        Ok(_) => panic!("oversized list response was accepted"),
+    };
+    assert_eq!(error.code, WireErrorCode::TooLarge, "{error:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn client_connect_deadline_bounds_accept_backlog_saturation() {
+    let (_base, root) = runtime_root("ipc-backlog");
+    let stalled = unix_test_support::stalled_listener(&root);
+    let start = Instant::now();
+    let error = request_list(&stalled.instance, Duration::from_millis(180)).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(&error, ClientError::Io(error) if error.kind() == io::ErrorKind::TimedOut),
+        "unexpected backlog error: {error:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "connect returned before its deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "connect ignored its deadline during backlog saturation: {elapsed:?}"
+    );
+    drop(stalled);
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_reports_aggregate_deadline_for_multiple_stalled_endpoints() {
+    let (_base, root) = runtime_root("ipc-discovery-budget");
+    let stalled = (0..3)
+        .map(|_| unix_test_support::stalled_listener(&root))
+        .collect::<Vec<_>>();
+    let start = Instant::now();
+    let error = discover_instances_in(&root, Duration::from_millis(250)).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(matches!(error, DiscoveryError::Deadline), "{error:?}");
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "aggregate discovery returned before its deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "aggregate discovery grew across stalled endpoints: {elapsed:?}"
+    );
+    drop(stalled);
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_protocol_probe_checks_identity_and_protocol_compatibility() {
+    use unix_test_support::{raw_listener_artifact, spawn_fake_protocol_listener};
+    let (_base, root) = runtime_root("ipc-discovery-probe");
+
+    // Compatible protocol error with the expected instance id is live.
+    {
+        let (runtime, descriptor, listener) = raw_listener_artifact(&root);
+        let body = serde_json::to_string(&WireResponse::error(
+            &descriptor.instance_id,
+            WireError::new(WireErrorCode::UnsupportedVersion, "unsupported version"),
+        ))
+        .unwrap();
+        let server = spawn_fake_protocol_listener(listener, Some(body));
+        let found = discover_instances_in(&root, Duration::from_millis(500)).unwrap();
+        assert_eq!(found.live.len(), 1, "{found:?}");
+        assert_eq!(found.stale, 0, "{found:?}");
+        server.join().unwrap();
+        drop(runtime);
+    }
+
+    // A wrong instance id in an otherwise shaped error is stale, not live.
+    {
+        let (runtime, descriptor, listener) = raw_listener_artifact(&root);
+        let body = serde_json::to_string(&WireResponse::error(
+            &InstanceId::generate(),
+            WireError::new(WireErrorCode::UnsupportedVersion, "unsupported version"),
+        ))
+        .unwrap();
+        let server = spawn_fake_protocol_listener(listener, Some(body));
+        let found = discover_instances_in(&root, Duration::from_millis(500)).unwrap();
+        assert!(found.live.is_empty(), "{found:?}");
+        assert_eq!(found.stale, 1, "{found:?}");
+        server.join().unwrap();
+        let _ = descriptor;
+        drop(runtime);
+    }
+
+    // A correct instance id with an unexpected error code is stale.
+    {
+        let (runtime, descriptor, listener) = raw_listener_artifact(&root);
+        let body = serde_json::to_string(&WireResponse::error(
+            &descriptor.instance_id,
+            WireError::new(WireErrorCode::BadRequest, "wrong error"),
+        ))
+        .unwrap();
+        let server = spawn_fake_protocol_listener(listener, Some(body));
+        let found = discover_instances_in(&root, Duration::from_millis(500)).unwrap();
+        assert!(found.live.is_empty(), "{found:?}");
+        assert_eq!(found.stale, 1, "{found:?}");
+        server.join().unwrap();
+        drop(runtime);
+    }
+
+    // A listener that accepts and closes without a protocol response is stale.
+    {
+        let (runtime, _descriptor, listener) = raw_listener_artifact(&root);
+        let server = spawn_fake_protocol_listener(listener, None);
+        let found = discover_instances_in(&root, Duration::from_millis(500)).unwrap();
+        assert!(found.live.is_empty(), "{found:?}");
+        assert_eq!(found.stale, 1, "{found:?}");
+        server.join().unwrap();
+        drop(runtime);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_deadline_is_explicit_for_connectable_silent_endpoint() {
+    let (_base, root) = runtime_root("ipc-discovery-silent");
+    let (runtime, _descriptor, listener) = unix_test_support::raw_listener_artifact(&root);
+    let start = Instant::now();
+    let error = discover_instances_in(&root, Duration::from_millis(180)).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(matches!(error, DiscoveryError::Deadline), "{error:?}");
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "discovery silent probe returned early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "discovery silent probe exceeded its deadline: {elapsed:?}"
+    );
+    drop(listener);
+    drop(runtime);
+}
+
+#[cfg(unix)]
+#[test]
+fn deep_runtime_root_uses_private_short_endpoint_and_cleans_up() {
+    let (_base, base) = short_test_dir("ipc-deep");
+    let mut deep = base.join("runtime");
+    for _ in 0..5 {
+        deep = deep.join("nested-terminal-runtime-directory");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    assert!(deep.to_str().unwrap().len() > 140);
+    let (server, dispatcher) = TerminalServer::start_in(&deep).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let endpoint = PathBuf::from(instance.endpoint());
+    let parent = endpoint.parent().unwrap().to_path_buf();
+    assert!(
+        !parent.starts_with(&deep),
+        "deep runtime root should use the short private socket directory: {endpoint:?}"
+    );
+    assert!(
+        instance.endpoint().len() <= 103,
+        "{:?}",
+        instance.endpoint()
+    );
+    assert!(parent.exists());
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        echo_handler(),
+    );
+    let listed = request_list(&instance, Duration::from_secs(2)).unwrap();
+    assert_eq!(listed.terminals.len(), 2);
+    let found = discover_instances_in(&deep, Duration::from_secs(2)).unwrap();
+    assert_eq!(found.live.len(), 1, "{found:?}");
+    assert_eq!(found.live[0].instance_id(), instance.instance_id());
+    assert_eq!(
+        operations.load(Ordering::Relaxed),
+        1,
+        "discovery protocol probe must not dispatch an operation"
+    );
+    stop.store(true, Ordering::Release);
+    server.shutdown();
+    responder.join().unwrap();
+    assert!(
+        !parent.exists(),
+        "short socket directory should be removed on shutdown: {parent:?}"
+    );
+    assert_eq!(fs::read_dir(&deep).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_transport_rejects_unaddressable_endpoint_before_bind() {
+    let (_base, root) = runtime_root("ipc-long-endpoint");
+    let long_directory = root.join("x".repeat(120));
+    let endpoint = long_directory.join("terminal.sock");
+    let error = match transport::bind(endpoint.to_str().unwrap(), 1) {
+        Err(error) => error,
+        Ok(_) => panic!("unaddressable endpoint unexpectedly bound"),
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error:?}");
+    assert!(!endpoint.exists());
+    assert!(!long_directory.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn server_rejects_unsafe_runtime_roots_before_artifacts_are_published() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_base, root) = runtime_root("ipc-unsafe-roots");
+    let real = root.join("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(TerminalServer::start_in(&link).is_err());
+    assert_eq!(
+        fs::read_dir(&real).unwrap().count(),
+        0,
+        "symlinked root must not publish an artifact"
+    );
+    let world = root.join("world");
+    fs::create_dir_all(&world).unwrap();
+    fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(TerminalServer::start_in(&world).is_err());
+    assert_eq!(
+        fs::read_dir(&world).unwrap().count(),
+        0,
+        "world-writable root must not publish an artifact"
+    );
+    let missing = root.join("missing-runtime");
+    let (server, _dispatcher) = TerminalServer::start_in(&missing).unwrap();
+    let instance = server.instance().unwrap().clone();
+    assert!(instance.directory().exists());
+    server.shutdown();
+    assert_eq!(fs::read_dir(&missing).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn half_closed_request_receives_response_after_delayed_dispatch() {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    let (_base, root) = runtime_root("ipc-half-close");
+    let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        |operation| {
+            thread::sleep(Duration::from_millis(120));
+            match operation {
+                Operation::List => Ok(OperationResult::List(vec![summary(shell(0), "delayed")])),
+                Operation::Capture { terminal } => Ok(OperationResult::Capture(capture(
+                    terminal.shell_id(),
+                    "delayed",
+                ))),
+            }
+        },
+    );
+    let mut client = UnixStream::connect(instance.endpoint()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    unix_test_support::write_framed_request(
+        &mut client,
+        &WireRequest::list(instance.instance_id()),
+        None,
+    )
+    .unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let start = Instant::now();
+    let body = unix_test_support::read_framed(&mut client).unwrap();
+    let elapsed = start.elapsed();
+    let outcome = decode_response(&body, instance.instance_id(), &Operation::List).unwrap();
+    match outcome {
+        protocol::ResponseOutcome::List(list) => {
+            assert_eq!(list.terminals.len(), 1);
+            assert_eq!(list.terminals[0].summary.title, "delayed");
+        }
+        protocol::ResponseOutcome::Capture(_) => panic!("list request returned capture"),
+    }
+    assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(operations.load(Ordering::Relaxed), 1);
+    stop.store(true, Ordering::Release);
+    server.shutdown();
+    responder.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let (_base, root) = runtime_root("ipc-trailing");
+    let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        |operation| {
+            thread::sleep(Duration::from_millis(120));
+            match operation {
+                Operation::List => Ok(OperationResult::List(vec![summary(shell(0), "delayed")])),
+                Operation::Capture { terminal } => Ok(OperationResult::Capture(capture(
+                    terminal.shell_id(),
+                    "delayed",
+                ))),
+            }
+        },
+    );
+    let mut client = UnixStream::connect(instance.endpoint()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let start = Instant::now();
+    unix_test_support::write_framed_request(
+        &mut client,
+        &WireRequest::list(instance.instance_id()),
+        Some(b'X'),
+    )
+    .unwrap();
+    let body = unix_test_support::read_framed(&mut client).unwrap();
+    let elapsed = start.elapsed();
+    let response: WireResponse = serde_json::from_slice(&body).unwrap();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "trailing bytes should be rejected before delayed dispatch: {elapsed:?}"
+    );
+    let error = response
+        .error
+        .expect("trailing bytes must produce an error");
+    assert_eq!(error.code, WireErrorCode::BadRequest, "{error:?}");
+    assert!(
+        error.message.contains("trailing"),
+        "unexpected trailing error message: {error:?}"
+    );
+    assert_eq!(operations.load(Ordering::Relaxed), 0);
+    client.flush().unwrap();
+    stop.store(true, Ordering::Release);
+    server.shutdown();
+    responder.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "measurement: run with --ignored --nocapture"]
+fn measure_discovery_deadline_behavior() {
+    let (_base, root) = runtime_root("ipc-measure-discovery");
+    let single = unix_test_support::stalled_listener(&root);
+    let start = Instant::now();
+    let single_result = request_list(&single.instance, Duration::from_millis(180));
+    println!(
+        "backlog-saturated request_list budget 180ms: elapsed {:.3}ms result {:?}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        single_result
+            .as_ref()
+            .map(|_| "ok")
+            .map_err(|error| error.to_string())
+    );
+    assert!(single_result.is_err());
+    drop(single);
+
+    let stalled = (0..3)
+        .map(|_| unix_test_support::stalled_listener(&root))
+        .collect::<Vec<_>>();
+    let start = Instant::now();
+    let aggregate = discover_instances_in(&root, Duration::from_millis(250));
+    println!(
+        "discovery over 3 stalled endpoints budget 250ms: elapsed {:.3}ms result {:?}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        aggregate
+            .as_ref()
+            .map(|_| "ok")
+            .map_err(|error| error.to_string())
+    );
+    assert!(matches!(aggregate, Err(DiscoveryError::Deadline)));
+    drop(stalled);
+
+    let (first, first_dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let (second, second_dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let start = Instant::now();
+    let found = discover_instances_in(&root, Duration::from_secs(2)).unwrap();
+    println!(
+        "discovery of 2 live protocol-probed instances: elapsed {:.3}ms live={} stale={} skipped={}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        found.live.len(),
+        found.stale,
+        found.skipped
+    );
+    assert_eq!(found.live.len(), 2);
+    drop(first_dispatcher);
+    drop(second_dispatcher);
+    first.shutdown();
+    second.shutdown();
 }

@@ -1,6 +1,7 @@
 //! Bounded local IPC server with non-blocking dispatcher handoff.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -335,6 +336,27 @@ impl ServerContext {
     }
 }
 
+fn prepare_runtime_root(root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(root)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(root)?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    transport::validate_runtime_root(root)
+}
+
 impl TerminalServer {
     pub fn start() -> Result<(Self, ServerDispatcher), ServerError> {
         let root = std::path::absolute(crate::temp::runtime_root())?;
@@ -351,6 +373,7 @@ impl TerminalServer {
     ) -> Result<(Self, ServerDispatcher), ServerError> {
         limits.validate()?;
         let root = std::path::absolute(root)?;
+        prepare_runtime_root(&root)?;
         let runtime = allocate_instance_directory(&root)?;
         let directory = runtime.path().to_path_buf();
         let instance_id = InstanceId::generate();
@@ -659,6 +682,22 @@ fn handle_connection(context: &Arc<ServerContext>, connection: Connection) {
         }
         Err(FrameError::Closed | FrameError::Deadline | FrameError::Io(_)) => return,
     };
+    match stream.peer_status() {
+        PeerStatus::Open => {}
+        PeerStatus::ExtraData => {
+            send_direct_error(
+                context,
+                &stream,
+                WireError::new(
+                    WireErrorCode::BadRequest,
+                    "unexpected trailing bytes after request frame",
+                ),
+                deadline,
+            );
+            return;
+        }
+        PeerStatus::Closed => return,
+    }
     let wire_request = match protocol::decode_request(&body) {
         Ok(request) => request,
         Err(error) => {
@@ -719,8 +758,21 @@ fn handle_connection(context: &Arc<ServerContext>, connection: Connection) {
             last_peer_check = now;
             match stream.peer_status() {
                 PeerStatus::Open => {}
-                PeerStatus::Closed | PeerStatus::ExtraData => {
+                PeerStatus::Closed => {
                     cancelled.store(true, Ordering::Release);
+                    return;
+                }
+                PeerStatus::ExtraData => {
+                    cancelled.store(true, Ordering::Release);
+                    send_direct_error(
+                        context,
+                        &stream,
+                        WireError::new(
+                            WireErrorCode::BadRequest,
+                            "unexpected trailing bytes after request frame",
+                        ),
+                        deadline,
+                    );
                     return;
                 }
             }
@@ -751,6 +803,22 @@ fn handle_connection(context: &Arc<ServerContext>, connection: Connection) {
                 };
                 if context.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
                     return;
+                }
+                match stream.peer_status() {
+                    PeerStatus::Open => {}
+                    PeerStatus::ExtraData => {
+                        send_direct_error(
+                            context,
+                            &stream,
+                            WireError::new(
+                                WireErrorCode::BadRequest,
+                                "unexpected trailing bytes after request frame",
+                            ),
+                            deadline,
+                        );
+                        return;
+                    }
+                    PeerStatus::Closed => return,
                 }
                 let _ = protocol::write_frame(
                     stream.as_ref(),

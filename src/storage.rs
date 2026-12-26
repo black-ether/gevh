@@ -833,6 +833,34 @@ mod tests {
     use super::*;
     use crate::temp::{RuntimeDir, TestDir};
 
+    #[cfg(unix)]
+    struct ShortStorageBase {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Drop for ShortStorageBase {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(unix)]
+    fn short_storage_base() -> (ShortStorageBase, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!(
+            "/tmp/gevh-q62-c1-s-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        (ShortStorageBase { path: path.clone() }, path)
+    }
+
     fn roots(base: &TestDir) -> StorageRoots {
         StorageRoots::for_test(base)
     }
@@ -998,8 +1026,13 @@ mod tests {
 
     #[test]
     fn runtime_ipc_endpoint_artifacts_are_cleaned_only_when_inactive() {
+        #[cfg(unix)]
+        let (_base, base_path) = short_storage_base();
+        #[cfg(not(unix))]
         let base = TestDir::new("storage-ipc");
-        let roots = roots(&base);
+        #[cfg(not(unix))]
+        let base_path = base.path().to_path_buf();
+        let roots = StorageRoots::for_test(&base_path);
         fs::create_dir_all(&roots.temp.runtime).unwrap();
 
         let active = RuntimeDir::test_in(&roots.temp.runtime, "ipc-active");
