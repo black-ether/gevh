@@ -867,8 +867,61 @@ impl WindowsInput {
         }
     }
 
+    /// Drain non-key console records (focus/resize/menu events) that signal
+    /// the input handle but produce no bytes for the VT `ReadFile` path. Without
+    /// this, a signaled non-key record makes the otherwise deadline-bounded
+    /// poll block inside `ReadFile` until a key arrives.
+    fn drain_non_key_records(&self) -> io::Result<bool> {
+        use windows_sys::Win32::System::Console::{
+            GetNumberOfConsoleInputEvents, PeekConsoleInputW, ReadConsoleInputW, INPUT_RECORD,
+            KEY_EVENT,
+        };
+        let mut count = 0u32;
+        // SAFETY: handle is the console input handle and count is writable.
+        if unsafe { GetNumberOfConsoleInputEvents(self.handle, &mut count) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        let peek_count = count.min(64);
+        let mut records = [INPUT_RECORD::default(); 64];
+        let mut read = 0u32;
+        // SAFETY: records has room for peek_count entries.
+        if unsafe { PeekConsoleInputW(self.handle, records.as_mut_ptr(), peek_count, &mut read) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if records[..read as usize]
+            .iter()
+            .any(|record| u32::from(record.EventType) == KEY_EVENT)
+        {
+            return Ok(true);
+        }
+        // No key record is pending among the observed entries; consume those
+        // non-key entries so the next wait can sleep without a spurious signal.
+        let mut drained = 0u32;
+        while drained < read {
+            let mut discard = INPUT_RECORD::default();
+            let mut got = 0u32;
+            // SAFETY: discard is one writable record.
+            if unsafe { ReadConsoleInputW(self.handle, &mut discard, 1, &mut got) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if got == 0 {
+                break;
+            }
+            drained += got;
+        }
+        Ok(false)
+    }
+
     fn read_available(&mut self) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        if !self.drain_non_key_records()? {
+            return Ok(());
+        }
         let mut buffer = [0u8; 4096];
         let mut read = 0u32;
         let ok = unsafe {
