@@ -256,6 +256,142 @@ impl FromStr for TerminalReference {
     }
 }
 
+/// A CLI terminal-capture selector as typed by a caller. Names are resolved
+/// against existing list responses at the CLI boundary; the IPC protocol and
+/// canonical identity on the wire remain [`QualifiedTerminalId`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalSelector {
+    /// `<instance-prefix>:<shell-id>` using the existing qualified-id syntax.
+    Id(TerminalReference),
+    /// `<name>` or `<instance-prefix>:<name>`.
+    Name {
+        instance_prefix: Option<String>,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalSelectorError {
+    BareNumericId(String),
+    Reference(TerminalReferenceError),
+    EmptyName,
+}
+
+impl fmt::Display for TerminalSelectorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BareNumericId(value) => write!(
+                f,
+                "bare numeric terminal id `{value}` is ambiguous; use <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>"
+            ),
+            Self::Reference(error) => error.fmt(f),
+            Self::EmptyName => f.write_str("terminal name cannot be empty"),
+        }
+    }
+}
+
+impl std::error::Error for TerminalSelectorError {}
+
+impl TerminalSelector {
+    pub fn parse(text: &str) -> Result<Self, TerminalSelectorError> {
+        if text.is_empty() {
+            return Err(TerminalSelectorError::EmptyName);
+        }
+        let Some((left, right)) = text.split_once(':') else {
+            if text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(TerminalSelectorError::BareNumericId(text.to_owned()));
+            }
+            return Ok(Self::Name {
+                instance_prefix: None,
+                name: text.to_owned(),
+            });
+        };
+        let looks_like_prefix = !left.is_empty()
+            && left.bytes().all(|byte| {
+                byte.is_ascii_digit()
+                    || (b'a'..=b'f').contains(&byte)
+                    || (b'A'..=b'F').contains(&byte)
+            });
+        if !looks_like_prefix {
+            return Ok(Self::Name {
+                instance_prefix: None,
+                name: text.to_owned(),
+            });
+        }
+        match TerminalReference::parse(text) {
+            Ok(reference) => Ok(Self::Id(reference)),
+            Err(error) => {
+                let valid_prefix = (MIN_INSTANCE_PREFIX_LEN..=INSTANCE_ID_LEN).contains(&left.len())
+                    && left
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+                if valid_prefix
+                    && !right.is_empty()
+                    && !right.contains(':')
+                    && !right.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    if right.trim().is_empty() {
+                        Err(TerminalSelectorError::EmptyName)
+                    } else {
+                        Ok(Self::Name {
+                            instance_prefix: Some(left.to_owned()),
+                            name: right.to_owned(),
+                        })
+                    }
+                } else {
+                    Err(TerminalSelectorError::Reference(error))
+                }
+            }
+        }
+    }
+
+    pub fn instance_prefix(&self) -> Option<&str> {
+        match self {
+            Self::Id(reference) => Some(reference.instance_prefix()),
+            Self::Name {
+                instance_prefix, ..
+            } => instance_prefix.as_deref(),
+        }
+    }
+
+    pub fn is_full_instance_id(&self) -> bool {
+        match self {
+            Self::Id(reference) => reference.is_full_instance_id(),
+            Self::Name {
+                instance_prefix: Some(prefix),
+                ..
+            } => prefix.len() == INSTANCE_ID_LEN,
+            Self::Name {
+                instance_prefix: None,
+                ..
+            } => false,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Id(_) => None,
+            Self::Name { name, .. } => Some(name),
+        }
+    }
+}
+
+impl fmt::Display for TerminalSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(reference) => reference.fmt(f),
+            Self::Name {
+                instance_prefix: Some(prefix),
+                name,
+            } => write!(f, "{prefix}:{name}"),
+            Self::Name {
+                instance_prefix: None,
+                name,
+            } => f.write_str(name),
+        }
+    }
+}
+
 impl fmt::Display for QualifiedTerminalId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.instance_id, self.shell_id)

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::ipc::{
     discover_instances_in, parse_terminal_command, request_capture, request_list,
     run_terminal_cli_with, stalled_probe_artifact, AppIpc, CliConfig, DiscoveredInstance,
-    InstanceId, QualifiedTerminalId, TerminalCommand, TerminalReference, WireErrorCode,
+    InstanceId, QualifiedTerminalId, TerminalCommand, TerminalSelector, WireErrorCode,
     APP_IPC_POLL_INTERVAL, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST, EXIT_STALE,
     EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
 };
@@ -395,26 +395,29 @@ fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
     assert_eq!(lines.len(), 4, "{stdout}");
     let running_line = lines
         .iter()
-        .find(|line| line.starts_with(&format!("{running_short}\t")))
+        .find(|line| line.contains(&format!("\t{running_short}\t")))
         .expect("running line");
     assert!(
-        running_line.contains("\tUnicode\trunning\t80x24\tattached(1)"),
+        running_line.starts_with("Unicode\t")
+            && running_line.contains(&format!("\t{running_short}\trunning\t80x24\tattached(1)")),
         "{running_line}"
     );
     let detached_id = format!("{instance_id}:{detached}");
     let detached_short = format!("{short_instance}:{detached}");
     assert!(lines
         .iter()
-        .any(|line| line.starts_with(&detached_short) && line.ends_with("\tdetached")));
+        .any(|line| line.contains(&format!("\t{detached_short}\t")) && line.ends_with("\tdetached")));
     let exited_short = format!("{short_instance}:{exited}");
     assert!(lines
         .iter()
-        .any(|line| line.starts_with(&exited_short) && line.contains("\texited\t")));
+        .any(|line| line.contains(&format!("\t{exited_short}\t")) && line.contains("\texited\t")));
     let unavailable_id = format!("{instance_id}:{unavailable}");
     let unavailable_short = format!("{short_instance}:{unavailable}");
-    assert!(lines
-        .iter()
-        .any(|line| line.starts_with(&unavailable_short) && line.contains("\tunavailable\t-\t")));
+    assert!(lines.iter().any(|line| {
+        line.starts_with("missing-cli-shell\t")
+            && line.contains(&format!("\t{unavailable_short}\t"))
+            && line.contains("\tunavailable\t-\t")
+    }));
 
     let (code, stdout, stderr) =
         drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
@@ -444,6 +447,30 @@ fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
         .expect("unavailable json");
     assert_eq!(unavailable_json["status"], "unavailable");
     assert!(unavailable_json["dimensions"].is_null());
+    let exited_id = format!("{instance_id}:{exited}");
+    let exited_title = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == exited_id)
+        .expect("exited json")["title"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &exited_title],
+    );
+    assert_eq!(code, 0, "exited by name: {stderr}");
+    assert!(stdout.contains("CLI_EXIT_MARKER"), "{stdout}");
+    let unavailable_title = unavailable_json["title"].as_str().unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", unavailable_title],
+    );
+    assert_eq!(code, EXIT_UNAVAILABLE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("unavailable"), "{stderr}");
 
     let (code, stdout, stderr) = drive_cli(
         &mut [(&mut ipc, &mut app)],
@@ -668,6 +695,40 @@ fn cli_partial_discovery_and_inventory_deadlines_are_bounded_and_explicit() {
     assert_eq!(json["terminals"][0]["id"], healthy_id);
     assert!(stderr.contains("discovery incomplete"), "{stderr}");
 
+    // Name resolution follows the same safety boundary: a bare name or short
+    // instance prefix cannot establish uniqueness while discovery is
+    // incomplete, while an exact full instance id plus name can.
+    let terminal_name = app.terminal_title(terminal).unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &terminal_name],
+    );
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("incomplete"), "{stderr}");
+    assert!(stderr.contains("cannot be resolved safely"), "{stderr}");
+    let short_qualified_name = format!(
+        "{}:{terminal_name}",
+        &ipc.instance_id().as_str()[..8]
+    );
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &short_qualified_name],
+    );
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("cannot be resolved safely"), "{stderr}");
+    let full_qualified_name = format!("{}:{terminal_name}", ipc.instance_id());
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &full_qualified_name],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("HEALTHY_DURING_PARTIAL"), "{stdout}");
+
     // A short prefix cannot be resolved safely while discovery is incomplete,
     // even when it matches the healthy instance; the full canonical id can.
     let short_capture = format!("{}:{terminal}", &ipc.instance_id().as_str()[..8]);
@@ -735,10 +796,236 @@ fn cli_partial_discovery_and_inventory_deadlines_are_bounded_and_explicit() {
     assert_eq!(failures.len(), 3, "{json}");
     assert!(failures.iter().all(|failure| failure["kind"] == "timeout"));
     assert!(stderr.contains("timeout"), "{stderr}");
+    let healthy_name = healthy_app.terminal_title(term).unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut healthy_ipc, &mut healthy_app)],
+        &config,
+        &["capture", &healthy_name],
+    );
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("cannot be resolved safely"), "{stderr}");
+    assert!(stderr.contains("inventory is incomplete"), "{stderr}");
     drop(stalled_ipcs);
     drop(stalled_apps);
     drop(healthy_ipc);
     drop(healthy_app);
+}
+
+#[test]
+fn cli_capture_resolves_names_and_all_selector_forms_without_protocol_changes() {
+    let (_base, root) = runtime_root("app-cli-names");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let alpha = spawn_idle_terminal(&mut app, pane, 80, 24);
+    let beta = spawn_idle_terminal(&mut app, pane, 80, 24);
+    let alpha_default = app.terminal_title(alpha).unwrap();
+    let beta_default = app.terminal_title(beta).unwrap();
+    assert_ne!(alpha_default, beta_default);
+    assert_eq!(beta_default, format!("{alpha_default}-2"));
+    app.rename_shell(alpha, Some("Alpha".into())).unwrap();
+    app.rename_shell(beta, Some("Beta Shell".into())).unwrap();
+    assert!(app.rename_shell(beta, Some("Alpha".into())).is_err());
+    assert_eq!(app.terminal_title(beta).as_deref(), Some("Beta Shell"));
+    app.ws
+        .shells
+        .get_mut(&alpha)
+        .unwrap()
+        .feed(b"ALPHA_NAME_MARKER\r\n");
+    app.ws
+        .shells
+        .get_mut(&beta)
+        .unwrap()
+        .feed(b"BETA_NAME_MARKER\r\n");
+
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().clone();
+    let instance_text = instance_id.to_string();
+    let short = &instance_id.as_str()[..8];
+    let alpha_id = format!("{instance_id}:{alpha}");
+    let beta_id = format!("{instance_id}:{beta}");
+    let config = config_for(&root);
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
+    assert_eq!(code, 0, "{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    let alpha_line = lines
+        .iter()
+        .find(|line| line.starts_with("Alpha\t"))
+        .unwrap_or_else(|| panic!("missing Alpha row: {stdout}"));
+    assert!(
+        alpha_line.contains(&format!("\t{short}:{alpha}\trunning\t80x24\tattached(1)")),
+        "{alpha_line}"
+    );
+    let beta_line = lines
+        .iter()
+        .find(|line| line.starts_with("Beta Shell\t"))
+        .unwrap_or_else(|| panic!("missing Beta row: {stdout}"));
+    assert!(
+        beta_line.contains(&format!("\t{short}:{beta}\trunning\t80x24\tattached(1)")),
+        "{beta_line}"
+    );
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let listed = json["terminals"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    let alpha_json = listed
+        .iter()
+        .find(|terminal| terminal["id"] == alpha_id)
+        .expect("canonical alpha id in JSON");
+    assert_eq!(alpha_json["title"], "Alpha");
+    assert!(listed
+        .iter()
+        .any(|terminal| terminal["id"] == beta_id && terminal["title"] == "Beta Shell"));
+
+    for (selector, expected, unexpected) in [
+        ("Alpha", "ALPHA_NAME_MARKER", "BETA_NAME_MARKER"),
+        ("Beta Shell", "BETA_NAME_MARKER", "ALPHA_NAME_MARKER"),
+    ] {
+        let (code, stdout, stderr) = drive_cli(
+            &mut [(&mut ipc, &mut app)],
+            &config,
+            &["capture", selector],
+        );
+        assert_eq!(code, 0, "{selector}: {stderr}");
+        assert!(stdout.contains(expected), "{selector}: {stdout}");
+        assert!(!stdout.contains(unexpected), "{selector}: {stdout}");
+    }
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", "Alpha", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let capture: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(capture["id"], alpha_id);
+    assert_eq!(capture["instance_id"], instance_text);
+    assert_eq!(capture["terminal"]["title"], "Alpha");
+
+    for selector in [
+        format!("{short}:Alpha"),
+        format!("{instance_text}:Alpha"),
+        alpha_id.clone(),
+        format!("{short}:{alpha}"),
+    ] {
+        let (code, stdout, stderr) = drive_cli(
+            &mut [(&mut ipc, &mut app)],
+            &config,
+            &["capture", &selector],
+        );
+        assert_eq!(code, 0, "{selector}: {stderr}");
+        assert!(stdout.contains("ALPHA_NAME_MARKER"), "{selector}: {stdout}");
+        assert!(!stdout.contains("BETA_NAME_MARKER"), "{selector}: {stdout}");
+    }
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &format!("{instance_text}:Beta Shell")],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("BETA_NAME_MARKER"), "{stdout}");
+    assert!(!stdout.contains("ALPHA_NAME_MARKER"), "{stdout}");
+
+    for selector in ["No Such Terminal", &format!("{short}:Missing")] {
+        let (code, stdout, stderr) = drive_cli(
+            &mut [(&mut ipc, &mut app)],
+            &config,
+            &["capture", selector],
+        );
+        assert_eq!(code, EXIT_STALE, "{selector}: {stderr}");
+        assert!(stdout.is_empty(), "{selector}: {stdout}");
+        assert!(stderr.contains("does not exist"), "{selector}: {stderr}");
+    }
+}
+
+#[test]
+fn cli_name_capture_rejects_ambiguous_names_and_uses_instance_qualification() {
+    let (_base, root) = runtime_root("app-cli-name-ambiguous");
+    let mut app_a = App::new();
+    let pane_a = app_a.win.layout.focus();
+    let term_a = spawn_idle_terminal(&mut app_a, pane_a, 80, 24);
+    app_a
+        .ws
+        .shells
+        .get_mut(&term_a)
+        .unwrap()
+        .feed(b"AMBIGUOUS_FIRST_MARKER\r\n");
+    let mut app_b = App::new();
+    let pane_b = app_b.win.layout.focus();
+    let term_b = spawn_idle_terminal(&mut app_b, pane_b, 80, 24);
+    app_b
+        .ws
+        .shells
+        .get_mut(&term_b)
+        .unwrap()
+        .feed(b"AMBIGUOUS_SECOND_MARKER\r\n");
+    let shared_name = app_a.terminal_title(term_a).unwrap();
+    assert_eq!(app_b.terminal_title(term_b).as_deref(), Some(shared_name.as_str()));
+    let mut ipc_a = AppIpc::start_in(&root).unwrap();
+    let mut ipc_b = AppIpc::start_in(&root).unwrap();
+    let short_a = ipc_a.instance_id().as_str()[..8].to_owned();
+    let full_a = ipc_a.instance_id().to_string();
+    let full_b = ipc_b.instance_id().to_string();
+    let config = config_for(&root);
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", &shared_name],
+    );
+    assert_eq!(code, EXIT_USAGE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ambiguous"), "{stderr}");
+    assert!(stderr.contains("use <instance_prefix>:<name>"), "{stderr}");
+
+    for (selector, expected, unexpected) in [
+        (format!("{short_a}:{shared_name}"), "AMBIGUOUS_FIRST_MARKER", "AMBIGUOUS_SECOND_MARKER"),
+        (format!("{full_b}:{shared_name}"), "AMBIGUOUS_SECOND_MARKER", "AMBIGUOUS_FIRST_MARKER"),
+    ] {
+        let (code, stdout, stderr) = drive_cli(
+            &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+            &config,
+            &["capture", &selector],
+        );
+        assert_eq!(code, 0, "{selector}: {stderr}");
+        assert!(stdout.contains(expected), "{selector}: {stdout}");
+        assert!(!stdout.contains(unexpected), "{selector}: {stdout}");
+    }
+
+    // A unique name resolves without qualification.
+    app_b
+        .rename_shell(term_b, Some("Unique Second".into()))
+        .unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", "Unique Second"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("AMBIGUOUS_SECOND_MARKER"), "{stdout}");
+    assert!(!stdout.contains("AMBIGUOUS_FIRST_MARKER"), "{stdout}");
+
+    // The full canonical IDs remain valid capture selectors.
+    let full_id_a = format!("{full_a}:{term_a}");
+    let full_id_b = format!("{full_b}:{term_b}");
+    for (selector, expected) in [
+        (&full_id_a, "AMBIGUOUS_FIRST_MARKER"),
+        (&full_id_b, "AMBIGUOUS_SECOND_MARKER"),
+    ] {
+        let (code, stdout, stderr) = drive_cli(
+            &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+            &config,
+            &["capture", selector],
+        );
+        assert_eq!(code, 0, "{selector}: {stderr}");
+        assert!(stdout.contains(expected), "{selector}: {stdout}");
+    }
 }
 
 #[test]
@@ -872,14 +1159,14 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
     assert_eq!(
         parse_terminal_command(&args(&["capture", id])).unwrap(),
         TerminalCommand::Capture {
-            terminal: TerminalReference::parse(id).unwrap(),
+            terminal: TerminalSelector::parse(id).unwrap(),
             json: false
         }
     );
     assert_eq!(
         parse_terminal_command(&args(&["capture", "--json", id])).unwrap(),
         TerminalCommand::Capture {
-            terminal: TerminalReference::parse(id).unwrap(),
+            terminal: TerminalSelector::parse(id).unwrap(),
             json: true
         }
     );
@@ -887,7 +1174,22 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
     assert_eq!(
         parse_terminal_command(&args(&["capture", short])).unwrap(),
         TerminalCommand::Capture {
-            terminal: TerminalReference::parse(short).unwrap(),
+            terminal: TerminalSelector::parse(short).unwrap(),
+            json: false
+        }
+    );
+    assert_eq!(
+        parse_terminal_command(&args(&["capture", "Build shell"])).unwrap(),
+        TerminalCommand::Capture {
+            terminal: TerminalSelector::parse("Build shell").unwrap(),
+            json: false
+        }
+    );
+    let qualified_name = "01234567:bash-2";
+    assert_eq!(
+        parse_terminal_command(&args(&["capture", qualified_name])).unwrap(),
+        TerminalCommand::Capture {
+            terminal: TerminalSelector::parse(qualified_name).unwrap(),
             json: false
         }
     );
@@ -905,8 +1207,9 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         vec!["capture", "12345"],
         vec!["capture", id, "extra"],
         vec!["capture", id, "--bad"],
-        vec!["capture", "not-an-id"],
         vec!["capture", "0123456:7"],
+        vec!["capture", "0123456:bash"],
+        vec!["capture", "01234567:00"],
         vec!["capture", "0123456789ABCDEF0123456789abcdef:7"],
     ] {
         assert!(

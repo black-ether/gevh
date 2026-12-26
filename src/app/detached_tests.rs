@@ -761,8 +761,10 @@ fn shared_restored_terminals_keep_one_resource_and_placement_relationships() {
         app.insert_shared_shell(tab)
     };
     wait_quiet(&mut app, shared);
+    app.rename_shell(shared, Some("Shared Name".into())).unwrap();
     assert_eq!(shell_tabs_in(&app, a), [owned_a, shared]);
     assert_eq!(shell_tabs_in(&app, b), [owned_b, shared]);
+    assert_eq!(app.terminal_title(shared).as_deref(), Some("Shared Name"));
     app.set_kind_in(a, Kind::Shell(owned_a));
     app.set_kind_in(b, Kind::Detail);
     let saved = app.current_layout_preferences();
@@ -791,6 +793,7 @@ fn shared_restored_terminals_keep_one_resource_and_placement_relationships() {
     assert_eq!(shell_tabs_in(&app, a), [owned_a, shared]);
     assert_eq!(shell_tabs_in(&app, b), [owned_b, shared]);
     assert!(app.ws.is_shared(shared));
+    assert_eq!(app.terminal_title(shared).as_deref(), Some("Shared Name"));
     assert_eq!(app.kind_in(a), Kind::Shell(owned_a));
     assert_eq!(app.kind_in(b), Kind::Detail);
     // Two active pane placements plus the preserved placement in the

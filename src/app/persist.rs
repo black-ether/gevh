@@ -896,7 +896,7 @@ impl App {
                         Tab::new(tab_id, TabKind::Notepad)
                     }
                     TabSlot::Terminal(path) => {
-                        let config = shell_configs
+                        let mut config = shell_configs
                             .get(slot_index)
                             .and_then(Clone::clone)
                             .unwrap_or_default();
@@ -931,6 +931,10 @@ impl App {
                                 let shell = if let Some(position) = reusable {
                                     reusable_shared.remove(position)
                                 } else {
+                                    self.assign_pending_shell_name(
+                                        &mut config.options,
+                                        path.as_deref(),
+                                    );
                                     let shell = self.reserve_shell_id();
                                     self.ws.mark_shared_shell(shell);
                                     self.win
@@ -941,6 +945,10 @@ impl App {
                                 restored_groups.insert(group, shell);
                                 shell
                             } else {
+                                self.assign_pending_shell_name(
+                                    &mut config.options,
+                                    path.as_deref(),
+                                );
                                 let shell = self.reserve_shell_id();
                                 self.win
                                     .pending_shells
@@ -951,6 +959,7 @@ impl App {
                         } else {
                             // Legacy terminal slots have no group: every slot is
                             // its own independent pane-owned shell.
+                            self.assign_pending_shell_name(&mut config.options, path.as_deref());
                             let shell = self.reserve_shell_id();
                             self.win
                                 .pending_shells

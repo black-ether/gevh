@@ -278,6 +278,45 @@ fn shell_rename_preserves_shared_identity_and_ownership() {
 }
 
 #[test]
+fn conflicting_shell_rename_keeps_prompt_and_original_name() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let first = app.focused_shell_id();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let second = app.focused_shell_id();
+    app.rename_shell(first, Some("First shell".into())).unwrap();
+    app.rename_shell(second, Some("Second shell".into())).unwrap();
+    app.begin_shell_rename(second);
+    rename_prompt(&mut app, "First shell");
+    let prompt = app.shell_rename.as_ref().expect("conflict keeps prompt open");
+    assert!(
+        prompt
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("already in use")),
+        "{:?}",
+        prompt.error
+    );
+    assert_eq!(
+        app.terminal_title(second).as_deref(),
+        Some("Second shell"),
+        "rejected rename leaves the old name in place"
+    );
+    rename_prompt(&mut app, "Third shell");
+    assert!(app.shell_rename.is_none());
+    assert_eq!(
+        app.terminal_title(second).as_deref(),
+        Some("Third shell")
+    );
+    assert_eq!(
+        app.terminal_title(first).as_deref(),
+        Some("First shell")
+    );
+    assert!(app.tab_is_open(pane, pane::Kind::Shell(first)));
+}
+
+#[test]
 fn renamed_shell_appears_in_notepad_destination_selector() {
     let mut app = App::new();
     let pane = app.win.layout.focus();

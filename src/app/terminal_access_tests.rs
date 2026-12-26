@@ -263,6 +263,105 @@ fn list_and_capture_cover_resources_and_hide_pending_reservations() {
 }
 
 #[test]
+fn resource_names_are_unique_across_categories_and_conflicting_renames_fail() {
+    let mut app = App::new();
+    let first_pane = app.win.layout.focus();
+    let second_pane = app
+        .split_focused_layout(crate::bsp::Dir::Horizontal, 0.5)
+        .expect("split layout");
+
+    let first = spawn_idle_terminal(&mut app, first_pane, 80, 24);
+    let base = app.shell_default_title(first).unwrap();
+    assert_eq!(app.terminal_title(first).as_deref(), Some(base.as_str()));
+    let second = spawn_idle_terminal(&mut app, first_pane, 80, 24);
+    assert_eq!(
+        app.terminal_title(second),
+        Some(format!("{base}-2")),
+        "same shell gets the first unique suffix"
+    );
+    let third = spawn_idle_terminal(&mut app, second_pane, 80, 24);
+    assert_eq!(app.terminal_title(third), Some(format!("{base}-3")));
+    assert!(app.detach_terminal(first_pane, second));
+    assert_eq!(
+        app.terminal_title(second),
+        Some(format!("{base}-2")),
+        "detaching does not change or release the resource name"
+    );
+
+    let exited = spawn_exit_terminal(&mut app, second_pane, "NAME_EXIT_MARKER");
+    wait_for_capture(&mut app, exited, "exited name resource", |capture| {
+        capture.terminal.status == TerminalStatus::Exited
+            && capture.terminal.title == format!("{base}-4")
+    });
+    let missing_one = app.insert_missing_shell(
+        second_pane,
+        std::path::PathBuf::from("missing-name"),
+        "could not start".into(),
+    );
+    let missing_two = app.insert_missing_shell(
+        second_pane,
+        std::path::PathBuf::from("missing-name"),
+        "could not start".into(),
+    );
+    let missing_three = app.insert_missing_shell(
+        second_pane,
+        std::path::PathBuf::from("missing-name"),
+        "could not start".into(),
+    );
+    assert_eq!(app.terminal_title(missing_one).as_deref(), Some("missing-name unavailable"));
+    assert_eq!(app.terminal_title(missing_two).as_deref(), Some("missing-name-2 unavailable"));
+    assert_eq!(app.terminal_title(missing_three).as_deref(), Some("missing-name-3 unavailable"));
+
+    app.rename_shell(first, Some("Shared Name".into())).unwrap();
+    for other in [second, third, exited, missing_one] {
+        let before = app.terminal_title(other).unwrap();
+        assert!(
+            app.rename_shell(other, Some("Shared Name".into())).is_err(),
+            "conflicting rename must be rejected for {other}"
+        );
+        assert_eq!(app.terminal_title(other).unwrap(), before);
+    }
+    // Renaming a resource to its own current name is not a conflict.
+    app.rename_shell(first, Some("Shared Name".into())).unwrap();
+
+    // Shared placements reference one resource and therefore retain one name.
+    let shared = {
+        let tab = app.spawn_shell(&crate::shell::executable()).unwrap();
+        app.insert_shared_shell(tab)
+    };
+    app.rename_shell(shared, Some("Shared Resource".into())).unwrap();
+    assert_eq!(
+        app.win
+            .tabs
+            .values()
+            .flat_map(|strip| strip.tabs().iter())
+            .filter(|tab| tab.kind() == TabKind::Shell(shared))
+            .count(),
+        2
+    );
+    assert_eq!(app.terminal_title(shared).as_deref(), Some("Shared Resource"));
+    assert!(app
+        .rename_shell(third, Some("Shared Resource".into()))
+        .is_err());
+
+    // Clearing a name assigns a unique default without colliding.
+    app.rename_shell(second, None).unwrap();
+    assert_eq!(app.terminal_title(second).as_deref(), Some(base.as_str()));
+    let listed = app.list_terminals();
+    let names: std::collections::HashSet<_> = listed
+        .iter()
+        .map(|terminal| terminal.title.clone())
+        .collect();
+    assert_eq!(names.len(), listed.len(), "all resource names unique: {listed:?}");
+    let active: std::collections::HashSet<_> = listed
+        .iter()
+        .filter(|terminal| terminal.status != TerminalStatus::Unavailable)
+        .map(|terminal| terminal.id)
+        .collect();
+    assert_eq!(active.len(), 5);
+}
+
+#[test]
 fn capture_preserves_live_screen_independent_of_scrollback_selection_dimensions_and_placement() {
     let mut app = App::new();
     let pane = app.win.layout.focus();

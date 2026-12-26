@@ -35,7 +35,7 @@ pub use discovery::{
 };
 pub use identity::{
     InstanceId, QualifiedIdError, QualifiedTerminalId, TerminalReference, TerminalReferenceError,
-    MIN_INSTANCE_PREFIX_LEN,
+    TerminalSelector, TerminalSelectorError, MIN_INSTANCE_PREFIX_LEN,
 };
 pub use protocol::{
     Operation, OperationResult, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalList,

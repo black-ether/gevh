@@ -717,6 +717,141 @@ fn presets_carry_their_panels_tabs() {
 }
 
 #[test]
+fn terminal_names_stay_unique_and_preserved_across_layout_switches() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let first = app.focused_shell_id();
+    let base = app.terminal_title(first).unwrap();
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let second = app.focused_shell_id();
+    assert_eq!(app.terminal_title(second), Some(format!("{base}-2")));
+    let alpha = app.current_layout_preferences();
+    app.layout_presets
+        .push(("Alpha names".to_owned(), alpha.clone()));
+
+    app.choose_layout(0);
+    app.try_open_shell(&crate::shell::executable()).unwrap();
+    let third = app.focused_shell_id();
+    assert_eq!(
+        app.terminal_title(third),
+        Some(format!("{base}-3")),
+        "names hidden in another layout continue to reserve uniqueness"
+    );
+    assert!(app.rename_shell(third, Some(base.clone())).is_err());
+    assert!(app
+        .rename_shell(third, Some(format!("{base}-2")))
+        .is_err());
+    app.rename_shell(third, Some("Visible Only".into())).unwrap();
+
+    app.choose_layout(4);
+    assert_eq!(app.terminal_title(first).as_deref(), Some(base.as_str()));
+    assert_eq!(
+        app.terminal_title(second),
+        Some(format!("{base}-2"))
+    );
+    assert_eq!(app.ws.shells.keys().copied().collect::<Vec<_>>(), [first, second, third]);
+
+    app.choose_layout(0);
+    assert_eq!(
+        app.terminal_title(third).as_deref(),
+        Some("Visible Only")
+    );
+    assert!(app.rename_shell(third, Some(base.clone())).is_err());
+    assert!(app
+        .rename_shell(third, Some(format!("{base}-2")))
+        .is_err());
+
+    let saved = app.layout_preferences();
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    reopened.open_restored_terminals();
+    let restored = reopened.pane_terminals(pane);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        reopened.terminal_title(restored[0]).as_deref(),
+        Some("Visible Only")
+    );
+    reopened.choose_layout(4);
+    assert_eq!(reopened.pane_terminals(pane).len(), 2);
+    let names: Vec<_> = reopened
+        .pane_terminals(pane)
+        .into_iter()
+        .map(|shell| reopened.terminal_title(shell).unwrap())
+        .collect();
+    assert_eq!(names, [base.clone(), format!("{base}-2")]);
+}
+
+#[test]
+fn duplicate_names_in_persisted_layouts_restore_deterministically() {
+    let first = crate::shell::executable();
+    let second = other_shell();
+    let line = format!(
+        "0|terminal||session,answer,system|detail,{},{}|2|1:g=1&s=0&t=Duplicate;2:g=2&s=0&t=Duplicate",
+        shell_token(&first),
+        shell_token(&second)
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line))
+        .expect("duplicate persisted names still load deterministically");
+    let pending = pane_pending_shells(&app, 0);
+    assert_eq!(pending.len(), 2);
+    assert_eq!(app.terminal_title(pending[0]).as_deref(), Some("Duplicate"));
+    assert_eq!(app.terminal_title(pending[1]).as_deref(), Some("Duplicate-2"));
+    app.open_restored_terminals();
+    let restored = app.pane_terminals(0);
+    assert_eq!(app.terminal_title(restored[0]).as_deref(), Some("Duplicate"));
+    assert_eq!(app.terminal_title(restored[1]).as_deref(), Some("Duplicate-2"));
+    let saved = app.layout_preferences();
+    assert!(saved.contains("t=Duplicate"), "{saved}");
+    assert!(saved.contains("t=Duplicate-2"), "{saved}");
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    reopened.open_restored_terminals();
+    let restored_again = reopened.pane_terminals(0);
+    assert_eq!(reopened.terminal_title(restored_again[0]).as_deref(), Some("Duplicate"));
+    assert_eq!(reopened.terminal_title(restored_again[1]).as_deref(), Some("Duplicate-2"));
+    assert_eq!(reopened.layout_preferences(), saved);
+    assert_eq!(
+        reopened.layout_preferences(),
+        saved,
+        "duplicate resolution is deterministic across saved reloads"
+    );
+
+    // A name already used by a detached resource forces the restored slot to
+    // take the next unique suffix instead of aliasing it.
+    let mut occupied = App::new();
+    let pane = occupied.win.layout.focus();
+    occupied.try_open_shell(&first).unwrap();
+    let old = occupied.focused_shell_id();
+    occupied.rename_shell(old, Some("Duplicate".into())).unwrap();
+    let single = format!(
+        "0|terminal||session,answer,system|detail,{}|1|1:g=1&s=0&t=Duplicate",
+        shell_token(&second)
+    );
+    occupied.restore_layout(&hand_written(&single)).unwrap();
+    let pending = pane_pending_shells(&occupied, pane);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        occupied.terminal_title(pending[0]).as_deref(),
+        Some("Duplicate-2")
+    );
+    assert_eq!(
+        occupied.terminal_title(old).as_deref(),
+        Some("Duplicate")
+    );
+    occupied.open_restored_terminals();
+    assert_eq!(occupied.detached_terminals(), [old]);
+    let names: std::collections::HashSet<_> = occupied
+        .list_terminals()
+        .into_iter()
+        .map(|terminal| terminal.title)
+        .collect();
+    assert_eq!(names.len(), 2, "detached and restored resources stay unique");
+}
+
+#[test]
 fn legacy_four_field_layouts_still_load() {
     let mut app = App::new();
     let legacy =
