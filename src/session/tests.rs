@@ -184,6 +184,9 @@ fn byte_replay_matches_offline() {
     for (adapter, file) in [
         ("gev", "gev/direct/events.jsonl"),
         ("gev", "gev/need/events.jsonl"),
+        ("gev", "gev/native/basic/events.jsonl"),
+        ("gev", "gev/native/parallel/events.jsonl"),
+        ("gev", "gev/native/files/events.jsonl"),
         ("gev", "broken.jsonl"),
         ("codex", "codex.jsonl"),
         ("codex", "window.jsonl"),

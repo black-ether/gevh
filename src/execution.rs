@@ -68,10 +68,13 @@ fn message_brick(role: Role) -> (Brick, Tone) {
 
 pub(crate) fn input_brick(item: &Occurrence) -> (Brick, Tone) {
     match item.role.as_str() {
-        "function_call" | "custom_tool_call" => (Brick::Exec, Tone::Medium),
-        "custom_tool_call_output" | "function_call_output" | "tool" | "result" | "retrieval" => {
-            (Brick::ReadFile, Tone::Medium)
-        }
+        "function_call" | "custom_tool_call" | "tool_call" => (Brick::Exec, Tone::Medium),
+        "custom_tool_call_output"
+        | "function_call_output"
+        | "tool_output"
+        | "tool"
+        | "result"
+        | "retrieval" => (Brick::ReadFile, Tone::Medium),
         "reasoning" => (Brick::Think, Tone::Output),
         _ => message_brick(Session::role(item)),
     }

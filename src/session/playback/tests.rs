@@ -188,6 +188,9 @@ fn fixtures_match_prefixes_and_normal_import() {
         "broken.jsonl",
         "gev/direct/events.jsonl",
         "gev/need/events.jsonl",
+        "gev/native/basic/events.jsonl",
+        "gev/native/parallel/events.jsonl",
+        "gev/native/files/events.jsonl",
     ] {
         let adapter = if file.starts_with("gev") || file == "broken.jsonl" {
             "gev"

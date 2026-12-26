@@ -3483,6 +3483,21 @@ fn direct_pending<'a>(call: &'a Value) -> Vec<PendingOp<'a>> {
                 arguments,
             }]
         }
+        "shell" if arguments.contains("command") => {
+            let Some(Value::String(script)) = arguments.field("command").cloned() else {
+                return vec![PendingOp::Unsupported {
+                    raw: call_raw(call),
+                    reason: "shell command is not a literal",
+                }];
+            };
+            let cwd = arguments.string("cwd").map(str::to_owned);
+            vec![PendingOp::Command {
+                parsed_script: script,
+                cwd,
+                arguments,
+                approval: None,
+            }]
+        }
         "exec_command" => {
             let Some(Value::String(script)) = arguments.field("cmd").cloned() else {
                 return vec![PendingOp::Unsupported {

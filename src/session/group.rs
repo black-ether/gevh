@@ -912,6 +912,9 @@ mod tests {
             ("codex", "context-window.jsonl"),
             ("gev", "gev/direct/events.jsonl"),
             ("gev", "gev/need/events.jsonl"),
+            ("gev", "gev/native/basic/events.jsonl"),
+            ("gev", "gev/native/parallel/events.jsonl"),
+            ("gev", "gev/native/files/events.jsonl"),
         ] {
             let session = load(adapter, file);
             let actual = wall_projection(&session);
@@ -3015,6 +3018,9 @@ mod tests {
             ("codex", "context-window.jsonl"),
             ("gev", "gev/direct/events.jsonl"),
             ("gev", "gev/need/events.jsonl"),
+            ("gev", "gev/native/basic/events.jsonl"),
+            ("gev", "gev/native/parallel/events.jsonl"),
+            ("gev", "gev/native/files/events.jsonl"),
             ("gev", "broken.jsonl"),
         ] {
             let path = Path::new("tests/fixtures").join(file);
@@ -3651,6 +3657,9 @@ mod tests {
             ("codex", "context-window.jsonl"),
             ("gev", "gev/direct/events.jsonl"),
             ("gev", "gev/need/events.jsonl"),
+            ("gev", "gev/native/basic/events.jsonl"),
+            ("gev", "gev/native/parallel/events.jsonl"),
+            ("gev", "gev/native/files/events.jsonl"),
         ] {
             let path = Path::new("tests/fixtures").join(file);
             let bytes = std::fs::read(&path).unwrap();

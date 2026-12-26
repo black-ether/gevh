@@ -812,3 +812,29 @@ fn search_measure_external_recording() {
         samples[samples.len() - 1].as_micros(),
     );
 }
+
+#[test]
+fn search_finds_native_gev_reasoning_commands_results_and_file_changes() {
+    for (fixture, query) in [
+        ("basic/events.jsonl", "simple command"),
+        ("basic/events.jsonl", "printf 'alpha"),
+        ("basic/events.jsonl", "alpha\nbeta"),
+        ("parallel/events.jsonl", "echo three"),
+        ("parallel/events.jsonl", "Parallel batch finished"),
+        ("files/events.jsonl", "notes/new.txt"),
+        ("files/events.jsonl", "Lines · +1 -2"),
+    ] {
+        let session =
+            crate::session::import("gev", &Path::new("tests/fixtures/gev/native").join(fixture))
+                .unwrap();
+        let app = App::from_session(session);
+        let id = app.current_session_id();
+        let revision = app.ws.get(id).unwrap().snapshot_revision();
+        let snapshot = app.snapshot().unwrap();
+        let found = super::search::search_session(id, revision, snapshot, query, None);
+        assert!(
+            !found.is_empty(),
+            "native {fixture} search {query:?} returned no results"
+        );
+    }
+}

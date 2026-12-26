@@ -393,7 +393,9 @@ impl Session {
             "function_call"
             | "custom_tool_call"
             | "function_call_output"
-            | "custom_tool_call_output" => {
+            | "custom_tool_call_output"
+            | "tool_call"
+            | "tool_output" => {
                 let tool = self.input_tool(item);
                 let label = if tool.results.is_empty() {
                     tool.name.unwrap_or("Tool call")
@@ -567,9 +569,9 @@ fn outcome(v: &Value) -> Option<Status> {
     use Status::*;
     match v.as_str() {
         Some("cancelled" | "canceled" | "aborted" | "interrupted") => Some(Cancelled),
-        Some("failed" | "error" | "timeout" | "timed_out") => Some(Failed),
+        Some("failed" | "error" | "timeout" | "timed_out" | "spawn_failed") => Some(Failed),
         Some("running" | "in_progress") => Some(Running),
-        Some("partial" | "incomplete") => Some(Incomplete),
+        Some("partial" | "incomplete" | "uncertain") => Some(Incomplete),
         Some("completed" | "success" | "succeeded") => Some(Completed),
         _ => match v.as_u64()? {
             200..=299 => Some(Completed),
@@ -581,23 +583,26 @@ fn outcome(v: &Value) -> Option<Status> {
 
 pub(crate) fn status(a: &Activity) -> Status {
     use Status::*;
-    let missing = a
-        .gaps
-        .iter()
-        .any(|g| matches!(g.as_str(), "missing result" | "missing call"))
-        || a.round.as_ref().is_some_and(|r| {
-            r.gaps.iter().any(|g| {
-                matches!(
-                    g.as_str(),
-                    "missing request_end" | "unconfirmed response boundary"
-                )
-            })
-        });
+    let missing = a.gaps.iter().any(|g| {
+        matches!(
+            g.as_str(),
+            "missing result" | "missing call" | "missing execution_end"
+        )
+    }) || a.round.as_ref().is_some_and(|r| {
+        r.gaps.iter().any(|g| {
+            matches!(
+                g.as_str(),
+                "missing request_end" | "unconfirmed response boundary"
+            )
+        })
+    });
     // A call item's completion does not establish a tool result outcome.
-    for r in own(a)
-        .rev()
-        .filter(|r| a.kind != Kind::Tool || r.event.ends_with("_output"))
-    {
+    for r in own(a).rev().filter(|r| {
+        a.kind != Kind::Tool || r.event.ends_with("_output") || r.event == "native_result"
+    }) {
+        if a.kind == Kind::Command && r.event == "execution_attempt" {
+            return Failed;
+        }
         let get = |k: &str| r.native.get(k).and_then(outcome);
         let states = [get("outcome"), get("status")];
         if let Some(failure) = states
@@ -623,6 +628,16 @@ pub(crate) fn status(a: &Activity) -> Status {
     }
     if missing {
         Incomplete
+    } else if a.kind == Kind::Command
+        && a.records.iter().any(|r| r.event == "execution_start")
+        && !a
+            .records
+            .iter()
+            .any(|r| matches!(r.event.as_str(), "execution_end" | "execution_attempt"))
+    {
+        Running
+    } else if a.kind == Kind::FileChange && a.records.iter().any(|r| r.event == "file_changes") {
+        Completed
     } else {
         Unknown
     }

@@ -796,6 +796,9 @@ fn exhaustive_reference_matches_available_fixtures() {
         ("codex", "tests/fixtures/greeting-codex.jsonl"),
         ("gev", "tests/fixtures/gev/direct/events.jsonl"),
         ("gev", "tests/fixtures/gev/need/events.jsonl"),
+        ("gev", "tests/fixtures/gev/native/basic/events.jsonl"),
+        ("gev", "tests/fixtures/gev/native/parallel/events.jsonl"),
+        ("gev", "tests/fixtures/gev/native/files/events.jsonl"),
         ("codex", "tests/fixtures/context-window.jsonl"),
         ("codex", "tests/fixtures/window.jsonl"),
     ] {

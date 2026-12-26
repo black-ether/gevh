@@ -1,0 +1,1 @@
+{"content":"The fixture printed alpha and beta.","native":{"finish_reason":"stop","protocol":"openai_chat_completions_shell","tool_calls":[]},"partial":false,"reasoning":"The command printed alpha and beta; summarize it."}
