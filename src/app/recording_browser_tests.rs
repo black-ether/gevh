@@ -376,10 +376,16 @@ fn catalogs_load_lazily_cache_and_refresh_explicitly() {
     assert_eq!(catalog::catalog_loads(), loads);
 
     key(&mut app, KeyCode::Char('h'));
-    assert_eq!(catalog::catalog_loads(), loads + 1, "Codex loads on open");
+    assert_eq!(catalog::catalog_loads(), loads + 1, "gev loads on open");
     let menu = app.discover_menu.as_ref().unwrap();
-    assert_eq!(menu.harness, Harness::Codex);
-    assert_eq!(menu.entries().len(), 2);
+    assert_eq!(menu.harness, Harness::Gev);
+    assert_eq!(menu.entries().len(), 1);
+
+    // Selecting Codex loads only that harness once, then stays cached.
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
+    assert_eq!(catalog::catalog_loads(), loads + 2);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 2);
 
     // Filtering and navigation operate on the cached entries.
     for c in "2222".chars() {
@@ -390,24 +396,21 @@ fn catalogs_load_lazily_cache_and_refresh_explicitly() {
         let _ = frame_text(&mut app, 120);
         app.tick();
     }
-    assert_eq!(catalog::catalog_loads(), loads + 1);
+    assert_eq!(catalog::catalog_loads(), loads + 2);
     ctrl_key(&mut app, KeyCode::Char('u'));
 
-    // Selecting a harness loads only that harness once, then stays cached.
-    key(&mut app, KeyCode::Tab);
-    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
-    assert_eq!(catalog::catalog_loads(), loads + 2);
-    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
     key(&mut app, KeyCode::BackTab);
-    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
     assert_eq!(catalog::catalog_loads(), loads + 2, "cached harness");
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
     key(&mut app, KeyCode::Tab);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
     assert_eq!(catalog::catalog_loads(), loads + 2, "cached harness");
 
     // Explicit refresh reloads the selected harness.
     key(&mut app, KeyCode::F(5));
     assert_eq!(catalog::catalog_loads(), loads + 3);
-    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 2);
 }
 
 #[test]
@@ -445,7 +448,7 @@ fn harness_tabs_are_keyboard_and_mouse_accessible() {
     app.configure_gev_recordings(vec![gev_root]);
     open_discover(&mut app);
     let frame = frame_text(&mut app, 110);
-    assert!(frame.contains("Codex thread"), "{frame}");
+    assert!(frame.contains("Gev thread"), "{frame}");
     assert!(frame.contains("Discover"), "{frame}");
     assert!(frame.contains("Inspect"), "{frame}");
     assert!(frame.contains("Follow"), "{frame}");
@@ -464,18 +467,18 @@ fn harness_tabs_are_keyboard_and_mouse_accessible() {
         .find(|(harness, _)| *harness == Harness::Gev)
         .unwrap()
         .1;
-    mouse_click(&mut app, gev_tab.x + 1, gev_tab.y);
-    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
-    let frame = frame_text(&mut app, 110);
-    assert!(frame.contains("Gev thread"), "{frame}");
-    assert!(!frame.contains("Codex thread"), "{frame}");
-
     mouse_click(&mut app, codex_tab.x + 1, codex_tab.y);
     assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
-    key(&mut app, KeyCode::Right);
+    let frame = frame_text(&mut app, 110);
+    assert!(frame.contains("Codex thread"), "{frame}");
+    assert!(!frame.contains("Gev thread"), "{frame}");
+
+    mouse_click(&mut app, gev_tab.x + 1, gev_tab.y);
     assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
-    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Right);
     assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Codex);
+    key(&mut app, KeyCode::Left);
+    assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
 }
 
 #[test]
@@ -515,6 +518,7 @@ fn codex_index_titles_correlate_by_thread_id_and_stay_distinct_from_recording_me
     let mut app = App::new();
     app.configure_codex_recordings(sessions.clone());
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     let entries = app.discover_menu.as_ref().unwrap().entries();
     assert_eq!(entries.len(), 3);
 
@@ -572,6 +576,7 @@ fn codex_index_titles_correlate_by_thread_id_and_stay_distinct_from_recording_me
             snapshot,
         }));
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     let entries = app.discover_menu.as_ref().unwrap().entries();
     let matching: Vec<_> = entries
         .iter()
@@ -651,7 +656,6 @@ fn gev_titles_resolve_latest_metadata_fallback_and_untitled() {
     let mut app = App::new();
     app.configure_gev_recordings(vec![root]);
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
     assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
     let entries = app.discover_menu.as_ref().unwrap().entries();
     assert_eq!(entries.len(), 4);
@@ -908,7 +912,6 @@ fn gev_discovery_title_priority_parity_filtering_refresh_and_restart() {
         let mut app = App::new();
         app.configure_gev_recordings(vec![root.clone()]);
         open_discover(&mut app);
-        key(&mut app, KeyCode::Right);
         let entries = app.discover_menu.as_ref().unwrap().entries();
         assert_eq!(entries.len(), 5);
         assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
@@ -1030,7 +1033,6 @@ fn retained_and_disk_entries_deduplicate_and_removal_is_preserved() {
     let mut app = App::new();
     app.configure_gev_recordings(vec![root_a.clone(), root_b.clone()]);
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
     let menu = app.discover_menu.as_ref().unwrap();
     assert_eq!(menu.entries().len(), 1, "identity deduplication");
     assert_eq!(menu.selected_entry().unwrap().native_id, "18f087dc052a4ffc");
@@ -1052,7 +1054,6 @@ fn retained_and_disk_entries_deduplicate_and_removal_is_preserved() {
     // Reopening deduplicates the retained record against both disk entries by
     // canonical path and identity.
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
     let menu = app.discover_menu.as_ref().unwrap();
     assert_eq!(menu.entries().len(), 1);
     assert_eq!(menu.selected_entry().unwrap().session, Some(id));
@@ -1068,12 +1069,10 @@ fn removal_from_discover_removes_retained_record_and_suppresses_recording() {
     let mut app = App::new();
     app.configure_gev_recordings(vec![root]);
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Enter);
     let id = recording_id(&app, &path).unwrap();
 
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
     let menu = app.discover_menu.as_ref().unwrap();
     assert_eq!(menu.selected_entry().unwrap().session, Some(id));
     key(&mut app, KeyCode::Char('x'));
@@ -1084,7 +1083,6 @@ fn removal_from_discover_removes_retained_record_and_suppresses_recording() {
     key(&mut app, KeyCode::Esc);
     assert!(app.discover_menu.is_none());
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
     assert_eq!(
         app.discover_menu.as_ref().unwrap().entries().len(),
         0,
@@ -1116,6 +1114,7 @@ fn desktop_actions_inspect_and_follow_work_from_mouse_buttons() {
     let mut app = App::new();
     app.configure_codex_recordings(sessions);
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     assert_eq!(app.ws.live_reader_count(), 0);
     assert_eq!(app.ws.session_entries().len(), 1, "nothing imported");
 
@@ -1134,6 +1133,7 @@ fn desktop_actions_inspect_and_follow_work_from_mouse_buttons() {
     // Reopen, render and click the visible Follow button; the snapshot is
     // upgraded in place and tracks subsequent growth.
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     let _ = frame_text(&mut app, 120);
     let follow = app.hits.discover.as_ref().unwrap().follow.unwrap();
     mouse_click(&mut app, follow.x + 1, follow.y);
@@ -1196,6 +1196,7 @@ fn retained_history_keeps_inspection_and_following_access() {
     let mut app = App::new();
     app.configure_codex_recordings(sessions);
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     key(&mut app, KeyCode::Enter);
     let id = recording_id(&app, &path).unwrap();
     wait_loaded(&mut app, id);
@@ -1205,6 +1206,7 @@ fn retained_history_keeps_inspection_and_following_access() {
     // recording removed from disk; it can be inspected again.
     std::fs::remove_file(&path).unwrap();
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     let menu = app.discover_menu.as_ref().unwrap();
     assert_eq!(menu.entries().len(), 1);
     assert_eq!(menu.selected_entry().unwrap().session, Some(id));
@@ -1220,6 +1222,7 @@ fn retained_history_keeps_inspection_and_following_access() {
     assert_eq!(app.ws.session_entries().len(), 1, "reuses retained record");
 
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     ctrl_key(&mut app, KeyCode::Char('f'));
     // The missing recording file surfaces an error and keeps the retained
     // record intact.
@@ -1316,6 +1319,7 @@ fn narrow_widths_keep_essential_controls_and_clicks_inside_popup() {
     let mut app = App::new();
     app.configure_codex_recordings(sessions);
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     let frame = frame_text(&mut app, 40);
     assert!(frame.contains("Discover"), "{frame}");
     assert!(frame.contains("Codex"), "{frame}");
@@ -1358,6 +1362,7 @@ fn large_catalog_stays_bounded_and_interactive() {
     let loads = catalog::catalog_loads();
     let started = Instant::now();
     key(&mut app, KeyCode::Char('h'));
+    key(&mut app, KeyCode::Tab);
     let opened = started.elapsed();
     assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), total);
     eprintln!("large catalog: entries={total} open={opened:?}");
@@ -1365,7 +1370,7 @@ fn large_catalog_stays_bounded_and_interactive() {
         opened < Duration::from_secs(5),
         "catalog scan made the app unresponsive: {opened:?}"
     );
-    assert_eq!(catalog::catalog_loads(), loads + 1);
+    assert_eq!(catalog::catalog_loads(), loads + 2);
     assert_eq!(app.ws.live_reader_count(), 0);
     assert_eq!(app.ws.session_entries().len(), 1);
 
@@ -1383,7 +1388,7 @@ fn large_catalog_stays_bounded_and_interactive() {
         "large catalog interaction was unresponsive: {interactive:?}"
     );
     assert_eq!(app.discover_menu.as_ref().unwrap().selected, 50);
-    assert_eq!(catalog::catalog_loads(), loads + 1, "cached interaction");
+    assert_eq!(catalog::catalog_loads(), loads + 2, "cached interaction");
 
     // A new file on disk is not rescanned by interaction or ticks; explicit
     // refresh picks it up.
@@ -1392,9 +1397,9 @@ fn large_catalog_stays_bounded_and_interactive() {
     app.tick();
     let _ = frame_text(&mut app, 140);
     assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), total);
-    assert_eq!(catalog::catalog_loads(), loads + 1);
-    key(&mut app, KeyCode::F(5));
     assert_eq!(catalog::catalog_loads(), loads + 2);
+    key(&mut app, KeyCode::F(5));
+    assert_eq!(catalog::catalog_loads(), loads + 3);
     assert_eq!(
         app.discover_menu.as_ref().unwrap().entries().len(),
         total + 1
@@ -1425,6 +1430,7 @@ fn reopening_discover_refreshes_new_recordings_and_updated_index_titles() {
     let mut app = App::new();
     app.configure_codex_recordings(sessions.clone());
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     let loads = catalog::catalog_loads();
     let entries = app.discover_menu.as_ref().unwrap().entries();
     assert_eq!(entries.len(), 1);
@@ -1467,7 +1473,8 @@ fn reopening_discover_refreshes_new_recordings_and_updated_index_titles() {
 
     // Reopening loads a fresh selected-harness catalog.
     open_discover(&mut app);
-    assert_eq!(catalog::catalog_loads(), loads + 1);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(catalog::catalog_loads(), loads + 2);
     let entries = app.discover_menu.as_ref().unwrap().entries();
     assert_eq!(entries.len(), 2, "new recording becomes visible");
     let old = entries.iter().find(|e| e.native_id == uuid_one).unwrap();
@@ -1501,8 +1508,7 @@ fn discover_popup_cache_lifetime_refreshes_gev_recordings_only_on_reopen() {
     let mut app = App::new();
     app.configure_gev_recordings(vec![root.clone()]);
     open_discover(&mut app);
-    // The default Codex tab has no configured root; visiting gev loads it on demand.
-    key(&mut app, KeyCode::Right);
+    // The default gev tab loads on open.
     let loads = catalog::catalog_loads();
     assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
     assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
@@ -1557,8 +1563,7 @@ fn discover_popup_cache_lifetime_refreshes_gev_recordings_only_on_reopen() {
     );
 
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
-    assert_eq!(catalog::catalog_loads(), loads + 2);
+    assert_eq!(catalog::catalog_loads(), loads + 1);
     let entries = app.discover_menu.as_ref().unwrap().entries();
     assert_eq!(entries.len(), 3, "reopened catalog sees new recordings");
     assert!(entries.iter().any(|e| e.native_id == "bbbb111122223333"));
@@ -1601,6 +1606,7 @@ fn manual_following_remains_available_while_automatic_monitoring_is_disabled() {
     assert!(!app.gev_monitoring_enabled());
 
     open_discover(&mut app);
+    key(&mut app, KeyCode::Tab);
     assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 1);
     ctrl_key(&mut app, KeyCode::Char('f'));
     let codex_id = recording_id(&app, &codex_path).expect("Codex recording followed");
@@ -1615,12 +1621,142 @@ fn manual_following_remains_available_while_automatic_monitoring_is_disabled() {
         .is_some());
 
     open_discover(&mut app);
-    key(&mut app, KeyCode::Right);
     assert_eq!(app.discover_menu.as_ref().unwrap().harness, Harness::Gev);
     ctrl_key(&mut app, KeyCode::Char('f'));
     let gev_id = recording_id(&app, &gev_path).expect("gev recording followed");
     assert!(app.ws.get(gev_id).unwrap().live().is_some());
     assert!(app.ws.get(gev_id).unwrap().live().unwrap().reader.is_some());
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn discover_popup_is_standalone_gev_first_and_shows_total_rounds() {
+    let base = temp_root("popup-rounds");
+    let root = base.join("root");
+    copy_dir(Path::new("tests/fixtures/gev/need"), &root.join("need"));
+    let path = root.join("need").join("events.jsonl");
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root]);
+    open_discover(&mut app);
+    assert!(app.tab_menu.is_none(), "Discover is a standalone popup");
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.harness, Harness::Gev);
+    assert_eq!(menu.entries().len(), 1);
+    assert_eq!(menu.entries()[0].rounds, 2);
+    let frame = frame_text(&mut app, 120);
+    assert!(frame.contains("2 rounds"), "{frame}");
+    let hits = app.hits.discover.clone().expect("discover hit rects");
+    assert_eq!(hits.harness_tabs[0].0, Harness::Gev);
+    assert_eq!(hits.harness_tabs[1].0, Harness::Codex);
+    assert!(hits.harness_tabs[0].1.x < hits.harness_tabs[1].1.x);
+    assert_eq!(hits.popup.x, (120 - hits.popup.width) / 2);
+
+    // Inspecting retains the same round total when reopened.
+    key(&mut app, KeyCode::Enter);
+    let id = recording_id(&app, &path).expect("inspected session registered");
+    wait_loaded(&mut app, id);
+    open_discover(&mut app);
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries().len(), 1);
+    assert_eq!(menu.entries()[0].session, Some(id));
+    assert_eq!(menu.entries()[0].rounds, 2);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.discover_menu.is_none() && app.tab_menu.is_none());
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn discover_row_delete_button_removes_session_data_for_each_harness() {
+    let base = temp_root("row-delete");
+    let gev_root = base.join("gev");
+    let gev_path = gev_fixture_recording(&gev_root, "one");
+    let sessions = base.join("sessions");
+    let codex_path = rollout_path(
+        &sessions,
+        "2026",
+        "12",
+        "17",
+        "rollout-2026-12-17T00-00-00-eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee.jsonl",
+    );
+    std::fs::write(
+        &codex_path,
+        recording("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", None),
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.configure_codex_recordings(sessions);
+    app.configure_gev_recordings(vec![gev_root]);
+    open_discover(&mut app);
+    let _ = frame_text(&mut app, 120);
+    let delete = app.hits.discover.as_ref().unwrap().delete_buttons[0].1;
+    mouse_click(&mut app, delete.x, delete.y);
+    assert!(app.discover_menu.is_some());
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 0);
+    assert!(!gev_path.exists(), "gev session data removed");
+    assert!(!gev_path.parent().unwrap().exists());
+
+    key(&mut app, KeyCode::Tab);
+    let _ = frame_text(&mut app, 120);
+    let delete = app.hits.discover.as_ref().unwrap().delete_buttons[0].1;
+    mouse_click(&mut app, delete.x, delete.y);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 0);
+    assert!(!codex_path.exists(), "Codex recording data removed");
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn discover_shift_arrows_select_multiple_and_delete_key_removes_them() {
+    let base = temp_root("multi-delete");
+    let root = base.join("root");
+    let dirs = [
+        ("one-aaaa111122223333", "aaaa111122223333", "2026-12-15"),
+        ("two-bbbb111122223333", "bbbb111122223333", "2026-12-14"),
+        ("three-cccc111122223333", "cccc111122223333", "2026-12-13"),
+    ];
+    let paths: Vec<_> = dirs
+        .iter()
+        .map(|(dir, sid, date)| {
+            gev_recording(
+                &root,
+                dir,
+                &[gev_start(sid, Some(sid), &format!("{date}T00:00:00.000Z"))],
+            )
+        })
+        .collect();
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root]);
+    open_discover(&mut app);
+    assert_eq!(app.discover_menu.as_ref().unwrap().entries().len(), 3);
+    let shift = |app: &mut App, code: KeyCode| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT), 24);
+    };
+    shift(&mut app, KeyCode::Down);
+    shift(&mut app, KeyCode::Down);
+    {
+        let menu = app.discover_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, 2);
+        assert_eq!(
+            menu.marked.iter().copied().collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+    shift(&mut app, KeyCode::Up);
+    {
+        let menu = app.discover_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, 1);
+        assert_eq!(menu.marked.iter().copied().collect::<Vec<_>>(), vec![0, 1]);
+    }
+    key(&mut app, KeyCode::Delete);
+    assert!(app.discover_menu.is_some());
+    let menu = app.discover_menu.as_ref().unwrap();
+    assert_eq!(menu.entries().len(), 1);
+    assert_eq!(menu.entries()[0].native_id, "cccc111122223333");
+    assert!(!paths[0].parent().unwrap().exists());
+    assert!(!paths[1].parent().unwrap().exists());
+    assert!(paths[2].exists());
     drop(app);
     cleanup(&base);
 }

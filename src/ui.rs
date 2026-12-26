@@ -356,128 +356,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     }
                 }
             }
-            if let Some(menu) = &app.discover_menu {
-                let discover_width = area.width.saturating_sub(2).clamp(10, 78);
-                let row_capacity = usize::from(area.height.saturating_sub(6)).max(1);
-                let selected = menu.selected.min(menu.matches.len().saturating_sub(1));
-                let first = (selected + 1).saturating_sub(row_capacity);
-                let visible = menu.matches.len().saturating_sub(first).min(row_capacity);
-                let entry_rows = if menu.matches.is_empty() { 1 } else { visible };
-                let height = (entry_rows + 5).min(usize::from(area.height)).max(1) as u16;
-                let x = if popup.right() + discover_width <= area.right() {
-                    popup.right()
-                } else {
-                    area.right().saturating_sub(discover_width)
-                }
-                .max(area.x);
-                let discover_popup = Rect::new(
-                    x,
-                    (y + row_count as u16 + 2).min(area.bottom().saturating_sub(height)),
-                    discover_width,
-                    height,
-                );
-                let text_width = usize::from(discover_width.saturating_sub(3));
-                // Harness tabs: clickable and keyboard-switchable (Tab/Left/Right).
-                let mut tabs_line = vec![Span::raw(" ")];
-                let mut harness_tabs = Vec::new();
-                let mut tab_x = discover_popup.x + 1;
-                for harness in Harness::ALL {
-                    let label = format!(" {} ", harness.label());
-                    let width = label.chars().count() as u16;
-                    let style = if menu.harness == harness {
-                        Style::new().fg(palette.background).bg(palette.accent)
-                    } else {
-                        Style::new().fg(palette.muted)
-                    };
-                    tabs_line.push(Span::styled(label, style));
-                    tabs_line.push(Span::raw(" "));
-                    harness_tabs.push((harness, Rect::new(tab_x, discover_popup.y + 1, width, 1)));
-                    tab_x += width + 1;
-                }
-                let error = menu.error();
-                let mut filter_text = format!(" Filter: {}", menu.filter);
-                if let Some(error) = error {
-                    filter_text.push_str(&format!(" · {error}"));
-                }
-                let filter_line = Line::from(trunc(&filter_text, text_width))
-                    .style(Style::new().fg(palette.muted));
-                let rows_y = discover_popup.y + 3;
-                let entries = menu.entries();
-                let mut rows = vec![Line::from(tabs_line), filter_line];
-                if menu.matches.is_empty() {
-                    let message = error.unwrap_or(if menu.filter.is_empty() {
-                        "No entries"
-                    } else {
-                        "No matching entries"
-                    });
-                    rows.push(Line::from(trunc(&format!(" {message}"), text_width)));
-                } else {
-                    for (offset, index) in
-                        menu.matches.iter().skip(first).take(entry_rows).enumerate()
-                    {
-                        let Some(entry) = entries.get(*index) else {
-                            continue;
-                        };
-                        let label = format!(
-                            " {} · {} · {}",
-                            entry.short_id(),
-                            entry.display_title(),
-                            entry.date
-                        );
-                        let line = Line::from(trunc(&label, text_width));
-                        if first + offset == selected {
-                            rows.push(
-                                line.style(Style::new().fg(palette.background).bg(palette.accent)),
-                            );
-                        } else {
-                            rows.push(line);
-                        }
-                    }
-                }
-                frame.render_widget(Clear, discover_popup);
-                frame.render_widget(
-                    Paragraph::new(rows)
-                        .block(Block::bordered().title(format!(
-                            " Discover ({}) · {} ",
-                            menu.matches.len(),
-                            menu.harness.label()
-                        )))
-                        .style(Style::new().fg(Color::White).bg(palette.surface)),
-                    discover_popup,
-                );
-                // Draw clickable action buttons on the popup's action row.
-                let actions_y = discover_popup.y + 3 + entry_rows as u16;
-                let mut action_x = discover_popup.x + 1;
-                let mut push_action =
-                    |frame: &mut ratatui::Frame, label: &str, style: Style| -> Rect {
-                        let rect = Rect::new(action_x, actions_y, label.chars().count() as u16, 1);
-                        frame.buffer_mut().set_stringn(
-                            action_x,
-                            actions_y,
-                            label,
-                            label.chars().count(),
-                            style,
-                        );
-                        action_x += label.chars().count() as u16 + 1;
-                        rect
-                    };
-                let button_style = Style::new().fg(palette.accent).bg(palette.surface);
-                let inspect = push_action(frame, "Inspect", button_style);
-                let follow = push_action(frame, "Follow", button_style);
-                let refresh = push_action(frame, "Refresh", button_style);
-                hits.discover = Some(DiscoverHits {
-                    popup: discover_popup,
-                    rows_y,
-                    rows_height: entry_rows as u16,
-                    first,
-                    harness_tabs,
-                    inspect: Some(inspect),
-                    follow: Some(follow),
-                    refresh: Some(refresh),
-                });
-            }
             hits.file_links.clear();
         }
+    }
+    if app.discover_menu.is_some() {
+        draw_discover_popup(frame, app, area, &palette, &mut hits);
+        hits.file_links.clear();
     }
     if app.detached_menu.is_some() {
         let selected = app.detached_menu.as_ref().map_or(0, |menu| menu.selected);
@@ -845,6 +729,162 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     app.sync_terminal_selection(&hits);
     app.hits = hits;
+}
+
+
+fn draw_discover_popup(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    palette: &Palette,
+    hits: &mut HitRects,
+) {
+    let Some(menu) = &app.discover_menu else {
+        return;
+    };
+    let discover_width = area.width.saturating_sub(2).clamp(10, 78);
+    let row_capacity = usize::from(area.height.saturating_sub(6)).max(1);
+    let selected = menu.selected.min(menu.matches.len().saturating_sub(1));
+    let first = (selected + 1).saturating_sub(row_capacity);
+    let visible = menu.matches.len().saturating_sub(first).min(row_capacity);
+    let entry_rows = if menu.matches.is_empty() { 1 } else { visible };
+    let height = (entry_rows + 5).min(usize::from(area.height)).max(1) as u16;
+    let x = area.x + area.width.saturating_sub(discover_width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let discover_popup = Rect::new(x, y, discover_width, height);
+    let text_width = usize::from(discover_width.saturating_sub(3));
+    let row_text_width = usize::from(discover_width.saturating_sub(5));
+    let mut tabs_line = vec![Span::raw(" ")];
+    let mut harness_tabs = Vec::new();
+    let mut tab_x = discover_popup.x + 1;
+    for harness in Harness::ALL {
+        let label = format!(" {} ", harness.label());
+        let width = label.chars().count() as u16;
+        let style = if menu.harness == harness {
+            Style::new().fg(palette.background).bg(palette.accent)
+        } else {
+            Style::new().fg(palette.muted)
+        };
+        tabs_line.push(Span::styled(label, style));
+        tabs_line.push(Span::raw(" "));
+        harness_tabs.push((harness, Rect::new(tab_x, discover_popup.y + 1, width, 1)));
+        tab_x += width + 1;
+    }
+    let error = menu.error();
+    let mut filter_text = format!(" Filter: {}", menu.filter);
+    if let Some(error) = error {
+        filter_text.push_str(&format!(" · {error}"));
+    }
+    let filter_line =
+        Line::from(trunc(&filter_text, text_width)).style(Style::new().fg(palette.muted));
+    let rows_y = discover_popup.y + 3;
+    let entries = menu.entries();
+    let mut rows = vec![Line::from(tabs_line), filter_line];
+    if menu.matches.is_empty() {
+        let message = error.unwrap_or(if menu.filter.is_empty() {
+            "No entries"
+        } else {
+            "No matching entries"
+        });
+        rows.push(Line::from(trunc(&format!(" {message}"), text_width)));
+    } else {
+        for (offset, index) in menu.matches.iter().skip(first).take(entry_rows).enumerate() {
+            let Some(entry) = entries.get(*index) else {
+                continue;
+            };
+            let rounds = match entry.rounds {
+                1 => "1 round".to_owned(),
+                count => format!("{count} rounds"),
+            };
+            let label = format!(
+                " {} · {} · {} · {}",
+                entry.short_id(),
+                entry.display_title(),
+                entry.date,
+                rounds
+            );
+            let line = Line::from(trunc(&label, row_text_width));
+            let position = first + offset;
+            if position == selected {
+                rows.push(line.style(Style::new().fg(palette.background).bg(palette.accent)));
+            } else if menu.marked.contains(&position) {
+                rows.push(
+                    line.style(
+                        Style::new()
+                            .fg(palette.accent)
+                            .bg(palette.raised)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                );
+            } else {
+                rows.push(line);
+            }
+        }
+    }
+    frame.render_widget(Clear, discover_popup);
+    let title = if menu.marked.is_empty() {
+        format!(
+            " Discover ({}) · {} ",
+            menu.matches.len(),
+            menu.harness.label()
+        )
+    } else {
+        format!(
+            " Discover ({}) · {} · {} selected ",
+            menu.matches.len(),
+            menu.harness.label(),
+            menu.marked.len()
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(rows)
+            .block(Block::bordered().title(title))
+            .style(Style::new().fg(Color::White).bg(palette.surface)),
+        discover_popup,
+    );
+    let mut delete_buttons = Vec::new();
+    let visible_entries = menu.matches.len().saturating_sub(first).min(entry_rows);
+    for offset in 0..visible_entries {
+        let rect = Rect::new(
+            discover_popup.right().saturating_sub(2),
+            rows_y + offset as u16,
+            1,
+            1,
+        );
+        frame.buffer_mut().set_stringn(
+            rect.x,
+            rect.y,
+            "×",
+            1,
+            Style::new().fg(Color::LightRed).bg(palette.surface),
+        );
+        delete_buttons.push((first + offset, rect));
+    }
+    let actions_y = discover_popup.y + 3 + entry_rows as u16;
+    let mut action_x = discover_popup.x + 1;
+    let mut push_action = |frame: &mut ratatui::Frame, label: &str, style: Style| -> Rect {
+        let rect = Rect::new(action_x, actions_y, label.chars().count() as u16, 1);
+        frame
+            .buffer_mut()
+            .set_stringn(action_x, actions_y, label, label.chars().count(), style);
+        action_x += label.chars().count() as u16 + 1;
+        rect
+    };
+    let button_style = Style::new().fg(palette.accent).bg(palette.surface);
+    let inspect = push_action(frame, "Inspect", button_style);
+    let follow = push_action(frame, "Follow", button_style);
+    let refresh = push_action(frame, "Refresh", button_style);
+    hits.discover = Some(DiscoverHits {
+        popup: discover_popup,
+        rows_y,
+        rows_height: entry_rows as u16,
+        first,
+        harness_tabs,
+        delete_buttons,
+        inspect: Some(inspect),
+        follow: Some(follow),
+        refresh: Some(refresh),
+    });
 }
 
 fn draw_custom_shell(

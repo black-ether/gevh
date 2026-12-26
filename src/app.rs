@@ -118,17 +118,27 @@ pub struct DiscoverMenu {
     pub(crate) matches: Vec<usize>,
     pub(crate) filter: String,
     pub(crate) selected: usize,
+    /// Visible match positions selected by Shift+Up/Down.
+    pub(crate) marked: std::collections::BTreeSet<usize>,
+    pub(crate) range_anchor: Option<usize>,
+    /// Session tab that opened this standalone popup.
+    pub(crate) target_pane: Option<crate::bsp::PaneId>,
+    pub(crate) target_tab: Option<TabId>,
 }
 
 impl Default for DiscoverMenu {
     fn default() -> Self {
         Self {
-            harness: catalog::Harness::Codex,
+            harness: catalog::Harness::Gev,
             cache: [None, None],
             errors: [None, None],
             matches: Vec::new(),
             filter: String::new(),
             selected: 0,
+            marked: std::collections::BTreeSet::new(),
+            range_anchor: None,
+            target_pane: None,
+            target_tab: None,
         }
     }
 }
@@ -168,8 +178,45 @@ impl DiscoverMenu {
             .filter(|(_, entry)| entry.matches_filter(&needle))
             .map(|(index, _)| index)
             .collect();
+        self.marked.clear();
+        self.range_anchor = None;
         if self.selected >= self.matches.len() {
             self.selected = self.matches.len().saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn move_selection(&mut self, down: bool, extend: bool) {
+        let count = self.matches.len();
+        if count == 0 {
+            return;
+        }
+        let selected = self.selected.min(count - 1);
+        if extend {
+            let anchor = match self.range_anchor {
+                Some(anchor) => anchor.min(count - 1),
+                None => {
+                    self.range_anchor = Some(selected);
+                    selected
+                }
+            };
+            let next = if down {
+                (selected + 1).min(count - 1)
+            } else {
+                selected.saturating_sub(1)
+            };
+            self.selected = next;
+            self.marked.clear();
+            for index in anchor.min(next)..=anchor.max(next) {
+                self.marked.insert(index);
+            }
+        } else {
+            self.range_anchor = None;
+            self.marked.clear();
+            self.selected = if down {
+                (selected + 1).min(count - 1)
+            } else {
+                selected.saturating_sub(1)
+            };
         }
     }
 
@@ -368,6 +415,8 @@ pub struct DiscoverHits {
     pub rows_height: u16,
     pub first: usize,
     pub harness_tabs: Vec<(catalog::Harness, Rect)>,
+    /// Per-row delete buttons, keyed by visible match position.
+    pub delete_buttons: Vec<(usize, Rect)>,
     pub inspect: Option<Rect>,
     pub follow: Option<Rect>,
     pub refresh: Option<Rect>,
@@ -2633,6 +2682,7 @@ impl App {
         if self.layout_menu.is_some()
             || self.bottom_menu.is_some()
             || self.tab_menu.is_some() && self.custom_shell.is_none()
+            || self.discover_menu.is_some()
         {
             return;
         }

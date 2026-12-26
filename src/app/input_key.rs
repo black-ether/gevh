@@ -343,6 +343,7 @@ impl App {
             && !self.settings_open
             && self.layout_name.is_none()
             && self.tab_menu.is_none()
+            && self.discover_menu.is_none()
             && matches!(
                 (key.code, key.modifiers),
                 (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL)
@@ -432,6 +433,86 @@ impl App {
             }
             return;
         }
+        if self.discover_menu.is_some() {
+            let selected = self.discover_menu.as_ref().map_or(0, |menu| menu.selected);
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => self.discover_menu = None,
+                (KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right, _) => {
+                    self.cycle_discover_harness(matches!(
+                        key.code,
+                        KeyCode::BackTab | KeyCode::Left
+                    ));
+                }
+                (KeyCode::Char('r' | 'R'), KeyModifiers::CONTROL) | (KeyCode::F(5), _) => {
+                    self.refresh_discover_menu();
+                }
+                (KeyCode::Up, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
+                    if let Some(menu) = &mut self.discover_menu {
+                        menu.move_selection(false, true);
+                    }
+                }
+                (KeyCode::Down, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
+                    if let Some(menu) = &mut self.discover_menu {
+                        menu.move_selection(true, true);
+                    }
+                }
+                (KeyCode::Up, _) => {
+                    if let Some(menu) = &mut self.discover_menu {
+                        menu.move_selection(false, false);
+                    }
+                }
+                (KeyCode::Down, _) => {
+                    if let Some(menu) = &mut self.discover_menu {
+                        menu.move_selection(true, false);
+                    }
+                }
+                (KeyCode::Enter, _) => {
+                    self.choose_discover(selected, sessions::DiscoverAction::Inspect);
+                }
+                (KeyCode::Char('f' | 'F'), KeyModifiers::CONTROL) => {
+                    self.choose_discover(selected, sessions::DiscoverAction::Follow);
+                }
+                (KeyCode::Char('x' | 'X') | KeyCode::Delete, _) => {
+                    let multi = self
+                        .discover_menu
+                        .as_ref()
+                        .is_some_and(|menu| !menu.marked.is_empty());
+                    if multi {
+                        self.remove_discover_selected();
+                    } else {
+                        self.choose_discover(selected, sessions::DiscoverAction::Remove);
+                    }
+                }
+                (KeyCode::Char('u' | 'U'), KeyModifiers::CONTROL) => {
+                    if let Some(menu) = &mut self.discover_menu {
+                        menu.filter.clear();
+                        menu.selected = 0;
+                        menu.error_clear();
+                        menu.refilter();
+                    }
+                }
+                (KeyCode::Backspace, _) => {
+                    if let Some(menu) = &mut self.discover_menu {
+                        menu.filter.pop();
+                        menu.selected = 0;
+                        menu.error_clear();
+                        menu.refilter();
+                    }
+                }
+                (KeyCode::Char(c), modifiers)
+                    if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT =>
+                {
+                    if let Some(menu) = &mut self.discover_menu {
+                        menu.filter.push(c);
+                        menu.selected = 0;
+                        menu.error_clear();
+                        menu.refilter();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.tab_menu.is_some() {
             if self.note_menu.is_some() {
                 let count = self.note_menu_len();
@@ -449,72 +530,6 @@ impl App {
                         }
                     }
                     KeyCode::Enter => self.choose_note_menu(selected),
-                    _ => {}
-                }
-                return;
-            }
-            if self.discover_menu.is_some() {
-                let count = self
-                    .discover_menu
-                    .as_ref()
-                    .map_or(0, |menu| menu.matches.len());
-                let selected = self.discover_menu.as_ref().map_or(0, |menu| menu.selected);
-                match (key.code, key.modifiers) {
-                    (KeyCode::Esc, _) => self.discover_menu = None,
-                    (KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right, _) => {
-                        self.cycle_discover_harness(matches!(
-                            key.code,
-                            KeyCode::BackTab | KeyCode::Left
-                        ));
-                    }
-                    (KeyCode::Char('r' | 'R'), KeyModifiers::CONTROL) | (KeyCode::F(5), _) => {
-                        self.refresh_discover_menu();
-                    }
-                    (KeyCode::Up, _) => {
-                        if let Some(menu) = &mut self.discover_menu {
-                            menu.selected = menu.selected.saturating_sub(1);
-                        }
-                    }
-                    (KeyCode::Down, _) => {
-                        if let Some(menu) = &mut self.discover_menu {
-                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
-                        }
-                    }
-                    (KeyCode::Enter, _) => {
-                        self.choose_discover(selected, sessions::DiscoverAction::Inspect);
-                    }
-                    (KeyCode::Char('f' | 'F'), KeyModifiers::CONTROL) => {
-                        self.choose_discover(selected, sessions::DiscoverAction::Follow);
-                    }
-                    (KeyCode::Char('x' | 'X') | KeyCode::Delete, _) => {
-                        self.choose_discover(selected, sessions::DiscoverAction::Remove);
-                    }
-                    (KeyCode::Char('u' | 'U'), KeyModifiers::CONTROL) => {
-                        if let Some(menu) = &mut self.discover_menu {
-                            menu.filter.clear();
-                            menu.selected = 0;
-                            menu.error_clear();
-                            menu.refilter();
-                        }
-                    }
-                    (KeyCode::Backspace, _) => {
-                        if let Some(menu) = &mut self.discover_menu {
-                            menu.filter.pop();
-                            menu.selected = 0;
-                            menu.error_clear();
-                            menu.refilter();
-                        }
-                    }
-                    (KeyCode::Char(c), modifiers)
-                        if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT =>
-                    {
-                        if let Some(menu) = &mut self.discover_menu {
-                            menu.filter.push(c);
-                            menu.selected = 0;
-                            menu.error_clear();
-                            menu.refilter();
-                        }
-                    }
                     _ => {}
                 }
                 return;

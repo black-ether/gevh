@@ -73,10 +73,17 @@ impl App {
         if self.tab_menu.is_none() || !self.tab_menu_on_session_tab() {
             return false;
         }
+        let target_pane = self.tab_menu.map(|(pane, _)| pane);
+        let target_tab = self.tab_menu_tab;
+        self.tab_menu = None;
+        self.tab_menu_tab = None;
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
+        self.note_menu = None;
         let mut menu = DiscoverMenu::default();
+        menu.target_pane = target_pane;
+        menu.target_tab = target_tab;
         let harness = menu.harness;
         let (entries, error) = self.load_catalog(harness);
         menu.set_cache(harness, entries, error);
@@ -150,15 +157,67 @@ impl App {
         match action {
             DiscoverAction::Inspect => self.inspect_catalog_entry(&entry),
             DiscoverAction::Follow => self.follow_catalog_entry(&entry),
-            DiscoverAction::Remove => self.remove_catalog_entry(&entry),
+            DiscoverAction::Remove => self.remove_discover_visible(&[index]),
         }
     }
 
-    fn remove_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
-        let Some(session) = entry.session else {
+    /// Remove one or more visible Discover rows, including their session data.
+    pub(super) fn remove_discover_visible(&mut self, positions: &[usize]) -> bool {
+        let Some(menu) = &self.discover_menu else {
             return false;
         };
-        if !self.remove_session_record(session) {
+        let selected: Vec<CatalogEntry> = menu
+            .visible_entries()
+            .enumerate()
+            .filter(|(index, _)| positions.contains(index))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        if selected.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for entry in &selected {
+            changed |= self.remove_catalog_entry(entry);
+        }
+        if changed {
+            if let Some(menu) = &mut self.discover_menu {
+                menu.marked.clear();
+                menu.range_anchor = None;
+                menu.selected = menu.selected.min(menu.matches.len().saturating_sub(1));
+            }
+        }
+        changed
+    }
+
+    /// Remove all rows selected by Shift+Up/Down, or the cursor row when no
+    /// multi-selection is active.
+    pub(super) fn remove_discover_selected(&mut self) -> bool {
+        let Some(menu) = &self.discover_menu else {
+            return false;
+        };
+        let positions: Vec<usize> = if menu.marked.is_empty() {
+            vec![menu.selected]
+        } else {
+            menu.marked.iter().copied().collect()
+        };
+        self.remove_discover_visible(&positions)
+    }
+
+    fn remove_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
+        let mut removed = false;
+        if let Some(session) = entry.session {
+            removed |= self.remove_session_record(session);
+        }
+        if let Some(path) = &entry.path {
+            match remove_catalog_recording(entry.harness, path) {
+                Ok(()) => removed = true,
+                Err(error) => {
+                    self.set_discover_error(format!("Delete failed: {error}"));
+                    return removed;
+                }
+            }
+        }
+        if !removed {
             return false;
         }
         let harness = self
@@ -167,7 +226,7 @@ impl App {
             .map_or(entry.harness, |menu| menu.harness);
         if let Some(menu) = &mut self.discover_menu {
             if let Some(slot) = menu.cache[harness.index()].as_mut() {
-                slot.retain(|cached| cached.session != Some(session));
+                slot.retain(|cached| cached != entry);
             }
             menu.error_clear();
             menu.refilter();
@@ -277,13 +336,14 @@ impl App {
     }
 
     fn finish_discover_selection(&mut self, session: SessionId) {
-        let pane = self.tab_menu.map(|(pane, _)| pane);
-        let tab = self.tab_menu_tab.take();
+        let menu = self.discover_menu.take();
+        let pane = menu.as_ref().and_then(|menu| menu.target_pane);
+        let tab = menu.as_ref().and_then(|menu| menu.target_tab);
         self.tab_menu = None;
+        self.tab_menu_tab = None;
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
-        self.discover_menu = None;
         if let Some(pane) = pane {
             self.win.layout.set_focus(pane);
             self.bind_pane_session(pane, session, tab);
@@ -618,5 +678,39 @@ impl App {
             self.session_search = None;
         }
         self.closed_searches.remove(&session);
+    }
+}
+
+/// Remove the recording data backing one Discover row. GEV session directories
+/// are removed with their sidecars; Codex rollouts are individual files. Links
+/// and unexpected shapes are rejected instead of followed.
+fn remove_catalog_recording(harness: Harness, path: &Path) -> std::io::Result<()> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(std::io::Error::other("recording is not a regular file"));
+    }
+    match harness {
+        Harness::Codex => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+        Harness::Gev => {
+            if path.file_name() != Some(std::ffi::OsStr::new("events.jsonl")) {
+                return std::fs::remove_file(path);
+            }
+            let Some(parent) = path.parent() else {
+                return Err(std::io::Error::other("recording has no session directory"));
+            };
+            let parent_metadata = parent.symlink_metadata()?;
+            if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+                return Err(std::io::Error::other("session directory is unavailable"));
+            }
+            std::fs::remove_dir_all(parent)
+        }
     }
 }

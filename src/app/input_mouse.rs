@@ -567,6 +567,70 @@ impl App {
             }
             return;
         }
+        if self.discover_menu.is_some() {
+            let point = (m.column, m.row).into();
+            let hit = self
+                .hits
+                .discover
+                .clone()
+                .filter(|hits| hits.popup.contains(point));
+            if let Some(hits) = hit {
+                let count = self
+                    .discover_menu
+                    .as_ref()
+                    .map_or(0, |menu| menu.matches.len());
+                let selected = self.discover_menu.as_ref().map_or(0, |menu| menu.selected);
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        if let Some(menu) = &mut self.discover_menu {
+                            menu.move_selection(false, false);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(menu) = &mut self.discover_menu {
+                            menu.move_selection(true, false);
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some((harness, _)) = hits
+                            .harness_tabs
+                            .iter()
+                            .find(|(_, rect)| rect.contains(point))
+                        {
+                            self.select_discover_harness(*harness);
+                        } else if hits.refresh.is_some_and(|rect| rect.contains(point)) {
+                            self.refresh_discover_menu();
+                        } else if hits.inspect.is_some_and(|rect| rect.contains(point)) {
+                            self.choose_discover(selected, sessions::DiscoverAction::Inspect);
+                        } else if hits.follow.is_some_and(|rect| rect.contains(point)) {
+                            self.choose_discover(selected, sessions::DiscoverAction::Follow);
+                        } else if let Some(index) = hits
+                            .delete_buttons
+                            .iter()
+                            .find(|(_, rect)| rect.contains(point))
+                            .map(|(index, _)| *index)
+                        {
+                            self.remove_discover_visible(&[index]);
+                        } else if m.column > hits.popup.x
+                            && m.row >= hits.rows_y
+                            && m.row < hits.rows_y.saturating_add(hits.rows_height)
+                        {
+                            let index = hits.first + usize::from(m.row - hits.rows_y);
+                            if index < count {
+                                if let Some(menu) = &mut self.discover_menu {
+                                    menu.selected = index;
+                                }
+                                self.choose_discover(index, sessions::DiscoverAction::Inspect);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.discover_menu = None;
+            }
+            return;
+        }
         if self.handle_terminal_gesture(m) {
             return;
         }
@@ -788,59 +852,6 @@ impl App {
                 }
                 return;
             }
-            if let Some(hits) = self
-                .hits
-                .discover
-                .clone()
-                .filter(|hits| hits.popup.contains(point))
-            {
-                let count = self
-                    .discover_menu
-                    .as_ref()
-                    .map_or(0, |menu| menu.matches.len());
-                let selected = self.discover_menu.as_ref().map_or(0, |menu| menu.selected);
-                match m.kind {
-                    MouseEventKind::ScrollUp => {
-                        if let Some(menu) = &mut self.discover_menu {
-                            menu.selected = menu.selected.saturating_sub(1);
-                        }
-                    }
-                    MouseEventKind::ScrollDown => {
-                        if let Some(menu) = &mut self.discover_menu {
-                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
-                        }
-                    }
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        if let Some((harness, _)) = hits
-                            .harness_tabs
-                            .iter()
-                            .find(|(_, rect)| rect.contains(point))
-                        {
-                            self.select_discover_harness(*harness);
-                        } else if hits.refresh.is_some_and(|rect| rect.contains(point)) {
-                            self.refresh_discover_menu();
-                        } else if hits.inspect.is_some_and(|rect| rect.contains(point)) {
-                            self.choose_discover(selected, sessions::DiscoverAction::Inspect);
-                        } else if hits.follow.is_some_and(|rect| rect.contains(point)) {
-                            self.choose_discover(selected, sessions::DiscoverAction::Follow);
-                        } else if m.column > hits.popup.x
-                            && m.column < hits.popup.right() - 1
-                            && m.row >= hits.rows_y
-                            && m.row < hits.rows_y.saturating_add(hits.rows_height)
-                        {
-                            let index = hits.first + usize::from(m.row - hits.rows_y);
-                            if index < count {
-                                if let Some(menu) = &mut self.discover_menu {
-                                    menu.selected = index;
-                                }
-                                self.choose_discover(index, sessions::DiscoverAction::Inspect);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                return;
-            }
             if let Some((popup, first)) = self
                 .hits
                 .session_menu
@@ -872,10 +883,6 @@ impl App {
                 }
                 return;
             }
-            if self.discover_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
-                return;
-            }
-            self.discover_menu = None;
             if self.session_menu.is_some() && !matches!(m.kind, MouseEventKind::Down(_)) {
                 return;
             }

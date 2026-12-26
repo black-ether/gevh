@@ -30,7 +30,7 @@ pub enum Harness {
 }
 
 impl Harness {
-    pub const ALL: [Harness; 2] = [Harness::Codex, Harness::Gev];
+    pub const ALL: [Harness; 2] = [Harness::Gev, Harness::Codex];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -52,8 +52,8 @@ impl Harness {
 
     pub(crate) fn index(self) -> usize {
         match self {
-            Self::Codex => 0,
-            Self::Gev => 1,
+            Self::Gev => 0,
+            Self::Codex => 1,
         }
     }
 }
@@ -76,6 +76,8 @@ pub(crate) struct CatalogEntry {
     pub(crate) title: crate::session::SessionTitle,
     pub(crate) title_source: CatalogTitleSource,
     pub(crate) date: String,
+    /// Total model rounds represented by this catalog row.
+    pub(crate) rounds: usize,
     pub(crate) path: Option<PathBuf>,
     pub(crate) session: Option<SessionId>,
 }
@@ -173,12 +175,16 @@ fn retained_entry(record: &SessionRecord, harness: Harness) -> CatalogEntry {
         .native_id()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| format!("#{}", record.id()));
+    let rounds = record
+        .snapshot()
+        .map_or(0, |snapshot| snapshot.access().info().round_count);
     CatalogEntry {
         harness,
         native_id,
         title,
         title_source,
         date: retained_date(record),
+        rounds,
         path: record.recording_path().map(canonical_recording_path),
         session: Some(record.id()),
     }
@@ -371,6 +377,7 @@ fn load_codex(
                 CatalogTitleSource::None,
             )
         };
+        let rounds = recording_round_count("codex", &path);
         add_entry(
             entries,
             &mut paths,
@@ -382,6 +389,7 @@ fn load_codex(
                 title,
                 title_source,
                 date: found_entry.date,
+                rounds,
                 path: Some(path),
                 session: None,
             },
@@ -470,12 +478,13 @@ fn load_gev(ws: &Workspace, entries: &mut Vec<CatalogEntry>, error: &mut Option<
             }
             continue;
         }
-        let (title, title_source, date) = metadata.map_or_else(
+        let (title, title_source, date, rounds) = metadata.map_or_else(
             || {
                 (
                     crate::session::SessionTitle::Unavailable,
                     CatalogTitleSource::None,
                     "Unknown".to_owned(),
+                    0,
                 )
             },
             |meta| {
@@ -488,6 +497,7 @@ fn load_gev(ws: &Workspace, entries: &mut Vec<CatalogEntry>, error: &mut Option<
                     meta.title,
                     source,
                     meta.date.unwrap_or_else(|| "Unknown".into()),
+                    meta.rounds,
                 )
             },
         );
@@ -502,6 +512,7 @@ fn load_gev(ws: &Workspace, entries: &mut Vec<CatalogEntry>, error: &mut Option<
                 title,
                 title_source,
                 date,
+                rounds,
                 path: Some(canonical),
                 session: None,
             },
@@ -513,6 +524,21 @@ struct GevMetadata {
     session_id: Option<String>,
     title: crate::session::SessionTitle,
     date: Option<String>,
+    rounds: usize,
+}
+
+fn recording_round_count(adapter: &str, path: &Path) -> usize {
+    crate::session::import(adapter, path)
+        .map(|session| session.access().info().round_count)
+        .unwrap_or(0)
+}
+
+fn json_id(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -535,15 +561,19 @@ fn gev_metadata(path: &Path) -> Option<GevMetadata> {
         session_id: None,
         title: crate::session::SessionTitle::Unavailable,
         date: None,
+        rounds: 0,
     };
     let mut fallback: Option<String> = None;
     let mut header_parsed = false;
+    let mut round_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut line_number = 0usize;
     let mut line = Vec::new();
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line).ok()? == 0 {
             break;
         }
+        line_number += 1;
         let trimmed = match line.strip_suffix(b"\n") {
             Some(line) => line,
             None => &line,
@@ -555,7 +585,9 @@ fn gev_metadata(path: &Path) -> Option<GevMetadata> {
         let interesting = !header_parsed
             || contains_bytes(trimmed, b"\"session_start\"")
             || contains_bytes(trimmed, b"\"metadata_update\"")
-            || contains_bytes(trimmed, b"\"turn_start\"");
+            || contains_bytes(trimmed, b"\"turn_start\"")
+            || contains_bytes(trimmed, b"\"request_start\"")
+            || contains_bytes(trimmed, b"\"request_end\"");
         if !interesting {
             continue;
         }
@@ -577,6 +609,13 @@ fn gev_metadata(path: &Path) -> Option<GevMetadata> {
             metadata.date = value["ts"].as_str().and_then(iso_date);
         }
         let kind = value["kind"].as_str().unwrap_or("");
+        if matches!(kind, "request_start" | "request_end") {
+            let key = match json_id(value.get("request_id")) {
+                Some(request) => format!("{:?}:{request}", json_id(value.get("turn_id"))),
+                None => format!("line:{line_number}"),
+            };
+            round_keys.insert(key);
+        }
         match kind {
             "session_start" | "metadata_update" => {
                 if let Some(title) = value
@@ -603,6 +642,7 @@ fn gev_metadata(path: &Path) -> Option<GevMetadata> {
         );
     }
     metadata.title = metadata.title.resolved(fallback.as_deref());
+    metadata.rounds = round_keys.len();
     Some(metadata)
 }
 
