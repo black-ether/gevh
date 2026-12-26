@@ -731,7 +731,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits = hits;
 }
 
-
 fn draw_discover_popup(
     frame: &mut Frame,
     app: &App,
@@ -796,13 +795,13 @@ fn draw_discover_popup(
                 1 => "1 round".to_owned(),
                 count => format!("{count} rounds"),
             };
-            let label = format!(
-                " {} · {} · {} · {}",
-                entry.short_id(),
-                entry.display_title(),
-                entry.date,
-                rounds
-            );
+            let short_id = entry.short_id();
+            let fixed = format!(" {short_id} ·  · {rounds}");
+            let title_budget = row_text_width
+                .saturating_sub(UnicodeWidthStr::width(fixed.as_str()))
+                .min(40);
+            let title = trunc(&entry.display_title(), title_budget);
+            let label = format!(" {short_id} · {title} · {rounds}");
             let line = Line::from(trunc(&label, row_text_width));
             let position = first + offset;
             if position == selected {

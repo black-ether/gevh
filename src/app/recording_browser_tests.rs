@@ -555,13 +555,15 @@ fn codex_index_titles_correlate_by_thread_id_and_stay_distinct_from_recording_me
 
     let frame = frame_text(&mut app, 140);
     assert!(
-        frame.contains(&format!("{} · Indexed title · 2026-12-17", &uuid_one[..8])),
+        frame.contains(&format!("{} · Indexed title", &uuid_one[..8])),
         "{frame}"
     );
     assert!(
-        frame.contains(&format!("{} · Untitled · 2026-12-16", &uuid_two[..8])),
+        frame.contains(&format!("{} · Untitled", &uuid_two[..8])),
         "{frame}"
     );
+    assert!(!frame.contains("2026-12-17"), "dates are not shown in rows");
+    assert!(!frame.contains("2026-12-16"), "dates are not shown in rows");
     assert!(!frame.contains(uuid_one), "full ID is not shown in rows");
 
     // A retained Codex session keeps its recorded metadata title distinct
@@ -704,21 +706,19 @@ fn gev_titles_resolve_latest_metadata_fallback_and_untitled() {
 
     let frame = frame_text(&mut app, 140);
     assert!(
-        frame.contains("cccc1111 · Gev conversation · 2026-12-15"),
+        frame.contains("cccc1111 · Gev conversation · 0 rounds"),
+        "{frame}"
+    );
+    assert!(frame.contains("dddd1111 · Untitled · 0 rounds"), "{frame}");
+    assert!(
+        frame.contains("eeee1111 · Updated title · 0 rounds"),
         "{frame}"
     );
     assert!(
-        frame.contains("dddd1111 · Untitled · 2026-12-14"),
+        frame.contains("ffff1111 · Too far to read · 0 rounds"),
         "{frame}"
     );
-    assert!(
-        frame.contains("eeee1111 · Updated title · 2026-12-13"),
-        "{frame}"
-    );
-    assert!(
-        frame.contains("ffff1111 · Too far to read · 2026-12-12"),
-        "{frame}"
-    );
+    assert!(!frame.contains("2026-12-15"), "dates are not shown in rows");
 
     // Filtering matches the title, the full native ID (including beyond the
     // first eight characters) and the date.
@@ -1327,7 +1327,8 @@ fn narrow_widths_keep_essential_controls_and_clicks_inside_popup() {
     assert!(frame.contains("Inspect"), "{frame}");
     assert!(frame.contains("Follow"), "{frame}");
     assert!(frame.contains("Refresh"), "{frame}");
-    assert!(frame.contains("Narrow title"), "{frame}");
+    assert!(frame.contains("Narrow tit…"), "{frame}");
+    assert!(frame.contains("1 round"), "{frame}");
 
     let hits = app.hits.discover.clone().unwrap();
     let area = Rect::new(0, 0, 40, 24);
@@ -1757,6 +1758,33 @@ fn discover_shift_arrows_select_multiple_and_delete_key_removes_them() {
     assert!(!paths[0].parent().unwrap().exists());
     assert!(!paths[1].parent().unwrap().exists());
     assert!(paths[2].exists());
+    drop(app);
+    cleanup(&base);
+}
+
+#[test]
+fn discover_rows_trim_long_titles_and_omit_dates() {
+    let base = temp_root("trim-title");
+    let root = base.join("root");
+    let long = "Very long session title ".repeat(6);
+    gev_recording(
+        &root,
+        "one-1234567890abcdef",
+        &[gev_start(
+            "1234567890abcdef",
+            Some(long.trim()),
+            "2026-12-15T00:00:00.000Z",
+        )],
+    );
+    let mut app = App::new();
+    app.configure_gev_recordings(vec![root]);
+    open_discover(&mut app);
+    let frame = frame_text(&mut app, 120);
+    assert!(!frame.contains(long.trim()), "{frame}");
+    assert!(frame.contains('…'), "{frame}");
+    assert!(frame.contains("12345678 · "), "{frame}");
+    assert!(frame.contains("· 0 rounds"), "{frame}");
+    assert!(!frame.contains("2026-12-15"), "{frame}");
     drop(app);
     cleanup(&base);
 }
