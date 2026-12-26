@@ -74,11 +74,34 @@ impl DiscoveredInstance {
     }
 }
 
+/// Why discovery ended before every runtime artifact candidate was verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryIncomplete {
+    /// The shared aggregate discovery deadline expired. `unchecked` counts
+    /// candidate artifacts whose probe did not complete (including the one
+    /// that consumed the remaining budget).
+    Deadline { unchecked: usize },
+}
+
+impl std::fmt::Display for DiscoveryIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline { unchecked } => write!(
+                f,
+                "discovery deadline exceeded with {unchecked} endpoint(s) unchecked"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DiscoveryOutcome {
     pub live: Vec<DiscoveredInstance>,
     pub stale: usize,
     pub skipped: usize,
+    /// Present when discovery stopped before verifying every candidate while
+    /// retaining any instances verified before the deadline.
+    pub incomplete: Option<DiscoveryIncomplete>,
 }
 
 #[derive(Debug)]
@@ -340,6 +363,7 @@ pub fn discover_instances_in(
                 live: Vec::new(),
                 stale: 0,
                 skipped: 0,
+                incomplete: None,
             })
         }
         Err(error) => {
@@ -352,7 +376,17 @@ pub fn discover_instances_in(
     ensure_before(deadline)?;
     let mut paths = Vec::new();
     for entry in fs::read_dir(&root)? {
-        ensure_before(deadline)?;
+        if Instant::now() >= deadline {
+            return Ok(incomplete_outcome(
+                DiscoveryOutcome {
+                    live: Vec::new(),
+                    stale: 0,
+                    skipped: 0,
+                    incomplete: None,
+                },
+                paths.len(),
+            ));
+        }
         let entry = entry?;
         paths.push(entry.path());
         if paths.len() > MAX_DISCOVERY_ENTRIES {
@@ -361,41 +395,76 @@ pub fn discover_instances_in(
             });
         }
     }
-    ensure_before(deadline)?;
+    if Instant::now() >= deadline {
+        return Ok(incomplete_outcome(
+            DiscoveryOutcome {
+                live: Vec::new(),
+                stale: 0,
+                skipped: 0,
+                incomplete: None,
+            },
+            paths.len(),
+        ));
+    }
     paths.sort();
+    let total = paths.len();
     let mut outcome = DiscoveryOutcome {
         live: Vec::new(),
         stale: 0,
         skipped: 0,
+        incomplete: None,
     };
-    for path in paths {
-        ensure_before(deadline)?;
+    for (index, path) in paths.into_iter().enumerate() {
+        let remaining = total - index;
+        if Instant::now() >= deadline {
+            return Ok(incomplete_outcome(outcome, remaining));
+        }
         let descriptor = match read_instance_descriptor(&path) {
             Ok(descriptor) => descriptor,
             Err(_) => {
-                ensure_before(deadline)?;
+                if Instant::now() >= deadline {
+                    return Ok(incomplete_outcome(outcome, remaining));
+                }
                 outcome.skipped += 1;
                 continue;
             }
         };
-        ensure_before(deadline)?;
+        if Instant::now() >= deadline {
+            return Ok(incomplete_outcome(outcome, remaining));
+        }
         if validate_descriptor_socket(&descriptor).is_err() {
-            ensure_before(deadline)?;
+            if Instant::now() >= deadline {
+                return Ok(incomplete_outcome(outcome, remaining));
+            }
             outcome.stale += 1;
             continue;
         }
-        ensure_before(deadline)?;
-        if probe_descriptor(&descriptor, deadline)? {
-            ensure_before(deadline)?;
-            outcome.live.push(DiscoveredInstance {
-                directory: path,
-                descriptor,
-            });
-        } else {
-            ensure_before(deadline)?;
-            outcome.stale += 1;
+        if Instant::now() >= deadline {
+            return Ok(incomplete_outcome(outcome, remaining));
+        }
+        match probe_descriptor(&descriptor, deadline) {
+            Ok(true) => {
+                outcome.live.push(DiscoveredInstance {
+                    directory: path,
+                    descriptor,
+                });
+            }
+            Ok(false) => {
+                if Instant::now() >= deadline {
+                    return Ok(incomplete_outcome(outcome, remaining));
+                }
+                outcome.stale += 1;
+            }
+            Err(DiscoveryError::Deadline) => {
+                return Ok(incomplete_outcome(outcome, remaining));
+            }
+            Err(error) => return Err(error),
         }
     }
-    ensure_before(deadline)?;
     Ok(outcome)
+}
+
+fn incomplete_outcome(mut outcome: DiscoveryOutcome, unchecked: usize) -> DiscoveryOutcome {
+    outcome.incomplete = Some(DiscoveryIncomplete::Deadline { unchecked });
+    outcome
 }

@@ -10,6 +10,7 @@ use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event,
 use crossterm::execute;
 use ratatui::Terminal;
 
+use gevh::ipc::AppIpc;
 use gevh::{
     application_data_paths, draw, preference_candidates, save_preferences, seed_workspace_guarded,
     start_metrics, App, Mode, PreferenceKind, SettingsPage,
@@ -155,11 +156,27 @@ fn session_arguments_and_sources() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args_os().any(|a| a == "--help" || a == "-h") {
+    let mut raw = std::env::args_os();
+    let _program = raw.next();
+    let args: Vec<std::ffi::OsString> = raw.collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == std::ffi::OsStr::new("terminal"))
+    {
+        let code = gevh::ipc::run_terminal_cli(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    if args
+        .iter()
+        .any(|a| a == std::ffi::OsStr::new("--help") || a == std::ffi::OsStr::new("-h"))
+    {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <instance_id>:<shell_id> [--json]\n                                  capture a live terminal screen as plain text\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
@@ -168,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let options = Options::parse(std::env::args_os().skip(1))?;
+    let options = Options::parse(args.into_iter())?;
     if options.export_transcript {
         let (adapter, path) = options
             .source
@@ -288,6 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(error.into());
         }
     }
+    let mut app_ipc = attach_ipc(&mut app, AppIpc::start);
     let res = run(
         &mut terminal,
         &mut app,
@@ -295,7 +313,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         preferences.as_deref(),
         shortcut_preferences.as_deref(),
         layout_preferences.as_deref(),
+        app_ipc.as_mut(),
     );
+    if let Some(ipc) = app_ipc.as_mut() {
+        ipc.shutdown();
+    }
     if let Err(error) = app.flush_all_notes() {
         eprintln!("gevh: cannot save note at shutdown: {error}");
     }
@@ -727,6 +749,28 @@ fn wheel_bursts_preserve_coordinates_order_and_frame_boundaries() {
 }
 
 #[test]
+fn ipc_startup_failure_preserves_interactive_state_and_reports_feedback() {
+    let mut app = App::new();
+    let ipc = attach_ipc(&mut app, || {
+        Err(gevh::ipc::ServerError::Io(io::Error::other(
+            "injected IPC startup failure",
+        )))
+    });
+    assert!(ipc.is_none());
+    assert!(
+        app.feedback_message()
+            .is_some_and(|message| message.contains("Terminal access unavailable")),
+        "startup failure must be exposed through existing feedback"
+    );
+    app.pump_shells();
+    let _ = app.tick();
+    assert!(
+        !app.quit,
+        "IPC failure must preserve normal interactive operation"
+    );
+}
+
+#[test]
 fn shutdown_cleanup_does_not_overwrite_the_saved_shell_layout() {
     let mut app = App::new();
     app.split_focused(gevh::Dir::Horizontal);
@@ -820,6 +864,21 @@ fn layout_to_persist(app: &App, before_event: Option<&str>, quitting: bool) -> S
     }
 }
 
+fn attach_ipc(
+    app: &mut App,
+    start: impl FnOnce() -> Result<AppIpc, gevh::ipc::ServerError>,
+) -> Option<AppIpc> {
+    match start() {
+        Ok(ipc) => Some(ipc),
+        Err(error) => {
+            let message = format!("Terminal access unavailable · {error}");
+            eprintln!("gevh: {message}");
+            app.show_feedback(message);
+            None
+        }
+    }
+}
+
 fn run<B: ratatui::backend::Backend + io::Write>(
     terminal: &mut Terminal<B>,
     app: &mut App,
@@ -827,6 +886,7 @@ fn run<B: ratatui::backend::Backend + io::Write>(
     preferences: Option<&std::path::Path>,
     shortcut_preferences: Option<&std::path::Path>,
     layout_preferences: Option<&std::path::Path>,
+    mut app_ipc: Option<&mut AppIpc>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     B::Error: std::error::Error + 'static,
@@ -853,6 +913,11 @@ where
                 dirty |= app.system_metrics != sample;
                 app.system_metrics = sample;
             }
+        }
+        let mut ipc_more_pending = false;
+        if let Some(ipc) = app_ipc.as_deref_mut() {
+            let report = ipc.dispatch_pending(app);
+            ipc_more_pending = report.saturated;
         }
         if dirty {
             terminal.draw(|f| draw(f, app))?;
@@ -904,6 +969,15 @@ where
             poll_for
         } else {
             poll_for.min(poll_real)
+        };
+        let poll_for = match app_ipc.as_deref() {
+            Some(ipc) => poll_for.min(ipc.poll_interval()),
+            None => poll_for,
+        };
+        let poll_for = if ipc_more_pending {
+            Duration::ZERO
+        } else {
+            poll_for
         };
         let input_ready = pending.is_some() || input.poll(poll_for)?;
         if let Some(notice) = input.take_notice() {

@@ -2590,6 +2590,10 @@ impl App {
         self.feedback = Some(message.into());
     }
 
+    pub fn feedback_message(&self) -> Option<&str> {
+        self.feedback.as_deref()
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
         self.clear_text_selection();
         if self.notepad_search_focused() && self.handle_notepad_search_paste(text) {
@@ -2836,6 +2840,8 @@ mod detail_tests;
 mod execution_wall_tests;
 #[cfg(test)]
 mod flow_detail_tests;
+#[cfg(test)]
+mod ipc_integration_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]

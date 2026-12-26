@@ -1,0 +1,871 @@
+//! Focused App dispatcher and terminal CLI integration tests.
+
+use super::*;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ipc::{
+    discover_instances_in, parse_terminal_command, request_capture, request_list,
+    run_terminal_cli_with, stalled_probe_artifact, AppIpc, CliConfig, DiscoveredInstance,
+    InstanceId, QualifiedTerminalId, TerminalCommand, WireErrorCode, APP_IPC_POLL_INTERVAL,
+    EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE,
+    EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
+};
+use crate::pty::{PtyTab, RecorderOptions};
+
+#[cfg(unix)]
+struct ShortTestBase {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for ShortTestBase {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn short_test_dir(_label: &str) -> (ShortTestBase, PathBuf) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!("/tmp/gevh-q63-t-{}-{unique}", std::process::id()));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    (ShortTestBase { path: path.clone() }, path)
+}
+
+#[cfg(not(unix))]
+fn short_test_dir(label: &str) -> (crate::temp::TestDir, PathBuf) {
+    let base = crate::temp::TestDir::new(label);
+    let path = base.path().to_path_buf();
+    (base, path)
+}
+
+fn runtime_root(label: &str) -> (impl Sized, PathBuf) {
+    let (base, base_path) = short_test_dir(label);
+    let root = base_path.join("runtime");
+    fs::create_dir_all(&root).unwrap();
+    (base, root)
+}
+
+fn shell(id: u64) -> ShellId {
+    ShellId::parse_decimal(&id.to_string()).expect("valid shell id")
+}
+
+fn spawn_terminal(
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    cols: u16,
+    rows: u16,
+    shell: &str,
+    args: &[&str],
+) -> ShellId {
+    let mut command = portable_pty::CommandBuilder::new(shell);
+    command.args(args);
+    let tab = PtyTab::spawn_command_with_recording(
+        cols,
+        rows,
+        Path::new(shell),
+        command,
+        None,
+        RecorderOptions::default(),
+    )
+    .unwrap();
+    let id = app.insert_shell(tab, pane);
+    app.set_kind_in(pane, pane::Kind::Shell(id));
+    id
+}
+
+fn spawn_idle_terminal(app: &mut App, pane: crate::bsp::PaneId, cols: u16, rows: u16) -> ShellId {
+    if cfg!(windows) {
+        spawn_terminal(
+            app,
+            pane,
+            cols,
+            rows,
+            "cmd.exe",
+            &["/d", "/c", "ping -n 30 127.0.0.1 >nul"],
+        )
+    } else {
+        spawn_terminal(app, pane, cols, rows, "/bin/sh", &["-c", "sleep 30"])
+    }
+}
+
+fn spawn_exit_terminal(app: &mut App, pane: crate::bsp::PaneId, marker: &str) -> ShellId {
+    if cfg!(windows) {
+        spawn_terminal(
+            app,
+            pane,
+            80,
+            24,
+            "cmd.exe",
+            &["/d", "/c", &format!("echo {marker}")],
+        )
+    } else {
+        spawn_terminal(
+            app,
+            pane,
+            80,
+            24,
+            "/bin/sh",
+            &["-c", &format!("printf {marker}")],
+        )
+    }
+}
+
+fn wait_for_capture(
+    app: &mut App,
+    id: ShellId,
+    what: &str,
+    mut ready: impl FnMut(&TerminalCapture) -> bool,
+) -> TerminalCapture {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.pump_shells();
+        let capture = app
+            .capture_terminal(id)
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+        if ready(&capture) {
+            return capture;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}; last capture: {capture:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn drive_client<T: Send + 'static>(
+    ipc: &mut AppIpc,
+    app: &mut App,
+    label: &str,
+    f: impl FnOnce(DiscoveredInstance) -> T + Send + 'static,
+) -> T {
+    let instance = ipc.instance().expect("active ipc instance").clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let result = f(instance);
+        let _ = tx.send(result);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        ipc.dispatch_pending(app);
+        match rx.try_recv() {
+            Ok(result) => {
+                handle.join().unwrap();
+                return result;
+            }
+            Err(TryRecvError::Disconnected) => {
+                let _ = handle.join();
+                panic!("{label}: client thread panicked");
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        assert!(Instant::now() < deadline, "{label}: watchdog expired");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn drive_cli(
+    targets: &mut [(&mut AppIpc, &mut App)],
+    config: &CliConfig,
+    args: &[&str],
+) -> (i32, String, String) {
+    let argv: Vec<OsString> = args.iter().map(Into::into).collect();
+    let config = config.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_terminal_cli_with(&argv, &config, &mut out, &mut err);
+        let _ = tx.send((code, out, err));
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for (ipc, app) in targets.iter_mut() {
+            ipc.dispatch_pending(app);
+        }
+        match rx.try_recv() {
+            Ok((code, out, err)) => {
+                handle.join().unwrap();
+                return (
+                    code,
+                    String::from_utf8(out).expect("utf8 stdout"),
+                    String::from_utf8(err).expect("utf8 stderr"),
+                );
+            }
+            Err(TryRecvError::Disconnected) => {
+                let _ = handle.join();
+                panic!("CLI thread panicked");
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        assert!(Instant::now() < deadline, "CLI watchdog expired");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn config_for(root: &Path) -> CliConfig {
+    CliConfig {
+        runtime_root: Some(root.to_path_buf()),
+        ..CliConfig::default()
+    }
+}
+
+fn entry(terminals: &[crate::ipc::RemoteTerminal], id: ShellId) -> &crate::ipc::RemoteTerminal {
+    terminals
+        .iter()
+        .find(|terminal| terminal.summary.id == id)
+        .unwrap_or_else(|| panic!("terminal {id} missing from {terminals:?}"))
+}
+
+#[test]
+fn app_ipc_dispatches_real_list_and_capture_across_terminal_kinds() {
+    let (_base, root) = runtime_root("app-ipc-real");
+    let mut app = App::new();
+    let first_pane = app.win.layout.focus();
+    let second_pane = app
+        .split_focused_layout(crate::bsp::Dir::Horizontal, 0.6)
+        .expect("split layout");
+    let running = spawn_idle_terminal(&mut app, first_pane, 80, 24);
+    app.rename_shell(running, Some("Build".into())).unwrap();
+    let detached = spawn_idle_terminal(&mut app, first_pane, 72, 20);
+    assert!(app.detach_terminal(first_pane, detached));
+    let shared = {
+        let tab = app.spawn_shell(&crate::shell::executable()).unwrap();
+        app.insert_shared_shell(tab)
+    };
+    let exited = spawn_exit_terminal(&mut app, second_pane, "EXITED_MARKER");
+    let unavailable = app.insert_missing_shell(
+        second_pane,
+        PathBuf::from("missing-shell"),
+        "could not start".into(),
+    );
+    app.ws
+        .shells
+        .get_mut(&running)
+        .unwrap()
+        .feed("héllo 世界 e\u{301}\r\nsecond\r\n".as_bytes());
+    wait_for_capture(&mut app, exited, "exited retained", |cap| {
+        cap.terminal.status == TerminalStatus::Exited
+            && cap
+                .rows
+                .iter()
+                .any(|row| row.text.contains("EXITED_MARKER"))
+    });
+
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().clone();
+    let directory = ipc.instance().unwrap().directory().to_path_buf();
+    let listed = drive_client(&mut ipc, &mut app, "list", |instance| {
+        request_list(&instance, Duration::from_secs(2)).unwrap()
+    });
+    assert_eq!(listed.terminals.len(), 5, "{listed:?}");
+    assert_eq!(entry(&listed.terminals, running).summary.title, "Build");
+    assert_eq!(
+        entry(&listed.terminals, running).summary.placement,
+        TerminalPlacement::Attached { placements: 1 }
+    );
+    assert_eq!(
+        entry(&listed.terminals, detached).summary.placement,
+        TerminalPlacement::Detached
+    );
+    assert_eq!(
+        entry(&listed.terminals, shared).summary.placement,
+        TerminalPlacement::Attached { placements: 2 }
+    );
+    assert_eq!(
+        entry(&listed.terminals, exited).summary.status,
+        TerminalStatus::Exited
+    );
+    assert_eq!(
+        entry(&listed.terminals, unavailable).summary.status,
+        TerminalStatus::Unavailable
+    );
+    assert_eq!(
+        entry(&listed.terminals, unavailable).summary.dimensions,
+        None
+    );
+
+    for (id, expected_placement) in [
+        (running, TerminalPlacement::Attached { placements: 1 }),
+        (detached, TerminalPlacement::Detached),
+        (shared, TerminalPlacement::Attached { placements: 2 }),
+    ] {
+        let target = QualifiedTerminalId::new(instance_id.clone(), id);
+        let captured = drive_client(&mut ipc, &mut app, "capture", move |instance| {
+            request_capture(&instance, &target, Duration::from_secs(2)).unwrap()
+        });
+        assert_eq!(captured.capture.terminal.placement, expected_placement);
+        if id == running {
+            assert!(captured
+                .capture
+                .rows
+                .iter()
+                .any(|row| row.text.contains("héllo 世界 e\u{301}")));
+            assert!(captured.capture.rows.iter().any(|row| row.text == "second"));
+        }
+    }
+    let exited_target = QualifiedTerminalId::new(instance_id.clone(), exited);
+    let exited_capture = drive_client(&mut ipc, &mut app, "capture exited", move |instance| {
+        request_capture(&instance, &exited_target, Duration::from_secs(2)).unwrap()
+    });
+    assert_eq!(
+        exited_capture.capture.terminal.status,
+        TerminalStatus::Exited
+    );
+    assert!(exited_capture
+        .capture
+        .rows
+        .iter()
+        .any(|row| row.text.contains("EXITED_MARKER")));
+
+    let unavailable_target = QualifiedTerminalId::new(instance_id.clone(), unavailable);
+    let unavailable_error =
+        drive_client(&mut ipc, &mut app, "capture unavailable", move |instance| {
+            request_capture(&instance, &unavailable_target, Duration::from_secs(2))
+                .unwrap_err()
+                .wire_error()
+                .map(|error| error.code)
+        });
+    assert_eq!(unavailable_error, Some(WireErrorCode::UnavailableTerminal));
+
+    let unknown_target = QualifiedTerminalId::new(instance_id.clone(), shell(999));
+    let unknown_error = drive_client(&mut ipc, &mut app, "capture unknown", move |instance| {
+        request_capture(&instance, &unknown_target, Duration::from_secs(2))
+            .unwrap_err()
+            .wire_error()
+            .map(|error| error.code)
+    });
+    assert_eq!(unknown_error, Some(WireErrorCode::UnknownTerminal));
+
+    ipc.shutdown();
+    assert!(!directory.exists(), "shutdown removes runtime artifact");
+    assert!(!ipc.is_active());
+    ipc.shutdown();
+}
+
+#[test]
+fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
+    let (_base, root) = runtime_root("app-cli-output");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let running = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(running, Some("Unicode".into())).unwrap();
+    let detached = spawn_idle_terminal(&mut app, pane, 60, 18);
+    assert!(app.detach_terminal(pane, detached));
+    let exited = spawn_exit_terminal(&mut app, pane, "CLI_EXIT_MARKER");
+    let unavailable = app.insert_missing_shell(
+        pane,
+        PathBuf::from("missing-cli-shell"),
+        "could not start".into(),
+    );
+    app.ws
+        .shells
+        .get_mut(&running)
+        .unwrap()
+        .feed("héllo 世界 e\u{301}\r\nsecond line\r\n".as_bytes());
+    wait_for_capture(&mut app, exited, "exited ready", |cap| {
+        cap.terminal.status == TerminalStatus::Exited
+            && cap
+                .rows
+                .iter()
+                .any(|row| row.text.contains("CLI_EXIT_MARKER"))
+    });
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().clone();
+    let config = config_for(&root);
+    let running_id = format!("{instance_id}:{running}");
+
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    let running_line = lines
+        .iter()
+        .find(|line| line.starts_with(&format!("{running_id}\t")))
+        .expect("running line");
+    assert!(
+        running_line.contains("\tUnicode\trunning\t80x24\tattached(1)"),
+        "{running_line}"
+    );
+    let detached_id = format!("{instance_id}:{detached}");
+    assert!(lines
+        .iter()
+        .any(|line| line.starts_with(&detached_id) && line.ends_with("\tdetached")));
+    let exited_id = format!("{instance_id}:{exited}");
+    assert!(lines
+        .iter()
+        .any(|line| line.starts_with(&exited_id) && line.contains("\texited\t")));
+    let unavailable_id = format!("{instance_id}:{unavailable}");
+    assert!(lines
+        .iter()
+        .any(|line| line.starts_with(&unavailable_id) && line.contains("\tunavailable\t-\t")));
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["incomplete"], false);
+    let terminals = json["terminals"].as_array().unwrap();
+    assert_eq!(terminals.len(), 4);
+    let running_json = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == running_id)
+        .expect("running json");
+    assert_eq!(running_json["title"], "Unicode");
+    assert_eq!(running_json["status"], "running");
+    assert_eq!(running_json["dimensions"]["columns"], 80);
+    assert_eq!(running_json["dimensions"]["rows"], 24);
+    assert_eq!(running_json["placement"]["kind"], "attached");
+    assert_eq!(running_json["placement"]["placements"], 1);
+    let detached_json = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == detached_id)
+        .expect("detached json");
+    assert_eq!(detached_json["placement"]["kind"], "detached");
+    let unavailable_json = terminals
+        .iter()
+        .find(|terminal| terminal["id"] == unavailable_id)
+        .expect("unavailable json");
+    assert_eq!(unavailable_json["status"], "unavailable");
+    assert!(unavailable_json["dimensions"].is_null());
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &running_id],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert!(
+        !stdout.contains('\x1b'),
+        "plain capture must not contain ANSI styling"
+    );
+    assert!(
+        !stdout.starts_with('{'),
+        "plain capture must not be a JSON wrapper"
+    );
+    let lines: Vec<_> = stdout.lines().collect();
+    let first = lines
+        .iter()
+        .position(|line| line.contains("héllo 世界 e\u{301}"))
+        .expect("unicode row");
+    let second = lines
+        .iter()
+        .position(|line| *line == "second line")
+        .expect("second row");
+    assert_eq!(second, first + 1, "physical row order: {stdout:?}");
+    assert_eq!(lines.len(), 24, "all physical rows, one line each");
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &running_id, "--json"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let capture: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(capture["id"], running_id);
+    assert_eq!(capture["instance_id"], instance_id.to_string());
+    assert_eq!(capture["terminal"]["status"], "running");
+    assert_eq!(capture["alternate"], false);
+    let rows = capture["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 24);
+    assert!(rows.iter().any(|row| row["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("世界"))));
+    assert!(capture["cursor"]["visible"].is_boolean());
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &unavailable_id],
+    );
+    assert_eq!(code, EXIT_UNAVAILABLE, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("unavailable"), "{stderr}");
+
+    let unknown_id = format!("{instance_id}:999");
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &unknown_id],
+    );
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("does not exist"), "{stderr}");
+
+    let stale_id = format!("{}:{}", InstanceId::generate(), running);
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", &stale_id],
+    );
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("stale"), "{stderr}");
+
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["capture", "0"]);
+    assert_eq!(code, EXIT_USAGE, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("ambiguous"), "{stderr}");
+}
+
+#[test]
+fn cli_routes_multiple_instances_by_qualified_identity_and_rejects_stale_ids() {
+    let (_base, root) = runtime_root("app-cli-multi");
+    let mut app_a = App::new();
+    let pane_a = app_a.win.layout.focus();
+    let term_a = spawn_idle_terminal(&mut app_a, pane_a, 80, 24);
+    app_a
+        .ws
+        .shells
+        .get_mut(&term_a)
+        .unwrap()
+        .feed(b"FIRST_INSTANCE_MARKER\r\n");
+    let mut app_b = App::new();
+    let pane_b = app_b.win.layout.focus();
+    let term_b = spawn_idle_terminal(&mut app_b, pane_b, 80, 24);
+    app_b
+        .ws
+        .shells
+        .get_mut(&term_b)
+        .unwrap()
+        .feed(b"SECOND_INSTANCE_MARKER\r\n");
+    let mut ipc_a = AppIpc::start_in(&root).unwrap();
+    let mut ipc_b = AppIpc::start_in(&root).unwrap();
+    let id_a = format!("{}:{term_a}", ipc_a.instance_id());
+    let id_b = format!("{}:{term_b}", ipc_b.instance_id());
+    assert_ne!(ipc_a.instance_id(), ipc_b.instance_id());
+    let config = config_for(&root);
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["list", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let terminals = json["terminals"].as_array().unwrap();
+    assert_eq!(terminals.len(), 2, "{json}");
+    assert!(terminals.iter().any(|t| t["id"] == id_a));
+    assert!(terminals.iter().any(|t| t["id"] == id_b));
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", &id_a],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("FIRST_INSTANCE_MARKER"));
+    assert!(!stdout.contains("SECOND_INSTANCE_MARKER"));
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", &id_b],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("SECOND_INSTANCE_MARKER"));
+    assert!(!stdout.contains("FIRST_INSTANCE_MARKER"));
+
+    ipc_a.shutdown();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_b, &mut app_b)],
+        &config,
+        &["capture", &id_a],
+    );
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("stale"), "{stderr}");
+}
+
+#[test]
+fn cli_partial_discovery_and_inventory_deadlines_are_bounded_and_explicit() {
+    let (_base, root) = runtime_root("app-cli-partial");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let terminal = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.ws
+        .shells
+        .get_mut(&terminal)
+        .unwrap()
+        .feed(b"HEALTHY_DURING_PARTIAL\r\n");
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let healthy_id = format!("{}:{terminal}", ipc.instance_id());
+    let stalled = stalled_probe_artifact(&root, "zzzz-stalled");
+    let mut config = config_for(&root);
+    config.discovery_timeout = Duration::from_millis(180);
+
+    let start = Instant::now();
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(stdout.contains(&healthy_id), "{stdout}");
+    assert!(stderr.contains("discovery incomplete"), "{stderr}");
+    assert!(stderr.contains("deadline"), "{stderr}");
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["incomplete"], true);
+    assert_eq!(json["discovery_incomplete"]["reason"], "deadline");
+    assert_eq!(json["discovery_incomplete"]["unchecked"], 1);
+    assert_eq!(json["terminals"].as_array().unwrap().len(), 1);
+    assert_eq!(json["terminals"][0]["id"], healthy_id);
+    assert!(stderr.contains("discovery incomplete"), "{stderr}");
+
+    drop(stalled);
+    drop(ipc);
+    drop(app);
+
+    let (_base, root) = runtime_root("app-cli-inventory-deadline");
+    let mut healthy_app = App::new();
+    let pane = healthy_app.win.layout.focus();
+    let term = spawn_idle_terminal(&mut healthy_app, pane, 80, 24);
+    healthy_app
+        .ws
+        .shells
+        .get_mut(&term)
+        .unwrap()
+        .feed(b"HEALTHY_INVENTORY_MARKER\r\n");
+    let mut healthy_ipc = AppIpc::start_in(&root).unwrap();
+    let healthy_terminal = format!("{}:{term}", healthy_ipc.instance_id());
+    let mut stalled_ipcs = Vec::new();
+    let mut stalled_apps = Vec::new();
+    for _ in 0..3 {
+        stalled_ipcs.push(AppIpc::start_in(&root).unwrap());
+        stalled_apps.push(App::new());
+    }
+    let mut config = config_for(&root);
+    config.discovery_timeout = Duration::from_millis(500);
+    config.inventory_instance_timeout = Duration::from_millis(120);
+    config.inventory_aggregate_timeout = Duration::from_millis(300);
+
+    let start = Instant::now();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut healthy_ipc, &mut healthy_app)],
+        &config,
+        &["list", "--json"],
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(900),
+        "aggregate inventory deadline was not bounded: {elapsed:?}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["incomplete"], true);
+    assert_eq!(json["terminals"].as_array().unwrap().len(), 1, "{json}");
+    assert_eq!(json["terminals"][0]["id"], healthy_terminal);
+    let failures = json["failed_instances"].as_array().unwrap();
+    assert_eq!(failures.len(), 3, "{json}");
+    assert!(failures.iter().all(|failure| failure["kind"] == "timeout"));
+    assert!(stderr.contains("timeout"), "{stderr}");
+    drop(stalled_ipcs);
+    drop(stalled_apps);
+    drop(healthy_ipc);
+    drop(healthy_app);
+}
+
+#[test]
+fn app_ipc_skips_cancelled_requests_and_bounds_saturation_work() {
+    let (_base, root) = runtime_root("app-ipc-cancel");
+    let mut app = App::new();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance = ipc.instance().unwrap().clone();
+
+    let cancelled = {
+        let instance = instance.clone();
+        let handle = thread::spawn(move || request_list(&instance, Duration::from_millis(60)));
+        let result = handle.join().unwrap();
+        assert!(result.is_err(), "short client deadline must fail");
+        result
+    };
+    assert!(cancelled.is_err());
+    thread::sleep(Duration::from_millis(80));
+    let report = ipc.dispatch_pending(&mut app);
+    assert_eq!(report.handled, 0, "cancelled request must be skipped");
+
+    let listed = drive_client(&mut ipc, &mut app, "post-cancel", |instance| {
+        request_list(&instance, Duration::from_secs(2)).unwrap()
+    });
+    assert!(listed.terminals.is_empty());
+
+    let mut handles = Vec::new();
+    for _ in 0..MAX_DISPATCH_PER_ITERATION {
+        let instance = instance.clone();
+        handles.push(thread::spawn(move || {
+            request_list(&instance, Duration::from_secs(2)).unwrap()
+        }));
+    }
+    // Let all bounded-connection workers queue their request before one batch.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    thread::sleep(Duration::from_millis(180));
+    let report = ipc.dispatch_pending(&mut app);
+    assert_eq!(report.handled, MAX_DISPATCH_PER_ITERATION, "{report:?}");
+    assert!(report.saturated);
+    let mut completed = report.handled;
+    while completed < handles.len() {
+        let report = ipc.dispatch_pending(&mut app);
+        completed += report.handled;
+        assert!(
+            Instant::now() < deadline,
+            "saturated requests did not complete"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    for handle in handles {
+        assert!(handle.join().unwrap().terminals.is_empty());
+    }
+    ipc.shutdown();
+}
+
+#[test]
+fn app_ipc_idle_responsiveness_startup_failure_and_shutdown() {
+    let (_base, root) = runtime_root("app-ipc-idle");
+    let mut app = App::new();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance = ipc.instance().unwrap().clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let result = request_list(&instance, Duration::from_secs(2));
+        let _ = tx.send(result);
+    });
+    let poll = app
+        .next_wakeup()
+        .map_or(ipc.poll_interval(), |wake| wake.min(ipc.poll_interval()));
+    assert_eq!(poll, APP_IPC_POLL_INTERVAL.min(poll));
+    let start = Instant::now();
+    let mut iterations = 0usize;
+    loop {
+        ipc.dispatch_pending(&mut app);
+        if let Ok(result) = rx.try_recv() {
+            assert!(result.is_ok());
+            break;
+        }
+        iterations += 1;
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "idle request stalled"
+        );
+        thread::sleep(poll);
+    }
+    let elapsed = start.elapsed();
+    handle.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "idle latency {elapsed:?}"
+    );
+    assert!(iterations < 64, "idle loop spun {iterations} times");
+    assert!(APP_IPC_POLL_INTERVAL <= Duration::from_millis(50));
+    ipc.shutdown();
+    assert!(!root.join(ipc.instance_id().to_string()).exists());
+
+    let (_base, base) = short_test_dir("app-ipc-startup-failure");
+    let blocker = base.join("not-a-directory");
+    fs::write(&blocker, b"blocker").unwrap();
+    assert!(AppIpc::start_in(&blocker).is_err());
+    let mut still_usable = App::new();
+    let _ = still_usable.tick();
+    assert!(!still_usable.quit, "IPC startup failure must not exit app");
+
+    let (_base, root) = runtime_root("app-ipc-shutdown");
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let directory = ipc.instance().unwrap().directory().to_path_buf();
+    assert!(directory.exists());
+    ipc.shutdown();
+    assert!(!directory.exists());
+    assert!(!ipc.is_active());
+    ipc.shutdown();
+    drop(ipc);
+    let outcome = discover_instances_in(&root, Duration::from_millis(200)).unwrap();
+    assert!(outcome.live.is_empty(), "{outcome:?}");
+    assert!(outcome.incomplete.is_none(), "{outcome:?}");
+}
+
+#[test]
+fn cli_argument_parsing_is_strict_and_qualification_is_required() {
+    let args = |parts: &[&str]| parts.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(
+        parse_terminal_command(&args(&["list"])).unwrap(),
+        TerminalCommand::List { json: false }
+    );
+    assert_eq!(
+        parse_terminal_command(&args(&["list", "--json"])).unwrap(),
+        TerminalCommand::List { json: true }
+    );
+    let id = "0123456789abcdef0123456789abcdef:7";
+    assert_eq!(
+        parse_terminal_command(&args(&["capture", id])).unwrap(),
+        TerminalCommand::Capture {
+            terminal: QualifiedTerminalId::parse(id).unwrap(),
+            json: false
+        }
+    );
+    assert_eq!(
+        parse_terminal_command(&args(&["capture", "--json", id])).unwrap(),
+        TerminalCommand::Capture {
+            terminal: QualifiedTerminalId::parse(id).unwrap(),
+            json: true
+        }
+    );
+    assert_eq!(
+        parse_terminal_command(&args(&["--help"])).unwrap(),
+        TerminalCommand::Help
+    );
+    for invalid in [
+        vec![],
+        vec!["other"],
+        vec!["list", "--bad"],
+        vec!["list", "--json", "--json"],
+        vec!["capture"],
+        vec!["capture", "0"],
+        vec!["capture", "12345"],
+        vec!["capture", id, "extra"],
+        vec!["capture", id, "--bad"],
+        vec!["capture", "not-an-id"],
+    ] {
+        assert!(
+            parse_terminal_command(&args(&invalid)).is_err(),
+            "expected parse failure for {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_no_instances_and_no_terminals_are_distinct_failures() {
+    let (_base, root) = runtime_root("app-cli-empty");
+    let config = config_for(&root);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(&[OsString::from("list")], &config, &mut out, &mut err);
+    assert_eq!(code, EXIT_NO_INSTANCES);
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert!(String::from_utf8_lossy(&err).contains("no running"));
+
+    let mut app = App::new();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
+    assert_eq!(code, EXIT_NO_TERMINALS, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("no terminals"), "{stderr}");
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, EXIT_NO_TERMINALS, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(json["terminals"].as_array().unwrap().is_empty());
+    assert_eq!(json["incomplete"], false);
+    assert!(stderr.contains("no terminals"), "{stderr}");
+    assert_eq!(EXIT_REQUEST, 9);
+}

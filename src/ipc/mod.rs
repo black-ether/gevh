@@ -9,6 +9,8 @@
 //! processes running as the current local user. Terminal content can be
 //! sensitive and is not encrypted between processes of the same user.
 
+mod app;
+mod cli;
 mod client;
 mod discovery;
 mod identity;
@@ -16,12 +18,20 @@ mod protocol;
 mod server;
 mod transport;
 
+pub use app::{AppIpc, DispatchReport, APP_IPC_POLL_INTERVAL, MAX_DISPATCH_PER_ITERATION};
+pub use cli::{
+    parse_terminal_command, run_terminal_cli, run_terminal_cli_with, terminal_help, CliConfig,
+    CliParseError, TerminalCommand, EXIT_DISCOVERY, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_OK,
+    EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE,
+    INVENTORY_AGGREGATE_TIMEOUT, INVENTORY_INSTANCE_TIMEOUT,
+};
+
 pub use client::{
     request_capture, request_list, ClientError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 pub use discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
-    DiscoveryOutcome, InstanceDescriptor,
+    DiscoveryIncomplete, DiscoveryOutcome, InstanceDescriptor,
 };
 pub use identity::{InstanceId, QualifiedIdError, QualifiedTerminalId};
 pub use protocol::{
@@ -37,3 +47,5 @@ pub use server::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::stalled_probe_artifact;

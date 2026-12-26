@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -73,6 +73,43 @@ fn runtime_root(label: &str) -> (impl Sized, PathBuf) {
     let root = base_path.join("runtime");
     fs::create_dir_all(&root).unwrap();
     (base, root)
+}
+
+pub(crate) struct StalledProbeArtifact {
+    directory: PathBuf,
+    acceptor: Option<(transport::Acceptor, transport::AcceptorWake)>,
+}
+
+impl Drop for StalledProbeArtifact {
+    fn drop(&mut self) {
+        self.acceptor.take();
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// A valid runtime artifact whose endpoint listens but never accepts the
+/// discovery probe, giving a deterministic deadline consumer on every platform.
+pub(crate) fn stalled_probe_artifact(root: &Path, name: &str) -> StalledProbeArtifact {
+    let directory = root.join(name);
+    fs::create_dir_all(&directory).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        directory.join(crate::temp::ARTIFACT_MARKER),
+        crate::temp::artifact_marker_contents(crate::app_data::TMP_RUNTIME),
+    )
+    .unwrap();
+    fs::write(directory.join(crate::temp::ARTIFACT_LOCK), b"").unwrap();
+    let descriptor = build_descriptor(&directory, InstanceId::generate()).unwrap();
+    let acceptor = transport::bind(&descriptor.endpoint, 1).unwrap();
+    write_instance_descriptor(&directory, &descriptor).unwrap();
+    StalledProbeArtifact {
+        directory,
+        acceptor: Some(acceptor),
+    }
 }
 
 fn shell(id: u64) -> ShellId {
@@ -1814,9 +1851,14 @@ fn discovery_reports_aggregate_deadline_for_multiple_stalled_endpoints() {
         .map(|_| unix_test_support::stalled_listener(&root))
         .collect::<Vec<_>>();
     let start = Instant::now();
-    let error = discover_instances_in(&root, Duration::from_millis(250)).unwrap_err();
+    let outcome = discover_instances_in(&root, Duration::from_millis(250)).unwrap();
     let elapsed = start.elapsed();
-    assert!(matches!(error, DiscoveryError::Deadline), "{error:?}");
+    assert!(outcome.live.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.incomplete,
+        Some(DiscoveryIncomplete::Deadline { unchecked: 3 }),
+        "{outcome:?}"
+    );
     assert!(
         elapsed >= Duration::from_millis(150),
         "aggregate discovery returned before its deadline: {elapsed:?}"
@@ -1826,6 +1868,45 @@ fn discovery_reports_aggregate_deadline_for_multiple_stalled_endpoints() {
         "aggregate discovery grew across stalled endpoints: {elapsed:?}"
     );
     drop(stalled);
+}
+
+#[test]
+fn partial_discovery_retains_healthy_instances_and_marks_incomplete() {
+    let (_base, root) = runtime_root("ipc-partial-healthy-first");
+    let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let healthy = server.instance().unwrap().instance_id().clone();
+    let stalled = stalled_probe_artifact(&root, "zzzz-stalled");
+    let start = Instant::now();
+    let outcome = discover_instances_in(&root, Duration::from_millis(220)).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(outcome.live.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.live[0].instance_id(), &healthy);
+    assert_eq!(
+        outcome.incomplete,
+        Some(DiscoveryIncomplete::Deadline { unchecked: 1 }),
+        "{outcome:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(800),
+        "partial discovery elapsed {elapsed:?}"
+    );
+    drop(stalled);
+    drop(_dispatcher);
+    server.shutdown();
+
+    let (_base, root) = runtime_root("ipc-partial-stalled-first");
+    let stalled = stalled_probe_artifact(&root, "0000-stalled");
+    let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let outcome = discover_instances_in(&root, Duration::from_millis(160)).unwrap();
+    assert!(outcome.live.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.incomplete,
+        Some(DiscoveryIncomplete::Deadline { unchecked: 2 }),
+        "{outcome:?}"
+    );
+    drop(stalled);
+    drop(_dispatcher);
+    server.shutdown();
 }
 
 #[cfg(unix)]
@@ -1901,9 +1982,14 @@ fn discovery_deadline_is_explicit_for_connectable_silent_endpoint() {
     let (_base, root) = runtime_root("ipc-discovery-silent");
     let (runtime, _descriptor, listener) = unix_test_support::raw_listener_artifact(&root);
     let start = Instant::now();
-    let error = discover_instances_in(&root, Duration::from_millis(180)).unwrap_err();
+    let outcome = discover_instances_in(&root, Duration::from_millis(180)).unwrap();
     let elapsed = start.elapsed();
-    assert!(matches!(error, DiscoveryError::Deadline), "{error:?}");
+    assert!(outcome.live.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.incomplete,
+        Some(DiscoveryIncomplete::Deadline { unchecked: 1 }),
+        "{outcome:?}"
+    );
     assert!(
         elapsed >= Duration::from_millis(100),
         "discovery silent probe returned early: {elapsed:?}"
@@ -2154,14 +2240,18 @@ fn measure_discovery_deadline_behavior() {
     let start = Instant::now();
     let aggregate = discover_instances_in(&root, Duration::from_millis(250));
     println!(
-        "discovery over 3 stalled endpoints budget 250ms: elapsed {:.3}ms result {:?}",
+        "discovery over 3 stalled endpoints budget 250ms: elapsed {:.3}ms live={} incomplete={:?}",
         start.elapsed().as_secs_f64() * 1000.0,
+        aggregate.as_ref().map_or(0, |outcome| outcome.live.len()),
         aggregate
             .as_ref()
-            .map(|_| "ok")
-            .map_err(|error| error.to_string())
+            .ok()
+            .and_then(|outcome| outcome.incomplete)
     );
-    assert!(matches!(aggregate, Err(DiscoveryError::Deadline)));
+    assert_eq!(
+        aggregate.unwrap().incomplete,
+        Some(DiscoveryIncomplete::Deadline { unchecked: 3 })
+    );
     drop(stalled);
 
     let (first, first_dispatcher) = TerminalServer::start_in(&root).unwrap();
