@@ -28,6 +28,8 @@ pub const DEFAULT_CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EXCESS_CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_EXCESS_CONNECTION_QUEUE: usize = 8;
+const REJECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[cfg(test)]
 static FAIL_NEXT_START_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
@@ -146,6 +148,7 @@ struct ServerInner {
     wake: AcceptorWake,
     listener: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
+    reject: Option<JoinHandle<()>>,
     context: Arc<ServerContext>,
 }
 
@@ -242,6 +245,7 @@ struct ServerContext {
     limits: ServerLimits,
     stop: Arc<AtomicBool>,
     request_tx: SyncSender<QueuedOperation>,
+    reject_tx: SyncSender<Arc<dyn LocalStream>>,
     response_slots: Arc<ResponseSlots>,
     queue: Mutex<ConnectionQueue>,
     ready: Condvar,
@@ -379,7 +383,10 @@ impl TerminalServer {
         let directory = runtime.path().to_path_buf();
         let instance_id = InstanceId::generate();
         let descriptor = build_descriptor(&directory, instance_id.clone())?;
-        let max_pipe_instances = limits.max_connections.saturating_add(2);
+        let max_pipe_instances = limits
+            .max_connections
+            .saturating_add(MAX_EXCESS_CONNECTION_QUEUE)
+            .saturating_add(2);
         let (acceptor, wake) = match transport::bind(&descriptor.endpoint, max_pipe_instances) {
             Ok(bound) => bound,
             Err(error) => {
@@ -419,6 +426,7 @@ impl TerminalServer {
         }
 
         let (request_tx, request_rx) = mpsc::sync_channel(limits.max_pending_requests);
+        let (reject_tx, reject_rx) = mpsc::sync_channel(MAX_EXCESS_CONNECTION_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let response_slots = Arc::new(ResponseSlots::new(limits.max_pending_responses));
         let context = Arc::new(ServerContext {
@@ -426,6 +434,7 @@ impl TerminalServer {
             limits,
             stop: Arc::clone(&stop),
             request_tx,
+            reject_tx,
             response_slots,
             queue: Mutex::new(ConnectionQueue {
                 connections: VecDeque::new(),
@@ -462,6 +471,28 @@ impl TerminalServer {
             }
         }
 
+        let reject_context = Arc::clone(&context);
+        let reject = match thread::Builder::new()
+            .name("gevh-ipc-reject".into())
+            .spawn(move || reject_loop(reject_context, reject_rx))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                stop.store(true, Ordering::Release);
+                context.cancel_active_streams();
+                context.close_queued();
+                context.wake_workers();
+                wake.wake();
+                let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+                for handle in workers {
+                    join_bounded(handle, deadline);
+                }
+                drop(acceptor);
+                drop(runtime);
+                return Err(ServerError::Io(error));
+            }
+        };
+
         let listener_context = Arc::clone(&context);
         let listener_stop = Arc::clone(&stop);
         let listener = match thread::Builder::new()
@@ -479,6 +510,7 @@ impl TerminalServer {
                 for handle in workers {
                     join_bounded(handle, deadline);
                 }
+                join_bounded(reject, deadline);
                 drop(runtime);
                 return Err(ServerError::Io(error));
             }
@@ -493,6 +525,7 @@ impl TerminalServer {
                     wake,
                     listener: Some(listener),
                     workers,
+                    reject: Some(reject),
                     context,
                 }),
             },
@@ -538,6 +571,9 @@ impl TerminalServer {
         for worker in inner.workers.drain(..) {
             join_bounded(worker, join_deadline);
         }
+        if let Some(reject) = inner.reject.take() {
+            join_bounded(reject, join_deadline);
+        }
         let runtime = inner.runtime.take();
         drop(inner);
         drop(runtime);
@@ -577,7 +613,7 @@ fn listener_loop(mut acceptor: Acceptor, context: Arc<ServerContext>, stop: Arc<
                     break;
                 }
                 let Some(slot) = context.try_acquire_connection() else {
-                    reject_excess_connection(&context, &stream);
+                    reject_excess_connection(&context, stream);
                     continue;
                 };
                 let id = context.next_connection_id.fetch_add(1, Ordering::Relaxed);
@@ -630,7 +666,37 @@ fn worker_loop(context: Arc<ServerContext>) {
     }
 }
 
-fn reject_excess_connection(context: &ServerContext, stream: &Arc<dyn LocalStream>) {
+fn reject_excess_connection(context: &ServerContext, stream: Arc<dyn LocalStream>) {
+    // Hand excess connections to one bounded rejection worker so the listener
+    // never stalls draining a slow or silent client. When the bounded queue is
+    // saturated, close the excess stream immediately.
+    if let Err(TrySendError::Full(stream) | TrySendError::Disconnected(stream)) =
+        context.reject_tx.try_send(stream)
+    {
+        stream.cancel();
+    }
+}
+
+fn reject_loop(context: Arc<ServerContext>, receiver: Receiver<Arc<dyn LocalStream>>) {
+    #[cfg(test)]
+    let _thread_guard = ServerThreadGuard::start();
+    loop {
+        if context.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let stream = match receiver.recv_timeout(REJECT_POLL_INTERVAL) {
+            Ok(stream) => stream,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let id = context.next_connection_id.fetch_add(1, Ordering::Relaxed);
+        context.register_stream(id, &stream);
+        handle_excess_connection(&context, &stream);
+        context.remove_stream(id);
+    }
+}
+
+fn handle_excess_connection(context: &ServerContext, stream: &Arc<dyn LocalStream>) {
     let deadline = Instant::now()
         + context
             .limits
@@ -906,8 +972,16 @@ impl PendingOperation {
         self.queued.deadline
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.queued.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn is_deadline_expired(&self) -> bool {
+        Instant::now() >= self.queued.deadline
+    }
+
     pub fn is_expired(&self) -> bool {
-        self.queued.cancelled.load(Ordering::Acquire) || Instant::now() >= self.queued.deadline
+        self.is_cancelled() || self.is_deadline_expired()
     }
 
     pub fn respond(self, result: Result<OperationResult, TerminalAccessError>) -> RespondOutcome {

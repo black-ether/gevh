@@ -21,8 +21,8 @@ pub(crate) mod retention;
 pub(crate) use delivery::fail_next_input_writer_spawn;
 #[cfg(test)]
 pub(crate) use delivery::registry_scope;
-pub(crate) use delivery::{CloseReport, InputRejection};
-pub(crate) use input::{validate_paste_text, PasteRejection};
+pub(crate) use delivery::{CloseReport, InputOutcome, InputRejection, InputTicket};
+pub(crate) use input::{validate_paste_text, ExternalInputAction, InputKey, PasteRejection};
 pub(crate) use recording::{
     CaptureOptions, InputOrigin, RecorderOptions, StartInfo, TerminalRecorder,
 };

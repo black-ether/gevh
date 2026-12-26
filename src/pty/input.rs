@@ -1,11 +1,57 @@
 //! Input is negotiated on the reader thread. Never use a rendered frame for modes.
-use super::delivery::InputRejection;
+use super::delivery::{InputRejection, InputSegment, InputTicket};
 use super::emulator::{InputModes, MouseEncoding as Encoding, MouseTracking as Tracking};
 use super::recording::InputOrigin;
 use super::PtyTab;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseButton, MouseEventKind as Mouse,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputKey {
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    CtrlC,
+}
+
+impl InputKey {
+    fn event(self) -> KeyEvent {
+        match self {
+            Self::Enter => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Self::Escape => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Self::Tab => KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            Self::Backspace => KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            Self::Delete => KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            Self::Up => KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            Self::Down => KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            Self::Left => KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            Self::Right => KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            Self::Home => KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            Self::End => KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            Self::PageUp => KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            Self::PageDown => KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            Self::CtrlC => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalInputAction {
+    Run { text: String },
+    Send { text: String },
+    Key { key: InputKey },
+}
 
 /// Why a text paste was refused before any terminal write or recording event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +219,46 @@ impl PtyTab {
     pub(crate) fn paste(&mut self, text: &str) -> Result<(), InputRejection> {
         let payload = self.modes().paste(text, false)?;
         self.write(InputOrigin::Paste, payload)
+    }
+    /// Enqueue one external terminal-control operation using the same mode
+    /// snapshot, keyboard encoding, paste validation/framing and FIFO queue as
+    /// interactive input. Run text and its Enter action are encoded together
+    /// as one atomic operation so another input cannot interleave.
+    pub(crate) fn external_input(
+        &mut self,
+        action: ExternalInputAction,
+    ) -> Result<InputTicket, InputRejection> {
+        let modes = self.modes();
+        let segments = match action {
+            ExternalInputAction::Send { text } => {
+                let bytes = modes.paste(&text, false)?;
+                vec![InputSegment {
+                    origin: InputOrigin::Paste,
+                    bytes,
+                }]
+            }
+            ExternalInputAction::Run { text } => {
+                let bytes = modes.paste(&text, false)?;
+                let enter = encode_key(InputKey::Enter.event(), modes);
+                vec![
+                    InputSegment {
+                        origin: InputOrigin::Paste,
+                        bytes,
+                    },
+                    InputSegment {
+                        origin: InputOrigin::Key,
+                        bytes: enter,
+                    },
+                ]
+            }
+            ExternalInputAction::Key { key } => vec![InputSegment {
+                origin: InputOrigin::Key,
+                bytes: encode_key(key.event(), modes),
+            }],
+        };
+        let ticket = self.input.enqueue_segments(segments)?;
+        self.scroll_to(0);
+        Ok(ticket)
     }
     /// Validate Notepad content before acceptance, but defer the final mode
     /// snapshot, multiline check and framing to the writer immediately before
@@ -394,10 +480,7 @@ mod tests {
         let mut pad = KeyEvent::new(KeyCode::Char('9'), N);
         pad.state = KeyEventState::KEYPAD;
         assert_eq!(encode_key(pad, m), b"\x1bOy");
-        assert_eq!(
-            m.paste("a\nb", true).unwrap(),
-            b"\x1b[200~a\nb\x1b[201~"
-        );
+        assert_eq!(m.paste("a\nb", true).unwrap(), b"\x1b[200~a\nb\x1b[201~");
         emulator.feed(b"\x1b[?1000;1006h");
         assert_eq!(wheel(&emulator).unwrap(), b"\x1b[<65;4;5M");
         emulator.feed(b"\x1b[?1000;1007;1;2004l");
@@ -449,9 +532,7 @@ mod tests {
                 Err(PasteRejection::ControlCharacter('\0'))
             );
         }
-        assert!(framed
-            .paste("  café\tαβ😀\r\n\tindent\n", true)
-            .is_ok());
+        assert!(framed.paste("  café\tαβ😀\r\n\tindent\n", true).is_ok());
         assert_eq!(
             raw.paste("  café\tαβ😀\r\n\tindent\n", true),
             Err(PasteRejection::MultilineRequiresBracketedPaste)
@@ -470,5 +551,35 @@ mod tests {
             b"\x1b[200~a\nb\x1b[201~"
         );
         assert_eq!(disabled.paste("single", true).unwrap(), b"single");
+    }
+}
+
+#[cfg(test)]
+mod external_key_tests {
+    use super::*;
+
+    #[test]
+    fn supported_external_keys_reuse_terminal_encoding() {
+        let modes = InputModes::default();
+        let key = |key: InputKey| encode_key(key.event(), modes);
+        assert_eq!(key(InputKey::Enter), b"\r");
+        assert_eq!(key(InputKey::Escape), b"\x1b");
+        assert_eq!(key(InputKey::Tab), b"\t");
+        assert_eq!(key(InputKey::Backspace), b"\x7f");
+        assert_eq!(key(InputKey::Delete), b"\x1b[3~");
+        assert_eq!(key(InputKey::Up), b"\x1b[A");
+        assert_eq!(key(InputKey::Down), b"\x1b[B");
+        assert_eq!(key(InputKey::Right), b"\x1b[C");
+        assert_eq!(key(InputKey::Left), b"\x1b[D");
+        assert_eq!(key(InputKey::Home), b"\x1b[H");
+        assert_eq!(key(InputKey::End), b"\x1b[F");
+        assert_eq!(key(InputKey::PageUp), b"\x1b[5~");
+        assert_eq!(key(InputKey::PageDown), b"\x1b[6~");
+        assert_eq!(key(InputKey::CtrlC), [0x03]);
+        let cursor_modes = InputModes {
+            cursor: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(InputKey::Up.event(), cursor_modes), b"\x1bOA");
     }
 }

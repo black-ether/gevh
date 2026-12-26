@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 use super::discovery::{self, DiscoveredInstance};
 use super::identity::QualifiedTerminalId;
 use super::protocol::{
-    self, FrameError, Operation, RemoteTerminalCapture, RemoteTerminalList, ResponseOutcome,
-    WireError, WireErrorCode, WireRequest, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
+    self, FrameError, Operation, RemoteTerminalCapture, RemoteTerminalInput, RemoteTerminalList,
+    ResponseOutcome, WireError, WireErrorCode, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES,
+    MAX_RESPONSE_FRAME_BYTES,
 };
 use super::transport;
+use crate::TerminalInputAction;
 
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -20,6 +22,38 @@ pub enum ClientError {
     Protocol(WireError),
     Operation(WireError),
 }
+
+/// Input-request failure preserves whether the request could have been
+/// delivered. Once the complete request frame was sent, a lost response can
+/// never be treated as non-delivery or retried automatically.
+#[derive(Debug)]
+pub enum InputRequestError {
+    NotDelivered(ClientError),
+    Unknown(ClientError),
+}
+
+impl InputRequestError {
+    pub fn client_error(&self) -> &ClientError {
+        match self {
+            Self::NotDelivered(error) | Self::Unknown(error) => error,
+        }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown(_))
+    }
+}
+
+impl std::fmt::Display for InputRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotDelivered(error) => write!(f, "{error}"),
+            Self::Unknown(error) => write!(f, "delivery outcome unknown: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for InputRequestError {}
 
 impl ClientError {
     pub fn wire_error(&self) -> Option<&WireError> {
@@ -69,6 +103,8 @@ impl WireErrorCode {
             Self::InvalidTerminalId => "invalid_terminal_id",
             Self::UnknownTerminal => "unknown_terminal",
             Self::UnavailableTerminal => "unavailable_terminal",
+            Self::ExitedTerminal => "exited_terminal",
+            Self::InputRejected => "input_rejected",
             Self::EmulatorUnavailable => "emulator_unavailable",
             Self::CaptureGeometryLimit => "capture_geometry_limit",
             Self::CaptureWorkLimit => "capture_work_limit",
@@ -146,9 +182,9 @@ pub fn request_list(
     let request = WireRequest::list(instance.instance_id());
     match exchange(instance, request, &operation, timeout)? {
         ResponseOutcome::List(list) => Ok(list),
-        ResponseOutcome::Capture(_) => Err(ClientError::protocol(
+        ResponseOutcome::Capture(_) | ResponseOutcome::Input(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
-            "list request received a capture response",
+            "list request received a mismatched response",
         )),
     }
 }
@@ -164,9 +200,87 @@ pub fn request_capture(
     let request = WireRequest::capture(terminal);
     match exchange(instance, request, &operation, timeout)? {
         ResponseOutcome::Capture(capture) => Ok(capture),
-        ResponseOutcome::List(_) => Err(ClientError::protocol(
+        ResponseOutcome::List(_) | ResponseOutcome::Input(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
-            "capture request received a list response",
+            "capture request received a mismatched response",
         )),
+    }
+}
+
+/// Submit one terminal input operation and wait for its structured delivery
+/// outcome. Transport failure before the request frame is sent is not
+/// delivery; any transport or response loss after sending is unknown.
+pub fn request_input(
+    instance: &DiscoveredInstance,
+    terminal: &QualifiedTerminalId,
+    action: TerminalInputAction,
+    timeout: Duration,
+) -> Result<RemoteTerminalInput, InputRequestError> {
+    use InputRequestError::{NotDelivered, Unknown};
+
+    if timeout.is_zero() {
+        return Err(NotDelivered(ClientError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "local IPC deadline exceeded",
+        ))));
+    }
+    instance
+        .validate()
+        .map_err(|error| NotDelivered(error.into()))?;
+    discovery::validate_descriptor_socket(instance.descriptor())
+        .map_err(|error| NotDelivered(error.into()))?;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        NotDelivered(ClientError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout overflow",
+        )))
+    })?;
+    let stream = transport::connect(instance.endpoint(), deadline)
+        .map_err(|error| NotDelivered(error.into()))?;
+    let request = WireRequest::input_text(terminal, action.clone());
+    let body = protocol::encode_request(&request)
+        .map_err(|error| NotDelivered(ClientError::Protocol(error)))?;
+    protocol::write_frame(stream.as_ref(), &body, MAX_REQUEST_FRAME_BYTES, deadline)
+        .map_err(|error| Unknown(map_frame_error(error)))?;
+    let body = protocol::read_frame(stream.as_ref(), MAX_RESPONSE_FRAME_BYTES, deadline)
+        .map_err(|error| Unknown(map_frame_error(error)))?;
+    let response: WireResponse = match serde_json::from_slice(&body) {
+        Ok(response) => response,
+        Err(error) => {
+            return Err(Unknown(ClientError::Protocol(WireError::new(
+                WireErrorCode::BadRequest,
+                error.to_string(),
+            ))))
+        }
+    };
+    if response.v != protocol::PROTOCOL_VERSION {
+        return Err(NotDelivered(ClientError::Protocol(WireError::new(
+            WireErrorCode::UnsupportedVersion,
+            "response protocol version mismatch",
+        ))));
+    }
+    if &response.instance_id != instance.instance_id() {
+        return Err(NotDelivered(ClientError::Protocol(WireError::new(
+            WireErrorCode::InstanceMismatch,
+            "response came from a different gevh instance",
+        ))));
+    }
+    if let Some(error) = response.error {
+        return Err(NotDelivered(ClientError::Protocol(error)));
+    }
+    let operation = Operation::Input {
+        terminal: terminal.clone(),
+        action,
+    };
+    match protocol::decode_response(&body, instance.instance_id(), &operation) {
+        Ok(ResponseOutcome::Input(input)) => {
+            stream.cancel();
+            Ok(input)
+        }
+        Ok(_) => Err(Unknown(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "input request received a mismatched response",
+        ))),
+        Err(error) => Err(Unknown(ClientError::Protocol(error))),
     }
 }

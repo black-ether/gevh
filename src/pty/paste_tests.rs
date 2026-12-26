@@ -558,3 +558,93 @@ fn small_interactive_enqueue_latency_is_nonblocking() {
     let _ = finish(tab);
     let _ = std::fs::remove_dir_all(dir.path());
 }
+
+#[test]
+fn external_input_reuses_encoding_paste_safety_and_recording() {
+    let dir = temp_dir("external-input-recording");
+    let mut tab = spawn_recording_tab(dir.path());
+    tab.feed(b"\x1b[?2004h");
+    let run = tab
+        .external_input(ExternalInputAction::Run {
+            text: "echo café\nline2".into(),
+        })
+        .unwrap();
+    let send = tab
+        .external_input(ExternalInputAction::Send {
+            text: "raw\nlines".into(),
+        })
+        .unwrap();
+    let key = tab
+        .external_input(ExternalInputAction::Key {
+            key: InputKey::CtrlC,
+        })
+        .unwrap();
+    for invalid in [
+        "bad\x03",
+        "bad\x1b",
+        "bad\x1b[201~",
+        "bad\x7f",
+        "bad\u{0085}",
+    ] {
+        assert!(
+            tab.external_input(ExternalInputAction::Send {
+                text: invalid.into()
+            })
+            .map(|_| ())
+            .is_err(),
+            "unsafe external text was accepted: {invalid:?}"
+        );
+    }
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    assert!(matches!(
+        run.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    assert!(matches!(
+        send.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    assert!(matches!(
+        key.outcome(),
+        Some(InputOutcome::Confirmed { bytes: 1 })
+    ));
+    let (all, inputs) = finish(tab);
+    assert!(all.iter().all(|record| record["kind"] != "recording_gap"));
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin != "protocol_reply")
+        .collect();
+    assert_eq!(
+        inputs,
+        vec![
+            (
+                "paste".into(),
+                b"\x1b[200~echo caf\xc3\xa9\nline2\x1b[201~".to_vec()
+            ),
+            ("key".into(), b"\r".to_vec()),
+            ("paste".into(), b"\x1b[200~raw\nlines\x1b[201~".to_vec()),
+            ("key".into(), vec![0x03]),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+
+    let dir = temp_dir("external-input-raw-mode");
+    let mut tab = spawn_recording_tab(dir.path());
+    let send = tab
+        .external_input(ExternalInputAction::Send {
+            text: "first\nsecond".into(),
+        })
+        .unwrap();
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    assert!(matches!(
+        send.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    let (_all, inputs) = finish(tab);
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin != "protocol_reply")
+        .collect();
+    assert_eq!(inputs, vec![("paste".into(), b"first\nsecond".to_vec())]);
+    let _ = std::fs::remove_dir_all(dir.path());
+}

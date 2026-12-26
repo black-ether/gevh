@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::client::{
-    request_capture, request_list, ClientError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_capture, request_input, request_list, ClientError, InputRequestError,
+    DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 use super::discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -18,9 +19,12 @@ use super::discovery::{
 use super::identity::{
     InstanceId, QualifiedTerminalId, TerminalReference, TerminalReferenceError, TerminalSelector,
 };
-use super::protocol::{RemoteTerminal, RemoteTerminalCapture, WireError, WireErrorCode};
+use super::protocol::{
+    RemoteTerminal, RemoteTerminalCapture, RemoteTerminalInput, WireError, WireErrorCode,
+};
 use crate::{
-    TerminalCapture, TerminalDimensions, TerminalPlacement, TerminalStatus, TerminalSummary,
+    TerminalCapture, TerminalDimensions, TerminalInputAction, TerminalInputOutcome, TerminalKey,
+    TerminalPlacement, TerminalStatus, TerminalSummary,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -40,6 +44,14 @@ pub const EXIT_DISCOVERY: i32 = 7;
 pub const EXIT_TIMEOUT: i32 = 8;
 /// Other local IPC request/protocol or capture failure.
 pub const EXIT_REQUEST: i32 = 9;
+/// Terminal input was rejected before delivery (validation, queue full or exited).
+pub const EXIT_INPUT_REJECTED: i32 = 10;
+/// Terminal input was cancelled before delivery.
+pub const EXIT_INPUT_CANCELLED: i32 = 11;
+/// Terminal input delivery failed or was only partially written.
+pub const EXIT_INPUT_FAILED: i32 = 12;
+/// Terminal input delivery outcome is unknown; never automatically retried.
+pub const EXIT_INPUT_UNKNOWN: i32 = 13;
 
 /// Aggregate bound for all per-instance inventory requests issued by `list`.
 pub const INVENTORY_AGGREGATE_TIMEOUT: Duration = DEFAULT_CLIENT_TIMEOUT;
@@ -47,27 +59,37 @@ pub const INVENTORY_AGGREGATE_TIMEOUT: Duration = DEFAULT_CLIENT_TIMEOUT;
 pub const INVENTORY_INSTANCE_TIMEOUT: Duration = Duration::from_millis(500);
 
 const TERMINAL_HELP: &str = "\
-gevh terminal — access terminals of running gevh instances
+gevh terminal — access and control terminals of running gevh instances
 
 USAGE:
   gevh terminal list [--json]
-  gevh terminal capture <name> [--json]
-  gevh terminal capture <instance_prefix>:<name> [--json]
-  gevh terminal capture <instance_prefix>:<shell_id> [--json]
+  gevh terminal capture <selector> [--wait <seconds>] [--json]
+  gevh terminal run <selector> <text> [--wait <seconds>] [--json]
+  gevh terminal send <selector> <text> [--json]
+  gevh terminal key <selector> <key> [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
 The human-readable list shows terminal names first, retaining an abbreviated
 instance-prefix plus shell id; prefixes start at eight characters and extend
 when needed to distinguish running instances.
-`capture` accepts a terminal name, an instance-qualified name, or the full or
+A <selector> is a terminal name, an instance-qualified name, or the full or
 abbreviated canonical qualified terminal id. Names are resolved against
 verified instance inventories; an ambiguous name or an unresolved name during
 incomplete discovery is rejected explicitly. Terminal names cannot contain
 control characters or reserved selector syntax (`:`), cannot be numeric-only,
-and cannot start with `-`. Plain capture prints the live visible screen as
-UTF-8 text (one physical row per line).
-`--json` prints the structured inventory or capture result with canonical full
-qualified identifiers.
+and cannot start with `-`. A selector is resolved once per operation; delayed
+capture and input target that canonical terminal identity even if its name
+changes.
+`capture` prints the live visible screen as UTF-8 text. Plain capture trims
+trailing row spaces and outer blank rows while preserving internal blank rows,
+indentation and spacing. `--wait` delays the capture without holding an IPC
+connection. `--json` preserves physical rows, dimensions, cursor and alternate
+state with canonical full qualified identifiers.
+`run` submits text followed by Enter; `send` submits text without an extra
+Enter; `key` sends Enter, Escape, Tab, Backspace, Delete, Up, Down, Left,
+Right, Home, End, PageUp, PageDown or Ctrl+C. Input delivery is confirmed
+before success is reported (not command completion). `run --wait` waits after
+confirmed delivery and then prints the same capture as `capture`.
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +100,23 @@ pub enum TerminalCommand {
     },
     Capture {
         terminal: TerminalSelector,
+        wait: Option<Duration>,
+        json: bool,
+    },
+    Run {
+        terminal: TerminalSelector,
+        text: String,
+        wait: Option<Duration>,
+        json: bool,
+    },
+    Send {
+        terminal: TerminalSelector,
+        text: String,
+        json: bool,
+    },
+    Key {
+        terminal: TerminalSelector,
+        key: TerminalKey,
         json: bool,
     },
 }
@@ -108,11 +147,186 @@ fn arg_text(arg: &OsString) -> Result<&str, CliParseError> {
         .ok_or_else(|| CliParseError::new("arguments must be valid UTF-8"))
 }
 
+fn parse_wait_seconds(value: &str) -> Result<Duration, CliParseError> {
+    let seconds: f64 = value.parse().map_err(|_| {
+        CliParseError::new(format!(
+            "invalid --wait duration `{value}`; expected a finite nonnegative number of seconds"
+        ))
+    })?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(CliParseError::new(format!(
+            "invalid --wait duration `{value}`; expected a finite nonnegative number of seconds"
+        )));
+    }
+    if seconds == 0.0 {
+        return Ok(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(seconds).map_err(|_| {
+        CliParseError::new(format!(
+            "invalid --wait duration `{value}`; duration is out of range"
+        ))
+    })
+}
+
+fn parse_key(value: &str) -> Result<TerminalKey, CliParseError> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let key = match normalized.as_str() {
+        "enter" | "return" => TerminalKey::Enter,
+        "escape" | "esc" => TerminalKey::Escape,
+        "tab" => TerminalKey::Tab,
+        "backspace" | "back" => TerminalKey::Backspace,
+        "delete" | "del" => TerminalKey::Delete,
+        "up" | "arrowup" | "uparrow" => TerminalKey::Up,
+        "down" | "arrowdown" | "downarrow" => TerminalKey::Down,
+        "left" | "arrowleft" | "leftarrow" => TerminalKey::Left,
+        "right" | "arrowright" | "rightarrow" => TerminalKey::Right,
+        "home" => TerminalKey::Home,
+        "end" => TerminalKey::End,
+        "pageup" | "page-up" | "pgup" => TerminalKey::PageUp,
+        "pagedown" | "page-down" | "pgdn" => TerminalKey::PageDown,
+        "ctrl+c" | "ctrl-c" | "ctrl_c" | "ctrlc" | "^c" => TerminalKey::CtrlC,
+        _ => {
+            return Err(CliParseError::new(format!(
+                "unsupported key `{value}`; expected Enter, Escape, Tab, Backspace, Delete, Up, Down, Left, Right, Home, End, PageUp, PageDown, or Ctrl+C"
+            )))
+        }
+    };
+    Ok(key)
+}
+
+fn parse_terminal_selector(value: &str, command: &str) -> Result<TerminalSelector, CliParseError> {
+    TerminalSelector::parse(value).map_err(|error| {
+        let message = match error {
+            super::identity::TerminalSelectorError::BareNumericId(_) => error.to_string(),
+            super::identity::TerminalSelectorError::Reference(
+                TerminalReferenceError::Malformed,
+            ) => format!(
+                "invalid qualified terminal reference `{value}`; expected <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>"
+            ),
+            super::identity::TerminalSelectorError::Reference(
+                TerminalReferenceError::InvalidPrefixLength,
+            ) => format!(
+                "invalid qualified terminal reference `{value}`; {error}"
+            ),
+            super::identity::TerminalSelectorError::EmptyName => error.to_string(),
+        };
+        let _ = command;
+        CliParseError::new(message)
+    })
+}
+
+fn parse_input_command(
+    command: &str,
+    rest: &[OsString],
+    allow_wait: bool,
+    requires_key: bool,
+) -> Result<TerminalCommand, CliParseError> {
+    let mut json = false;
+    let mut wait = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut literal_positionals = false;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let text = arg_text(&rest[index])?;
+        index += 1;
+        if !literal_positionals {
+            if text == "--" {
+                literal_positionals = true;
+                continue;
+            }
+            if matches!(text, "--help" | "-h") {
+                return Ok(TerminalCommand::Help);
+            }
+            if text == "--json" {
+                if json {
+                    return Err(CliParseError::new(format!(
+                        "duplicate option `--json` for `terminal {command}`"
+                    )));
+                }
+                json = true;
+                continue;
+            }
+            if text == "--wait" {
+                if !allow_wait {
+                    return Err(CliParseError::new(
+                        "`--wait` is only supported for `terminal capture` and `terminal run`",
+                    ));
+                }
+                if wait.is_some() {
+                    return Err(CliParseError::new("duplicate option `--wait`"));
+                }
+                let value = rest
+                    .get(index)
+                    .ok_or_else(|| CliParseError::new("`--wait` requires a duration in seconds"))?;
+                index += 1;
+                wait = Some(parse_wait_seconds(arg_text(value)?)?);
+                continue;
+            }
+            if let Some(value) = text.strip_prefix("--wait=") {
+                if !allow_wait {
+                    return Err(CliParseError::new(
+                        "`--wait` is only supported for `terminal capture` and `terminal run`",
+                    ));
+                }
+                if wait.is_some() {
+                    return Err(CliParseError::new("duplicate option `--wait`"));
+                }
+                wait = Some(parse_wait_seconds(value)?);
+                continue;
+            }
+            if text.starts_with("--") {
+                return Err(CliParseError::new(format!(
+                    "unexpected option `{text}` for `terminal {command}`"
+                )));
+            }
+        }
+        positionals.push(text);
+    }
+    if positionals.len() > 2 {
+        return Err(CliParseError::new(format!(
+            "`terminal {command}` accepts a selector and exactly one {}",
+            if requires_key { "key" } else { "text" }
+        )));
+    }
+    let selector_text = positionals.first().ok_or_else(|| {
+        CliParseError::new(format!("`terminal {command}` requires a terminal selector"))
+    })?;
+    let terminal = parse_terminal_selector(selector_text, command)?;
+    let payload = positionals.get(1).ok_or_else(|| {
+        CliParseError::new(if requires_key {
+            format!("`terminal {command}` requires <key>")
+        } else {
+            format!("`terminal {command}` requires <text>")
+        })
+    })?;
+    if requires_key {
+        let key = parse_key(payload)?;
+        Ok(TerminalCommand::Key {
+            terminal,
+            key,
+            json,
+        })
+    } else if command == "run" {
+        Ok(TerminalCommand::Run {
+            terminal,
+            text: (*payload).to_owned(),
+            wait,
+            json,
+        })
+    } else {
+        Ok(TerminalCommand::Send {
+            terminal,
+            text: (*payload).to_owned(),
+            json,
+        })
+    }
+}
+
 /// Parse arguments after the leading `terminal` word.
 pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliParseError> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(CliParseError::new(
-            "expected subcommand `list` or `capture`; see `gevh terminal --help`",
+            "expected subcommand `list`, `capture`, `run`, `send` or `key`; see `gevh terminal --help`",
         ));
     };
     match arg_text(subcommand)? {
@@ -134,56 +348,77 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
         }
         "capture" => {
             let mut json = false;
+            let mut wait = None;
             let mut terminal = None;
-            for arg in rest {
-                match arg_text(arg)? {
-                    "--json" if !json => json = true,
-                    "--help" | "-h" => return Ok(TerminalCommand::Help),
-                    value if value.starts_with('-') => {
-                        return Err(CliParseError::new(format!(
-                            "unexpected option `{value}` for `terminal capture`"
-                        )))
+            let mut literal_positionals = false;
+            let mut index = 0usize;
+            while index < rest.len() {
+                let value = arg_text(&rest[index])?;
+                index += 1;
+                if !literal_positionals {
+                    if value == "--" {
+                        literal_positionals = true;
+                        continue;
                     }
-                    value => {
-                        if terminal.is_some() {
+                    if value == "--json" {
+                        if json {
                             return Err(CliParseError::new(
-                                "`terminal capture` accepts exactly one terminal selector",
+                                "duplicate option `--json` for `terminal capture`",
                             ));
                         }
-                        let parsed = TerminalSelector::parse(value).map_err(|error| {
-                            let message = match error {
-                                super::identity::TerminalSelectorError::BareNumericId(_) => {
-                                    error.to_string()
-                                }
-                                super::identity::TerminalSelectorError::Reference(
-                                    TerminalReferenceError::Malformed,
-                                ) => format!(
-                                    "invalid qualified terminal reference `{value}`; expected <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>"
-                                ),
-                                super::identity::TerminalSelectorError::Reference(
-                                    TerminalReferenceError::InvalidPrefixLength,
-                                ) => format!(
-                                    "invalid qualified terminal reference `{value}`; {error}"
-                                ),
-                                super::identity::TerminalSelectorError::EmptyName => {
-                                    error.to_string()
-                                }
-                            };
-                            CliParseError::new(message)
+                        json = true;
+                        continue;
+                    }
+                    if matches!(value, "--help" | "-h") {
+                        return Ok(TerminalCommand::Help);
+                    }
+                    if value == "--wait" {
+                        if wait.is_some() {
+                            return Err(CliParseError::new("duplicate option `--wait`"));
+                        }
+                        let seconds = rest.get(index).ok_or_else(|| {
+                            CliParseError::new("`--wait` requires a duration in seconds")
                         })?;
-                        terminal = Some(parsed);
+                        index += 1;
+                        wait = Some(parse_wait_seconds(arg_text(seconds)?)?);
+                        continue;
+                    }
+                    if let Some(seconds) = value.strip_prefix("--wait=") {
+                        if wait.is_some() {
+                            return Err(CliParseError::new("duplicate option `--wait`"));
+                        }
+                        wait = Some(parse_wait_seconds(seconds)?);
+                        continue;
+                    }
+                    if value.starts_with('-') && value != "-" {
+                        return Err(CliParseError::new(format!(
+                            "unexpected option `{value}` for `terminal capture`"
+                        )));
                     }
                 }
+                if terminal.is_some() {
+                    return Err(CliParseError::new(
+                        "`terminal capture` accepts exactly one terminal selector",
+                    ));
+                }
+                terminal = Some(parse_terminal_selector(value, "capture")?);
             }
             let terminal = terminal.ok_or_else(|| {
                 CliParseError::new(
                     "`terminal capture` requires <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>",
                 )
             })?;
-            Ok(TerminalCommand::Capture { terminal, json })
+            Ok(TerminalCommand::Capture {
+                terminal,
+                wait,
+                json,
+            })
         }
+        "run" => parse_input_command("run", rest, true, false),
+        "send" => parse_input_command("send", rest, false, false),
+        "key" => parse_input_command("key", rest, false, true),
         other => Err(CliParseError::new(format!(
-            "unknown terminal subcommand `{other}`; expected `list` or `capture`"
+            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send` or `key`"
         ))),
     }
 }
@@ -259,9 +494,51 @@ pub fn run_terminal_cli_with<W: Write, E: Write>(
             EXIT_OK
         }
         TerminalCommand::List { json } => run_list(config, json, out, err),
-        TerminalCommand::Capture { terminal, json } => {
-            run_capture(config, &terminal, json, out, err)
-        }
+        TerminalCommand::Capture {
+            terminal,
+            wait,
+            json,
+        } => run_capture(config, &terminal, wait, json, out, err),
+        TerminalCommand::Run {
+            terminal,
+            text,
+            wait,
+            json,
+        } => run_input(
+            config,
+            &terminal,
+            TerminalInputAction::Run { text },
+            wait,
+            json,
+            out,
+            err,
+        ),
+        TerminalCommand::Send {
+            terminal,
+            text,
+            json,
+        } => run_input(
+            config,
+            &terminal,
+            TerminalInputAction::Send { text },
+            None,
+            json,
+            out,
+            err,
+        ),
+        TerminalCommand::Key {
+            terminal,
+            key,
+            json,
+        } => run_input(
+            config,
+            &terminal,
+            TerminalInputAction::Key { key },
+            None,
+            json,
+            out,
+            err,
+        ),
     }
 }
 
@@ -502,6 +779,17 @@ fn classify_list_error(error: &ClientError) -> FailureKind {
     classify_client_error(error)
 }
 
+fn client_error_detail(error: &ClientError, kind: FailureKind) -> String {
+    match error {
+        ClientError::Protocol(wire) | ClientError::Operation(wire)
+            if wire.code.name() == kind.as_str() =>
+        {
+            wire.message.clone()
+        }
+        _ => error.to_string(),
+    }
+}
+
 fn incomplete_exit(incomplete: DiscoveryIncomplete) -> i32 {
     match incomplete {
         DiscoveryIncomplete::Deadline { .. } => EXIT_TIMEOUT,
@@ -595,7 +883,7 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
                 failures.push(InstanceFailure {
                     instance_id: instance.instance_id().to_string(),
                     kind,
-                    message: error.to_string(),
+                    message: client_error_detail(&error, kind),
                 });
             }
         }
@@ -661,10 +949,12 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
         }
     }
 
-    let any_timeout = matches!(discovery_incomplete, Some(DiscoveryIncomplete::Deadline { .. }))
-        || failures
-            .iter()
-            .any(|failure| failure.kind == FailureKind::Timeout);
+    let any_timeout = matches!(
+        discovery_incomplete,
+        Some(DiscoveryIncomplete::Deadline { .. })
+    ) || failures
+        .iter()
+        .any(|failure| failure.kind == FailureKind::Timeout);
     let any_incomplete = discovery_incomplete.is_some() || !failures.is_empty();
     if terminals.is_empty() {
         if any_timeout {
@@ -689,6 +979,7 @@ fn wire_failure_exit(error: &WireError) -> i32 {
     match error.code {
         WireErrorCode::UnavailableTerminal => EXIT_UNAVAILABLE,
         WireErrorCode::UnknownTerminal | WireErrorCode::InstanceMismatch => EXIT_STALE,
+        WireErrorCode::ExitedTerminal | WireErrorCode::InputRejected => EXIT_INPUT_REJECTED,
         _ => EXIT_REQUEST,
     }
 }
@@ -803,18 +1094,19 @@ fn resolve_qualified_name(
 ) -> Result<QualifiedTerminalId, (i32, String)> {
     let list = request_list(instance, config.inventory_instance_timeout).map_err(|error| {
         let kind = classify_client_error(&error);
+        let detail = client_error_detail(&error, kind);
         if kind == FailureKind::Timeout {
             (
                 EXIT_TIMEOUT,
                 format!(
-                    "terminal name `{name}` cannot be resolved safely because inventory is incomplete (timeout): {error}"
+                    "terminal name `{name}` cannot be resolved safely because inventory is incomplete (timeout): {detail}"
                 ),
             )
         } else {
             (
                 EXIT_REQUEST,
                 format!(
-                    "terminal name `{name}` cannot be resolved because inventory request failed ({}): {error}",
+                    "terminal name `{name}` cannot be resolved because inventory request failed ({}): {detail}",
                     kind.as_str()
                 ),
             )
@@ -853,45 +1145,18 @@ fn resolve_qualified_name(
     }
 }
 
-fn capture_resolved<W: Write, E: Write>(
-    instance: &DiscoveredInstance,
-    target: &QualifiedTerminalId,
-    config: &CliConfig,
-    json: bool,
+struct ResolvedTarget {
+    instance: DiscoveredInstance,
+    target: QualifiedTerminalId,
     discovery_incomplete: Option<DiscoveryIncomplete>,
-    out: &mut W,
-    err: &mut E,
-) -> i32 {
-    match request_capture(instance, target, config.capture_timeout) {
-        Ok(capture) => write_capture(capture, json, discovery_incomplete, out, err),
-        Err(error) => {
-            let kind = classify_client_error(&error);
-            let _ = writeln!(
-                err,
-                "gevh: cannot capture terminal {target}: {}: {error}",
-                kind.as_str()
-            );
-            match &error {
-                ClientError::Io(_) if kind == FailureKind::Timeout => EXIT_TIMEOUT,
-                ClientError::Io(_) => EXIT_REQUEST,
-                ClientError::Operation(wire) => wire_failure_exit(wire),
-                ClientError::Protocol(wire) => wire_failure_exit(wire),
-            }
-        }
-    }
 }
 
-fn run_capture<W: Write, E: Write>(
+fn resolve_terminal_selector<E: Write>(
     config: &CliConfig,
     selector: &TerminalSelector,
-    json: bool,
-    out: &mut W,
     err: &mut E,
-) -> i32 {
-    let discovery = match discover_for_cli(config, err) {
-        Ok(discovery) => discovery,
-        Err(code) => return code,
-    };
+) -> Result<ResolvedTarget, i32> {
+    let discovery = discover_for_cli(config, err)?;
     let discovery_incomplete = discovery.incomplete;
     if let Some(incomplete) = discovery_incomplete {
         write_incomplete_line(err, incomplete);
@@ -902,24 +1167,20 @@ fn run_capture<W: Write, E: Write>(
                 match resolve_terminal_instance(&discovery.live, target, discovery_incomplete) {
                     InstanceResolution::Resolved(instance) => instance,
                     other => {
-                        return write_instance_resolution_error(
+                        return Err(write_instance_resolution_error(
                             err,
                             &target.to_string(),
                             target.instance_prefix(),
                             other,
-                        )
+                        ))
                     }
                 };
             let qualified = target.resolve(instance.instance_id());
-            capture_resolved(
-                instance,
-                &qualified,
-                config,
-                json,
+            Ok(ResolvedTarget {
+                instance: instance.clone(),
+                target: qualified,
                 discovery_incomplete,
-                out,
-                err,
-            )
+            })
         }
         TerminalSelector::Name {
             instance_prefix: Some(prefix),
@@ -934,27 +1195,23 @@ fn run_capture<W: Write, E: Write>(
             ) {
                 InstanceResolution::Resolved(instance) => instance,
                 other => {
-                    return write_instance_resolution_error(
+                    return Err(write_instance_resolution_error(
                         err,
                         &selector.to_string(),
                         prefix,
                         other,
-                    )
+                    ))
                 }
             };
             match resolve_qualified_name(instance, name, config) {
-                Ok(target) => capture_resolved(
-                    instance,
-                    &target,
-                    config,
-                    json,
+                Ok(target) => Ok(ResolvedTarget {
+                    instance: instance.clone(),
+                    target,
                     discovery_incomplete,
-                    out,
-                    err,
-                ),
+                }),
                 Err((code, message)) => {
                     let _ = writeln!(err, "gevh: {message}");
-                    code
+                    Err(code)
                 }
             }
         }
@@ -967,11 +1224,11 @@ fn run_capture<W: Write, E: Write>(
                     err,
                     "gevh: terminal name `{name}` cannot be resolved safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
                 );
-                return incomplete_exit(incomplete);
+                return Err(incomplete_exit(incomplete));
             }
             if discovery.live.is_empty() {
                 let _ = writeln!(err, "gevh: terminal name `{name}` does not exist");
-                return EXIT_STALE;
+                return Err(EXIT_STALE);
             }
             let aggregate_deadline = Instant::now()
                 .checked_add(config.inventory_aggregate_timeout)
@@ -1004,7 +1261,7 @@ fn run_capture<W: Write, E: Write>(
                         failures.push(InstanceFailure {
                             instance_id: instance.instance_id().to_string(),
                             kind,
-                            message: error.to_string(),
+                            message: client_error_detail(&error, kind),
                         });
                     }
                 }
@@ -1023,31 +1280,29 @@ fn run_capture<W: Write, E: Write>(
                     err,
                     "gevh: terminal name `{name}` cannot be resolved safely because inventory is incomplete; uniqueness cannot be established"
                 );
-                return if failures
-                    .iter()
-                    .any(|failure| failure.kind == FailureKind::Timeout)
-                {
-                    EXIT_TIMEOUT
-                } else {
-                    EXIT_REQUEST
-                };
+                return Err(
+                    if failures
+                        .iter()
+                        .any(|failure| failure.kind == FailureKind::Timeout)
+                    {
+                        EXIT_TIMEOUT
+                    } else {
+                        EXIT_REQUEST
+                    },
+                );
             }
             match matches.len() {
                 0 => {
                     let _ = writeln!(err, "gevh: terminal name `{name}` does not exist");
-                    EXIT_STALE
+                    Err(EXIT_STALE)
                 }
                 1 => {
                     let (index, target) = &matches[0];
-                    capture_resolved(
-                        &discovery.live[*index],
-                        target,
-                        config,
-                        json,
+                    Ok(ResolvedTarget {
+                        instance: discovery.live[*index].clone(),
+                        target: target.clone(),
                         discovery_incomplete,
-                        out,
-                        err,
-                    )
+                    })
                 }
                 _ => {
                     let ids = matches
@@ -1060,10 +1315,310 @@ fn run_capture<W: Write, E: Write>(
                         "gevh: terminal name `{name}` is ambiguous; matches {} terminals ({ids}); use <instance_prefix>:<name>",
                         matches.len()
                     );
-                    EXIT_USAGE
+                    Err(EXIT_USAGE)
                 }
             }
         }
+    }
+}
+
+fn sleep_wait(wait: Duration) {
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
+struct CaptureRequest<'a> {
+    config: &'a CliConfig,
+    json: bool,
+    discovery_incomplete: Option<DiscoveryIncomplete>,
+    after_confirmed_input: bool,
+}
+
+fn capture_resolved<W: Write, E: Write>(
+    instance: &DiscoveredInstance,
+    target: &QualifiedTerminalId,
+    request: CaptureRequest<'_>,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let CaptureRequest {
+        config,
+        json,
+        discovery_incomplete,
+        after_confirmed_input,
+    } = request;
+    match request_capture(instance, target, config.capture_timeout) {
+        Ok(capture) => write_capture(capture, json, discovery_incomplete, out, err),
+        Err(error) => {
+            let kind = classify_client_error(&error);
+            let detail = client_error_detail(&error, kind);
+            if after_confirmed_input {
+                let _ = writeln!(
+                    err,
+                    "gevh: input to terminal {target} was confirmed, but delayed capture failed: {}: {detail}",
+                    kind.as_str()
+                );
+            } else {
+                let _ = writeln!(
+                    err,
+                    "gevh: cannot capture terminal {target}: {}: {detail}",
+                    kind.as_str()
+                );
+            }
+            match &error {
+                ClientError::Io(_) if kind == FailureKind::Timeout => EXIT_TIMEOUT,
+                ClientError::Io(_) => EXIT_REQUEST,
+                ClientError::Operation(wire) => wire_failure_exit(wire),
+                ClientError::Protocol(wire) => wire_failure_exit(wire),
+            }
+        }
+    }
+}
+
+fn run_capture<W: Write, E: Write>(
+    config: &CliConfig,
+    selector: &TerminalSelector,
+    wait: Option<Duration>,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let resolved = match resolve_terminal_selector(config, selector, err) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+    if let Some(wait) = wait {
+        sleep_wait(wait);
+    }
+    capture_resolved(
+        &resolved.instance,
+        &resolved.target,
+        CaptureRequest {
+            config,
+            json,
+            discovery_incomplete: resolved.discovery_incomplete,
+            after_confirmed_input: false,
+        },
+        out,
+        err,
+    )
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum InputOutcomeJson {
+    Confirmed {
+        bytes: usize,
+    },
+    Rejected {
+        reason: String,
+    },
+    Cancelled,
+    Failed {
+        written: usize,
+        total: usize,
+        reason: String,
+    },
+    Unknown {
+        reason: String,
+    },
+}
+
+impl From<&TerminalInputOutcome> for InputOutcomeJson {
+    fn from(outcome: &TerminalInputOutcome) -> Self {
+        match outcome {
+            TerminalInputOutcome::Confirmed { bytes } => Self::Confirmed { bytes: *bytes },
+            TerminalInputOutcome::Rejected { reason } => Self::Rejected {
+                reason: reason.clone(),
+            },
+            TerminalInputOutcome::Cancelled => Self::Cancelled,
+            TerminalInputOutcome::Failed {
+                written,
+                total,
+                reason,
+            } => Self::Failed {
+                written: *written,
+                total: *total,
+                reason: reason.clone(),
+            },
+            TerminalInputOutcome::Unknown { reason } => Self::Unknown {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct InputJson {
+    instance_id: String,
+    id: String,
+    outcome: InputOutcomeJson,
+}
+
+fn write_input_receipt<W: Write, E: Write>(
+    remote: &RemoteTerminalInput,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    if !json {
+        return EXIT_OK;
+    }
+    let output = InputJson {
+        instance_id: remote.instance_id.to_string(),
+        id: remote.qualified_id.to_string(),
+        outcome: InputOutcomeJson::from(&remote.outcome),
+    };
+    if let Err(error) = write_json(out, &output) {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return EXIT_REQUEST;
+    }
+    EXIT_OK
+}
+
+fn write_input_outcome_error<E: Write>(
+    err: &mut E,
+    target: &QualifiedTerminalId,
+    outcome: &TerminalInputOutcome,
+) -> i32 {
+    match outcome {
+        TerminalInputOutcome::Confirmed { .. } => EXIT_OK,
+        TerminalInputOutcome::Rejected { reason } => {
+            let _ = writeln!(err, "gevh: terminal {target} rejected input: {reason}");
+            EXIT_INPUT_REJECTED
+        }
+        TerminalInputOutcome::Cancelled => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {target} input was cancelled before delivery"
+            );
+            EXIT_INPUT_CANCELLED
+        }
+        TerminalInputOutcome::Failed {
+            written,
+            total,
+            reason,
+        } => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {target} input delivery failed: {written} of {total} bytes delivered ({reason})"
+            );
+            EXIT_INPUT_FAILED
+        }
+        TerminalInputOutcome::Unknown { reason } => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {target} input delivery outcome unknown (not retried): {reason}"
+            );
+            EXIT_INPUT_UNKNOWN
+        }
+    }
+}
+
+fn write_input_request_error<E: Write>(
+    err: &mut E,
+    target: &QualifiedTerminalId,
+    error: &InputRequestError,
+) -> i32 {
+    if error.is_unknown() {
+        let client = error.client_error();
+        let kind = classify_client_error(client);
+        let detail = client_error_detail(client, kind);
+        let _ = writeln!(
+            err,
+            "gevh: terminal {target} input delivery outcome unknown (not retried): {}: {detail}",
+            kind.as_str()
+        );
+        return EXIT_INPUT_UNKNOWN;
+    }
+    let client = error.client_error();
+    if let Some(wire) = client.wire_error() {
+        match wire.code {
+            WireErrorCode::ExitedTerminal | WireErrorCode::InputRejected => {
+                let _ = writeln!(
+                    err,
+                    "gevh: terminal {target} rejected input: {}",
+                    wire.message
+                );
+                return EXIT_INPUT_REJECTED;
+            }
+            WireErrorCode::UnavailableTerminal => {
+                let _ = writeln!(
+                    err,
+                    "gevh: cannot submit input to terminal {target}: unavailable_terminal: {}",
+                    wire.message
+                );
+                return EXIT_UNAVAILABLE;
+            }
+            WireErrorCode::UnknownTerminal | WireErrorCode::InstanceMismatch => {
+                let _ = writeln!(
+                    err,
+                    "gevh: cannot submit input to terminal {target}: stale: {}",
+                    wire.message
+                );
+                return EXIT_STALE;
+            }
+            _ => {}
+        }
+    }
+    let kind = classify_client_error(client);
+    let detail = client_error_detail(client, kind);
+    let _ = writeln!(
+        err,
+        "gevh: cannot submit input to terminal {target}: {}: {detail}",
+        kind.as_str()
+    );
+    match client {
+        ClientError::Io(_) if kind == FailureKind::Timeout => EXIT_TIMEOUT,
+        ClientError::Io(_) => EXIT_REQUEST,
+        ClientError::Operation(wire) | ClientError::Protocol(wire) => wire_failure_exit(wire),
+    }
+}
+
+fn run_input<W: Write, E: Write>(
+    config: &CliConfig,
+    selector: &TerminalSelector,
+    action: TerminalInputAction,
+    wait: Option<Duration>,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let resolved = match resolve_terminal_selector(config, selector, err) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+    let receipt = match request_input(
+        &resolved.instance,
+        &resolved.target,
+        action,
+        config.capture_timeout,
+    ) {
+        Ok(receipt) => receipt,
+        Err(error) => return write_input_request_error(err, &resolved.target, &error),
+    };
+    match &receipt.outcome {
+        TerminalInputOutcome::Confirmed { .. } => {
+            if let Some(wait) = wait {
+                sleep_wait(wait);
+                capture_resolved(
+                    &resolved.instance,
+                    &resolved.target,
+                    CaptureRequest {
+                        config,
+                        json,
+                        discovery_incomplete: resolved.discovery_incomplete,
+                        after_confirmed_input: true,
+                    },
+                    out,
+                    err,
+                )
+            } else {
+                write_input_receipt(&receipt, json, out, err)
+            }
+        }
+        outcome => write_input_outcome_error(err, &resolved.target, outcome),
     }
 }
 
@@ -1102,9 +1657,24 @@ fn write_capture<W: Write, E: Write>(
         }
         return EXIT_OK;
     }
-    for row in &remote.capture.rows {
+    let rows: Vec<&str> = remote
+        .capture
+        .rows
+        .iter()
+        .map(|row| row.text.trim_end_matches([' ', '\t']))
+        .collect();
+    let start = rows
+        .iter()
+        .position(|row| !row.is_empty())
+        .unwrap_or(rows.len());
+    let end = rows
+        .iter()
+        .rposition(|row| !row.is_empty())
+        .map(|index| index + 1)
+        .unwrap_or(start);
+    for row in &rows[start..end] {
         if let Err(error) = out
-            .write_all(row.text.as_bytes())
+            .write_all(row.as_bytes())
             .and_then(|_| out.write_all(b"\n"))
         {
             let _ = writeln!(err, "gevh: cannot write output: {error}");
@@ -1296,6 +1866,190 @@ mod tests {
                 "missing endpoint"
             ))),
             FailureKind::Unavailable
+        );
+    }
+}
+
+#[cfg(test)]
+mod presentation_cleanup_tests {
+    use super::*;
+    use crate::{TerminalCursor, TerminalScreenRow};
+
+    fn synthetic_capture() -> RemoteTerminalCapture {
+        let instance_id = InstanceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let shell = crate::ShellId::parse_decimal("0").unwrap();
+        let qualified = QualifiedTerminalId::new(instance_id.clone(), shell);
+        RemoteTerminalCapture {
+            instance_id,
+            qualified_id: qualified.clone(),
+            capture: TerminalCapture {
+                terminal: TerminalSummary {
+                    id: shell,
+                    title: "shell".into(),
+                    status: TerminalStatus::Running,
+                    dimensions: Some(TerminalDimensions {
+                        columns: 20,
+                        rows: 6,
+                    }),
+                    placement: TerminalPlacement::Detached,
+                },
+                cursor: TerminalCursor {
+                    column: 7,
+                    row: 3,
+                    visible: true,
+                },
+                alternate: false,
+                rows: vec![
+                    TerminalScreenRow {
+                        text: "   ".into(),
+                        wrapped: false,
+                    },
+                    TerminalScreenRow {
+                        text: String::new(),
+                        wrapped: false,
+                    },
+                    TerminalScreenRow {
+                        text: "  indented   ".into(),
+                        wrapped: false,
+                    },
+                    TerminalScreenRow {
+                        text: "a  b   ".into(),
+                        wrapped: false,
+                    },
+                    TerminalScreenRow {
+                        text: String::new(),
+                        wrapped: false,
+                    },
+                    TerminalScreenRow {
+                        text: "tail \t".into(),
+                        wrapped: true,
+                    },
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn plain_capture_cleanup_preserves_internal_rows_and_json_is_unchanged() {
+        let remote = synthetic_capture();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = write_capture(remote.clone(), false, None, &mut out, &mut err);
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  indented\na  b\n\ntail\n"
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = write_capture(remote, true, None, &mut out, &mut err);
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["terminal"]["dimensions"]["columns"], 20);
+        assert_eq!(json["terminal"]["dimensions"]["rows"], 6);
+        assert_eq!(json["cursor"]["column"], 7);
+        assert_eq!(json["cursor"]["row"], 3);
+        assert_eq!(json["alternate"], false);
+        let rows = json["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0]["text"], "   ");
+        assert_eq!(rows[1]["text"], "");
+        assert_eq!(rows[2]["text"], "  indented   ");
+        assert_eq!(rows[5]["text"], "tail \t");
+        assert_eq!(rows[5]["wrapped"], true);
+    }
+
+    #[test]
+    fn input_outcome_and_transport_failure_classifications_are_distinct() {
+        let instance_id = InstanceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let target = QualifiedTerminalId::new(
+            instance_id.clone(),
+            crate::ShellId::parse_decimal("3").unwrap(),
+        );
+        let mut err = Vec::new();
+        let cases = [
+            (
+                TerminalInputOutcome::Rejected {
+                    reason: "queue full".into(),
+                },
+                EXIT_INPUT_REJECTED,
+                "rejected input",
+            ),
+            (
+                TerminalInputOutcome::Cancelled,
+                EXIT_INPUT_CANCELLED,
+                "cancelled",
+            ),
+            (
+                TerminalInputOutcome::Failed {
+                    written: 1,
+                    total: 4,
+                    reason: "BrokenPipe".into(),
+                },
+                EXIT_INPUT_FAILED,
+                "delivery failed",
+            ),
+            (
+                TerminalInputOutcome::Unknown {
+                    reason: "closed in flight".into(),
+                },
+                EXIT_INPUT_UNKNOWN,
+                "outcome unknown",
+            ),
+        ];
+        for (outcome, expected_code, expected_text) in cases {
+            err.clear();
+            assert_eq!(
+                write_input_outcome_error(&mut err, &target, &outcome),
+                expected_code
+            );
+            let text = String::from_utf8_lossy(&err);
+            assert!(text.contains(expected_text), "{outcome:?}: {text}");
+        }
+        assert_eq!(
+            write_input_outcome_error(
+                &mut err,
+                &target,
+                &TerminalInputOutcome::Confirmed { bytes: 1 }
+            ),
+            EXIT_OK
+        );
+
+        let unknown = InputRequestError::Unknown(ClientError::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset after write",
+        )));
+        let mut err = Vec::new();
+        assert_eq!(
+            write_input_request_error(&mut err, &target, &unknown),
+            EXIT_INPUT_UNKNOWN
+        );
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("outcome unknown"), "{text}");
+        assert!(text.contains("not retried"), "{text}");
+
+        let exited = InputRequestError::NotDelivered(ClientError::Protocol(WireError::new(
+            WireErrorCode::ExitedTerminal,
+            "terminal 3 has exited",
+        )));
+        let mut err = Vec::new();
+        assert_eq!(
+            write_input_request_error(&mut err, &target, &exited),
+            EXIT_INPUT_REJECTED
+        );
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("rejected input"), "{text}");
+        assert!(text.contains("exited"), "{text}");
+
+        let busy = ClientError::Protocol(WireError::new(
+            WireErrorCode::Busy,
+            "server connection limit reached",
+        ));
+        assert_eq!(
+            client_error_detail(&busy, FailureKind::Busy),
+            "server connection limit reached",
+            "wire code prefix is not duplicated when the failure kind already matches"
         );
     }
 }

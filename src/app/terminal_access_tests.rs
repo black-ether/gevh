@@ -308,9 +308,18 @@ fn resource_names_are_unique_across_categories_and_conflicting_renames_fail() {
         std::path::PathBuf::from("missing-name"),
         "could not start".into(),
     );
-    assert_eq!(app.terminal_title(missing_one).as_deref(), Some("missing-name unavailable"));
-    assert_eq!(app.terminal_title(missing_two).as_deref(), Some("missing-name-2 unavailable"));
-    assert_eq!(app.terminal_title(missing_three).as_deref(), Some("missing-name-3 unavailable"));
+    assert_eq!(
+        app.terminal_title(missing_one).as_deref(),
+        Some("missing-name unavailable")
+    );
+    assert_eq!(
+        app.terminal_title(missing_two).as_deref(),
+        Some("missing-name-2 unavailable")
+    );
+    assert_eq!(
+        app.terminal_title(missing_three).as_deref(),
+        Some("missing-name-3 unavailable")
+    );
 
     app.rename_shell(first, Some("Shared Name".into())).unwrap();
     for other in [second, third, exited, missing_one] {
@@ -329,7 +338,8 @@ fn resource_names_are_unique_across_categories_and_conflicting_renames_fail() {
         let tab = app.spawn_shell(&crate::shell::executable()).unwrap();
         app.insert_shared_shell(tab)
     };
-    app.rename_shell(shared, Some("Shared Resource".into())).unwrap();
+    app.rename_shell(shared, Some("Shared Resource".into()))
+        .unwrap();
     assert_eq!(
         app.win
             .tabs
@@ -339,7 +349,10 @@ fn resource_names_are_unique_across_categories_and_conflicting_renames_fail() {
             .count(),
         2
     );
-    assert_eq!(app.terminal_title(shared).as_deref(), Some("Shared Resource"));
+    assert_eq!(
+        app.terminal_title(shared).as_deref(),
+        Some("Shared Resource")
+    );
     assert!(app
         .rename_shell(third, Some("Shared Resource".into()))
         .is_err());
@@ -352,7 +365,11 @@ fn resource_names_are_unique_across_categories_and_conflicting_renames_fail() {
         .iter()
         .map(|terminal| terminal.title.clone())
         .collect();
-    assert_eq!(names.len(), listed.len(), "all resource names unique: {listed:?}");
+    assert_eq!(
+        names.len(),
+        listed.len(),
+        "all resource names unique: {listed:?}"
+    );
     let active: std::collections::HashSet<_> = listed
         .iter()
         .filter(|terminal| terminal.status != TerminalStatus::Unavailable)
@@ -705,4 +722,162 @@ fn terminal_names_reject_control_and_selector_collision_syntax() {
         assert_eq!(app.terminal_title(id).as_deref(), Some(valid));
         app.rename_shell(id, Some(original.clone())).unwrap();
     }
+}
+
+fn wait_input_outcome(pending: &PendingTerminalInput, what: &str) -> TerminalInputOutcome {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(outcome) = pending.outcome() {
+            return outcome;
+        }
+        assert!(Instant::now() < deadline, "{what}: no input outcome");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn spawn_reading_terminal(app: &mut App, pane: crate::bsp::PaneId) -> ShellId {
+    if cfg!(windows) {
+        spawn_terminal(
+            app,
+            pane,
+            80,
+            24,
+            "cmd.exe",
+            &["/d", "/c", "findstr /r /c:.*"],
+        )
+    } else {
+        spawn_terminal(app, pane, 80, 24, "/bin/sh", &["-c", "cat"])
+    }
+}
+
+#[test]
+fn input_controls_active_detached_hidden_and_rejects_unavailable_targets() {
+    let mut app = App::new();
+    app.choose_layout(0);
+    let pane = app.win.layout.focus();
+    let id = spawn_reading_terminal(&mut app, pane);
+
+    let pending = app
+        .start_terminal_input(
+            id,
+            TerminalInputAction::Run {
+                text: "ACTIVE_MARKER".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        wait_input_outcome(&pending, "active run"),
+        TerminalInputOutcome::Confirmed { bytes: 14 }
+    );
+    let pending = app
+        .start_terminal_input(
+            id,
+            TerminalInputAction::Key {
+                key: TerminalKey::Enter,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        wait_input_outcome(&pending, "active key"),
+        TerminalInputOutcome::Confirmed { bytes: 1 }
+    );
+    wait_for_capture(&mut app, id, "active input", |capture| {
+        capture_text(capture).contains("ACTIVE_MARKER")
+    });
+    let rejected = app
+        .start_terminal_input(
+            id,
+            TerminalInputAction::Send {
+                text: "bad\x03text".into(),
+            },
+        )
+        .err()
+        .expect("control character text must be rejected");
+    assert!(
+        matches!(rejected, TerminalAccessError::InputRejected { .. }),
+        "{rejected:?}"
+    );
+
+    assert!(app.detach_terminal(pane, id));
+    let pending = app
+        .start_terminal_input(
+            id,
+            TerminalInputAction::Run {
+                text: "DETACHED_MARKER".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        wait_input_outcome(&pending, "detached input"),
+        TerminalInputOutcome::Confirmed { .. }
+    ));
+    wait_for_capture(&mut app, id, "detached input", |capture| {
+        capture_text(capture).contains("DETACHED_MARKER")
+    });
+    assert_eq!(
+        app.list_terminals()
+            .into_iter()
+            .find(|terminal| terminal.id == id)
+            .unwrap()
+            .placement,
+        TerminalPlacement::Detached
+    );
+    assert!(app.attach_terminal(id));
+
+    app.choose_layout(1);
+    assert_eq!(
+        app.list_terminals()
+            .into_iter()
+            .find(|terminal| terminal.id == id)
+            .unwrap()
+            .placement,
+        TerminalPlacement::Attached { placements: 1 },
+        "inactive layout placement still names the terminal"
+    );
+    let pending = app
+        .start_terminal_input(
+            id,
+            TerminalInputAction::Run {
+                text: "HIDDEN_MARKER".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        wait_input_outcome(&pending, "hidden input"),
+        TerminalInputOutcome::Confirmed { .. }
+    ));
+    wait_for_capture(&mut app, id, "hidden input", |capture| {
+        capture_text(capture).contains("HIDDEN_MARKER")
+    });
+    app.choose_layout(0);
+    let restored = wait_for_capture(&mut app, id, "restored hidden terminal", |capture| {
+        capture_text(capture).contains("HIDDEN_MARKER")
+    });
+    assert_eq!(restored.terminal.id, id);
+
+    let exited = spawn_exit_terminal(&mut app, pane, "INPUT_EXITED");
+    wait_for_capture(&mut app, exited, "exited before input", |capture| {
+        capture.terminal.status == TerminalStatus::Exited
+    });
+    assert_eq!(
+        app.start_terminal_input(exited, TerminalInputAction::Send { text: "no".into() })
+            .err(),
+        Some(TerminalAccessError::ExitedTerminal { id: exited })
+    );
+    let unavailable = app.insert_missing_shell(
+        pane,
+        std::path::PathBuf::from("missing-input-shell"),
+        "could not start".into(),
+    );
+    assert_eq!(
+        app.start_terminal_input(unavailable, TerminalInputAction::Send { text: "no".into() })
+            .err(),
+        Some(TerminalAccessError::UnavailableTerminal { id: unavailable })
+    );
+    let pending_id = app.reserve_shell_id();
+    assert_eq!(
+        app.start_terminal_input(pending_id, TerminalInputAction::Send { text: "no".into() })
+            .err(),
+        Some(TerminalAccessError::UnknownTerminal { id: pending_id })
+    );
 }

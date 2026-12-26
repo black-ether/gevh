@@ -11,14 +11,21 @@ use serde::{Deserialize, Serialize};
 use super::identity::{InstanceId, QualifiedIdError, QualifiedTerminalId};
 use super::transport::LocalStream;
 use crate::{
-    TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions, TerminalPlacement,
-    TerminalScreenRow, TerminalStatus, TerminalSummary,
+    TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions, TerminalInputAction,
+    TerminalInputOutcome, TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalScreenRow,
+    TerminalStatus, TerminalSummary,
 };
 
+/// Version 1 remains wire-compatible across the additive terminal-control
+/// operations (`run`, `send`, `key`) and `list`/`capture`: existing requests
+/// and responses are unchanged, new clients on an older server receive a
+/// structured `unknown_operation` error, and old clients continue to work
+/// against a new server. Any incompatible shape or semantic change must bump
+/// this version and descriptor validation will reject mismatched instances.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Hard protocol and transport bounds. Each bound is independent.
-pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024;
+pub const MAX_REQUEST_FRAME_BYTES: usize = 256 * 1024;
 /// Serialized response frame cap (body bytes, excluding the 4-byte prefix).
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// List responses have a tighter independent serialized-size bound.
@@ -35,7 +42,13 @@ pub const MAX_PENDING_RESPONSES: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     List,
-    Capture { terminal: QualifiedTerminalId },
+    Capture {
+        terminal: QualifiedTerminalId,
+    },
+    Input {
+        terminal: QualifiedTerminalId,
+        action: TerminalInputAction,
+    },
 }
 
 /// Transport-neutral domain result returned by a dispatcher.
@@ -43,6 +56,7 @@ pub enum Operation {
 pub enum OperationResult {
     List(Vec<TerminalSummary>),
     Capture(TerminalCapture),
+    Input(TerminalInputReceipt),
 }
 
 /// Domain-level list result with qualified external identities.
@@ -65,6 +79,13 @@ pub struct RemoteTerminalCapture {
     pub capture: TerminalCapture,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminalInput {
+    pub instance_id: InstanceId,
+    pub qualified_id: QualifiedTerminalId,
+    pub outcome: TerminalInputOutcome,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireErrorCode {
@@ -75,6 +96,8 @@ pub enum WireErrorCode {
     InvalidTerminalId,
     UnknownTerminal,
     UnavailableTerminal,
+    ExitedTerminal,
+    InputRejected,
     EmulatorUnavailable,
     CaptureGeometryLimit,
     CaptureWorkLimit,
@@ -105,6 +128,65 @@ impl WireError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WireKey {
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    CtrlC,
+}
+
+impl WireKey {
+    fn from_domain(key: TerminalKey) -> Self {
+        match key {
+            TerminalKey::Enter => Self::Enter,
+            TerminalKey::Escape => Self::Escape,
+            TerminalKey::Tab => Self::Tab,
+            TerminalKey::Backspace => Self::Backspace,
+            TerminalKey::Delete => Self::Delete,
+            TerminalKey::Up => Self::Up,
+            TerminalKey::Down => Self::Down,
+            TerminalKey::Left => Self::Left,
+            TerminalKey::Right => Self::Right,
+            TerminalKey::Home => Self::Home,
+            TerminalKey::End => Self::End,
+            TerminalKey::PageUp => Self::PageUp,
+            TerminalKey::PageDown => Self::PageDown,
+            TerminalKey::CtrlC => Self::CtrlC,
+        }
+    }
+
+    fn into_domain(self) -> TerminalKey {
+        match self {
+            Self::Enter => TerminalKey::Enter,
+            Self::Escape => TerminalKey::Escape,
+            Self::Tab => TerminalKey::Tab,
+            Self::Backspace => TerminalKey::Backspace,
+            Self::Delete => TerminalKey::Delete,
+            Self::Up => TerminalKey::Up,
+            Self::Down => TerminalKey::Down,
+            Self::Left => TerminalKey::Left,
+            Self::Right => TerminalKey::Right,
+            Self::Home => TerminalKey::Home,
+            Self::End => TerminalKey::End,
+            Self::PageUp => TerminalKey::PageUp,
+            Self::PageDown => TerminalKey::PageDown,
+            Self::CtrlC => TerminalKey::CtrlC,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireRequest {
@@ -113,6 +195,10 @@ pub(super) struct WireRequest {
     pub op: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<WireKey>,
 }
 
 impl WireRequest {
@@ -122,6 +208,8 @@ impl WireRequest {
             instance_id: instance_id.clone(),
             op: "list".into(),
             id: None,
+            text: None,
+            key: None,
         }
     }
 
@@ -134,6 +222,8 @@ impl WireRequest {
             instance_id: instance_id.clone(),
             op: "list".into(),
             id: None,
+            text: None,
+            key: None,
         }
     }
 
@@ -143,6 +233,41 @@ impl WireRequest {
             instance_id: terminal.instance_id().clone(),
             op: "capture".into(),
             id: Some(terminal.to_string()),
+            text: None,
+            key: None,
+        }
+    }
+
+    pub(super) fn input_text(terminal: &QualifiedTerminalId, action: TerminalInputAction) -> Self {
+        match action {
+            TerminalInputAction::Run { text } => Self {
+                v: PROTOCOL_VERSION,
+                instance_id: terminal.instance_id().clone(),
+                op: "run".into(),
+                id: Some(terminal.to_string()),
+                text: Some(text),
+                key: None,
+            },
+            TerminalInputAction::Send { text } => Self {
+                v: PROTOCOL_VERSION,
+                instance_id: terminal.instance_id().clone(),
+                op: "send".into(),
+                id: Some(terminal.to_string()),
+                text: Some(text),
+                key: None,
+            },
+            TerminalInputAction::Key { key } => Self::input_key(terminal, key),
+        }
+    }
+
+    pub(super) fn input_key(terminal: &QualifiedTerminalId, key: TerminalKey) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: terminal.instance_id().clone(),
+            op: "key".into(),
+            id: Some(terminal.to_string()),
+            text: None,
+            key: Some(WireKey::from_domain(key)),
         }
     }
 }
@@ -204,10 +329,76 @@ struct WireCapture {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum WireInputOutcome {
+    Confirmed {
+        bytes: usize,
+    },
+    Rejected {
+        reason: String,
+    },
+    Cancelled,
+    Failed {
+        written: usize,
+        total: usize,
+        reason: String,
+    },
+    Unknown {
+        reason: String,
+    },
+}
+
+impl WireInputOutcome {
+    fn from_domain(outcome: TerminalInputOutcome) -> Self {
+        match outcome {
+            TerminalInputOutcome::Confirmed { bytes } => Self::Confirmed { bytes },
+            TerminalInputOutcome::Rejected { reason } => Self::Rejected { reason },
+            TerminalInputOutcome::Cancelled => Self::Cancelled,
+            TerminalInputOutcome::Failed {
+                written,
+                total,
+                reason,
+            } => Self::Failed {
+                written,
+                total,
+                reason,
+            },
+            TerminalInputOutcome::Unknown { reason } => Self::Unknown { reason },
+        }
+    }
+
+    fn into_domain(self) -> TerminalInputOutcome {
+        match self {
+            Self::Confirmed { bytes } => TerminalInputOutcome::Confirmed { bytes },
+            Self::Rejected { reason } => TerminalInputOutcome::Rejected { reason },
+            Self::Cancelled => TerminalInputOutcome::Cancelled,
+            Self::Failed {
+                written,
+                total,
+                reason,
+            } => TerminalInputOutcome::Failed {
+                written,
+                total,
+                reason,
+            },
+            Self::Unknown { reason } => TerminalInputOutcome::Unknown { reason },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum WireResult {
-    List { terminals: Vec<WireTerminalSummary> },
-    Capture { capture: WireCapture },
+    List {
+        terminals: Vec<WireTerminalSummary>,
+    },
+    Capture {
+        capture: WireCapture,
+    },
+    Input {
+        terminal: QualifiedTerminalId,
+        outcome: WireInputOutcome,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +447,17 @@ impl WireResponse {
                     instance_id: instance_id.clone(),
                     result: Some(WireResult::Capture {
                         capture: WireCapture::from_domain(instance_id, capture),
+                    }),
+                    error: None,
+                }
+            }
+            Ok(OperationResult::Input(receipt)) if matches!(operation, Operation::Input { terminal, .. } if terminal.shell_id() == receipt.id) => {
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::Input {
+                        terminal: QualifiedTerminalId::new(instance_id.clone(), receipt.id),
+                        outcome: WireInputOutcome::from_domain(receipt.outcome),
                     }),
                     error: None,
                 }
@@ -388,6 +590,12 @@ pub(super) fn access_error_to_wire(error: TerminalAccessError) -> WireError {
         TerminalAccessError::UnavailableTerminal { .. } => {
             WireError::new(WireErrorCode::UnavailableTerminal, error.to_string())
         }
+        TerminalAccessError::ExitedTerminal { .. } => {
+            WireError::new(WireErrorCode::ExitedTerminal, error.to_string())
+        }
+        TerminalAccessError::InputRejected { .. } => {
+            WireError::new(WireErrorCode::InputRejected, error.to_string())
+        }
         TerminalAccessError::EmulatorUnavailable { .. } => {
             WireError::new(WireErrorCode::EmulatorUnavailable, error.to_string())
         }
@@ -404,6 +612,34 @@ pub(super) fn access_error_to_wire(error: TerminalAccessError) -> WireError {
             WireError::new(WireErrorCode::CaptureAllocationFailed, error.to_string())
         }
     }
+}
+
+fn parse_request_terminal(
+    request: &WireRequest,
+    server_instance: &InstanceId,
+    operation: &str,
+) -> Result<QualifiedTerminalId, WireError> {
+    let id = request.id.clone().ok_or_else(|| {
+        WireError::new(
+            WireErrorCode::BadRequest,
+            format!("{operation} request requires a terminal id"),
+        )
+    })?;
+    let terminal = QualifiedTerminalId::parse(&id).map_err(|error| match error {
+        QualifiedIdError::Malformed => {
+            WireError::new(WireErrorCode::InvalidTerminalId, error.to_string())
+        }
+        QualifiedIdError::InstanceMismatch => {
+            WireError::new(WireErrorCode::InstanceMismatch, error.to_string())
+        }
+    })?;
+    if terminal.instance_id() != server_instance {
+        return Err(WireError::new(
+            WireErrorCode::InstanceMismatch,
+            "terminal identifier belongs to another gevh instance",
+        ));
+    }
+    Ok(terminal)
 }
 
 pub(super) fn validate_request(
@@ -433,30 +669,63 @@ pub(super) fn validate_request(
                     "list request must not include a terminal id",
                 ));
             }
+            if request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "list request must not include input fields",
+                ));
+            }
             Ok(Operation::List)
         }
         "capture" => {
-            let id = request.id.ok_or_else(|| {
-                WireError::new(
-                    WireErrorCode::BadRequest,
-                    "capture request requires a terminal id",
-                )
-            })?;
-            let terminal = QualifiedTerminalId::parse(&id).map_err(|error| match error {
-                QualifiedIdError::Malformed => {
-                    WireError::new(WireErrorCode::InvalidTerminalId, error.to_string())
-                }
-                QualifiedIdError::InstanceMismatch => {
-                    WireError::new(WireErrorCode::InstanceMismatch, error.to_string())
-                }
-            })?;
-            if terminal.instance_id() != server_instance {
+            if request.text.is_some() || request.key.is_some() {
                 return Err(WireError::new(
-                    WireErrorCode::InstanceMismatch,
-                    "terminal identifier belongs to another gevh instance",
+                    WireErrorCode::BadRequest,
+                    "capture request must not include input fields",
                 ));
             }
+            let terminal = parse_request_terminal(&request, server_instance, "capture")?;
             Ok(Operation::Capture { terminal })
+        }
+        "run" | "send" => {
+            let operation = request.op.as_str();
+            if request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    format!("{operation} request must not include a key"),
+                ));
+            }
+            let text = request.text.clone().ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::BadRequest,
+                    format!("{operation} request requires text"),
+                )
+            })?;
+            let terminal = parse_request_terminal(&request, server_instance, operation)?;
+            let action = if operation == "run" {
+                TerminalInputAction::Run { text }
+            } else {
+                TerminalInputAction::Send { text }
+            };
+            Ok(Operation::Input { terminal, action })
+        }
+        "key" => {
+            if request.text.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "key request must not include text",
+                ));
+            }
+            let key = request.key.ok_or_else(|| {
+                WireError::new(WireErrorCode::BadRequest, "key request requires a key")
+            })?;
+            let terminal = parse_request_terminal(&request, server_instance, "key")?;
+            Ok(Operation::Input {
+                terminal,
+                action: TerminalInputAction::Key {
+                    key: key.into_domain(),
+                },
+            })
         }
         other => Err(WireError::new(
             WireErrorCode::UnknownOperation,
@@ -551,6 +820,7 @@ pub(super) fn response_limit(operation: &Operation) -> usize {
     match operation {
         Operation::List => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
+        Operation::Input { .. } => MAX_LIST_RESPONSE_BYTES,
     }
 }
 
@@ -591,6 +861,7 @@ impl Write for LimitedWriter {
 pub(super) enum ResponseOutcome {
     List(RemoteTerminalList),
     Capture(RemoteTerminalCapture),
+    Input(RemoteTerminalInput),
 }
 
 pub(super) fn decode_response(
@@ -601,6 +872,7 @@ pub(super) fn decode_response(
     let max_body = match expected_operation {
         Operation::List => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
+        Operation::Input { .. } => MAX_LIST_RESPONSE_BYTES,
     };
     if body.len() > max_body {
         return Err(WireError::new(
@@ -667,6 +939,30 @@ pub(super) fn decode_response(
                     instance_id: expected_instance.clone(),
                     qualified_id,
                     capture,
+                }))
+            }
+            (
+                WireResult::Input { terminal, outcome },
+                Operation::Input {
+                    terminal: expected, ..
+                },
+            ) => {
+                if terminal.instance_id() != expected_instance {
+                    return Err(WireError::new(
+                        WireErrorCode::InstanceMismatch,
+                        "input response terminal belongs to a different gevh instance",
+                    ));
+                }
+                if &terminal != expected {
+                    return Err(WireError::new(
+                        WireErrorCode::BadRequest,
+                        "input response identifies a different terminal",
+                    ));
+                }
+                Ok(ResponseOutcome::Input(RemoteTerminalInput {
+                    instance_id: expected_instance.clone(),
+                    qualified_id: terminal,
+                    outcome: outcome.into_domain(),
                 }))
             }
             _ => Err(WireError::new(

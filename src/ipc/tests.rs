@@ -27,7 +27,8 @@ use super::*;
 use crate::temp::TestDir;
 use crate::{
     ShellId, TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions,
-    TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
+    TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalPlacement,
+    TerminalScreenRow, TerminalStatus, TerminalSummary,
 };
 
 #[cfg(unix)]
@@ -173,6 +174,7 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
             terminal.shell_id(),
             &format!("terminal {}", terminal.shell_id()),
         ))),
+        Operation::Input { .. } => unreachable!("input operation in list/capture fake handler"),
     }
 }
 
@@ -376,6 +378,54 @@ fn protocol_version_instance_operation_and_frame_errors_are_structured() {
         WireErrorCode::UnsupportedVersion
     );
 
+    // Input operations validate their additive fields without changing the
+    // v1 list/capture request shape or compatibility behavior.
+    let qualified = format!("{}:0", instance.instance_id());
+    for body in [
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "run",
+            "id": qualified,
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "send",
+            "id": qualified,
+            "text": "x",
+            "key": "enter",
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "key",
+            "id": qualified,
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "key",
+            "id": qualified,
+            "key": "ctrl_c",
+            "text": "x",
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "list",
+            "text": "x",
+        }),
+    ] {
+        let stream = raw_connect(&instance);
+        raw_send_body(&stream, &serde_json::to_vec(&body).unwrap(), deadline_for());
+        assert_eq!(
+            raw_error(&stream, deadline_for()).code,
+            WireErrorCode::BadRequest,
+            "{body}"
+        );
+    }
+
     server.shutdown();
     assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
 }
@@ -469,6 +519,7 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
                     wrapped: false,
                 }],
             })),
+            Operation::Input { .. } => unreachable!("input operation in bounds handler"),
         },
     );
     let instance = server.instance().unwrap().clone();
@@ -946,6 +997,54 @@ fn pending_request_queue_and_connection_limits_return_structured_busy_or_close()
 }
 
 #[test]
+fn excess_connection_drain_does_not_stall_listener_or_new_requests() {
+    let (_base, root) = runtime_root("ipc-busy-drain");
+    let limits = ServerLimits {
+        max_connections: 1,
+        max_workers: 1,
+        max_pending_requests: 2,
+        max_pending_responses: 2,
+        connection_deadline: Duration::from_millis(800),
+    };
+    let (server, dispatcher) = TerminalServer::start_in_with_limits(&root, limits).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        |operation| match operation {
+            Operation::List => Ok(OperationResult::List(vec![summary(shell(0), "served")])),
+            _ => unreachable!("unexpected operation"),
+        },
+    );
+
+    // Occupy the only connection slot with a silent accepted client.
+    let slow = raw_connect(&instance);
+    thread::sleep(Duration::from_millis(40));
+    // Several excess clients connect and send nothing. Rejection drains them
+    // off the listener so they cannot serialize listener acceptance.
+    let excess: Vec<_> = (0..4).map(|_| raw_connect(&instance)).collect();
+    thread::sleep(Duration::from_millis(30));
+    drop(slow);
+    let start = Instant::now();
+    let listed = request_list(&instance, Duration::from_millis(500))
+        .expect("new request served while excess connections drain");
+    assert_eq!(listed.terminals[0].summary.title, "served");
+    assert!(
+        start.elapsed() < Duration::from_millis(350),
+        "listener stalled behind excess drain: {:?}",
+        start.elapsed()
+    );
+    drop(excess);
+    stop.store(true, Ordering::Release);
+    responder.join().unwrap();
+    server.shutdown();
+    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+}
+
+#[test]
 fn multiple_instances_restart_identity_and_stale_descriptors_are_distinct() {
     let (_base, root) = runtime_root("ipc-instances");
     let (first, first_dispatcher) = TerminalServer::start_in(&root).unwrap();
@@ -1347,6 +1446,7 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
                     max_cells: 50,
                 }),
             },
+            Operation::Input { .. } => unreachable!("input operation in errors handler"),
         },
     );
     let instance = server.instance().unwrap().clone();
@@ -1434,6 +1534,7 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
                 terminal.shell_id(),
                 &"z".repeat(1024 * 1024),
             ))),
+            Operation::Input { .. } => unreachable!("input operation in oversize handler"),
         },
     );
     let instance = server.instance().unwrap().clone();
@@ -2154,6 +2255,7 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                     terminal.shell_id(),
                     "delayed",
                 ))),
+                Operation::Input { .. } => unreachable!("input operation in delayed handler"),
             }
         },
     );
@@ -2177,7 +2279,9 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
             assert_eq!(list.terminals.len(), 1);
             assert_eq!(list.terminals[0].summary.title, "delayed");
         }
-        protocol::ResponseOutcome::Capture(_) => panic!("list request returned capture"),
+        protocol::ResponseOutcome::Capture(_) | protocol::ResponseOutcome::Input(_) => {
+            panic!("list request returned a mismatched response")
+        }
     }
     assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
@@ -2209,6 +2313,7 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                     terminal.shell_id(),
                     "delayed",
                 ))),
+                Operation::Input { .. } => unreachable!("input operation in delayed handler"),
             }
         },
     );
@@ -2356,5 +2461,113 @@ fn cli_reports_connection_saturation_as_busy_without_missing_resource_inference(
     assert!(!stderr.contains("no running"), "{stderr}");
 
     drop(slow);
+    server.shutdown();
+}
+
+#[test]
+fn input_round_trip_preserves_concrete_delivery_outcomes() {
+    let (_base, root) = runtime_root("ipc-input-outcomes");
+    let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        |operation| match operation {
+            Operation::Input { terminal, action } => {
+                let TerminalInputAction::Send { text } = action else {
+                    panic!("unexpected input action {action:?}");
+                };
+                let outcome = match text.as_str() {
+                    "confirm" => TerminalInputOutcome::Confirmed { bytes: 7 },
+                    "reject" => TerminalInputOutcome::Rejected {
+                        reason: "control character".into(),
+                    },
+                    "cancel" => TerminalInputOutcome::Cancelled,
+                    "fail" => TerminalInputOutcome::Failed {
+                        written: 2,
+                        total: 5,
+                        reason: "BrokenPipe".into(),
+                    },
+                    "unknown" => TerminalInputOutcome::Unknown {
+                        reason: "in flight at close".into(),
+                    },
+                    other => panic!("unexpected text {other:?}"),
+                };
+                Ok(OperationResult::Input(TerminalInputReceipt {
+                    id: terminal.shell_id(),
+                    outcome,
+                }))
+            }
+            _ => Err(TerminalAccessError::UnknownTerminal { id: shell(99) }),
+        },
+    );
+    let instance = server.instance().unwrap().clone();
+    let target = QualifiedTerminalId::new(instance.instance_id().clone(), shell(4));
+    for (text, expected) in [
+        ("confirm", TerminalInputOutcome::Confirmed { bytes: 7 }),
+        (
+            "reject",
+            TerminalInputOutcome::Rejected {
+                reason: "control character".into(),
+            },
+        ),
+        ("cancel", TerminalInputOutcome::Cancelled),
+        (
+            "fail",
+            TerminalInputOutcome::Failed {
+                written: 2,
+                total: 5,
+                reason: "BrokenPipe".into(),
+            },
+        ),
+        (
+            "unknown",
+            TerminalInputOutcome::Unknown {
+                reason: "in flight at close".into(),
+            },
+        ),
+    ] {
+        let receipt = request_input(
+            &instance,
+            &target,
+            TerminalInputAction::Send {
+                text: text.to_owned(),
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert_eq!(receipt.qualified_id, target);
+        assert_eq!(receipt.outcome, expected);
+    }
+    stop.store(true, Ordering::Release);
+    responder.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
+fn input_request_lost_response_is_unknown_delivery_not_retried() {
+    let (_base, root) = runtime_root("ipc-input-unknown");
+    let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let target = QualifiedTerminalId::new(instance.instance_id().clone(), shell(2));
+    let start = Instant::now();
+    let error = request_input(
+        &instance,
+        &target,
+        TerminalInputAction::Send {
+            text: "possibly-delivered".into(),
+        },
+        Duration::from_millis(80),
+    )
+    .expect_err("unserviced input request must time out");
+    assert!(error.is_unknown(), "{error:?}");
+    assert!(error.to_string().contains("unknown"), "{error}");
+    assert!(
+        start.elapsed() >= Duration::from_millis(50) && start.elapsed() < Duration::from_secs(1),
+        "unexpected timeout bound: {:?}",
+        start.elapsed()
+    );
     server.shutdown();
 }

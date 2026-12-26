@@ -21,13 +21,15 @@ mod transport;
 pub use app::{AppIpc, DispatchReport, APP_IPC_POLL_INTERVAL, MAX_DISPATCH_PER_ITERATION};
 pub use cli::{
     parse_terminal_command, run_terminal_cli, run_terminal_cli_with, terminal_help, CliConfig,
-    CliParseError, TerminalCommand, EXIT_DISCOVERY, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_OK,
+    CliParseError, TerminalCommand, EXIT_DISCOVERY, EXIT_INPUT_CANCELLED, EXIT_INPUT_FAILED,
+    EXIT_INPUT_REJECTED, EXIT_INPUT_UNKNOWN, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_OK,
     EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE,
     INVENTORY_AGGREGATE_TIMEOUT, INVENTORY_INSTANCE_TIMEOUT,
 };
 
 pub use client::{
-    request_capture, request_list, ClientError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_capture, request_input, request_list, ClientError, InputRequestError,
+    DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 pub use discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -38,8 +40,8 @@ pub use identity::{
     TerminalSelector, TerminalSelectorError, MIN_INSTANCE_PREFIX_LEN,
 };
 pub use protocol::{
-    Operation, OperationResult, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalList,
-    WireError, WireErrorCode, MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES,
+    Operation, OperationResult, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalInput,
+    RemoteTerminalList, WireError, WireErrorCode, MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES,
     MAX_DISCOVERY_ENTRIES, MAX_LIST_RESPONSE_BYTES, MAX_PENDING_REQUESTS, MAX_PENDING_RESPONSES,
     MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_TRANSPORT_WORKERS, PROTOCOL_VERSION,
 };

@@ -12,8 +12,8 @@ use crate::ipc::{
     discover_instances_in, parse_terminal_command, request_capture, request_list,
     run_terminal_cli_with, stalled_probe_artifact, AppIpc, CliConfig, DiscoveredInstance,
     InstanceId, QualifiedTerminalId, TerminalCommand, TerminalSelector, WireErrorCode,
-    APP_IPC_POLL_INTERVAL, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST, EXIT_STALE,
-    EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
+    APP_IPC_POLL_INTERVAL, EXIT_INPUT_REJECTED, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST,
+    EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
 };
 use crate::pty::{PtyTab, RecorderOptions};
 
@@ -214,6 +214,50 @@ fn drive_cli(
     }
 }
 
+fn spawn_cli(
+    config: &CliConfig,
+    args: &[&str],
+) -> (
+    thread::JoinHandle<()>,
+    mpsc::Receiver<(i32, String, String)>,
+) {
+    let argv: Vec<OsString> = args.iter().map(Into::into).collect();
+    let config = config.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_terminal_cli_with(&argv, &config, &mut out, &mut err);
+        let _ = tx.send((
+            code,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        ));
+    });
+    (handle, rx)
+}
+
+fn pump_capture_until(ipc: &mut AppIpc, app: &mut App, id: ShellId, needle: &str, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        ipc.dispatch_pending(app);
+        app.pump_shells();
+        if app
+            .capture_terminal(id)
+            .map(|capture| capture.rows.iter().any(|row| row.text.contains(needle)))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: terminal never showed {needle:?}: {:?}",
+            app.capture_terminal(id)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn config_for(root: &Path) -> CliConfig {
     CliConfig {
         runtime_root: Some(root.to_path_buf()),
@@ -404,9 +448,9 @@ fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
     );
     let detached_id = format!("{instance_id}:{detached}");
     let detached_short = format!("{short_instance}:{detached}");
-    assert!(lines
-        .iter()
-        .any(|line| line.contains(&format!("\t{detached_short}\t")) && line.ends_with("\tdetached")));
+    assert!(lines.iter().any(
+        |line| line.contains(&format!("\t{detached_short}\t")) && line.ends_with("\tdetached")
+    ));
     let exited_short = format!("{short_instance}:{exited}");
     assert!(lines
         .iter()
@@ -497,7 +541,11 @@ fn cli_plain_and_json_output_cover_qualified_ids_unicode_and_errors() {
         .position(|line| *line == "second line")
         .expect("second row");
     assert_eq!(second, first + 1, "physical row order: {stdout:?}");
-    assert_eq!(lines.len(), 24, "all physical rows, one line each");
+    assert_eq!(
+        lines.len(),
+        2,
+        "plain capture removes outer blank rows but keeps content rows: {stdout:?}"
+    );
 
     let (code, short_stdout, stderr) = drive_cli(
         &mut [(&mut ipc, &mut app)],
@@ -708,10 +756,7 @@ fn cli_partial_discovery_and_inventory_deadlines_are_bounded_and_explicit() {
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains("incomplete"), "{stderr}");
     assert!(stderr.contains("cannot be resolved safely"), "{stderr}");
-    let short_qualified_name = format!(
-        "{}:{terminal_name}",
-        &ipc.instance_id().as_str()[..8]
-    );
+    let short_qualified_name = format!("{}:{terminal_name}", &ipc.instance_id().as_str()[..8]);
     let (code, stdout, stderr) = drive_cli(
         &mut [(&mut ipc, &mut app)],
         &config,
@@ -846,8 +891,7 @@ fn cli_capture_resolves_names_and_all_selector_forms_without_protocol_changes() 
     let beta_id = format!("{instance_id}:{beta}");
     let config = config_for(&root);
 
-    let (code, stdout, stderr) =
-        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
     assert_eq!(code, 0, "{stderr}");
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{stdout}");
@@ -887,11 +931,8 @@ fn cli_capture_resolves_names_and_all_selector_forms_without_protocol_changes() 
         ("Alpha", "ALPHA_NAME_MARKER", "BETA_NAME_MARKER"),
         ("Beta Shell", "BETA_NAME_MARKER", "ALPHA_NAME_MARKER"),
     ] {
-        let (code, stdout, stderr) = drive_cli(
-            &mut [(&mut ipc, &mut app)],
-            &config,
-            &["capture", selector],
-        );
+        let (code, stdout, stderr) =
+            drive_cli(&mut [(&mut ipc, &mut app)], &config, &["capture", selector]);
         assert_eq!(code, 0, "{selector}: {stderr}");
         assert!(stdout.contains(expected), "{selector}: {stdout}");
         assert!(!stdout.contains(unexpected), "{selector}: {stdout}");
@@ -933,11 +974,8 @@ fn cli_capture_resolves_names_and_all_selector_forms_without_protocol_changes() 
     assert!(!stdout.contains("ALPHA_NAME_MARKER"), "{stdout}");
 
     for selector in ["No Such Terminal", &format!("{short}:Missing")] {
-        let (code, stdout, stderr) = drive_cli(
-            &mut [(&mut ipc, &mut app)],
-            &config,
-            &["capture", selector],
-        );
+        let (code, stdout, stderr) =
+            drive_cli(&mut [(&mut ipc, &mut app)], &config, &["capture", selector]);
         assert_eq!(code, EXIT_STALE, "{selector}: {stderr}");
         assert!(stdout.is_empty(), "{selector}: {stdout}");
         assert!(stderr.contains("does not exist"), "{selector}: {stderr}");
@@ -966,7 +1004,10 @@ fn cli_name_capture_rejects_ambiguous_names_and_uses_instance_qualification() {
         .unwrap()
         .feed(b"AMBIGUOUS_SECOND_MARKER\r\n");
     let shared_name = app_a.terminal_title(term_a).unwrap();
-    assert_eq!(app_b.terminal_title(term_b).as_deref(), Some(shared_name.as_str()));
+    assert_eq!(
+        app_b.terminal_title(term_b).as_deref(),
+        Some(shared_name.as_str())
+    );
     let mut ipc_a = AppIpc::start_in(&root).unwrap();
     let mut ipc_b = AppIpc::start_in(&root).unwrap();
     let short_a = ipc_a.instance_id().as_str()[..8].to_owned();
@@ -983,10 +1024,26 @@ fn cli_name_capture_rejects_ambiguous_names_and_uses_instance_qualification() {
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains("ambiguous"), "{stderr}");
     assert!(stderr.contains("use <instance_prefix>:<name>"), "{stderr}");
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["send", &shared_name, "not-delivered"],
+    );
+    assert_eq!(code, EXIT_USAGE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ambiguous"), "{stderr}");
 
     for (selector, expected, unexpected) in [
-        (format!("{short_a}:{shared_name}"), "AMBIGUOUS_FIRST_MARKER", "AMBIGUOUS_SECOND_MARKER"),
-        (format!("{full_b}:{shared_name}"), "AMBIGUOUS_SECOND_MARKER", "AMBIGUOUS_FIRST_MARKER"),
+        (
+            format!("{short_a}:{shared_name}"),
+            "AMBIGUOUS_FIRST_MARKER",
+            "AMBIGUOUS_SECOND_MARKER",
+        ),
+        (
+            format!("{full_b}:{shared_name}"),
+            "AMBIGUOUS_SECOND_MARKER",
+            "AMBIGUOUS_FIRST_MARKER",
+        ),
     ] {
         let (code, stdout, stderr) = drive_cli(
             &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
@@ -1160,6 +1217,7 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         parse_terminal_command(&args(&["capture", id])).unwrap(),
         TerminalCommand::Capture {
             terminal: TerminalSelector::parse(id).unwrap(),
+            wait: None,
             json: false
         }
     );
@@ -1167,6 +1225,7 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         parse_terminal_command(&args(&["capture", "--json", id])).unwrap(),
         TerminalCommand::Capture {
             terminal: TerminalSelector::parse(id).unwrap(),
+            wait: None,
             json: true
         }
     );
@@ -1175,6 +1234,7 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         parse_terminal_command(&args(&["capture", short])).unwrap(),
         TerminalCommand::Capture {
             terminal: TerminalSelector::parse(short).unwrap(),
+            wait: None,
             json: false
         }
     );
@@ -1182,6 +1242,7 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         parse_terminal_command(&args(&["capture", "Build shell"])).unwrap(),
         TerminalCommand::Capture {
             terminal: TerminalSelector::parse("Build shell").unwrap(),
+            wait: None,
             json: false
         }
     );
@@ -1190,6 +1251,7 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         parse_terminal_command(&args(&["capture", qualified_name])).unwrap(),
         TerminalCommand::Capture {
             terminal: TerminalSelector::parse(qualified_name).unwrap(),
+            wait: None,
             json: false
         }
     );
@@ -1197,6 +1259,61 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         parse_terminal_command(&args(&["--help"])).unwrap(),
         TerminalCommand::Help
     );
+    assert_eq!(
+        parse_terminal_command(&args(&["capture", id, "--wait", "0.25"])).unwrap(),
+        TerminalCommand::Capture {
+            terminal: TerminalSelector::parse(id).unwrap(),
+            wait: Some(Duration::from_millis(250)),
+            json: false
+        }
+    );
+    assert_eq!(
+        parse_terminal_command(&args(&["capture", id, "--wait=0"])).unwrap(),
+        TerminalCommand::Capture {
+            terminal: TerminalSelector::parse(id).unwrap(),
+            wait: Some(Duration::ZERO),
+            json: false
+        }
+    );
+    assert_eq!(
+        parse_terminal_command(&args(&["run", "Build shell", "echo hi", "--wait", "1.5"])).unwrap(),
+        TerminalCommand::Run {
+            terminal: TerminalSelector::parse("Build shell").unwrap(),
+            text: "echo hi".into(),
+            wait: Some(Duration::from_millis(1500)),
+            json: false
+        }
+    );
+    assert_eq!(
+        parse_terminal_command(&args(&["send", "01234567:7", "text without enter"])).unwrap(),
+        TerminalCommand::Send {
+            terminal: TerminalSelector::parse("01234567:7").unwrap(),
+            text: "text without enter".into(),
+            json: false
+        }
+    );
+    for (key, expected) in [
+        ("Enter", TerminalKey::Enter),
+        ("esc", TerminalKey::Escape),
+        ("TAB", TerminalKey::Tab),
+        ("Backspace", TerminalKey::Backspace),
+        ("Delete", TerminalKey::Delete),
+        ("Up", TerminalKey::Up),
+        ("ArrowDown", TerminalKey::Down),
+        ("left", TerminalKey::Left),
+        ("Right", TerminalKey::Right),
+        ("Ctrl+C", TerminalKey::CtrlC),
+    ] {
+        assert_eq!(
+            parse_terminal_command(&args(&["key", id, key])).unwrap(),
+            TerminalCommand::Key {
+                terminal: TerminalSelector::parse(id).unwrap(),
+                key: expected,
+                json: false
+            },
+            "key {key}"
+        );
+    }
     for invalid in [
         vec![],
         vec!["other"],
@@ -1211,6 +1328,19 @@ fn cli_argument_parsing_is_strict_and_qualification_is_required() {
         vec!["capture", "0123456:bash"],
         vec!["capture", "01234567:00"],
         vec!["capture", "0123456789ABCDEF0123456789abcdef:7"],
+        vec!["capture", id, "--wait"],
+        vec!["capture", id, "--wait", "-1"],
+        vec!["capture", id, "--wait", "nan"],
+        vec!["capture", id, "--wait", "inf"],
+        vec!["capture", id, "--wait", "not-a-number"],
+        vec!["capture", id, "--wait", "1e300"],
+        vec!["run", id],
+        vec!["run", id, "text", "extra"],
+        vec!["run", id, "text", "--wait", "-0.5"],
+        vec!["send", id, "text", "--wait", "1"],
+        vec!["send", id, "--wait", "1", "text"],
+        vec!["key", id, "ControlC"],
+        vec!["key", id],
     ] {
         assert!(
             parse_terminal_command(&args(&invalid)).is_err(),
@@ -1254,7 +1384,8 @@ fn concurrent_cli_capture_saturation_reports_accurate_failures_and_recovers() {
     let mut app = App::new();
     let pane = app.win.layout.focus();
     let terminal = spawn_idle_terminal(&mut app, pane, 80, 24);
-    app.rename_shell(terminal, Some("Busy Probe".into())).unwrap();
+    app.rename_shell(terminal, Some("Busy Probe".into()))
+        .unwrap();
     app.ws
         .shells
         .get_mut(&terminal)
@@ -1279,10 +1410,7 @@ fn concurrent_cli_capture_saturation_reports_accurate_failures_and_recovers() {
             };
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                let argv: Vec<OsString> = vec![
-                    OsString::from("capture"),
-                    OsString::from(selector),
-                ];
+                let argv: Vec<OsString> = vec![OsString::from("capture"), OsString::from(selector)];
                 let mut out = Vec::new();
                 let mut err = Vec::new();
                 let code = run_terminal_cli_with(&argv, &config, &mut out, &mut err);
@@ -1379,8 +1507,246 @@ fn concurrent_cli_capture_saturation_reports_accurate_failures_and_recovers() {
         }
         let (code, stdout, stderr) =
             drive_cli(&mut [(&mut ipc, &mut app)], &config, &["capture", &full_id]);
-        assert_eq!(code, 0, "immediate recovery after clients={clients}: {stderr}");
+        assert_eq!(
+            code, 0,
+            "immediate recovery after clients={clients}: {stderr}"
+        );
         assert!(stdout.contains("SATURATION_MARKER"), "{stdout}");
     }
+    ipc.shutdown();
+}
+
+fn spawn_input_terminal(app: &mut App, pane: crate::bsp::PaneId) -> ShellId {
+    if cfg!(windows) {
+        spawn_terminal(
+            app,
+            pane,
+            80,
+            24,
+            "cmd.exe",
+            &["/d", "/c", "echo READY & findstr /r /c:.*"],
+        )
+    } else {
+        spawn_terminal(app, pane, 80, 24, "/bin/sh", &["-c", "echo READY; cat"])
+    }
+}
+
+#[test]
+fn cli_terminal_control_submits_input_and_captures_canonical_delayed_target() {
+    let (_base, root) = runtime_root("app-cli-control");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let terminal = spawn_input_terminal(&mut app, pane);
+    app.rename_shell(terminal, Some("Control".into())).unwrap();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let config = config_for(&root);
+    pump_capture_until(&mut ipc, &mut app, terminal, "READY", "terminal startup");
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["run", "Control", "RUN_ONE"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.is_empty() && stderr.is_empty(),
+        "{stdout:?} {stderr:?}"
+    );
+    pump_capture_until(&mut ipc, &mut app, terminal, "RUN_ONE", "run");
+
+    let wait_started = Instant::now();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", "Control", "--wait", "0.12", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        wait_started.elapsed() >= Duration::from_millis(120),
+        "capture --wait returned too early"
+    );
+    let delayed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(delayed["terminal"]["status"], "running");
+    assert!(delayed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("RUN_ONE"))));
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["send", "Control", "SEND_PART"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty() && stderr.is_empty());
+    pump_capture_until(&mut ipc, &mut app, terminal, "SEND_PART", "send");
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["key", "Control", "Enter"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["send", "Control", "MULTI1\nMULTI2"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty());
+    pump_capture_until(&mut ipc, &mut app, terminal, "MULTI2", "multiline send");
+
+    let (code, _stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["send", "Control", "unsafe\x03text"],
+    );
+    assert_eq!(code, EXIT_INPUT_REJECTED, "{stderr}");
+    assert!(stderr.contains("rejected"), "{stderr}");
+    assert!(stderr.contains("control character"), "{stderr}");
+
+    assert!(app.detach_terminal(pane, terminal));
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["run", "Control", "DETACHED_CLI"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty() && stderr.is_empty());
+    pump_capture_until(
+        &mut ipc,
+        &mut app,
+        terminal,
+        "DETACHED_CLI",
+        "detached cli run",
+    );
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", "Control", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let captured: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(captured["terminal"]["status"], "running");
+    assert_eq!(captured["terminal"]["placement"]["kind"], "detached");
+    assert!(captured["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("DETACHED_CLI"))));
+    assert!(app.attach_terminal(terminal));
+
+    // A selector is resolved once: rename the terminal while the CLI is in
+    // its delayed capture wait. The delayed capture still targets the same
+    // canonical identity, and another CLI request is served during the wait.
+    let wait_started = Instant::now();
+    let (handle, rx) = spawn_cli(&config, &["run", "Control", "RENAME_WAIT", "--wait", "0.6"]);
+    pump_capture_until(
+        &mut ipc,
+        &mut app,
+        terminal,
+        "RENAME_WAIT",
+        "delayed run input",
+    );
+    app.rename_shell(terminal, Some("Renamed Control".into()))
+        .unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["capture", "Renamed Control", "--json"],
+    );
+    assert_eq!(code, 0, "concurrent capture during wait: {stderr}");
+    assert!(stdout.contains("RENAME_WAIT"), "{stdout}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        ipc.dispatch_pending(&mut app);
+        if let Ok(result) = rx.try_recv() {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "delayed run CLI stalled");
+        thread::sleep(Duration::from_millis(2));
+    };
+    handle.join().unwrap();
+    let (code, stdout, stderr) = result;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stdout.contains("RENAME_WAIT"), "{stdout}");
+    assert!(wait_started.elapsed() >= Duration::from_millis(600));
+
+    // Delayed capture failure after confirmed submission is reported as a
+    // capture failure, not as an input failure.
+    let (handle, rx) = spawn_cli(
+        &config,
+        &["run", "Renamed Control", "CAPTURE_GONE", "--wait", "0.5"],
+    );
+    pump_capture_until(
+        &mut ipc,
+        &mut app,
+        terminal,
+        "CAPTURE_GONE",
+        "delayed capture setup",
+    );
+    app.terminate_terminal(terminal);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        ipc.dispatch_pending(&mut app);
+        if let Ok(result) = rx.try_recv() {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "delayed capture failure CLI stalled"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    handle.join().unwrap();
+    let (code, stdout, stderr) = result;
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("was confirmed"), "{stderr}");
+    assert!(stderr.contains("delayed capture failed"), "{stderr}");
+    assert!(!stderr.contains("rejected input"), "{stderr}");
+
+    // Exited and unavailable terminals reject input explicitly.
+    let exited = spawn_exit_terminal(&mut app, pane, "INPUT_EXIT_MARKER");
+    wait_for_capture(&mut app, exited, "exited input target", |capture| {
+        capture.terminal.status == TerminalStatus::Exited
+    });
+    let exited_name = app.terminal_title(exited).unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["run", &exited_name, "nope"],
+    );
+    assert_eq!(code, EXIT_INPUT_REJECTED, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("rejected input"), "{stderr}");
+    assert!(stderr.contains("exited"), "{stderr}");
+    let unavailable = app.insert_missing_shell(
+        pane,
+        PathBuf::from("missing-cli-input"),
+        "could not start".into(),
+    );
+    let unavailable_name = app
+        .list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == unavailable)
+        .unwrap()
+        .title;
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["send", &unavailable_name, "nope"],
+    );
+    assert_eq!(code, EXIT_UNAVAILABLE, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("unavailable"), "{stderr}");
+
     ipc.shutdown();
 }

@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use super::discovery::DiscoveredInstance;
 use super::identity::InstanceId;
-use super::protocol::{Operation, OperationResult};
+use super::protocol::{Operation, OperationResult, MAX_PENDING_REQUESTS};
 use super::server::{PendingOperation, ServerDispatcher, ServerError, TerminalServer};
-use crate::{App, TerminalAccessError};
+use crate::{App, PendingTerminalInput, TerminalAccessError, TerminalInputReceipt};
 
 /// Small idle poll bound while the endpoint is active. Existing terminal
 /// polling already uses 16 ms; applications with no terminals or timers are
@@ -35,10 +35,16 @@ pub struct DispatchReport {
     pub saturated: bool,
 }
 
+struct AppPendingInput {
+    pending: PendingOperation,
+    input: PendingTerminalInput,
+}
+
 pub struct AppIpc {
     server: Option<TerminalServer>,
     dispatcher: ServerDispatcher,
     instance_id: InstanceId,
+    pending_inputs: Vec<AppPendingInput>,
 }
 
 impl AppIpc {
@@ -52,6 +58,7 @@ impl AppIpc {
             server: Some(server),
             dispatcher,
             instance_id,
+            pending_inputs: Vec::new(),
         })
     }
 
@@ -66,6 +73,7 @@ impl AppIpc {
             server: Some(server),
             dispatcher,
             instance_id,
+            pending_inputs: Vec::new(),
         })
     }
 
@@ -85,11 +93,40 @@ impl AppIpc {
         APP_IPC_POLL_INTERVAL
     }
 
+    fn poll_pending_inputs(&mut self) -> usize {
+        let mut completed = 0usize;
+        let mut index = 0usize;
+        while index < self.pending_inputs.len() {
+            if let Some(outcome) = self.pending_inputs[index].input.outcome() {
+                let entry = self.pending_inputs.remove(index);
+                let id = entry.input.id();
+                let _ = entry
+                    .pending
+                    .respond(Ok(OperationResult::Input(TerminalInputReceipt {
+                        id,
+                        outcome,
+                    })));
+                completed += 1;
+                continue;
+            }
+            if self.pending_inputs[index].pending.is_cancelled()
+                || self.pending_inputs[index].pending.is_deadline_expired()
+            {
+                let entry = self.pending_inputs.remove(index);
+                entry.input.cancel();
+                completed += 1;
+                continue;
+            }
+            index += 1;
+        }
+        completed
+    }
+
     /// Process a bounded batch of pending requests on the owning application
-    /// thread. Request replies are non-blocking; expired or cancelled requests
-    /// are skipped.
+    /// thread and poll in-flight input completions without blocking. Request
+    /// replies are non-blocking; expired or cancelled requests are skipped.
     pub fn dispatch_pending(&mut self, app: &mut App) -> DispatchReport {
-        let mut handled = 0usize;
+        let mut handled = self.poll_pending_inputs();
         let mut attempted = 0usize;
         while attempted < MAX_DISPATCH_PER_ITERATION {
             let Some(pending) = self.dispatcher.try_recv() else {
@@ -100,10 +137,42 @@ impl AppIpc {
                 drop(pending);
                 continue;
             }
-            let result = execute(app, &self.instance_id, &pending);
-            handled += 1;
-            let _ = pending.respond(result);
+            match pending.operation().clone() {
+                Operation::Input { terminal, action } => {
+                    if terminal.instance_id() != &self.instance_id {
+                        let _ = pending.respond(Err(TerminalAccessError::UnknownTerminal {
+                            id: terminal.shell_id(),
+                        }));
+                        handled += 1;
+                        continue;
+                    }
+                    let id = terminal.shell_id();
+                    match app.start_terminal_input(id, action) {
+                        Ok(input) => {
+                            if self.pending_inputs.len() >= MAX_PENDING_REQUESTS {
+                                input.cancel();
+                                let _ = pending.respond(Err(TerminalAccessError::InputRejected {
+                                    id,
+                                    reason: "too many pending terminal input operations".into(),
+                                }));
+                            } else {
+                                self.pending_inputs.push(AppPendingInput { pending, input });
+                            }
+                        }
+                        Err(error) => {
+                            let _ = pending.respond(Err(error));
+                        }
+                    }
+                    handled += 1;
+                }
+                _ => {
+                    let result = execute(app, &self.instance_id, &pending);
+                    handled += 1;
+                    let _ = pending.respond(result);
+                }
+            }
         }
+        handled += self.poll_pending_inputs();
         DispatchReport {
             handled,
             saturated: attempted == MAX_DISPATCH_PER_ITERATION,
@@ -113,6 +182,9 @@ impl AppIpc {
     /// Stop the endpoint and release its runtime artifact and threads. Safe to
     /// call more than once and on drop.
     pub fn shutdown(&mut self) {
+        for entry in self.pending_inputs.drain(..) {
+            entry.input.cancel();
+        }
         if let Some(server) = self.server.take() {
             server.shutdown();
         }
@@ -141,5 +213,9 @@ fn execute(
             app.capture_terminal(terminal.shell_id())
                 .map(OperationResult::Capture)
         }
+        Operation::Input { terminal, .. } => Err(TerminalAccessError::InputRejected {
+            id: terminal.shell_id(),
+            reason: "input operation requires asynchronous dispatch".into(),
+        }),
     }
 }

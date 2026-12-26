@@ -38,7 +38,8 @@ pub(crate) use search::SearchResult;
 pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
 pub use terminal_access::{
-    TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions,
+    PendingTerminalInput, TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions,
+    TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalKey,
     TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
 };
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};

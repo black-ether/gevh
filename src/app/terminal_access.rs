@@ -61,6 +61,104 @@ pub struct TerminalCapture {
     pub rows: Vec<TerminalScreenRow>,
 }
 
+/// Supported external keyboard action. Encoding reuses the application's
+/// existing key encoder and current emulator mode snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalKey {
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    CtrlC,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalInputAction {
+    Run { text: String },
+    Send { text: String },
+    Key { key: TerminalKey },
+}
+
+/// Accurate external input delivery outcome. Queue admission is never reported
+/// as confirmed delivery; in-flight loss at close is unknown, not delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalInputOutcome {
+    Confirmed {
+        bytes: usize,
+    },
+    Rejected {
+        reason: String,
+    },
+    Cancelled,
+    Failed {
+        written: usize,
+        total: usize,
+        reason: String,
+    },
+    Unknown {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalInputReceipt {
+    pub id: ShellId,
+    pub outcome: TerminalInputOutcome,
+}
+
+/// In-flight external input operation. Polling `outcome` is non-blocking so
+/// the owning application thread never waits on a PTY write.
+pub struct PendingTerminalInput {
+    id: ShellId,
+    ticket: crate::pty::InputTicket,
+}
+
+impl PendingTerminalInput {
+    pub fn id(&self) -> ShellId {
+        self.id
+    }
+
+    pub fn outcome(&self) -> Option<TerminalInputOutcome> {
+        self.ticket.outcome().map(|outcome| match outcome {
+            crate::pty::InputOutcome::Confirmed { bytes } => {
+                TerminalInputOutcome::Confirmed { bytes }
+            }
+            crate::pty::InputOutcome::Rejected { reason } => {
+                TerminalInputOutcome::Rejected { reason }
+            }
+            crate::pty::InputOutcome::Cancelled => TerminalInputOutcome::Cancelled,
+            crate::pty::InputOutcome::Failed {
+                written,
+                total,
+                reason,
+            } => TerminalInputOutcome::Failed {
+                written,
+                total,
+                reason,
+            },
+            crate::pty::InputOutcome::Unknown { reason } => {
+                TerminalInputOutcome::Unknown { reason }
+            }
+        })
+    }
+
+    /// Cancel the operation before delivery when the caller disconnects or
+    /// the request expires. A write already in flight cannot be un-written and
+    /// completes with its actual/unknown outcome.
+    pub fn cancel(&self) {
+        self.ticket.cancel();
+    }
+}
+
 /// Observable terminal-access failure. Stale identifiers do not alias another
 /// resource, and unavailable placeholders/emulator state are distinct.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +168,13 @@ pub enum TerminalAccessError {
     },
     UnavailableTerminal {
         id: ShellId,
+    },
+    ExitedTerminal {
+        id: ShellId,
+    },
+    InputRejected {
+        id: ShellId,
+        reason: String,
     },
     EmulatorUnavailable {
         id: ShellId,
@@ -104,6 +209,12 @@ impl std::fmt::Display for TerminalAccessError {
             Self::UnknownTerminal { id } => write!(f, "terminal {id} does not exist"),
             Self::UnavailableTerminal { id } => {
                 write!(f, "terminal {id} is unavailable because its shell did not start")
+            }
+            Self::ExitedTerminal { id } => {
+                write!(f, "terminal {id} has exited and no longer accepts input")
+            }
+            Self::InputRejected { id, reason } => {
+                write!(f, "terminal {id} rejected input: {reason}")
             }
             Self::EmulatorUnavailable { id } => {
                 write!(f, "terminal {id} emulator state is unavailable")
@@ -255,6 +366,57 @@ impl App {
                 })
                 .collect(),
         })
+    }
+
+    /// Begin one external terminal input operation. The target must be an
+    /// existing running terminal; exited processes, unavailable placeholders
+    /// and stale identities are rejected before anything is enqueued. The
+    /// returned handle reports delivery asynchronously after the existing
+    /// per-terminal writer confirms or rejects the queued operation.
+    pub fn start_terminal_input(
+        &mut self,
+        id: ShellId,
+        action: TerminalInputAction,
+    ) -> Result<PendingTerminalInput, TerminalAccessError> {
+        let Some(tab) = self.ws.shells.get_mut(&id) else {
+            return if self.ws.missing_shells.contains_key(&id) {
+                Err(TerminalAccessError::UnavailableTerminal { id })
+            } else {
+                Err(TerminalAccessError::UnknownTerminal { id })
+            };
+        };
+        if tab.exited() {
+            return Err(TerminalAccessError::ExitedTerminal { id });
+        }
+        let action = match action {
+            TerminalInputAction::Run { text } => crate::pty::ExternalInputAction::Run { text },
+            TerminalInputAction::Send { text } => crate::pty::ExternalInputAction::Send { text },
+            TerminalInputAction::Key { key } => crate::pty::ExternalInputAction::Key {
+                key: match key {
+                    TerminalKey::Enter => crate::pty::InputKey::Enter,
+                    TerminalKey::Escape => crate::pty::InputKey::Escape,
+                    TerminalKey::Tab => crate::pty::InputKey::Tab,
+                    TerminalKey::Backspace => crate::pty::InputKey::Backspace,
+                    TerminalKey::Delete => crate::pty::InputKey::Delete,
+                    TerminalKey::Up => crate::pty::InputKey::Up,
+                    TerminalKey::Down => crate::pty::InputKey::Down,
+                    TerminalKey::Left => crate::pty::InputKey::Left,
+                    TerminalKey::Right => crate::pty::InputKey::Right,
+                    TerminalKey::Home => crate::pty::InputKey::Home,
+                    TerminalKey::End => crate::pty::InputKey::End,
+                    TerminalKey::PageUp => crate::pty::InputKey::PageUp,
+                    TerminalKey::PageDown => crate::pty::InputKey::PageDown,
+                    TerminalKey::CtrlC => crate::pty::InputKey::CtrlC,
+                },
+            },
+        };
+        let ticket =
+            tab.external_input(action)
+                .map_err(|rejection| TerminalAccessError::InputRejected {
+                    id,
+                    reason: rejection.reason(),
+                })?;
+        Ok(PendingTerminalInput { id, ticket })
     }
 }
 
