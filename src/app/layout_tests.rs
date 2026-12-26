@@ -1318,3 +1318,51 @@ fn failed_shell_launch_keeps_its_configuration_and_other_tabs() {
         Some("Custom")
     );
 }
+
+#[test]
+fn invalid_and_duplicate_persisted_names_normalize_without_dropping_placements() {
+    let shell = crate::shell::executable();
+    let line = format!(
+        "0|terminal||session,answer,system|detail,{},{},{},{},{}|5|1:g=1&s=0&t=Bad%09Tab%1BName;2:g=2&s=0&t=Bad%09Tab%1BName;3:g=3&s=0&t=deadbeef%3A123;4:g=4&s=0&t=-dash;5:g=5&s=0&t=123",
+        shell_token(&shell),
+        shell_token(&shell),
+        shell_token(&shell),
+        shell_token(&shell),
+        shell_token(&shell),
+    );
+    let mut app = App::new();
+    app.restore_layout(&hand_written(&line))
+        .expect("invalid persisted names still load deterministically");
+    let pending = pane_pending_shells(&app, 0);
+    assert_eq!(pending.len(), 5, "no terminal placement may be dropped");
+    let names: Vec<String> = pending
+        .iter()
+        .map(|id| app.terminal_title(*id).unwrap())
+        .collect();
+    for name in &names {
+        assert!(!name.is_empty());
+        assert!(!name.chars().any(char::is_control), "{name:?}");
+        assert!(!name.contains(':'), "{name:?}");
+        assert!(!name.starts_with('-'), "{name:?}");
+        assert!(
+            !name.bytes().all(|byte| byte.is_ascii_digit()),
+            "numeric-only name {name:?}"
+        );
+    }
+    let unique: std::collections::HashSet<_> = names.iter().collect();
+    assert_eq!(unique.len(), names.len(), "normalized names stay unique: {names:?}");
+    let saved = app.layout_preferences();
+    assert!(!saved.contains("%09"), "{saved}");
+    assert!(!saved.contains("%1B"), "{saved}");
+
+    let mut reopened = App::new();
+    reopened.restore_layout(&saved).unwrap();
+    let reopened_pending = pane_pending_shells(&reopened, 0);
+    assert_eq!(reopened_pending.len(), 5, "placements survive resave/reload");
+    let reopened_names: Vec<String> = reopened_pending
+        .iter()
+        .map(|id| reopened.terminal_title(*id).unwrap())
+        .collect();
+    assert_eq!(reopened_names, names, "normalization is deterministic");
+    assert_eq!(reopened.layout_preferences(), saved);
+}

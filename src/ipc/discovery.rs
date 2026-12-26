@@ -81,6 +81,10 @@ pub enum DiscoveryIncomplete {
     /// candidate artifacts whose probe did not complete (including the one
     /// that consumed the remaining budget).
     Deadline { unchecked: usize },
+    /// Candidate endpoints could not be verified because a transport operation
+    /// failed (connection reset/closed or endpoint temporarily unavailable).
+    /// These are never counted as stale or missing.
+    Unavailable { count: usize },
 }
 
 impl std::fmt::Display for DiscoveryIncomplete {
@@ -89,6 +93,10 @@ impl std::fmt::Display for DiscoveryIncomplete {
             Self::Deadline { unchecked } => write!(
                 f,
                 "discovery deadline exceeded with {unchecked} endpoint(s) unchecked"
+            ),
+            Self::Unavailable { count } => write!(
+                f,
+                "transport unavailable while probing {count} candidate endpoint(s)"
             ),
         }
     }
@@ -99,6 +107,8 @@ pub struct DiscoveryOutcome {
     pub live: Vec<DiscoveredInstance>,
     pub stale: usize,
     pub skipped: usize,
+    /// Candidate endpoints whose transport failed without confirming absence.
+    pub unavailable: usize,
     /// Present when discovery stopped before verifying every candidate while
     /// retaining any instances verified before the deadline.
     pub incomplete: Option<DiscoveryIncomplete>,
@@ -298,18 +308,40 @@ fn ensure_before(deadline: Instant) -> Result<(), DiscoveryError> {
     }
 }
 
+enum ProbeOutcome {
+    Live,
+    Stale,
+    Unavailable,
+}
+
+fn endpoint_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
 fn probe_descriptor(
     descriptor: &InstanceDescriptor,
     deadline: Instant,
-) -> Result<bool, DiscoveryError> {
+) -> Result<ProbeOutcome, DiscoveryError> {
     ensure_before(deadline)?;
     let stream = match transport::connect(&descriptor.endpoint, deadline) {
         Ok(stream) => stream,
         Err(error) => {
-            if Instant::now() >= deadline || error.kind() == io::ErrorKind::TimedOut {
+            if Instant::now() >= deadline
+                || matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+            {
                 return Err(DiscoveryError::Deadline);
             }
-            return Ok(false);
+            return Ok(if endpoint_missing(&error) {
+                ProbeOutcome::Stale
+            } else {
+                ProbeOutcome::Unavailable
+            });
         }
     };
     let request = protocol::WireRequest::discovery_probe(&descriptor.instance_id);
@@ -317,7 +349,7 @@ fn probe_descriptor(
         Ok(body) => body,
         Err(_) => {
             stream.cancel();
-            return Ok(false);
+            return Ok(ProbeOutcome::Stale);
         }
     };
     if let Err(error) =
@@ -327,7 +359,14 @@ fn probe_descriptor(
         if Instant::now() >= deadline || matches!(error, FrameError::Deadline) {
             return Err(DiscoveryError::Deadline);
         }
-        return Ok(false);
+        if matches!(error, FrameError::Io(ref io_error) if matches!(io_error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+        {
+            return Err(DiscoveryError::Deadline);
+        }
+        return Ok(match error {
+            FrameError::TooLarge { .. } | FrameError::Empty => ProbeOutcome::Stale,
+            _ => ProbeOutcome::Unavailable,
+        });
     }
     let body = match protocol::read_frame(stream.as_ref(), MAX_PROBE_RESPONSE_BYTES, deadline) {
         Ok(body) => body,
@@ -336,13 +375,24 @@ fn probe_descriptor(
             if Instant::now() >= deadline || matches!(error, FrameError::Deadline) {
                 return Err(DiscoveryError::Deadline);
             }
-            return Ok(false);
+            if matches!(error, FrameError::Io(ref io_error) if matches!(io_error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+            {
+                return Err(DiscoveryError::Deadline);
+            }
+            return Ok(match error {
+                FrameError::TooLarge { .. } | FrameError::Empty => ProbeOutcome::Stale,
+                _ => ProbeOutcome::Unavailable,
+            });
         }
     };
     stream.cancel();
     let compatible = protocol::validate_probe_response(&body, &descriptor.instance_id).is_ok();
     ensure_before(deadline)?;
-    Ok(compatible)
+    Ok(if compatible {
+        ProbeOutcome::Live
+    } else {
+        ProbeOutcome::Stale
+    })
 }
 
 pub fn discover_instances_in(
@@ -363,6 +413,7 @@ pub fn discover_instances_in(
                 live: Vec::new(),
                 stale: 0,
                 skipped: 0,
+                unavailable: 0,
                 incomplete: None,
             })
         }
@@ -382,6 +433,7 @@ pub fn discover_instances_in(
                     live: Vec::new(),
                     stale: 0,
                     skipped: 0,
+                    unavailable: 0,
                     incomplete: None,
                 },
                 paths.len(),
@@ -401,6 +453,7 @@ pub fn discover_instances_in(
                 live: Vec::new(),
                 stale: 0,
                 skipped: 0,
+                unavailable: 0,
                 incomplete: None,
             },
             paths.len(),
@@ -412,6 +465,7 @@ pub fn discover_instances_in(
         live: Vec::new(),
         stale: 0,
         skipped: 0,
+        unavailable: 0,
         incomplete: None,
     };
     for (index, path) in paths.into_iter().enumerate() {
@@ -443,23 +497,35 @@ pub fn discover_instances_in(
             return Ok(incomplete_outcome(outcome, remaining));
         }
         match probe_descriptor(&descriptor, deadline) {
-            Ok(true) => {
+            Ok(ProbeOutcome::Live) => {
                 outcome.live.push(DiscoveredInstance {
                     directory: path,
                     descriptor,
                 });
             }
-            Ok(false) => {
+            Ok(ProbeOutcome::Stale) => {
                 if Instant::now() >= deadline {
                     return Ok(incomplete_outcome(outcome, remaining));
                 }
                 outcome.stale += 1;
+            }
+            Ok(ProbeOutcome::Unavailable) => {
+                if Instant::now() >= deadline {
+                    outcome.unavailable += 1;
+                    return Ok(incomplete_outcome(outcome, remaining));
+                }
+                outcome.unavailable += 1;
             }
             Err(DiscoveryError::Deadline) => {
                 return Ok(incomplete_outcome(outcome, remaining));
             }
             Err(error) => return Err(error),
         }
+    }
+    if outcome.unavailable > 0 {
+        outcome.incomplete = Some(DiscoveryIncomplete::Unavailable {
+            count: outcome.unavailable,
+        });
     }
     Ok(outcome)
 }

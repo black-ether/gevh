@@ -673,3 +673,36 @@ fn list_and_capture_report_the_same_effective_dimensions_at_one_column() {
     assert_eq!(listed.dimensions, captured.terminal.dimensions);
     assert_eq!(captured.rows.len(), 3);
 }
+
+#[test]
+fn terminal_names_reject_control_and_selector_collision_syntax() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let id = spawn_idle_terminal(&mut app, pane, 80, 24);
+    let original = app.terminal_title(id).unwrap();
+    for invalid in [
+        "",
+        "   ",
+        "bad\tname",
+        "bad\nname",
+        "bad\u{1b}name",
+        "bad\u{7f}name",
+        "123",
+        "0",
+        "deadbeef:123",
+        "a:b",
+        "Build: stage",
+        "-dash",
+    ] {
+        let error = app
+            .rename_shell(id, Some(invalid.into()))
+            .expect_err(&format!("invalid name {invalid:?} must be rejected"));
+        assert!(!error.is_empty());
+        assert_eq!(app.terminal_title(id).as_deref(), Some(original.as_str()));
+    }
+    for valid in ["Build shell 2", "Web API", "雪 terminal", "bash-2"] {
+        app.rename_shell(id, Some(valid.into())).unwrap();
+        assert_eq!(app.terminal_title(id).as_deref(), Some(valid));
+        app.rename_shell(id, Some(original.clone())).unwrap();
+    }
+}

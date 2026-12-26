@@ -569,11 +569,7 @@ fn repeated_layout_switches_preserve_live_tabs_activity_identity_and_placement()
         assert!(app.ws.shells.contains_key(&shell));
         assert!(!app.ws.shells.get_mut(&shell).unwrap().exited());
     }
-    pump_until(
-        &mut app,
-        |app| screen(app, first).contains("ALPHA_INACTIVE_DONE"),
-        "hidden layout terminal stopped processing output",
-    );
+    wait_for(&mut app, first, "ALPHA_INACTIVE_DONE");
 
     // Build a second live layout while the first is hidden.
     app.try_open_shell(&crate::shell::executable()).unwrap();

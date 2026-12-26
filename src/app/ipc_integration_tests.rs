@@ -1245,3 +1245,120 @@ fn cli_no_instances_and_no_terminals_are_distinct_failures() {
     assert!(stderr.contains("no terminals"), "{stderr}");
     assert_eq!(EXIT_REQUEST, 9);
 }
+
+#[test]
+fn concurrent_cli_capture_saturation_reports_accurate_failures_and_recovers() {
+    use std::sync::{Arc, Barrier};
+
+    let (_base, root) = runtime_root("app-cli-saturation");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let terminal = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(terminal, Some("Busy Probe".into())).unwrap();
+    app.ws
+        .shells
+        .get_mut(&terminal)
+        .unwrap()
+        .feed(b"SATURATION_MARKER\r\n");
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let full_id = format!("{}:{terminal}", ipc.instance_id());
+    let config = config_for(&root);
+
+    for clients in [4usize, 8, 40] {
+        let barrier = Arc::new(Barrier::new(clients + 1));
+        let (tx, rx) = mpsc::channel();
+        let mut handles = Vec::with_capacity(clients);
+        for index in 0..clients {
+            let config = config.clone();
+            let barrier = Arc::clone(&barrier);
+            let tx = tx.clone();
+            let selector = if index % 2 == 0 {
+                full_id.clone()
+            } else {
+                "Busy Probe".to_owned()
+            };
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let argv: Vec<OsString> = vec![
+                    OsString::from("capture"),
+                    OsString::from(selector),
+                ];
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run_terminal_cli_with(&argv, &config, &mut out, &mut err);
+                let _ = tx.send((
+                    code,
+                    String::from_utf8_lossy(&out).into_owned(),
+                    String::from_utf8_lossy(&err).into_owned(),
+                ));
+            }));
+        }
+        drop(tx);
+        barrier.wait();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut results = Vec::with_capacity(clients);
+        while results.len() < clients {
+            ipc.dispatch_pending(&mut app);
+            while let Ok(result) = rx.try_recv() {
+                results.push(result);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "clients={clients}: only {} of {clients} finished",
+                results.len()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut successes = 0usize;
+        for (code, stdout, stderr) in results {
+            if code == 0 {
+                assert!(
+                    stdout.contains("SATURATION_MARKER"),
+                    "clients={clients}: missing capture marker: {stdout:?}"
+                );
+                successes += 1;
+                continue;
+            }
+            assert!(
+                matches!(code, EXIT_TIMEOUT | EXIT_REQUEST),
+                "clients={clients}: inaccurate failure exit {code}: {stderr}"
+            );
+            let lower = stderr.to_ascii_lowercase();
+            assert!(
+                !lower.contains("stale")
+                    && !lower.contains("does not exist")
+                    && !lower.contains("unknown gevh instance"),
+                "clients={clients}: failed transport inferred missing resource: {stderr}"
+            );
+            assert!(
+                lower.contains("busy")
+                    || lower.contains("timeout")
+                    || lower.contains("deadline")
+                    || lower.contains("unavailable")
+                    || lower.contains("incomplete")
+                    || lower.contains("connection_reset")
+                    || lower.contains("connection reset")
+                    || lower.contains("closed"),
+                "clients={clients}: failure reason is not explicit: {stderr}"
+            );
+        }
+        assert!(
+            successes > 0,
+            "clients={clients}: expected at least one request to succeed"
+        );
+        if clients == 4 {
+            assert_eq!(
+                successes, clients,
+                "clients=4 is within the connection bound and must not be rejected"
+            );
+        }
+        let (code, stdout, stderr) =
+            drive_cli(&mut [(&mut ipc, &mut app)], &config, &["capture", &full_id]);
+        assert_eq!(code, 0, "immediate recovery after clients={clients}: {stderr}");
+        assert!(stdout.contains("SATURATION_MARKER"), "{stdout}");
+    }
+    ipc.shutdown();
+}

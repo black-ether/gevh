@@ -900,7 +900,8 @@ fn pending_request_queue_and_connection_limits_return_structured_busy_or_close()
     server.shutdown();
 
     // Connection saturation: a silent connection occupies the only slot and
-    // excess connections are closed without spawning another worker.
+    // excess connections receive an explicit busy response without spawning
+    // another worker or raising the connection cap.
     let limits = ServerLimits {
         max_connections: 1,
         max_workers: 1,
@@ -919,8 +920,12 @@ fn pending_request_queue_and_connection_limits_return_structured_busy_or_close()
     .unwrap();
     thread::sleep(Duration::from_millis(40));
     let start = Instant::now();
-    let rejected = request_list(&instance, Duration::from_millis(300));
-    assert!(rejected.is_err(), "excess connection must be closed");
+    let rejected = request_list(&instance, Duration::from_millis(300)).unwrap_err();
+    assert_eq!(
+        rejected.wire_error().map(|error| error.code),
+        Some(WireErrorCode::Busy),
+        "excess connection must receive an explicit busy response: {rejected:?}"
+    );
     assert!(start.elapsed() < Duration::from_millis(500));
 
     drop(slow);
@@ -1964,13 +1969,38 @@ fn discovery_protocol_probe_checks_identity_and_protocol_compatibility() {
         drop(runtime);
     }
 
-    // A listener that accepts and closes without a protocol response is stale.
+    // A listener that accepts and closes without a protocol response is a
+    // transport failure: it is unavailable/incomplete, never stale/missing.
     {
         let (runtime, _descriptor, listener) = raw_listener_artifact(&root);
         let server = spawn_fake_protocol_listener(listener, None);
         let found = discover_instances_in(&root, Duration::from_millis(500)).unwrap();
         assert!(found.live.is_empty(), "{found:?}");
-        assert_eq!(found.stale, 1, "{found:?}");
+        assert_eq!(found.stale, 0, "{found:?}");
+        assert_eq!(found.unavailable, 1, "{found:?}");
+        assert_eq!(
+            found.incomplete,
+            Some(DiscoveryIncomplete::Unavailable { count: 1 }),
+            "{found:?}"
+        );
+        server.join().unwrap();
+        drop(runtime);
+    }
+
+    // A structured busy response from the expected instance still proves the
+    // endpoint belongs to a compatible live gevh instance during saturation.
+    {
+        let (runtime, descriptor, listener) = raw_listener_artifact(&root);
+        let body = serde_json::to_string(&WireResponse::error(
+            &descriptor.instance_id,
+            WireError::new(WireErrorCode::Busy, "connection limit reached"),
+        ))
+        .unwrap();
+        let server = spawn_fake_protocol_listener(listener, Some(body));
+        let found = discover_instances_in(&root, Duration::from_millis(500)).unwrap();
+        assert_eq!(found.live.len(), 1, "{found:?}");
+        assert_eq!(found.stale, 0, "{found:?}");
+        assert!(found.incomplete.is_none(), "{found:?}");
         server.join().unwrap();
         drop(runtime);
     }
@@ -2270,4 +2300,61 @@ fn measure_discovery_deadline_behavior() {
     drop(second_dispatcher);
     first.shutdown();
     second.shutdown();
+}
+
+#[test]
+fn cli_reports_connection_saturation_as_busy_without_missing_resource_inference() {
+    use std::ffi::OsString;
+
+    let (_base, root) = runtime_root("ipc-cli-busy");
+    let limits = ServerLimits {
+        max_connections: 1,
+        max_workers: 1,
+        max_pending_requests: 2,
+        max_pending_responses: 2,
+        connection_deadline: Duration::from_secs(2),
+    };
+    let (server, _dispatcher) = TerminalServer::start_in_with_limits(&root, limits).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let slow = raw_connect(&instance);
+    protocol::write_all_deadline(
+        slow.as_ref(),
+        &[0, 0, 0, 30],
+        Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(40));
+
+    let config = CliConfig {
+        runtime_root: Some(root.clone()),
+        discovery_timeout: Duration::from_millis(500),
+        ..CliConfig::default()
+    };
+    let target = format!("{}:{}", instance.instance_id(), shell(7));
+
+    let args: Vec<OsString> = vec![OsString::from("capture"), OsString::from(&target)];
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(&args, &config, &mut out, &mut err);
+    let stderr = String::from_utf8_lossy(&err);
+    assert_eq!(code, EXIT_REQUEST, "stdout={out:?} stderr={stderr}");
+    assert!(stderr.contains("busy"), "{stderr}");
+    assert!(!stderr.contains("stale"), "{stderr}");
+    assert!(!stderr.contains("does not exist"), "{stderr}");
+
+    let args: Vec<OsString> = vec![OsString::from("list"), OsString::from("--json")];
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(&args, &config, &mut out, &mut err);
+    let stderr = String::from_utf8_lossy(&err);
+    let json: serde_json::Value = serde_json::from_slice(&out).expect("list json");
+    assert_eq!(code, EXIT_REQUEST, "stdout={out:?} stderr={stderr}");
+    assert_eq!(json["incomplete"], true, "{json}");
+    assert_eq!(json["failed_instances"][0]["kind"], "busy", "{json}");
+    assert!(stderr.contains("busy"), "{stderr}");
+    assert!(!stderr.contains("stale"), "{stderr}");
+    assert!(!stderr.contains("no running"), "{stderr}");
+
+    drop(slow);
+    server.shutdown();
 }

@@ -27,6 +27,7 @@ use crate::TerminalAccessError;
 pub const DEFAULT_CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const EXCESS_CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 static FAIL_NEXT_START_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
@@ -576,7 +577,7 @@ fn listener_loop(mut acceptor: Acceptor, context: Arc<ServerContext>, stop: Arc<
                     break;
                 }
                 let Some(slot) = context.try_acquire_connection() else {
-                    stream.cancel();
+                    reject_excess_connection(&context, &stream);
                     continue;
                 };
                 let id = context.next_connection_id.fetch_add(1, Ordering::Relaxed);
@@ -627,6 +628,26 @@ fn worker_loop(context: Arc<ServerContext>) {
         handle_connection(&context, connection);
         context.remove_stream(id);
     }
+}
+
+fn reject_excess_connection(context: &ServerContext, stream: &Arc<dyn LocalStream>) {
+    let deadline = Instant::now()
+        + context
+            .limits
+            .connection_deadline
+            .min(EXCESS_CONNECTION_DRAIN_TIMEOUT);
+    send_direct_error(
+        context,
+        stream,
+        WireError::new(
+            WireErrorCode::Busy,
+            "server connection limit reached; retry when the instance is less busy",
+        ),
+        deadline,
+    );
+    // Drain at most one request frame so a well-behaved client finishes
+    // writing before the connection closes and can read the busy response.
+    let _ = protocol::read_frame(stream.as_ref(), MAX_REQUEST_FRAME_BYTES, deadline);
 }
 
 fn send_direct_error(

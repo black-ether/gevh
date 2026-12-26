@@ -62,8 +62,10 @@ when needed to distinguish running instances.
 `capture` accepts a terminal name, an instance-qualified name, or the full or
 abbreviated canonical qualified terminal id. Names are resolved against
 verified instance inventories; an ambiguous name or an unresolved name during
-incomplete discovery is rejected explicitly. Plain capture prints the live
-visible screen as UTF-8 text (one physical row per line).
+incomplete discovery is rejected explicitly. Terminal names cannot contain
+control characters or reserved selector syntax (`:`), cannot be numeric-only,
+and cannot start with `-`. Plain capture prints the live visible screen as
+UTF-8 text (one physical row per line).
 `--json` prints the structured inventory or capture result with canonical full
 qualified identifiers.
 ";
@@ -302,7 +304,10 @@ struct RowJson {
 #[derive(Serialize, Clone, Debug)]
 struct IncompleteJson {
     reason: &'static str,
-    unchecked: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unchecked: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instances: Option<usize>,
 }
 
 impl From<DiscoveryIncomplete> for IncompleteJson {
@@ -310,7 +315,13 @@ impl From<DiscoveryIncomplete> for IncompleteJson {
         match value {
             DiscoveryIncomplete::Deadline { unchecked } => Self {
                 reason: "deadline",
-                unchecked,
+                unchecked: Some(unchecked),
+                instances: None,
+            },
+            DiscoveryIncomplete::Unavailable { count } => Self {
+                reason: "unavailable",
+                unchecked: None,
+                instances: Some(count),
             },
         }
     }
@@ -392,6 +403,18 @@ fn dimensions_text(dimensions: Option<TerminalDimensions>) -> String {
     }
 }
 
+fn sanitize_human_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control() {
+            out.extend(character.escape_default());
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
 fn write_json<W: Write, T: Serialize>(out: &mut W, value: &T) -> io::Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
     out.write_all(b"\n")
@@ -419,6 +442,8 @@ fn discover_for_cli(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailureKind {
     Timeout,
+    Busy,
+    Reset,
     Unavailable,
     Request,
 }
@@ -427,9 +452,43 @@ impl FailureKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Timeout => "timeout",
+            Self::Busy => "busy",
+            Self::Reset => "connection_reset",
             Self::Unavailable => "unavailable",
             Self::Request => "request_failed",
         }
+    }
+}
+
+fn io_is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn io_is_reset(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+    )
+}
+
+fn classify_client_error(error: &ClientError) -> FailureKind {
+    match error {
+        ClientError::Protocol(wire) | ClientError::Operation(wire)
+            if wire.code == WireErrorCode::Busy =>
+        {
+            FailureKind::Busy
+        }
+        ClientError::Io(error) if io_is_timeout(error) => FailureKind::Timeout,
+        ClientError::Io(error) if io_is_reset(error) => FailureKind::Reset,
+        ClientError::Io(_) => FailureKind::Unavailable,
+        ClientError::Protocol(_) | ClientError::Operation(_) => FailureKind::Request,
     }
 }
 
@@ -440,17 +499,13 @@ struct InstanceFailure {
 }
 
 fn classify_list_error(error: &ClientError) -> FailureKind {
-    match error {
-        ClientError::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            FailureKind::Timeout
-        }
-        ClientError::Io(_) => FailureKind::Unavailable,
-        ClientError::Protocol(_) | ClientError::Operation(_) => FailureKind::Request,
+    classify_client_error(error)
+}
+
+fn incomplete_exit(incomplete: DiscoveryIncomplete) -> i32 {
+    match incomplete {
+        DiscoveryIncomplete::Deadline { .. } => EXIT_TIMEOUT,
+        DiscoveryIncomplete::Unavailable { .. } => EXIT_REQUEST,
     }
 }
 
@@ -593,7 +648,7 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
             if let Err(error) = writeln!(
                 out,
                 "{}\t{}:{}\t{}\t{}\t{}",
-                summary.title,
+                sanitize_human_field(&summary.title),
                 prefix,
                 summary.id,
                 status_name(summary.status),
@@ -606,15 +661,16 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
         }
     }
 
-    let any_timeout = discovery_incomplete.is_some()
+    let any_timeout = matches!(discovery_incomplete, Some(DiscoveryIncomplete::Deadline { .. }))
         || failures
             .iter()
             .any(|failure| failure.kind == FailureKind::Timeout);
+    let any_incomplete = discovery_incomplete.is_some() || !failures.is_empty();
     if terminals.is_empty() {
         if any_timeout {
             return EXIT_TIMEOUT;
         }
-        if !failures.is_empty() {
+        if any_incomplete {
             return EXIT_REQUEST;
         }
         let _ = writeln!(err, "gevh: no terminals");
@@ -622,7 +678,7 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
     }
     if any_timeout {
         EXIT_TIMEOUT
-    } else if !failures.is_empty() {
+    } else if any_incomplete {
         EXIT_REQUEST
     } else {
         EXIT_OK
@@ -640,8 +696,10 @@ fn wire_failure_exit(error: &WireError) -> i32 {
 enum InstanceResolution<'a> {
     Resolved(&'a DiscoveredInstance),
     Ambiguous(Vec<&'a DiscoveredInstance>),
-    IncompleteUnsafe,
-    NotFound { incomplete: bool },
+    IncompleteUnsafe(DiscoveryIncomplete),
+    NotFound {
+        incomplete: Option<DiscoveryIncomplete>,
+    },
 }
 
 fn resolve_instance_prefix<'a>(
@@ -656,11 +714,11 @@ fn resolve_instance_prefix<'a>(
         .collect();
     match matches.len() {
         0 => InstanceResolution::NotFound {
-            incomplete: discovery_incomplete.is_some(),
+            incomplete: discovery_incomplete,
         },
         1 => {
-            if discovery_incomplete.is_some() && !is_full_instance_id {
-                InstanceResolution::IncompleteUnsafe
+            if let Some(incomplete) = discovery_incomplete.filter(|_| !is_full_instance_id) {
+                InstanceResolution::IncompleteUnsafe(incomplete)
             } else {
                 InstanceResolution::Resolved(matches[0])
             }
@@ -679,17 +737,6 @@ fn resolve_terminal_instance<'a>(
         target.instance_prefix(),
         target.is_full_instance_id(),
         discovery_incomplete,
-    )
-}
-
-fn client_is_timeout(error: &ClientError) -> bool {
-    matches!(
-        error,
-        ClientError::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
     )
 }
 
@@ -714,21 +761,32 @@ fn write_instance_resolution_error(
             );
             EXIT_USAGE
         }
-        InstanceResolution::IncompleteUnsafe => {
+        InstanceResolution::IncompleteUnsafe(incomplete) => {
             let _ = writeln!(
                 err,
-                "gevh: terminal {label} cannot be resolved safely while discovery is incomplete; uniqueness cannot be established"
+                "gevh: terminal {label} cannot be resolved safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
             );
-            EXIT_TIMEOUT
+            incomplete_exit(incomplete)
         }
-        InstanceResolution::NotFound { incomplete: true } => {
+        InstanceResolution::NotFound {
+            incomplete: Some(DiscoveryIncomplete::Deadline { .. }),
+        } => {
             let _ = writeln!(
                 err,
                 "gevh: terminal {label} could not be resolved before the discovery deadline"
             );
             EXIT_TIMEOUT
         }
-        InstanceResolution::NotFound { incomplete: false } => {
+        InstanceResolution::NotFound {
+            incomplete: Some(incomplete),
+        } => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {label} could not be resolved because discovery was incomplete ({incomplete})"
+            );
+            incomplete_exit(incomplete)
+        }
+        InstanceResolution::NotFound { incomplete: None } => {
             let _ = writeln!(
                 err,
                 "gevh: terminal {label} references a stale or unknown gevh instance"
@@ -744,18 +802,21 @@ fn resolve_qualified_name(
     config: &CliConfig,
 ) -> Result<QualifiedTerminalId, (i32, String)> {
     let list = request_list(instance, config.inventory_instance_timeout).map_err(|error| {
-        let timeout = client_is_timeout(&error);
-        if timeout {
+        let kind = classify_client_error(&error);
+        if kind == FailureKind::Timeout {
             (
                 EXIT_TIMEOUT,
                 format!(
-                    "terminal name `{name}` cannot be resolved safely because inventory is incomplete: {error}"
+                    "terminal name `{name}` cannot be resolved safely because inventory is incomplete (timeout): {error}"
                 ),
             )
         } else {
             (
                 EXIT_REQUEST,
-                format!("cannot list terminals to resolve name `{name}`: {error}"),
+                format!(
+                    "terminal name `{name}` cannot be resolved because inventory request failed ({}): {error}",
+                    kind.as_str()
+                ),
             )
         }
     })?;
@@ -804,10 +865,15 @@ fn capture_resolved<W: Write, E: Write>(
     match request_capture(instance, target, config.capture_timeout) {
         Ok(capture) => write_capture(capture, json, discovery_incomplete, out, err),
         Err(error) => {
-            let _ = writeln!(err, "gevh: cannot capture terminal {target}: {error}");
+            let kind = classify_client_error(&error);
+            let _ = writeln!(
+                err,
+                "gevh: cannot capture terminal {target}: {}: {error}",
+                kind.as_str()
+            );
             match &error {
-                ClientError::Io(_) if client_is_timeout(&error) => EXIT_TIMEOUT,
-                ClientError::Io(_) => EXIT_STALE,
+                ClientError::Io(_) if kind == FailureKind::Timeout => EXIT_TIMEOUT,
+                ClientError::Io(_) => EXIT_REQUEST,
                 ClientError::Operation(wire) => wire_failure_exit(wire),
                 ClientError::Protocol(wire) => wire_failure_exit(wire),
             }
@@ -896,12 +962,12 @@ fn run_capture<W: Write, E: Write>(
             instance_prefix: None,
             name,
         } => {
-            if discovery_incomplete.is_some() {
+            if let Some(incomplete) = discovery_incomplete {
                 let _ = writeln!(
                     err,
-                    "gevh: terminal name `{name}` cannot be resolved safely while discovery is incomplete; uniqueness cannot be established"
+                    "gevh: terminal name `{name}` cannot be resolved safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
                 );
-                return EXIT_TIMEOUT;
+                return incomplete_exit(incomplete);
             }
             if discovery.live.is_empty() {
                 let _ = writeln!(err, "gevh: terminal name `{name}` does not exist");
@@ -1136,7 +1202,7 @@ mod tests {
         ));
         assert!(matches!(
             resolve("fedcba98:0", incomplete),
-            InstanceResolution::IncompleteUnsafe
+            InstanceResolution::IncompleteUnsafe(DiscoveryIncomplete::Deadline { .. })
         ));
         assert!(matches!(
             resolve(&format!("{id_a}:0"), incomplete),
@@ -1144,11 +1210,13 @@ mod tests {
         ));
         assert!(matches!(
             resolve("00000000:0", None),
-            InstanceResolution::NotFound { incomplete: false }
+            InstanceResolution::NotFound { incomplete: None }
         ));
         assert!(matches!(
             resolve("00000000:0", incomplete),
-            InstanceResolution::NotFound { incomplete: true }
+            InstanceResolution::NotFound {
+                incomplete: Some(DiscoveryIncomplete::Deadline { .. })
+            }
         ));
         assert!(TerminalReference::parse("0123456:0").is_err());
         assert!(TerminalReference::parse("01234567:00").is_err());
@@ -1197,4 +1265,37 @@ mod tests {
         assert!(TerminalSelector::parse("0123456789ABCDEF0123456789abcdef:7").is_err());
     }
 
+    #[test]
+    fn human_inventory_fields_escape_controls_and_transport_failures_are_distinct() {
+        let sanitized = sanitize_human_field("Bad\tTab\nLine\u{1b}[31mName");
+        assert!(!sanitized.chars().any(char::is_control), "{sanitized:?}");
+        assert!(sanitized.contains("\\t"), "{sanitized:?}");
+        assert!(sanitized.contains("\\n"), "{sanitized:?}");
+        assert!(!sanitized.contains('\t'), "{sanitized:?}");
+        assert!(!sanitized.contains('\u{1b}'), "{sanitized:?}");
+
+        let busy = ClientError::Protocol(WireError::new(WireErrorCode::Busy, "busy"));
+        assert_eq!(classify_client_error(&busy), FailureKind::Busy);
+        assert_eq!(
+            classify_client_error(&ClientError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "deadline"
+            ))),
+            FailureKind::Timeout
+        );
+        assert_eq!(
+            classify_client_error(&ClientError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "reset"
+            ))),
+            FailureKind::Reset
+        );
+        assert_eq!(
+            classify_client_error(&ClientError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "missing endpoint"
+            ))),
+            FailureKind::Unavailable
+        );
+    }
 }

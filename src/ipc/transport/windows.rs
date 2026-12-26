@@ -870,8 +870,8 @@ pub(crate) fn connect(endpoint: &str, deadline: Instant) -> io::Result<Arc<dyn L
                 }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "named-pipe connect deadline exceeded",
+                        io::ErrorKind::WouldBlock,
+                        "named pipe busy; connect deadline exceeded",
                     ));
                 }
             }

@@ -513,10 +513,17 @@ pub(super) fn validate_probe_response(
         ));
     }
     match (response.result, response.error) {
-        (None, Some(error)) if error.code == WireErrorCode::UnsupportedVersion => Ok(()),
+        (None, Some(error))
+            if matches!(
+                error.code,
+                WireErrorCode::UnsupportedVersion | WireErrorCode::Busy
+            ) =>
+        {
+            Ok(())
+        }
         _ => Err(WireError::new(
             WireErrorCode::BadRequest,
-            "probe response did not report unsupported_version",
+            "probe response did not report unsupported_version or busy",
         )),
     }
 }

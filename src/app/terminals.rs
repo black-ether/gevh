@@ -69,7 +69,7 @@ impl App {
         error: String,
     ) -> ShellId {
         let id = self.ws.allocate_shell_id();
-        let base = crate::shell::label(&path).into_owned();
+        let base = Self::fallback_terminal_name(&crate::shell::label(&path));
         let name = self.unique_terminal_name(&base, Some(id));
         let options = crate::pty::ShellOptions {
             title: Some(name),
@@ -456,12 +456,14 @@ impl App {
 
     pub(super) fn allocate_shell(&mut self, mut tab: crate::pty::PtyTab) -> ShellId {
         let id = self.ws.allocate_shell_id();
-        let base = tab.title.clone();
+        let base = Self::fallback_terminal_name(&tab.title);
         let preferred = tab
             .options()
             .title
-            .clone()
-            .filter(|name| !name.is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| Self::validate_terminal_name(name).is_ok())
+            .map(str::to_owned)
             .unwrap_or(base);
         let name = self.unique_terminal_name(&preferred, Some(id));
         tab.set_tab_title(Some(name));
@@ -610,6 +612,79 @@ impl App {
             })
     }
 
+    /// Reserved terminal-name grammar shared by manual renames, automatic
+    /// naming, persisted-layout normalization and CLI selector parsing. Every
+    /// accepted name is addressable by a bare or instance-qualified name
+    /// selector without colliding with canonical/abbreviated terminal ids.
+    fn validate_terminal_name(name: &str) -> Result<(), &'static str> {
+        if name.is_empty() {
+            return Err("terminal name cannot be empty");
+        }
+        if name.chars().any(char::is_control) {
+            return Err("terminal name cannot contain control characters");
+        }
+        if name.contains(':') {
+            return Err("terminal name cannot contain `:` because it is reserved for qualified selectors");
+        }
+        if name.starts_with('-') {
+            return Err("terminal name cannot start with `-` because it conflicts with command options");
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("numeric-only terminal names are reserved for terminal identifiers");
+        }
+        Ok(())
+    }
+
+    fn fallback_terminal_name(raw: &str) -> String {
+        let cleaned: String = raw
+            .chars()
+            .filter(|character| !character.is_control() && *character != ':')
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return "terminal".to_owned();
+        }
+        let mut name = trimmed.to_owned();
+        if name.starts_with('-') {
+            name = format!("terminal{name}");
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            name = format!("terminal-{name}");
+        }
+        name
+    }
+
+    fn restored_terminal_name(raw: &str, fallback: &str) -> String {
+        let fallback = Self::fallback_terminal_name(fallback);
+        let mut cleaned = String::with_capacity(raw.len());
+        for character in raw.chars() {
+            if character.is_control() {
+                continue;
+            }
+            if character == ':' {
+                cleaned.push('-');
+            } else {
+                cleaned.push(character);
+            }
+        }
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return fallback;
+        }
+        let mut name = trimmed.to_owned();
+        if name.starts_with('-') {
+            name = format!("{fallback}{name}");
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            name = format!("{fallback}-{name}");
+        }
+        if Self::validate_terminal_name(&name).is_ok() {
+            name
+        } else {
+            fallback
+        }
+    }
+
     /// Every terminal resource name currently reserved in this instance,
     /// excluding one identity when checking a rename of that same resource.
     /// Resources include live, hidden, detached, retained exited and failed
@@ -673,16 +748,17 @@ impl App {
         options: &mut crate::pty::ShellOptions,
         executable: Option<&std::path::Path>,
     ) {
-        let fallback = executable
+        let fallback_label = executable
             .map(crate::shell::label)
             .map(std::borrow::Cow::into_owned)
             .unwrap_or_else(|| {
                 crate::shell::label(&crate::shell::executable()).into_owned()
             });
+        let fallback = Self::fallback_terminal_name(&fallback_label);
         let preferred = options
             .title
-            .clone()
-            .filter(|name| !name.is_empty())
+            .as_deref()
+            .map(|raw| Self::restored_terminal_name(raw, &fallback))
             .unwrap_or(fallback);
         options.title = Some(self.unique_terminal_name(&preferred, None));
     }
@@ -731,18 +807,18 @@ impl App {
         let name = match title {
             Some(title) => {
                 let title = title.trim().to_owned();
-                if title.is_empty() {
-                    return Err("terminal name cannot be empty".into());
-                }
+                Self::validate_terminal_name(&title).map_err(str::to_owned)?;
                 if self.terminal_resource_names(Some(shell)).contains(&title) {
                     return Err(format!("terminal name `{title}` is already in use"));
                 }
                 title
             }
             None => {
-                let base = self
-                    .shell_default_title(shell)
-                    .unwrap_or_else(|| "terminal".to_owned());
+                let base = Self::fallback_terminal_name(
+                    &self
+                        .shell_default_title(shell)
+                        .unwrap_or_else(|| "terminal".to_owned()),
+                );
                 self.unique_terminal_name(&base, Some(shell))
             }
         };
