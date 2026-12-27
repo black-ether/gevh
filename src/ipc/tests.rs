@@ -26,9 +26,9 @@ use super::*;
 #[cfg(not(unix))]
 use crate::temp::TestDir;
 use crate::{
-    ShellId, TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions,
-    TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalPlacement,
-    TerminalScreenRow, TerminalStatus, TerminalSummary,
+    ShellId, TerminalAccessError, TerminalCapture, TerminalCreateOptions, TerminalCreation,
+    TerminalCursor, TerminalDimensions, TerminalInputAction, TerminalInputOutcome,
+    TerminalInputReceipt, TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
 };
 
 #[cfg(unix)]
@@ -174,7 +174,9 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
             terminal.shell_id(),
             &format!("terminal {}", terminal.shell_id()),
         ))),
-        Operation::Input { .. } => unreachable!("input operation in list/capture fake handler"),
+        Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+            unreachable!("non-list/capture operation in fake handler")
+        }
     }
 }
 
@@ -519,7 +521,9 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
                     wrapped: false,
                 }],
             })),
-            Operation::Input { .. } => unreachable!("input operation in bounds handler"),
+            Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+                unreachable!("non-list/capture operation in bounds handler")
+            }
         },
     );
     let instance = server.instance().unwrap().clone();
@@ -1446,7 +1450,9 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
                     max_cells: 50,
                 }),
             },
-            Operation::Input { .. } => unreachable!("input operation in errors handler"),
+            Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+                unreachable!("non-list/capture operation in errors handler")
+            }
         },
     );
     let instance = server.instance().unwrap().clone();
@@ -1534,7 +1540,9 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
                 terminal.shell_id(),
                 &"z".repeat(1024 * 1024),
             ))),
-            Operation::Input { .. } => unreachable!("input operation in oversize handler"),
+            Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+                unreachable!("non-list/capture operation in oversize handler")
+            }
         },
     );
     let instance = server.instance().unwrap().clone();
@@ -2569,5 +2577,202 @@ fn input_request_lost_response_is_unknown_delivery_not_retried() {
         "unexpected timeout bound: {:?}",
         start.elapsed()
     );
+    server.shutdown();
+}
+
+#[test]
+fn new_and_kill_round_trip_and_old_wire_requests_get_unknown_operation() {
+    let (_base, root) = runtime_root("ipc-new-kill");
+    let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        |operation| match operation {
+            Operation::New { options } => {
+                assert_eq!(options.name.as_deref(), Some("smoke"));
+                assert_eq!(
+                    options.working_directory.as_deref(),
+                    Some(Path::new("work dir"))
+                );
+                assert_eq!(options.argv, ["prog", "--flag", "value"]);
+                assert_eq!((options.columns, options.rows), (120, 40));
+                Ok(OperationResult::New(TerminalCreation {
+                    id: shell(7),
+                    name: "smoke".into(),
+                }))
+            }
+            Operation::Kill { terminal } => Ok(OperationResult::Kill(terminal.shell_id())),
+            _ => unreachable!("unexpected operation"),
+        },
+    );
+    let instance = server.instance().unwrap().clone();
+    let options = TerminalCreateOptions {
+        name: Some("smoke".into()),
+        working_directory: Some(PathBuf::from("work dir")),
+        columns: 120,
+        rows: 40,
+        argv: vec!["prog".into(), "--flag".into(), "value".into()],
+    };
+    let created = request_new_terminal(&instance, &options, Duration::from_secs(2)).unwrap();
+    assert_eq!(created.instance_id, *instance.instance_id());
+    assert_eq!(
+        created.qualified_id,
+        QualifiedTerminalId::new(instance.instance_id().clone(), shell(7))
+    );
+    assert_eq!(created.name, "smoke");
+    let killed = request_kill(&instance, &created.qualified_id, Duration::from_secs(2)).unwrap();
+    assert_eq!(killed.qualified_id, created.qualified_id);
+
+    // New requests must stay within the original v1 WireRequest field set so
+    // an older server deserializes them and returns structured unknown_operation.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldWireRequest {
+        v: u16,
+        instance_id: InstanceId,
+        op: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        key: Option<serde_json::Value>,
+    }
+    fn old_validate(request: OldWireRequest) -> WireError {
+        let _ = (request.id, request.text, request.key);
+        match request.op.as_str() {
+            "list" | "capture" | "run" | "send" | "key" => {
+                panic!("old operations are not used by new/kill tests")
+            }
+            other => WireError::new(
+                WireErrorCode::UnknownOperation,
+                format!("unknown operation {other:?}"),
+            ),
+        }
+    }
+    for request in [
+        WireRequest::new_terminal(instance.instance_id(), &options).unwrap(),
+        WireRequest::kill(&created.qualified_id),
+    ] {
+        let value = serde_json::to_value(&request).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(
+            object.keys().all(|key| matches!(
+                key.as_str(),
+                "v" | "instance_id" | "op" | "id" | "text" | "key"
+            )),
+            "new wire request added a field an old server would reject: {object:?}"
+        );
+        let old: OldWireRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(old.v, PROTOCOL_VERSION);
+        assert_eq!(&old.instance_id, instance.instance_id());
+        assert_eq!(old_validate(old).code, WireErrorCode::UnknownOperation);
+    }
+
+    stop.store(true, Ordering::Release);
+    responder.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
+fn new_and_kill_request_validation_and_error_codes_are_structured() {
+    let (_base, root) = runtime_root("ipc-new-kill-errors");
+    let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let deadline_for = || Instant::now() + Duration::from_secs(2);
+    let qualified = format!("{}:0", instance.instance_id());
+    for (body, expected) in [
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "new",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "new",
+                "text": "not-json",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "new",
+                "id": qualified,
+                "text": "{}",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "kill",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "kill",
+                "id": qualified,
+                "text": "x",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+    ] {
+        let stream = raw_connect(&instance);
+        raw_send_body(&stream, &serde_json::to_vec(&body).unwrap(), deadline_for());
+        assert_eq!(raw_error(&stream, deadline_for()).code, expected, "{body}");
+    }
+    for (error, expected) in [
+        (
+            TerminalAccessError::InvalidName {
+                name: "bad".into(),
+                reason: "invalid".into(),
+            },
+            WireErrorCode::InvalidName,
+        ),
+        (
+            TerminalAccessError::NameConflict {
+                name: "taken".into(),
+            },
+            WireErrorCode::NameConflict,
+        ),
+        (
+            TerminalAccessError::InvalidWorkingDirectory {
+                path: PathBuf::from("missing"),
+                reason: "not found".into(),
+            },
+            WireErrorCode::InvalidWorkingDirectory,
+        ),
+        (
+            TerminalAccessError::InvalidGeometry {
+                columns: 0,
+                rows: 24,
+                reason: "zero".into(),
+            },
+            WireErrorCode::InvalidGeometry,
+        ),
+        (
+            TerminalAccessError::SpawnFailed {
+                path: PathBuf::from("missing"),
+                reason: "failed".into(),
+            },
+            WireErrorCode::SpawnFailed,
+        ),
+    ] {
+        assert_eq!(protocol::access_error_to_wire(error).code, expected);
+    }
     server.shutdown();
 }

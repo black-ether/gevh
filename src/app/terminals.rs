@@ -402,6 +402,16 @@ impl App {
             .panel
             .map(|p| (p.width.saturating_sub(1), p.height))
             .unwrap_or((79, 24));
+        self.spawn_shell_with_geometry(shell, options, cols, rows)
+    }
+
+    pub(super) fn spawn_shell_with_geometry(
+        &self,
+        shell: &std::path::Path,
+        options: &crate::pty::ShellOptions,
+        cols: u16,
+        rows: u16,
+    ) -> std::io::Result<crate::pty::PtyTab> {
         // Every user-spawned shell gets its own private recording root; the
         // per-root `recording_root` on the terminal is the only discovery gate.
         let directory = self
@@ -409,6 +419,27 @@ impl App {
             .clone()
             .or_else(crate::pty::recording::terminal_recordings_dir);
         crate::pty::PtyTab::spawn_configured_with_options(
+            cols,
+            rows,
+            shell,
+            options,
+            directory,
+            self.terminal_recording_capture(),
+        )
+    }
+
+    pub(super) fn spawn_direct_with_geometry(
+        &self,
+        shell: &std::path::Path,
+        options: &crate::pty::ShellOptions,
+        cols: u16,
+        rows: u16,
+    ) -> std::io::Result<crate::pty::PtyTab> {
+        let directory = self
+            .recording_directory_override
+            .clone()
+            .or_else(crate::pty::recording::terminal_recordings_dir);
+        crate::pty::PtyTab::spawn_direct_with_options(
             cols,
             rows,
             shell,
@@ -616,7 +647,7 @@ impl App {
     /// naming, persisted-layout normalization and CLI selector parsing. Every
     /// accepted name is addressable by a bare or instance-qualified name
     /// selector without colliding with canonical/abbreviated terminal ids.
-    fn validate_terminal_name(name: &str) -> Result<(), &'static str> {
+    pub(crate) fn validate_terminal_name(name: &str) -> Result<(), &'static str> {
         if name.is_empty() {
             return Err("terminal name cannot be empty");
         }
@@ -624,10 +655,14 @@ impl App {
             return Err("terminal name cannot contain control characters");
         }
         if name.contains(':') {
-            return Err("terminal name cannot contain `:` because it is reserved for qualified selectors");
+            return Err(
+                "terminal name cannot contain `:` because it is reserved for qualified selectors",
+            );
         }
         if name.starts_with('-') {
-            return Err("terminal name cannot start with `-` because it conflicts with command options");
+            return Err(
+                "terminal name cannot start with `-` because it conflicts with command options",
+            );
         }
         if name.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err("numeric-only terminal names are reserved for terminal identifiers");
@@ -690,7 +725,10 @@ impl App {
     /// Resources include live, hidden, detached, retained exited and failed
     /// placeholders plus pending restoration slots. Shared placements name one
     /// resource and therefore reserve one name.
-    fn terminal_resource_names(&self, exclude: Option<ShellId>) -> std::collections::BTreeSet<String> {
+    pub(super) fn terminal_resource_names(
+        &self,
+        exclude: Option<ShellId>,
+    ) -> std::collections::BTreeSet<String> {
         let mut names = std::collections::BTreeSet::new();
         for (&id, tab) in &self.ws.shells {
             if Some(id) != exclude {
@@ -751,9 +789,7 @@ impl App {
         let fallback_label = executable
             .map(crate::shell::label)
             .map(std::borrow::Cow::into_owned)
-            .unwrap_or_else(|| {
-                crate::shell::label(&crate::shell::executable()).into_owned()
-            });
+            .unwrap_or_else(|| crate::shell::label(&crate::shell::executable()).into_owned());
         let fallback = Self::fallback_terminal_name(&fallback_label);
         let preferred = options
             .title

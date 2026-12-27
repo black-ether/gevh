@@ -1750,3 +1750,396 @@ fn cli_terminal_control_submits_input_and_captures_canonical_delayed_target() {
 
     ipc.shutdown();
 }
+
+fn count_dir_entries(path: &Path) -> usize {
+    fs::read_dir(path)
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn wait_for_status(
+    app: &mut App,
+    id: ShellId,
+    status: TerminalStatus,
+    marker: Option<&str>,
+    what: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.pump_shells();
+        let capture = app.capture_terminal(id).expect("capture for status");
+        let marker_ok =
+            marker.is_none_or(|marker| capture.rows.iter().any(|row| row.text.contains(marker)));
+        if capture.terminal.status == status && marker_ok {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: last capture: {capture:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn cli_terminal_new_and_kill_round_trip_with_external_recording() {
+    let (_base, root) = runtime_root("app-cli-new-kill");
+    let recordings = crate::temp::TestDir::new("app-cli-new-kill-rec");
+    let cwd = recordings.path().join("cwd-new");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.path().to_path_buf());
+    let focus = app.win.layout.focus();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().clone();
+    let config = config_for(&root);
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &[
+            "new",
+            "--name",
+            "smoke",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--cols",
+            "120",
+            "--rows",
+            "40",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(created["instance_id"], instance_id.to_string());
+    assert_eq!(created["name"], "smoke");
+    let smoke_id_text = created["id"].as_str().unwrap().to_owned();
+    let smoke_id = ShellId::parse_decimal(smoke_id_text.split_once(':').unwrap().1).unwrap();
+    assert_eq!(smoke_id_text, format!("{instance_id}:{smoke_id}"));
+    assert_eq!(app.win.layout.focus(), focus);
+    assert_eq!(app.detached_terminals(), vec![smoke_id]);
+    assert_eq!(app.detached_count(), 1);
+    let smoke_summary = app
+        .list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == smoke_id)
+        .unwrap();
+    assert_eq!(smoke_summary.title, "smoke");
+    assert_eq!(
+        smoke_summary.dimensions,
+        Some(TerminalDimensions {
+            columns: 120,
+            rows: 40
+        })
+    );
+    assert_eq!(smoke_summary.placement, TerminalPlacement::Detached);
+    assert_eq!(
+        app.ws.shells[&smoke_id]
+            .options()
+            .working_directory
+            .as_deref(),
+        Some(cwd.as_path())
+    );
+
+    // Explicit name collision is a structured CLI rejection and spawns nothing.
+    let shells_before = app.ws.shells.len();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["new", "--name", "smoke"],
+    );
+    assert_eq!(code, EXIT_USAGE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("name_conflict"), "{stderr}");
+    assert_eq!(app.ws.shells.len(), shells_before);
+
+    // Omitting geometry uses 160x48; plain output is one canonical id/name line.
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["new", "--name", "plain"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let line = stdout.trim_end();
+    assert_eq!(line.lines().count(), 1, "{stdout:?}");
+    let (plain_id_text, plain_name) = line.split_once('\t').expect("id<TAB>name");
+    assert_eq!(plain_name, "plain");
+    let plain_id = ShellId::parse_decimal(plain_id_text.split_once(':').unwrap().1).unwrap();
+    assert_eq!(plain_id_text, format!("{instance_id}:{plain_id}"));
+    let plain_summary = app
+        .list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == plain_id)
+        .unwrap();
+    assert_eq!(
+        plain_summary.dimensions,
+        Some(TerminalDimensions {
+            columns: DEFAULT_TERMINAL_COLUMNS,
+            rows: DEFAULT_TERMINAL_ROWS
+        })
+    );
+
+    // Explicit argv executes argv[0] directly with argv[1..] and no shell wrap.
+    let direct_argv: Vec<&str> = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "echo DIRECT_OK"]
+    } else {
+        vec!["/bin/sh", "-c", "echo DIRECT_OK"]
+    };
+    let mut args = vec!["new", "--name", "direct", "--json", "--"];
+    args.extend(direct_argv.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let direct: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let direct_id =
+        ShellId::parse_decimal(direct["id"].as_str().unwrap().split_once(':').unwrap().1).unwrap();
+    assert_eq!(
+        app.ws.shells[&direct_id].shell_path(),
+        Path::new(direct_argv[0])
+    );
+    assert_eq!(
+        app.ws.shells[&direct_id].options().args,
+        direct_argv[1..]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect::<Vec<_>>()
+    );
+    wait_for_capture(&mut app, direct_id, "direct argv output", |capture| {
+        capture
+            .rows
+            .iter()
+            .any(|row| row.text.contains("DIRECT_OK"))
+    });
+
+    // Run/send/key input is recorded under origin external.
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["run", "smoke", "echo SMOKE_OK"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty() && stderr.is_empty());
+    pump_capture_until(&mut ipc, &mut app, smoke_id, "SMOKE_OK", "run smoke");
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["send", "smoke", "SEND_RECORD"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty() && stderr.is_empty());
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["key", "smoke", "Enter"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let smoke_json = listed["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|terminal| terminal["id"] == smoke_id_text)
+        .expect("smoke listed");
+    assert_eq!(smoke_json["title"], "smoke");
+    assert_eq!(smoke_json["placement"]["kind"], "detached");
+    assert_eq!(smoke_json["dimensions"]["columns"], 120);
+    assert_eq!(smoke_json["dimensions"]["rows"], 40);
+
+    let smoke_recording = app.ws.shells[&smoke_id].recording_path().unwrap();
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", "smoke"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(stdout.trim_end(), smoke_id_text);
+    assert!(!app.ws.shells.contains_key(&smoke_id));
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(!listed["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|terminal| terminal["id"] == smoke_id_text));
+    let records: Vec<serde_json::Value> = fs::read_to_string(&smoke_recording)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let input_origins: Vec<&str> = records
+        .iter()
+        .filter(|record| record["kind"] == "input" && record["origin"] != "protocol_reply")
+        .map(|record| record["origin"].as_str().unwrap())
+        .collect();
+    assert!(!input_origins.is_empty(), "{records:#?}");
+    assert!(
+        input_origins.iter().all(|origin| *origin == "external"),
+        "IPC input was not recorded as external: {input_origins:?}"
+    );
+    assert_eq!(records.last().unwrap()["complete"], true);
+
+    // Second kill errors: by name stale selector, by canonical id unknown_terminal.
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", "smoke"]);
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["kill", &smoke_id_text],
+    );
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("unknown_terminal"), "{stderr}");
+
+    // Kill an exited terminal through JSON receipt.
+    let exit_argv: Vec<&str> = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "echo KILL_EXITED_MARKER"]
+    } else {
+        vec!["/bin/sh", "-c", "echo KILL_EXITED_MARKER"]
+    };
+    let mut args = vec!["new", "--name", "exited-cli", "--json", "--"];
+    args.extend(exit_argv.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let exited: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let exited_id_text = exited["id"].as_str().unwrap().to_owned();
+    let exited_id = ShellId::parse_decimal(exited_id_text.split_once(':').unwrap().1).unwrap();
+    wait_for_status(
+        &mut app,
+        exited_id,
+        TerminalStatus::Exited,
+        Some("KILL_EXITED_MARKER"),
+        "exited CLI terminal",
+    );
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["kill", "exited-cli", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let killed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(killed["id"], exited_id_text);
+    assert_eq!(killed["instance_id"], instance_id.to_string());
+    assert!(!app.ws.shells.contains_key(&exited_id));
+
+    // Spawn failure leaves no terminal, name reservation or recording root.
+    let managed = crate::pty::test_home()
+        .join(".gev")
+        .join("sessions")
+        .join("managed");
+    let shells_before = app.ws.shells.len();
+    let managed_before = count_dir_entries(&managed);
+    let recordings_before = count_dir_entries(recordings.path());
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &[
+            "new",
+            "--name",
+            "bad",
+            "--cols",
+            "120",
+            "--rows",
+            "40",
+            "--",
+            "definitely-missing-gevh-new-shell",
+        ],
+    );
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("spawn_failed"), "{stderr}");
+    assert_eq!(app.ws.shells.len(), shells_before);
+    assert_eq!(count_dir_entries(&managed), managed_before);
+    assert_eq!(count_dir_entries(recordings.path()), recordings_before);
+    assert!(!app.terminal_resource_names(None).contains("bad"));
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &[
+            "new",
+            "--name",
+            "badcwd",
+            "--cwd",
+            "definitely-missing-gevh-dir",
+        ],
+    );
+    assert_eq!(code, EXIT_USAGE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("invalid_working_directory"), "{stderr}");
+    assert_eq!(app.ws.shells.len(), shells_before);
+
+    // Clean up remaining detached terminals through the CLI.
+    for selector in ["plain", "direct"] {
+        let (code, _stdout, stderr) =
+            drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", selector]);
+        assert_eq!(code, 0, "{selector}: {stderr}");
+    }
+    assert!(app.ws.shells.is_empty());
+    ipc.shutdown();
+}
+
+#[test]
+fn cli_terminal_new_rejects_multiple_instances_as_ambiguous() {
+    let (_base, root) = runtime_root("app-cli-new-multi");
+    let mut app_a = App::new();
+    let mut app_b = App::new();
+    let mut ipc_a = AppIpc::start_in(&root).unwrap();
+    let mut ipc_b = AppIpc::start_in(&root).unwrap();
+    let id_a = ipc_a.instance_id().to_string();
+    let id_b = ipc_b.instance_id().to_string();
+    let config = config_for(&root);
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["new", "--name", "ambiguous-new"],
+    );
+    assert_eq!(code, EXIT_USAGE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ambiguous"), "{stderr}");
+    assert!(stderr.contains(&id_a), "{stderr}");
+    assert!(stderr.contains(&id_b), "{stderr}");
+    assert!(app_a.ws.shells.is_empty());
+    assert!(app_b.ws.shells.is_empty());
+
+    // With exactly one remaining running instance selection is unambiguous.
+    ipc_b.shutdown();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a)],
+        &config,
+        &["new", "--name", "ambiguous-new", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(created["name"], "ambiguous-new");
+    let id =
+        ShellId::parse_decimal(created["id"].as_str().unwrap().split_once(':').unwrap().1).unwrap();
+    app_a.kill_terminal(id).unwrap();
+    ipc_a.shutdown();
+}
+
+#[test]
+fn cli_terminal_new_without_instance_uses_no_instance_diagnostic() {
+    let (_base, root) = runtime_root("app-cli-new-empty");
+    let config = config_for(&root);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(
+        &["new".into(), "--name".into(), "orphan".into()],
+        &config,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, EXIT_NO_INSTANCES);
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    let text = String::from_utf8_lossy(&err);
+    assert!(text.contains("no running gevh instances"), "{text}");
+}

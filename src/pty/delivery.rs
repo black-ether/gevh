@@ -208,6 +208,7 @@ fn origin_label(origin: InputOrigin) -> &'static str {
         InputOrigin::Paste => "paste",
         InputOrigin::Mouse => "mouse report",
         InputOrigin::ProtocolReply => "protocol reply",
+        InputOrigin::External => "external input",
     }
 }
 

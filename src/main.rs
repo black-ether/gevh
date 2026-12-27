@@ -176,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <selector> [--wait <seconds>] [--json]\n                                  capture a live terminal screen as plain text\n  gevh terminal run <selector> <text> [--wait <seconds>]\n                                  submit text followed by Enter\n  gevh terminal send <selector> <text>\n                                  submit text without an extra Enter\n  gevh terminal key <selector> <key>\n                                  send a keyboard action\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <selector> [--wait <seconds>] [--json]\n                                  capture a live terminal screen as plain text\n  gevh terminal run <selector> <text> [--wait <seconds>]\n                                  submit text followed by Enter\n  gevh terminal send <selector> <text>\n                                  submit text without an extra Enter\n  gevh terminal key <selector> <key>\n                                  send a keyboard action\n  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]\n                                  create a detached terminal in a running instance\n  gevh terminal kill <selector> [--json]\n                                  terminate a terminal\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
@@ -918,6 +918,7 @@ where
         if let Some(ipc) = app_ipc.as_deref_mut() {
             let report = ipc.dispatch_pending(app);
             ipc_more_pending = report.saturated;
+            dirty |= report.handled > 0;
         }
         if dirty {
             terminal.draw(|f| draw(f, app))?;
