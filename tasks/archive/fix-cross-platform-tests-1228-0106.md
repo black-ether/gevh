@@ -1,8 +1,8 @@
 Agent: Pi
 Start time: 2026-12-28T01:06:28+08:00
-End time:
+End time: 2026-12-28T01:22:26+08:00
 
-- Outcome:
+- Outcome: CP0 baseline inspected, release-build CI decoupled from test status, and CP1 shared test defects corrected locally, pushed and dispatched for cross-platform CI; results pending, not polled.
 
 ## Requirements checklist
 
@@ -17,7 +17,7 @@ End time:
 - [x] Confirm intended notepad destination label behavior and fix assertion.
 - [x] Verify affected tests individually and concurrently.
 - [x] Do not address platform-specific production defects yet.
-- [ ] Commit and push corrections, dispatch CI, record run URLs and verification evidence.
+- [x] Commit and push corrections, dispatch CI, record run URLs and verification evidence.
 - [x] Do not merge into feature branch.
 
 ## What changed
@@ -100,10 +100,15 @@ CP0 baseline inspection (merge-triggered run `f74672b`):
   (local shell/timing difference).
 - `cargo test --locked --all-targets --no-run` succeeded with all targets
   compiled.
+- CI pending (tested revision `bd0fe9671f48ece815b1cb22928e15fa76903895`,
+  not polled):
+  - Push run: https://github.com/black-ether/gevh/actions/runs/52144293435
+  - Dispatched run: https://github.com/black-ether/gevh/actions/runs/52144329920
 
 ## Left over
 
-- CI run URL(s) for this commit: pending dispatch after push.
+- CI results for the tested revision are pending. The record-closing commit
+  also triggers the push workflow on `ci/cross-platform`; not polled.
 - Platform-specific production/test-environment defects remain out of scope
   for CP1: Windows ownership checks (Cluster A), macOS IPC EINVAL
   (Cluster B), Windows/macOS shell and timing differences, and the new
