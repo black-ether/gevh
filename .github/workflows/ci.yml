@@ -53,6 +53,8 @@ jobs:
         run: cargo test --locked --all-targets
 
       # Release profile for every target; dependency artifacts are
-      # shared with the test step through the cache above.
+      # shared with the test step through the cache above. Run even when
+      # tests fail so release-build evidence is independent of test status.
       - name: Release build
+        if: ${{ !cancelled() }}
         run: cargo build --locked --release --all-targets

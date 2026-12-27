@@ -19,7 +19,7 @@ use super::protocol::{
     MAX_LIST_RESPONSE_BYTES, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
 };
 use super::server::{
-    fail_next_start_after_publish, ServerLimits, TerminalServer, LIVE_SERVER_THREADS,
+    fail_next_start_after_publish, ServerLimits, ServerThreadTracker, TerminalServer,
 };
 use super::transport::{self, LocalStream, PeerStatus};
 use super::*;
@@ -213,6 +213,7 @@ fn valid_request(instance: &DiscoveredInstance) -> WireRequest {
 fn list_and_capture_round_trip_with_fake_dispatcher() {
     let (_base, root) = runtime_root("ipc-roundtrip");
     let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let server_threads = server.thread_tracker();
     let stop = Arc::new(AtomicBool::new(false));
     let operations = Arc::new(AtomicUsize::new(0));
     let responder = fake_responder(
@@ -252,13 +253,14 @@ fn list_and_capture_round_trip_with_fake_dispatcher() {
     server.shutdown();
     let _ = responder.join();
     assert!(!instance.directory().exists());
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+    assert_eq!(server_threads.live(), 0);
 }
 
 #[test]
 fn protocol_version_instance_operation_and_frame_errors_are_structured() {
     let (_base, root) = runtime_root("ipc-protocol-errors");
     let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let server_threads = server.thread_tracker();
     let instance = server.instance().unwrap().clone();
     let deadline_for = || Instant::now() + Duration::from_secs(2);
 
@@ -429,7 +431,7 @@ fn protocol_version_instance_operation_and_frame_errors_are_structured() {
     }
 
     server.shutdown();
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+    assert_eq!(server_threads.live(), 0);
 }
 
 #[test]
@@ -1011,6 +1013,7 @@ fn excess_connection_drain_does_not_stall_listener_or_new_requests() {
         connection_deadline: Duration::from_millis(800),
     };
     let (server, dispatcher) = TerminalServer::start_in_with_limits(&root, limits).unwrap();
+    let server_threads = server.thread_tracker();
     let instance = server.instance().unwrap().clone();
     let stop = Arc::new(AtomicBool::new(false));
     let operations = Arc::new(AtomicUsize::new(0));
@@ -1045,17 +1048,19 @@ fn excess_connection_drain_does_not_stall_listener_or_new_requests() {
     stop.store(true, Ordering::Release);
     responder.join().unwrap();
     server.shutdown();
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+    assert_eq!(server_threads.live(), 0);
 }
 
 #[test]
 fn multiple_instances_restart_identity_and_stale_descriptors_are_distinct() {
     let (_base, root) = runtime_root("ipc-instances");
     let (first, first_dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let first_threads = first.thread_tracker();
     let first_instance = first.instance().unwrap().clone();
     let first_id = first_instance.instance_id().clone();
 
     let (second, second_dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let second_threads = second.thread_tracker();
     let second_instance = second.instance().unwrap().clone();
     let second_id = second_instance.instance_id().clone();
     assert_ne!(first_id, second_id);
@@ -1101,6 +1106,7 @@ fn multiple_instances_restart_identity_and_stale_descriptors_are_distinct() {
     drop(second_dispatcher);
     second.shutdown();
     let restarted = TerminalServer::start_in(&root).unwrap().0;
+    let restarted_threads = restarted.thread_tracker();
     let restarted_instance = restarted.instance().unwrap().clone();
     assert_ne!(restarted_instance.instance_id(), &first_id);
     assert_ne!(restarted_instance.instance_id(), &second_id);
@@ -1116,7 +1122,9 @@ fn multiple_instances_restart_identity_and_stale_descriptors_are_distinct() {
     first.shutdown();
     restarted.shutdown();
     let _ = fs::remove_dir_all(crashed_path);
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+    assert_eq!(first_threads.live(), 0);
+    assert_eq!(second_threads.live(), 0);
+    assert_eq!(restarted_threads.live(), 0);
 }
 
 #[test]
@@ -1229,14 +1237,15 @@ fn startup_failure_rolls_back_artifacts_and_reports_invalid_limits() {
     ));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 
+    let failed_start_threads = ServerThreadTracker::new();
     fail_next_start_after_publish();
-    assert!(TerminalServer::start_in(&root).is_err());
+    assert!(TerminalServer::start_in_tracked(&root, failed_start_threads.clone()).is_err());
     assert_eq!(
         fs::read_dir(&root).unwrap().count(),
         0,
         "failed startup must remove its runtime artifact"
     );
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+    assert_eq!(failed_start_threads.live(), 0);
 
     let file_root = root.join("not-a-directory");
     fs::write(&file_root, b"x").unwrap();
@@ -1255,7 +1264,9 @@ fn shutdown_cancels_blocked_clients_and_repeated_lifecycle_leaks_nothing() {
         connection_deadline: Duration::from_secs(5),
     };
     let (server, dispatcher) = TerminalServer::start_in_with_limits(&root, limits).unwrap();
+    let server_threads = server.thread_tracker();
     let instance = server.instance().unwrap().clone();
+    let mut trackers = vec![server_threads];
 
     let partial = raw_connect(&instance);
     protocol::write_all_deadline(
@@ -1280,13 +1291,13 @@ fn shutdown_cancels_blocked_clients_and_repeated_lifecycle_leaks_nothing() {
         "shutdown with blocked clients took {elapsed:?}"
     );
     assert!(!instance.directory().exists());
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
     drop(dispatcher);
     drop(partial);
     drop(waiting);
 
     for _ in 0..8 {
         let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+        trackers.push(server.thread_tracker());
         let instance = server.instance().unwrap().clone();
         let listed_error = request_list(&instance, Duration::from_millis(50)).unwrap_err();
         assert!(listed_error.wire_error().is_some() || matches!(listed_error, ClientError::Io(_)));
@@ -1295,7 +1306,9 @@ fn shutdown_cancels_blocked_clients_and_repeated_lifecycle_leaks_nothing() {
         assert!(!instance.directory().exists());
     }
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+    for tracker in trackers {
+        assert_eq!(tracker.live(), 0);
+    }
 }
 
 #[test]
@@ -1316,6 +1329,7 @@ fn storage_cleanup_removes_only_inactive_ipc_artifacts() {
 fn measure_ipc_latency_idle_cpu_retention_and_shutdown() {
     let (_base, root) = runtime_root("ipc-measure");
     let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let mut trackers = vec![server.thread_tracker()];
     let stop = Arc::new(AtomicBool::new(false));
     let operations = Arc::new(AtomicUsize::new(0));
     let responder = fake_responder(
@@ -1396,6 +1410,7 @@ fn measure_ipc_latency_idle_cpu_retention_and_shutdown() {
     let mut shutdowns = Vec::new();
     for _ in 0..10 {
         let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+        trackers.push(server.thread_tracker());
         drop(dispatcher);
         let start = Instant::now();
         server.shutdown();
@@ -1413,7 +1428,9 @@ fn measure_ipc_latency_idle_cpu_retention_and_shutdown() {
         threads_after,
         fs::read_dir(&root).map(|entries| entries.count()).unwrap_or(usize::MAX),
     );
-    assert_eq!(LIVE_SERVER_THREADS.load(Ordering::Acquire), 0);
+    for tracker in trackers {
+        assert_eq!(tracker.live(), 0);
+    }
 }
 
 #[test]
@@ -2263,7 +2280,9 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                     terminal.shell_id(),
                     "delayed",
                 ))),
-                Operation::Input { .. } => unreachable!("input operation in delayed handler"),
+                Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+                    unreachable!("non-list/capture operation in delayed handler")
+                }
             }
         },
     );
@@ -2287,7 +2306,10 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
             assert_eq!(list.terminals.len(), 1);
             assert_eq!(list.terminals[0].summary.title, "delayed");
         }
-        protocol::ResponseOutcome::Capture(_) | protocol::ResponseOutcome::Input(_) => {
+        protocol::ResponseOutcome::Capture(_)
+        | protocol::ResponseOutcome::Input(_)
+        | protocol::ResponseOutcome::New(_)
+        | protocol::ResponseOutcome::Kill(_) => {
             panic!("list request returned a mismatched response")
         }
     }
@@ -2321,7 +2343,9 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                     terminal.shell_id(),
                     "delayed",
                 ))),
-                Operation::Input { .. } => unreachable!("input operation in delayed handler"),
+                Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+                    unreachable!("non-list/capture operation in delayed handler")
+                }
             }
         },
     );

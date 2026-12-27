@@ -174,9 +174,13 @@ fn notepad_paste_routes_complete_unsaved_document_to_selected_terminal() {
             .count(),
         2
     );
-    assert!(destinations
-        .iter()
-        .all(|destination| destination.label.contains("pane")));
+    for destination in &destinations {
+        assert_eq!(
+            destination.label,
+            app.terminal_title(destination.shell).unwrap(),
+            "destination labels use each terminal's display name"
+        );
+    }
 
     let rendered = draw_text(&mut app, 100, 30);
     assert!(rendered.contains("Paste"), "{rendered}");

@@ -33,29 +33,64 @@ const REJECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[cfg(test)]
 static FAIL_NEXT_START_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-pub(crate) static LIVE_SERVER_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 pub(crate) fn fail_next_start_after_publish() {
     FAIL_NEXT_START_AFTER_PUBLISH.store(true, Ordering::Release);
 }
 
+// Test-only per-server count of live server threads. Each server owns its
+// own tracker so concurrent tests observe only their own server threads.
 #[cfg(test)]
-struct ServerThreadGuard;
+#[derive(Clone)]
+pub(crate) struct ServerThreadTracker(Arc<AtomicUsize>);
 
 #[cfg(test)]
-impl ServerThreadGuard {
-    fn start() -> Self {
-        LIVE_SERVER_THREADS.fetch_add(1, Ordering::AcqRel);
+impl ServerThreadTracker {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub(crate) fn live(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct ServerThreadTracker;
+
+#[cfg(not(test))]
+impl ServerThreadTracker {
+    fn new() -> Self {
         Self
+    }
+}
+
+struct ServerThreadGuard {
+    #[cfg(test)]
+    tracker: ServerThreadTracker,
+}
+
+impl ServerThreadGuard {
+    fn start(tracker: ServerThreadTracker) -> Self {
+        #[cfg(test)]
+        {
+            tracker.0.fetch_add(1, Ordering::AcqRel);
+            Self { tracker }
+        }
+        #[cfg(not(test))]
+        {
+            let _ = tracker;
+            Self {}
+        }
     }
 }
 
 #[cfg(test)]
 impl Drop for ServerThreadGuard {
     fn drop(&mut self) {
-        LIVE_SERVER_THREADS.fetch_sub(1, Ordering::AcqRel);
+        self.tracker.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -252,6 +287,7 @@ struct ServerContext {
     active_streams: Mutex<HashMap<u64, Weak<dyn LocalStream>>>,
     active_connections: AtomicUsize,
     next_connection_id: AtomicU64,
+    thread_tracker: ServerThreadTracker,
 }
 
 impl ServerContext {
@@ -376,6 +412,22 @@ impl TerminalServer {
         root: &Path,
         limits: ServerLimits,
     ) -> Result<(Self, ServerDispatcher), ServerError> {
+        Self::start_in_internal(root, limits, ServerThreadTracker::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_in_tracked(
+        root: &Path,
+        tracker: ServerThreadTracker,
+    ) -> Result<(Self, ServerDispatcher), ServerError> {
+        Self::start_in_internal(root, ServerLimits::default(), tracker)
+    }
+
+    fn start_in_internal(
+        root: &Path,
+        limits: ServerLimits,
+        thread_tracker: ServerThreadTracker,
+    ) -> Result<(Self, ServerDispatcher), ServerError> {
         limits.validate()?;
         let root = std::path::absolute(root)?;
         prepare_runtime_root(&root)?;
@@ -443,6 +495,7 @@ impl TerminalServer {
             active_streams: Mutex::new(HashMap::new()),
             active_connections: AtomicUsize::new(0),
             next_connection_id: AtomicU64::new(1),
+            thread_tracker,
         });
         let instance = DiscoveredInstance::new(directory.clone(), descriptor.clone());
 
@@ -549,6 +602,16 @@ impl TerminalServer {
         self.inner.as_ref().map(|inner| inner.instance.descriptor())
     }
 
+    #[cfg(test)]
+    pub(crate) fn thread_tracker(&self) -> ServerThreadTracker {
+        self.inner
+            .as_ref()
+            .expect("active server has a thread tracker")
+            .context
+            .thread_tracker
+            .clone()
+    }
+
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
@@ -600,8 +663,7 @@ fn join_bounded(handle: JoinHandle<()>, deadline: Instant) -> bool {
 }
 
 fn listener_loop(mut acceptor: Acceptor, context: Arc<ServerContext>, stop: Arc<AtomicBool>) {
-    #[cfg(test)]
-    let _thread_guard = ServerThreadGuard::start();
+    let _thread_guard = ServerThreadGuard::start(context.thread_tracker.clone());
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -638,8 +700,7 @@ fn listener_loop(mut acceptor: Acceptor, context: Arc<ServerContext>, stop: Arc<
 }
 
 fn worker_loop(context: Arc<ServerContext>) {
-    #[cfg(test)]
-    let _thread_guard = ServerThreadGuard::start();
+    let _thread_guard = ServerThreadGuard::start(context.thread_tracker.clone());
     loop {
         let connection = {
             let mut queue = context
@@ -678,8 +739,7 @@ fn reject_excess_connection(context: &ServerContext, stream: Arc<dyn LocalStream
 }
 
 fn reject_loop(context: Arc<ServerContext>, receiver: Receiver<Arc<dyn LocalStream>>) {
-    #[cfg(test)]
-    let _thread_guard = ServerThreadGuard::start();
+    let _thread_guard = ServerThreadGuard::start(context.thread_tracker.clone());
     loop {
         if context.stop.load(Ordering::Acquire) {
             break;

@@ -5,10 +5,9 @@ use crate::session::live::{self, PrepareProbe, Reader};
 use crate::session::Session;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use workspace::{LiveRevisionKind, PreparedLive, PROJECTION_BUILDS};
+use workspace::{LiveRevisionKind, PreparedLive};
 
 fn fixture_lines(relative: &str) -> Vec<Vec<u8>> {
     fs::read(Path::new("tests/fixtures").join(relative))
@@ -170,7 +169,7 @@ fn prepared_live_matches_synchronous_projection_and_installs_without_rebuild() {
         let next_projection = workspace::Projection::build(&next_snapshot);
         let sequence = record.live().unwrap().installed_sequence();
         let revision = record.snapshot_revision();
-        PROJECTION_BUILDS.store(0, Ordering::SeqCst);
+        let projection_builds = workspace::projection_build_scope();
         assert!(app.install_live_prepared_session(
             id,
             PreparedLive {
@@ -181,7 +180,7 @@ fn prepared_live_matches_synchronous_projection_and_installs_without_rebuild() {
                 projection: next_projection,
             }
         ));
-        assert_eq!(PROJECTION_BUILDS.load(Ordering::SeqCst), 0);
+        assert_eq!(projection_builds.count(), 0);
         let record = app.ws.get(id).unwrap();
         assert_eq!(record.snapshot_revision(), revision + 1);
         assert!(record.snapshot().unwrap().has_semantic_projection());
@@ -326,6 +325,7 @@ fn stale_out_of_order_wrong_session_and_removed_revisions_rejected() {
 fn live_prepared_update_atomically_reindexes_multiple_views_without_ui_build() {
     let (_dir, path, all) = temp_prefix("bg-multi", "greeting-codex.jsonl", 5);
     let mut app = new_app();
+    let projection_builds = workspace::projection_build_scope();
     let id = register_live(&mut app, &path);
     wait_until(&mut app, |app| {
         app.ws.get(id).is_some_and(|record| {
@@ -346,7 +346,7 @@ fn live_prepared_update_atomically_reindexes_multiple_views_without_ui_build() {
     app.win.views.get_mut(views[0]).follow = false;
 
     let revision = app.ws.get(id).unwrap().snapshot_revision();
-    PROJECTION_BUILDS.store(0, Ordering::SeqCst);
+    projection_builds.reset();
     append_lines(&path, &all[5..]);
     wait_until(&mut app, |app| {
         app.ws
@@ -354,7 +354,7 @@ fn live_prepared_update_atomically_reindexes_multiple_views_without_ui_build() {
             .is_some_and(|record| record.snapshot_revision() > revision)
     });
     assert_eq!(
-        PROJECTION_BUILDS.load(Ordering::SeqCst),
+        projection_builds.count(),
         1,
         "one worker preparation; UI installation must not rebuild"
     );
