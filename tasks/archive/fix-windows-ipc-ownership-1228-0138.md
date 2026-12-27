@@ -1,17 +1,18 @@
 Agent: Pi
 Start time: 2026-12-28T01:38:48+08:00
-End time:
+End time: 2026-12-28T01:54:21+08:00
 
-- Outcome:
+- Outcome: Windows IPC objects now explicitly created with the current user SID as owner; implementation committed and pushed as `9b59cf0`; local verification complete; CI verification remains pending under owner monitoring.
 
 ## Requirements checklist
 
 - [x] Confirm the ownership rejection from the CI error output, including the new terminal new/kill tests.
 - [x] Fix Windows IPC object ownership by explicitly setting the current user's SID as owner when creating objects.
 - [x] Do not accept the Administrators group or weaken ownership checks.
-- [ ] Verify locally and on CI that ownership failures are gone.
-- [ ] List any remaining Windows failures with their causes.
-- [ ] Stop after CP2; do not merge.
+- [x] Verify locally that ownership checks pass and ownership-related tests work, including new/kill tests.
+- [ ] CI verification of the ownership fix (owner instruction: do not dispatch, watch or poll CI; owner will monitor and provide results).
+- [x] List locally observed remaining Windows failures with their causes; CI remaining failures await owner-provided results.
+- [x] Stop after CP2; do not merge.
 
 ## What changed
 
@@ -67,23 +68,54 @@ checks.
 
 ## Verification
 
-- Local Windows checks:
-  - `cargo test --locked --no-run` compiled all targets.
+- Local Windows checks on final code (Windows x64, non-elevated local account;
+  explicit-owner creation is covered by the new unit test because the elevated
+  runner condition itself cannot be reproduced locally):
+  - `cargo test --locked --all-targets --no-run`: all targets compiled.
   - `cargo test --locked --lib ipc::transport::windows::tests`: 2 passed.
-  - `cargo test --locked --lib ipc::tests`: 26 passed, 2 ignored, 0 failed.
+    Includes explicit directory/file owner verification and rejection of
+    `S-1-5-18` and `BUILTIN\Administrators` (`S-1-5-32-544`) for pipes.
+  - `cargo test --locked --lib ipc::tests`: 26 passed, 2 ignored, 0 failed,
+    including both new/kill tests and startup-failure rollback.
   - `cargo test --locked --lib temp::tests`: 6 passed, 0 failed.
-  - `cargo test --locked --lib app::ipc_integration_tests`: 14 passed,
-    1 concurrent-saturation recovery failure on one local run; the test
-    passed 3/3 individually immediately afterward.
+  - `cargo test --locked --lib app::ipc_integration_tests -- --test-threads=1`:
+    15 passed, 0 failed.
+  - `cargo test --locked --lib app::ipc_integration_tests` in parallel:
+    14 passed, 1 failed on repeated runs
+    (`concurrent_cli_capture_saturation_reports_accurate_failures_and_recovers`,
+    exit 6 stale/unknown instance during saturation recovery); the test passes
+    3/3 individually and in the serial suite.
   - Full local `cargo test --locked --lib`: 1193 passed, 2 failed, 27
-    ignored. Remaining local failures were shell/timing tests unrelated to
-    IPC ownership (`recording_settings_apply_immediately_to_active_and_detached_terminals`
-    and `shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone`).
-    All IPC ownership-related and new/kill tests passed concurrently.
-- CI pending after commit/push/dispatch.
+    ignored. The two failures were shell/PTY timing tests unrelated to IPC
+    ownership: `app::terminal_recording_tests::recording_settings_apply_immediately_to_active_and_detached_terminals`
+    (shell prompt/output timing) and
+    `app::shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone`
+    (PTY interrupt/output timing). No ownership errors occurred.
+- Commit/push: implementation and initial record committed/pushed together as
+  `9b59cf01d5e548e432c4394b169d47d1489ca947`; before the owner instruction
+  change a push CI run (`52147471938`) and dispatched run (`52147476341`) were
+  created for that revision. Per the later owner instruction, neither was
+  watched or polled; CI results will be supplied by the owner.
+
+## Remaining Windows failures and causes (local evidence)
+
+- `app::ipc_integration_tests::concurrent_cli_capture_saturation_reports_accurate_failures_and_recovers`
+  under parallel local test load: exit 6 stale/unknown instance during
+  saturation recovery; passes serially and individually. Suspected
+  concurrency/saturation timing interaction in existing IPC discovery/CLI
+  behavior, not ownership; needs CI confirmation.
+- Shell/PTY timing failures in the full local parallel run:
+  `recording_settings_apply_immediately_to_active_and_detached_terminals`
+  and `shell_identity_tests::interrupting_one_terminal_leaves_the_other_alone`.
+  These are existing local shell-behavior/timing differences, not ownership.
+- CI Windows remaining failures (after ownership removal) are unknown until
+  owner-provided CI results.
 
 ## Left over
 
-- Pending CI verification and remaining Windows failure classification.
+- Owner-monitored CI results for revision `9b59cf0` are needed to confirm the
+  elevated Windows runner no longer emits ownership rejections and to classify
+  any remaining CI Windows failures.
+- No merge into feature branch.
 
 ## Original prompt
