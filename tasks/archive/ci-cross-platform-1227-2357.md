@@ -1,8 +1,8 @@
 Agent: Hana
 Start time: 2026-12-27 23:56:53 +0800
-End time:
+End time: 2026-12-28 00:11:41 +0800
 
-- Outcome:
+- Outcome: cross-platform CI workflow on `ci/cross-platform`, pushed and dispatched; results pending, not polled.
 
 ## Requirements checklist
 
@@ -13,8 +13,8 @@ End time:
 - [x] Cargo caching; redundant compilation avoided where practical
 - [x] Manual workflow dispatch plus push/pull-request verification
 - [x] Only CI workflow files and this task record modified; no production code, tests, Cargo dependencies or architecture changes
-- [ ] Platform-specific failures reported separately for subsequent investigation
-- [ ] CI branch committed and pushed; workflow dispatched; run URL reported; no merge, no repeated polling
+- [x] Platform-specific failures reported separately for subsequent investigation
+- [x] CI branch committed and pushed; workflow dispatched; run URL reported; no merge, no repeated polling
 
 ## What changed
 
@@ -72,8 +72,12 @@ Triggers: `workflow_dispatch`, `push`, `pull_request`.
   GitHub runners, per platform.
 - `cargo build --locked --release --all-targets` succeeded locally
   (gevh 8.1M, bench 4.9M, inspect 1.6M; 25 pre-existing warnings).
-- CI run: pending dispatch; run URL recorded after dispatch.
-  Not polled, per instructions.
+- Dispatched run (tested revision `4046ae2`):
+  https://github.com/black-ether/gevh/actions/runs/52135607887
+  The push of the same revision also queued a push-event run:
+  https://github.com/black-ether/gevh/actions/runs/52135536091
+  Neither was polled, per instructions; per-platform results are
+  read from the dispatched run when it finishes.
 
 
 ## Left over
