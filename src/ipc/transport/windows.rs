@@ -4,8 +4,9 @@ use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{addr_of, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +30,10 @@ use windows_sys::Win32::Security::{
     TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateDirectoryW, CreateFileW, ReadFile, WriteFile, CREATE_NEW, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -237,6 +239,111 @@ fn convert_sddl(sddl: &str) -> io::Result<LocalMemory> {
     Ok(LocalMemory(descriptor))
 }
 
+fn private_sddl(sid_string: &str) -> String {
+    format!("O:{sid_string}D:P(A;;GA;;;{sid_string})")
+}
+
+fn private_security_descriptor() -> io::Result<LocalMemory> {
+    let sid = current_user_sid()?;
+    let sid_string = current_user_sid_string(&sid)?;
+    convert_sddl(&private_sddl(&sid_string))
+}
+
+fn security_attributes(descriptor: &LocalMemory) -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    }
+}
+
+fn path_to_wide(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub(crate) fn create_owned_directory(path: &Path) -> io::Result<()> {
+    let descriptor = private_security_descriptor()?;
+    let attributes = security_attributes(&descriptor);
+    let wide = path_to_wide(path);
+    // SAFETY: wide is null-terminated and descriptor stays alive for the call.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn create_owned_directory_all(path: &Path) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut current = path.as_path();
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(metadata) => {
+                if !metadata.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} is not a directory", current.display()),
+                    ));
+                }
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() || parent == current {
+                    break;
+                }
+                current = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for directory in missing.into_iter().rev() {
+        match create_owned_directory(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn create_owned_file_new(path: &Path, read: bool, write: bool) -> io::Result<File> {
+    let descriptor = private_security_descriptor()?;
+    let attributes = security_attributes(&descriptor);
+    let wide = path_to_wide(path);
+    let mut access = 0u32;
+    if read {
+        access |= GENERIC_READ;
+    }
+    if write {
+        access |= GENERIC_WRITE;
+    }
+    // SAFETY: wide is null-terminated, descriptor is valid, and the returned
+    // handle is uniquely owned by the resulting File.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a valid handle not owned elsewhere.
+    Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+}
+
 fn create_pipe_instance(
     pipe_name: &str,
     first_instance: bool,
@@ -244,13 +351,8 @@ fn create_pipe_instance(
     sid: &OwnedSid,
     sid_string: &str,
 ) -> io::Result<OwnedHandle> {
-    let sddl = format!("D:P(A;;GA;;;{sid_string})");
-    let descriptor = convert_sddl(&sddl)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
+    let descriptor = convert_sddl(&private_sddl(sid_string))?;
+    let attributes = security_attributes(&descriptor);
     let name = to_wide(pipe_name);
     let open_mode = PIPE_ACCESS_DUPLEX
         | FILE_FLAG_OVERLAPPED
@@ -996,25 +1098,40 @@ mod tests {
             "default pipe DACL must not satisfy the explicit same-user policy check"
         );
 
-        // A different SID fails verification against the explicit pipe's ACE.
-        let other_name = to_wide("S-1-5-18");
-        let mut other_sid: PSID = null_mut();
-        assert_ne!(
+        // Other SIDs, including BUILTIN\Administrators, fail verification
+        // against the explicit pipe's owner, DACL and ACE.
+        for sid_text in ["S-1-5-18", "S-1-5-32-544"] {
+            let other_name = to_wide(sid_text);
+            let mut other_sid: PSID = null_mut();
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(
+                        other_name.as_ptr(),
+                        &mut other_sid,
+                    )
+                },
+                0
+            );
+            let other = OwnedSid::from_sid(other_sid).expect("convert SID");
             unsafe {
-                windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(
-                    other_name.as_ptr(),
-                    &mut other_sid,
-                )
-            },
-            0
-        );
-        let other = OwnedSid::from_sid(other_sid).expect("convert S-1-5-18");
-        unsafe {
-            LocalFree(other_sid as HLOCAL);
+                LocalFree(other_sid as HLOCAL);
+            }
+            assert!(
+                verify_pipe_policy(&explicit, &other).is_err(),
+                "DACL must reject {sid_text}"
+            );
         }
-        assert!(
-            verify_pipe_policy(&explicit, &other).is_err(),
-            "DACL must be specific to the current user SID"
-        );
+    }
+
+    #[test]
+    fn owned_directory_and_file_creation_explicitly_set_current_user_owner() {
+        let base = crate::temp::TestDir::new("win-owned-objects");
+        let directory = base.path().join("owned");
+        create_owned_directory(&directory).expect("create owned directory");
+        validate_private_directory(&directory).expect("directory owner verifies");
+        let path = directory.join("owned.txt");
+        let file = create_owned_file_new(&path, true, true).expect("create owned file");
+        let metadata = file.metadata().expect("owned file metadata");
+        validate_private_file(&path, &file, &metadata).expect("file owner verifies");
     }
 }

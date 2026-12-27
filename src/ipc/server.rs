@@ -31,28 +31,35 @@ const EXCESS_CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_EXCESS_CONNECTION_QUEUE: usize = 8;
 const REJECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-#[cfg(test)]
-static FAIL_NEXT_START_AFTER_PUBLISH: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-pub(crate) fn fail_next_start_after_publish() {
-    FAIL_NEXT_START_AFTER_PUBLISH.store(true, Ordering::Release);
-}
-
-// Test-only per-server count of live server threads. Each server owns its
-// own tracker so concurrent tests observe only their own server threads.
+// Test-only per-server count of live server threads and failure injection.
+// Each server owns its own tracker so concurrent tests observe only their own
+// server threads and injected startup failures.
 #[cfg(test)]
 #[derive(Clone)]
-pub(crate) struct ServerThreadTracker(Arc<AtomicUsize>);
+pub(crate) struct ServerThreadTracker {
+    live: Arc<AtomicUsize>,
+    fail_after_publish: Arc<AtomicBool>,
+}
 
 #[cfg(test)]
 impl ServerThreadTracker {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicUsize::new(0)))
+        Self {
+            live: Arc::new(AtomicUsize::new(0)),
+            fail_after_publish: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub(crate) fn live(&self) -> usize {
-        self.0.load(Ordering::Acquire)
+        self.live.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fail_next_start_after_publish(&self) {
+        self.fail_after_publish.store(true, Ordering::Release);
+    }
+
+    fn take_fail_after_publish(&self) -> bool {
+        self.fail_after_publish.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -76,7 +83,7 @@ impl ServerThreadGuard {
     fn start(tracker: ServerThreadTracker) -> Self {
         #[cfg(test)]
         {
-            tracker.0.fetch_add(1, Ordering::AcqRel);
+            tracker.live.fetch_add(1, Ordering::AcqRel);
             Self { tracker }
         }
         #[cfg(not(test))]
@@ -90,7 +97,7 @@ impl ServerThreadGuard {
 #[cfg(test)]
 impl Drop for ServerThreadGuard {
     fn drop(&mut self) {
-        self.tracker.0.fetch_sub(1, Ordering::AcqRel);
+        self.tracker.live.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -388,7 +395,11 @@ fn prepare_runtime_root(root: &Path) -> io::Result<()> {
                 builder.recursive(true).mode(0o700);
                 builder.create(root)?;
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                crate::ipc::create_owned_directory_all(root)?;
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 fs::create_dir_all(root)?;
             }
@@ -468,7 +479,7 @@ impl TerminalServer {
             }
         }
         #[cfg(test)]
-        if FAIL_NEXT_START_AFTER_PUBLISH.swap(false, Ordering::AcqRel) {
+        if thread_tracker.take_fail_after_publish() {
             drop(acceptor);
             drop(wake);
             drop(runtime);

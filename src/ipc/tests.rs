@@ -18,9 +18,7 @@ use super::protocol::{
     self, decode_response, WireRequest, WireResponse, MAX_DESCRIPTOR_BYTES,
     MAX_LIST_RESPONSE_BYTES, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
 };
-use super::server::{
-    fail_next_start_after_publish, ServerLimits, ServerThreadTracker, TerminalServer,
-};
+use super::server::{ServerLimits, ServerThreadTracker, TerminalServer};
 use super::transport::{self, LocalStream, PeerStatus};
 use super::*;
 #[cfg(not(unix))]
@@ -72,6 +70,9 @@ fn short_test_dir(label: &str) -> (TestDir, PathBuf) {
 fn runtime_root(label: &str) -> (impl Sized, PathBuf) {
     let (base, base_path) = short_test_dir(label);
     let root = base_path.join("runtime");
+    #[cfg(windows)]
+    crate::ipc::create_owned_directory_all(&root).unwrap();
+    #[cfg(not(windows))]
     fs::create_dir_all(&root).unwrap();
     (base, root)
 }
@@ -92,18 +93,35 @@ impl Drop for StalledProbeArtifact {
 /// discovery probe, giving a deterministic deadline consumer on every platform.
 pub(crate) fn stalled_probe_artifact(root: &Path, name: &str) -> StalledProbeArtifact {
     let directory = root.join(name);
+    #[cfg(windows)]
+    crate::ipc::create_owned_directory(&directory).unwrap();
+    #[cfg(not(windows))]
     fs::create_dir_all(&directory).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    fs::write(
-        directory.join(crate::temp::ARTIFACT_MARKER),
-        crate::temp::artifact_marker_contents(crate::app_data::TMP_RUNTIME),
-    )
-    .unwrap();
-    fs::write(directory.join(crate::temp::ARTIFACT_LOCK), b"").unwrap();
+    let marker = directory.join(crate::temp::ARTIFACT_MARKER);
+    let lock = directory.join(crate::temp::ARTIFACT_LOCK);
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let mut marker_file = crate::ipc::create_owned_file_new(&marker, false, true).unwrap();
+        marker_file
+            .write_all(crate::temp::artifact_marker_contents(crate::app_data::TMP_RUNTIME).as_bytes())
+            .unwrap();
+        drop(crate::ipc::create_owned_file_new(&lock, true, true).unwrap());
+    }
+    #[cfg(not(windows))]
+    {
+        fs::write(
+            &marker,
+            crate::temp::artifact_marker_contents(crate::app_data::TMP_RUNTIME),
+        )
+        .unwrap();
+        fs::write(&lock, b"").unwrap();
+    }
     let descriptor = build_descriptor(&directory, InstanceId::generate()).unwrap();
     let acceptor = transport::bind(&descriptor.endpoint, 1).unwrap();
     write_instance_descriptor(&directory, &descriptor).unwrap();
@@ -1147,8 +1165,16 @@ fn descriptor_validation_rejects_arbitrary_endpoints_oversized_and_unsafe_files(
     assert!(read_instance_descriptor(bad_endpoint_dir.path()).is_err());
 
     let oversized_dir = allocate_instance_directory(&root).unwrap();
+    let oversized_descriptor = oversized_dir.path().join("descriptor.json");
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let mut file = crate::ipc::create_owned_file_new(&oversized_descriptor, false, true).unwrap();
+        file.write_all(&vec![b'x'; MAX_DESCRIPTOR_BYTES + 1]).unwrap();
+    }
+    #[cfg(not(windows))]
     fs::write(
-        oversized_dir.path().join("descriptor.json"),
+        &oversized_descriptor,
         vec![b'x'; MAX_DESCRIPTOR_BYTES + 1],
     )
     .unwrap();
@@ -1238,7 +1264,7 @@ fn startup_failure_rolls_back_artifacts_and_reports_invalid_limits() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 
     let failed_start_threads = ServerThreadTracker::new();
-    fail_next_start_after_publish();
+    failed_start_threads.fail_next_start_after_publish();
     assert!(TerminalServer::start_in_tracked(&root, failed_start_threads.clone()).is_err());
     assert_eq!(
         fs::read_dir(&root).unwrap().count(),

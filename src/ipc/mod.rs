@@ -18,6 +18,11 @@ mod protocol;
 mod server;
 mod transport;
 
+#[cfg(windows)]
+pub(crate) use transport::{
+    create_owned_directory, create_owned_directory_all, create_owned_file_new,
+};
+
 pub use app::{AppIpc, DispatchReport, APP_IPC_POLL_INTERVAL, MAX_DISPATCH_PER_ITERATION};
 pub use cli::{
     parse_terminal_command, run_terminal_cli, run_terminal_cli_with, terminal_help, CliConfig,

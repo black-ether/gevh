@@ -52,6 +52,9 @@ fn short_test_dir(label: &str) -> (crate::temp::TestDir, PathBuf) {
 fn runtime_root(label: &str) -> (impl Sized, PathBuf) {
     let (base, base_path) = short_test_dir(label);
     let root = base_path.join("runtime");
+    #[cfg(windows)]
+    crate::ipc::create_owned_directory_all(&root).unwrap();
+    #[cfg(not(windows))]
     fs::create_dir_all(&root).unwrap();
     (base, root)
 }

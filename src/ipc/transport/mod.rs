@@ -74,6 +74,11 @@ pub(super) fn validate_private_file(
     platform::validate_private_file(path, file, metadata)
 }
 
+#[cfg(windows)]
+pub(crate) use platform::{
+    create_owned_directory, create_owned_directory_all, create_owned_file_new,
+};
+
 #[cfg(unix)]
 pub(super) fn validate_socket_path(path: &Path) -> io::Result<()> {
     platform::validate_socket_path(path)
