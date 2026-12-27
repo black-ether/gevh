@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      # Report each platform's result separately; one platform failing
+      # must not cancel the others.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: Linux x64
+            os: ubuntu-24.04
+          - name: macOS ARM64
+            os: macos-15
+          - name: macOS x64
+            os: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      # The repository pins no toolchain (no rust-toolchain file, no
+      # rust-version in Cargo.toml); stable matches local development.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      # Compiles every target (lib, gevh/bench/inspect bins, tests) and
+      # runs the automated suite. Ignored probes (perf measurements,
+      # private-rollout references, installed-gev requirements) stay
+      # ignored, as locally. --locked keeps the committed Cargo.lock.
+      - name: Test
+        run: cargo test --locked --all-targets
+
+      # Release profile for every target; dependency artifacts are
+      # shared with the test step through the cache above.
+      - name: Release build
+        run: cargo build --locked --release --all-targets
