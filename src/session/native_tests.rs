@@ -9,6 +9,173 @@ fn load(file: &str) -> Session {
     import("gev", &Path::new("tests/fixtures/gev/native").join(file)).unwrap()
 }
 
+struct RoundSpec {
+    messages: Vec<Value>,
+    calls: Vec<String>,
+}
+
+fn gev_round_session(name: &str, turns: Vec<(&str, Vec<RoundSpec>)>) -> Session {
+    let dir = crate::temp::TestDir::new(name);
+    let payloads = dir.join("payloads");
+    std::fs::create_dir_all(&payloads).unwrap();
+    let path = dir.join("events.jsonl");
+    let session_id = "cumulative";
+    let mut rows = vec![json!({
+        "kind":"session_start",
+        "session_id":session_id,
+        "ts":"2026-01-01T00:00:00Z",
+    })];
+    let mut request_id = 0usize;
+    let turn_count = turns.len();
+    for (turn_index, (question, rounds)) in turns.into_iter().enumerate() {
+        let turn_id = turn_index + 1;
+        let turn_requests = rounds.len();
+        rows.push(json!({
+            "kind":"turn_start",
+            "session_id":session_id,
+            "turn_id":turn_id,
+            "question":question,
+            "ts":"2026-01-01T00:00:00Z",
+        }));
+        for round in rounds {
+            request_id += 1;
+            let request_name = format!("payloads/request-{request_id}.json");
+            std::fs::write(
+                payloads.join(format!("request-{request_id}.json")),
+                serde_json::to_vec(&json!({"messages":round.messages,"model":"fixture-model"}))
+                    .unwrap(),
+            )
+            .unwrap();
+            rows.push(json!({
+                "kind":"request_start",
+                "session_id":session_id,
+                "turn_id":turn_id,
+                "request_id":request_id,
+                "payload":request_name,
+                "protocol":"openai_chat_completions_shell",
+                "ts":"2026-01-01T00:00:01Z",
+            }));
+            let (response, calls) = if round.calls.is_empty() {
+                (
+                    json!({
+                        "content":"done",
+                        "native":{
+                            "finish_reason":"stop",
+                            "protocol":"openai_chat_completions_shell",
+                            "tool_calls":[],
+                        },
+                    }),
+                    Vec::new(),
+                )
+            } else {
+                let tool_calls: Vec<Value> = round
+                    .calls
+                    .iter()
+                    .enumerate()
+                    .map(|(position, call_id)| {
+                        json!({
+                            "provider_call_id":call_id,
+                            "name":"shell",
+                            "arguments":json!({"command":format!("echo {call_id}")}).to_string(),
+                            "ordinal":position,
+                            "provider_index":position,
+                        })
+                    })
+                    .collect();
+                let event_calls: Vec<Value> = round
+                    .calls
+                    .iter()
+                    .enumerate()
+                    .map(|(position, call_id)| {
+                        json!({
+                            "name":"shell",
+                            "ordinal":position,
+                            "provider_call_id":call_id,
+                        })
+                    })
+                    .collect();
+                (
+                    json!({
+                        "content":format!("calling {}", round.calls.join(",")),
+                        "native":{
+                            "finish_reason":"tool_calls",
+                            "protocol":"openai_chat_completions_shell",
+                            "tool_calls":tool_calls,
+                        },
+                    }),
+                    event_calls,
+                )
+            };
+            let response_name = format!("payloads/response-{request_id}.json");
+            std::fs::write(
+                payloads.join(format!("response-{request_id}.json")),
+                serde_json::to_vec(&response).unwrap(),
+            )
+            .unwrap();
+            rows.push(json!({
+                "kind":"request_end",
+                "session_id":session_id,
+                "turn_id":turn_id,
+                "request_id":request_id,
+                "response":response_name,
+                "protocol":"openai_chat_completions_shell",
+                "finish_reason":if calls.is_empty() { "stop" } else { "tool_calls" },
+                "tool_calls":calls,
+                "status":200,
+                "outcome":"completed",
+                "duration_ms":1,
+                "ts":"2026-01-01T00:00:02Z",
+            }));
+        }
+        rows.push(json!({
+            "kind":"turn_end",
+            "session_id":session_id,
+            "turn_id":turn_id,
+            "outcome":"answered",
+            "requests":turn_requests,
+            "ts":"2026-01-01T00:00:03Z",
+        }));
+    }
+    rows.push(json!({
+        "kind":"session_end",
+        "session_id":session_id,
+        "requests":request_id,
+        "turns":turn_count,
+        "ts":"2026-01-01T00:00:04Z",
+    }));
+    let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(&path, bytes).unwrap();
+    import("gev", &path).unwrap()
+}
+
+fn cumulative_tool_session(rounds: usize) -> Session {
+    let mut specs = Vec::new();
+    for round in 1..=rounds {
+        let mut messages = vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"Run cumulative tool rounds"}),
+        ];
+        for done in 1..round {
+            messages.push(json!({"role":"assistant","content":format!("step {done}")}));
+            messages.push(json!({
+                "role":"tool",
+                "tool_call_id":format!("call-{done}"),
+                "content":format!("output {done}"),
+            }));
+        }
+        let calls = if round < rounds {
+            vec![format!("call-{round}")]
+        } else {
+            Vec::new()
+        };
+        specs.push(RoundSpec { messages, calls });
+    }
+    gev_round_session(
+        "native-cumulative-tool-results",
+        vec![("Run cumulative tool rounds", specs)],
+    )
+}
+
 fn record_value(activity: &Activity, key: &str) -> Option<String> {
     activity.records.iter().rev().find_map(|record| {
         record.native.get(key).and_then(|value| match value {
@@ -26,6 +193,19 @@ fn tool_call_id(session: &Session, activity: &Activity) -> Option<String> {
         .find(|occurrence| occurrence.role == "tool_call")?;
     let value = session.content_value(occurrence.content_id.as_deref()?)?;
     value["provider_call_id"].as_str().map(str::to_owned)
+}
+
+fn tool_id_by_call(session: &Session, call_id: &str) -> String {
+    session
+        .activities
+        .iter()
+        .find(|activity| {
+            activity.kind == Kind::Tool
+                && record_value(activity, "provider_call_id").as_deref() == Some(call_id)
+        })
+        .unwrap_or_else(|| panic!("missing tool for {call_id}"))
+        .id
+        .clone()
 }
 
 #[test]
@@ -219,6 +399,261 @@ fn native_fixture_correlates_tool_command_and_result_by_recorded_ids() {
     }
     assert!(!markdown.contains("function_call"), "{markdown}");
     assert!(!markdown.contains("custom_tool_call"), "{markdown}");
+}
+
+#[test]
+fn native_cumulative_snapshots_consume_only_new_tool_results() {
+    let session = cumulative_tool_session(11);
+    assert!(session.diagnostics.is_empty(), "{:?}", session.diagnostics);
+    let rounds: Vec<_> = session.access().rounds().collect();
+    assert_eq!(rounds.len(), 11);
+    for (index, round) in rounds.iter().enumerate() {
+        let number = index + 1;
+        let consumed_tools: Vec<_> = round
+            .consumed_inputs()
+            .filter(|input| input.role() == "tool_output")
+            .collect();
+        if number == 1 {
+            assert!(
+                consumed_tools.is_empty(),
+                "round 1: {:?}",
+                consumed_tools
+                    .iter()
+                    .map(|input| input.reference())
+                    .collect::<Vec<_>>()
+            );
+            continue;
+        }
+        let expected_call = format!("call-{}", number - 1);
+        assert_eq!(
+            consumed_tools.len(),
+            1,
+            "round {number} should consume only {:?}, got {:?}",
+            expected_call,
+            consumed_tools
+                .iter()
+                .map(|input| input.reference())
+                .collect::<Vec<_>>()
+        );
+        let consumed = consumed_tools[0];
+        assert_eq!(
+            consumed.reference(),
+            Some(format!("call:{expected_call}").as_str())
+        );
+        assert_eq!(
+            consumed.origin_execution_id(),
+            Some(tool_id_by_call(&session, &expected_call).as_str()),
+            "round {number} result should link to its producing execution"
+        );
+    }
+    let last = rounds.last().unwrap();
+    let consumed: Vec<_> = last
+        .consumed_inputs()
+        .filter(|input| input.role() == "tool_output")
+        .collect();
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].reference(), Some("call:call-10"));
+}
+
+#[test]
+fn native_replayed_history_in_later_turn_consumes_no_tool_results() {
+    let system = json!({"role":"system","content":"system"});
+    let first_user = json!({"role":"user","content":"first question"});
+    let assistant = json!({"role":"assistant","content":"step 1"});
+    let first_result = json!({
+        "role":"tool",
+        "tool_call_id":"call-replay",
+        "content":"replayed output",
+    });
+    let second_user = json!({"role":"user","content":"second question"});
+    let session = gev_round_session(
+        "native-replay-tool-results",
+        vec![
+            (
+                "first question",
+                vec![
+                    RoundSpec {
+                        messages: vec![system.clone(), first_user.clone()],
+                        calls: vec!["call-replay".into()],
+                    },
+                    RoundSpec {
+                        messages: vec![
+                            system.clone(),
+                            first_user.clone(),
+                            assistant.clone(),
+                            first_result.clone(),
+                        ],
+                        calls: Vec::new(),
+                    },
+                ],
+            ),
+            (
+                "second question",
+                vec![RoundSpec {
+                    messages: vec![system, first_user, assistant, first_result, second_user],
+                    calls: Vec::new(),
+                }],
+            ),
+        ],
+    );
+    assert!(session.diagnostics.is_empty(), "{:?}", session.diagnostics);
+    let rounds: Vec<_> = session.access().rounds().collect();
+    assert_eq!(rounds.len(), 3);
+    assert_eq!(
+        rounds[1]
+            .consumed_inputs()
+            .filter(|input| input.role() == "tool_output")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rounds[2]
+            .consumed_inputs()
+            .filter(|input| input.role() == "tool_output")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn native_identical_tool_output_text_keeps_distinct_call_identities() {
+    let system = json!({"role":"system","content":"system"});
+    let user = json!({"role":"user","content":"run two calls"});
+    let assistant = json!({"role":"assistant","content":"step 1"});
+    let session = gev_round_session(
+        "native-duplicate-tool-output",
+        vec![(
+            "run two calls",
+            vec![
+                RoundSpec {
+                    messages: vec![system.clone(), user.clone()],
+                    calls: vec!["call-a".into(), "call-b".into()],
+                },
+                RoundSpec {
+                    messages: vec![
+                        system,
+                        user,
+                        assistant,
+                        json!({"role":"tool","tool_call_id":"call-a","content":"same output"}),
+                        json!({"role":"tool","tool_call_id":"call-b","content":"same output"}),
+                    ],
+                    calls: Vec::new(),
+                },
+            ],
+        )],
+    );
+    assert!(session.diagnostics.is_empty(), "{:?}", session.diagnostics);
+    let rounds: Vec<_> = session.access().rounds().collect();
+    let consumed: Vec<_> = rounds[1]
+        .consumed_inputs()
+        .filter(|input| input.role() == "tool_output")
+        .collect();
+    assert_eq!(consumed.len(), 2);
+    let references: Vec<_> = consumed.iter().map(|input| input.reference()).collect();
+    assert_eq!(references, [Some("call:call-a"), Some("call:call-b")]);
+    for input in &consumed {
+        assert_eq!(input.content().and_then(Value::as_str), Some("same output"));
+    }
+    let first_origin = consumed[0].origin_execution_id().unwrap();
+    let second_origin = consumed[1].origin_execution_id().unwrap();
+    assert_eq!(first_origin, tool_id_by_call(&session, "call-a"));
+    assert_eq!(second_origin, tool_id_by_call(&session, "call-b"));
+    assert_ne!(first_origin, second_origin);
+}
+
+#[test]
+fn native_reused_call_id_with_new_content_is_consumed_again() {
+    let system = json!({"role":"system","content":"system"});
+    let first_user = json!({"role":"user","content":"first question"});
+    let first_assistant = json!({"role":"assistant","content":"step 1"});
+    let old_result = json!({
+        "role":"tool",
+        "tool_call_id":"call-reuse",
+        "content":"old output",
+    });
+    let second_user = json!({"role":"user","content":"second question"});
+    let second_assistant = json!({"role":"assistant","content":"step 2"});
+    let new_result = json!({
+        "role":"tool",
+        "tool_call_id":"call-reuse",
+        "content":"new output",
+    });
+    let session = gev_round_session(
+        "native-reused-call-id",
+        vec![
+            (
+                "first question",
+                vec![
+                    RoundSpec {
+                        messages: vec![system.clone(), first_user.clone()],
+                        calls: vec!["call-reuse".into()],
+                    },
+                    RoundSpec {
+                        messages: vec![
+                            system.clone(),
+                            first_user.clone(),
+                            first_assistant.clone(),
+                            old_result.clone(),
+                        ],
+                        calls: Vec::new(),
+                    },
+                ],
+            ),
+            (
+                "second question",
+                vec![
+                    RoundSpec {
+                        messages: vec![
+                            system.clone(),
+                            first_user.clone(),
+                            first_assistant.clone(),
+                            old_result.clone(),
+                            second_user.clone(),
+                        ],
+                        calls: vec!["call-reuse".into()],
+                    },
+                    RoundSpec {
+                        messages: vec![
+                            system,
+                            first_user,
+                            first_assistant,
+                            old_result,
+                            second_user,
+                            second_assistant,
+                            new_result,
+                        ],
+                        calls: Vec::new(),
+                    },
+                ],
+            ),
+        ],
+    );
+    assert!(session.diagnostics.is_empty(), "{:?}", session.diagnostics);
+    let tools: Vec<_> = session
+        .activities
+        .iter()
+        .filter(|activity| activity.kind == Kind::Tool)
+        .collect();
+    assert_eq!(tools.len(), 2, "one tool execution per turn");
+    let rounds: Vec<_> = session.access().rounds().collect();
+    assert_eq!(rounds.len(), 4);
+    let consumed: Vec<_> = rounds[3]
+        .consumed_inputs()
+        .filter(|input| input.role() == "tool_output")
+        .collect();
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].reference(), Some("call:call-reuse"));
+    assert_eq!(
+        consumed[0].content().and_then(Value::as_str),
+        Some("new output")
+    );
+    let origin = consumed[0].origin_execution_id().unwrap();
+    let first_turn_tool = tool_id_by_call(&session, "call-reuse");
+    assert_ne!(origin, first_turn_tool);
+    assert!(session
+        .activities
+        .iter()
+        .any(|activity| activity.id == origin && activity.turn.as_deref() == Some("2")));
 }
 
 #[test]
