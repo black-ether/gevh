@@ -222,8 +222,9 @@ impl PtyTab {
     }
     /// Enqueue one external terminal-control operation using the same mode
     /// snapshot, keyboard encoding, paste validation/framing and FIFO queue as
-    /// interactive input. Run text and its Enter action are encoded together
-    /// as one atomic operation so another input cannot interleave.
+    /// interactive input, recording every segment under `InputOrigin::External`.
+    /// Run text and its Enter action are encoded together as one atomic
+    /// operation so another input cannot interleave.
     pub(crate) fn external_input(
         &mut self,
         action: ExternalInputAction,
@@ -233,7 +234,7 @@ impl PtyTab {
             ExternalInputAction::Send { text } => {
                 let bytes = modes.paste(&text, false)?;
                 vec![InputSegment {
-                    origin: InputOrigin::Paste,
+                    origin: InputOrigin::External,
                     bytes,
                 }]
             }
@@ -242,17 +243,17 @@ impl PtyTab {
                 let enter = encode_key(InputKey::Enter.event(), modes);
                 vec![
                     InputSegment {
-                        origin: InputOrigin::Paste,
+                        origin: InputOrigin::External,
                         bytes,
                     },
                     InputSegment {
-                        origin: InputOrigin::Key,
+                        origin: InputOrigin::External,
                         bytes: enter,
                     },
                 ]
             }
             ExternalInputAction::Key { key } => vec![InputSegment {
-                origin: InputOrigin::Key,
+                origin: InputOrigin::External,
                 bytes: encode_key(key.event(), modes),
             }],
         };

@@ -26,10 +26,13 @@ pub mod temp;
 mod ui;
 
 pub use app::{
-    codex_sessions_dir, pane::Kind as PaneKind, App, Glyphs, Mode, PendingTerminalInput,
-    SettingsPage, ShellId, TabId, TerminalAccessError, TerminalCapture, TerminalCursor,
-    TerminalDimensions, TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt,
-    TerminalKey, TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
+    codex_sessions_dir, pane::Kind as PaneKind, validate_terminal_geometry, App, Glyphs, Mode,
+    PendingTerminalInput, SettingsPage, ShellId, TabId, TerminalAccessError, TerminalCapture,
+    TerminalCreateOptions, TerminalCreation, TerminalCursor, TerminalDimensions,
+    TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalKey,
+    TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
+    DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLUMNS,
+    MAX_TERMINAL_ROWS,
 };
 pub use app_data::{
     application_data_paths, preference_candidates, ApplicationDataPaths, PreferenceKind,

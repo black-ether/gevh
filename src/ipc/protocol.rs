@@ -11,17 +11,21 @@ use serde::{Deserialize, Serialize};
 use super::identity::{InstanceId, QualifiedIdError, QualifiedTerminalId};
 use super::transport::LocalStream;
 use crate::{
-    TerminalAccessError, TerminalCapture, TerminalCursor, TerminalDimensions, TerminalInputAction,
-    TerminalInputOutcome, TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalScreenRow,
-    TerminalStatus, TerminalSummary,
+    ShellId, TerminalAccessError, TerminalCapture, TerminalCreateOptions, TerminalCreation,
+    TerminalCursor, TerminalDimensions, TerminalInputAction, TerminalInputOutcome,
+    TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalScreenRow, TerminalStatus,
+    TerminalSummary,
 };
 
 /// Version 1 remains wire-compatible across the additive terminal-control
-/// operations (`run`, `send`, `key`) and `list`/`capture`: existing requests
-/// and responses are unchanged, new clients on an older server receive a
-/// structured `unknown_operation` error, and old clients continue to work
-/// against a new server. Any incompatible shape or semantic change must bump
-/// this version and descriptor validation will reject mismatched instances.
+/// operations (`run`, `send`, `key`, `new`, `kill`) and `list`/`capture`:
+/// existing requests and responses are unchanged, new clients on an older
+/// server receive a structured `unknown_operation` error, and old clients
+/// continue to work against a new server. `new` keeps its options JSON inside
+/// the existing `text` field so an older server's strict request decoder still
+/// reaches its unknown-operation response. Any incompatible shape or semantic
+/// change must bump this version and descriptor validation will reject
+/// mismatched instances.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Hard protocol and transport bounds. Each bound is independent.
@@ -49,6 +53,12 @@ pub enum Operation {
         terminal: QualifiedTerminalId,
         action: TerminalInputAction,
     },
+    New {
+        options: TerminalCreateOptions,
+    },
+    Kill {
+        terminal: QualifiedTerminalId,
+    },
 }
 
 /// Transport-neutral domain result returned by a dispatcher.
@@ -57,6 +67,8 @@ pub enum OperationResult {
     List(Vec<TerminalSummary>),
     Capture(TerminalCapture),
     Input(TerminalInputReceipt),
+    New(TerminalCreation),
+    Kill(ShellId),
 }
 
 /// Domain-level list result with qualified external identities.
@@ -86,6 +98,19 @@ pub struct RemoteTerminalInput {
     pub outcome: TerminalInputOutcome,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminalCreated {
+    pub instance_id: InstanceId,
+    pub qualified_id: QualifiedTerminalId,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminalKilled {
+    pub instance_id: InstanceId,
+    pub qualified_id: QualifiedTerminalId,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireErrorCode {
@@ -98,6 +123,11 @@ pub enum WireErrorCode {
     UnavailableTerminal,
     ExitedTerminal,
     InputRejected,
+    InvalidName,
+    NameConflict,
+    InvalidWorkingDirectory,
+    InvalidGeometry,
+    SpawnFailed,
     EmulatorUnavailable,
     CaptureGeometryLimit,
     CaptureWorkLimit,
@@ -270,6 +300,65 @@ impl WireRequest {
             key: Some(WireKey::from_domain(key)),
         }
     }
+
+    pub(super) fn new_terminal(
+        instance_id: &InstanceId,
+        options: &TerminalCreateOptions,
+    ) -> Result<Self, WireError> {
+        let cwd = options
+            .working_directory
+            .as_ref()
+            .map(|path| {
+                path.to_str().map(str::to_owned).ok_or_else(|| {
+                    WireError::new(
+                        WireErrorCode::BadRequest,
+                        "terminal working directory must be valid UTF-8",
+                    )
+                })
+            })
+            .transpose()?;
+        let payload = WireNewTerminal {
+            name: options.name.clone(),
+            cwd,
+            argv: options.argv.clone(),
+            columns: options.columns,
+            rows: options.rows,
+        };
+        let text = serde_json::to_string(&payload)
+            .map_err(|error| WireError::new(WireErrorCode::Internal, error.to_string()))?;
+        Ok(Self {
+            v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            op: "new".into(),
+            id: None,
+            text: Some(text),
+            key: None,
+        })
+    }
+
+    pub(super) fn kill(terminal: &QualifiedTerminalId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: terminal.instance_id().clone(),
+            op: "kill".into(),
+            id: Some(terminal.to_string()),
+            text: None,
+            key: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireNewTerminal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    argv: Vec<String>,
+    columns: u16,
+    rows: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +488,13 @@ enum WireResult {
         terminal: QualifiedTerminalId,
         outcome: WireInputOutcome,
     },
+    New {
+        terminal: QualifiedTerminalId,
+        name: String,
+    },
+    Kill {
+        terminal: QualifiedTerminalId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,6 +554,27 @@ impl WireResponse {
                     result: Some(WireResult::Input {
                         terminal: QualifiedTerminalId::new(instance_id.clone(), receipt.id),
                         outcome: WireInputOutcome::from_domain(receipt.outcome),
+                    }),
+                    error: None,
+                }
+            }
+            Ok(OperationResult::New(creation)) if matches!(operation, Operation::New { .. }) => {
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::New {
+                        terminal: QualifiedTerminalId::new(instance_id.clone(), creation.id),
+                        name: creation.name,
+                    }),
+                    error: None,
+                }
+            }
+            Ok(OperationResult::Kill(id)) if matches!(operation, Operation::Kill { terminal } if terminal.shell_id() == id) => {
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::Kill {
+                        terminal: QualifiedTerminalId::new(instance_id.clone(), id),
                     }),
                     error: None,
                 }
@@ -611,6 +728,21 @@ pub(super) fn access_error_to_wire(error: TerminalAccessError) -> WireError {
         TerminalAccessError::CaptureAllocationFailed { .. } => {
             WireError::new(WireErrorCode::CaptureAllocationFailed, error.to_string())
         }
+        TerminalAccessError::InvalidName { .. } => {
+            WireError::new(WireErrorCode::InvalidName, error.to_string())
+        }
+        TerminalAccessError::NameConflict { .. } => {
+            WireError::new(WireErrorCode::NameConflict, error.to_string())
+        }
+        TerminalAccessError::InvalidWorkingDirectory { .. } => {
+            WireError::new(WireErrorCode::InvalidWorkingDirectory, error.to_string())
+        }
+        TerminalAccessError::InvalidGeometry { .. } => {
+            WireError::new(WireErrorCode::InvalidGeometry, error.to_string())
+        }
+        TerminalAccessError::SpawnFailed { .. } => {
+            WireError::new(WireErrorCode::SpawnFailed, error.to_string())
+        }
     }
 }
 
@@ -727,6 +859,42 @@ pub(super) fn validate_request(
                 },
             })
         }
+        "new" => {
+            if request.id.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "new request must not include a terminal id or key",
+                ));
+            }
+            let text = request.text.as_deref().ok_or_else(|| {
+                WireError::new(WireErrorCode::BadRequest, "new request requires options")
+            })?;
+            let wire: WireNewTerminal = serde_json::from_str(text).map_err(|error| {
+                WireError::new(
+                    WireErrorCode::BadRequest,
+                    format!("invalid new request options: {error}"),
+                )
+            })?;
+            Ok(Operation::New {
+                options: TerminalCreateOptions {
+                    name: wire.name,
+                    working_directory: wire.cwd.map(std::path::PathBuf::from),
+                    columns: wire.columns,
+                    rows: wire.rows,
+                    argv: wire.argv,
+                },
+            })
+        }
+        "kill" => {
+            if request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "kill request must not include input fields",
+                ));
+            }
+            let terminal = parse_request_terminal(&request, server_instance, "kill")?;
+            Ok(Operation::Kill { terminal })
+        }
         other => Err(WireError::new(
             WireErrorCode::UnknownOperation,
             format!("unknown operation {other:?}"),
@@ -818,9 +986,11 @@ pub(super) fn serialize_response(
 
 pub(super) fn response_limit(operation: &Operation) -> usize {
     match operation {
-        Operation::List => MAX_LIST_RESPONSE_BYTES,
+        Operation::List
+        | Operation::Input { .. }
+        | Operation::New { .. }
+        | Operation::Kill { .. } => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
-        Operation::Input { .. } => MAX_LIST_RESPONSE_BYTES,
     }
 }
 
@@ -862,6 +1032,8 @@ pub(super) enum ResponseOutcome {
     List(RemoteTerminalList),
     Capture(RemoteTerminalCapture),
     Input(RemoteTerminalInput),
+    New(RemoteTerminalCreated),
+    Kill(RemoteTerminalKilled),
 }
 
 pub(super) fn decode_response(
@@ -870,9 +1042,11 @@ pub(super) fn decode_response(
     expected_operation: &Operation,
 ) -> Result<ResponseOutcome, WireError> {
     let max_body = match expected_operation {
-        Operation::List => MAX_LIST_RESPONSE_BYTES,
+        Operation::List
+        | Operation::Input { .. }
+        | Operation::New { .. }
+        | Operation::Kill { .. } => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
-        Operation::Input { .. } => MAX_LIST_RESPONSE_BYTES,
     };
     if body.len() > max_body {
         return Err(WireError::new(
@@ -963,6 +1137,37 @@ pub(super) fn decode_response(
                     instance_id: expected_instance.clone(),
                     qualified_id: terminal,
                     outcome: outcome.into_domain(),
+                }))
+            }
+            (WireResult::New { terminal, name }, Operation::New { .. }) => {
+                if terminal.instance_id() != expected_instance {
+                    return Err(WireError::new(
+                        WireErrorCode::InstanceMismatch,
+                        "new response terminal belongs to a different gevh instance",
+                    ));
+                }
+                Ok(ResponseOutcome::New(RemoteTerminalCreated {
+                    instance_id: expected_instance.clone(),
+                    qualified_id: terminal,
+                    name,
+                }))
+            }
+            (WireResult::Kill { terminal }, Operation::Kill { terminal: expected }) => {
+                if terminal.instance_id() != expected_instance {
+                    return Err(WireError::new(
+                        WireErrorCode::InstanceMismatch,
+                        "kill response terminal belongs to a different gevh instance",
+                    ));
+                }
+                if &terminal != expected {
+                    return Err(WireError::new(
+                        WireErrorCode::BadRequest,
+                        "kill response identifies a different terminal",
+                    ));
+                }
+                Ok(ResponseOutcome::Kill(RemoteTerminalKilled {
+                    instance_id: expected_instance.clone(),
+                    qualified_id: terminal,
                 }))
             }
             _ => Err(WireError::new(

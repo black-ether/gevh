@@ -881,3 +881,417 @@ fn input_controls_active_detached_hidden_and_rejects_unavailable_targets() {
         Some(TerminalAccessError::UnknownTerminal { id: pending_id })
     );
 }
+
+fn direct_sleep_argv() -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            "cmd.exe".into(),
+            "/d".into(),
+            "/c".into(),
+            "ping -n 30 127.0.0.1 >nul".into(),
+        ]
+    } else {
+        vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
+    }
+}
+
+fn direct_print_cwd_and_sleep_argv() -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            "cmd.exe".into(),
+            "/d".into(),
+            "/c".into(),
+            "cd & ping -n 30 127.0.0.1 >nul".into(),
+        ]
+    } else {
+        vec!["/bin/sh".into(), "-c".into(), "pwd; sleep 30".into()]
+    }
+}
+
+fn direct_exit_argv(marker: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            "cmd.exe".into(),
+            "/d".into(),
+            "/c".into(),
+            format!("echo {marker}"),
+        ]
+    } else {
+        vec!["/bin/sh".into(), "-c".into(), format!("printf {marker}")]
+    }
+}
+
+fn count_entries(path: &Path) -> usize {
+    std::fs::read_dir(path)
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn external_creation_is_detached_with_requested_name_geometry_cwd_and_recording() {
+    let dir = crate::temp::TestDir::new("external-create");
+    let cwd = dir.path().join("cwd-marker-name");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let recordings = dir.path().join("recordings");
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.clone());
+    let focus = app.win.layout.focus();
+    let creation = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("External Smoke".into()),
+            working_directory: Some(cwd.clone()),
+            columns: 120,
+            rows: 40,
+            argv: direct_print_cwd_and_sleep_argv(),
+        })
+        .unwrap();
+    assert_eq!(creation.name, "External Smoke");
+    assert_eq!(app.win.layout.focus(), focus);
+    assert_eq!(app.detached_terminals(), vec![creation.id]);
+    assert_eq!(app.detached_count(), 1);
+    assert!(!app.shell_placed(creation.id));
+    let summary = app
+        .list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == creation.id)
+        .expect("created terminal listed");
+    assert_eq!(summary.title, "External Smoke");
+    assert_eq!(summary.status, TerminalStatus::Running);
+    assert_eq!(
+        summary.dimensions,
+        Some(TerminalDimensions {
+            columns: 120,
+            rows: 40
+        })
+    );
+    assert_eq!(summary.placement, TerminalPlacement::Detached);
+    let tab = &app.ws.shells[&creation.id];
+    assert_eq!(tab.dimensions(), (120, 40));
+    assert_eq!(
+        tab.options().working_directory.as_deref(),
+        Some(cwd.as_path())
+    );
+    let expected_program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    assert_eq!(tab.shell_path(), Path::new(expected_program));
+    assert!(tab.recording_path().unwrap().starts_with(&recordings));
+    let recording_path = tab.recording_path().unwrap();
+    wait_for_capture(
+        &mut app,
+        creation.id,
+        "external shell cwd output",
+        |capture| capture_text(capture).contains("cwd-marker-name"),
+    );
+
+    let options = app.ws.shells[&creation.id].options().clone();
+    assert_eq!(options.args, direct_print_cwd_and_sleep_argv()[1..]);
+    assert_eq!(
+        app.create_terminal(TerminalCreateOptions {
+            name: Some("External Smoke".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        }),
+        Err(TerminalAccessError::NameConflict {
+            name: "External Smoke".into()
+        })
+    );
+
+    app.kill_terminal(creation.id).unwrap();
+    assert!(app.list_terminals().is_empty());
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&recording_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let start = &records[0];
+    assert_eq!(start["kind"], "terminal_start");
+    assert_eq!(start["initial_columns"], 120);
+    assert_eq!(start["initial_rows"], 40);
+    assert!(start["working_directory"]
+        .as_str()
+        .unwrap()
+        .ends_with("cwd-marker-name"));
+    assert_eq!(
+        start["shell"]["path"],
+        if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }
+    );
+    assert_eq!(
+        start["shell"]["argv"],
+        serde_json::json!(direct_print_cwd_and_sleep_argv())
+    );
+    assert_eq!(records.last().unwrap()["complete"], true);
+}
+
+#[test]
+fn external_creation_validates_and_leaves_nothing_on_spawn_failure() {
+    let dir = crate::temp::TestDir::new("external-fail");
+    let recordings = dir.path().join("recordings");
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.clone());
+    let existing = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Taken".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        })
+        .unwrap();
+    let shells_before = app.ws.shells.len();
+    for invalid in ["", "123", "a:b", "-dash", "bad\tname"] {
+        assert!(
+            matches!(
+                app.create_terminal(TerminalCreateOptions {
+                    name: Some(invalid.into()),
+                    working_directory: None,
+                    columns: 80,
+                    rows: 24,
+                    argv: direct_sleep_argv(),
+                }),
+                Err(TerminalAccessError::InvalidName { .. })
+            ),
+            "invalid name accepted: {invalid:?}"
+        );
+    }
+    assert!(matches!(
+        app.create_terminal(TerminalCreateOptions {
+            name: Some("Taken".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        }),
+        Err(TerminalAccessError::NameConflict { .. })
+    ));
+    assert!(matches!(
+        app.create_terminal(TerminalCreateOptions {
+            name: Some("Bad Cwd".into()),
+            working_directory: Some(dir.path().join("does-not-exist")),
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        }),
+        Err(TerminalAccessError::InvalidWorkingDirectory { .. })
+    ));
+    for (columns, rows) in [(0, 24), (80, 0), (4097, 24), (80, 2049), (4096, 513)] {
+        assert!(matches!(
+            app.create_terminal(TerminalCreateOptions {
+                name: Some("Bad Geometry".into()),
+                working_directory: None,
+                columns,
+                rows,
+                argv: direct_sleep_argv(),
+            }),
+            Err(TerminalAccessError::InvalidGeometry { .. })
+        ));
+    }
+    assert_eq!(app.ws.shells.len(), shells_before);
+    assert!(app.ws.missing_shells.is_empty());
+
+    let managed = crate::pty::test_home()
+        .join(".gev")
+        .join("sessions")
+        .join("managed");
+    let managed_before = count_entries(&managed);
+    let recordings_before = count_entries(&recordings);
+    let error = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Unused".into()),
+            working_directory: None,
+            columns: 120,
+            rows: 40,
+            argv: vec!["definitely-missing-gevh-external-shell".into()],
+        })
+        .expect_err("bad executable must fail");
+    assert!(
+        matches!(error, TerminalAccessError::SpawnFailed { .. }),
+        "{error:?}"
+    );
+    assert_eq!(app.ws.shells.len(), shells_before);
+    assert!(app.ws.missing_shells.is_empty());
+    assert_eq!(count_entries(&managed), managed_before);
+    assert_eq!(count_entries(&recordings), recordings_before);
+    assert!(!app.terminal_resource_names(None).contains("Unused"));
+    // The failed name was not reserved and remains usable.
+    let recovered = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Unused".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        })
+        .unwrap();
+    assert_eq!(recovered.name, "Unused");
+    app.kill_terminal(existing.id).unwrap();
+    app.kill_terminal(recovered.id).unwrap();
+}
+
+#[test]
+fn external_creation_resource_limit_leaves_no_root_and_recovers() {
+    let scope = crate::pty::registry_scope(1);
+    let dir = crate::temp::TestDir::new("external-limit");
+    let recordings = dir.path().join("recordings");
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.clone());
+    let first = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("First".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        })
+        .unwrap();
+    let managed = crate::pty::test_home()
+        .join(".gev")
+        .join("sessions")
+        .join("managed");
+    let managed_before = count_entries(&managed);
+    let recordings_before = count_entries(&recordings);
+    let error = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Blocked".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        })
+        .expect_err("resource limit must reject external creation");
+    assert!(
+        matches!(error, TerminalAccessError::SpawnFailed { .. })
+            && error
+                .to_string()
+                .contains("terminal resource limit reached"),
+        "{error}"
+    );
+    assert_eq!(app.ws.shells.len(), 1);
+    assert_eq!(count_entries(&managed), managed_before);
+    assert_eq!(count_entries(&recordings), recordings_before);
+    app.kill_terminal(first.id).unwrap();
+    assert!(scope.wait_for_empty(Duration::from_secs(3)));
+    let second = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Blocked".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_sleep_argv(),
+        })
+        .unwrap();
+    assert_eq!(second.name, "Blocked");
+    app.kill_terminal(second.id).unwrap();
+}
+
+#[test]
+fn kill_terminates_running_and_exited_terminals_and_rejects_unknown() {
+    let mut app = App::new();
+    let running = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Kill Running".into()),
+            working_directory: None,
+            columns: 50,
+            rows: 10,
+            argv: direct_sleep_argv(),
+        })
+        .unwrap();
+    assert!(app.attach_terminal(running.id));
+    assert!(app.shell_placed(running.id));
+    assert_eq!(app.kill_terminal(running.id), Ok(running.id));
+    assert!(!app.ws.shells.contains_key(&running.id));
+    assert!(!app.shell_placed(running.id));
+    assert!(!app
+        .list_terminals()
+        .iter()
+        .any(|terminal| terminal.id == running.id));
+
+    let exited = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Kill Exited".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: direct_exit_argv("KILL_EXIT_MARKER"),
+        })
+        .unwrap();
+    wait_for_capture(&mut app, exited.id, "exited kill target", |capture| {
+        capture.terminal.status == TerminalStatus::Exited
+            && capture_text(capture).contains("KILL_EXIT_MARKER")
+    });
+    assert_eq!(app.kill_terminal(exited.id), Ok(exited.id));
+    assert!(!app.ws.shells.contains_key(&exited.id));
+
+    let unavailable = app.insert_missing_shell(
+        app.win.layout.focus(),
+        std::path::PathBuf::from("missing-kill-shell"),
+        "could not start".into(),
+    );
+    assert_eq!(app.kill_terminal(unavailable), Ok(unavailable));
+    assert!(!app.ws.missing_shells.contains_key(&unavailable));
+
+    let stale = app.reserve_shell_id();
+    assert_eq!(
+        app.kill_terminal(stale),
+        Err(TerminalAccessError::UnknownTerminal { id: stale })
+    );
+}
+
+#[test]
+fn kill_resolves_pending_input_to_cancelled_or_unknown_and_never_confirmed() {
+    let mut app = App::new();
+    let created = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Kill Pending".into()),
+            working_directory: None,
+            columns: 100,
+            rows: 30,
+            argv: direct_sleep_argv(),
+        })
+        .unwrap();
+    let payload = "x".repeat(8 * 1024 * 1024);
+    let in_flight = app
+        .start_terminal_input(created.id, TerminalInputAction::Send { text: payload })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if app.ws.shells[&created.id]
+            .input_status()
+            .in_flight
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "large external input never became in flight"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let queued = app
+        .start_terminal_input(
+            created.id,
+            TerminalInputAction::Send {
+                text: "queued-after".into(),
+            },
+        )
+        .unwrap();
+    app.kill_terminal(created.id).unwrap();
+    let queued_outcome = wait_input_outcome(&queued, "queued input after kill");
+    assert_eq!(queued_outcome, TerminalInputOutcome::Cancelled);
+    let in_flight_outcome = wait_input_outcome(&in_flight, "in-flight input after kill");
+    assert!(
+        matches!(in_flight_outcome, TerminalInputOutcome::Unknown { .. }),
+        "in-flight input after kill must be unknown, got {in_flight_outcome:?}"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !matches!(
+            in_flight.outcome(),
+            Some(TerminalInputOutcome::Confirmed { .. })
+        ),
+        "in-flight input was confirmed after kill: {:?}",
+        in_flight.outcome()
+    );
+    assert!(!app.ws.shells.contains_key(&created.id));
+}

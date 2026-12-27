@@ -217,5 +217,17 @@ fn execute(
             id: terminal.shell_id(),
             reason: "input operation requires asynchronous dispatch".into(),
         }),
+        Operation::New { options } => app
+            .create_terminal(options.clone())
+            .map(OperationResult::New),
+        Operation::Kill { terminal } => {
+            if terminal.instance_id() != instance_id {
+                return Err(TerminalAccessError::UnknownTerminal {
+                    id: terminal.shell_id(),
+                });
+            }
+            app.kill_terminal(terminal.shell_id())
+                .map(OperationResult::Kill)
+        }
     }
 }

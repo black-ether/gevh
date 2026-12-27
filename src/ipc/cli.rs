@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::client::{
-    request_capture, request_input, request_list, ClientError, InputRequestError,
-    DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_capture, request_input, request_kill, request_list, request_new_terminal, ClientError,
+    InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 use super::discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -20,11 +20,14 @@ use super::identity::{
     InstanceId, QualifiedTerminalId, TerminalReference, TerminalReferenceError, TerminalSelector,
 };
 use super::protocol::{
-    RemoteTerminal, RemoteTerminalCapture, RemoteTerminalInput, WireError, WireErrorCode,
+    RemoteTerminal, RemoteTerminalCapture, RemoteTerminalCreated, RemoteTerminalInput,
+    RemoteTerminalKilled, WireError, WireErrorCode,
 };
 use crate::{
-    TerminalCapture, TerminalDimensions, TerminalInputAction, TerminalInputOutcome, TerminalKey,
-    TerminalPlacement, TerminalStatus, TerminalSummary,
+    validate_terminal_geometry, TerminalCapture, TerminalCreateOptions, TerminalDimensions,
+    TerminalInputAction, TerminalInputOutcome, TerminalKey, TerminalPlacement, TerminalStatus,
+    TerminalSummary, DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_COLUMNS,
+    MAX_TERMINAL_ROWS,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -67,6 +70,8 @@ USAGE:
   gevh terminal run <selector> <text> [--wait <seconds>] [--json]
   gevh terminal send <selector> <text> [--json]
   gevh terminal key <selector> <key> [--json]
+  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]
+  gevh terminal kill <selector> [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
 The human-readable list shows terminal names first, retaining an abbreviated
@@ -90,6 +95,16 @@ Enter; `key` sends Enter, Escape, Tab, Backspace, Delete, Up, Down, Left,
 Right, Home, End, PageUp, PageDown or Ctrl+C. Input delivery is confirmed
 before success is reported (not command completion). `run --wait` waits after
 confirmed delivery and then prints the same capture as `capture`.
+`new` creates a detached terminal in a running instance without changing tab
+placement or focus. Without argv it starts the default shell; with `-- <argv>`
+it executes argv[0] directly with argv[1..] as arguments and no shell wrapping.
+`--name` uses the terminal-name rules and rejects collisions; omitted names use
+automatic unique naming. `--cwd` must be an existing directory. Geometry
+defaults to 160x48 and must be non-zero within 4096x2048 and 2M cells. Creating
+a terminal requires exactly one running instance; multiple instances are
+rejected as ambiguous. `kill` resolves one selector and terminates that
+terminal (or dismisses an exited/unavailable entry) without confirmation; its
+receipt names the canonical terminal id.
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +132,18 @@ pub enum TerminalCommand {
     Key {
         terminal: TerminalSelector,
         key: TerminalKey,
+        json: bool,
+    },
+    New {
+        name: Option<String>,
+        cwd: Option<PathBuf>,
+        columns: u16,
+        rows: u16,
+        argv: Vec<String>,
+        json: bool,
+    },
+    Kill {
+        terminal: TerminalSelector,
         json: bool,
     },
 }
@@ -322,11 +349,216 @@ fn parse_input_command(
     }
 }
 
+fn parse_dimension(value: &str, option: &str, max: u16) -> Result<u16, CliParseError> {
+    let parsed: u32 = value.parse().map_err(|_| {
+        CliParseError::new(format!(
+            "invalid --{option} value `{value}`; expected an integer between 1 and {max}"
+        ))
+    })?;
+    if parsed == 0 || parsed > u32::from(max) {
+        return Err(CliParseError::new(format!(
+            "invalid --{option} value `{value}`; expected an integer between 1 and {max}"
+        )));
+    }
+    Ok(parsed as u16)
+}
+
+fn parse_new_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let mut name: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut columns: Option<u16> = None;
+    let mut rows: Option<u16> = None;
+    let mut json = false;
+    let mut argv = Vec::new();
+    let mut literal = false;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let text = arg_text(&rest[index])?;
+        index += 1;
+        if literal {
+            argv.push(text.to_owned());
+            continue;
+        }
+        if text == "--" {
+            literal = true;
+            continue;
+        }
+        if matches!(text, "--help" | "-h") {
+            return Ok(TerminalCommand::Help);
+        }
+        if text == "--json" {
+            if json {
+                return Err(CliParseError::new(
+                    "duplicate option `--json` for `terminal new`",
+                ));
+            }
+            json = true;
+            continue;
+        }
+        if text == "--name" || text.starts_with("--name=") {
+            if name.is_some() {
+                return Err(CliParseError::new("duplicate option `--name`"));
+            }
+            let value = if let Some(value) = text.strip_prefix("--name=") {
+                value.to_owned()
+            } else {
+                let next = rest
+                    .get(index)
+                    .ok_or_else(|| CliParseError::new("`--name` requires a value"))?;
+                let value = arg_text(next)?;
+                if value.starts_with("--") {
+                    return Err(CliParseError::new("`--name` requires a value"));
+                }
+                index += 1;
+                value.to_owned()
+            };
+            let trimmed = value.trim().to_owned();
+            crate::App::validate_terminal_name(&trimmed).map_err(|reason| {
+                CliParseError::new(format!("invalid --name `{value}`: {reason}"))
+            })?;
+            name = Some(trimmed);
+            continue;
+        }
+        if text == "--cwd" || text.starts_with("--cwd=") {
+            if cwd.is_some() {
+                return Err(CliParseError::new("duplicate option `--cwd`"));
+            }
+            let value = if let Some(value) = text.strip_prefix("--cwd=") {
+                value.to_owned()
+            } else {
+                let next = rest
+                    .get(index)
+                    .ok_or_else(|| CliParseError::new("`--cwd` requires a directory"))?;
+                let value = arg_text(next)?;
+                if value.starts_with("--") {
+                    return Err(CliParseError::new("`--cwd` requires a directory"));
+                }
+                index += 1;
+                value.to_owned()
+            };
+            if value.is_empty() {
+                return Err(CliParseError::new("`--cwd` requires a non-empty directory"));
+            }
+            cwd = Some(PathBuf::from(value));
+            continue;
+        }
+        if text == "--cols" || text.starts_with("--cols=") {
+            if columns.is_some() {
+                return Err(CliParseError::new("duplicate option `--cols`"));
+            }
+            let value = if let Some(value) = text.strip_prefix("--cols=") {
+                value.to_owned()
+            } else {
+                let next = rest
+                    .get(index)
+                    .ok_or_else(|| CliParseError::new("`--cols` requires a value"))?;
+                let value = arg_text(next)?;
+                if value.starts_with("--") {
+                    return Err(CliParseError::new("`--cols` requires a value"));
+                }
+                index += 1;
+                value.to_owned()
+            };
+            columns = Some(parse_dimension(&value, "cols", MAX_TERMINAL_COLUMNS)?);
+            continue;
+        }
+        if text == "--rows" || text.starts_with("--rows=") {
+            if rows.is_some() {
+                return Err(CliParseError::new("duplicate option `--rows`"));
+            }
+            let value = if let Some(value) = text.strip_prefix("--rows=") {
+                value.to_owned()
+            } else {
+                let next = rest
+                    .get(index)
+                    .ok_or_else(|| CliParseError::new("`--rows` requires a value"))?;
+                let value = arg_text(next)?;
+                if value.starts_with("--") {
+                    return Err(CliParseError::new("`--rows` requires a value"));
+                }
+                index += 1;
+                value.to_owned()
+            };
+            rows = Some(parse_dimension(&value, "rows", MAX_TERMINAL_ROWS)?);
+            continue;
+        }
+        if text.starts_with('-') && text != "-" {
+            return Err(CliParseError::new(format!(
+                "unexpected option `{text}` for `terminal new`"
+            )));
+        }
+        return Err(CliParseError::new(format!(
+            "unexpected argument `{text}` for `terminal new`; put program arguments after `--`"
+        )));
+    }
+    let columns = columns.unwrap_or(DEFAULT_TERMINAL_COLUMNS);
+    let rows = rows.unwrap_or(DEFAULT_TERMINAL_ROWS);
+    validate_terminal_geometry(columns, rows).map_err(|reason| {
+        CliParseError::new(format!(
+            "invalid terminal geometry {columns}x{rows}: {reason}"
+        ))
+    })?;
+    Ok(TerminalCommand::New {
+        name,
+        cwd,
+        columns,
+        rows,
+        argv,
+        json,
+    })
+}
+
+fn parse_kill_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let mut json = false;
+    let mut terminal: Option<TerminalSelector> = None;
+    let mut literal = false;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let value = arg_text(&rest[index])?;
+        index += 1;
+        if !literal {
+            if value == "--" {
+                literal = true;
+                continue;
+            }
+            if value == "--json" {
+                if json {
+                    return Err(CliParseError::new(
+                        "duplicate option `--json` for `terminal kill`",
+                    ));
+                }
+                json = true;
+                continue;
+            }
+            if matches!(value, "--help" | "-h") {
+                return Ok(TerminalCommand::Help);
+            }
+            if value.starts_with('-') && value != "-" {
+                return Err(CliParseError::new(format!(
+                    "unexpected option `{value}` for `terminal kill`"
+                )));
+            }
+        }
+        if terminal.is_some() {
+            return Err(CliParseError::new(
+                "`terminal kill` accepts exactly one terminal selector",
+            ));
+        }
+        terminal = Some(parse_terminal_selector(value, "kill")?);
+    }
+    let terminal = terminal.ok_or_else(|| {
+        CliParseError::new(
+            "`terminal kill` requires <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>",
+        )
+    })?;
+    Ok(TerminalCommand::Kill { terminal, json })
+}
+
 /// Parse arguments after the leading `terminal` word.
 pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliParseError> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(CliParseError::new(
-            "expected subcommand `list`, `capture`, `run`, `send` or `key`; see `gevh terminal --help`",
+            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new` or `kill`; see `gevh terminal --help`",
         ));
     };
     match arg_text(subcommand)? {
@@ -417,8 +649,10 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
         "run" => parse_input_command("run", rest, true, false),
         "send" => parse_input_command("send", rest, false, false),
         "key" => parse_input_command("key", rest, false, true),
+        "new" => parse_new_command(rest),
+        "kill" => parse_kill_command(rest),
         other => Err(CliParseError::new(format!(
-            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send` or `key`"
+            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new` or `kill`"
         ))),
     }
 }
@@ -539,6 +773,15 @@ pub fn run_terminal_cli_with<W: Write, E: Write>(
             out,
             err,
         ),
+        TerminalCommand::New {
+            name,
+            cwd,
+            columns,
+            rows,
+            argv,
+            json,
+        } => run_new(config, name, cwd, columns, rows, argv, json, out, err),
+        TerminalCommand::Kill { terminal, json } => run_kill(config, &terminal, json, out, err),
     }
 }
 
@@ -980,6 +1223,10 @@ fn wire_failure_exit(error: &WireError) -> i32 {
         WireErrorCode::UnavailableTerminal => EXIT_UNAVAILABLE,
         WireErrorCode::UnknownTerminal | WireErrorCode::InstanceMismatch => EXIT_STALE,
         WireErrorCode::ExitedTerminal | WireErrorCode::InputRejected => EXIT_INPUT_REJECTED,
+        WireErrorCode::InvalidName
+        | WireErrorCode::NameConflict
+        | WireErrorCode::InvalidWorkingDirectory
+        | WireErrorCode::InvalidGeometry => EXIT_USAGE,
         _ => EXIT_REQUEST,
     }
 }
@@ -1403,6 +1650,212 @@ fn run_capture<W: Write, E: Write>(
         out,
         err,
     )
+}
+
+#[derive(Serialize)]
+struct CreatedJson {
+    instance_id: String,
+    id: String,
+    name: String,
+}
+
+fn write_created_receipt<W: Write, E: Write>(
+    remote: &RemoteTerminalCreated,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    if json {
+        let output = CreatedJson {
+            instance_id: remote.instance_id.to_string(),
+            id: remote.qualified_id.to_string(),
+            name: remote.name.clone(),
+        };
+        if let Err(error) = write_json(out, &output) {
+            let _ = writeln!(err, "gevh: cannot write output: {error}");
+            return EXIT_REQUEST;
+        }
+        return EXIT_OK;
+    }
+    if let Err(error) = writeln!(
+        out,
+        "{}\t{}",
+        remote.qualified_id,
+        sanitize_human_field(&remote.name)
+    ) {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return EXIT_REQUEST;
+    }
+    EXIT_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_new<W: Write, E: Write>(
+    config: &CliConfig,
+    name: Option<String>,
+    cwd: Option<PathBuf>,
+    columns: u16,
+    rows: u16,
+    argv: Vec<String>,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let discovery = match discover_for_cli(config, err) {
+        Ok(discovery) => discovery,
+        Err(code) => return code,
+    };
+    let discovery_incomplete = discovery.incomplete;
+    if let Some(incomplete) = discovery_incomplete {
+        write_incomplete_line(err, incomplete);
+    }
+    let live = &discovery.live;
+    if live.is_empty() {
+        if let Some(incomplete) = discovery_incomplete {
+            let _ = writeln!(
+                err,
+                "gevh: no running gevh instance could be confirmed because discovery was incomplete ({incomplete})"
+            );
+            return incomplete_exit(incomplete);
+        }
+        let _ = writeln!(err, "gevh: no running gevh instances");
+        return EXIT_NO_INSTANCES;
+    }
+    if live.len() > 1 {
+        let ids = live
+            .iter()
+            .map(|instance| instance.instance_id().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            err,
+            "gevh: terminal new is ambiguous; matches {} running instances ({ids})",
+            live.len()
+        );
+        return EXIT_USAGE;
+    }
+    if let Some(incomplete) = discovery_incomplete {
+        let _ = writeln!(
+            err,
+            "gevh: terminal new cannot target an instance safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
+        );
+        return incomplete_exit(incomplete);
+    }
+    let instance = &live[0];
+    let options = TerminalCreateOptions {
+        name,
+        working_directory: cwd,
+        columns,
+        rows,
+        argv,
+    };
+    match request_new_terminal(instance, &options, config.capture_timeout) {
+        Ok(created) => write_created_receipt(&created, json, out, err),
+        Err(error) => {
+            let kind = classify_client_error(&error);
+            let detail = client_error_detail(&error, kind);
+            match &error {
+                ClientError::Operation(wire) | ClientError::Protocol(wire) => {
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot create terminal: {}: {}",
+                        wire.code.name(),
+                        wire.message
+                    );
+                    wire_failure_exit(wire)
+                }
+                ClientError::Io(_) => {
+                    let code = if kind == FailureKind::Timeout {
+                        EXIT_TIMEOUT
+                    } else {
+                        EXIT_REQUEST
+                    };
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot create terminal: {}: {detail}",
+                        kind.as_str()
+                    );
+                    code
+                }
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct KilledJson {
+    instance_id: String,
+    id: String,
+}
+
+fn write_killed_receipt<W: Write, E: Write>(
+    remote: &RemoteTerminalKilled,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    if json {
+        let output = KilledJson {
+            instance_id: remote.instance_id.to_string(),
+            id: remote.qualified_id.to_string(),
+        };
+        if let Err(error) = write_json(out, &output) {
+            let _ = writeln!(err, "gevh: cannot write output: {error}");
+            return EXIT_REQUEST;
+        }
+        return EXIT_OK;
+    }
+    if let Err(error) = writeln!(out, "{}", remote.qualified_id) {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return EXIT_REQUEST;
+    }
+    EXIT_OK
+}
+
+fn run_kill<W: Write, E: Write>(
+    config: &CliConfig,
+    selector: &TerminalSelector,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let resolved = match resolve_terminal_selector(config, selector, err) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+    match request_kill(&resolved.instance, &resolved.target, config.capture_timeout) {
+        Ok(killed) => write_killed_receipt(&killed, json, out, err),
+        Err(error) => {
+            let kind = classify_client_error(&error);
+            let detail = client_error_detail(&error, kind);
+            match &error {
+                ClientError::Operation(wire) | ClientError::Protocol(wire) => {
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot kill terminal {}: {}: {}",
+                        resolved.target,
+                        wire.code.name(),
+                        wire.message
+                    );
+                    wire_failure_exit(wire)
+                }
+                ClientError::Io(_) => {
+                    let code = if kind == FailureKind::Timeout {
+                        EXIT_TIMEOUT
+                    } else {
+                        EXIT_REQUEST
+                    };
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot kill terminal {}: {}: {detail}",
+                        resolved.target,
+                        kind.as_str()
+                    );
+                    code
+                }
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1867,6 +2320,106 @@ mod tests {
             ))),
             FailureKind::Unavailable
         );
+    }
+
+    #[test]
+    fn new_and_kill_parsing_is_strict_and_validates_fields() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<OsString>>();
+        assert_eq!(
+            parse_terminal_command(&args(&["new"])).unwrap(),
+            TerminalCommand::New {
+                name: None,
+                cwd: None,
+                columns: 160,
+                rows: 48,
+                argv: Vec::new(),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&[
+                "new",
+                "--name=smoke",
+                "--cwd",
+                "work dir",
+                "--cols=120",
+                "--rows",
+                "40",
+                "--json",
+                "--",
+                "prog",
+                "--name",
+                "literal",
+                "--help",
+            ]))
+            .unwrap(),
+            TerminalCommand::New {
+                name: Some("smoke".into()),
+                cwd: Some(PathBuf::from("work dir")),
+                columns: 120,
+                rows: 40,
+                argv: vec![
+                    "prog".into(),
+                    "--name".into(),
+                    "literal".into(),
+                    "--help".into()
+                ],
+                json: true,
+            }
+        );
+        assert!(parse_terminal_command(&args(&[
+            "new", "--name", "trimmed", "--cols", "1024", "--rows", "2048"
+        ]))
+        .is_ok());
+        assert_eq!(
+            parse_terminal_command(&args(&["kill", "smoke", "--json"])).unwrap(),
+            TerminalCommand::Kill {
+                terminal: TerminalSelector::parse("smoke").unwrap(),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["kill", "--json", "smoke"])).unwrap(),
+            TerminalCommand::Kill {
+                terminal: TerminalSelector::parse("smoke").unwrap(),
+                json: true,
+            }
+        );
+        for invalid in [
+            vec!["new", "--name"],
+            vec!["new", "--name", "one", "--name=two"],
+            vec!["new", "--name", ""],
+            vec!["new", "--name", "bad:name"],
+            vec!["new", "--name", "123"],
+            vec!["new", "--name", "-dash"],
+            vec!["new", "--name", "--json"],
+            vec!["new", "--cwd"],
+            vec!["new", "--cwd="],
+            vec!["new", "--cwd", "one", "--cwd", "two"],
+            vec!["new", "--cwd", "--json"],
+            vec!["new", "--cols", "0"],
+            vec!["new", "--cols", "4097"],
+            vec!["new", "--cols", "abc"],
+            vec!["new", "--cols"],
+            vec!["new", "--cols=120", "--cols", "130"],
+            vec!["new", "--rows", "0"],
+            vec!["new", "--rows", "2049"],
+            vec!["new", "--rows"],
+            vec!["new", "--cols", "4096", "--rows", "513"],
+            vec!["new", "--cols", "1025", "--rows", "2048"],
+            vec!["new", "--json", "--json"],
+            vec!["new", "--bad"],
+            vec!["new", "positional"],
+            vec!["kill"],
+            vec!["kill", "one", "two"],
+            vec!["kill", "one", "--json", "--json"],
+            vec!["kill", "one", "--bad"],
+        ] {
+            assert!(
+                parse_terminal_command(&args(&invalid)).is_err(),
+                "expected parse failure for {invalid:?}"
+            );
+        }
     }
 }
 

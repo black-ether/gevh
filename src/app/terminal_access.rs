@@ -14,6 +14,56 @@ pub struct TerminalDimensions {
     pub rows: u16,
 }
 
+pub const DEFAULT_TERMINAL_COLUMNS: u16 = 160;
+pub const DEFAULT_TERMINAL_ROWS: u16 = 48;
+pub const MAX_TERMINAL_COLUMNS: u16 = 4096;
+pub const MAX_TERMINAL_ROWS: u16 = 2048;
+pub const MAX_TERMINAL_CELLS: usize = 2 * 1024 * 1024;
+
+/// Validate explicitly requested creation geometry against the same bounds
+/// used for screen capture: non-zero columns and rows, at most 4096x2048,
+/// and no more than 2M cells.
+pub fn validate_terminal_geometry(columns: u16, rows: u16) -> Result<(), String> {
+    if columns == 0 {
+        return Err("columns must be greater than zero".into());
+    }
+    if rows == 0 {
+        return Err("rows must be greater than zero".into());
+    }
+    if columns > MAX_TERMINAL_COLUMNS {
+        return Err(format!(
+            "columns {columns} exceeds the {MAX_TERMINAL_COLUMNS}-column limit"
+        ));
+    }
+    if rows > MAX_TERMINAL_ROWS {
+        return Err(format!(
+            "rows {rows} exceeds the {MAX_TERMINAL_ROWS}-row limit"
+        ));
+    }
+    let cells = usize::from(columns) * usize::from(rows);
+    if cells > MAX_TERMINAL_CELLS {
+        return Err(format!(
+            "{columns}x{rows} ({cells} cells) exceeds the {MAX_TERMINAL_CELLS}-cell limit"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalCreateOptions {
+    pub name: Option<String>,
+    pub working_directory: Option<std::path::PathBuf>,
+    pub columns: u16,
+    pub rows: u16,
+    pub argv: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalCreation {
+    pub id: ShellId,
+    pub name: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalCursor {
     pub column: u16,
@@ -201,6 +251,26 @@ pub enum TerminalAccessError {
         id: ShellId,
         requested_bytes: usize,
     },
+    InvalidName {
+        name: String,
+        reason: String,
+    },
+    NameConflict {
+        name: String,
+    },
+    InvalidWorkingDirectory {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+    InvalidGeometry {
+        columns: u16,
+        rows: u16,
+        reason: String,
+    },
+    SpawnFailed {
+        path: std::path::PathBuf,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for TerminalAccessError {
@@ -250,6 +320,25 @@ impl std::fmt::Display for TerminalAccessError {
                 f,
                 "terminal {id} capture could not allocate {requested_bytes} bytes"
             ),
+            Self::InvalidName { name, reason } => {
+                write!(f, "invalid terminal name `{name}`: {reason}")
+            }
+            Self::NameConflict { name } => {
+                write!(f, "terminal name `{name}` is already in use")
+            }
+            Self::InvalidWorkingDirectory { path, reason } => write!(
+                f,
+                "working directory {} must be an existing directory: {reason}",
+                path.display()
+            ),
+            Self::InvalidGeometry {
+                columns,
+                rows,
+                reason,
+            } => write!(f, "invalid terminal geometry {columns}x{rows}: {reason}"),
+            Self::SpawnFailed { path, reason } => {
+                write!(f, "cannot spawn terminal {}: {reason}", path.display())
+            }
         }
     }
 }
@@ -309,6 +398,111 @@ impl App {
         }
         terminals.sort_by_key(|terminal| terminal.id);
         terminals
+    }
+
+    /// Create one detached terminal resource without touching tab placement
+    /// or focus. Explicit names are validated and must not collide; omitted
+    /// names use the existing automatic unique naming. Spawn failure leaves no
+    /// workspace resource, name reservation or recording artifact behind.
+    pub fn create_terminal(
+        &mut self,
+        options: TerminalCreateOptions,
+    ) -> Result<TerminalCreation, TerminalAccessError> {
+        validate_terminal_geometry(options.columns, options.rows).map_err(|reason| {
+            TerminalAccessError::InvalidGeometry {
+                columns: options.columns,
+                rows: options.rows,
+                reason,
+            }
+        })?;
+        let explicit_name = match options.name {
+            Some(raw) => {
+                let name = raw.trim().to_owned();
+                Self::validate_terminal_name(&name).map_err(|reason| {
+                    TerminalAccessError::InvalidName {
+                        name: raw,
+                        reason: reason.to_owned(),
+                    }
+                })?;
+                if self.terminal_resource_names(None).contains(&name) {
+                    return Err(TerminalAccessError::NameConflict { name });
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        if let Some(directory) = options.working_directory.as_ref() {
+            match std::fs::metadata(directory) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(TerminalAccessError::InvalidWorkingDirectory {
+                        path: directory.clone(),
+                        reason: "path is not a directory".into(),
+                    })
+                }
+                Err(error) => {
+                    return Err(TerminalAccessError::InvalidWorkingDirectory {
+                        path: directory.clone(),
+                        reason: error.to_string(),
+                    })
+                }
+            }
+        }
+        let (executable, launch, direct) = if options.argv.is_empty() {
+            (
+                crate::shell::executable(),
+                crate::pty::ShellOptions {
+                    args: Vec::new(),
+                    title: explicit_name.clone(),
+                    working_directory: options.working_directory.clone(),
+                },
+                false,
+            )
+        } else {
+            (
+                std::path::PathBuf::from(&options.argv[0]),
+                crate::pty::ShellOptions {
+                    args: options.argv[1..].to_vec(),
+                    title: explicit_name.clone(),
+                    working_directory: options.working_directory.clone(),
+                },
+                true,
+            )
+        };
+        let spawned = if direct {
+            self.spawn_direct_with_geometry(&executable, &launch, options.columns, options.rows)
+        } else {
+            self.spawn_shell_with_geometry(&executable, &launch, options.columns, options.rows)
+        };
+        let mut tab = spawned.map_err(|error| TerminalAccessError::SpawnFailed {
+            path: executable,
+            reason: error.to_string(),
+        })?;
+        if let Some(name) = explicit_name {
+            let id = self.ws.allocate_shell_id();
+            tab.set_tab_title(Some(name.clone()));
+            self.ws.insert_shell_process(id, tab);
+            Ok(TerminalCreation { id, name })
+        } else {
+            let id = self.allocate_shell(tab);
+            let name = self
+                .ws
+                .shells
+                .get(&id)
+                .map(|tab| tab.tab_title().to_owned())
+                .unwrap_or_default();
+            Ok(TerminalCreation { id, name })
+        }
+    }
+
+    /// Terminate one existing terminal resource (or dismiss an exited or
+    /// unavailable entry) using the existing termination lifecycle.
+    pub fn kill_terminal(&mut self, id: ShellId) -> Result<ShellId, TerminalAccessError> {
+        if !self.ws.shells.contains_key(&id) && !self.ws.missing_shells.contains_key(&id) {
+            return Err(TerminalAccessError::UnknownTerminal { id });
+        }
+        self.terminate_terminal(id);
+        Ok(id)
     }
 
     /// Capture the live visible screen of one existing terminal resource.

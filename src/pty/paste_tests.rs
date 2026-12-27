@@ -618,12 +618,12 @@ fn external_input_reuses_encoding_paste_safety_and_recording() {
         inputs,
         vec![
             (
-                "paste".into(),
+                "external".into(),
                 b"\x1b[200~echo caf\xc3\xa9\nline2\x1b[201~".to_vec()
             ),
-            ("key".into(), b"\r".to_vec()),
-            ("paste".into(), b"\x1b[200~raw\nlines\x1b[201~".to_vec()),
-            ("key".into(), vec![0x03]),
+            ("external".into(), b"\r".to_vec()),
+            ("external".into(), b"\x1b[200~raw\nlines\x1b[201~".to_vec()),
+            ("external".into(), vec![0x03]),
         ]
     );
     let _ = std::fs::remove_dir_all(dir.path());
@@ -645,6 +645,38 @@ fn external_input_reuses_encoding_paste_safety_and_recording() {
         .into_iter()
         .filter(|(origin, _)| origin != "protocol_reply")
         .collect();
-    assert_eq!(inputs, vec![("paste".into(), b"first\nsecond".to_vec())]);
+    assert_eq!(inputs, vec![("external".into(), b"first\nsecond".to_vec())]);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn local_paste_key_and_external_origins_stay_distinct() {
+    let dir = temp_dir("mixed-input-origins");
+    let mut tab = spawn_recording_tab(dir.path());
+    tab.paste("local-paste").unwrap();
+    tab.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    let external = tab
+        .external_input(ExternalInputAction::Send {
+            text: "external".into(),
+        })
+        .unwrap();
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    assert!(matches!(
+        external.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    let (_all, inputs) = finish(tab);
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin != "protocol_reply")
+        .collect();
+    assert_eq!(
+        inputs,
+        vec![
+            ("paste".into(), b"local-paste".to_vec()),
+            ("key".into(), b"k".to_vec()),
+            ("external".into(), b"external".to_vec()),
+        ]
+    );
     let _ = std::fs::remove_dir_all(dir.path());
 }

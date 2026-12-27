@@ -315,6 +315,32 @@ impl PtyTab {
         )
     }
 
+    /// Spawn an explicit argv directly: `shell` is argv[0] and `launch.args`
+    /// are argv[1..]. No shell defaults (such as bash login flags) are added.
+    pub(crate) fn spawn_direct_with_options(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        launch: &ShellOptions,
+        directory: Option<PathBuf>,
+        capture: CaptureOptions,
+    ) -> std::io::Result<Self> {
+        Self::spawn_command_recording(
+            cols,
+            rows,
+            shell,
+            CommandBuilder::new(shell),
+            Some(launch),
+            directory,
+            RecorderOptions {
+                capture,
+                ..Default::default()
+            },
+            true,
+            false,
+        )
+    }
+
     fn spawn_with_directory(
         cols: u16,
         rows: u16,
@@ -323,19 +349,17 @@ impl PtyTab {
         directory: Option<PathBuf>,
         options: RecorderOptions,
     ) -> std::io::Result<Self> {
-        let mut command = CommandBuilder::new(shell);
-        let root = pane_environment(&mut command)?;
-        let mut tab = Self::spawn_command_recording(
+        Self::spawn_command_recording(
             cols,
             rows,
             shell,
-            command,
+            CommandBuilder::new(shell),
             Some(launch),
             directory,
             options,
-        )?;
-        tab.recording_root = root;
-        Ok(tab)
+            true,
+            true,
+        )
     }
 
     pub(crate) fn spawn_command(
@@ -352,6 +376,8 @@ impl PtyTab {
             None,
             recording::terminal_recordings_dir(),
             RecorderOptions::default(),
+            false,
+            true,
         )
     }
 
@@ -364,9 +390,12 @@ impl PtyTab {
         directory: Option<PathBuf>,
         options: RecorderOptions,
     ) -> std::io::Result<Self> {
-        Self::spawn_command_recording(cols, rows, shell, cmd, None, directory, options)
+        Self::spawn_command_recording(
+            cols, rows, shell, cmd, None, directory, options, false, true,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_command_recording(
         cols: u16,
         rows: u16,
@@ -375,6 +404,8 @@ impl PtyTab {
         launch: Option<&ShellOptions>,
         recording_directory: Option<PathBuf>,
         recorder_options: RecorderOptions,
+        inject_pane_environment: bool,
+        shell_defaults: bool,
     ) -> std::io::Result<Self> {
         let resources = TerminalResourceReservation::acquire_global(2).map_err(io_err)?;
         let result = Self::spawn_command_recording_reserved(
@@ -386,6 +417,8 @@ impl PtyTab {
             recording_directory,
             recorder_options,
             resources.clone(),
+            inject_pane_environment,
+            shell_defaults,
         );
         if result.is_err() {
             // Startup rollback cancels worker slots that were reserved but
@@ -407,6 +440,52 @@ impl PtyTab {
         recording_directory: Option<PathBuf>,
         recorder_options: RecorderOptions,
         resources: TerminalResourceReservation,
+        inject_pane_environment: bool,
+        shell_defaults: bool,
+    ) -> std::io::Result<Self> {
+        // Acquire the terminal reservation before allocating any managed
+        // recording root, so resource-limit rejection leaves nothing behind.
+        let recording_root = if inject_pane_environment {
+            pane_environment(&mut cmd)?
+        } else {
+            None
+        };
+        let result = Self::spawn_command_recording_inner(
+            cols,
+            rows,
+            shell,
+            cmd,
+            launch,
+            recording_directory,
+            recorder_options,
+            resources,
+            shell_defaults,
+        );
+        match result {
+            Ok(mut tab) => {
+                tab.recording_root = recording_root;
+                Ok(tab)
+            }
+            Err(error) => {
+                if let Some(root) = recording_root {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_command_recording_inner(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        mut cmd: CommandBuilder,
+        launch: Option<&ShellOptions>,
+        recording_directory: Option<PathBuf>,
+        recorder_options: RecorderOptions,
+        resources: TerminalResourceReservation,
+        shell_defaults: bool,
     ) -> std::io::Result<Self> {
         let pty = portable_pty::native_pty_system();
         let size = PtySize {
@@ -423,10 +502,10 @@ impl PtyTab {
         let default_launch = ShellOptions::default();
         let launch = launch.unwrap_or(&default_launch);
         // Custom arguments replace the default login flags; login mode remains
-        // the default for Bash when no explicit arguments were configured.
+        // the default for Bash only when no explicit argv was supplied.
         if !launch.args.is_empty() {
             cmd.args(&launch.args);
-        } else if title.eq_ignore_ascii_case("bash") {
+        } else if shell_defaults && title.eq_ignore_ascii_case("bash") {
             cmd.args(["--login", "-i"]);
         }
         // Inherit everything, including TERM/COLORTERM, so the shell behaves as it would in the
@@ -470,16 +549,17 @@ impl PtyTab {
         };
 
         let emulator = Arc::new(Mutex::new(Emulator::new(size.rows, size.cols)));
+        let terminal_recorder =
+            TerminalRecorder::start(recording_directory, start_info, recorder_options);
+        let mut recording_guard = StartupRecordingGuard::new(terminal_recorder);
         // The terminal reservation was acquired before starting workers,
         // recorder or child so resource exhaustion cannot leak any of them.
         let writer = pair.master.take_writer().map_err(io_err)?;
         let input =
             InputDelivery::spawn_global(resources.clone(), writer, Arc::clone(&emulator), None)?;
-        let terminal_recorder =
-            TerminalRecorder::start(recording_directory, start_info, recorder_options);
-        input.attach_recorder(terminal_recorder.handle());
-
-        let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+        input.attach_recorder(recording_guard.handle());
+        let mut child_guard =
+            StartupChildGuard::new(pair.slave.spawn_command(cmd).map_err(io_err)?);
         // The slave must be dropped on this side, or EOF never arrives when the child exits.
         drop(pair.slave);
 
@@ -488,7 +568,7 @@ impl PtyTab {
         let (reader_done_tx, reader_done) = mpsc::channel();
         let emulator_for_thread = Arc::clone(&emulator);
         let input_for_thread = input.handle();
-        let recorder_for_thread = terminal_recorder.handle();
+        let recorder_for_thread = recording_guard.handle();
         let Some((reader_guard, reader_token)) = resources.claim_worker() else {
             return Err(io::Error::other(
                 "terminal resource reservation has no reader slot",
@@ -540,6 +620,8 @@ impl PtyTab {
             })
             .map_err(|error| io::Error::other(format!("cannot start terminal reader: {error}")))?;
 
+        let child = child_guard.take();
+        let terminal_recorder = recording_guard.take();
         Ok(Self {
             recording_root: None,
             seen: Default::default(),
@@ -826,6 +908,67 @@ impl Drop for PtyTab {
                 confirmed_status,
                 close_report.unknown_in_flight_origin.is_some(),
             );
+        }
+    }
+}
+
+struct StartupRecordingGuard {
+    recorder: Option<TerminalRecorder>,
+    path: Option<PathBuf>,
+}
+
+impl StartupRecordingGuard {
+    fn new(recorder: TerminalRecorder) -> Self {
+        let path = recorder.path().map(Path::to_path_buf);
+        Self {
+            recorder: Some(recorder),
+            path,
+        }
+    }
+
+    fn handle(&self) -> recording::TerminalRecorderHandle {
+        self.recorder
+            .as_ref()
+            .expect("recording guard owns recorder")
+            .handle()
+    }
+
+    fn take(&mut self) -> TerminalRecorder {
+        self.recorder.take().expect("recording guard owns recorder")
+    }
+}
+
+impl Drop for StartupRecordingGuard {
+    fn drop(&mut self) {
+        if let Some(recorder) = self.recorder.take() {
+            drop(recorder);
+            if let Some(path) = &self.path {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(recording::recording_lock_path(path));
+            }
+        }
+    }
+}
+
+struct StartupChildGuard {
+    child: Option<Box<dyn Child + Send + Sync>>,
+}
+
+impl StartupChildGuard {
+    fn new(child: Box<dyn Child + Send + Sync>) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn take(&mut self) -> Box<dyn Child + Send + Sync> {
+        self.child.take().expect("child guard owns child")
+    }
+}
+
+impl Drop for StartupChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

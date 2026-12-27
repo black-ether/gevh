@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 use super::discovery::{self, DiscoveredInstance};
 use super::identity::QualifiedTerminalId;
 use super::protocol::{
-    self, FrameError, Operation, RemoteTerminalCapture, RemoteTerminalInput, RemoteTerminalList,
-    ResponseOutcome, WireError, WireErrorCode, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES,
-    MAX_RESPONSE_FRAME_BYTES,
+    self, FrameError, Operation, RemoteTerminalCapture, RemoteTerminalCreated, RemoteTerminalInput,
+    RemoteTerminalKilled, RemoteTerminalList, ResponseOutcome, WireError, WireErrorCode,
+    WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
 };
 use super::transport;
-use crate::TerminalInputAction;
+use crate::{TerminalCreateOptions, TerminalInputAction};
 
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -105,6 +105,11 @@ impl WireErrorCode {
             Self::UnavailableTerminal => "unavailable_terminal",
             Self::ExitedTerminal => "exited_terminal",
             Self::InputRejected => "input_rejected",
+            Self::InvalidName => "invalid_name",
+            Self::NameConflict => "name_conflict",
+            Self::InvalidWorkingDirectory => "invalid_working_directory",
+            Self::InvalidGeometry => "invalid_geometry",
+            Self::SpawnFailed => "spawn_failed",
             Self::EmulatorUnavailable => "emulator_unavailable",
             Self::CaptureGeometryLimit => "capture_geometry_limit",
             Self::CaptureWorkLimit => "capture_work_limit",
@@ -182,7 +187,10 @@ pub fn request_list(
     let request = WireRequest::list(instance.instance_id());
     match exchange(instance, request, &operation, timeout)? {
         ResponseOutcome::List(list) => Ok(list),
-        ResponseOutcome::Capture(_) | ResponseOutcome::Input(_) => Err(ClientError::protocol(
+        ResponseOutcome::Capture(_)
+        | ResponseOutcome::Input(_)
+        | ResponseOutcome::New(_)
+        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "list request received a mismatched response",
         )),
@@ -200,9 +208,57 @@ pub fn request_capture(
     let request = WireRequest::capture(terminal);
     match exchange(instance, request, &operation, timeout)? {
         ResponseOutcome::Capture(capture) => Ok(capture),
-        ResponseOutcome::List(_) | ResponseOutcome::Input(_) => Err(ClientError::protocol(
+        ResponseOutcome::List(_)
+        | ResponseOutcome::Input(_)
+        | ResponseOutcome::New(_)
+        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "capture request received a mismatched response",
+        )),
+    }
+}
+
+/// Create a detached terminal in a running instance.
+pub fn request_new_terminal(
+    instance: &DiscoveredInstance,
+    options: &TerminalCreateOptions,
+    timeout: Duration,
+) -> Result<RemoteTerminalCreated, ClientError> {
+    let operation = Operation::New {
+        options: options.clone(),
+    };
+    let request = WireRequest::new_terminal(instance.instance_id(), options)
+        .map_err(ClientError::Protocol)?;
+    match exchange(instance, request, &operation, timeout)? {
+        ResponseOutcome::New(created) => Ok(created),
+        ResponseOutcome::List(_)
+        | ResponseOutcome::Capture(_)
+        | ResponseOutcome::Input(_)
+        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "new request received a mismatched response",
+        )),
+    }
+}
+
+/// Terminate one terminal in a running instance.
+pub fn request_kill(
+    instance: &DiscoveredInstance,
+    terminal: &QualifiedTerminalId,
+    timeout: Duration,
+) -> Result<RemoteTerminalKilled, ClientError> {
+    let operation = Operation::Kill {
+        terminal: terminal.clone(),
+    };
+    let request = WireRequest::kill(terminal);
+    match exchange(instance, request, &operation, timeout)? {
+        ResponseOutcome::Kill(killed) => Ok(killed),
+        ResponseOutcome::List(_)
+        | ResponseOutcome::Capture(_)
+        | ResponseOutcome::Input(_)
+        | ResponseOutcome::New(_) => Err(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "kill request received a mismatched response",
         )),
     }
 }
