@@ -203,7 +203,8 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
         | Operation::Kill { .. }
         | Operation::Stop
         | Operation::Subscribe
-        | Operation::SubscribeFrames { .. } => {
+        | Operation::SubscribeFrames { .. }
+        | Operation::Attach { .. } => {
             unreachable!("non-list/capture operation in fake handler")
         }
     }
@@ -580,7 +581,8 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
             | Operation::Kill { .. }
             | Operation::Stop
             | Operation::Subscribe
-            | Operation::SubscribeFrames { .. } => {
+            | Operation::SubscribeFrames { .. }
+            | Operation::Attach { .. } => {
                 unreachable!("non-list/capture operation in bounds handler")
             }
         },
@@ -1574,7 +1576,8 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
             | Operation::Kill { .. }
             | Operation::Stop
             | Operation::Subscribe
-            | Operation::SubscribeFrames { .. } => {
+            | Operation::SubscribeFrames { .. }
+            | Operation::Attach { .. } => {
                 unreachable!("non-list/capture operation in errors handler")
             }
         },
@@ -1683,7 +1686,8 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
             | Operation::Kill { .. }
             | Operation::Stop
             | Operation::Subscribe
-            | Operation::SubscribeFrames { .. } => {
+            | Operation::SubscribeFrames { .. }
+            | Operation::Attach { .. } => {
                 unreachable!("non-list/capture operation in oversize handler")
             }
         },
@@ -2446,7 +2450,8 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                 | Operation::Kill { .. }
                 | Operation::Stop
                 | Operation::Subscribe
-                | Operation::SubscribeFrames { .. } => {
+                | Operation::SubscribeFrames { .. }
+                | Operation::Attach { .. } => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -2516,7 +2521,8 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                 | Operation::Kill { .. }
                 | Operation::Stop
                 | Operation::Subscribe
-                | Operation::SubscribeFrames { .. } => {
+                | Operation::SubscribeFrames { .. }
+                | Operation::Attach { .. } => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -4016,6 +4022,11 @@ fn screen_frames_old_server_is_structured_unknown_operation() {
     check_old_server_subscription("subscribe_frames");
 }
 
+#[test]
+fn attach_old_server_is_structured_unknown_operation_before_any_resize() {
+    check_old_server_subscription("attach");
+}
+
 fn check_old_server_subscription(operation: &'static str) {
     let (_base, root) = runtime_root("ipc-subscribe-old-server");
     let directory = allocate_instance_directory(&root).unwrap();
@@ -4075,7 +4086,7 @@ fn check_old_server_subscription(operation: &'static str) {
                 assert_eq!(old.op, operation);
                 assert!(old.text.is_none() && old.key.is_none());
                 match operation {
-                    "subscribe_frames" => {
+                    "subscribe_frames" | "attach" => {
                         assert_eq!(old.id, Some(format!("{server_instance}:0")));
                     }
                     _ => assert!(old.id.is_none()),
@@ -4120,7 +4131,15 @@ fn check_old_server_subscription(operation: &'static str) {
     } else {
         &["events"]
     };
-    let (code, out, err) = run_cli(&config, args);
+    let (code, out, err) = if operation == "attach" {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = super::run_attach_cli_with(&[target.into()], &config, &mut out, &mut err);
+        assert_eq!(code, EXIT_REQUEST);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    } else {
+        run_cli(&config, args)
+    };
     assert_ne!(code, EXIT_OK, "old server must fail subscribe: {err}");
     assert!(out.is_empty(), "{out:?}");
     assert!(err.contains("unknown_operation"), "{err}");

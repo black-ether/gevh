@@ -17,17 +17,14 @@ gevh terminal kill <selector> [--json]
 gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
 gevh terminal events [--instance <prefix>]
 gevh terminal frames <selector> [--instance <prefix>]
+gevh attach <selector> [--instance <prefix>]
 gevh terminal server stop [<selector>] [--json]
 ```
 
-These commands are short-lived clients of a running gevh instance and never
-start the TUI. Use `gevh --headless` to start a terminal server without a
-window; a TUI instance is not required. `terminal new` is the one exception
-that can start a server for you: from a cold start it auto-starts a detached
-headless server (see below). Every other terminal command, including `list`,
-`capture`, `run`, `send`, `key`, `kill`, `wait`, `events`, `frames` and
-`server stop`, never spawns a server. `wait`, `events` and `frames` report no running instance with
-exit code 3 and never create a terminal or server.
+Use `gevh --headless` to start a terminal server without a window.
+`terminal new` can also start a detached headless server from a cold start.
+The other commands use an existing instance. `wait`, `events`, `frames`
+and `attach` report no running instance with exit code 3.
 
 ## Headless server
 
@@ -233,8 +230,8 @@ terminal identity even if its name changes meanwhile.
   payload fields must be skippable: consumers should dispatch on `type` and
   ignore types/fields they do not recognize while still advancing on `seq`.
 
-  V1 caps: at most 8 simultaneous subscriptions shared by `events` and
-  `frames`, independent of the 4 request connection slots and 4 transport
+  V1 caps: at most 8 simultaneous subscriptions shared by `events`,
+  `frames` and `attach`, independent of the 4 request connection slots and 4 transport
   workers. Each event subscriber has a bounded queue
   of 64 events or 256 KiB; a subscriber that falls behind is disconnected
   rather than blocking application ticks, input delivery, other subscribers or
@@ -299,6 +296,63 @@ terminal identity even if its name changes meanwhile.
   id and `--json` prints `{"instance_id": "..."}`. With no selector it rejects
   multiple running instances as ambiguous, naming every matching instance.
 
+## Fullscreen attach
+
+`gevh attach <selector> [--instance <prefix>]` opens a terminal fullscreen.
+Press **Ctrl+]** to detach and leave the terminal running. Ctrl+C, Ctrl+Z
+and Ctrl+\ go to the attached terminal. The client prints the terminal name
+and detach chord before switching screens, then restores the host terminal
+when it leaves.
+
+Instance and selector resolution follow `gevh terminal frames`. With no
+instance the command exits 3. With multiple instances it names the matching
+ids and exits 2 unless `--instance` selects one. An unknown terminal exits 6.
+An older server returns `unknown_operation` and attach exits 9 before
+sending any input or resize.
+
+The client's initial size and subsequent resizes set the server PTY and
+emulator size. Both clients keep rendering when two are attached to the same
+terminal. The last resize applied wins, and the size stays in effect after
+detach. During a size transition the client clips or pads the latest frame
+to fit the host. Mouse events use zero-based coordinates in the visible
+grid. Padded cells ignore mouse input, and wheel input goes to the child
+while it has mouse reporting enabled. Input from attach is recorded with
+`origin: "attach"`.
+
+### Attach IPC
+
+The v1 request uses `op: "attach"` and the same qualified terminal `id` as
+`subscribe_frames`. After the server acknowledges with `subscribed`, the
+same connection carries screen frames and lifecycle notices from the server
+and structured input from the client. Both directions prefix UTF-8 JSON
+messages with a four-byte big-endian byte length. Server messages follow the
+`frames` schema and its 8 MiB bound. The client can skip superseded frames.
+
+| Client message | Shape |
+|---|---|
+| Key | `{"type":"key","event":{"code":{"Char":"a"},"modifiers":"","kind":"Press","state":""}}` |
+| Mouse | `{"type":"mouse","event":{"kind":{"Down":"Left"},"column":4,"row":2,"modifiers":""}}` |
+| Paste | `{"type":"paste","text":"line one\nline two"}` |
+| Resize | `{"type":"resize","cols":120,"rows":40}` |
+| Detach | `{"type":"detach"}` |
+
+Key and mouse events use Crossterm 0.29's serde shapes. Named key codes
+include `"Up"` and `"Enter"`. Key modifiers and state use pipe-separated
+flag names such as `"CONTROL | SHIFT"` and `"KEYPAD"`. Key kinds include
+`"Press"` and `"Repeat"`. Mouse kinds include `"Moved"`, `"ScrollUp"`
+and button events such as `{"Up":"Left"}`. The server encodes input in FIFO
+order using the emulator's current modes, including application cursor keys,
+bracketed paste, and mouse reporting. Paste uses the existing 16 MiB
+UTF-8 input limit and control-character validation. The client-to-server
+message bound is 32 MiB plus 128 bytes for JSON escaping and framing fields.
+An invalid or oversized paste reports an error. Resize is limited to
+geometry that fits the frame cell bound, with a two-column emulator minimum.
+
+On terminal exit the client renders the final frame, restores the host,
+prints the effective exit code and any signal, and exits 0. A graceful stop
+prints a server stopping message and exits 0. An unexpected disconnect
+prints an error and exits 5.
+
 ## Trust boundary
 
 Terminal access is a **same-user** local channel. Each running instance
@@ -324,7 +378,7 @@ same-user processes.
 | 2 | Invalid command line or malformed terminal identifier |
 | 3 | No running gevh instance |
 | 4 | A live instance reported an empty terminal inventory |
-| 5 | Terminal unavailable, or an established `events` or `frames` stream closed unexpectedly |
+| 5 | Terminal unavailable, or an established `events`, `frames` or `attach` stream closed unexpectedly |
 | 6 | Qualified terminal or instance identity is stale/unknown |
 | 7 | Discovery could not run (I/O or runtime-root failure) |
 | 8 | Discovery or request deadline exceeded, or `wait` timeout (no stdout receipt) |

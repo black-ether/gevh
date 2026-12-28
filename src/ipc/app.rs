@@ -7,8 +7,10 @@
 
 #[cfg(test)]
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use super::attach::{self, AttachMessage};
 use super::discovery::DiscoveredInstance;
 use super::frames::FrameSubscriptions;
 use super::identity::InstanceId;
@@ -28,9 +30,8 @@ use crate::{
 /// wake primitive.
 pub const APP_IPC_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
-/// Maximum requests handled in one event-loop iteration so a burst cannot
-/// starve input or rendering. Remaining work runs on the next iteration with
-/// a zero poll timeout.
+/// Per-iteration limit for ordinary requests and, independently, attach
+/// events. Remaining work runs on the next iteration with a zero poll timeout.
 pub const MAX_DISPATCH_PER_ITERATION: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -209,7 +210,14 @@ impl AppIpc {
                         }
                     }
                 }
-                if let Some(sink) = server.register_frame_subscription(pending) {
+                let sizing = pending.is_attach().then(|| {
+                    app.ws
+                        .shells
+                        .get_mut(&id)
+                        .expect("frame source exists")
+                        .attach_sizing()
+                });
+                if let Some(sink) = server.register_frame_subscription(pending, sizing) {
                     self.frames
                         .as_mut()
                         .unwrap()
@@ -330,6 +338,22 @@ impl AppIpc {
     pub fn dispatch_pending(&mut self, app: &mut App) -> DispatchReport {
         self.drain_subscriptions(app);
         let mut handled = self.poll_pending_inputs();
+        let mut attach_events = 0;
+        while attach_events < MAX_DISPATCH_PER_ITERATION {
+            let Some(request) = self.dispatcher.try_recv_attach() else {
+                break;
+            };
+            attach_events += 1;
+            if request.active.load(Ordering::Acquire) {
+                let result = match app.ws.shells.get_mut(&request.id) {
+                    Some(tab) if tab.exit.is_none() => apply_attach_message(tab, request.message),
+                    // A concurrent exit/removal is reported by the frame stream.
+                    _ => Ok(()),
+                };
+                let _ = request.reply.try_send(result);
+            }
+        }
+        handled += attach_events;
         let mut attempted = 0usize;
         while attempted < MAX_DISPATCH_PER_ITERATION {
             let Some(pending) = self.dispatcher.try_recv() else {
@@ -390,7 +414,8 @@ impl AppIpc {
         handled += self.poll_pending_inputs();
         DispatchReport {
             handled,
-            saturated: attempted == MAX_DISPATCH_PER_ITERATION,
+            saturated: attempted == MAX_DISPATCH_PER_ITERATION
+                || attach_events == MAX_DISPATCH_PER_ITERATION,
         }
     }
 
@@ -405,6 +430,28 @@ impl AppIpc {
         }
         self.frames = None;
     }
+}
+
+fn apply_attach_message(
+    tab: &mut crate::pty::PtyTab,
+    message: AttachMessage,
+) -> Result<(), WireError> {
+    let result = match message {
+        AttachMessage::Key { event } => tab.attach_key(event),
+        AttachMessage::Mouse { event } => tab.attach_mouse(event),
+        AttachMessage::Paste { text } => tab.attach_paste(&text),
+        AttachMessage::Resize { cols, rows } => {
+            attach::validate_geometry(cols, rows)?;
+            return tab.resize_for_attach(cols, rows).map_err(|error| {
+                WireError::new(
+                    WireErrorCode::Internal,
+                    format!("cannot resize terminal: {error}"),
+                )
+            });
+        }
+        AttachMessage::Detach => return Ok(()),
+    };
+    result.map_err(|error| WireError::new(WireErrorCode::InputRejected, error.reason()))
 }
 
 impl Drop for AppIpc {
@@ -446,7 +493,7 @@ fn execute(
                 .map(OperationResult::Kill)
         }
         Operation::Stop => Ok(OperationResult::Stop),
-        Operation::Subscribe | Operation::SubscribeFrames { .. } => {
+        Operation::Subscribe | Operation::SubscribeFrames { .. } | Operation::Attach { .. } => {
             Err(TerminalAccessError::InputRejected {
                 id: ShellId::parse_decimal("0").expect("valid shell id"),
                 reason: "subscribe operation requires a subscription stream".into(),

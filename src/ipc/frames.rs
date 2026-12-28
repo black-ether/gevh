@@ -21,6 +21,7 @@ use crate::{App, ShellId, TerminalEventKind, TerminalExit, TerminalSignal, Termi
 // Every serialized cell takes at least 56 bytes, without commas. Also cap
 // UTF-8 cell text during the clone, before the bounded JSON writer sees it.
 const MIN_CELL_BYTES: usize = 56;
+pub(super) const MAX_FRAME_CELLS: usize = MAX_RESPONSE_FRAME_BYTES / MIN_CELL_BYTES;
 const EXIT_DRAIN_LIMIT: Duration = Duration::from_millis(500);
 
 #[derive(Serialize)]
@@ -260,7 +261,7 @@ impl FrameProducer {
         } else {
             job.source.snapshot(
                 cached.filter(|_| !exiting).map(|frame| frame.revision),
-                MAX_RESPONSE_FRAME_BYTES / MIN_CELL_BYTES,
+                MAX_FRAME_CELLS,
                 MAX_RESPONSE_FRAME_BYTES,
             )
         };

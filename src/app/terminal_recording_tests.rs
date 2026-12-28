@@ -86,7 +86,7 @@ fn paste_and_wait(app: &mut App, shell: ShellId, marker: &str) {
     );
 }
 
-fn read_records(path: &std::path::Path) -> Vec<serde_json::Value> {
+pub(super) fn read_records(path: &std::path::Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -157,7 +157,7 @@ fn output_text(records: &[serde_json::Value]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn input_bytes(records: &[serde_json::Value], origin: &str) -> Vec<u8> {
+pub(super) fn input_bytes(records: &[serde_json::Value], origin: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
     for record in records {
         if record["kind"] == "input" && record["origin"] == origin {

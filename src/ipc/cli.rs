@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use super::attach::{self, AttachConnection, AttachEnd};
 use super::client::{
     read_event_stream, read_frame_stream, request_capture, request_capture_status, request_input,
     request_kill, request_list, request_list_status, request_new_terminal, request_stop,
@@ -97,6 +98,7 @@ USAGE:
   gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
   gevh terminal events [--instance <prefix>]
   gevh terminal frames <selector> [--instance <prefix>]
+  gevh attach <selector> [--instance <prefix>]
   gevh terminal server stop [<selector>] [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
@@ -169,6 +171,8 @@ like `events` and a terminal like `capture`. The stream begins with
 `subscribed` and the current `frame`, then emits frames on changes. Sequence
 gaps indicate skipped frames. A final frame and `terminal_exited`, a
 `server_stopping` notice, or Ctrl+C ends the command with exit 0.
+`gevh attach` opens a fullscreen terminal. Press Ctrl+] to detach and leave
+the terminal running.
 `server stop` stops one running gevh instance after terminating all terminals it
 owns and removing its IPC descriptor. With no selector it requires exactly one
 running instance and rejects multiple instances as ambiguous, naming them; a
@@ -816,10 +820,20 @@ fn parse_server_stop_command(rest: &[OsString]) -> Result<TerminalCommand, CliPa
     Ok(TerminalCommand::ServerStop { selector, json })
 }
 
-fn parse_subscription_command(
+struct SubscriptionArgs {
+    terminal: Option<TerminalSelector>,
+    instance: Option<String>,
+}
+
+fn parse_subscription_args(
     rest: &[OsString],
     command: &str,
-) -> Result<TerminalCommand, CliParseError> {
+) -> Result<Option<SubscriptionArgs>, CliParseError> {
+    let label = if command == "attach" {
+        command.to_owned()
+    } else {
+        format!("terminal {command}")
+    };
     let mut instance: Option<String> = None;
     let mut terminal = None;
     let mut index = 0usize;
@@ -827,7 +841,7 @@ fn parse_subscription_command(
         let value = arg_text(&rest[index])?;
         index += 1;
         if matches!(value, "--help" | "-h") {
-            return Ok(TerminalCommand::Help);
+            return Ok(None);
         }
         if value == "--instance" || value.starts_with("--instance=") {
             if instance.is_some() {
@@ -852,24 +866,38 @@ fn parse_subscription_command(
         }
         if value.starts_with('-') && value != "-" {
             return Err(CliParseError::new(format!(
-                "unexpected option `{value}` for `terminal {command}`"
+                "unexpected option `{value}` for `{label}`"
             )));
         }
-        if command == "frames" && terminal.is_none() {
+        if command != "events" && terminal.is_none() {
             terminal = Some(parse_terminal_selector(value, command)?);
             continue;
         }
         return Err(CliParseError::new(format!(
-            "unexpected argument `{value}` for `terminal {command}`"
+            "unexpected argument `{value}` for `{label}`"
         )));
     }
-    if command == "frames" {
-        let terminal =
-            terminal.ok_or_else(|| CliParseError::new("`terminal frames` requires a selector"))?;
-        Ok(TerminalCommand::Frames { terminal, instance })
-    } else {
-        Ok(TerminalCommand::Events { instance })
+    if command != "events" && terminal.is_none() {
+        return Err(CliParseError::new(format!("`{label}` requires a selector")));
     }
+    Ok(Some(SubscriptionArgs { terminal, instance }))
+}
+
+fn parse_subscription_command(
+    rest: &[OsString],
+    command: &str,
+) -> Result<TerminalCommand, CliParseError> {
+    Ok(match parse_subscription_args(rest, command)? {
+        None => TerminalCommand::Help,
+        Some(SubscriptionArgs {
+            terminal: Some(terminal),
+            instance,
+        }) => TerminalCommand::Frames { terminal, instance },
+        Some(SubscriptionArgs {
+            terminal: None,
+            instance,
+        }) => TerminalCommand::Events { instance },
+    })
 }
 
 fn parse_server_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
@@ -2281,17 +2309,17 @@ fn run_server_stop<W: Write, E: Write>(
     }
 }
 
-mod events_interrupt {
+pub(super) mod events_interrupt {
     use super::{AtomicBool, Once, Ordering};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
     static INSTALLED: Once = Once::new();
 
-    pub(super) fn install() {
+    pub(in crate::ipc) fn install() {
         INSTALLED.call_once(platform::install);
     }
 
-    pub(super) fn requested() -> bool {
+    pub(in crate::ipc) fn requested() -> bool {
         REQUESTED.load(Ordering::SeqCst)
     }
 
@@ -2359,7 +2387,7 @@ fn resolve_subscription_instance<E: Write>(
     if let Some(incomplete) = discovery_incomplete {
         write_incomplete_line(err, incomplete);
     }
-    if command == "frames" && discovery.live.is_empty() && discovery_incomplete.is_none() {
+    if command != "events" && discovery.live.is_empty() && discovery_incomplete.is_none() {
         let _ = writeln!(err, "gevh: no running gevh instances");
         return Err(EXIT_NO_INSTANCES);
     }
@@ -2370,6 +2398,11 @@ fn resolve_subscription_instance<E: Write>(
             other => Err(write_instance_resolution_error(err, command, prefix, other)),
         }
     } else {
+        let label = if command == "attach" {
+            command.to_owned()
+        } else {
+            format!("terminal {command}")
+        };
         if discovery.live.is_empty() {
             if let Some(incomplete) = discovery_incomplete {
                 let _ = writeln!(
@@ -2390,7 +2423,7 @@ fn resolve_subscription_instance<E: Write>(
                 .join(", ");
             let _ = writeln!(
                 err,
-                "gevh: terminal {command} is ambiguous; matches {} running instances ({ids}); use --instance <prefix>",
+                "gevh: {label} is ambiguous; matches {} running instances ({ids}); use --instance <prefix>",
                 discovery.live.len()
             );
             return Err(EXIT_USAGE);
@@ -2398,7 +2431,7 @@ fn resolve_subscription_instance<E: Write>(
         if let Some(incomplete) = discovery_incomplete {
             let _ = writeln!(
                 err,
-                "gevh: terminal {command} cannot target an instance safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
+                "gevh: {label} cannot target an instance safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
             );
             return Err(incomplete_exit(incomplete));
         }
@@ -2426,22 +2459,124 @@ fn run_frames<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> i32 {
-    let instance = match resolve_subscription_instance(config, instance_prefix, "frames", err) {
-        Ok(instance) => instance,
-        Err(code) => return code,
-    };
-    let resolved =
-        match resolve_terminal_in(config, terminal, std::slice::from_ref(&instance), None, err) {
-            Ok(resolved) => resolved,
+    let (instance, target) =
+        match resolve_screen_target(config, terminal, instance_prefix, "frames", err) {
+            Ok(target) => target,
             Err(code) => return code,
         };
-    run_subscription(
-        &instance,
-        Some(&resolved.target),
-        config.capture_timeout,
-        out,
+    run_subscription(&instance, Some(&target), config.capture_timeout, out, err)
+}
+
+fn resolve_screen_target(
+    config: &CliConfig,
+    terminal: &TerminalSelector,
+    instance_prefix: Option<&str>,
+    command: &str,
+    err: &mut impl Write,
+) -> Result<(DiscoveredInstance, QualifiedTerminalId), i32> {
+    let instance = resolve_subscription_instance(config, instance_prefix, command, err)?;
+    let resolved =
+        resolve_terminal_in(config, terminal, std::slice::from_ref(&instance), None, err)?;
+    Ok((instance, resolved.target))
+}
+
+const ATTACH_HELP: &str = "\
+Usage: gevh attach <selector> [--instance <prefix>]
+
+Open a fullscreen view of a running terminal and send it keyboard, mouse and
+paste input. The terminal follows the client size. Press Ctrl+] to detach and
+leave the terminal running.
+";
+
+pub fn run_attach_cli(args: &[OsString]) -> i32 {
+    run_attach_cli_with(
+        args,
+        &CliConfig::default(),
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )
+}
+
+pub(crate) fn run_attach_cli_with(
+    args: &[OsString],
+    config: &CliConfig,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
+    let (terminal, prefix) = match parse_subscription_args(args, "attach") {
+        Ok(Some(args)) => (
+            args.terminal.expect("attach requires a selector"),
+            args.instance,
+        ),
+        Ok(None) => {
+            return if out.write_all(ATTACH_HELP.as_bytes()).is_ok() {
+                EXIT_OK
+            } else {
+                EXIT_REQUEST
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(err, "gevh: {error}");
+            return EXIT_USAGE;
+        }
+    };
+    let (instance, target) =
+        match resolve_screen_target(config, &terminal, prefix.as_deref(), "attach", err) {
+            Ok(target) => target,
+            Err(code) => return code,
+        };
+    let mut connection = match AttachConnection::connect(&instance, &target, config.capture_timeout)
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            let _ = writeln!(err, "gevh: cannot attach to {target}: {error}");
+            return if let Some(wire) = error.wire_error() {
+                wire_failure_exit(wire)
+            } else if classify_client_error(&error) == FailureKind::Timeout {
+                EXIT_TIMEOUT
+            } else {
+                EXIT_REQUEST
+            };
+        }
+    };
+    report_attach_outcome(
+        attach::view::run(&mut connection, err),
+        instance.instance_id(),
         err,
     )
+}
+
+pub(crate) fn report_attach_outcome(
+    outcome: Result<Option<AttachEnd>, ClientError>,
+    instance: &InstanceId,
+    err: &mut impl Write,
+) -> i32 {
+    match outcome {
+        Ok(None) => EXIT_OK,
+        Ok(Some(AttachEnd::Exited { code, signal })) => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal exited with code {code}{}",
+                signal.map_or_else(String::new, |signal| format!(" (signal {signal})"))
+            );
+            EXIT_OK
+        }
+        Ok(Some(AttachEnd::Stopping)) => {
+            let _ = writeln!(err, "gevh: server stopping");
+            EXIT_OK
+        }
+        Ok(Some(AttachEnd::Error(error))) | Err(error) => {
+            if matches!(&error, ClientError::Io(error) if io_is_reset(error)) {
+                let _ = writeln!(
+                    err,
+                    "gevh: attach connection to instance {instance} closed unexpectedly"
+                );
+                return EXIT_UNAVAILABLE;
+            }
+            let _ = writeln!(err, "gevh: attach: {error}");
+            error.wire_error().map_or(EXIT_REQUEST, wire_failure_exit)
+        }
+    }
 }
 
 fn write_ndjson(out: &mut impl Write, body: &[u8]) -> io::Result<()> {

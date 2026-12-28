@@ -124,7 +124,7 @@ impl WireErrorCode {
     }
 }
 
-fn map_frame_error(error: FrameError) -> ClientError {
+pub(super) fn map_frame_error(error: FrameError) -> ClientError {
     match error {
         FrameError::Deadline => ClientError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -392,7 +392,7 @@ pub(crate) fn subscribe_frames(
     )
 }
 
-fn subscribe(
+pub(super) fn subscribe(
     instance: &DiscoveredInstance,
     request: WireRequest,
     timeout: Duration,

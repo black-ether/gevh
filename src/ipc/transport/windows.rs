@@ -527,23 +527,18 @@ fn verify_local_client(handle: &OwnedHandle) -> io::Result<()> {
 
 struct WindowsLocalStream {
     handle: OwnedHandle,
-    event: OwnedHandle,
+    read_event: OwnedHandle,
+    write_event: OwnedHandle,
     cancelled: AtomicBool,
 }
-
-// The stream owns its kernel handles; the single connection worker performs
-// I/O sequentially while shutdown may issue CancelIoEx from another thread.
-unsafe impl Send for WindowsLocalStream {}
-unsafe impl Sync for WindowsLocalStream {}
 
 impl WindowsLocalStream {
     fn new(handle: OwnedHandle) -> io::Result<Self> {
         // SAFETY: unnamed manual-reset event with no security attributes.
-        let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
-        let event = OwnedHandle::new(event)?;
         Ok(Self {
             handle,
-            event,
+            read_event: OwnedHandle::new(unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) })?,
+            write_event: OwnedHandle::new(unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) })?,
             cancelled: AtomicBool::new(false),
         })
     }
@@ -554,13 +549,13 @@ impl WindowsLocalStream {
         Ok(millis.max(1) as u32)
     }
 
-    fn begin_overlapped(&self) -> io::Result<OVERLAPPED> {
+    fn begin_overlapped(event: &OwnedHandle) -> io::Result<OVERLAPPED> {
         // SAFETY: event handle is valid.
-        if unsafe { ResetEvent(self.event.raw()) } == 0 {
+        if unsafe { ResetEvent(event.raw()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(OVERLAPPED {
-            hEvent: self.event.raw(),
+            hEvent: event.raw(),
             ..OVERLAPPED::default()
         })
     }
@@ -570,8 +565,13 @@ impl WindowsLocalStream {
         overlapped: &mut OVERLAPPED,
         wait_millis: u32,
     ) -> io::Result<u32> {
+        if self.cancelled.load(Ordering::Acquire) {
+            // Cover cancellation between the caller's initial check and
+            // submission of this overlapped operation. Still reap completion.
+            unsafe { CancelIoEx(self.handle.raw(), overlapped) };
+        }
         // SAFETY: overlapped was passed to an overlapped operation on this handle.
-        let wait = unsafe { WaitForSingleObject(self.event.raw(), wait_millis) };
+        let wait = unsafe { WaitForSingleObject(overlapped.hEvent, wait_millis) };
         if wait == WAIT_OBJECT_0 {
             let mut transferred = 0u32;
             // SAFETY: overlapped belongs to this handle and completion is signaled.
@@ -660,7 +660,7 @@ impl LocalStream for WindowsLocalStream {
             return Ok(0);
         }
         let wait_millis = Self::wait_milliseconds(deadline)?;
-        let mut overlapped = self.begin_overlapped()?;
+        let mut overlapped = Self::begin_overlapped(&self.read_event)?;
         let mut transferred = 0u32;
         // SAFETY: buffer and overlapped are valid for the call.
         let result = unsafe {
@@ -695,7 +695,7 @@ impl LocalStream for WindowsLocalStream {
             return Ok(0);
         }
         let wait_millis = Self::wait_milliseconds(deadline)?;
-        let mut overlapped = self.begin_overlapped()?;
+        let mut overlapped = Self::begin_overlapped(&self.write_event)?;
         let mut transferred = 0u32;
         // SAFETY: buffer and overlapped are valid for the call.
         let result = unsafe {

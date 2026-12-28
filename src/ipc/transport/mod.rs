@@ -37,6 +37,8 @@ pub(crate) enum PeerStatus {
     ExtraData,
 }
 
+/// Supports one reader and one writer at the same time, plus cancellation
+/// from either side. A direction has a single owner during a transfer.
 pub(crate) trait LocalStream: Send + Sync {
     fn read(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize>;
     fn write(&self, buffer: &[u8], deadline: Instant) -> io::Result<usize>;

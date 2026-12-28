@@ -191,15 +191,24 @@ fn session_arguments_and_sources() {
     }
 }
 
+fn terminal_cli_exit(args: &[std::ffi::OsString]) -> Option<i32> {
+    match args.first().and_then(|arg| arg.to_str()) {
+        Some("terminal") => Some(gevh::ipc::run_terminal_cli(&args[1..])),
+        Some("attach") => Some(gevh::ipc::run_attach_cli(&args[1..])),
+        _ => None,
+    }
+}
+
+#[test]
+fn attach_help_dispatches_before_tui_setup() {
+    let args = ["attach".into(), "--help".into()];
+    assert_eq!(terminal_cli_exit(&args), Some(0));
+    assert_eq!(terminal_cli_exit(&[]), None);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw = std::env::args_os();
-    let _program = raw.next();
-    let args: Vec<std::ffi::OsString> = raw.collect();
-    if args
-        .first()
-        .is_some_and(|arg| arg == std::ffi::OsStr::new("terminal"))
-    {
-        let code = gevh::ipc::run_terminal_cli(&args[1..]);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = terminal_cli_exit(&args) {
         if code != 0 {
             std::process::exit(code);
         }
@@ -213,6 +222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
              cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh --headless                 run a terminal server without a TUI\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <selector> [--wait <seconds>] [--json]\n                                  capture a live terminal screen as plain text\n  gevh terminal run <selector> <text> [--wait <seconds>]\n                                  submit text followed by Enter\n  gevh terminal send <selector> <text>\n                                  submit text without an extra Enter\n  gevh terminal key <selector> <key>\n                                  send a keyboard action\n  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]\n                                  create a detached terminal (auto-starts a headless server if none runs)\n  gevh terminal kill <selector> [--json]\n                                  terminate a terminal\n  gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]\n                                  wait for terminal exit or visible-screen pattern\n  gevh terminal events [--instance <prefix>]\n                                  stream terminal lifecycle events as NDJSON\n  gevh terminal frames <selector> [--instance <prefix>]\n                                  stream live terminal screen snapshots as NDJSON\n  gevh terminal server stop [<selector>] [--json]\n                                  stop a running gevh instance and its terminals\n\n\
+             gevh attach <selector> [--instance <prefix>]\n  \
+                                  attach fullscreen (Ctrl+] to detach)\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\

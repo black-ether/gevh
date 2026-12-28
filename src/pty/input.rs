@@ -4,7 +4,8 @@ use super::emulator::{InputModes, MouseEncoding as Encoding, MouseTracking as Tr
 use super::recording::InputOrigin;
 use super::PtyTab;
 use crossterm::event::{
-    KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseButton, MouseEventKind as Mouse,
+    KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind as Mouse,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +220,30 @@ impl PtyTab {
     pub(crate) fn paste(&mut self, text: &str) -> Result<(), InputRejection> {
         let payload = self.modes().paste(text, false)?;
         self.write(InputOrigin::Paste, payload)
+    }
+
+    pub(crate) fn attach_key(&mut self, key: KeyEvent) -> Result<(), InputRejection> {
+        if key.kind == KeyEventKind::Release {
+            return Ok(());
+        }
+        let bytes = encode_key(key, self.modes());
+        self.write_bytes(InputOrigin::Attach, bytes)
+    }
+
+    pub(crate) fn attach_paste(&mut self, text: &str) -> Result<(), InputRejection> {
+        let bytes = self.modes().paste(text, false)?;
+        self.write_bytes(InputOrigin::Attach, bytes)
+    }
+
+    pub(crate) fn attach_mouse(&mut self, mouse: MouseEvent) -> Result<(), InputRejection> {
+        let modes = self.modes();
+        if modes.tracking != Tracking::None && mouse.column < self.size.0 && mouse.row < self.size.1
+        {
+            if let Some(bytes) = modes.mouse(mouse.kind, mouse.modifiers, mouse.column, mouse.row) {
+                return self.write_bytes(InputOrigin::Attach, bytes);
+            }
+        }
+        Ok(())
     }
     /// Enqueue one external terminal-control operation using the same mode
     /// snapshot, keyboard encoding, paste validation/framing and FIFO queue as

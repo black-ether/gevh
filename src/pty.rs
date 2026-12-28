@@ -38,7 +38,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TrySendError};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -691,6 +691,8 @@ pub struct PtyTab {
     recording_feedback_reported: bool,
     /// Last size we resized the pty to, so we only call `resize` when it actually changed.
     size: (u16, u16),
+    local_view_size: Option<(u16, u16)>,
+    attach_sizing: Weak<()>,
     /// The executable this tab was started with, so a saved tab can be reopened with the same
     /// shell rather than whatever happens to be the default next launch.
     shell: PathBuf,
@@ -717,6 +719,12 @@ impl PtyTab {
     /// The size this tab's pty currently believes it has, in `(cols, rows)`.
     pub fn dimensions(&self) -> (u16, u16) {
         self.size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn master_dimensions(&self) -> (u16, u16) {
+        let size = self.master.as_ref().unwrap().get_size().unwrap();
+        (size.cols, size.rows)
     }
 
     #[cfg(test)]
@@ -1099,6 +1107,8 @@ impl PtyTab {
             terminal_recorder: Some(terminal_recorder),
             recording_feedback_reported: false,
             size: (size.cols, size.rows),
+            local_view_size: None,
+            attach_sizing: Weak::new(),
             shell: shell_path,
             options: persisted_options,
             exit: None,
@@ -1199,21 +1209,62 @@ impl PtyTab {
         if let Ok(mut emulator) = self.emulator.lock() {
             emulator.resize(cols, rows);
         }
-        let resized = self.master.as_ref().is_some_and(|master| {
-            master
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .is_ok()
-        });
+        let resized = self.resize_master(cols, rows).is_ok();
         self.size = (cols, rows);
         if resized {
-            if let Some(recorder) = self.terminal_recorder.as_ref() {
-                recorder.handle_ref().record_resize(cols, rows);
-            }
+            self.record_resize(cols, rows);
+        }
+    }
+
+    pub(crate) fn resize_for_view(&mut self, cols: u16, rows: u16) {
+        let previous = self.local_view_size.replace((cols, rows));
+        // Remember the local viewport even while clients own the PTY size.
+        // After detach, only an actual local viewport change resizes it again.
+        if self.attach_sizing.strong_count() == 0 && previous != Some((cols, rows)) {
+            self.resize(cols, rows);
+        }
+    }
+
+    pub(crate) fn attach_sizing(&mut self) -> Arc<()> {
+        self.attach_sizing.upgrade().unwrap_or_else(|| {
+            let lease = Arc::new(());
+            self.attach_sizing = Arc::downgrade(&lease);
+            lease
+        })
+    }
+
+    pub(crate) fn resize_for_attach(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        let cols = cols.max(2);
+        if self.size != (cols, rows) {
+            self.resize_master(cols, rows)?;
+            self.emulator
+                .lock()
+                .map_err(|_| io::Error::other("terminal emulator is unavailable"))?
+                .resize(cols, rows);
+            self.size = (cols, rows);
+            self.record_resize(cols, rows);
+        }
+        Ok(())
+    }
+
+    fn resize_master(&self, cols: u16, rows: u16) -> io::Result<()> {
+        let master = self
+            .master
+            .as_ref()
+            .ok_or_else(|| io::Error::other("terminal PTY is unavailable"))?;
+        master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io::Error::other)
+    }
+
+    fn record_resize(&self, cols: u16, rows: u16) {
+        if let Some(recorder) = self.terminal_recorder.as_ref() {
+            recorder.handle_ref().record_resize(cols, rows);
         }
     }
 

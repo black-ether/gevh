@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::attach::{self, AttachMessage, AttachRequest};
 use super::discovery::{
     allocate_instance_directory, build_descriptor, build_descriptor_with_headless,
     write_instance_descriptor, DiscoveredInstance, InstanceDescriptor,
@@ -220,6 +221,7 @@ struct ServerInner {
 pub struct ServerDispatcher {
     receiver: Receiver<QueuedOperation>,
     subscription_receiver: Receiver<QueuedSubscription>,
+    attach_receiver: Receiver<AttachRequest>,
 }
 
 pub struct PendingOperation {
@@ -243,6 +245,10 @@ impl PendingSubscription {
 
     pub(super) fn terminal(&self) -> Option<&QualifiedTerminalId> {
         self.target.as_ref()?.terminal.as_ref()
+    }
+
+    pub(super) fn is_attach(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| target.attach)
     }
 }
 
@@ -373,6 +379,7 @@ struct RegisteredSubscriber {
 struct SubscriptionTarget {
     id: u64,
     terminal: Option<QualifiedTerminalId>,
+    attach: bool,
     stream: Arc<dyn LocalStream>,
     queue: Arc<SubscriberQueue>,
     _permit: SubscriberPermit,
@@ -489,6 +496,7 @@ struct ServerContext {
     stop: Arc<AtomicBool>,
     request_tx: SyncSender<QueuedOperation>,
     subscribe_tx: SyncSender<QueuedSubscription>,
+    attach_tx: SyncSender<AttachRequest>,
     reject_tx: SyncSender<Arc<dyn LocalStream>>,
     response_slots: Arc<ResponseSlots>,
     queue: Mutex<ConnectionQueue>,
@@ -828,6 +836,7 @@ impl TerminalServer {
 
         let (request_tx, request_rx) = mpsc::sync_channel(limits.max_pending_requests);
         let (subscribe_tx, subscription_rx) = mpsc::sync_channel(MAX_SUBSCRIBERS);
+        let (attach_tx, attach_rx) = mpsc::sync_channel(MAX_SUBSCRIBERS);
         let (reject_tx, reject_rx) = mpsc::sync_channel(MAX_EXCESS_CONNECTION_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let response_slots = Arc::new(ResponseSlots::new(limits.max_pending_responses));
@@ -838,6 +847,7 @@ impl TerminalServer {
             stop: Arc::clone(&stop),
             request_tx,
             subscribe_tx,
+            attach_tx,
             reject_tx,
             response_slots,
             queue: Mutex::new(ConnectionQueue {
@@ -942,6 +952,7 @@ impl TerminalServer {
             ServerDispatcher {
                 receiver: request_rx,
                 subscription_receiver: subscription_rx,
+                attach_receiver: attach_rx,
             },
         ))
     }
@@ -1069,22 +1080,23 @@ impl TerminalServer {
             state.bytes = body.len();
             state.frames.push_back(Arc::new(body));
         }
-        Self::start_subscriber(context, target);
+        Self::start_subscriber(context, target, None);
     }
 
     pub(super) fn register_frame_subscription(
         &self,
         mut pending: PendingSubscription,
+        sizing: Option<Arc<()>>,
     ) -> Option<FrameSink> {
         let target = pending.take()?;
         let context = &self.inner.as_ref()?.context;
         let sink = FrameSink(Arc::downgrade(&target.queue));
-        Self::start_subscriber(context, target);
+        Self::start_subscriber(context, target, sizing);
         Some(sink)
     }
 
     pub(super) fn reject_subscription(&self, pending: PendingSubscription, error: WireError) {
-        let Some(sink) = self.register_frame_subscription(pending) else {
+        let Some(sink) = self.register_frame_subscription(pending, None) else {
             return;
         };
         let body = protocol::serialize_response(
@@ -1095,7 +1107,11 @@ impl TerminalServer {
         sink.publish(None, None, Some(Arc::new(body)));
     }
 
-    fn start_subscriber(context: &Arc<ServerContext>, target: SubscriptionTarget) {
+    fn start_subscriber(
+        context: &Arc<ServerContext>,
+        target: SubscriptionTarget,
+        sizing: Option<Arc<()>>,
+    ) {
         let target_id = target.id;
         context
             .subscribers
@@ -1110,7 +1126,7 @@ impl TerminalServer {
         let writer_context = Arc::clone(context);
         match thread::Builder::new()
             .name("gevh-ipc-subscriber".into())
-            .spawn(move || subscriber_writer_loop(writer_context, target))
+            .spawn(move || subscriber_writer_loop(writer_context, target, sizing))
         {
             Ok(handle) => context
                 .subscriber_threads
@@ -1254,16 +1270,43 @@ fn worker_loop(context: Arc<ServerContext>) {
     }
 }
 
-fn subscriber_writer_loop(context: Arc<ServerContext>, target: SubscriptionTarget) {
+fn subscriber_writer_loop(
+    context: Arc<ServerContext>,
+    target: SubscriptionTarget,
+    sizing: Option<Arc<()>>,
+) {
     let _thread_guard = ServerThreadGuard::start(context.thread_tracker.clone());
     let SubscriptionTarget {
         id,
+        terminal,
         stream,
         queue,
         _permit,
         _registration,
         ..
     } = target;
+    let needs_reader = sizing.is_some();
+    let reading = Arc::new(AtomicBool::new(true));
+    let reader = sizing.and_then(|sizing| {
+        let terminal = terminal.expect("attach reader has a terminal target");
+        let context = Arc::clone(&context);
+        let stream = Arc::clone(&stream);
+        let queue = Arc::clone(&queue);
+        let reading = Arc::clone(&reading);
+        thread::Builder::new()
+            .name("gevh-ipc-attach-input".into())
+            .spawn(move || {
+                attach_reader(&context, stream.as_ref(), &queue, terminal, reading, sizing)
+            })
+            .ok()
+    });
+    if needs_reader && reader.is_none() {
+        subscription_error(
+            &context,
+            &queue,
+            WireError::new(WireErrorCode::Internal, "cannot start attach input reader"),
+        );
+    }
     loop {
         let frame = {
             let mut state = queue
@@ -1286,7 +1329,7 @@ fn subscriber_writer_loop(context: Arc<ServerContext>, target: SubscriptionTarge
                 None
             } else {
                 drop(state);
-                if !matches!(stream.peer_status(), PeerStatus::Open) {
+                if reader.is_none() && !matches!(stream.peer_status(), PeerStatus::Open) {
                     break;
                 }
                 continue;
@@ -1302,11 +1345,82 @@ fn subscriber_writer_loop(context: Arc<ServerContext>, target: SubscriptionTarge
             break;
         }
     }
-    context.remove_subscriber(id);
+    reading.store(false, Ordering::Release);
     stream.cancel();
+    if let Some(reader) = reader {
+        let _ = reader.join();
+    }
+    context.remove_subscriber(id);
     drop(queue);
     drop(_permit);
     drop(_registration);
+}
+
+fn subscription_error(context: &ServerContext, queue: &Arc<SubscriberQueue>, error: WireError) {
+    let response = WireResponse::error(&context.instance_id, error);
+    let body = protocol::serialize_response(&response, MAX_RESPONSE_FRAME_BYTES)
+        .expect("bounded attach error");
+    FrameSink(Arc::downgrade(queue)).publish(None, None, Some(Arc::new(body)));
+}
+
+fn attach_reader(
+    context: &ServerContext,
+    stream: &dyn LocalStream,
+    queue: &Arc<SubscriberQueue>,
+    terminal: QualifiedTerminalId,
+    reading: Arc<AtomicBool>,
+    _sizing: Arc<()>,
+) {
+    while reading.load(Ordering::Acquire) {
+        let message = match attach::read_message(stream) {
+            Ok(message) => message,
+            Err(attach::ReadInputError::Gone) => break,
+            Err(attach::ReadInputError::Protocol(error)) => {
+                subscription_error(context, queue, error);
+                return;
+            }
+        };
+        if matches!(message, AttachMessage::Detach) {
+            break;
+        }
+        // Each reader owns at most one pending event. Wait for the app to
+        // admit it before reading the next, independently of the frame writer.
+        let (reply, result) = mpsc::sync_channel(1);
+        let request = AttachRequest {
+            id: terminal.shell_id(),
+            message,
+            active: Arc::clone(&reading),
+            reply,
+        };
+        if context.attach_tx.try_send(request).is_err() {
+            subscription_error(
+                context,
+                queue,
+                WireError::new(WireErrorCode::Busy, "attach input dispatcher is full"),
+            );
+            return;
+        }
+        loop {
+            match result.recv_timeout(SUBSCRIBER_POLL_INTERVAL) {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => {
+                    subscription_error(context, queue, error);
+                    return;
+                }
+                Err(RecvTimeoutError::Timeout) if reading.load(Ordering::Acquire) => {}
+                _ => return,
+            }
+        }
+    }
+    stream.cancel();
+    let mut state = queue
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.closing = true;
+    state.frames.clear();
+    state.latest = None;
+    queue.ready.notify_one();
 }
 
 fn reject_excess_connection(context: &ServerContext, stream: Arc<dyn LocalStream>) {
@@ -1452,10 +1566,27 @@ fn handle_connection(context: &Arc<ServerContext>, connection: Connection) -> bo
     }
     match operation {
         Operation::Subscribe => {
-            return handle_subscribe_request(context, &stream, stream_id, deadline, None);
+            return handle_subscribe_request(context, &stream, stream_id, deadline, None, false);
         }
         Operation::SubscribeFrames { terminal } => {
-            return handle_subscribe_request(context, &stream, stream_id, deadline, Some(terminal));
+            return handle_subscribe_request(
+                context,
+                &stream,
+                stream_id,
+                deadline,
+                Some(terminal),
+                false,
+            );
+        }
+        Operation::Attach { terminal } => {
+            return handle_subscribe_request(
+                context,
+                &stream,
+                stream_id,
+                deadline,
+                Some(terminal),
+                true,
+            );
         }
         _ => {}
     }
@@ -1586,6 +1717,7 @@ fn handle_subscribe_request(
     stream_id: u64,
     deadline: Instant,
     terminal: Option<QualifiedTerminalId>,
+    attach: bool,
 ) -> bool {
     if context.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
         return false;
@@ -1606,6 +1738,7 @@ fn handle_subscribe_request(
     let target = SubscriptionTarget {
         id,
         terminal,
+        attach,
         stream: Arc::clone(stream),
         queue: Arc::new(SubscriberQueue::new()),
         _permit: permit,
@@ -1632,6 +1765,10 @@ fn handle_subscribe_request(
 }
 
 impl ServerDispatcher {
+    pub(super) fn try_recv_attach(&self) -> Option<AttachRequest> {
+        self.attach_receiver.try_recv().ok()
+    }
+
     pub fn try_recv(&self) -> Option<PendingOperation> {
         loop {
             match self.receiver.try_recv() {

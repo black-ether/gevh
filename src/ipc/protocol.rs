@@ -78,6 +78,9 @@ pub enum Operation {
     SubscribeFrames {
         terminal: QualifiedTerminalId,
     },
+    Attach {
+        terminal: QualifiedTerminalId,
+    },
 }
 
 /// Transport-neutral domain result returned by a dispatcher.
@@ -420,6 +423,12 @@ impl WireRequest {
         let mut request = Self::subscribe(terminal.instance_id());
         request.op = "subscribe_frames".into();
         request.id = Some(terminal.to_string());
+        request
+    }
+
+    pub(super) fn attach(terminal: &QualifiedTerminalId) -> Self {
+        let mut request = Self::subscribe_frames(terminal);
+        request.op = "attach".into();
         request
     }
 }
@@ -1108,15 +1117,19 @@ pub(super) fn validate_request(
             }
             Ok(Operation::Subscribe)
         }
-        "subscribe_frames" => {
+        "subscribe_frames" | "attach" => {
             if request.text.is_some() || request.key.is_some() {
                 return Err(WireError::new(
                     WireErrorCode::BadRequest,
-                    "subscribe_frames request must not include input fields",
+                    format!("{} request must not include input fields", request.op),
                 ));
             }
-            let terminal = parse_request_terminal(&request, server_instance, "subscribe_frames")?;
-            Ok(Operation::SubscribeFrames { terminal })
+            let terminal = parse_request_terminal(&request, server_instance, &request.op)?;
+            if request.op == "attach" {
+                Ok(Operation::Attach { terminal })
+            } else {
+                Ok(Operation::SubscribeFrames { terminal })
+            }
         }
         other => Err(WireError::new(
             WireErrorCode::UnknownOperation,
@@ -1223,7 +1236,8 @@ pub(super) fn response_limit(operation: &Operation) -> usize {
         | Operation::Kill { .. }
         | Operation::Stop
         | Operation::Subscribe
-        | Operation::SubscribeFrames { .. } => MAX_LIST_RESPONSE_BYTES,
+        | Operation::SubscribeFrames { .. }
+        | Operation::Attach { .. } => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
     }
 }

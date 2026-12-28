@@ -52,6 +52,7 @@ pub(crate) enum InputOrigin {
     Mouse,
     ProtocolReply,
     External,
+    Attach,
 }
 
 /// Input and output capture are independent so a later settings surface can

@@ -19,6 +19,8 @@ use crate::ipc::{
 };
 use crate::pty::{PtyTab, RecorderOptions};
 
+mod attach;
+
 #[cfg(unix)]
 struct ShortTestBase {
     path: PathBuf,
@@ -192,7 +194,11 @@ fn drive_cli(
     let handle = thread::spawn(move || {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run_terminal_cli_with(&argv, &config, &mut out, &mut err);
+        let code = if argv.first().is_some_and(|arg| arg == "attach") {
+            crate::ipc::run_attach_cli_with(&argv[1..], &config, &mut out, &mut err)
+        } else {
+            run_terminal_cli_with(&argv, &config, &mut out, &mut err)
+        };
         let _ = tx.send((code, out, err));
     });
     let deadline = Instant::now() + Duration::from_secs(10);

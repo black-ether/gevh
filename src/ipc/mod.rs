@@ -10,6 +10,7 @@
 //! sensitive and is not encrypted between processes of the same user.
 
 mod app;
+mod attach;
 mod cli;
 mod client;
 mod discovery;
@@ -28,13 +29,20 @@ pub(crate) use transport::LocalStream;
 
 pub use app::{AppIpc, DispatchReport, APP_IPC_POLL_INTERVAL, MAX_DISPATCH_PER_ITERATION};
 pub use cli::{
-    parse_terminal_command, run_terminal_cli, run_terminal_cli_with, terminal_help, CliConfig,
-    CliParseError, TerminalCommand, EXIT_DISCOVERY, EXIT_INPUT_CANCELLED, EXIT_INPUT_FAILED,
-    EXIT_INPUT_REJECTED, EXIT_INPUT_UNKNOWN, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_OK,
-    EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE,
-    INVENTORY_AGGREGATE_TIMEOUT, INVENTORY_INSTANCE_TIMEOUT,
+    parse_terminal_command, run_attach_cli, run_terminal_cli, run_terminal_cli_with, terminal_help,
+    CliConfig, CliParseError, TerminalCommand, EXIT_DISCOVERY, EXIT_INPUT_CANCELLED,
+    EXIT_INPUT_FAILED, EXIT_INPUT_REJECTED, EXIT_INPUT_UNKNOWN, EXIT_NO_INSTANCES,
+    EXIT_NO_TERMINALS, EXIT_OK, EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE,
+    EXIT_USAGE, INVENTORY_AGGREGATE_TIMEOUT, INVENTORY_INSTANCE_TIMEOUT,
 };
 
+#[cfg(test)]
+pub(crate) use attach::{
+    subscribe as subscribe_attach, write_message as write_attach_message, AttachConnection,
+    AttachEnd, AttachMessage, AttachScreen,
+};
+#[cfg(test)]
+pub(crate) use cli::{report_attach_outcome, run_attach_cli_with};
 #[allow(unused_imports)]
 pub(crate) use client::{read_event_stream, subscribe_events, EventStream, EventStreamRead};
 #[cfg(test)]

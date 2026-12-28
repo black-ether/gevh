@@ -274,15 +274,25 @@ pub struct ScreenSnapshot {
 }
 
 /// One screen cell, already resolved to a ratatui colour.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
     #[serde(rename = "t")]
     pub text: String,
-    #[serde(serialize_with = "serialize_frame_color")]
+    #[serde(
+        serialize_with = "serialize_frame_color",
+        deserialize_with = "deserialize_frame_color"
+    )]
     pub fg: Color,
-    #[serde(serialize_with = "serialize_frame_background")]
+    #[serde(
+        serialize_with = "serialize_frame_background",
+        deserialize_with = "deserialize_frame_background"
+    )]
     pub bg: Option<Color>,
-    #[serde(rename = "m", serialize_with = "serialize_frame_modifiers")]
+    #[serde(
+        rename = "m",
+        serialize_with = "serialize_frame_modifiers",
+        deserialize_with = "deserialize_frame_modifiers"
+    )]
     pub modifiers: ratatui::style::Modifier,
     #[serde(rename = "w")]
     pub wide: bool,
@@ -316,18 +326,66 @@ fn frame_color(color: Color) -> u32 {
     }
 }
 
+fn decode_frame_color<E: serde::de::Error>(value: u32) -> Result<Color, E> {
+    match value {
+        0..=15 => Ok(indexed_color(value as u8)),
+        16 => Ok(Color::Reset),
+        17..=272 => Ok(Color::Indexed((value - 17) as u8)),
+        273..=16_777_488 => Ok(Color::from_u32(value - 273)),
+        _ => Err(E::custom("invalid frame color")),
+    }
+}
+
+fn deserialize_frame_color<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Color, D::Error> {
+    decode_frame_color(serde::Deserialize::deserialize(de)?)
+}
+
+fn deserialize_frame_background<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Color>, D::Error> {
+    let value: Option<u32> = serde::Deserialize::deserialize(de)?;
+    value.map(decode_frame_color).transpose()
+}
+
+fn deserialize_frame_modifiers<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<ratatui::style::Modifier, D::Error> {
+    let bits = serde::Deserialize::deserialize(de)?;
+    ratatui::style::Modifier::from_bits(bits)
+        .ok_or_else(|| serde::de::Error::custom("invalid frame modifier bits"))
+}
+
 #[cfg(test)]
 #[test]
 fn screen_frame_color_encodes_named_indexed_and_rgb_without_aliases() {
     for index in 0..16 {
-        assert_eq!(frame_color(indexed_color(index)), u32::from(index));
+        let color = indexed_color(index);
+        assert_eq!(frame_color(color), u32::from(index));
+        assert_eq!(
+            decode_frame_color::<serde_json::Error>(frame_color(color)).unwrap(),
+            color
+        );
     }
     assert_eq!(frame_color(Color::Reset), 16);
+    assert_eq!(
+        decode_frame_color::<serde_json::Error>(16).unwrap(),
+        Color::Reset
+    );
     for index in 0..=u8::MAX {
-        assert_eq!(frame_color(Color::Indexed(index)) - 17, u32::from(index));
+        let color = Color::Indexed(index);
+        assert_eq!(frame_color(color) - 17, u32::from(index));
+        assert_eq!(
+            decode_frame_color::<serde_json::Error>(frame_color(color)).unwrap(),
+            color
+        );
     }
-    for color in [0, 0xFF_FFFF, 0x01_A2_B3] {
-        assert_eq!(frame_color(Color::from_u32(color)) - 273, color);
+    for rgb in [0, 0xFF_FFFF, 0x01_A2_B3] {
+        let color = Color::from_u32(rgb);
+        assert_eq!(frame_color(color) - 273, rgb);
+        assert_eq!(
+            decode_frame_color::<serde_json::Error>(frame_color(color)).unwrap(),
+            color
+        );
     }
     let cell = Cell {
         fg: Color::Indexed(3),
@@ -335,10 +393,15 @@ fn screen_frame_color_encodes_named_indexed_and_rgb_without_aliases() {
         modifiers: ratatui::style::Modifier::REVERSED,
         ..Cell::blank()
     };
+    let wire = serde_json::to_value(&cell).unwrap();
     assert_eq!(
-        serde_json::to_value(cell).unwrap(),
+        wire,
         serde_json::json!({"t":" ", "fg":20, "bg":66324, "m":64, "w":false, "wc":false, "s":false})
     );
+    let decoded: Cell = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.fg, cell.fg);
+    assert_eq!(decoded.bg, cell.bg);
+    assert_eq!(decoded.modifiers, cell.modifiers);
 }
 
 fn serialize_frame_color<S: serde::Serializer>(

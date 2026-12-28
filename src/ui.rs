@@ -2754,12 +2754,7 @@ fn draw_tile(
     }
 }
 
-/// A real pty tab: blit the emulator's screen cell by cell.
-///
-/// Cells are written individually rather than through `set_stringn`, for the same reason the emoji
-/// blocks are: a wide glyph occupies two cells and `set_stringn` would let the second one be
-/// overwritten by the next character. The emulator tells us which cells are wide, so the continuation
-/// cell is written as a blank with the same style and skipped over.
+/// Draw the emulator grid with the local pane's scrollbar and caret.
 fn draw_pty_tab(
     f: &mut Frame,
     tab: &mut crate::pty::PtyTab,
@@ -2777,7 +2772,7 @@ fn draw_pty_tab(
     // Each visible PTY has one sizing view.
     let exited = tab.exited();
     if resize && !exited {
-        tab.resize(body.width, body.height);
+        tab.resize_for_view(body.width, body.height);
     }
     let crate::pty::ScreenSnapshot {
         lines,
@@ -2785,41 +2780,7 @@ fn draw_pty_tab(
         scrollback,
         history,
     } = tab.screen_snapshot();
-    for (r, line) in lines.iter().enumerate().take(body.height as usize) {
-        let y = body.y + r as u16;
-        let mut x = body.x;
-        for cell in line.iter() {
-            if x >= body.right() || (cell.wide && x + 1 >= body.right()) {
-                break;
-            }
-            if cell.wide_cont {
-                x += 1;
-                continue;
-            }
-            let mut style = Style::new().fg(cell.fg).add_modifier(cell.modifiers);
-            if cell.selected {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            if let Some(c) = cell.bg {
-                // `Reset` would punch a hole through the panel's own black, so treat it as none.
-                if c != Color::Reset {
-                    style = style.bg(c);
-                } else {
-                    style = style.bg(bg);
-                }
-            } else {
-                style = style.bg(bg);
-            }
-            f.buffer_mut().set_stringn(x, y, &cell.text, 2, style);
-            x += if cell.wide { 2 } else { 1 };
-        }
-    }
-    // Fill the rest of the body so old content does not show through.
-    for r in lines.len()..body.height as usize {
-        let y = body.y + r as u16;
-        f.buffer_mut()
-            .set_style(Rect::new(body.x, y, body.width, 1), Style::new().bg(bg));
-    }
+    draw_terminal_cells(f, body, &lines, bg);
     if exited && scrollback == 0 {
         let msg = tab.exit.as_deref().unwrap_or_default();
         let row = Rect::new(body.x, body.y, body.width, 1);
@@ -2837,10 +2798,18 @@ fn draw_pty_tab(
             cursor.filter(|&(col, row)| col < body.width && row < body.height)
         {
             // Draw the caret in the buffer so host cursor movement during a repaint stays hidden.
-            if lines[row as usize][col as usize].wide_cont {
+            if lines
+                .get(row as usize)
+                .and_then(|line| line.get(col as usize))
+                .is_some_and(|cell| cell.wide_cont)
+            {
                 col = col.saturating_sub(1);
             }
-            if !lines[row as usize][col as usize].selected {
+            if lines
+                .get(row as usize)
+                .and_then(|line| line.get(col as usize))
+                .is_some_and(|cell| !cell.selected)
+            {
                 if let Some(cell) = f.buffer_mut().cell_mut((body.x + col, body.y + row)) {
                     cell.modifier.toggle(Modifier::REVERSED);
                 }
@@ -2858,6 +2827,33 @@ fn draw_pty_tab(
         );
         (track, thumb, history)
     })
+}
+
+pub(crate) fn draw_terminal_cells(
+    f: &mut Frame,
+    area: Rect,
+    lines: &[Vec<crate::pty::ScreenCell>],
+    bg: Color,
+) {
+    let buffer = f.buffer_mut();
+    buffer.set_style(area, Style::new().bg(bg));
+    for (row, line) in lines.iter().take(usize::from(area.height)).enumerate() {
+        let y = area.y + row as u16;
+        for (col, cell) in line.iter().take(usize::from(area.width)).enumerate() {
+            let width = if cell.wide { 2 } else { 1 };
+            // Grid columns include continuations. Leave a wide glyph blank
+            // when the visible area could only show half of it.
+            if cell.wide_cont || col + width > usize::from(area.width) {
+                continue;
+            }
+            let bg = cell.bg.filter(|&color| color != Color::Reset).unwrap_or(bg);
+            let mut style = Style::new().fg(cell.fg).bg(bg).add_modifier(cell.modifiers);
+            if cell.selected {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            buffer.set_stringn(area.x + col as u16, y, &cell.text, width, style);
+        }
+    }
 }
 
 fn draw_scrollbar(
