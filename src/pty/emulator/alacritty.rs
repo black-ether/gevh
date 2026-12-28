@@ -442,15 +442,67 @@ impl Engine {
         } else {
             None
         };
+        self.snapshot_at(
+            self.term.grid().display_offset(),
+            selection_range,
+            |cell, spacer| {
+                let mut text = String::new();
+                if spacer {
+                    text.push(' ');
+                } else {
+                    text.push(cell.c);
+                    text.extend(cell.zerowidth().unwrap_or_default());
+                }
+                Some(text)
+            },
+        )
+        .expect("unbounded viewport cell conversion")
+    }
+
+    pub fn live_snapshot(&self, max_cells: usize, max_text_bytes: usize) -> Option<ScreenSnapshot> {
+        if self.cols.saturating_mul(self.rows) > max_cells {
+            return None;
+        }
+        let mut used_bytes = 0;
+        self.snapshot_at(0, None, |cell, spacer| {
+            let mut text = String::new();
+            let (primary, combining) = if spacer {
+                (' ', &[][..])
+            } else {
+                (cell.c, cell.zerowidth().unwrap_or_default())
+            };
+            push_capture_cell(
+                &mut text,
+                &mut used_bytes,
+                primary,
+                combining,
+                max_text_bytes,
+            )
+            .ok()?;
+            Some(text)
+        })
+    }
+
+    fn snapshot_at(
+        &self,
+        display_offset: usize,
+        selection: Option<SelectionRange>,
+        mut text_for: impl FnMut(&AlacrittyCell, bool) -> Option<String>,
+    ) -> Option<ScreenSnapshot> {
         let grid = self.term.grid();
         let cols = self.cols;
         let rows = self.rows;
-        let display_offset = grid.display_offset();
         let mode = *self.term.mode();
         let mut lines = Vec::with_capacity(rows);
         for r in 0..rows {
             let line = Line(r as i32 - display_offset as i32);
-            lines.push(capture_row(&grid[line], cols, line, selection_range));
+            lines.push(capture_row(
+                &grid[line],
+                cols,
+                line,
+                selection,
+                &mut text_for,
+            )?);
         }
         let cursor = (display_offset == 0 && mode.contains(TermMode::SHOW_CURSOR)).then(|| {
             let point = grid.cursor.point;
@@ -459,12 +511,12 @@ impl Engine {
                 point.line.0.clamp(0, rows.saturating_sub(1) as i32) as u16,
             )
         });
-        ScreenSnapshot {
+        Some(ScreenSnapshot {
             lines,
             cursor,
             scrollback: display_offset as u16,
             history: grid.history_size() as u16,
-        }
+        })
     }
 
     pub fn capture_text(&self) -> Result<ScreenText, TextCaptureError> {
@@ -656,7 +708,8 @@ fn capture_row(
     cols: usize,
     line: Line,
     selection: Option<SelectionRange>,
-) -> Vec<Cell> {
+    text_for: &mut impl FnMut(&AlacrittyCell, bool) -> Option<String>,
+) -> Option<Vec<Cell>> {
     let mut cells = Vec::with_capacity(cols);
     for col in 0..cols {
         let cell = &row[Column(col)];
@@ -670,20 +723,7 @@ fn capture_row(
         let spacer = cell
             .flags
             .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-        let mut text = String::new();
-        if spacer {
-            text.push(' ');
-        } else {
-            text.push(cell.c);
-            if let Some(zerowidth) = cell.zerowidth() {
-                for c in zerowidth {
-                    text.push(*c);
-                }
-            }
-        }
-        if text.is_empty() {
-            text.push(' ');
-        }
+        let text = text_for(cell, spacer)?;
         let mut modifiers = Modifier::empty();
         if cell.flags.contains(Flags::BOLD) {
             modifiers |= Modifier::BOLD;
@@ -707,7 +747,7 @@ fn capture_row(
             selected,
         });
     }
-    cells
+    Some(cells)
 }
 
 fn conv(color: Color) -> R {

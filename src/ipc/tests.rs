@@ -202,7 +202,8 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
         | Operation::New { .. }
         | Operation::Kill { .. }
         | Operation::Stop
-        | Operation::Subscribe => {
+        | Operation::Subscribe
+        | Operation::SubscribeFrames { .. } => {
             unreachable!("non-list/capture operation in fake handler")
         }
     }
@@ -578,7 +579,8 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
             | Operation::New { .. }
             | Operation::Kill { .. }
             | Operation::Stop
-            | Operation::Subscribe => {
+            | Operation::Subscribe
+            | Operation::SubscribeFrames { .. } => {
                 unreachable!("non-list/capture operation in bounds handler")
             }
         },
@@ -1571,7 +1573,8 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
             | Operation::New { .. }
             | Operation::Kill { .. }
             | Operation::Stop
-            | Operation::Subscribe => {
+            | Operation::Subscribe
+            | Operation::SubscribeFrames { .. } => {
                 unreachable!("non-list/capture operation in errors handler")
             }
         },
@@ -1679,7 +1682,8 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
             | Operation::New { .. }
             | Operation::Kill { .. }
             | Operation::Stop
-            | Operation::Subscribe => {
+            | Operation::Subscribe
+            | Operation::SubscribeFrames { .. } => {
                 unreachable!("non-list/capture operation in oversize handler")
             }
         },
@@ -2441,7 +2445,8 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                 | Operation::New { .. }
                 | Operation::Kill { .. }
                 | Operation::Stop
-                | Operation::Subscribe => {
+                | Operation::Subscribe
+                | Operation::SubscribeFrames { .. } => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -2510,7 +2515,8 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                 | Operation::New { .. }
                 | Operation::Kill { .. }
                 | Operation::Stop
-                | Operation::Subscribe => {
+                | Operation::Subscribe
+                | Operation::SubscribeFrames { .. } => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -4002,6 +4008,15 @@ fn slow_subscriber_is_dropped_without_blocking_requests_or_other_subscribers() {
 
 #[test]
 fn subscribe_old_server_is_structured_unknown_operation_and_old_request_shape() {
+    check_old_server_subscription("subscribe");
+}
+
+#[test]
+fn screen_frames_old_server_is_structured_unknown_operation() {
+    check_old_server_subscription("subscribe_frames");
+}
+
+fn check_old_server_subscription(operation: &'static str) {
     let (_base, root) = runtime_root("ipc-subscribe-old-server");
     let directory = allocate_instance_directory(&root).unwrap();
     let instance_id = InstanceId::generate();
@@ -4032,7 +4047,7 @@ fn subscribe_old_server_is_structured_unknown_operation_and_old_request_shape() 
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let op = request["op"].as_str().unwrap().to_owned();
             let is_probe = request["v"].as_u64() == Some(0);
-            if op == "subscribe" {
+            if op == operation {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct OldWireRequest {
@@ -4057,8 +4072,14 @@ fn subscribe_old_server_is_structured_unknown_operation_and_old_request_shape() 
                 let old: OldWireRequest = serde_json::from_value(request.clone()).unwrap();
                 assert_eq!(old.v, PROTOCOL_VERSION);
                 assert_eq!(old.instance_id, server_instance);
-                assert_eq!(old.op, "subscribe");
-                let _ = (old.id, old.text, old.key);
+                assert_eq!(old.op, operation);
+                assert!(old.text.is_none() && old.key.is_none());
+                match operation {
+                    "subscribe_frames" => {
+                        assert_eq!(old.id, Some(format!("{server_instance}:0")));
+                    }
+                    _ => assert!(old.id.is_none()),
+                }
             }
             seen.push(op.clone());
             let response = if is_probe {
@@ -4071,13 +4092,13 @@ fn subscribe_old_server_is_structured_unknown_operation_and_old_request_shape() 
                     }
                 })
             } else {
-                assert_eq!(op, "subscribe");
+                assert_eq!(op, operation);
                 serde_json::json!({
                     "v": PROTOCOL_VERSION,
                     "instance_id": server_instance.to_string(),
                     "error": {
                         "code": "unknown_operation",
-                        "message": "unknown operation \"subscribe\""
+                        "message": format!("unknown operation {operation:?}")
                     }
                 })
             };
@@ -4093,13 +4114,19 @@ fn subscribe_old_server_is_structured_unknown_operation_and_old_request_shape() 
         runtime_root: Some(root.clone()),
         ..CliConfig::default()
     };
-    let (code, out, err) = run_cli(&config, &["events"]);
+    let target = format!("{instance_id}:0");
+    let args: &[&str] = if operation == "subscribe_frames" {
+        &["frames", &target]
+    } else {
+        &["events"]
+    };
+    let (code, out, err) = run_cli(&config, args);
     assert_ne!(code, EXIT_OK, "old server must fail subscribe: {err}");
     assert!(out.is_empty(), "{out:?}");
     assert!(err.contains("unknown_operation"), "{err}");
-    assert!(err.contains("subscribe"), "{err}");
+    assert!(err.contains(operation), "{err}");
     let seen = server.join().unwrap();
-    assert_eq!(seen, ["list", "subscribe"]);
+    assert_eq!(seen, ["list", operation]);
     stop.store(true, Ordering::Release);
 }
 

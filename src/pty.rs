@@ -27,6 +27,7 @@ pub(crate) use recording::{
     CaptureOptions, InputOrigin, RecorderOptions, StartInfo, TerminalRecorder,
 };
 
+pub(crate) use emulator::Cell as ScreenCell;
 use emulator::Emulator;
 pub use emulator::{ScreenSnapshot, ScreenText, TextCaptureError};
 
@@ -37,7 +38,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
 use std::time::Duration;
 
@@ -630,6 +631,48 @@ impl ObservedExit {
     }
 }
 
+/// A frame producer can read the emulator after the workspace removes the
+/// tab. This handle owns no child, reader, PTY master or input resources.
+#[derive(Clone)]
+pub(crate) struct TerminalFrameSource(Arc<Mutex<Emulator>>);
+
+pub(crate) enum FrameSnapshotError {
+    Busy,
+    Unavailable,
+    TooLarge,
+}
+
+impl TerminalFrameSource {
+    #[cfg(test)]
+    pub(crate) fn for_test(cols: u16, rows: u16) -> (Self, impl Fn(&[u8])) {
+        let emulator = Arc::new(Mutex::new(Emulator::new(rows, cols)));
+        (Self(Arc::clone(&emulator)), move |bytes| {
+            emulator.lock().unwrap().feed(bytes)
+        })
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        previous_revision: Option<u64>,
+        max_cells: usize,
+        max_text_bytes: usize,
+    ) -> Result<Option<(u64, ScreenSnapshot)>, FrameSnapshotError> {
+        let emulator = match self.0.try_lock() {
+            Ok(emulator) => emulator,
+            Err(TryLockError::WouldBlock) => return Err(FrameSnapshotError::Busy),
+            Err(TryLockError::Poisoned(_)) => return Err(FrameSnapshotError::Unavailable),
+        };
+        let revision = emulator.revision();
+        if previous_revision == Some(revision) {
+            return Ok(None);
+        }
+        let snapshot = emulator
+            .live_snapshot(max_cells, max_text_bytes)
+            .ok_or(FrameSnapshotError::TooLarge)?;
+        Ok(Some((revision, snapshot)))
+    }
+}
+
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
     pub(crate) seen: std::collections::HashSet<PathBuf>,
@@ -681,11 +724,14 @@ impl PtyTab {
         self.resources.reservation_id()
     }
 
-    #[cfg(test)]
     pub(crate) fn reader_finished(&self) -> bool {
         self.reader_thread
             .as_ref()
             .is_some_and(|thread| thread.is_finished())
+    }
+
+    pub(crate) fn frame_source(&self) -> TerminalFrameSource {
+        TerminalFrameSource(Arc::clone(&self.emulator))
     }
 
     /// The executable this tab runs. Recorded at spawn so the tab can be persisted by shell.

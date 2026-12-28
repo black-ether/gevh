@@ -60,12 +60,14 @@ pub(crate) struct InputModes {
 
 pub(crate) struct Emulator {
     backend: Backend,
+    revision: u64,
 }
 
 impl Emulator {
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
             backend: Backend::with_history(rows, cols, SCROLLBACK),
+            revision: 0,
         }
     }
 
@@ -73,11 +75,15 @@ impl Emulator {
     pub fn with_history(rows: u16, cols: u16, history: usize) -> Self {
         Self {
             backend: Backend::with_history(rows, cols, history),
+            revision: 0,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.backend.feed(bytes);
+        if !bytes.is_empty() {
+            self.revision += 1;
+        }
     }
 
     pub fn take_replies(&mut self) -> Vec<u8> {
@@ -86,6 +92,7 @@ impl Emulator {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.backend.resize(cols, rows);
+        self.revision += 1;
     }
 
     pub fn scroll_to(&mut self, offset: u16) {
@@ -126,6 +133,14 @@ impl Emulator {
 
     pub fn snapshot(&self) -> ScreenSnapshot {
         self.backend.snapshot()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn live_snapshot(&self, max_cells: usize, max_text_bytes: usize) -> Option<ScreenSnapshot> {
+        self.backend.live_snapshot(max_cells, max_text_bytes)
     }
 
     pub fn capture_text(&self) -> Result<ScreenText, TextCaptureError> {
@@ -259,15 +274,95 @@ pub struct ScreenSnapshot {
 }
 
 /// One screen cell, already resolved to a ratatui colour.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Cell {
+    #[serde(rename = "t")]
     pub text: String,
+    #[serde(serialize_with = "serialize_frame_color")]
     pub fg: Color,
+    #[serde(serialize_with = "serialize_frame_background")]
     pub bg: Option<Color>,
+    #[serde(rename = "m", serialize_with = "serialize_frame_modifiers")]
     pub modifiers: ratatui::style::Modifier,
+    #[serde(rename = "w")]
     pub wide: bool,
+    #[serde(rename = "wc")]
     pub wide_cont: bool,
+    #[serde(rename = "s")]
     pub selected: bool,
+}
+
+fn frame_color(color: Color) -> u32 {
+    match color {
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::Gray => 7,
+        Color::DarkGray => 8,
+        Color::LightRed => 9,
+        Color::LightGreen => 10,
+        Color::LightYellow => 11,
+        Color::LightBlue => 12,
+        Color::LightMagenta => 13,
+        Color::LightCyan => 14,
+        Color::White => 15,
+        Color::Reset => 16,
+        Color::Indexed(index) => 17 + u32::from(index),
+        Color::Rgb(r, g, b) => 273 + u32::from_be_bytes([0, r, g, b]),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn screen_frame_color_encodes_named_indexed_and_rgb_without_aliases() {
+    for index in 0..16 {
+        assert_eq!(frame_color(indexed_color(index)), u32::from(index));
+    }
+    assert_eq!(frame_color(Color::Reset), 16);
+    for index in 0..=u8::MAX {
+        assert_eq!(frame_color(Color::Indexed(index)) - 17, u32::from(index));
+    }
+    for color in [0, 0xFF_FFFF, 0x01_A2_B3] {
+        assert_eq!(frame_color(Color::from_u32(color)) - 273, color);
+    }
+    let cell = Cell {
+        fg: Color::Indexed(3),
+        bg: Some(Color::Rgb(1, 2, 3)),
+        modifiers: ratatui::style::Modifier::REVERSED,
+        ..Cell::blank()
+    };
+    assert_eq!(
+        serde_json::to_value(cell).unwrap(),
+        serde_json::json!({"t":" ", "fg":20, "bg":66324, "m":64, "w":false, "wc":false, "s":false})
+    );
+}
+
+fn serialize_frame_color<S: serde::Serializer>(
+    color: &Color,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u32(frame_color(*color))
+}
+
+fn serialize_frame_background<S: serde::Serializer>(
+    color: &Option<Color>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match color {
+        Some(color) => serializer.serialize_some(&frame_color(*color)),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_frame_modifiers<S: serde::Serializer>(
+    modifiers: &ratatui::style::Modifier,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u16(modifiers.bits())
 }
 
 impl Cell {

@@ -9,12 +9,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ipc::{
-    discover_instances_in, parse_terminal_command, read_event_stream, request_capture,
-    request_list, run_terminal_cli_with, stalled_probe_artifact, subscribe_events, AppIpc,
-    CliConfig, DiscoveredInstance, EventStreamRead, InstanceId, QualifiedTerminalId,
-    TerminalCommand, TerminalSelector, WireErrorCode, APP_IPC_POLL_INTERVAL, EXIT_INPUT_REJECTED,
-    EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE,
-    EXIT_USAGE, MAX_DISPATCH_PER_ITERATION, MAX_SUBSCRIBERS,
+    discover_instances_in, parse_terminal_command, read_event_stream, read_frame_stream,
+    request_capture, request_list, run_terminal_cli_with, stalled_probe_artifact, subscribe_events,
+    subscribe_frames, AppIpc, CliConfig, DiscoveredInstance, EventStreamRead, InstanceId,
+    LocalStream, QualifiedTerminalId, TerminalCommand, TerminalSelector, WireErrorCode,
+    APP_IPC_POLL_INTERVAL, EXIT_INPUT_REJECTED, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST,
+    EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
+    MAX_SUBSCRIBERS,
 };
 use crate::pty::{PtyTab, RecorderOptions};
 
@@ -163,6 +164,7 @@ fn drive_client<T: Send + 'static>(
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         ipc.dispatch_pending(app);
+        ipc.publish_terminal_frames(app);
         match rx.try_recv() {
             Ok(result) => {
                 handle.join().unwrap();
@@ -197,6 +199,7 @@ fn drive_cli(
     loop {
         for (ipc, app) in targets.iter_mut() {
             ipc.dispatch_pending(app);
+            ipc.publish_terminal_frames(app);
         }
         match rx.try_recv() {
             Ok((code, out, err)) => {
@@ -3408,4 +3411,361 @@ fn cli_events_server_dying_without_notice_exits_unavailable() {
         events_err.contains("without a server_stopping event"),
         "{events_err}"
     );
+}
+
+fn open_screen_stream(
+    ipc: &mut AppIpc,
+    app: &mut App,
+    id: ShellId,
+) -> (
+    std::sync::Arc<dyn LocalStream>,
+    InstanceId,
+    serde_json::Value,
+) {
+    let stream = drive_client(ipc, app, "subscribe to screen", move |instance| {
+        let target = QualifiedTerminalId::new(instance.instance_id().clone(), id);
+        subscribe_frames(&instance, &target, Duration::from_secs(3)).unwrap()
+    });
+    let (stream, instance_id, first) = stream.into_parts();
+    let subscribed: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(subscribed["type"], "subscribed");
+    assert_eq!(subscribed["terminal"]["id"], format!("{instance_id}:{id}"));
+    (stream, instance_id, subscribed)
+}
+
+fn read_screen_message(
+    stream: &std::sync::Arc<dyn LocalStream>,
+    instance_id: &InstanceId,
+) -> serde_json::Value {
+    match read_frame_stream(stream, instance_id, Duration::from_secs(2)) {
+        EventStreamRead::Event { body, .. } => serde_json::from_slice(&body).unwrap(),
+        EventStreamRead::Error(error) => panic!("screen read failed: {error}"),
+        EventStreamRead::Closed => panic!("screen stream closed unexpectedly"),
+    }
+}
+
+fn screen_text(frame: &serde_json::Value) -> Vec<String> {
+    frame["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .unwrap()
+                .iter()
+                .filter(|cell| cell["wc"] == false)
+                .map(|cell| cell["t"].as_str().unwrap())
+                .collect::<String>()
+                .trim_end_matches(' ')
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn screen_frames_share_one_initial_and_one_changed_snapshot_per_tick() {
+    let (_base, root) = runtime_root("app-screen-frames-ticks");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let a = spawn_idle_terminal(&mut app, pane, 40, 8);
+    let b = spawn_idle_terminal(&mut app, pane, 40, 8);
+    thread::sleep(Duration::from_millis(100));
+    app.ws
+        .shells
+        .get_mut(&a)
+        .unwrap()
+        .feed("héllo 世界 e\u{301}\r\nsecond".as_bytes());
+    let capture = app.capture_terminal(a).unwrap();
+    let mut ipc =
+        AppIpc::start_in_with_connection_deadline(&root, Duration::from_millis(200)).unwrap();
+
+    let (one, instance, subscribed) = open_screen_stream(&mut ipc, &mut app, a);
+    let initial = read_screen_message(&one, &instance);
+    assert_eq!(initial["type"], "frame");
+    assert_eq!(
+        initial["seq"].as_u64(),
+        subscribed["seq"].as_u64().map(|seq| seq + 1)
+    );
+    assert_eq!(initial["cols"], 40);
+    assert_eq!(initial["rows"], 8);
+    assert_eq!(
+        initial["cursor"],
+        serde_json::json!([capture.cursor.column, capture.cursor.row])
+    );
+    assert_eq!(
+        screen_text(&initial),
+        capture
+            .rows
+            .iter()
+            .map(|row| row.text.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(ipc.produced_frames(), 1);
+
+    let (two, _, _) = open_screen_stream(&mut ipc, &mut app, a);
+    assert_eq!(read_screen_message(&two, &instance), initial);
+    assert_eq!(ipc.produced_frames(), 1);
+    let (other, _, _) = open_screen_stream(&mut ipc, &mut app, b);
+    assert_eq!(read_screen_message(&other, &instance)["type"], "frame");
+    assert_eq!(ipc.produced_frames(), 2);
+
+    // More time than the ordinary request deadline, with many idle ticks.
+    let idle_until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < idle_until {
+        ipc.publish_terminal_frames(&app);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ipc.active_subscriber_count(), 3);
+    assert_eq!(ipc.produced_frames(), 2);
+
+    let tab = app.ws.shells.get_mut(&a).unwrap();
+    for chunk in 0..500 {
+        tab.feed(format!("\r\nchunk-{chunk}").as_bytes());
+    }
+    assert_eq!(ipc.produced_frames(), 2);
+    ipc.publish_terminal_frames(&app);
+    let changed = read_screen_message(&one, &instance);
+    assert_eq!(read_screen_message(&two, &instance), changed);
+    assert_eq!(
+        changed["seq"].as_u64(),
+        initial["seq"].as_u64().map(|seq| seq + 1)
+    );
+    assert!(screen_text(&changed).iter().any(|row| row == "chunk-499"));
+    assert_eq!(ipc.produced_frames(), 3);
+    assert!(matches!(
+        read_frame_stream(&other, &instance, Duration::from_millis(40)),
+        EventStreamRead::Error(crate::ipc::ClientError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+    ));
+
+    drop((one, two, other));
+    wait_for_subscriber_count(&mut ipc, &mut app, 0, "frames disconnect");
+    for _ in 0..MAX_SUBSCRIBERS + 2 {
+        let (stream, _, _) = open_screen_stream(&mut ipc, &mut app, a);
+        assert_eq!(read_screen_message(&stream, &instance)["type"], "frame");
+        let produced = ipc.produced_frames();
+        ipc.publish_terminal_frames(&app);
+        assert!(matches!(
+            read_frame_stream(&stream, &instance, Duration::from_millis(20)),
+            EventStreamRead::Error(crate::ipc::ClientError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert_eq!(ipc.produced_frames(), produced);
+        drop(stream);
+        wait_for_subscriber_count(&mut ipc, &mut app, 0, "frames idle churn");
+    }
+}
+
+#[test]
+fn cli_frames_selection_oversize_and_no_instance_errors() {
+    let (_base, root) = runtime_root("app-cli-frames-errors");
+    let config = config_for(&root);
+    let (code, out, err) = run_cli_with_events(&config, &["frames", "missing"]);
+    assert_eq!(code, EXIT_NO_INSTANCES, "{err}");
+    assert!(out.is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let mut app = App::new();
+    let mut other = App::new();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let mut other_ipc = AppIpc::start_in(&root).unwrap();
+    let id = ipc.instance_id().to_string();
+    let other_id = other_ipc.instance_id().to_string();
+    let (code, out, err) = drive_cli(
+        &mut [(&mut ipc, &mut app), (&mut other_ipc, &mut other)],
+        &config,
+        &["frames", "missing"],
+    );
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(out.is_empty());
+    assert!(
+        err.contains("ambiguous") && err.contains(&id) && err.contains(&other_id),
+        "{err}"
+    );
+
+    let (code, out, err) = drive_cli(
+        &mut [(&mut ipc, &mut app), (&mut other_ipc, &mut other)],
+        &config,
+        &["frames", "missing", "--instance", &id[..8]],
+    );
+    assert_eq!(code, EXIT_STALE, "{err}");
+    assert!(out.is_empty());
+    assert!(
+        err.contains("terminal name `missing` does not exist"),
+        "{err}"
+    );
+    drop(other_ipc);
+
+    let pane = app.win.layout.focus();
+    let oversized = spawn_idle_terminal(&mut app, pane, 1024, 160);
+    let selector = format!("{id}:{oversized}");
+    let (code, out, err) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["frames", &selector]);
+    assert_eq!(code, EXIT_REQUEST, "{err}");
+    assert!(out.is_empty());
+    assert!(err.contains("too_large"), "{err}");
+}
+
+#[test]
+fn screen_frames_stalled_writer_does_not_delay_list_or_run_during_flood() {
+    let (_base, root) = runtime_root("app-screen-frames-backpressure");
+    let config = config_for(&root);
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let flood = spawn_idle_terminal(&mut app, pane, 160, 48);
+    let control = if cfg!(windows) {
+        spawn_terminal(&mut app, pane, 80, 24, "cmd.exe", &["/d", "/q"])
+    } else {
+        spawn_terminal(&mut app, pane, 80, 24, "/bin/sh", &[])
+    };
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let (stalled, instance, _) = open_screen_stream(&mut ipc, &mut app, flood);
+    assert_eq!(read_screen_message(&stalled, &instance)["type"], "frame");
+    let selector = format!("{instance}:{control}");
+    let (list, list_result) = spawn_cli(&config, &["list"]);
+    let (run, run_result) = spawn_cli(&config, &["run", &selector, "echo STALLED_WRITER_OK"]);
+    let start = Instant::now();
+    let mut produced = 0;
+    while start.elapsed() < Duration::from_millis(700) {
+        let tab = app.ws.shells.get_mut(&flood).unwrap();
+        for _ in 0..32 {
+            tab.feed(b"\r\nstreaming screen output through the emulator");
+        }
+        ipc.dispatch_pending(&mut app);
+        ipc.publish_terminal_frames(&app);
+        produced = produced.max(ipc.produced_frames());
+        thread::sleep(Duration::from_millis(12));
+    }
+    for result in [list_result, run_result] {
+        let (code, _, err) = result
+            .try_recv()
+            .expect("request stalled behind the frame writer");
+        assert_eq!(code, 0, "{err}");
+    }
+    list.join().unwrap();
+    run.join().unwrap();
+    assert!(produced > 1, "flood did not produce a changed frame");
+    assert_eq!(
+        ipc.active_subscriber_count(),
+        0,
+        "stalled writer retained its slot"
+    );
+    drop(stalled);
+    wait_for_capture(&mut app, control, "run during screen flood", |capture| {
+        capture
+            .rows
+            .iter()
+            .any(|row| row.text.contains("STALLED_WRITER_OK"))
+    });
+}
+
+#[test]
+fn cli_frames_final_screen_precedes_effective_exit() {
+    let (_base, root) = runtime_root("app-cli-frames-exit");
+    let config = config_for(&root);
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let shell = if cfg!(windows) {
+        spawn_terminal(&mut app, pane, 80, 24, "cmd.exe", &["/d", "/q"])
+    } else {
+        spawn_terminal(&mut app, pane, 80, 24, "/bin/sh", &[])
+    };
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let target = format!("{}:{shell}", ipc.instance_id());
+    let (client, result) = spawn_cli(&config, &["frames", &target]);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while ipc.produced_frames() == 0 {
+        ipc.dispatch_pending(&mut app);
+        ipc.publish_terminal_frames(&app);
+        assert!(
+            Instant::now() < deadline,
+            "initial frame was never produced"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let command = if cfg!(windows) {
+        "echo FINAL_MARKER & exit 7"
+    } else {
+        "printf 'FINAL_%s' MARKER; kill -KILL $$"
+    };
+    let (code, _, err) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["run", &target, command],
+    );
+    assert_eq!(code, 0, "{err}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (code, out, err) = loop {
+        ipc.dispatch_pending(&mut app);
+        ipc.publish_terminal_frames(&app);
+        if let Ok(result) = result.try_recv() {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exit did not close frames stream"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    client.join().unwrap();
+    assert_eq!(code, 0, "{err}");
+    let messages = event_lines(&out);
+    assert_eq!(messages[0]["type"], "subscribed");
+    assert_eq!(messages[1]["type"], "frame");
+    let final_screen = &messages[messages.len() - 2];
+    assert_eq!(final_screen["type"], "frame");
+    assert!(screen_text(final_screen)
+        .iter()
+        .any(|line| line.contains("FINAL_MARKER")));
+    let exited = messages.last().unwrap();
+    assert_eq!(exited["type"], "terminal_exited");
+    if cfg!(windows) {
+        assert_eq!(exited["exit_code"], 7);
+        assert!(exited["exit_signal"].is_null());
+    } else {
+        assert_eq!(exited["exit_code"], 137);
+        assert_eq!(exited["exit_signal"], "SIGKILL (9)");
+    }
+    assert!(messages
+        .windows(2)
+        .all(|pair| pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64()));
+}
+
+#[test]
+fn cli_frames_graceful_and_silent_server_close() {
+    for graceful in [true, false] {
+        let (_base, root) = runtime_root("app-cli-frames-stop");
+        let config = config_for(&root);
+        let mut app = App::new();
+        let pane = app.win.layout.focus();
+        let id = spawn_idle_terminal(&mut app, pane, 40, 8);
+        let mut ipc = AppIpc::start_in(&root).unwrap();
+        let target = format!("{}:{id}", ipc.instance_id());
+        let (client, result) = spawn_cli(&config, &["frames", &target]);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while ipc.produced_frames() == 0 {
+            ipc.dispatch_pending(&mut app);
+            ipc.publish_terminal_frames(&app);
+            assert!(
+                Instant::now() < deadline,
+                "initial frame was never produced"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The abrupt case needs a fully established stream before dropping transport.
+        thread::sleep(Duration::from_millis(50));
+        if graceful {
+            ipc.shutdown_with_app(&mut app);
+        } else {
+            ipc.shutdown();
+        }
+        let (code, out, err) = result.recv_timeout(Duration::from_secs(4)).unwrap();
+        client.join().unwrap();
+        let messages = event_lines(&out);
+        assert_eq!(messages[0]["type"], "subscribed");
+        assert_eq!(messages[1]["type"], "frame");
+        if graceful {
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(messages.last().unwrap()["type"], "server_stopping");
+        } else {
+            assert_eq!(code, EXIT_UNAVAILABLE, "{err}");
+            assert!(err.contains("closed without"), "{err}");
+        }
+    }
 }

@@ -13,6 +13,7 @@ mod app;
 mod cli;
 mod client;
 mod discovery;
+mod frames;
 mod identity;
 mod protocol;
 mod server;
@@ -22,6 +23,8 @@ mod transport;
 pub(crate) use transport::{
     create_owned_directory, create_owned_directory_all, create_owned_file_new,
 };
+#[cfg(test)]
+pub(crate) use transport::LocalStream;
 
 pub use app::{AppIpc, DispatchReport, APP_IPC_POLL_INTERVAL, MAX_DISPATCH_PER_ITERATION};
 pub use cli::{
@@ -34,6 +37,8 @@ pub use cli::{
 
 #[allow(unused_imports)]
 pub(crate) use client::{read_event_stream, subscribe_events, EventStream, EventStreamRead};
+#[cfg(test)]
+pub(crate) use client::{read_frame_stream, subscribe_frames};
 pub use client::{
     request_capture, request_capture_status, request_input, request_kill, request_list,
     request_list_status, request_new_terminal, request_stop, ClientError, InputRequestError,

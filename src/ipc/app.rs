@@ -10,8 +10,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::discovery::DiscoveredInstance;
+use super::frames::FrameSubscriptions;
 use super::identity::InstanceId;
-use super::protocol::{Operation, OperationResult, TerminalEventPayload, MAX_PENDING_REQUESTS};
+use super::protocol::{
+    access_error_to_wire, Operation, OperationResult, TerminalEventPayload, WireError,
+    WireErrorCode, MAX_PENDING_REQUESTS,
+};
 use super::server::{PendingOperation, ServerDispatcher, ServerError, TerminalServer};
 use crate::{
     App, PendingTerminalInput, ShellId, TerminalAccessError, TerminalEventKind,
@@ -49,6 +53,7 @@ pub struct AppIpc {
     instance_id: InstanceId,
     server_started_at: Instant,
     pending_inputs: Vec<AppPendingInput>,
+    frames: Option<FrameSubscriptions>,
 }
 
 impl AppIpc {
@@ -76,6 +81,7 @@ impl AppIpc {
             instance_id,
             server_started_at: Instant::now(),
             pending_inputs: Vec::new(),
+            frames: None,
         })
     }
 
@@ -108,6 +114,11 @@ impl AppIpc {
         self.server
             .as_ref()
             .map_or(0, TerminalServer::active_subscriber_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn produced_frames(&self) -> usize {
+        self.frames.as_ref().map_or(0, FrameSubscriptions::produced)
     }
 
     #[cfg(test)]
@@ -148,6 +159,9 @@ impl AppIpc {
             if event.at < self.server_started_at {
                 continue;
             }
+            if let Some(frames) = &mut self.frames {
+                frames.observe(&event.kind);
+            }
             let payload = match event.kind {
                 TerminalEventKind::Created(summary) => TerminalEventPayload::Created { summary },
                 TerminalEventKind::Exited { id, exit } => TerminalEventPayload::Exited { id, exit },
@@ -163,9 +177,53 @@ impl AppIpc {
         self.flush_terminal_events(app);
         while let Some(pending) = self.dispatcher.try_recv_subscription() {
             if let Some(server) = self.server.as_ref() {
-                let snapshot = app.list_terminals();
-                server.register_subscription(pending, snapshot);
+                let Some(terminal) = pending.terminal() else {
+                    server.register_subscription(pending, app.list_terminals());
+                    continue;
+                };
+                let id = terminal.shell_id();
+                let source = match app.terminal_frame_source(id) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        server.reject_subscription(pending, access_error_to_wire(error));
+                        continue;
+                    }
+                };
+                let summary = app
+                    .list_terminals()
+                    .into_iter()
+                    .find(|summary| summary.id == id)
+                    .expect("frame source belongs to an existing terminal");
+                if self.frames.is_none() {
+                    match FrameSubscriptions::start(self.instance_id.clone(), self.is_headless()) {
+                        Ok(frames) => self.frames = Some(frames),
+                        Err(error) => {
+                            server.reject_subscription(
+                                pending,
+                                WireError::new(
+                                    WireErrorCode::Internal,
+                                    format!("cannot start frame producer: {error}"),
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                if let Some(sink) = server.register_frame_subscription(pending) {
+                    self.frames
+                        .as_mut()
+                        .unwrap()
+                        .register(summary, source, sink);
+                }
             }
+        }
+    }
+
+    /// Offer the current tick to the frame producer. A newer tick replaces any
+    /// tick the worker has yet to start.
+    pub fn publish_terminal_frames(&mut self, app: &App) {
+        if let Some(frames) = &mut self.frames {
+            frames.tick(app, false);
         }
     }
 
@@ -238,6 +296,9 @@ impl AppIpc {
         app.terminate_all_terminals();
         app.set_terminal_removed_events_suppressed(false);
         self.flush_terminal_events(app);
+        if let Some(frames) = &mut self.frames {
+            frames.tick(app, true);
+        }
         let _ = self.resolve_pending_inputs_for_shutdown();
         if let Some(server) = self.server.as_ref() {
             server.publish_terminal_event(TerminalEventPayload::ServerStopping);
@@ -248,6 +309,7 @@ impl AppIpc {
         if let Some(server) = self.server.take() {
             server.shutdown();
         }
+        self.frames = None;
     }
 
     /// Terminate owned terminals, resolve pending input, and stop the endpoint.
@@ -341,6 +403,7 @@ impl AppIpc {
         if let Some(server) = self.server.take() {
             server.shutdown();
         }
+        self.frames = None;
     }
 }
 
@@ -383,9 +446,11 @@ fn execute(
                 .map(OperationResult::Kill)
         }
         Operation::Stop => Ok(OperationResult::Stop),
-        Operation::Subscribe => Err(TerminalAccessError::InputRejected {
-            id: ShellId::parse_decimal("0").expect("valid shell id"),
-            reason: "subscribe operation requires a subscription stream".into(),
-        }),
+        Operation::Subscribe | Operation::SubscribeFrames { .. } => {
+            Err(TerminalAccessError::InputRejected {
+                id: ShellId::parse_decimal("0").expect("valid shell id"),
+                reason: "subscribe operation requires a subscription stream".into(),
+            })
+        }
     }
 }

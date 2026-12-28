@@ -212,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh --headless                 run a terminal server without a TUI\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <selector> [--wait <seconds>] [--json]\n                                  capture a live terminal screen as plain text\n  gevh terminal run <selector> <text> [--wait <seconds>]\n                                  submit text followed by Enter\n  gevh terminal send <selector> <text>\n                                  submit text without an extra Enter\n  gevh terminal key <selector> <key>\n                                  send a keyboard action\n  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]\n                                  create a detached terminal (auto-starts a headless server if none runs)\n  gevh terminal kill <selector> [--json]\n                                  terminate a terminal\n  gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]\n                                  wait for terminal exit or visible-screen pattern\n  gevh terminal events [--instance <prefix>]\n                                  stream terminal lifecycle events as NDJSON\n  gevh terminal server stop [<selector>] [--json]\n                                  stop a running gevh instance and its terminals\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh --headless                 run a terminal server without a TUI\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <selector> [--wait <seconds>] [--json]\n                                  capture a live terminal screen as plain text\n  gevh terminal run <selector> <text> [--wait <seconds>]\n                                  submit text followed by Enter\n  gevh terminal send <selector> <text>\n                                  submit text without an extra Enter\n  gevh terminal key <selector> <key>\n                                  send a keyboard action\n  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]\n                                  create a detached terminal (auto-starts a headless server if none runs)\n  gevh terminal kill <selector> [--json]\n                                  terminate a terminal\n  gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]\n                                  wait for terminal exit or visible-screen pattern\n  gevh terminal events [--instance <prefix>]\n                                  stream terminal lifecycle events as NDJSON\n  gevh terminal frames <selector> [--instance <prefix>]\n                                  stream live terminal screen snapshots as NDJSON\n  gevh terminal server stop [<selector>] [--json]\n                                  stop a running gevh instance and its terminals\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
@@ -452,6 +452,7 @@ fn run_headless<E: Fn() -> bool>(app: &mut App, app_ipc: &mut AppIpc, stop: E) {
             break;
         }
         let _ = app.tick();
+        app_ipc.publish_terminal_frames(app);
         if app.quit || stop() {
             break;
         }
@@ -1170,6 +1171,9 @@ where
         let defer_tick = input_ready && app.snapshot().is_some();
         if !defer_tick {
             dirty |= app.tick();
+            if let Some(ipc) = app_ipc.as_deref_mut() {
+                ipc.publish_terminal_frames(app);
+            }
         }
         if input_ready {
             let ev = match pending.take() {
@@ -1266,6 +1270,9 @@ where
         }
         if defer_tick {
             dirty |= app.tick();
+            if let Some(ipc) = app_ipc.as_deref_mut() {
+                ipc.publish_terminal_frames(app);
+            }
         }
     }
     Ok(())

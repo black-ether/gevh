@@ -75,6 +75,9 @@ pub enum Operation {
     },
     Stop,
     Subscribe,
+    SubscribeFrames {
+        terminal: QualifiedTerminalId,
+    },
 }
 
 /// Transport-neutral domain result returned by a dispatcher.
@@ -411,6 +414,13 @@ impl WireRequest {
             text: None,
             key: None,
         }
+    }
+
+    pub(super) fn subscribe_frames(terminal: &QualifiedTerminalId) -> Self {
+        let mut request = Self::subscribe(terminal.instance_id());
+        request.op = "subscribe_frames".into();
+        request.id = Some(terminal.to_string());
+        request
     }
 }
 
@@ -1098,6 +1108,16 @@ pub(super) fn validate_request(
             }
             Ok(Operation::Subscribe)
         }
+        "subscribe_frames" => {
+            if request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "subscribe_frames request must not include input fields",
+                ));
+            }
+            let terminal = parse_request_terminal(&request, server_instance, "subscribe_frames")?;
+            Ok(Operation::SubscribeFrames { terminal })
+        }
         other => Err(WireError::new(
             WireErrorCode::UnknownOperation,
             format!("unknown operation {other:?}"),
@@ -1172,6 +1192,13 @@ pub(super) fn serialize_response(
     response: &WireResponse,
     limit: usize,
 ) -> Result<Vec<u8>, WireError> {
+    serialize_bounded(response, limit)
+}
+
+pub(super) fn serialize_bounded(
+    response: &impl Serialize,
+    limit: usize,
+) -> Result<Vec<u8>, WireError> {
     let mut writer = LimitedWriter::new(limit);
     match serde_json::to_writer(&mut writer, response) {
         Ok(()) if !writer.exceeded => Ok(writer.buffer),
@@ -1195,7 +1222,8 @@ pub(super) fn response_limit(operation: &Operation) -> usize {
         | Operation::New { .. }
         | Operation::Kill { .. }
         | Operation::Stop
-        | Operation::Subscribe => MAX_LIST_RESPONSE_BYTES,
+        | Operation::Subscribe
+        | Operation::SubscribeFrames { .. } => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
     }
 }
@@ -1248,16 +1276,7 @@ pub(super) fn decode_response(
     expected_instance: &InstanceId,
     expected_operation: &Operation,
 ) -> Result<ResponseOutcome, WireError> {
-    let max_body = match expected_operation {
-        Operation::List
-        | Operation::ListStatus
-        | Operation::Input { .. }
-        | Operation::New { .. }
-        | Operation::Kill { .. }
-        | Operation::Stop
-        | Operation::Subscribe => MAX_LIST_RESPONSE_BYTES,
-        Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
-    };
+    let max_body = response_limit(expected_operation);
     if body.len() > max_body {
         return Err(WireError::new(
             WireErrorCode::TooLarge,
@@ -1485,7 +1504,7 @@ impl WireEventSummary {
 }
 
 #[derive(Serialize)]
-struct WireEventTerminal {
+pub(super) struct WireEventTerminal {
     id: String,
     instance_id: String,
     #[serde(flatten)]
@@ -1493,7 +1512,11 @@ struct WireEventTerminal {
 }
 
 impl WireEventTerminal {
-    fn from_domain(instance_id: &InstanceId, summary: &TerminalSummary, headless: bool) -> Self {
+    pub(super) fn from_domain(
+        instance_id: &InstanceId,
+        summary: &TerminalSummary,
+        headless: bool,
+    ) -> Self {
         Self {
             id: QualifiedTerminalId::new(instance_id.clone(), summary.id).to_string(),
             instance_id: instance_id.to_string(),
@@ -1641,6 +1664,53 @@ pub(super) fn serialize_event(
 pub(super) enum EventFrame {
     Event { event_type: String, body: Vec<u8> },
     Error(WireError),
+}
+
+/// Decode only the envelope. Serde skips the cell array and the caller can
+/// forward the original bytes directly to stdout.
+pub(super) fn decode_screen_frame(
+    body: Vec<u8>,
+    expected_instance: &InstanceId,
+) -> Result<EventFrame, WireError> {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        v: Option<u16>,
+        seq: Option<u64>,
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+    }
+
+    let bad_json =
+        |error: serde_json::Error| WireError::new(WireErrorCode::BadRequest, error.to_string());
+    let header: Header<'_> = serde_json::from_slice(&body).map_err(bad_json)?;
+    if let Some(version) = header.v {
+        let response: WireResponse = serde_json::from_slice(&body).map_err(bad_json)?;
+        if version != PROTOCOL_VERSION {
+            return Err(WireError::new(
+                WireErrorCode::UnsupportedVersion,
+                "response protocol version mismatch",
+            ));
+        }
+        if &response.instance_id != expected_instance {
+            return Err(WireError::new(
+                WireErrorCode::InstanceMismatch,
+                "response came from a different gevh instance",
+            ));
+        }
+        if let (None, Some(error)) = (response.result, response.error) {
+            return Ok(EventFrame::Error(error));
+        }
+    }
+    match (header.seq, header.kind) {
+        (Some(_), Some(kind)) => Ok(EventFrame::Event {
+            event_type: kind.to_owned(),
+            body,
+        }),
+        _ => Err(WireError::new(
+            WireErrorCode::BadRequest,
+            "screen frame is missing seq or type",
+        )),
+    }
 }
 
 pub(super) fn decode_event_frame(

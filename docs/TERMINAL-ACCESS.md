@@ -16,6 +16,7 @@ gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-
 gevh terminal kill <selector> [--json]
 gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
 gevh terminal events [--instance <prefix>]
+gevh terminal frames <selector> [--instance <prefix>]
 gevh terminal server stop [<selector>] [--json]
 ```
 
@@ -24,8 +25,8 @@ start the TUI. Use `gevh --headless` to start a terminal server without a
 window; a TUI instance is not required. `terminal new` is the one exception
 that can start a server for you: from a cold start it auto-starts a detached
 headless server (see below). Every other terminal command, including `list`,
-`capture`, `run`, `send`, `key`, `kill`, `wait`, `events` and `server stop`,
-never spawns a server; `wait` and `events` confirm no running instance with
+`capture`, `run`, `send`, `key`, `kill`, `wait`, `events`, `frames` and
+`server stop`, never spawns a server. `wait`, `events` and `frames` report no running instance with
 exit code 3 and never create a terminal or server.
 
 ## Headless server
@@ -50,8 +51,9 @@ has no terminals); `list --json` adds `"headless": true` to its terminal
 entries and an additive `instances` array with `instance_id` and `headless`.
 Non-headless descriptors and output keep their previous shape. Existing
 clients continue to use the v1 protocol; a new client talking to an older
-server receives the structured `unknown_operation` error for `server stop`
-and `subscribe` (with a clear non-zero CLI failure for `terminal events`).
+server can return the structured `unknown_operation` error for `server stop`,
+`subscribe` (`terminal events`) or `subscribe_frames` (`terminal frames`).
+The client reports it on stderr and exits nonzero.
 Subscriptions do not change the descriptor or discovery shape.
 
 `gevh terminal server stop` stops one running instance, including a TUI
@@ -226,18 +228,72 @@ terminal identity even if its name changes meanwhile.
   A terminal's `terminal_exited` always precedes its `terminal_removed`
   (including `kill`); dismissing/removing an already-exited terminal emits only
   `terminal_removed` because `terminal_exited` already fired. Renames/title
-  changes, placement changes, output and input are not v1 events. Output
-  streaming/attach is not included. Unknown future event types and additive
+  changes, placement changes, output and input are not v1 events. Unknown
+  future event types and additive
   payload fields must be skippable: consumers should dispatch on `type` and
   ignore types/fields they do not recognize while still advancing on `seq`.
 
-  V1 caps: at most 8 simultaneous subscribers, independent of the 4 request
-  connection slots and 4 transport workers. Each subscriber has a bounded queue
+  V1 caps: at most 8 simultaneous subscriptions shared by `events` and
+  `frames`, independent of the 4 request connection slots and 4 transport
+  workers. Each event subscriber has a bounded queue
   of 64 events or 256 KiB; a subscriber that falls behind is disconnected
   rather than blocking application ticks, input delivery, other subscribers or
   ordinary request commands, which keep full request capacity. Established
   subscriptions are exempt from the request connection deadline; a disconnected
   client's subscriber slot is freed promptly even when no events occur.
+- `frames <selector> [--instance <prefix>]` streams full live screen
+  snapshots as NDJSON, one JSON object per line, flushed per message. With
+  multiple running instances, use `--instance` with a unique 8–32 character
+  lowercase hexadecimal instance prefix. Without it, the command reports
+  the ambiguous instance ids and exits 2. The terminal selector is resolved
+  within that instance with the same rules as `capture`. The client exits 3
+  with no running instance, 6 for an unknown terminal and 5 for a failed-start
+  terminal.
+
+  The first message is `{"type":"subscribed","seq":N,"terminal":{...}}`.
+  The terminal summary has the same fields as a terminal in `list --json`.
+  The next message is the current full frame.
+
+  ```text
+  {"type":"frame","seq":N,"cols":C,"rows":R,"cursor":[x,y],"scrollback":S,"history":H,"lines":[[cell,...],...]}
+  {"t":"text","fg":color,"bg":color,"m":modifier_bits,"w":false,"wc":false,"s":false}
+  ```
+
+  The frame has `rows` physical rows with `cols` cells each. Cursor
+  coordinates are zero-based and the cursor is `null` when hidden.
+  `scrollback` is the viewport offset in rows and is zero for the live
+  view. `history` is the number of available history rows. A cell contains
+  its UTF-8 text (including combining marks), foreground, optional
+  background (`null` if absent), modifier bits, wide-glyph flag (`w`),
+  continuation flag (`wc`) and selection flag (`s`, false in the live
+  stream). Modifier bits are the ratatui mask. The emulator emits bold (1),
+  italic (4), underline (8) and reverse (64).
+
+  Colors are unsigned integers. Values 0 through 15 name Black, Red, Green,
+  Yellow, Blue, Magenta, Cyan, Gray, DarkGray, LightRed, LightGreen,
+  LightYellow, LightBlue, LightMagenta, LightCyan and White, in that order.
+  Value 16 means Reset. An Indexed color is `17 + index` (17–272).
+  An RGB color is `273 + (red * 65536 + green * 256 + blue)`. These ranges
+  preserve the distinction between named, indexed and exact RGB colors.
+
+  Ordinary frames are produced on application ticks when the emulator may
+  have changed. Each frame is a full replacement and `seq` increases
+  within a subscription. A gap means one or more frames were replaced
+  before delivery. An idle screen produces no output. Each subscriber has a
+  single replaceable ordinary frame slot and an ordered queue for the
+  initial and final messages. A write stalled past 250 ms closes that
+  subscription. Each IPC message is limited to 8 MiB. An oversized frame
+  closes the subscription with a structured `too_large` error and CLI
+  exit 9.
+
+  A terminal exit sends a final screen frame followed by
+  `{"type":"terminal_exited","seq":N,"exit_code":C,"exit_signal":S}`.
+  The code is the process exit code, or `128+signal` for Unix signal deaths.
+  The signal is the canonical name and number (for example `"SIGKILL (9)"`)
+  or `null`. Graceful server shutdown closes open streams with
+  `{"type":"server_stopping","seq":N}`. Either notice, Ctrl+C or a closed
+  stdout pipe ends the client with exit 0. If the stream closes without a
+  terminal or server notice, the client exits 5 and explains on stderr.
 - `server stop` stops one running gevh instance after terminating all owned
   terminals and removing its descriptor; its plain receipt names the instance
   id and `--json` prints `{"instance_id": "..."}`. With no selector it rejects
@@ -254,7 +310,7 @@ access, no accounts and no per-request approval.
 
 Terminal content may be sensitive, and it is not encrypted between
 processes of the same user. Any program running as your user can list,
-capture, subscribe to lifecycle events, type into, create and kill terminals
+capture, stream screens, subscribe to lifecycle events, type into, create and kill terminals
 — the same trust you already place in programs that can read your files and
 session recordings. Do not
 run gevh terminals containing secrets you would not expose to other
@@ -268,7 +324,7 @@ same-user processes.
 | 2 | Invalid command line or malformed terminal identifier |
 | 3 | No running gevh instance |
 | 4 | A live instance reported an empty terminal inventory |
-| 5 | Terminal exists as an unavailable placeholder (failed start) |
+| 5 | Terminal unavailable, or an established `events` or `frames` stream closed unexpectedly |
 | 6 | Qualified terminal or instance identity is stale/unknown |
 | 7 | Discovery could not run (I/O or runtime-root failure) |
 | 8 | Discovery or request deadline exceeded, or `wait` timeout (no stdout receipt) |

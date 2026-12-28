@@ -14,7 +14,7 @@ use super::discovery::{
     allocate_instance_directory, build_descriptor, build_descriptor_with_headless,
     write_instance_descriptor, DiscoveredInstance, InstanceDescriptor,
 };
-use super::identity::InstanceId;
+use super::identity::{InstanceId, QualifiedTerminalId};
 use super::protocol::{
     self, FrameError, Operation, OperationResult, TerminalEventPayload, WireError, WireErrorCode,
     WireResponse, MAX_CONCURRENT_CONNECTIONS, MAX_PENDING_REQUESTS, MAX_PENDING_RESPONSES,
@@ -240,6 +240,10 @@ impl PendingSubscription {
     fn take(&mut self) -> Option<SubscriptionTarget> {
         self.target.take()
     }
+
+    pub(super) fn terminal(&self) -> Option<&QualifiedTerminalId> {
+        self.target.as_ref()?.terminal.as_ref()
+    }
 }
 
 struct QueuedOperation {
@@ -331,10 +335,12 @@ impl Drop for SubscriberPermit {
 }
 
 struct SubscriberQueueState {
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<Arc<Vec<u8>>>,
+    latest: Option<Arc<Vec<u8>>>,
     bytes: usize,
     closing: bool,
     lagged: bool,
+    initialized: bool,
 }
 
 struct SubscriberQueue {
@@ -347,9 +353,11 @@ impl SubscriberQueue {
         Self {
             state: Mutex::new(SubscriberQueueState {
                 frames: VecDeque::new(),
+                latest: None,
                 bytes: 0,
                 closing: false,
                 lagged: false,
+                initialized: false,
             }),
             ready: Condvar::new(),
         }
@@ -359,14 +367,104 @@ impl SubscriberQueue {
 struct RegisteredSubscriber {
     id: u64,
     queue: Arc<SubscriberQueue>,
+    events: bool,
 }
 
 struct SubscriptionTarget {
     id: u64,
+    terminal: Option<QualifiedTerminalId>,
     stream: Arc<dyn LocalStream>,
     queue: Arc<SubscriberQueue>,
     _permit: SubscriberPermit,
     _registration: StreamRegistration,
+}
+
+#[derive(Clone)]
+pub(super) struct FrameSink(Weak<SubscriberQueue>);
+
+impl FrameSink {
+    #[cfg(test)]
+    pub(super) fn for_test() -> (Self, impl Fn() -> Option<Arc<Vec<u8>>>) {
+        let queue = Arc::new(SubscriberQueue::new());
+        let sink = Self(Arc::downgrade(&queue));
+        (sink, move || {
+            let mut state = queue.state.lock().unwrap();
+            state.frames.pop_front().or_else(|| state.latest.take())
+        })
+    }
+
+    /// None indicates that the transport has closed or is draining its last message.
+    pub(super) fn initialized(&self) -> Option<bool> {
+        let queue = self.0.upgrade()?;
+        let state = queue
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (!state.closing).then_some(state.initialized)
+    }
+
+    pub(super) fn publish(
+        &self,
+        subscribed: Option<Arc<Vec<u8>>>,
+        frame: Option<Arc<Vec<u8>>>,
+        end: Option<Arc<Vec<u8>>>,
+    ) {
+        let Some(queue) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = queue
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.closing {
+            return;
+        }
+        if let Some(subscribed) = subscribed {
+            state.initialized = true;
+            state.frames.push_back(subscribed);
+            state.frames.extend(frame);
+        } else if end.is_some() {
+            state.frames.extend(frame);
+        } else {
+            state.latest = frame;
+        }
+        if let Some(end) = end {
+            state.latest = None;
+            state.frames.push_back(end);
+            state.closing = true;
+        }
+        queue.ready.notify_one();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn screen_queue_replaces_ordinary_frames_and_preserves_initial_and_final_order() {
+    let queue = Arc::new(SubscriberQueue::new());
+    let sink = FrameSink(Arc::downgrade(&queue));
+    let body = |seq| Arc::new(vec![seq]);
+    sink.publish(Some(body(1)), Some(body(2)), None);
+    let latest = body(8);
+    for seq in 3..8 {
+        sink.publish(None, Some(body(seq)), None);
+    }
+    sink.publish(None, Some(Arc::clone(&latest)), None);
+    {
+        let mut state = queue.state.lock().unwrap();
+        assert_eq!(state.frames.pop_front().unwrap().as_slice(), &[1]);
+        assert_eq!(state.frames.pop_front().unwrap().as_slice(), &[2]);
+        let next = state.latest.take().unwrap();
+        assert!(Arc::ptr_eq(&latest, &next));
+        assert_eq!(next.as_slice(), &[8]);
+    }
+    sink.publish(None, Some(body(9)), None);
+    sink.publish(None, Some(body(10)), Some(body(11)));
+    let mut state = queue.state.lock().unwrap();
+    assert!(state.closing);
+    assert!(state.latest.is_none());
+    assert_eq!(state.frames.pop_front().unwrap().as_slice(), &[10]);
+    assert_eq!(state.frames.pop_front().unwrap().as_slice(), &[11]);
+    assert!(state.frames.is_empty());
 }
 
 struct QueuedSubscription {
@@ -433,12 +531,13 @@ impl ServerContext {
         subscribers.retain(|subscriber| subscriber.id != id);
     }
 
-    fn close_subscribers(&self) {
+    fn close_subscribers(&self, events_only: bool) {
         let queues: Vec<Arc<SubscriberQueue>> = self
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
+            .filter(|subscriber| !events_only || subscriber.events)
             .map(|subscriber| Arc::clone(&subscriber.queue))
             .collect();
         for queue in queues {
@@ -472,6 +571,7 @@ impl ServerContext {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
+            .filter(|subscriber| subscriber.events)
             .map(|subscriber| Arc::clone(&subscriber.queue))
             .collect();
         for queue in subscribers {
@@ -498,7 +598,7 @@ impl ServerContext {
                 ) {
                     Ok(lagged) => {
                         state.bytes = lagged.len();
-                        state.frames.push_back(lagged);
+                        state.frames.push_back(Arc::new(lagged));
                     }
                     Err(_) => {}
                 }
@@ -507,7 +607,7 @@ impl ServerContext {
                 queue.ready.notify_all();
             } else {
                 state.bytes = state.bytes.saturating_add(frame.len());
-                state.frames.push_back(frame.to_vec());
+                state.frames.push_back(Arc::new(frame.to_vec()));
                 queue.ready.notify_one();
             }
         }
@@ -910,7 +1010,7 @@ impl TerminalServer {
 
     pub(crate) fn close_subscribers_after_drain(&self) {
         if let Some(inner) = self.inner.as_ref() {
-            inner.context.close_subscribers();
+            inner.context.close_subscribers(true);
         }
     }
 
@@ -945,7 +1045,7 @@ impl TerminalServer {
             target.stream.cancel();
             return;
         };
-        let context = Arc::clone(&inner.context);
+        let context = &inner.context;
         let seq = context.next_event_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let ts = crate::pty::now_utc_rfc3339();
         let Ok(body) = protocol::serialize_event(
@@ -967,8 +1067,35 @@ impl TerminalServer {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.bytes = body.len();
-            state.frames.push_back(body);
+            state.frames.push_back(Arc::new(body));
         }
+        Self::start_subscriber(context, target);
+    }
+
+    pub(super) fn register_frame_subscription(
+        &self,
+        mut pending: PendingSubscription,
+    ) -> Option<FrameSink> {
+        let target = pending.take()?;
+        let context = &self.inner.as_ref()?.context;
+        let sink = FrameSink(Arc::downgrade(&target.queue));
+        Self::start_subscriber(context, target);
+        Some(sink)
+    }
+
+    pub(super) fn reject_subscription(&self, pending: PendingSubscription, error: WireError) {
+        let Some(sink) = self.register_frame_subscription(pending) else {
+            return;
+        };
+        let body = protocol::serialize_response(
+            &WireResponse::error(self.instance_id().expect("active server"), error),
+            MAX_RESPONSE_FRAME_BYTES,
+        )
+        .expect("bounded subscription error");
+        sink.publish(None, None, Some(Arc::new(body)));
+    }
+
+    fn start_subscriber(context: &Arc<ServerContext>, target: SubscriptionTarget) {
         let target_id = target.id;
         context
             .subscribers
@@ -977,9 +1104,10 @@ impl TerminalServer {
             .push(RegisteredSubscriber {
                 id: target_id,
                 queue: Arc::clone(&target.queue),
+                events: target.terminal.is_none(),
             });
         context.prune_subscriber_threads();
-        let writer_context = Arc::clone(&context);
+        let writer_context = Arc::clone(context);
         match thread::Builder::new()
             .name("gevh-ipc-subscriber".into())
             .spawn(move || subscriber_writer_loop(writer_context, target))
@@ -1004,7 +1132,7 @@ impl TerminalServer {
             return;
         };
         inner.stop.store(true, Ordering::Release);
-        inner.context.close_subscribers();
+        inner.context.close_subscribers(false);
         inner.context.cancel_active_streams();
         inner.context.close_queued();
         inner.context.wake_workers();
@@ -1013,7 +1141,7 @@ impl TerminalServer {
         if let Some(listener) = inner.listener.take() {
             join_bounded(listener, join_deadline);
         }
-        inner.context.close_subscribers();
+        inner.context.close_subscribers(false);
         inner.context.cancel_active_streams();
         inner.context.close_queued();
         for worker in inner.workers.drain(..) {
@@ -1134,6 +1262,7 @@ fn subscriber_writer_loop(context: Arc<ServerContext>, target: SubscriptionTarge
         queue,
         _permit,
         _registration,
+        ..
     } = target;
     loop {
         let frame = {
@@ -1141,7 +1270,7 @@ fn subscriber_writer_loop(context: Arc<ServerContext>, target: SubscriptionTarge
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.frames.is_empty() && !state.closing {
+            if state.frames.is_empty() && state.latest.is_none() && !state.closing {
                 let (guard, _) = queue
                     .ready
                     .wait_timeout(state, SUBSCRIBER_POLL_INTERVAL)
@@ -1150,6 +1279,8 @@ fn subscriber_writer_loop(context: Arc<ServerContext>, target: SubscriptionTarge
             }
             if let Some(frame) = state.frames.pop_front() {
                 state.bytes = state.bytes.saturating_sub(frame.len());
+                Some(frame)
+            } else if let Some(frame) = state.latest.take() {
                 Some(frame)
             } else if state.closing {
                 None
@@ -1319,8 +1450,14 @@ fn handle_connection(context: &Arc<ServerContext>, connection: Connection) -> bo
     if context.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
         return false;
     }
-    if matches!(operation, Operation::Subscribe) {
-        return handle_subscribe_request(context, &stream, stream_id, deadline);
+    match operation {
+        Operation::Subscribe => {
+            return handle_subscribe_request(context, &stream, stream_id, deadline, None);
+        }
+        Operation::SubscribeFrames { terminal } => {
+            return handle_subscribe_request(context, &stream, stream_id, deadline, Some(terminal));
+        }
+        _ => {}
     }
 
     let (reply, reply_rx) = mpsc::sync_channel(1);
@@ -1448,6 +1585,7 @@ fn handle_subscribe_request(
     stream: &Arc<dyn LocalStream>,
     stream_id: u64,
     deadline: Instant,
+    terminal: Option<QualifiedTerminalId>,
 ) -> bool {
     if context.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
         return false;
@@ -1458,7 +1596,7 @@ fn handle_subscribe_request(
             stream,
             WireError::new(
                 WireErrorCode::Busy,
-                "subscriber limit reached; retry when fewer event streams are attached",
+                "subscriber limit reached; retry when fewer streams are attached",
             ),
             deadline,
         );
@@ -1467,6 +1605,7 @@ fn handle_subscribe_request(
     let id = context.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
     let target = SubscriptionTarget {
         id,
+        terminal,
         stream: Arc::clone(stream),
         queue: Arc::new(SubscriberQueue::new()),
         _permit: permit,

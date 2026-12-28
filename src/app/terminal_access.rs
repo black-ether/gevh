@@ -363,6 +363,30 @@ impl ShellId {
 }
 
 impl App {
+    pub(crate) fn terminal_frame_source(
+        &self,
+        id: ShellId,
+    ) -> Result<crate::pty::TerminalFrameSource, TerminalAccessError> {
+        self.ws
+            .shells
+            .get(&id)
+            .map(|tab| tab.frame_source())
+            .ok_or_else(|| {
+                if self.ws.missing_shells.contains_key(&id) {
+                    TerminalAccessError::UnavailableTerminal { id }
+                } else {
+                    TerminalAccessError::UnknownTerminal { id }
+                }
+            })
+    }
+
+    pub(crate) fn terminal_frame_reader_finished(&self, id: ShellId) -> bool {
+        self.ws
+            .shells
+            .get(&id)
+            .is_none_or(|tab| tab.reader_finished())
+    }
+
     /// Enumerate existing terminal resources (live processes and unavailable
     /// placeholders), in creation order. Shared resources appear once because
     /// they are one entry in `Workspace::shells`. Pending restoration

@@ -371,6 +371,33 @@ pub(crate) fn subscribe_events(
     instance: &DiscoveredInstance,
     timeout: Duration,
 ) -> Result<EventStream, ClientError> {
+    subscribe(
+        instance,
+        WireRequest::subscribe(instance.instance_id()),
+        timeout,
+        false,
+    )
+}
+
+pub(crate) fn subscribe_frames(
+    instance: &DiscoveredInstance,
+    terminal: &QualifiedTerminalId,
+    timeout: Duration,
+) -> Result<EventStream, ClientError> {
+    subscribe(
+        instance,
+        WireRequest::subscribe_frames(terminal),
+        timeout,
+        true,
+    )
+}
+
+fn subscribe(
+    instance: &DiscoveredInstance,
+    request: WireRequest,
+    timeout: Duration,
+    screen: bool,
+) -> Result<EventStream, ClientError> {
     if timeout.is_zero() {
         return Err(ClientError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -386,13 +413,12 @@ pub(crate) fn subscribe_events(
         ))
     })?;
     let stream = transport::connect(instance.endpoint(), deadline)?;
-    let request = WireRequest::subscribe(instance.instance_id());
     let body = protocol::encode_request(&request).map_err(ClientError::Protocol)?;
     protocol::write_frame(stream.as_ref(), &body, MAX_REQUEST_FRAME_BYTES, deadline)
         .map_err(map_frame_error)?;
     let body = protocol::read_frame(stream.as_ref(), MAX_RESPONSE_FRAME_BYTES, deadline)
         .map_err(map_frame_error)?;
-    match protocol::decode_event_frame(&body, instance.instance_id()) {
+    match decode_subscription(body, instance.instance_id(), screen) {
         Ok(EventFrame::Error(error)) => {
             stream.cancel();
             Err(ClientError::Protocol(error))
@@ -424,6 +450,35 @@ pub(crate) fn read_event_stream(
     expected_instance: &InstanceId,
     timeout: Duration,
 ) -> EventStreamRead {
+    read_subscription(stream, expected_instance, timeout, false)
+}
+
+pub(crate) fn read_frame_stream(
+    stream: &Arc<dyn transport::LocalStream>,
+    expected_instance: &InstanceId,
+    timeout: Duration,
+) -> EventStreamRead {
+    read_subscription(stream, expected_instance, timeout, true)
+}
+
+fn decode_subscription(
+    body: Vec<u8>,
+    expected_instance: &InstanceId,
+    screen: bool,
+) -> Result<EventFrame, WireError> {
+    if screen {
+        protocol::decode_screen_frame(body, expected_instance)
+    } else {
+        protocol::decode_event_frame(&body, expected_instance)
+    }
+}
+
+fn read_subscription(
+    stream: &Arc<dyn transport::LocalStream>,
+    expected_instance: &InstanceId,
+    timeout: Duration,
+    screen: bool,
+) -> EventStreamRead {
     let deadline = match Instant::now().checked_add(timeout) {
         Some(deadline) => deadline,
         None => {
@@ -438,7 +493,7 @@ pub(crate) fn read_event_stream(
         Err(FrameError::Closed) => return EventStreamRead::Closed,
         Err(error) => return EventStreamRead::Error(map_frame_error(error)),
     };
-    match protocol::decode_event_frame(&body, expected_instance) {
+    match decode_subscription(body, expected_instance, screen) {
         Ok(EventFrame::Event { event_type, body }) => EventStreamRead::Event { event_type, body },
         Ok(EventFrame::Error(error)) => EventStreamRead::Error(ClientError::Protocol(error)),
         Err(error) => EventStreamRead::Error(ClientError::Protocol(error)),
