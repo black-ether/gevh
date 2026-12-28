@@ -11,7 +11,7 @@ use std::path::Path;
 use std::ptr::{addr_of, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
@@ -769,6 +769,8 @@ pub(crate) struct Acceptor {
     sid_string: String,
     stop_event: Arc<OwnedHandle>,
     listening: Option<OwnedHandle>,
+    #[cfg(test)]
+    busy_retries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub(crate) struct AcceptorWake {
@@ -797,22 +799,46 @@ pub(crate) fn bind(endpoint: &str, max_instances: usize) -> io::Result<(Acceptor
             sid_string,
             stop_event: Arc::clone(&stop_event),
             listening: Some(listening),
+            #[cfg(test)]
+            busy_retries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         },
         AcceptorWake { stop_event },
     ))
 }
 
 impl Acceptor {
-    fn replace_listening(&mut self) -> io::Result<()> {
-        let next = create_pipe_instance(
-            &self.pipe_name,
-            false,
-            self.max_instances,
-            &self.sid,
-            &self.sid_string,
-        )?;
-        self.listening = Some(next);
-        Ok(())
+    fn replace_listening(&mut self, stop: &AtomicBool) -> io::Result<bool> {
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            match create_pipe_instance(
+                &self.pipe_name,
+                false,
+                self.max_instances,
+                &self.sid,
+                &self.sid_string,
+            ) {
+                Ok(next) => {
+                    self.listening = Some(next);
+                    return Ok(true);
+                }
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    // All configured pipe instances are momentarily occupied.
+                    // Keep the accepted instance open and retry for a free
+                    // slot instead of stopping the listener.
+                    #[cfg(test)]
+                    self.busy_retries.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn busy_retries(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.busy_retries)
     }
 
     pub(crate) fn accept(&mut self, stop: &AtomicBool) -> io::Result<Option<Arc<dyn LocalStream>>> {
@@ -888,7 +914,9 @@ impl Acceptor {
                     // The client connected and vanished before the server could
                     // accept it. Replace the listening instance and continue.
                     drop(handle);
-                    self.replace_listening()?;
+                    if !self.replace_listening(stop)? {
+                        return Ok(None);
+                    }
                     continue;
                 }
                 return Err(io::Error::from_raw_os_error(error as i32));
@@ -900,7 +928,14 @@ impl Acceptor {
                 }
                 return Ok(None);
             }
-            self.replace_listening()?;
+            if !self.replace_listening(stop)? {
+                // SAFETY: stop was requested while waiting for pipe capacity;
+                // disconnect the accepted instance before closing it.
+                unsafe {
+                    DisconnectNamedPipe(handle.raw());
+                }
+                return Ok(None);
+            }
             if verify_local_client(&handle).is_err() {
                 // A disconnected or non-local client is rejected without
                 // terminating the listener or losing the next instance.
@@ -1121,6 +1156,58 @@ mod tests {
                 "DACL must reject {sid_text}"
             );
         }
+    }
+
+    #[test]
+    fn pipe_busy_during_listener_replacement_recovers() {
+        use std::thread;
+
+        let endpoint = format!("{PIPE_PREFIX}selftest-busy-{}", InstanceId::generate());
+        let stop = AtomicBool::new(false);
+        let (mut acceptor, _wake) = bind(&endpoint, 2).expect("bind saturated test pipe");
+        let next_deadline = || Instant::now() + Duration::from_secs(2);
+
+        // First accept leaves the accepted instance plus one replacement
+        // listening instance, filling both allowed pipe instances.
+        let client1 = connect(&endpoint, next_deadline()).expect("first client");
+        let server1 = acceptor
+            .accept(&stop)
+            .expect("first accept")
+            .expect("first server stream");
+        let client2 = connect(&endpoint, next_deadline()).expect("second client");
+
+        // Accepting the second connection must try to create a third pipe
+        // instance while both slots are occupied, hit ERROR_PIPE_BUSY, and wait
+        // for an existing instance to close instead of stopping the listener.
+        let retries = acceptor.busy_retries();
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let release = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while retries.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let _ = observed_tx.send(retries.load(Ordering::Relaxed) > 0);
+            drop(server1);
+        });
+        let accepted2 = acceptor
+            .accept(&stop)
+            .expect("second accept must recover from pipe busy")
+            .expect("second server stream");
+        assert!(
+            observed_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("accept did not encounter saturated pipe instances"),
+            "second accept did not exercise transient ERROR_PIPE_BUSY"
+        );
+        release.join().expect("release thread");
+        assert!(
+            connect(&endpoint, next_deadline()).is_ok(),
+            "listener did not retain a connectable replacement instance"
+        );
+
+        drop(accepted2);
+        drop(client2);
+        drop(client1);
     }
 
     #[test]

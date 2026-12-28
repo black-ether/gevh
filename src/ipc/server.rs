@@ -449,7 +449,10 @@ impl TerminalServer {
         let max_pipe_instances = limits
             .max_connections
             .saturating_add(MAX_EXCESS_CONNECTION_QUEUE)
-            .saturating_add(2);
+            // Bounded server-side pipe handles that can coexist with the
+            // listener: one accepted during replacement, one excess stream
+            // being drained by the reject worker, and one listening instance.
+            .saturating_add(3);
         let (acceptor, wake) = match transport::bind(&descriptor.endpoint, max_pipe_instances) {
             Ok(bound) => bound,
             Err(error) => {
