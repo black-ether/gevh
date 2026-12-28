@@ -2,6 +2,21 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to test
+        required: true
+        type: choice
+        options:
+          - Windows x64
+          - Linux x64
+          - macOS ARM64
+          - macOS x64
+      test_filter:
+        description: Optional cargo test name filter
+        required: false
+        default: ""
+        type: string
   push:
   pull_request:
 
@@ -17,6 +32,7 @@ env:
 
 jobs:
   build-and-test:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -58,3 +74,33 @@ jobs:
       - name: Release build
         if: ${{ !cancelled() }}
         run: cargo build --locked --release --all-targets
+
+  targeted-test:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    name: ${{ inputs.platform }}
+    runs-on: ${{ inputs.platform == 'Windows x64' && 'windows-latest' || inputs.platform == 'Linux x64' && 'ubuntu-24.04' || inputs.platform == 'macOS ARM64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ inputs.platform }}
+
+      - name: Test (filtered)
+        if: ${{ runner.os != 'Windows' && inputs.test_filter != '' }}
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: cargo test --locked --all-targets -- "$TEST_FILTER"
+
+      - name: Test (filtered, Windows)
+        if: ${{ runner.os == 'Windows' && inputs.test_filter != '' }}
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: cargo test --locked --all-targets -- "$env:TEST_FILTER"
+
+      - name: Test (unfiltered)
+        if: ${{ inputs.test_filter == '' }}
+        run: cargo test --locked --all-targets
