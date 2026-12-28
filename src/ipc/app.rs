@@ -290,8 +290,8 @@ fn execute(
     pending: &PendingOperation,
 ) -> Result<OperationResult, TerminalAccessError> {
     match pending.operation() {
-        Operation::List => Ok(OperationResult::List(app.list_terminals())),
-        Operation::Capture { terminal } => {
+        Operation::List | Operation::ListStatus => Ok(OperationResult::List(app.list_terminals())),
+        Operation::Capture { terminal } | Operation::CaptureStatus { terminal } => {
             if terminal.instance_id() != instance_id {
                 return Err(TerminalAccessError::UnknownTerminal {
                     id: terminal.shell_id(),

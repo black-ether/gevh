@@ -39,9 +39,9 @@ pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
 pub use terminal_access::{
     validate_terminal_geometry, PendingTerminalInput, TerminalAccessError, TerminalCapture,
-    TerminalCreateOptions, TerminalCreation, TerminalCursor, TerminalDimensions,
+    TerminalCreateOptions, TerminalCreation, TerminalCursor, TerminalDimensions, TerminalExit,
     TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalKey,
-    TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
+    TerminalPlacement, TerminalScreenRow, TerminalSignal, TerminalStatus, TerminalSummary,
     DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLUMNS,
     MAX_TERMINAL_ROWS,
 };

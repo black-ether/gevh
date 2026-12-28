@@ -14,6 +14,7 @@ gevh terminal send <selector> <text> [--json]
 gevh terminal key <selector> <key> [--json]
 gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
 gevh terminal kill <selector> [--json]
+gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
 gevh terminal server stop [<selector>] [--json]
 ```
 
@@ -22,8 +23,9 @@ start the TUI. Use `gevh --headless` to start a terminal server without a
 window; a TUI instance is not required. `terminal new` is the one exception
 that can start a server for you: from a cold start it auto-starts a detached
 headless server (see below). Every other terminal command, including `list`,
-`capture`, `run`, `send`, `key`, `kill` and `server stop`, keeps the no-instance
-behavior (exit code 3) and never spawns a server.
+`capture`, `run`, `send`, `key`, `kill`, `wait` and `server stop`, never spawns
+a server; `wait` in particular confirms no running instance with exit code 3
+and never creates a terminal or server.
 
 ## Headless server
 
@@ -111,7 +113,18 @@ terminal identity even if its name changes meanwhile.
 - `list` discovers running instances and prints every existing terminal
   inventory. The human-readable list shows terminal names first, retaining
   an abbreviated instance prefix plus shell id; prefixes start at eight
-  characters and extend when needed to distinguish running instances.
+  characters and extend when needed to distinguish running instances. Plain
+  output keeps its existing columns; `list --json` adds `exit_code`,
+  `exit_signal` and `exited_at` to every terminal object (`null` while running
+  or unavailable, populated once exited). `exit_code` is the raw portable-pty
+  `u32`; on Unix a signal death also records `exit_signal` as the canonical
+  signal name and number, for example `"SIGKILL (9)"`, and `exited_at` is an
+  RFC3339 UTC observation timestamp. Windows reports `exit_signal: null`.
+  A new client talking to an older server falls back to the old list shape and
+  reports exited terminals with null exit fields (exit code unknown) instead of
+  inventing a value; old clients keep working against a new server because the
+  legacy list/capture wire responses are unchanged and structured exit travels
+  on additive `list_status`/`capture_status` operations.
 - `capture` prints the live visible screen as UTF-8 text — the parsed
   screen as rendered, not raw PTY output and not scrollback. Plain capture
   trims trailing row spaces and outer blank rows while preserving internal
@@ -140,6 +153,35 @@ terminal identity even if its name changes meanwhile.
 - `kill` resolves one selector and terminates that terminal (or dismisses
   an exited/unavailable entry) without confirmation; its receipt names the
   canonical terminal id.
+- `wait` resolves one selector once to canonical identity (using the same
+  selector, ambiguity, incomplete-discovery and stale/unavailable rules as
+  `capture`/`kill`), then polls the existing server every ~75ms without holding
+  an IPC connection or subscribing to events. It never auto-starts a server and
+  never creates a terminal. An already-exited terminal returns immediately;
+  when discovery is complete with no running instance `wait` exits 3. The
+  default timeout is 300 seconds; `--timeout <seconds>` accepts a finite
+  nonnegative number and `--timeout 0` checks once without waiting. On timeout
+  `wait` writes no stdout receipt, names the selector and timeout on stderr,
+  and exits 8. On exit the plain stdout receipt is
+  `<qualified_id>\texited\t<code>` and the command's process exit code is the
+  terminal's exit code; a Unix signal death uses the shell convention
+  `128+signal` for `<code>` and appends `\tsignal <name> (<number>)` to the
+  receipt. `--json` prints `id`, `status` (`"exited"`), `exit_code`,
+  `exit_signal`, `exited_at` and `waited_ms`. If the terminal is
+  dismissed/killed-and-removed mid-wait the command exits 6 (stale); if the
+  server stops mid-wait it exits 5 (unavailable), with clear stderr and no
+  success receipt. Interrupting the waiting client does not signal or alter the
+  terminal.
+- `wait --pattern <text>` polls `capture` of the current visible screen until
+  it contains `<text>` as a plain, case-sensitive substring (no regex). A match
+  exits 0 with plain receipt `<qualified_id>\tmatched\t<pattern>` (JSON has
+  `id`, `status: "matched"`, `pattern` and `waited_ms`). If the terminal exits
+  before the substring appears, the command exits 6 and still prints an exit
+  receipt showing the terminal's exit code, so the caller learns both facts.
+  Pattern timeout behaves like the normal timeout (exit 8, no stdout receipt).
+  The honest limit: capture is only the current screen, so text that scrolls
+  off between polls can be missed; this waits for persistent states such as
+  `READY`, a prompt or `Finished`, not transient output.
 - `server stop` stops one running gevh instance after terminating all owned
   terminals and removing its descriptor; its plain receipt names the instance
   id and `--json` prints `{"instance_id": "..."}`. With no selector it rejects
@@ -172,9 +214,18 @@ same-user processes.
 | 5 | Terminal exists as an unavailable placeholder (failed start) |
 | 6 | Qualified terminal or instance identity is stale/unknown |
 | 7 | Discovery could not run (I/O or runtime-root failure) |
-| 8 | Discovery or a request exceeded its deadline; partial results may be shown |
+| 8 | Discovery or request deadline exceeded, or `wait` timeout (no stdout receipt) |
 | 9 | Other local IPC request/protocol or capture failure |
 | 10 | Input rejected before delivery (validation, queue full or exited) |
 | 11 | Input cancelled before delivery |
 | 12 | Input delivery failed or was only partially written |
 | 13 | Input delivery outcome unknown; never automatically retried |
+
+`gevh terminal wait` propagates the terminal's own exit code as its process
+exit code, so codes can collide with this client's status codes (notably a
+terminal exiting 8 versus a gevh wait timeout exiting 8). The receipt on stdout
+distinguishes them: a terminal exit (including code 8, or a pattern exit-before-
+match receipt on exit 6) writes a receipt, while a timeout exits 8 with stderr
+only and no receipt on stdout. Unix signal deaths use the conventional
+`128+signal` code, so `SIGKILL` (9) propagates as 137; `exit_signal` records the
+signal name and number and the plain receipt notes the signal.

@@ -12,20 +12,23 @@ use super::identity::{InstanceId, QualifiedIdError, QualifiedTerminalId};
 use super::transport::LocalStream;
 use crate::{
     ShellId, TerminalAccessError, TerminalCapture, TerminalCreateOptions, TerminalCreation,
-    TerminalCursor, TerminalDimensions, TerminalInputAction, TerminalInputOutcome,
-    TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalScreenRow, TerminalStatus,
-    TerminalSummary,
+    TerminalCursor, TerminalDimensions, TerminalExit, TerminalInputAction, TerminalInputOutcome,
+    TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalScreenRow, TerminalSignal,
+    TerminalStatus, TerminalSummary,
 };
 
 /// Version 1 remains wire-compatible across the additive terminal-control
 /// operations (`run`, `send`, `key`, `new`, `kill`, `stop`) and `list`/`capture`:
 /// existing requests and responses are unchanged, new clients on an older
 /// server receive a structured `unknown_operation` error, and old clients
-/// continue to work against a new server. `new` keeps its options JSON inside
-/// the existing `text` field so an older server's strict request decoder still
-/// reaches its unknown-operation response. Any incompatible shape or semantic
-/// change must bump this version and descriptor validation will reject
-/// mismatched instances.
+/// continue to work against a new server. Structured exit status is returned
+/// through the additive `list_status`/`capture_status` operations so the
+/// original `list`/`capture` response shapes remain byte-shape compatible with
+/// strict old decoders. `new` keeps its options JSON inside the existing
+/// `text` field so an older server's strict request decoder still reaches its
+/// unknown-operation response. Any incompatible shape or semantic change must
+/// bump this version and descriptor validation will reject mismatched
+/// instances.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Hard protocol and transport bounds. Each bound is independent.
@@ -46,7 +49,11 @@ pub const MAX_PENDING_RESPONSES: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     List,
+    ListStatus,
     Capture {
+        terminal: QualifiedTerminalId,
+    },
+    CaptureStatus {
         terminal: QualifiedTerminalId,
     },
     Input {
@@ -250,6 +257,17 @@ impl WireRequest {
         }
     }
 
+    pub(super) fn list_status(instance_id: &InstanceId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            op: "list_status".into(),
+            id: None,
+            text: None,
+            key: None,
+        }
+    }
+
     pub(super) fn discovery_probe(instance_id: &InstanceId) -> Self {
         // Version 0 is intentionally unsupported: a compatible server returns
         // a structured unsupported_version error carrying its instance id
@@ -269,6 +287,17 @@ impl WireRequest {
             v: PROTOCOL_VERSION,
             instance_id: terminal.instance_id().clone(),
             op: "capture".into(),
+            id: Some(terminal.to_string()),
+            text: None,
+            key: None,
+        }
+    }
+
+    pub(super) fn capture_status(terminal: &QualifiedTerminalId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: terminal.instance_id().clone(),
+            op: "capture_status".into(),
             id: Some(terminal.to_string()),
             text: None,
             key: None,
@@ -403,12 +432,42 @@ enum WirePlacement {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WireSignal {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    number: Option<u32>,
+}
+
+impl WireSignal {
+    fn from_domain(signal: &TerminalSignal) -> Self {
+        Self {
+            name: signal.name.clone(),
+            number: signal.number,
+        }
+    }
+
+    fn into_domain(self) -> TerminalSignal {
+        TerminalSignal {
+            name: self.name,
+            number: self.number,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireTerminalSummary {
     id: QualifiedTerminalId,
     title: String,
     status: WireStatus,
     dimensions: Option<WireDimensions>,
     placement: WirePlacement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_signal: Option<WireSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exited_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,7 +558,13 @@ enum WireResult {
     List {
         terminals: Vec<WireTerminalSummary>,
     },
+    ListStatus {
+        terminals: Vec<WireTerminalSummary>,
+    },
     Capture {
+        capture: WireCapture,
+    },
+    CaptureStatus {
         capture: WireCapture,
     },
     Input {
@@ -549,11 +614,28 @@ impl WireResponse {
                 result: Some(WireResult::List {
                     terminals: terminals
                         .into_iter()
-                        .map(|summary| WireTerminalSummary::from_domain(instance_id, summary))
+                        .map(|summary| {
+                            WireTerminalSummary::from_domain(instance_id, summary, false)
+                        })
                         .collect(),
                 }),
                 error: None,
             },
+            Ok(OperationResult::List(terminals)) if matches!(operation, Operation::ListStatus) => {
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::ListStatus {
+                        terminals: terminals
+                            .into_iter()
+                            .map(|summary| {
+                                WireTerminalSummary::from_domain(instance_id, summary, true)
+                            })
+                            .collect(),
+                    }),
+                    error: None,
+                }
+            }
             Ok(OperationResult::Capture(capture))
                 if matches!(operation, Operation::Capture { .. }) =>
             {
@@ -561,7 +643,19 @@ impl WireResponse {
                     v: PROTOCOL_VERSION,
                     instance_id: instance_id.clone(),
                     result: Some(WireResult::Capture {
-                        capture: WireCapture::from_domain(instance_id, capture),
+                        capture: WireCapture::from_domain(instance_id, capture, false),
+                    }),
+                    error: None,
+                }
+            }
+            Ok(OperationResult::Capture(capture))
+                if matches!(operation, Operation::CaptureStatus { .. }) =>
+            {
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::CaptureStatus {
+                        capture: WireCapture::from_domain(instance_id, capture, true),
                     }),
                     error: None,
                 }
@@ -617,8 +711,17 @@ impl WireResponse {
 }
 
 impl WireTerminalSummary {
-    fn from_domain(instance_id: &InstanceId, summary: TerminalSummary) -> Self {
+    fn from_domain(instance_id: &InstanceId, summary: TerminalSummary, include_exit: bool) -> Self {
         let id = QualifiedTerminalId::new(instance_id.clone(), summary.id);
+        let exit = include_exit.then_some(summary.exit).flatten();
+        let (exit_code, exit_signal, exited_at) = match exit {
+            Some(exit) => (
+                Some(exit.code),
+                exit.signal.as_ref().map(WireSignal::from_domain),
+                Some(exit.exited_at),
+            ),
+            None => (None, None, None),
+        };
         Self {
             id,
             title: summary.title,
@@ -637,6 +740,9 @@ impl WireTerminalSummary {
                 }
                 TerminalPlacement::Detached => WirePlacement::Detached,
             },
+            exit_code,
+            exit_signal,
+            exited_at,
         }
     }
 
@@ -660,6 +766,15 @@ impl WireTerminalSummary {
             WirePlacement::Attached { placements } => TerminalPlacement::Attached { placements },
             WirePlacement::Detached => TerminalPlacement::Detached,
         };
+        let exit = match (self.exit_code, self.exited_at) {
+            (Some(code), Some(exited_at)) => Some(TerminalExit {
+                code,
+                signal: self.exit_signal.map(WireSignal::into_domain),
+                exited_at,
+            }),
+            (None, None) if self.exit_signal.is_none() => None,
+            _ => return Err("terminal summary has incomplete exit status".into()),
+        };
         let qualified = self.id;
         let shell_id = qualified.shell_id();
         Ok((
@@ -670,15 +785,16 @@ impl WireTerminalSummary {
                 status,
                 dimensions,
                 placement,
+                exit,
             },
         ))
     }
 }
 
 impl WireCapture {
-    fn from_domain(instance_id: &InstanceId, capture: TerminalCapture) -> Self {
+    fn from_domain(instance_id: &InstanceId, capture: TerminalCapture, include_exit: bool) -> Self {
         Self {
-            terminal: WireTerminalSummary::from_domain(instance_id, capture.terminal),
+            terminal: WireTerminalSummary::from_domain(instance_id, capture.terminal, include_exit),
             cursor: WireCursor {
                 column: capture.cursor.column,
                 row: capture.cursor.row,
@@ -834,6 +950,21 @@ pub(super) fn validate_request(
             }
             Ok(Operation::List)
         }
+        "list_status" => {
+            if request.id.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "list_status request must not include a terminal id",
+                ));
+            }
+            if request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "list_status request must not include input fields",
+                ));
+            }
+            Ok(Operation::ListStatus)
+        }
         "capture" => {
             if request.text.is_some() || request.key.is_some() {
                 return Err(WireError::new(
@@ -843,6 +974,16 @@ pub(super) fn validate_request(
             }
             let terminal = parse_request_terminal(&request, server_instance, "capture")?;
             Ok(Operation::Capture { terminal })
+        }
+        "capture_status" => {
+            if request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "capture_status request must not include input fields",
+                ));
+            }
+            let terminal = parse_request_terminal(&request, server_instance, "capture_status")?;
+            Ok(Operation::CaptureStatus { terminal })
         }
         "run" | "send" => {
             let operation = request.op.as_str();
@@ -1021,11 +1162,12 @@ pub(super) fn serialize_response(
 pub(super) fn response_limit(operation: &Operation) -> usize {
     match operation {
         Operation::List
+        | Operation::ListStatus
         | Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
         | Operation::Stop => MAX_LIST_RESPONSE_BYTES,
-        Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
+        Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
     }
 }
 
@@ -1079,11 +1221,12 @@ pub(super) fn decode_response(
 ) -> Result<ResponseOutcome, WireError> {
     let max_body = match expected_operation {
         Operation::List
+        | Operation::ListStatus
         | Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
         | Operation::Stop => MAX_LIST_RESPONSE_BYTES,
-        Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
+        Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
     };
     if body.len() > max_body {
         return Err(WireError::new(
@@ -1108,7 +1251,8 @@ pub(super) fn decode_response(
     match (response.result, response.error) {
         (None, Some(error)) => Err(error),
         (Some(result), None) => match (result, expected_operation) {
-            (WireResult::List { terminals }, Operation::List) => {
+            (WireResult::List { terminals }, Operation::List)
+            | (WireResult::ListStatus { terminals }, Operation::ListStatus) => {
                 let mut mapped = Vec::with_capacity(terminals.len());
                 for terminal in terminals {
                     let (qualified_id, summary) = terminal
@@ -1124,7 +1268,11 @@ pub(super) fn decode_response(
                     terminals: mapped,
                 }))
             }
-            (WireResult::Capture { capture }, Operation::Capture { terminal: expected }) => {
+            (WireResult::Capture { capture }, Operation::Capture { terminal: expected })
+            | (
+                WireResult::CaptureStatus { capture },
+                Operation::CaptureStatus { terminal: expected },
+            ) => {
                 if capture.terminal.id.instance_id() != expected_instance {
                     return Err(WireError::new(
                         WireErrorCode::InstanceMismatch,

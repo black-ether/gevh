@@ -7,6 +7,7 @@
 use super::workspace::MissingShell;
 use super::*;
 use crate::pty::TextCaptureError;
+pub use crate::pty::{TerminalExit, TerminalSignal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalDimensions {
@@ -101,6 +102,7 @@ pub struct TerminalSummary {
     pub status: TerminalStatus,
     pub dimensions: Option<TerminalDimensions>,
     pub placement: TerminalPlacement,
+    pub exit: Option<TerminalExit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,6 +376,7 @@ impl App {
         );
         for (&id, tab) in &mut self.ws.shells {
             let exited = tab.exited();
+            let exit = tab.exit_info.clone();
             let (columns, rows) = tab.dimensions();
             terminals.push(TerminalSummary {
                 id,
@@ -385,6 +388,7 @@ impl App {
                 },
                 dimensions: Some(TerminalDimensions { columns, rows }),
                 placement: placement_for(&self.win, id),
+                exit,
             });
         }
         for (&id, missing) in &self.ws.missing_shells {
@@ -394,6 +398,7 @@ impl App {
                 status: TerminalStatus::Unavailable,
                 dimensions: None,
                 placement: placement_for(&self.win, id),
+                exit: None,
             });
         }
         terminals.sort_by_key(|terminal| terminal.id);
@@ -542,6 +547,7 @@ impl App {
             };
         };
         let exited = tab.exited();
+        let exit = tab.exit_info.clone();
         let title = tab.tab_title().to_owned();
         let placement = placement_for(&self.win, id);
         let screen = tab
@@ -561,6 +567,7 @@ impl App {
             },
             dimensions: Some(dimensions),
             placement,
+            exit,
         };
         Ok(TerminalCapture {
             terminal,

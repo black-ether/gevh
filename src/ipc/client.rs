@@ -220,6 +220,60 @@ pub fn request_capture(
     }
 }
 
+/// List terminals including structured exit status when the server supports
+/// the additive `list_status` operation. Older servers answer
+/// `unknown_operation`; fall back to the legacy `list` shape and report no
+/// exit status rather than inventing one.
+pub fn request_list_status(
+    instance: &DiscoveredInstance,
+    timeout: Duration,
+) -> Result<RemoteTerminalList, ClientError> {
+    let started = Instant::now();
+    let operation = Operation::ListStatus;
+    let request = WireRequest::list_status(instance.instance_id());
+    match exchange(instance, request, &operation, timeout) {
+        Ok(ResponseOutcome::List(list)) => Ok(list),
+        Ok(_) => Err(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "list_status request received a mismatched response",
+        )),
+        Err(ClientError::Protocol(error)) if error.code == WireErrorCode::UnknownOperation => {
+            request_list(instance, timeout.saturating_sub(started.elapsed()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Capture a terminal including structured exit status when the server
+/// supports the additive `capture_status` operation, falling back to the
+/// legacy `capture` shape on older servers.
+pub fn request_capture_status(
+    instance: &DiscoveredInstance,
+    terminal: &QualifiedTerminalId,
+    timeout: Duration,
+) -> Result<RemoteTerminalCapture, ClientError> {
+    let started = Instant::now();
+    let operation = Operation::CaptureStatus {
+        terminal: terminal.clone(),
+    };
+    let request = WireRequest::capture_status(terminal);
+    match exchange(instance, request, &operation, timeout) {
+        Ok(ResponseOutcome::Capture(capture)) => Ok(capture),
+        Ok(_) => Err(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "capture_status request received a mismatched response",
+        )),
+        Err(ClientError::Protocol(error)) if error.code == WireErrorCode::UnknownOperation => {
+            request_capture(
+                instance,
+                terminal,
+                timeout.saturating_sub(started.elapsed()),
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Create a detached terminal in a running instance.
 pub fn request_new_terminal(
     instance: &DiscoveredInstance,

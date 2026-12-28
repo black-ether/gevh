@@ -148,6 +148,7 @@ fn summary(id: ShellId, title: &str) -> TerminalSummary {
             rows: 24,
         }),
         placement: TerminalPlacement::Attached { placements: 1 },
+        exit: None,
     }
 }
 
@@ -187,14 +188,16 @@ fn fake_responder(
 
 fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAccessError> + Send {
     |operation| match operation {
-        Operation::List => Ok(OperationResult::List(vec![
+        Operation::List | Operation::ListStatus => Ok(OperationResult::List(vec![
             summary(shell(0), "alpha"),
             summary(shell(1), "beta"),
         ])),
-        Operation::Capture { terminal } => Ok(OperationResult::Capture(capture(
-            terminal.shell_id(),
-            &format!("terminal {}", terminal.shell_id()),
-        ))),
+        Operation::Capture { terminal } | Operation::CaptureStatus { terminal } => {
+            Ok(OperationResult::Capture(capture(
+                terminal.shell_id(),
+                &format!("terminal {}", terminal.shell_id()),
+            )))
+        }
         Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
@@ -539,7 +542,7 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
         Arc::clone(&stop),
         Arc::clone(&operations),
         move |operation| match operation {
-            Operation::List => {
+            Operation::List | Operation::ListStatus => {
                 if handler_calls.fetch_add(1, Ordering::Relaxed) == 0 {
                     Ok(OperationResult::List(
                         (0..32)
@@ -552,22 +555,24 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
                     Ok(OperationResult::List(vec![summary(shell(0), "small")]))
                 }
             }
-            Operation::Capture { terminal } => Ok(OperationResult::Capture(TerminalCapture {
-                terminal: summary(terminal.shell_id(), "huge"),
-                cursor: TerminalCursor {
-                    column: 0,
-                    row: 0,
-                    visible: true,
-                },
-                alternate: false,
-                rows: vec![TerminalScreenRow {
-                    // Control characters expand sixfold in JSON, exceeding
-                    // the global serialized response bound while remaining
-                    // below the Q6.1 text-byte limit.
-                    text: "\u{1}".repeat(2 * 1024 * 1024),
-                    wrapped: false,
-                }],
-            })),
+            Operation::Capture { terminal } | Operation::CaptureStatus { terminal } => {
+                Ok(OperationResult::Capture(TerminalCapture {
+                    terminal: summary(terminal.shell_id(), "huge"),
+                    cursor: TerminalCursor {
+                        column: 0,
+                        row: 0,
+                        visible: true,
+                    },
+                    alternate: false,
+                    rows: vec![TerminalScreenRow {
+                        // Control characters expand sixfold in JSON, exceeding
+                        // the global serialized response bound while remaining
+                        // below the Q6.1 text-byte limit.
+                        text: "\u{1}".repeat(2 * 1024 * 1024),
+                        wrapped: false,
+                    }],
+                }))
+            }
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
@@ -1073,7 +1078,9 @@ fn excess_connection_drain_does_not_stall_listener_or_new_requests() {
         Arc::clone(&stop),
         Arc::clone(&operations),
         |operation| match operation {
-            Operation::List => Ok(OperationResult::List(vec![summary(shell(0), "served")])),
+            Operation::List | Operation::ListStatus => {
+                Ok(OperationResult::List(vec![summary(shell(0), "served")]))
+            }
             _ => unreachable!("unexpected operation"),
         },
     );
@@ -1533,29 +1540,31 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
         Arc::clone(&stop),
         Arc::clone(&operations),
         |operation| match operation {
-            Operation::List => Ok(OperationResult::List(Vec::new())),
-            Operation::Capture { terminal } => match terminal.shell_id().to_string().as_str() {
-                "0" => Err(TerminalAccessError::UnknownTerminal {
-                    id: terminal.shell_id(),
-                }),
-                "1" => Err(TerminalAccessError::UnavailableTerminal {
-                    id: terminal.shell_id(),
-                }),
-                "2" => Err(TerminalAccessError::EmulatorUnavailable {
-                    id: terminal.shell_id(),
-                }),
-                "3" => Err(TerminalAccessError::CaptureTextLimit {
-                    id: terminal.shell_id(),
-                    limit_bytes: 4,
-                }),
-                _ => Err(TerminalAccessError::CaptureWorkLimit {
-                    id: terminal.shell_id(),
-                    columns: 10,
-                    rows: 10,
-                    cells: 100,
-                    max_cells: 50,
-                }),
-            },
+            Operation::List | Operation::ListStatus => Ok(OperationResult::List(Vec::new())),
+            Operation::Capture { terminal } | Operation::CaptureStatus { terminal } => {
+                match terminal.shell_id().to_string().as_str() {
+                    "0" => Err(TerminalAccessError::UnknownTerminal {
+                        id: terminal.shell_id(),
+                    }),
+                    "1" => Err(TerminalAccessError::UnavailableTerminal {
+                        id: terminal.shell_id(),
+                    }),
+                    "2" => Err(TerminalAccessError::EmulatorUnavailable {
+                        id: terminal.shell_id(),
+                    }),
+                    "3" => Err(TerminalAccessError::CaptureTextLimit {
+                        id: terminal.shell_id(),
+                        limit_bytes: 4,
+                    }),
+                    _ => Err(TerminalAccessError::CaptureWorkLimit {
+                        id: terminal.shell_id(),
+                        columns: 10,
+                        rows: 10,
+                        cells: 100,
+                        max_cells: 50,
+                    }),
+                }
+            }
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
@@ -1657,11 +1666,12 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
         Arc::clone(&stop),
         Arc::clone(&operations),
         |operation| match operation {
-            Operation::List => Ok(OperationResult::List(vec![summary(shell(0), "ready")])),
-            Operation::Capture { terminal } => Ok(OperationResult::Capture(capture(
-                terminal.shell_id(),
-                &"z".repeat(1024 * 1024),
-            ))),
+            Operation::List | Operation::ListStatus => {
+                Ok(OperationResult::List(vec![summary(shell(0), "ready")]))
+            }
+            Operation::Capture { terminal } | Operation::CaptureStatus { terminal } => Ok(
+                OperationResult::Capture(capture(terminal.shell_id(), &"z".repeat(1024 * 1024))),
+            ),
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
@@ -2417,11 +2427,12 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
         |operation| {
             thread::sleep(Duration::from_millis(120));
             match operation {
-                Operation::List => Ok(OperationResult::List(vec![summary(shell(0), "delayed")])),
-                Operation::Capture { terminal } => Ok(OperationResult::Capture(capture(
-                    terminal.shell_id(),
-                    "delayed",
-                ))),
+                Operation::List | Operation::ListStatus => {
+                    Ok(OperationResult::List(vec![summary(shell(0), "delayed")]))
+                }
+                Operation::Capture { terminal } | Operation::CaptureStatus { terminal } => Ok(
+                    OperationResult::Capture(capture(terminal.shell_id(), "delayed")),
+                ),
                 Operation::Input { .. }
                 | Operation::New { .. }
                 | Operation::Kill { .. }
@@ -2484,11 +2495,12 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
         |operation| {
             thread::sleep(Duration::from_millis(120));
             match operation {
-                Operation::List => Ok(OperationResult::List(vec![summary(shell(0), "delayed")])),
-                Operation::Capture { terminal } => Ok(OperationResult::Capture(capture(
-                    terminal.shell_id(),
-                    "delayed",
-                ))),
+                Operation::List | Operation::ListStatus => {
+                    Ok(OperationResult::List(vec![summary(shell(0), "delayed")]))
+                }
+                Operation::Capture { terminal } | Operation::CaptureStatus { terminal } => Ok(
+                    OperationResult::Capture(capture(terminal.shell_id(), "delayed")),
+                ),
                 Operation::Input { .. }
                 | Operation::New { .. }
                 | Operation::Kill { .. }
@@ -3162,7 +3174,9 @@ impl FakeAutoStartHub {
                             name,
                         }))
                     }
-                    Operation::List => Ok(OperationResult::List(Vec::new())),
+                    Operation::List | Operation::ListStatus => {
+                        Ok(OperationResult::List(Vec::new()))
+                    }
                     Operation::Stop => Ok(OperationResult::Stop),
                     _ => Err(TerminalAccessError::UnknownTerminal { id: shell(0) }),
                 };
@@ -3472,4 +3486,370 @@ fn cli_new_auto_start_timeout_is_structured_and_cleans_up_spawned_child() {
     assert!(err.contains("424243"), "{err}");
     assert!(err.contains(&log_path.display().to_string()), "{err}");
     assert!(killed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn exit_status_fields_are_additive_and_old_shapes_still_decode() {
+    use crate::{TerminalExit, TerminalSignal};
+
+    let instance = InstanceId::generate();
+    let exited = TerminalSummary {
+        id: shell(3),
+        title: "build".into(),
+        status: TerminalStatus::Exited,
+        dimensions: Some(TerminalDimensions {
+            columns: 80,
+            rows: 24,
+        }),
+        placement: TerminalPlacement::Detached,
+        exit: Some(TerminalExit {
+            code: 7,
+            signal: Some(TerminalSignal {
+                name: "SIGKILL".into(),
+                number: Some(9),
+            }),
+            exited_at: "2026-01-02T03:04:05.678Z".into(),
+        }),
+    };
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldTerminalSummary {
+        id: QualifiedTerminalId,
+        title: String,
+        status: String,
+        dimensions: Option<serde_json::Value>,
+        placement: serde_json::Value,
+    }
+
+    // Legacy list/capture responses keep their old shape so strict old clients
+    // decode new-server responses unchanged.
+    let response = WireResponse::result(
+        &instance,
+        &Operation::List,
+        Ok(OperationResult::List(vec![exited.clone()])),
+    );
+    let body = protocol::serialize_response(&response, MAX_LIST_RESPONSE_BYTES).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let object = value["result"]["terminals"][0].as_object().unwrap();
+    assert!(
+        object.keys().all(|key| matches!(
+            key.as_str(),
+            "id" | "title" | "status" | "dimensions" | "placement"
+        )),
+        "legacy list response gained fields: {object:?}"
+    );
+    let old: OldTerminalSummary =
+        serde_json::from_value(value["result"]["terminals"][0].clone()).unwrap();
+    assert_eq!(old.title, "build");
+    assert_eq!(old.id.shell_id(), shell(3));
+    assert_eq!(old.status, "exited");
+    assert!(old.dimensions.is_some());
+    assert_eq!(old.placement["kind"], "detached");
+    match decode_response(&body, &instance, &Operation::List).unwrap() {
+        protocol::ResponseOutcome::List(list) => {
+            assert!(list.terminals[0].summary.exit.is_none());
+        }
+        _ => panic!("expected list response"),
+    }
+
+    let capture = TerminalCapture {
+        terminal: exited.clone(),
+        cursor: TerminalCursor {
+            column: 0,
+            row: 0,
+            visible: true,
+        },
+        alternate: false,
+        rows: vec![TerminalScreenRow {
+            text: "BUILD".into(),
+            wrapped: false,
+        }],
+    };
+    let response = WireResponse::result(
+        &instance,
+        &Operation::Capture {
+            terminal: QualifiedTerminalId::new(instance.clone(), exited.id),
+        },
+        Ok(OperationResult::Capture(capture.clone())),
+    );
+    let body = protocol::serialize_response(&response, MAX_RESPONSE_FRAME_BYTES).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let object = value["result"]["capture"]["terminal"].as_object().unwrap();
+    assert!(
+        object.keys().all(|key| matches!(
+            key.as_str(),
+            "id" | "title" | "status" | "dimensions" | "placement"
+        )),
+        "legacy capture response gained fields: {object:?}"
+    );
+    let _: OldTerminalSummary =
+        serde_json::from_value(value["result"]["capture"]["terminal"].clone()).unwrap();
+
+    // The additive status operations carry the structured exit fields.
+    let response = WireResponse::result(
+        &instance,
+        &Operation::ListStatus,
+        Ok(OperationResult::List(vec![exited.clone()])),
+    );
+    let body = protocol::serialize_response(&response, MAX_LIST_RESPONSE_BYTES).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["result"]["kind"], "list_status");
+    let terminal = &value["result"]["terminals"][0];
+    assert_eq!(terminal["exit_code"], 7);
+    assert_eq!(terminal["exit_signal"]["name"], "SIGKILL");
+    assert_eq!(terminal["exit_signal"]["number"], 9);
+    assert_eq!(terminal["exited_at"], "2026-01-02T03:04:05.678Z");
+    match decode_response(&body, &instance, &Operation::ListStatus).unwrap() {
+        protocol::ResponseOutcome::List(list) => {
+            assert_eq!(list.terminals[0].summary.exit, exited.exit);
+        }
+        _ => panic!("expected list_status response"),
+    }
+
+    let running = summary(shell(4), "run");
+    let response = WireResponse::result(
+        &instance,
+        &Operation::ListStatus,
+        Ok(OperationResult::List(vec![running])),
+    );
+    let body = protocol::serialize_response(&response, MAX_LIST_RESPONSE_BYTES).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let terminal = value["result"]["terminals"][0].as_object().unwrap();
+    assert!(terminal.get("exit_code").is_none(), "{terminal:?}");
+    assert!(terminal.get("exit_signal").is_none(), "{terminal:?}");
+    assert!(terminal.get("exited_at").is_none(), "{terminal:?}");
+
+    let response = WireResponse::result(
+        &instance,
+        &Operation::CaptureStatus {
+            terminal: QualifiedTerminalId::new(instance.clone(), exited.id),
+        },
+        Ok(OperationResult::Capture(capture)),
+    );
+    let body = protocol::serialize_response(&response, MAX_RESPONSE_FRAME_BYTES).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["result"]["kind"], "capture_status");
+    assert_eq!(value["result"]["capture"]["terminal"]["exit_code"], 7);
+    match decode_response(
+        &body,
+        &instance,
+        &Operation::CaptureStatus {
+            terminal: QualifiedTerminalId::new(instance.clone(), exited.id),
+        },
+    )
+    .unwrap()
+    {
+        protocol::ResponseOutcome::Capture(capture) => {
+            assert_eq!(capture.capture.terminal.exit, exited.exit);
+        }
+        _ => panic!("expected capture_status response"),
+    }
+
+    // Old-server payloads lack the additive fields and decode with exit unknown.
+    let legacy_list = serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "instance_id": instance.to_string(),
+        "result": {
+            "kind": "list",
+            "terminals": [{
+                "id": format!("{instance}:9"),
+                "title": "legacy",
+                "status": "exited",
+                "dimensions": null,
+                "placement": {"kind": "detached"}
+            }]
+        }
+    });
+    let legacy_body = serde_json::to_vec(&legacy_list).unwrap();
+    match decode_response(&legacy_body, &instance, &Operation::List).unwrap() {
+        protocol::ResponseOutcome::List(list) => {
+            assert_eq!(list.terminals[0].summary.status, TerminalStatus::Exited);
+            assert!(list.terminals[0].summary.exit.is_none());
+        }
+        _ => panic!("expected legacy list decode"),
+    }
+    let legacy_capture = serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "instance_id": instance.to_string(),
+        "result": {
+            "kind": "capture",
+            "capture": {
+                "terminal": {
+                    "id": format!("{instance}:9"),
+                    "title": "legacy",
+                    "status": "exited",
+                    "dimensions": null,
+                    "placement": {"kind": "detached"}
+                },
+                "cursor": {"column": 0, "row": 0, "visible": true},
+                "alternate": false,
+                "rows": [{"text": "LEGACY", "wrapped": false}]
+            }
+        }
+    });
+    let legacy_body = serde_json::to_vec(&legacy_capture).unwrap();
+    match decode_response(
+        &legacy_body,
+        &instance,
+        &Operation::Capture {
+            terminal: QualifiedTerminalId::new(instance.clone(), shell(9)),
+        },
+    )
+    .unwrap()
+    {
+        protocol::ResponseOutcome::Capture(capture) => {
+            assert_eq!(capture.capture.terminal.status, TerminalStatus::Exited);
+            assert!(capture.capture.terminal.exit.is_none());
+        }
+        _ => panic!("expected legacy capture decode"),
+    }
+}
+
+#[test]
+fn status_requests_keep_old_request_shape_and_are_unknown_to_old_servers() {
+    let instance = InstanceId::generate();
+    let target = QualifiedTerminalId::new(instance.clone(), shell(2));
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldWireRequest {
+        v: u16,
+        instance_id: InstanceId,
+        op: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        key: Option<serde_json::Value>,
+    }
+    for request in [
+        WireRequest::list_status(&instance),
+        WireRequest::capture_status(&target),
+    ] {
+        let value = serde_json::to_value(&request).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(
+            object.keys().all(|key| matches!(
+                key.as_str(),
+                "v" | "instance_id" | "op" | "id" | "text" | "key"
+            )),
+            "status request added a field an old server would reject: {object:?}"
+        );
+        let old: OldWireRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(old.v, PROTOCOL_VERSION);
+        assert_eq!(&old.instance_id, &instance);
+        let error = match old.op.as_str() {
+            "list" | "capture" | "run" | "send" | "key" | "new" | "kill" | "stop" => {
+                panic!("old operation used by status request")
+            }
+            other => WireError::new(
+                WireErrorCode::UnknownOperation,
+                format!("unknown operation {other:?}"),
+            ),
+        };
+        assert_eq!(error.code, WireErrorCode::UnknownOperation);
+        let _ = (old.id, old.text, old.key);
+    }
+}
+
+#[test]
+fn new_client_falls_back_to_old_server_list_and_capture_without_inventing_exit() {
+    let (_base, root) = runtime_root("ipc-old-server-fallback");
+    let directory = allocate_instance_directory(&root).unwrap();
+    let instance_id = InstanceId::generate();
+    let descriptor = build_descriptor(directory.path(), instance_id.clone()).unwrap();
+    let (mut acceptor, _wake) = transport::bind(&descriptor.endpoint, 8).unwrap();
+    write_instance_descriptor(directory.path(), &descriptor).unwrap();
+    let instance = DiscoveredInstance::new(directory.path().to_path_buf(), descriptor);
+    let target = QualifiedTerminalId::new(instance_id.clone(), shell(0));
+    let target_text = target.to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let stream = loop {
+                match acceptor.accept(&server_stop) {
+                    Ok(Some(stream)) => break stream,
+                    Ok(None) => {
+                        if server_stop.load(Ordering::Acquire) {
+                            return seen;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("fake old server accept failed: {error}"),
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let body = protocol::read_frame(stream.as_ref(), MAX_REQUEST_FRAME_BYTES, deadline)
+                .expect("old server request frame");
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let op = request["op"].as_str().unwrap().to_owned();
+            seen.push(op.clone());
+            let response = match op.as_str() {
+                "list_status" | "capture_status" => serde_json::json!({
+                    "v": PROTOCOL_VERSION,
+                    "instance_id": instance_id.to_string(),
+                    "error": {
+                        "code": "unknown_operation",
+                        "message": format!("unknown operation {op:?}")
+                    }
+                }),
+                "list" => serde_json::json!({
+                    "v": PROTOCOL_VERSION,
+                    "instance_id": instance_id.to_string(),
+                    "result": {
+                        "kind": "list",
+                        "terminals": [{
+                            "id": target_text,
+                            "title": "legacy",
+                            "status": "exited",
+                            "dimensions": null,
+                            "placement": {"kind": "detached"}
+                        }]
+                    }
+                }),
+                "capture" => serde_json::json!({
+                    "v": PROTOCOL_VERSION,
+                    "instance_id": instance_id.to_string(),
+                    "result": {
+                        "kind": "capture",
+                        "capture": {
+                            "terminal": {
+                                "id": target_text,
+                                "title": "legacy",
+                                "status": "exited",
+                                "dimensions": null,
+                                "placement": {"kind": "detached"}
+                            },
+                            "cursor": {"column": 0, "row": 0, "visible": true},
+                            "alternate": false,
+                            "rows": [{"text": "LEGACY", "wrapped": false}]
+                        }
+                    }
+                }),
+                other => panic!("unexpected request op {other:?}"),
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            protocol::write_frame(stream.as_ref(), &body, MAX_RESPONSE_FRAME_BYTES, deadline)
+                .unwrap();
+            stream.cancel();
+        }
+        seen
+    });
+
+    let list = request_list_status(&instance, Duration::from_secs(2)).unwrap();
+    assert_eq!(list.terminals.len(), 1);
+    assert_eq!(list.terminals[0].summary.status, TerminalStatus::Exited);
+    assert!(list.terminals[0].summary.exit.is_none());
+
+    let capture = request_capture_status(&instance, &target, Duration::from_secs(2)).unwrap();
+    assert_eq!(capture.capture.terminal.status, TerminalStatus::Exited);
+    assert!(capture.capture.terminal.exit.is_none());
+    assert_eq!(capture.capture.rows[0].text, "LEGACY");
+
+    let seen = server.join().unwrap();
+    assert_eq!(seen, ["list_status", "list", "capture_status", "capture"]);
+    stop.store(true, Ordering::Release);
 }

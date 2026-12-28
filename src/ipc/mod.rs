@@ -33,8 +33,9 @@ pub use cli::{
 };
 
 pub use client::{
-    request_capture, request_input, request_kill, request_list, request_new_terminal, request_stop,
-    ClientError, InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_capture, request_capture_status, request_input, request_kill, request_list,
+    request_list_status, request_new_terminal, request_stop, ClientError, InputRequestError,
+    DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 pub use discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,

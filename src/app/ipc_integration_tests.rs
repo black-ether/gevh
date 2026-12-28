@@ -217,6 +217,45 @@ fn drive_cli(
     }
 }
 
+fn drive_cli_pumping(
+    ipc: &mut AppIpc,
+    app: &mut App,
+    config: &CliConfig,
+    args: &[&str],
+) -> (i32, String, String) {
+    let argv: Vec<OsString> = args.iter().map(Into::into).collect();
+    let config = config.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_terminal_cli_with(&argv, &config, &mut out, &mut err);
+        let _ = tx.send((code, out, err));
+    });
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        ipc.dispatch_pending(app);
+        app.pump_shells();
+        match rx.try_recv() {
+            Ok((code, out, err)) => {
+                handle.join().unwrap();
+                return (
+                    code,
+                    String::from_utf8(out).expect("utf8 stdout"),
+                    String::from_utf8(err).expect("utf8 stderr"),
+                );
+            }
+            Err(TryRecvError::Disconnected) => {
+                let _ = handle.join();
+                panic!("CLI thread panicked");
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        assert!(Instant::now() < deadline, "CLI pumping watchdog expired");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn spawn_cli(
     config: &CliConfig,
     args: &[&str],
@@ -2314,4 +2353,425 @@ fn cli_server_stop_rejects_ambiguous_instances_and_accepts_selectors() {
     assert!(app_a.quit);
     assert!(app_a.list_terminals().is_empty());
     assert!(!ipc_a.is_active());
+}
+
+#[test]
+fn cli_list_json_and_wait_propagate_structured_exit_codes() {
+    let (_base, root) = runtime_root("app-cli-wait-exit");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let running = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(running, Some("idle".into())).unwrap();
+    let exited = if cfg!(windows) {
+        spawn_terminal(&mut app, pane, 80, 24, "cmd.exe", &["/d", "/c", "exit 7"])
+    } else {
+        spawn_terminal(&mut app, pane, 80, 24, "/bin/sh", &["-c", "exit 7"])
+    };
+    app.rename_shell(exited, Some("build".into())).unwrap();
+    let exited_capture = wait_for_capture(&mut app, exited, "exit 7 ready", |capture| {
+        capture.terminal.exit.is_some()
+    });
+    let exited_at = exited_capture
+        .terminal
+        .exit
+        .as_ref()
+        .expect("exited terminal status")
+        .exited_at
+        .clone();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().to_string();
+    let exited_id = format!("{instance_id}:{exited}");
+    let config = config_for(&root);
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let terminated = json["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|terminal| terminal["id"] == exited_id)
+        .expect("exited terminal listed");
+    assert_eq!(terminated["status"], "exited");
+    assert_eq!(terminated["exit_code"], 7);
+    assert!(terminated["exit_signal"].is_null());
+    assert_eq!(terminated["exited_at"], exited_at);
+    let running_id = format!("{instance_id}:{running}");
+    let live = json["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|terminal| terminal["id"] == running_id)
+        .expect("running terminal listed");
+    assert!(live["exit_code"].is_null());
+    assert!(live["exit_signal"].is_null());
+    assert!(live["exited_at"].is_null());
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["wait", "build"]);
+    assert_eq!(code, 7, "{stderr}");
+    assert_eq!(stdout, format!("{exited_id}\texited\t7\n"));
+    assert!(stderr.is_empty(), "{stderr}");
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["wait", "build", "--json", "--timeout", "0"],
+    );
+    assert_eq!(code, 7, "{stderr}");
+    let receipt: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(receipt["id"], exited_id);
+    assert_eq!(receipt["status"], "exited");
+    assert_eq!(receipt["exit_code"], 7);
+    assert!(receipt["exit_signal"].is_null());
+    assert_eq!(receipt["exited_at"], exited_at);
+    assert!(receipt["waited_ms"].is_u64());
+
+    let started = Instant::now();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["wait", "idle", "--timeout", "0"],
+    );
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("idle"), "{stderr}");
+    assert!(stderr.contains("timeout"), "{stderr}");
+    assert!(stderr.contains("0s"), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let still_running = app
+        .list_terminals()
+        .into_iter()
+        .find(|terminal| terminal.id == running)
+        .unwrap();
+    assert_eq!(still_running.status, TerminalStatus::Running);
+}
+
+#[test]
+fn cli_wait_pattern_matches_visible_state_and_reports_exit_before_match() {
+    let (_base, root) = runtime_root("app-cli-wait-pattern");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let streaming = if cfg!(windows) {
+        spawn_terminal(
+            &mut app,
+            pane,
+            80,
+            24,
+            "cmd.exe",
+            &[
+                "/d",
+                "/c",
+                "ping -n 2 127.0.0.1 >nul & echo PATTERN_READY & ping -n 30 127.0.0.1 >nul",
+            ],
+        )
+    } else {
+        spawn_terminal(
+            &mut app,
+            pane,
+            80,
+            24,
+            "/bin/sh",
+            &["-c", "sleep 0.4; printf PATTERN_READY; sleep 30"],
+        )
+    };
+    app.rename_shell(streaming, Some("stream".into())).unwrap();
+    let early = if cfg!(windows) {
+        spawn_terminal(
+            &mut app,
+            pane,
+            80,
+            24,
+            "cmd.exe",
+            &["/d", "/c", "echo OTHER"],
+        )
+    } else {
+        spawn_terminal(&mut app, pane, 80, 24, "/bin/sh", &["-c", "printf OTHER"])
+    };
+    app.rename_shell(early, Some("early".into())).unwrap();
+    let idle = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(idle, Some("pattern-idle".into())).unwrap();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().to_string();
+    let streaming_id = format!("{instance_id}:{streaming}");
+    let early_id = format!("{instance_id}:{early}");
+    let config = config_for(&root);
+
+    let started = Instant::now();
+    let (code, stdout, stderr) = drive_cli_pumping(
+        &mut ipc,
+        &mut app,
+        &config,
+        &[
+            "wait",
+            "stream",
+            "--pattern",
+            "PATTERN_READY",
+            "--timeout",
+            "8",
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, format!("{streaming_id}\tmatched\tPATTERN_READY\n"));
+    assert!(stderr.is_empty(), "{stderr}");
+    if !cfg!(windows) {
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "pattern matched before delayed output appeared: {:?}",
+            started.elapsed()
+        );
+    }
+
+    let (code, stdout, stderr) = drive_cli_pumping(
+        &mut ipc,
+        &mut app,
+        &config,
+        &[
+            "wait",
+            "stream",
+            "--pattern",
+            "PATTERN_READY",
+            "--timeout",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let matched: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(matched["id"], streaming_id);
+    assert_eq!(matched["status"], "matched");
+    assert_eq!(matched["pattern"], "PATTERN_READY");
+    assert!(matched["waited_ms"].is_u64());
+
+    let (code, stdout, stderr) = drive_cli_pumping(
+        &mut ipc,
+        &mut app,
+        &config,
+        &["wait", "early", "--pattern", "NEVER", "--timeout", "5"],
+    );
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(
+        stdout.starts_with(&format!("{early_id}\texited\t")),
+        "exit-before-match must print an exit receipt: {stdout:?}"
+    );
+    assert!(stderr.contains("exited before pattern"), "{stderr}");
+
+    let started = Instant::now();
+    let (code, stdout, stderr) = drive_cli_pumping(
+        &mut ipc,
+        &mut app,
+        &config,
+        &[
+            "wait",
+            "pattern-idle",
+            "--pattern",
+            "NEVER",
+            "--timeout",
+            "0.15",
+        ],
+    );
+    assert_eq!(code, EXIT_TIMEOUT, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("pattern-idle"), "{stderr}");
+    assert!(stderr.contains("timeout"), "{stderr}");
+    assert!(stderr.contains("NEVER"), "{stderr}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "pattern timeout returned too early: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn cli_wait_dismissed_or_server_stopped_mid_wait_does_not_hang() {
+    let (_base, root) = runtime_root("app-cli-wait-interrupt");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let vanishing = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(vanishing, Some("vanishing".into()))
+        .unwrap();
+    let staying = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(staying, Some("staying".into())).unwrap();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let config = config_for(&root);
+
+    let (handle, rx) = spawn_cli(&config, &["wait", "vanishing", "--timeout", "5"]);
+    let pump_until = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < pump_until {
+        ipc.dispatch_pending(&mut app);
+        app.pump_shells();
+        thread::sleep(Duration::from_millis(2));
+    }
+    app.kill_terminal(vanishing).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (code, stdout, stderr) = loop {
+        ipc.dispatch_pending(&mut app);
+        app.pump_shells();
+        match rx.try_recv() {
+            Ok(result) => break result,
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => panic!("wait client panicked"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wait hung after terminal dismissal"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    handle.join().unwrap();
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(
+        stderr.contains("stale") || stderr.contains("removed") || stderr.contains("dismissed"),
+        "{stderr}"
+    );
+
+    let (handle, rx) = spawn_cli(&config, &["wait", "staying", "--timeout", "5"]);
+    let pump_until = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < pump_until {
+        ipc.dispatch_pending(&mut app);
+        app.pump_shells();
+        thread::sleep(Duration::from_millis(2));
+    }
+    app.terminate_all_terminals();
+    ipc.shutdown();
+    let (code, stdout, stderr) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("wait client must return after server stop");
+    handle.join().unwrap();
+    assert_eq!(code, EXIT_UNAVAILABLE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("unavailable"), "{stderr}");
+}
+
+#[test]
+fn cli_wait_no_instance_and_ambiguous_selector_match_selector_errors() {
+    let (_base, root) = runtime_root("app-cli-wait-no-instance");
+    let config = config_for(&root);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(
+        &[OsString::from("wait"), OsString::from("missing")],
+        &config,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, EXIT_NO_INSTANCES);
+    assert!(out.is_empty(), "{:?}", String::from_utf8(out));
+    let text = String::from_utf8(err).unwrap();
+    assert!(text.contains("no running gevh instances"), "{text}");
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        0,
+        "wait must not create runtime artifacts or auto-start a server"
+    );
+    let mut capture_out = Vec::new();
+    let mut capture_err = Vec::new();
+    let capture_code = run_terminal_cli_with(
+        &[OsString::from("capture"), OsString::from("missing")],
+        &config,
+        &mut capture_out,
+        &mut capture_err,
+    );
+    assert_eq!(capture_code, EXIT_NO_INSTANCES);
+    assert!(capture_out.is_empty());
+    assert_eq!(
+        String::from_utf8(capture_err).unwrap(),
+        text,
+        "wait no-instance behavior must match capture"
+    );
+
+    let (_base_multi, root_multi) = runtime_root("app-cli-wait-ambiguous");
+    let mut app_a = App::new();
+    let mut app_b = App::new();
+    let pane_a = app_a.win.layout.focus();
+    let pane_b = app_b.win.layout.focus();
+    let shell_a = spawn_idle_terminal(&mut app_a, pane_a, 80, 24);
+    let shell_b = spawn_idle_terminal(&mut app_b, pane_b, 80, 24);
+    app_a.rename_shell(shell_a, Some("dup".into())).unwrap();
+    app_b.rename_shell(shell_b, Some("dup".into())).unwrap();
+    let mut ipc_a = AppIpc::start_in(&root_multi).unwrap();
+    let mut ipc_b = AppIpc::start_in(&root_multi).unwrap();
+    let config_multi = config_for(&root_multi);
+
+    let (capture_code, capture_out, capture_err) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config_multi,
+        &["capture", "dup"],
+    );
+    assert_eq!(capture_code, EXIT_USAGE, "{capture_err}");
+    assert!(capture_out.is_empty());
+    let (wait_code, wait_out, wait_err) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config_multi,
+        &["wait", "dup", "--timeout", "0"],
+    );
+    assert_eq!(wait_code, capture_code, "{wait_err}");
+    assert!(wait_out.is_empty(), "{wait_out:?}");
+    assert!(capture_err.contains("ambiguous"), "{capture_err}");
+    assert!(wait_err.contains("ambiguous"), "{wait_err}");
+    assert!(wait_err.contains("dup"), "{wait_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_wait_signal_death_uses_128_plus_signal_convention() {
+    let (_base, root) = runtime_root("app-cli-wait-signal");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let signaled = spawn_terminal(&mut app, pane, 80, 24, "/bin/sh", &["-c", "kill -9 $$"]);
+    app.rename_shell(signaled, Some("signaled".into())).unwrap();
+    let capture = wait_for_capture(&mut app, signaled, "signal death observed", |capture| {
+        capture
+            .terminal
+            .exit
+            .as_ref()
+            .is_some_and(|exit| exit.signal.is_some())
+    });
+    let exit = capture.terminal.exit.as_ref().unwrap();
+    let number = exit.signal.as_ref().unwrap().number.unwrap();
+    let effective = 128 + number;
+    assert_eq!(exit.effective_code(), effective);
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().to_string();
+    let target = format!("{instance_id}:{signaled}");
+    let config = config_for(&root);
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let terminal = listed["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|terminal| terminal["id"] == target)
+        .unwrap();
+    assert_eq!(terminal["exit_code"], exit.code);
+    assert!(terminal["exit_signal"]
+        .as_str()
+        .is_some_and(|signal| signal.contains("SIG")));
+    assert!(terminal["exited_at"].is_string());
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["wait", "signaled"]);
+    assert_eq!(code, effective as i32, "{stderr}");
+    assert!(
+        stdout.starts_with(&format!("{target}\texited\t{effective}\tsignal SIG")),
+        "{stdout:?}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["wait", "signaled", "--json"],
+    );
+    assert_eq!(code, effective as i32, "{stderr}");
+    let receipt: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(receipt["exit_code"], effective);
+    assert!(receipt["exit_signal"]
+        .as_str()
+        .is_some_and(|signal| signal.contains("SIG")));
 }

@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::client::{
-    request_capture, request_input, request_kill, request_list, request_new_terminal, request_stop,
-    ClientError, InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_capture, request_capture_status, request_input, request_kill, request_list,
+    request_list_status, request_new_terminal, request_stop, ClientError, InputRequestError,
+    DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 use super::discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -30,9 +31,9 @@ use super::protocol::{
 };
 use crate::{
     validate_terminal_geometry, TerminalCapture, TerminalCreateOptions, TerminalDimensions,
-    TerminalInputAction, TerminalInputOutcome, TerminalKey, TerminalPlacement, TerminalStatus,
-    TerminalSummary, DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_COLUMNS,
-    MAX_TERMINAL_ROWS,
+    TerminalExit, TerminalInputAction, TerminalInputOutcome, TerminalKey, TerminalPlacement,
+    TerminalStatus, TerminalSummary, DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS,
+    MAX_TERMINAL_COLUMNS, MAX_TERMINAL_ROWS,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -66,6 +67,8 @@ pub const INVENTORY_AGGREGATE_TIMEOUT: Duration = DEFAULT_CLIENT_TIMEOUT;
 /// Per-instance bound within the aggregate inventory deadline.
 pub const INVENTORY_INSTANCE_TIMEOUT: Duration = Duration::from_millis(500);
 
+const WAIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(75);
 const AUTO_START_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_START_LOCK_TIMEOUT: Duration = Duration::from_secs(6);
 const AUTO_START_LOCK_RETRY: Duration = Duration::from_millis(25);
@@ -90,6 +93,7 @@ USAGE:
   gevh terminal key <selector> <key> [--json]
   gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
   gevh terminal kill <selector> [--json]
+  gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
   gevh terminal server stop [<selector>] [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
@@ -131,6 +135,22 @@ never auto-start. The headless server log is appended to
 `<runtime-root>/headless-server.log`. `kill` resolves one selector and
 terminates that terminal (or dismisses an exited/unavailable entry) without
 confirmation; its receipt names the canonical terminal id.
+`wait` resolves one selector once to its canonical terminal identity, then
+polls until that terminal exits (or, with `--pattern <text>`, until the current
+visible screen contains `<text>` as a plain case-sensitive substring). It never
+auto-starts a server or creates anything. `--timeout <seconds>` defaults to 300
+and must be a finite nonnegative number; `--timeout 0` checks once without
+waiting. A timeout exits 8 and writes no stdout receipt. On exit the receipt is
+`<qualified_id>\texited\t<code>` (for Unix signal death the code is
+128+signal and a fourth field notes the signal) and the process exits with the
+terminal's code. With `--pattern`, a match exits 0 with a
+`<qualified_id>\tmatched\t<pattern>` receipt; if the terminal exits before a
+match, exit 6 with an exit receipt showing its code. `--json` prints a
+structured receipt including `waited_ms`. Pattern polling inspects only the
+current screen: text that scrolls off between polls can be missed, so this waits
+for persistent states (READY, a prompt, Finished), not transient output. If the
+terminal is dismissed/removed mid-wait the command exits 6; if the server stops
+it exits 5, never hanging or reporting success.
 `server stop` stops one running gevh instance after terminating all terminals it
 owns and removing its IPC descriptor. With no selector it requires exactly one
 running instance and rejects multiple instances as ambiguous, naming them; a
@@ -176,6 +196,12 @@ pub enum TerminalCommand {
     },
     Kill {
         terminal: TerminalSelector,
+        json: bool,
+    },
+    Wait {
+        terminal: TerminalSelector,
+        pattern: Option<String>,
+        timeout: Duration,
         json: bool,
     },
     ServerStop {
@@ -601,6 +627,112 @@ fn parse_kill_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseErro
     Ok(TerminalCommand::Kill { terminal, json })
 }
 
+fn parse_timeout_seconds(value: &str) -> Result<Duration, CliParseError> {
+    let seconds: f64 = value.parse().map_err(|_| {
+        CliParseError::new(format!(
+            "invalid --timeout duration `{value}`; expected a finite nonnegative number of seconds"
+        ))
+    })?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(CliParseError::new(format!(
+            "invalid --timeout duration `{value}`; expected a finite nonnegative number of seconds"
+        )));
+    }
+    if seconds == 0.0 {
+        return Ok(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(seconds).map_err(|_| {
+        CliParseError::new(format!(
+            "invalid --timeout duration `{value}`; duration is out of range"
+        ))
+    })
+}
+
+fn parse_wait_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let mut json = false;
+    let mut pattern: Option<String> = None;
+    let mut timeout: Option<Duration> = None;
+    let mut terminal: Option<TerminalSelector> = None;
+    let mut literal = false;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let value = arg_text(&rest[index])?;
+        index += 1;
+        if !literal {
+            if value == "--" {
+                literal = true;
+                continue;
+            }
+            if matches!(value, "--help" | "-h") {
+                return Ok(TerminalCommand::Help);
+            }
+            if value == "--json" {
+                if json {
+                    return Err(CliParseError::new(
+                        "duplicate option `--json` for `terminal wait`",
+                    ));
+                }
+                json = true;
+                continue;
+            }
+            if value == "--pattern" || value.starts_with("--pattern=") {
+                if pattern.is_some() {
+                    return Err(CliParseError::new("duplicate option `--pattern`"));
+                }
+                let text = if let Some(text) = value.strip_prefix("--pattern=") {
+                    text.to_owned()
+                } else {
+                    let next = rest
+                        .get(index)
+                        .ok_or_else(|| CliParseError::new("`--pattern` requires text"))?;
+                    index += 1;
+                    arg_text(next)?.to_owned()
+                };
+                pattern = Some(text);
+                continue;
+            }
+            if value == "--timeout" || value.starts_with("--timeout=") {
+                if timeout.is_some() {
+                    return Err(CliParseError::new("duplicate option `--timeout`"));
+                }
+                let seconds = if let Some(seconds) = value.strip_prefix("--timeout=") {
+                    seconds
+                } else {
+                    let next = rest.get(index).ok_or_else(|| {
+                        CliParseError::new("`--timeout` requires a duration in seconds")
+                    })?;
+                    index += 1;
+                    arg_text(next)?
+                };
+                timeout = Some(parse_timeout_seconds(seconds)?);
+                continue;
+            }
+            if value.starts_with('-') && value != "-" {
+                return Err(CliParseError::new(format!(
+                    "unexpected option `{value}` for `terminal wait`"
+                )));
+            }
+        }
+        if terminal.is_some() {
+            return Err(CliParseError::new(
+                "`terminal wait` accepts exactly one terminal selector",
+            ));
+        }
+        terminal = Some(parse_terminal_selector(value, "wait")?);
+    }
+    let terminal = terminal.ok_or_else(|| {
+        CliParseError::new(
+            "`terminal wait` requires <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>",
+        )
+    })?;
+    Ok(TerminalCommand::Wait {
+        terminal,
+        pattern,
+        timeout: timeout.unwrap_or(WAIT_DEFAULT_TIMEOUT),
+        json,
+    })
+}
+
 fn is_instance_selector_text(text: &str) -> bool {
     let min = super::identity::MIN_INSTANCE_PREFIX_LEN;
     let max = super::identity::INSTANCE_ID_LEN;
@@ -678,7 +810,7 @@ fn parse_server_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseEr
 pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliParseError> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(CliParseError::new(
-            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new`, `kill` or `server`; see `gevh terminal --help`",
+            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait` or `server`; see `gevh terminal --help`",
         ));
     };
     match arg_text(subcommand)? {
@@ -771,9 +903,10 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
         "key" => parse_input_command("key", rest, false, true),
         "new" => parse_new_command(rest),
         "kill" => parse_kill_command(rest),
+        "wait" => parse_wait_command(rest),
         "server" => parse_server_command(rest),
         other => Err(CliParseError::new(format!(
-            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new`, `kill` or `server`"
+            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait` or `server`"
         ))),
     }
 }
@@ -938,6 +1071,20 @@ pub fn run_terminal_cli_with<W: Write, E: Write>(
             config, name, cwd, columns, rows, argv, auto_start, json, out, err,
         ),
         TerminalCommand::Kill { terminal, json } => run_kill(config, &terminal, json, out, err),
+        TerminalCommand::Wait {
+            terminal,
+            pattern,
+            timeout,
+            json,
+        } => run_wait(
+            config,
+            &terminal,
+            pattern.as_deref(),
+            timeout,
+            json,
+            out,
+            err,
+        ),
         TerminalCommand::ServerStop { selector, json } => {
             run_server_stop(config, selector.as_deref(), json, out, err)
         }
@@ -971,6 +1118,9 @@ struct TerminalJson {
     placement: PlacementJson,
     #[serde(skip_serializing_if = "is_false")]
     headless: bool,
+    exit_code: Option<u32>,
+    exit_signal: Option<String>,
+    exited_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1080,6 +1230,13 @@ fn terminal_json(
         }),
         placement: placement_json(summary.placement),
         headless,
+        exit_code: summary.exit.as_ref().map(|exit| exit.code),
+        exit_signal: summary
+            .exit
+            .as_ref()
+            .and_then(|exit| exit.signal.as_ref())
+            .map(|signal| signal.label()),
+        exited_at: summary.exit.as_ref().map(|exit| exit.exited_at.clone()),
     }
 }
 
@@ -1298,7 +1455,7 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
         let timeout = aggregate_deadline
             .saturating_duration_since(now)
             .min(config.inventory_instance_timeout);
-        match request_list(instance, timeout) {
+        match request_list_status(instance, timeout) {
             Ok(list) => terminals.extend(list.terminals),
             Err(error) => {
                 let kind = classify_list_error(&error);
@@ -1620,6 +1777,10 @@ fn resolve_terminal_selector<E: Write>(
     let discovery_incomplete = discovery.incomplete;
     if let Some(incomplete) = discovery_incomplete {
         write_incomplete_line(err, incomplete);
+    }
+    if discovery_incomplete.is_none() && discovery.live.is_empty() {
+        let _ = writeln!(err, "gevh: no running gevh instances");
+        return Err(EXIT_NO_INSTANCES);
     }
     match selector {
         TerminalSelector::Id(target) => {
@@ -2904,6 +3065,324 @@ fn run_kill<W: Write, E: Write>(
 }
 
 #[derive(Serialize)]
+struct WaitExitJson {
+    id: String,
+    status: &'static str,
+    exit_code: Option<u32>,
+    exit_signal: Option<String>,
+    exited_at: Option<String>,
+    waited_ms: u64,
+}
+
+#[derive(Serialize)]
+struct WaitMatchedJson {
+    id: String,
+    status: &'static str,
+    pattern: String,
+    waited_ms: u64,
+}
+
+fn wait_duration_text(duration: Duration) -> String {
+    if duration.subsec_nanos() == 0 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}s", duration.as_secs_f64())
+    }
+}
+
+fn write_wait_timeout<E: Write>(
+    err: &mut E,
+    selector: &TerminalSelector,
+    timeout: Duration,
+    pattern: Option<&str>,
+) -> i32 {
+    let pattern = pattern
+        .map(|pattern| format!(" and pattern {pattern:?}"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        err,
+        "gevh: wait timeout after {} for terminal `{selector}`{pattern}",
+        wait_duration_text(timeout)
+    );
+    EXIT_TIMEOUT
+}
+
+/// Write the exit receipt on stdout. Returns the process exit code to use when
+/// the caller is propagating the terminal's exit, or a write failure marker.
+fn write_wait_exit_receipt<W: Write, E: Write>(
+    target: &QualifiedTerminalId,
+    exit: Option<&TerminalExit>,
+    json: bool,
+    waited_ms: u64,
+    out: &mut W,
+    err: &mut E,
+) -> Result<i32, ()> {
+    let process_code = match exit {
+        Some(exit) => exit.effective_code() as i32,
+        None => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {target} exited but its exit code is unknown (server does not report structured exit status)"
+            );
+            EXIT_REQUEST
+        }
+    };
+    if json {
+        let output = WaitExitJson {
+            id: target.to_string(),
+            status: "exited",
+            exit_code: exit.map(TerminalExit::effective_code),
+            exit_signal: exit
+                .and_then(|exit| exit.signal.as_ref())
+                .map(|signal| signal.label()),
+            exited_at: exit.map(|exit| exit.exited_at.clone()),
+            waited_ms,
+        };
+        if let Err(error) = write_json(out, &output) {
+            let _ = writeln!(err, "gevh: cannot write output: {error}");
+            return Err(());
+        }
+        return Ok(process_code);
+    }
+    let result = match exit {
+        Some(exit) if exit.signal.is_some() => {
+            let signal = exit
+                .signal
+                .as_ref()
+                .map(|signal| sanitize_human_field(&signal.label()))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "{target}\texited\t{}\tsignal {signal}",
+                exit.effective_code()
+            )
+        }
+        Some(exit) => writeln!(out, "{target}\texited\t{}", exit.effective_code()),
+        None => writeln!(out, "{target}\texited\tunknown"),
+    };
+    if let Err(error) = result {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return Err(());
+    }
+    Ok(process_code)
+}
+
+fn write_wait_match_receipt<W: Write, E: Write>(
+    target: &QualifiedTerminalId,
+    pattern: &str,
+    json: bool,
+    waited_ms: u64,
+    out: &mut W,
+    err: &mut E,
+) -> Result<(), ()> {
+    if json {
+        let output = WaitMatchedJson {
+            id: target.to_string(),
+            status: "matched",
+            pattern: pattern.to_owned(),
+            waited_ms,
+        };
+        if let Err(error) = write_json(out, &output) {
+            let _ = writeln!(err, "gevh: cannot write output: {error}");
+            return Err(());
+        }
+        return Ok(());
+    }
+    if let Err(error) = writeln!(out, "{target}\tmatched\t{}", sanitize_human_field(pattern)) {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return Err(());
+    }
+    Ok(())
+}
+
+fn write_wait_request_error<E: Write>(
+    err: &mut E,
+    selector: &TerminalSelector,
+    target: &QualifiedTerminalId,
+    error: &ClientError,
+) -> i32 {
+    let kind = classify_client_error(error);
+    let detail = client_error_detail(error, kind);
+    match error {
+        ClientError::Io(_) => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {selector} ({target}) is unavailable while waiting: server stopped or request failed ({}): {detail}",
+                kind.as_str()
+            );
+            EXIT_UNAVAILABLE
+        }
+        ClientError::Operation(wire) | ClientError::Protocol(wire) => match wire.code {
+            WireErrorCode::UnknownTerminal | WireErrorCode::InstanceMismatch => {
+                let _ = writeln!(
+                    err,
+                    "gevh: terminal {selector} ({target}) is stale while waiting: {}: {}",
+                    wire.code.name(),
+                    wire.message
+                );
+                EXIT_STALE
+            }
+            WireErrorCode::UnavailableTerminal => {
+                let _ = writeln!(
+                    err,
+                    "gevh: terminal {selector} ({target}) is unavailable while waiting: {}",
+                    wire.message
+                );
+                EXIT_UNAVAILABLE
+            }
+            _ => {
+                let _ = writeln!(
+                    err,
+                    "gevh: cannot poll terminal {selector} ({target}) while waiting: {}: {}",
+                    wire.code.name(),
+                    wire.message
+                );
+                wire_failure_exit(wire)
+            }
+        },
+    }
+}
+
+fn run_wait<W: Write, E: Write>(
+    config: &CliConfig,
+    selector: &TerminalSelector,
+    pattern: Option<&str>,
+    timeout: Duration,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let resolved = match resolve_terminal_selector(config, selector, err) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+    let started = Instant::now();
+    let deadline = started.checked_add(timeout);
+    loop {
+        if let Some(pattern) = pattern {
+            match request_capture_status(
+                &resolved.instance,
+                &resolved.target,
+                config.capture_timeout,
+            ) {
+                Ok(capture) => {
+                    let screen = capture
+                        .capture
+                        .rows
+                        .iter()
+                        .map(|row| row.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if screen.contains(pattern) {
+                        let waited_ms = started.elapsed().as_millis() as u64;
+                        return match write_wait_match_receipt(
+                            &resolved.target,
+                            pattern,
+                            json,
+                            waited_ms,
+                            out,
+                            err,
+                        ) {
+                            Ok(()) => EXIT_OK,
+                            Err(()) => EXIT_REQUEST,
+                        };
+                    }
+                    match capture.capture.terminal.status {
+                        TerminalStatus::Exited => {
+                            let waited_ms = started.elapsed().as_millis() as u64;
+                            let receipt = write_wait_exit_receipt(
+                                &resolved.target,
+                                capture.capture.terminal.exit.as_ref(),
+                                json,
+                                waited_ms,
+                                out,
+                                err,
+                            );
+                            let _ = writeln!(
+                                err,
+                                "gevh: terminal {selector} exited before pattern `{}` matched",
+                                sanitize_human_field(pattern)
+                            );
+                            return match receipt {
+                                Ok(_) => EXIT_STALE,
+                                Err(()) => EXIT_REQUEST,
+                            };
+                        }
+                        TerminalStatus::Unavailable => {
+                            let _ = writeln!(
+                                err,
+                                "gevh: terminal {selector} ({}) is unavailable while waiting",
+                                resolved.target
+                            );
+                            return EXIT_UNAVAILABLE;
+                        }
+                        TerminalStatus::Running => {}
+                    }
+                }
+                Err(error) => {
+                    return write_wait_request_error(err, selector, &resolved.target, &error);
+                }
+            }
+        } else {
+            match request_list_status(&resolved.instance, config.capture_timeout) {
+                Ok(list) => {
+                    let Some(terminal) = list
+                        .terminals
+                        .into_iter()
+                        .find(|terminal| terminal.qualified_id == resolved.target)
+                    else {
+                        let _ = writeln!(
+                            err,
+                            "gevh: terminal {selector} ({}) is stale: it was dismissed or removed while waiting",
+                            resolved.target
+                        );
+                        return EXIT_STALE;
+                    };
+                    match terminal.summary.status {
+                        TerminalStatus::Exited => {
+                            let waited_ms = started.elapsed().as_millis() as u64;
+                            return match write_wait_exit_receipt(
+                                &resolved.target,
+                                terminal.summary.exit.as_ref(),
+                                json,
+                                waited_ms,
+                                out,
+                                err,
+                            ) {
+                                Ok(code) => code,
+                                Err(()) => EXIT_REQUEST,
+                            };
+                        }
+                        TerminalStatus::Unavailable => {
+                            let _ = writeln!(
+                                err,
+                                "gevh: terminal {selector} ({}) is unavailable while waiting",
+                                resolved.target
+                            );
+                            return EXIT_UNAVAILABLE;
+                        }
+                        TerminalStatus::Running => {}
+                    }
+                }
+                Err(error) => {
+                    return write_wait_request_error(err, selector, &resolved.target, &error);
+                }
+            }
+        }
+        let now = Instant::now();
+        if let Some(deadline) = deadline {
+            if now >= deadline {
+                return write_wait_timeout(err, selector, timeout, pattern);
+            }
+            let sleep = WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+            std::thread::sleep(sleep);
+        } else {
+            std::thread::sleep(WAIT_POLL_INTERVAL);
+        }
+    }
+}
+
+#[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum InputOutcomeJson {
     Confirmed {
@@ -3553,6 +4032,7 @@ mod presentation_cleanup_tests {
                         rows: 6,
                     }),
                     placement: TerminalPlacement::Detached,
+                    exit: None,
                 },
                 cursor: TerminalCursor {
                     column: 7,
@@ -3712,5 +4192,214 @@ mod presentation_cleanup_tests {
             "server connection limit reached",
             "wire code prefix is not duplicated when the failure kind already matches"
         );
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use crate::{TerminalExit, TerminalSignal};
+
+    fn shell(id: u64) -> crate::ShellId {
+        crate::ShellId::parse_decimal(&id.to_string()).expect("valid shell id")
+    }
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn wait_parsing_is_strict_and_defaults_timeout() {
+        assert_eq!(
+            parse_terminal_command(&args(&["wait", "build"])).unwrap(),
+            TerminalCommand::Wait {
+                terminal: TerminalSelector::parse("build").unwrap(),
+                pattern: None,
+                timeout: WAIT_DEFAULT_TIMEOUT,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&[
+                "wait",
+                "--json",
+                "01234567:smoke",
+                "--pattern",
+                "Finished",
+                "--timeout=0",
+            ]))
+            .unwrap(),
+            TerminalCommand::Wait {
+                terminal: TerminalSelector::parse("01234567:smoke").unwrap(),
+                pattern: Some("Finished".into()),
+                timeout: Duration::ZERO,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["wait", "--pattern=--flag", "build"])).unwrap(),
+            TerminalCommand::Wait {
+                terminal: TerminalSelector::parse("build").unwrap(),
+                pattern: Some("--flag".into()),
+                timeout: WAIT_DEFAULT_TIMEOUT,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["wait", "--help"])).unwrap(),
+            TerminalCommand::Help
+        );
+        for invalid in [
+            vec!["wait"],
+            vec!["wait", "one", "two"],
+            vec!["wait", "one", "--json", "--json"],
+            vec!["wait", "one", "--pattern"],
+            vec!["wait", "one", "--pattern", "a", "--pattern", "b"],
+            vec!["wait", "one", "--timeout"],
+            vec!["wait", "one", "--timeout", "-1"],
+            vec!["wait", "one", "--timeout", "nan"],
+            vec!["wait", "one", "--timeout", "inf"],
+            vec!["wait", "one", "--timeout", "not-a-number"],
+            vec!["wait", "one", "--timeout", "1e300"],
+            vec!["wait", "one", "--timeout", "1", "--timeout", "2"],
+            vec!["wait", "one", "--bad"],
+            vec!["wait", "0123456:7"],
+        ] {
+            assert!(
+                parse_terminal_command(&args(&invalid)).is_err(),
+                "expected parse failure for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_json_exit_fields_are_null_for_running_and_unknown_old_servers() {
+        let instance_id = InstanceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let base = |id| TerminalSummary {
+            id: shell(id),
+            title: format!("t{id}"),
+            status: TerminalStatus::Running,
+            dimensions: Some(TerminalDimensions {
+                columns: 80,
+                rows: 24,
+            }),
+            placement: TerminalPlacement::Detached,
+            exit: None,
+        };
+        let running = base(0);
+        let exited = TerminalSummary {
+            id: shell(1),
+            title: "done".into(),
+            status: TerminalStatus::Exited,
+            dimensions: running.dimensions,
+            placement: TerminalPlacement::Detached,
+            exit: Some(TerminalExit {
+                code: 7,
+                signal: None,
+                exited_at: "2026-01-02T03:04:05.678Z".into(),
+            }),
+        };
+        let legacy = TerminalSummary {
+            id: shell(2),
+            title: "legacy".into(),
+            status: TerminalStatus::Exited,
+            dimensions: running.dimensions,
+            placement: TerminalPlacement::Detached,
+            exit: None,
+        };
+        let running_json = serde_json::to_value(terminal_json(
+            &QualifiedTerminalId::new(instance_id.clone(), shell(0)),
+            &running,
+            false,
+        ))
+        .unwrap();
+        assert!(running_json["exit_code"].is_null());
+        assert!(running_json["exit_signal"].is_null());
+        assert!(running_json["exited_at"].is_null());
+        let exited_json = serde_json::to_value(terminal_json(
+            &QualifiedTerminalId::new(instance_id.clone(), shell(1)),
+            &exited,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(exited_json["exit_code"], 7);
+        assert!(exited_json["exit_signal"].is_null());
+        assert_eq!(exited_json["exited_at"], "2026-01-02T03:04:05.678Z");
+        let legacy_json = serde_json::to_value(terminal_json(
+            &QualifiedTerminalId::new(instance_id, shell(2)),
+            &legacy,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(legacy_json["status"], "exited");
+        assert!(
+            legacy_json["exit_code"].is_null(),
+            "old server exit code must stay unknown: {legacy_json}"
+        );
+        assert!(legacy_json["exit_signal"].is_null());
+        assert!(legacy_json["exited_at"].is_null());
+    }
+
+    #[test]
+    fn wait_receipts_format_signal_unknown_and_pattern_matches() {
+        let target = QualifiedTerminalId::new(
+            InstanceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+            shell(3),
+        );
+        let signaled = TerminalExit {
+            code: 1,
+            signal: Some(TerminalSignal {
+                name: "SIGKILL".into(),
+                number: Some(9),
+            }),
+            exited_at: "2026-01-02T03:04:05.678Z".into(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = write_wait_exit_receipt(&target, Some(&signaled), false, 42, &mut out, &mut err)
+            .unwrap();
+        assert_eq!(code, 137);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{target}\texited\t137\tsignal SIGKILL (9)\n")
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = write_wait_exit_receipt(&target, Some(&signaled), true, 42, &mut out, &mut err)
+            .unwrap();
+        assert_eq!(code, 137);
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["id"], target.to_string());
+        assert_eq!(json["status"], "exited");
+        assert_eq!(json["exit_code"], 137);
+        assert_eq!(json["exit_signal"], "SIGKILL (9)");
+        assert_eq!(json["exited_at"], signaled.exited_at);
+        assert_eq!(json["waited_ms"], 42);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = write_wait_exit_receipt(&target, None, false, 1, &mut out, &mut err).unwrap();
+        assert_eq!(code, EXIT_REQUEST);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{target}\texited\tunknown\n")
+        );
+        assert!(String::from_utf8(err).unwrap().contains("unknown"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        write_wait_match_receipt(&target, "Finished", false, 25, &mut out, &mut err).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{target}\tmatched\tFinished\n")
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        write_wait_match_receipt(&target, "Finished", true, 25, &mut out, &mut err).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["id"], target.to_string());
+        assert_eq!(json["status"], "matched");
+        assert_eq!(json["pattern"], "Finished");
+        assert_eq!(json["waited_ms"], 25);
     }
 }

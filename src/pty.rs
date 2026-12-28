@@ -45,7 +45,7 @@ use std::time::Duration;
 use delivery::write_to_pty;
 use delivery::{InputDelivery, TerminalResourceReservation, WorkerToken};
 
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize};
 
 use std::{
     io,
@@ -244,7 +244,7 @@ mod unix_signals {
 }
 
 #[cfg(unix)]
-fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<String> {
+fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<ExitStatus> {
     let Some(pid) = child.process_id() else {
         return None;
     };
@@ -263,7 +263,7 @@ fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<String>
                         );
                     }
                 }
-                return Some(format!("exited: {status}"));
+                return Some(status);
             }
             Ok(None) if std::time::Instant::now() < grace_deadline => {
                 thread::sleep(Duration::from_millis(10));
@@ -294,7 +294,7 @@ fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<String>
                         );
                     }
                 }
-                return Some(format!("exited: {status}"));
+                return Some(status);
             }
             Ok(None) if std::time::Instant::now() < kill_deadline => {
                 thread::sleep(Duration::from_millis(10));
@@ -317,6 +317,178 @@ fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<String>
                 return None;
             }
         }
+    }
+}
+
+/// Signal that ended a Unix terminal process, retaining both the canonical
+/// name and the platform signal number when it can be determined. Windows
+/// terminals always report `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalSignal {
+    pub name: String,
+    pub number: Option<u32>,
+}
+
+impl TerminalSignal {
+    /// Human/wire label carrying both name and number when known.
+    pub fn label(&self) -> String {
+        match self.number {
+            Some(number) => format!("{} ({number})", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Structured process exit retained from the first observation of a terminal
+/// child's status. `code` is the raw `u32` reported by portable-pty; a Unix
+/// signal death also carries the signal and its shell-convention `128+signal`
+/// effective code via [`TerminalExit::effective_code`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalExit {
+    pub code: u32,
+    pub signal: Option<TerminalSignal>,
+    pub exited_at: String,
+}
+
+impl TerminalExit {
+    pub fn effective_code(&self) -> u32 {
+        self.signal
+            .as_ref()
+            .and_then(|signal| signal.number)
+            .map(|number| 128u32.saturating_add(number))
+            .unwrap_or(self.code)
+    }
+
+    pub fn is_signaled(&self) -> bool {
+        self.signal.is_some()
+    }
+}
+
+fn now_utc_rfc3339() -> String {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let timestamp = time::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::try_from(duration.as_nanos()).unwrap_or(0),
+    )
+    .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        timestamp.year(),
+        u8::from(timestamp.month()),
+        timestamp.day(),
+        timestamp.hour(),
+        timestamp.minute(),
+        timestamp.second(),
+        timestamp.millisecond()
+    )
+}
+
+#[cfg(unix)]
+fn parse_unix_signal(raw: &str) -> TerminalSignal {
+    let trimmed = raw.trim();
+    let normalized = trimmed.to_ascii_lowercase();
+    let canonical = match normalized.as_str() {
+        "hangup" | "sighup" => Some("SIGHUP"),
+        "interrupt" | "sigint" => Some("SIGINT"),
+        "quit" | "sigquit" => Some("SIGQUIT"),
+        "illegal instruction" | "sigill" => Some("SIGILL"),
+        "trace/breakpoint trap" | "trace/bpt trap" | "sigtrap" => Some("SIGTRAP"),
+        "aborted" | "abort trap" | "abort" | "sigabrt" => Some("SIGABRT"),
+        "bus error" | "sigbus" => Some("SIGBUS"),
+        "floating point exception" | "sigfpe" => Some("SIGFPE"),
+        "killed" | "sigkill" => Some("SIGKILL"),
+        "user defined signal 1" | "sigusr1" => Some("SIGUSR1"),
+        "segmentation fault" | "sigsegv" => Some("SIGSEGV"),
+        "user defined signal 2" | "sigusr2" => Some("SIGUSR2"),
+        "broken pipe" | "sigpipe" => Some("SIGPIPE"),
+        "alarm clock" | "sigalrm" => Some("SIGALRM"),
+        "terminated" | "sigterm" => Some("SIGTERM"),
+        "stopped (signal)" | "stopped" | "sigstop" => Some("SIGSTOP"),
+        "stopped (tty input)" | "sigttin" => Some("SIGTTIN"),
+        "stopped (tty output)" | "sigttou" => Some("SIGTTOU"),
+        "suspended" | "sigtstp" => Some("SIGTSTP"),
+        "child exited" | "sigchld" => Some("SIGCHLD"),
+        "continued" | "sigcont" => Some("SIGCONT"),
+        "urgent i/o condition" | "sigurg" => Some("SIGURG"),
+        "cpu time limit exceeded" | "sigxcpu" => Some("SIGXCPU"),
+        "file size limit exceeded" | "sigxfsz" => Some("SIGXFSZ"),
+        "virtual timer expired" | "sigvtalrm" => Some("SIGVTALRM"),
+        "profiling timer expired" | "sigprof" => Some("SIGPROF"),
+        "window changed" | "sigwinch" => Some("SIGWINCH"),
+        "i/o possible" | "sigio" => Some("SIGIO"),
+        "power failure" | "sigpwr" => Some("SIGPWR"),
+        "bad system call" | "sigsys" => Some("SIGSYS"),
+        _ => None,
+    };
+    if let Some(name) = canonical {
+        let number = match name {
+            "SIGHUP" => Some(1),
+            "SIGINT" => Some(2),
+            "SIGQUIT" => Some(3),
+            "SIGILL" => Some(4),
+            "SIGTRAP" => Some(5),
+            "SIGABRT" => Some(6),
+            "SIGBUS" => Some(if cfg!(target_os = "macos") { 10 } else { 7 }),
+            "SIGFPE" => Some(8),
+            "SIGKILL" => Some(9),
+            "SIGUSR1" => Some(if cfg!(target_os = "macos") { 30 } else { 10 }),
+            "SIGSEGV" => Some(11),
+            "SIGUSR2" => Some(if cfg!(target_os = "macos") { 31 } else { 12 }),
+            "SIGPIPE" => Some(13),
+            "SIGALRM" => Some(14),
+            "SIGTERM" => Some(15),
+            "SIGCHLD" => Some(if cfg!(target_os = "macos") { 20 } else { 17 }),
+            "SIGCONT" => Some(if cfg!(target_os = "macos") { 19 } else { 18 }),
+            "SIGSTOP" => Some(if cfg!(target_os = "macos") { 17 } else { 19 }),
+            "SIGTSTP" => Some(if cfg!(target_os = "macos") { 18 } else { 20 }),
+            "SIGTTIN" => Some(21),
+            "SIGTTOU" => Some(22),
+            "SIGURG" => Some(if cfg!(target_os = "macos") { 16 } else { 23 }),
+            "SIGXCPU" => Some(24),
+            "SIGXFSZ" => Some(25),
+            "SIGVTALRM" => Some(26),
+            "SIGPROF" => Some(27),
+            "SIGWINCH" => Some(28),
+            "SIGIO" => Some(if cfg!(target_os = "macos") { 23 } else { 29 }),
+            "SIGPWR" => Some(30),
+            "SIGSYS" => Some(if cfg!(target_os = "macos") { 12 } else { 31 }),
+            _ => None,
+        };
+        return TerminalSignal {
+            name: name.to_owned(),
+            number,
+        };
+    }
+    let numeric = trimmed
+        .strip_prefix("Signal ")
+        .or_else(|| trimmed.strip_prefix("signal "))
+        .and_then(|value| value.parse::<u32>().ok());
+    if let Some(number) = numeric {
+        return TerminalSignal {
+            name: format!("SIG{number}"),
+            number: Some(number),
+        };
+    }
+    let name = trimmed.strip_prefix("SIG").map_or_else(
+        || trimmed.to_owned(),
+        |suffix| format!("SIG{}", suffix.to_ascii_uppercase()),
+    );
+    TerminalSignal { name, number: None }
+}
+
+fn terminal_exit_from_status(status: &ExitStatus) -> TerminalExit {
+    #[cfg(unix)]
+    let signal = status.signal().map(parse_unix_signal);
+    #[cfg(not(unix))]
+    let signal = {
+        let _ = status.signal();
+        None
+    };
+    TerminalExit {
+        code: status.exit_code(),
+        signal,
+        exited_at: now_utc_rfc3339(),
     }
 }
 
@@ -346,6 +518,9 @@ pub struct PtyTab {
     options: ShellOptions,
     /// Set when the child exits, so the tab can say so instead of looking frozen.
     pub exit: Option<String>,
+    /// Structured first-observation exit status retained alongside the legacy
+    /// display string used by the TUI and recordings.
+    pub exit_info: Option<TerminalExit>,
 }
 
 impl PtyTab {
@@ -740,7 +915,17 @@ impl PtyTab {
             shell: shell_path,
             options: persisted_options,
             exit: None,
+            exit_info: None,
         })
+    }
+
+    fn record_exit(&mut self, status: ExitStatus) {
+        if self.exit_info.is_none() {
+            self.exit = Some(format!("exited: {status}"));
+            self.exit_info = Some(terminal_exit_from_status(&status));
+        } else if self.exit.is_none() {
+            self.exit = Some(format!("exited: {status}"));
+        }
     }
 
     /// Ends the shell. Closing a tab must not leave an orphan holding the pty open.
@@ -750,30 +935,31 @@ impl PtyTab {
             return Some(status);
         }
         #[cfg(unix)]
-        {
+        let status = {
             // Escalate explicitly instead of relying on a kill helper that
             // discards its error and then blocks in wait(). Keeping the UI
             // bounded matters more than waiting for a child to exit naturally.
-            return terminate_unix_child(&mut *self.child);
-        }
+            terminate_unix_child(&mut *self.child)
+        };
         #[cfg(not(unix))]
-        {
+        let status = {
             let _ = self.child.kill();
-            match self.child.wait() {
-                Ok(status) => Some(format!("exited: {status}")),
-                Err(_) => None,
-            }
+            self.child.wait().ok()
+        };
+        if let Some(status) = status {
+            self.record_exit(status);
         }
+        self.exit.clone()
     }
 
     /// True if the child has exited.
     pub fn exited(&mut self) -> bool {
-        if self.exit.is_some() {
+        if self.exit_info.is_some() || self.exit.is_some() {
             return true;
         }
         match self.child.try_wait() {
             Ok(Some(status)) => {
-                self.exit = Some(format!("exited: {status}"));
+                self.record_exit(status);
                 true
             }
             _ => false,
@@ -1766,5 +1952,153 @@ mod capture_tests {
             tab.capture_text(),
             Err(TextCaptureError::EmulatorUnavailable)
         );
+    }
+}
+
+#[cfg(test)]
+mod exit_status_tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Instant;
+
+    fn spawn_exit_tab(code: u32) -> PtyTab {
+        if cfg!(windows) {
+            let shell = Path::new("cmd.exe");
+            let mut command = CommandBuilder::new(shell);
+            command.args(["/d", "/c", &format!("exit {code}")]);
+            PtyTab::spawn_command_with_recording(
+                80,
+                24,
+                shell,
+                command,
+                None,
+                RecorderOptions::default(),
+            )
+            .unwrap()
+        } else {
+            let shell = Path::new("/bin/sh");
+            let mut command = CommandBuilder::new(shell);
+            command.args(["-c", &format!("exit {code}")]);
+            PtyTab::spawn_command_with_recording(
+                80,
+                24,
+                shell,
+                command,
+                None,
+                RecorderOptions::default(),
+            )
+            .unwrap()
+        }
+    }
+
+    fn spawn_sleep_tab() -> PtyTab {
+        if cfg!(windows) {
+            let shell = Path::new("cmd.exe");
+            let mut command = CommandBuilder::new(shell);
+            command.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]);
+            PtyTab::spawn_command_with_recording(
+                80,
+                24,
+                shell,
+                command,
+                None,
+                RecorderOptions::default(),
+            )
+            .unwrap()
+        } else {
+            let shell = Path::new("/bin/sh");
+            let mut command = CommandBuilder::new(shell);
+            command.args(["-c", "sleep 30"]);
+            PtyTab::spawn_command_with_recording(
+                80,
+                24,
+                shell,
+                command,
+                None,
+                RecorderOptions::default(),
+            )
+            .unwrap()
+        }
+    }
+
+    fn wait_exited(tab: &mut PtyTab) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !tab.exited() {
+            assert!(Instant::now() < deadline, "terminal did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn assert_rfc3339(timestamp: &str) {
+        assert!(
+            time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .is_ok(),
+            "invalid RFC3339 exit timestamp {timestamp:?}"
+        );
+    }
+
+    #[test]
+    fn natural_exit_retains_structured_code_and_timestamp_for_zero_and_nonzero() {
+        for code in [0, 7] {
+            let mut tab = spawn_exit_tab(code);
+            wait_exited(&mut tab);
+            let first = tab
+                .exit_info
+                .clone()
+                .unwrap_or_else(|| panic!("exit {code} missing structured status"));
+            assert_eq!(first.code, code);
+            assert!(first.signal.is_none());
+            assert_eq!(first.effective_code(), code);
+            assert!(!first.is_signaled());
+            assert_rfc3339(&first.exited_at);
+            assert!(
+                tab.exit
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("exited:")),
+                "legacy display string must remain available: {:?}",
+                tab.exit
+            );
+            assert!(tab.exited());
+            assert_eq!(
+                tab.exit_info.as_ref(),
+                Some(&first),
+                "first observation must be retained across later polls"
+            );
+        }
+    }
+
+    #[test]
+    fn kill_path_records_how_the_terminal_died() {
+        let mut tab = spawn_sleep_tab();
+        let started = Instant::now();
+        let legacy = tab.kill().expect("kill must confirm process end");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "kill waited too long: {:?}",
+            started.elapsed()
+        );
+        assert!(legacy.starts_with("exited:"), "{legacy:?}");
+        let exit = tab
+            .exit_info
+            .clone()
+            .expect("kill path must record structured status");
+        assert_rfc3339(&exit.exited_at);
+        assert!(tab.exited());
+        #[cfg(unix)]
+        {
+            let signal = exit
+                .signal
+                .as_ref()
+                .expect("Unix signal death must retain signal");
+            assert!(signal.name.starts_with("SIG"), "{signal:?}");
+            let number = signal.number.expect("known Unix kill signal number");
+            assert_eq!(exit.effective_code(), 128 + number);
+            assert!(exit.is_signaled());
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(exit.signal.is_none());
+            assert!(!exit.is_signaled());
+        }
     }
 }

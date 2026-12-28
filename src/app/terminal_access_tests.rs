@@ -1394,3 +1394,58 @@ fn terminate_all_terminals_closes_every_resource_and_resolves_pending_input() {
     assert!(app.ws.missing_shells.is_empty());
     assert!(app.win.pending_shells.is_empty());
 }
+
+#[test]
+fn structured_exit_status_is_retained_and_absent_while_running() {
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let running = spawn_idle_terminal(&mut app, pane, 80, 24);
+    let running_summary = summary(&app.list_terminals(), running).clone();
+    assert_eq!(running_summary.status, TerminalStatus::Running);
+    assert!(running_summary.exit.is_none());
+
+    let exited = if cfg!(windows) {
+        spawn_terminal(&mut app, pane, 80, 24, "cmd.exe", &["/d", "/c", "exit 7"])
+    } else {
+        spawn_terminal(&mut app, pane, 80, 24, "/bin/sh", &["-c", "exit 7"])
+    };
+    let capture = wait_for_capture(&mut app, exited, "exit 7 observed", |capture| {
+        capture.terminal.exit.is_some()
+    });
+    let exit = capture
+        .terminal
+        .exit
+        .clone()
+        .expect("capture summary carries structured exit");
+    assert_eq!(exit.code, 7);
+    assert!(exit.signal.is_none());
+    assert_eq!(exit.effective_code(), 7);
+    assert!(
+        time::OffsetDateTime::parse(
+            &exit.exited_at,
+            &time::format_description::well_known::Rfc3339
+        )
+        .is_ok(),
+        "invalid exit timestamp {:?}",
+        exit.exited_at
+    );
+
+    let listed = app.list_terminals();
+    let exited_summary = summary(&listed, exited);
+    assert_eq!(exited_summary.status, TerminalStatus::Exited);
+    assert_eq!(
+        exited_summary.exit.as_ref(),
+        Some(&exit),
+        "list and capture share the first-observation exit record"
+    );
+    assert!(summary(&listed, running).exit.is_none());
+
+    let unavailable = app.insert_missing_shell(
+        pane,
+        std::path::PathBuf::from("missing-exit-shell"),
+        "could not start".into(),
+    );
+    let unavailable_summary = summary(&app.list_terminals(), unavailable).clone();
+    assert_eq!(unavailable_summary.status, TerminalStatus::Unavailable);
+    assert!(unavailable_summary.exit.is_none());
+}
