@@ -19,13 +19,9 @@ impl App {
         self.ws.allocate_shell_id()
     }
 
-    /// Whether a terminal is placed in any pane's strip.
+    /// Whether a terminal is placed in any active or inactive layout strip.
     pub(super) fn shell_placed(&self, shell_id: ShellId) -> bool {
-        let shell_kind = TabKind::Shell(shell_id);
-        self.win
-            .tabs
-            .values()
-            .any(|strip| strip.tabs().iter().any(|tab| tab.kind() == shell_kind))
+        self.win.shell_placement_count(shell_id) > 0
     }
 
     /// Whether a terminal is placed in a different pane's strip.
@@ -73,7 +69,14 @@ impl App {
         error: String,
     ) -> ShellId {
         let id = self.ws.allocate_shell_id();
-        self.ws.record_missing_shell(id, path, error);
+        let base = Self::fallback_terminal_name(&crate::shell::label(&path));
+        let name = self.unique_terminal_name(&base, Some(id));
+        let options = crate::pty::ShellOptions {
+            title: Some(name),
+            ..Default::default()
+        };
+        self.ws
+            .record_missing_shell_with_options(id, path, options, error);
         self.add_shell_tab(pane, id);
         id
     }
@@ -90,6 +93,20 @@ impl App {
         }
         for tab in removed {
             self.forget_tab_state(tab);
+        }
+        // Remove every hidden placement too. The group is recorded as excluded
+        // so restoring that inactive layout cannot recreate a closed terminal.
+        for layout in self.win.inactive_layouts.values_mut() {
+            let groups: Vec<u32> = layout
+                .shells
+                .iter()
+                .filter(|(_, placed)| placed.shell == shell_id)
+                .map(|(group, _)| *group)
+                .collect();
+            for group in groups {
+                layout.shells.remove(&group);
+                layout.excluded_groups.insert(group);
+            }
         }
         let mut input_feedback = None;
         if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
@@ -259,7 +276,11 @@ impl App {
             if let Some(missing) = self.ws.missing_shells.get(&id) {
                 entries.push((
                     id,
-                    crate::shell::label(&missing.path).into_owned(),
+                    missing
+                        .options
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| crate::shell::label(&missing.path).into_owned()),
                     "unavailable",
                 ));
             } else if let Some(tab) = self.ws.shells.get_mut(&id) {
@@ -381,6 +402,16 @@ impl App {
             .panel
             .map(|p| (p.width.saturating_sub(1), p.height))
             .unwrap_or((79, 24));
+        self.spawn_shell_with_geometry(shell, options, cols, rows)
+    }
+
+    pub(super) fn spawn_shell_with_geometry(
+        &self,
+        shell: &std::path::Path,
+        options: &crate::pty::ShellOptions,
+        cols: u16,
+        rows: u16,
+    ) -> std::io::Result<crate::pty::PtyTab> {
         // Every user-spawned shell gets its own private recording root; the
         // per-root `recording_root` on the terminal is the only discovery gate.
         let directory = self
@@ -388,6 +419,27 @@ impl App {
             .clone()
             .or_else(crate::pty::recording::terminal_recordings_dir);
         crate::pty::PtyTab::spawn_configured_with_options(
+            cols,
+            rows,
+            shell,
+            options,
+            directory,
+            self.terminal_recording_capture(),
+        )
+    }
+
+    pub(super) fn spawn_direct_with_geometry(
+        &self,
+        shell: &std::path::Path,
+        options: &crate::pty::ShellOptions,
+        cols: u16,
+        rows: u16,
+    ) -> std::io::Result<crate::pty::PtyTab> {
+        let directory = self
+            .recording_directory_override
+            .clone()
+            .or_else(crate::pty::recording::terminal_recordings_dir);
+        crate::pty::PtyTab::spawn_direct_with_options(
             cols,
             rows,
             shell,
@@ -433,8 +485,19 @@ impl App {
         id
     }
 
-    pub(super) fn allocate_shell(&mut self, tab: crate::pty::PtyTab) -> ShellId {
+    pub(super) fn allocate_shell(&mut self, mut tab: crate::pty::PtyTab) -> ShellId {
         let id = self.ws.allocate_shell_id();
+        let base = Self::fallback_terminal_name(&tab.title);
+        let preferred = tab
+            .options()
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| Self::validate_terminal_name(name).is_ok())
+            .map(str::to_owned)
+            .unwrap_or(base);
+        let name = self.unique_terminal_name(&preferred, Some(id));
+        tab.set_tab_title(Some(name));
         self.ws.insert_shell_process(id, tab);
         id
     }
@@ -580,8 +643,164 @@ impl App {
             })
     }
 
+    /// Reserved terminal-name grammar shared by manual renames, automatic
+    /// naming, persisted-layout normalization and CLI selector parsing. Every
+    /// accepted name is addressable by a bare or instance-qualified name
+    /// selector without colliding with canonical/abbreviated terminal ids.
+    pub(crate) fn validate_terminal_name(name: &str) -> Result<(), &'static str> {
+        if name.is_empty() {
+            return Err("terminal name cannot be empty");
+        }
+        if name.chars().any(char::is_control) {
+            return Err("terminal name cannot contain control characters");
+        }
+        if name.contains(':') {
+            return Err(
+                "terminal name cannot contain `:` because it is reserved for qualified selectors",
+            );
+        }
+        if name.starts_with('-') {
+            return Err(
+                "terminal name cannot start with `-` because it conflicts with command options",
+            );
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("numeric-only terminal names are reserved for terminal identifiers");
+        }
+        Ok(())
+    }
+
+    fn fallback_terminal_name(raw: &str) -> String {
+        let cleaned: String = raw
+            .chars()
+            .filter(|character| !character.is_control() && *character != ':')
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return "terminal".to_owned();
+        }
+        let mut name = trimmed.to_owned();
+        if name.starts_with('-') {
+            name = format!("terminal{name}");
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            name = format!("terminal-{name}");
+        }
+        name
+    }
+
+    fn restored_terminal_name(raw: &str, fallback: &str) -> String {
+        let fallback = Self::fallback_terminal_name(fallback);
+        let mut cleaned = String::with_capacity(raw.len());
+        for character in raw.chars() {
+            if character.is_control() {
+                continue;
+            }
+            if character == ':' {
+                cleaned.push('-');
+            } else {
+                cleaned.push(character);
+            }
+        }
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return fallback;
+        }
+        let mut name = trimmed.to_owned();
+        if name.starts_with('-') {
+            name = format!("{fallback}{name}");
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            name = format!("{fallback}-{name}");
+        }
+        if Self::validate_terminal_name(&name).is_ok() {
+            name
+        } else {
+            fallback
+        }
+    }
+
+    /// Every terminal resource name currently reserved in this instance,
+    /// excluding one identity when checking a rename of that same resource.
+    /// Resources include live, hidden, detached, retained exited and failed
+    /// placeholders plus pending restoration slots. Shared placements name one
+    /// resource and therefore reserve one name.
+    pub(super) fn terminal_resource_names(
+        &self,
+        exclude: Option<ShellId>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for (&id, tab) in &self.ws.shells {
+            if Some(id) != exclude {
+                names.insert(tab.tab_title().to_owned());
+            }
+        }
+        for (&id, missing) in &self.ws.missing_shells {
+            if Some(id) != exclude {
+                let name = missing
+                    .options
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| crate::shell::label(&missing.path).into_owned());
+                names.insert(name);
+            }
+        }
+        for (&id, pending) in &self.win.pending_shells {
+            if Some(id) != exclude {
+                let path = pending
+                    .executable
+                    .clone()
+                    .unwrap_or_else(crate::shell::executable);
+                let name = pending
+                    .options
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| crate::shell::label(&path).into_owned());
+                names.insert(name);
+            }
+        }
+        names
+    }
+
+    /// Pick the first free name: `preferred`, then `preferred-2`, `preferred-3`
+    /// and so on. This is used for automatic naming and for deterministic
+    /// resolution of duplicate names loaded from persisted layouts.
+    pub(super) fn unique_terminal_name(&self, preferred: &str, exclude: Option<ShellId>) -> String {
+        let used = self.terminal_resource_names(exclude);
+        if !used.contains(preferred) {
+            return preferred.to_owned();
+        }
+        let mut suffix = 2u64;
+        loop {
+            let candidate = format!("{preferred}-{suffix}");
+            if !used.contains(&candidate) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
+    /// Reserve a deterministic unique name on a pending restored terminal.
+    pub(super) fn assign_pending_shell_name(
+        &self,
+        options: &mut crate::pty::ShellOptions,
+        executable: Option<&std::path::Path>,
+    ) {
+        let fallback_label = executable
+            .map(crate::shell::label)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|| crate::shell::label(&crate::shell::executable()).into_owned());
+        let fallback = Self::fallback_terminal_name(&fallback_label);
+        let preferred = options
+            .title
+            .as_deref()
+            .map(|raw| Self::restored_terminal_name(raw, &fallback))
+            .unwrap_or(fallback);
+        options.title = Some(self.unique_terminal_name(&preferred, None));
+    }
+
     /// Open the shell display-name prompt, prefilled with the current display
-    /// name. Clearing it restores the executable-derived default.
+    /// name. Clearing it restores a unique executable-derived default.
     pub(crate) fn begin_shell_rename(&mut self, shell: ShellId) {
         if !self.shell_resource_exists(shell) {
             return;
@@ -608,24 +827,48 @@ impl App {
         self.note_menu = None;
     }
 
-    /// Update or clear one shell's configured display name. The ShellId,
-    /// process, emulator, working directory and launch options stay untouched.
+    /// Update or clear one shell's resource name. Manual renames to a name
+    /// already used by another resource in this instance are rejected without
+    /// mutating anything. Clearing assigns the next unique shell-derived
+    /// default. The ShellId, process, emulator, working directory and other
+    /// launch options stay untouched.
     pub(crate) fn rename_shell(
         &mut self,
         shell: ShellId,
         title: Option<String>,
     ) -> Result<(), String> {
+        if !self.shell_resource_exists(shell) {
+            return Err("terminal is no longer available".into());
+        }
+        let name = match title {
+            Some(title) => {
+                let title = title.trim().to_owned();
+                Self::validate_terminal_name(&title).map_err(str::to_owned)?;
+                if self.terminal_resource_names(Some(shell)).contains(&title) {
+                    return Err(format!("terminal name `{title}` is already in use"));
+                }
+                title
+            }
+            None => {
+                let base = Self::fallback_terminal_name(
+                    &self
+                        .shell_default_title(shell)
+                        .unwrap_or_else(|| "terminal".to_owned()),
+                );
+                self.unique_terminal_name(&base, Some(shell))
+            }
+        };
         let mut found = false;
         if let Some(tab) = self.ws.shells.get_mut(&shell) {
-            tab.set_tab_title(title.clone());
+            tab.set_tab_title(Some(name.clone()));
             found = true;
         }
         if let Some(missing) = self.ws.missing_shells.get_mut(&shell) {
-            missing.options.title = title.clone();
+            missing.options.title = Some(name.clone());
             found = true;
         }
         if let Some(pending) = self.win.pending_shells.get_mut(&shell) {
-            pending.options.title = title;
+            pending.options.title = Some(name);
             found = true;
         }
         if found {
@@ -646,12 +889,7 @@ impl App {
             .collect::<String>()
             .trim()
             .to_owned();
-        let default = self.shell_default_title(prompt.shell);
-        let name = if title.is_empty() || default.as_deref() == Some(title.as_str()) {
-            None
-        } else {
-            Some(title)
-        };
+        let name = (!title.is_empty()).then_some(title);
         if let Err(error) = self.rename_shell(prompt.shell, name) {
             prompt.error = Some(error);
             self.shell_rename = Some(prompt);
@@ -662,7 +900,6 @@ impl App {
         self.shell_rename = None;
     }
 
-    /// The label a terminal tab shows in the strip.
     pub(crate) fn terminal_title(&self, id: ShellId) -> Option<String> {
         match self.ws.shells.get(&id) {
             Some(tab) => Some(tab.tab_title().to_owned()),

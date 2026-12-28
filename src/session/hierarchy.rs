@@ -654,16 +654,29 @@ impl<'a> ExecutionResource<'a> {
     }
     pub fn invocation_id(&self) -> Option<String> {
         self.activity.records.iter().rev().find_map(|record| {
-            super::id(record.native.get("call_id").unwrap_or(&Value::Null))
+            super::id(record.native.get("invocation_id").unwrap_or(&Value::Null))
+                .or_else(|| super::id(record.native.get("call_id").unwrap_or(&Value::Null)))
+                .or_else(|| {
+                    super::id(
+                        record
+                            .native
+                            .get("provider_call_id")
+                            .unwrap_or(&Value::Null),
+                    )
+                })
                 .or_else(|| super::id(record.native.get("retrieval_id").unwrap_or(&Value::Null)))
         })
     }
     pub fn call_id(&self) -> Option<String> {
-        self.activity
-            .records
-            .iter()
-            .rev()
-            .find_map(|record| super::id(record.native.get("call_id").unwrap_or(&Value::Null)))
+        self.activity.records.iter().rev().find_map(|record| {
+            super::id(
+                record
+                    .native
+                    .get("provider_call_id")
+                    .unwrap_or(&Value::Null),
+            )
+            .or_else(|| super::id(record.native.get("call_id").unwrap_or(&Value::Null)))
+        })
     }
     pub fn retrieval_id(&self) -> Option<String> {
         self.activity

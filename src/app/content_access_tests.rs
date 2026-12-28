@@ -24,7 +24,10 @@ fn workspace_identity_exposes_summaries_and_content_without_views() {
     assert_eq!(summary.id, id);
     assert_eq!(summary.harness, "gev");
     assert_eq!(summary.native_id.as_deref(), Some("18f087aff89d4344"));
-    assert_eq!(summary.title, crate::session::SessionTitle::Unavailable);
+    assert_eq!(
+        summary.title,
+        crate::session::SessionTitle::Established("retrieve fixture".into())
+    );
     assert_eq!(
         summary.repository,
         crate::session::SessionRepository::Unavailable

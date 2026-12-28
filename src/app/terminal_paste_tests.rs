@@ -78,11 +78,40 @@ fn spawn_sleep_tab_with_options(
         (std::path::PathBuf::from("cmd.exe"), command)
     } else {
         let mut command = portable_pty::CommandBuilder::new("/bin/sh");
-        command.args(["-c", "sleep 5"]);
+        command.args(["-c", "stty raw -echo; printf READY; sleep 5"]);
         (std::path::PathBuf::from("/bin/sh"), command)
     };
-    PtyTab::spawn_command_with_recording(80, 24, &shell, command, Some(dir.to_path_buf()), options)
-        .unwrap()
+    let tab = PtyTab::spawn_command_with_recording(
+        80,
+        24,
+        &shell,
+        command,
+        Some(dir.to_path_buf()),
+        options,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let mut tab = tab;
+        assert!(
+            tab.wait_for_screen_text("READY", Duration::from_secs(5)),
+            "terminal fixture did not become ready: {}",
+            tab.screen_snapshot()
+                .lines
+                .iter()
+                .map(|line| line
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        return tab;
+    }
+    #[cfg(not(unix))]
+    {
+        tab
+    }
 }
 
 fn spawn_sleep_tab(dir: &std::path::Path) -> PtyTab {
@@ -330,6 +359,11 @@ fn blocked_delivery_keeps_ui_responsive_and_termination_reports_cancelled_input(
         Duration::from_secs(2)
     ));
     std::thread::sleep(Duration::from_millis(50));
+    let blocked_status = app.ws.shells[&shell].input_status();
+    assert!(
+        blocked_status.in_flight.is_some(),
+        "blocked delivery completed before termination: {blocked_status:?}"
+    );
     let ui_started = Instant::now();
     app.pump_shells();
     app.tick();
@@ -358,7 +392,11 @@ fn blocked_delivery_keeps_ui_responsive_and_termination_reports_cancelled_input(
         record["kind"] == "input"
             && matches!(record["origin"].as_str(), Some("paste" | "key" | "mouse"))
     }));
-    assert!(all.iter().all(|record| record["kind"] != "recording_gap"));
+    let gaps: Vec<_> = all
+        .iter()
+        .filter(|record| record["kind"] == "recording_gap")
+        .collect();
+    assert!(gaps.is_empty(), "unexpected recording gap: {gaps:?}");
     let end = all.last().unwrap();
     assert_eq!(end["kind"], "recording_end");
     assert_eq!(end["complete"], false);
@@ -383,6 +421,11 @@ fn application_shutdown_with_blocked_delivery_returns_promptly() {
         Duration::from_secs(2)
     ));
     std::thread::sleep(Duration::from_millis(50));
+    let blocked_status = app.ws.shells[&shell].input_status();
+    assert!(
+        blocked_status.in_flight.is_some(),
+        "blocked delivery completed before shutdown: {blocked_status:?}"
+    );
     let started = Instant::now();
     drop(app);
     let shutdown = started.elapsed();

@@ -1,0 +1,62 @@
+//! Local-only IPC transport and instance discovery for terminal access.
+//!
+//! The transport boundary is local stream framing over Unix domain sockets or
+//! Windows named pipes. Transport workers only parse/validate/serialize and
+//! exchange bounded messages with a non-blocking dispatcher; they never access
+//! application, workspace or emulator state.
+//!
+//! Same-user trust boundary: endpoint authorization restricts access to
+//! processes running as the current local user. Terminal content can be
+//! sensitive and is not encrypted between processes of the same user.
+
+mod app;
+mod cli;
+mod client;
+mod discovery;
+mod identity;
+mod protocol;
+mod server;
+mod transport;
+
+#[cfg(windows)]
+pub(crate) use transport::{
+    create_owned_directory, create_owned_directory_all, create_owned_file_new,
+};
+
+pub use app::{AppIpc, DispatchReport, APP_IPC_POLL_INTERVAL, MAX_DISPATCH_PER_ITERATION};
+pub use cli::{
+    parse_terminal_command, run_terminal_cli, run_terminal_cli_with, terminal_help, CliConfig,
+    CliParseError, TerminalCommand, EXIT_DISCOVERY, EXIT_INPUT_CANCELLED, EXIT_INPUT_FAILED,
+    EXIT_INPUT_REJECTED, EXIT_INPUT_UNKNOWN, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_OK,
+    EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE,
+    INVENTORY_AGGREGATE_TIMEOUT, INVENTORY_INSTANCE_TIMEOUT,
+};
+
+pub use client::{
+    request_capture, request_input, request_kill, request_list, request_new_terminal, ClientError,
+    InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+};
+pub use discovery::{
+    discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
+    DiscoveryIncomplete, DiscoveryOutcome, InstanceDescriptor,
+};
+pub use identity::{
+    InstanceId, QualifiedIdError, QualifiedTerminalId, TerminalReference, TerminalReferenceError,
+    TerminalSelector, TerminalSelectorError, MIN_INSTANCE_PREFIX_LEN,
+};
+pub use protocol::{
+    Operation, OperationResult, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalCreated,
+    RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList, WireError, WireErrorCode,
+    MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES, MAX_DISCOVERY_ENTRIES,
+    MAX_LIST_RESPONSE_BYTES, MAX_PENDING_REQUESTS, MAX_PENDING_RESPONSES, MAX_REQUEST_FRAME_BYTES,
+    MAX_RESPONSE_FRAME_BYTES, MAX_TRANSPORT_WORKERS, PROTOCOL_VERSION,
+};
+pub use server::{
+    PendingOperation, RespondOutcome, ServerDispatcher, ServerError, TerminalServer,
+    DEFAULT_CONNECTION_DEADLINE,
+};
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(crate) use tests::stalled_probe_artifact;

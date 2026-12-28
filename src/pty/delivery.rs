@@ -27,7 +27,7 @@ use super::PasteRejection;
 use crate::host_input::MAX_PASTE_BYTES;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 #[cfg(test)]
@@ -84,6 +84,99 @@ impl InputLimits {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InputOutcome {
+    Confirmed {
+        bytes: usize,
+    },
+    Rejected {
+        reason: String,
+    },
+    Cancelled,
+    Failed {
+        written: usize,
+        total: usize,
+        reason: String,
+    },
+    Unknown {
+        reason: String,
+    },
+}
+
+struct InputCompletion {
+    outcome: Mutex<Option<InputOutcome>>,
+}
+
+impl InputCompletion {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            outcome: Mutex::new(None),
+        })
+    }
+
+    fn completed(outcome: InputOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            outcome: Mutex::new(Some(outcome)),
+        })
+    }
+
+    fn complete(&self, outcome: InputOutcome) {
+        let mut slot = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(outcome);
+        }
+    }
+
+    fn outcome(&self) -> Option<InputOutcome> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Per-operation completion handle returned for externally submitted input.
+/// Queue admission is not delivery: `outcome` stays `None` until the writer
+/// confirms, rejects, cancels or loses the operation.
+#[derive(Clone)]
+pub(crate) struct InputTicket {
+    completion: Arc<InputCompletion>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl InputTicket {
+    fn new() -> (Self, Arc<InputCompletion>, Arc<AtomicBool>) {
+        let completion = InputCompletion::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                completion: Arc::clone(&completion),
+                cancel: Arc::clone(&cancel),
+            },
+            completion,
+            cancel,
+        )
+    }
+
+    fn confirmed_empty() -> Self {
+        Self {
+            completion: InputCompletion::completed(InputOutcome::Confirmed { bytes: 0 }),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn outcome(&self) -> Option<InputOutcome> {
+        self.completion.outcome()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InputRejection {
     Paste(PasteRejection),
     QueueFull { origin: InputOrigin, bytes: usize },
@@ -115,6 +208,7 @@ fn origin_label(origin: InputOrigin) -> &'static str {
         InputOrigin::Paste => "paste",
         InputOrigin::Mouse => "mouse report",
         InputOrigin::ProtocolReply => "protocol reply",
+        InputOrigin::External => "external input",
     }
 }
 
@@ -161,10 +255,17 @@ struct InputOperation {
     origin: InputOrigin,
     payload: OperationPayload,
     accounted_bytes: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    completion: Option<Arc<InputCompletion>>,
+}
+
+pub(crate) struct InputSegment {
+    pub(crate) origin: InputOrigin,
+    pub(crate) bytes: Vec<u8>,
 }
 
 enum OperationPayload {
-    Encoded(Vec<u8>),
+    Encoded(Vec<InputSegment>),
     /// Notepad delivery captures the current input mode snapshot and builds
     /// framing immediately before writing, not from enqueue-time state.
     Notepad(String),
@@ -173,6 +274,7 @@ enum OperationPayload {
 struct InFlight {
     origin: InputOrigin,
     accounted_bytes: usize,
+    completion: Option<Arc<InputCompletion>>,
 }
 
 struct DeliveryState {
@@ -698,11 +800,55 @@ impl InputDelivery {
         self.enqueue_operation(
             InputOperation {
                 origin,
-                payload: OperationPayload::Encoded(bytes),
+                payload: OperationPayload::Encoded(vec![InputSegment { origin, bytes }]),
                 accounted_bytes,
+                cancel: None,
+                completion: None,
             },
             accounted_bytes,
         )
+    }
+
+    /// Enqueue one complete external input operation as an ordered sequence of
+    /// already-encoded segments. The operation is delivered atomically within
+    /// the FIFO queue and returns a completion ticket whose outcome is only
+    /// populated after the writer confirms, rejects, cancels or loses it.
+    pub(crate) fn enqueue_segments(
+        &self,
+        segments: Vec<InputSegment>,
+    ) -> Result<InputTicket, InputRejection> {
+        let segments: Vec<InputSegment> = segments
+            .into_iter()
+            .filter(|segment| !segment.bytes.is_empty())
+            .collect();
+        let total = segments
+            .iter()
+            .try_fold(0usize, |total, segment| {
+                total.checked_add(segment.bytes.len())
+            })
+            .ok_or(InputRejection::QueueFull {
+                origin: InputOrigin::Paste,
+                bytes: usize::MAX,
+            })?;
+        if total == 0 {
+            return Ok(InputTicket::confirmed_empty());
+        }
+        let origin = segments
+            .first()
+            .map(|segment| segment.origin)
+            .unwrap_or(InputOrigin::Paste);
+        let (ticket, completion, cancel) = InputTicket::new();
+        self.enqueue_operation(
+            InputOperation {
+                origin,
+                payload: OperationPayload::Encoded(segments),
+                accounted_bytes: total,
+                cancel: Some(cancel),
+                completion: Some(completion),
+            },
+            total,
+        )?;
+        Ok(ticket)
     }
 
     /// Reserve queue capacity for a Notepad document using its maximum framed
@@ -752,6 +898,8 @@ impl InputDelivery {
                 origin: InputOrigin::Paste,
                 payload: OperationPayload::Notepad(text),
                 accounted_bytes,
+                cancel: None,
+                completion: None,
             },
             accounted_bytes,
         )
@@ -891,7 +1039,11 @@ impl InputDelivery {
             state.closing = true;
             let queued_ops = state.queued_ops;
             let queued_bytes = state.queued_bytes;
-            state.queue.clear();
+            for operation in state.queue.drain(..) {
+                if let Some(completion) = operation.completion {
+                    completion.complete(InputOutcome::Cancelled);
+                }
+            }
             state.queued_ops = 0;
             state.queued_bytes = 0;
             state.accounted_ops = state.accounted_ops.saturating_sub(queued_ops);
@@ -909,6 +1061,15 @@ impl InputDelivery {
                 .as_ref()
                 .map(|flight| (flight.origin, flight.accounted_bytes));
             if let Some((origin, bytes)) = in_flight {
+                if let Some(completion) = state
+                    .in_flight
+                    .as_ref()
+                    .and_then(|flight| flight.completion.as_ref())
+                {
+                    completion.complete(InputOutcome::Unknown {
+                        reason: "terminal input closed while delivery was in flight".into(),
+                    });
+                }
                 report.unknown_in_flight_origin = Some(origin);
                 report.unknown_in_flight_bytes = bytes;
                 state.status.unknown_shutdown_ops =
@@ -1001,8 +1162,10 @@ fn enqueue_protocol_reply_shared(
     }
     state.queue.push_back(InputOperation {
         origin,
-        payload: OperationPayload::Encoded(bytes),
+        payload: OperationPayload::Encoded(vec![InputSegment { origin, bytes }]),
         accounted_bytes,
+        cancel: None,
+        completion: None,
     });
     state.queued_ops += 1;
     state.queued_bytes += accounted_bytes;
@@ -1060,6 +1223,7 @@ fn writer_main(mut writer: Box<dyn Write + Send>, shared: Arc<DeliveryShared>) {
                     state.in_flight = Some(InFlight {
                         origin: operation.origin,
                         accounted_bytes: bytes,
+                        completion: operation.completion.clone(),
                     });
                     break Some(operation);
                 }
@@ -1079,9 +1243,28 @@ fn writer_main(mut writer: Box<dyn Write + Send>, shared: Arc<DeliveryShared>) {
             origin,
             payload,
             accounted_bytes,
+            cancel,
+            completion,
         } = operation;
-        let payload = match payload {
-            OperationPayload::Encoded(bytes) => bytes,
+        if cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        {
+            complete_operation(
+                &shared,
+                origin,
+                accounted_bytes,
+                0,
+                completion.as_ref(),
+                CompletedOperation::Cancelled,
+            );
+            if shared.lock().closing {
+                break;
+            }
+            continue;
+        }
+        let segments = match payload {
+            OperationPayload::Encoded(segments) => segments,
             OperationPayload::Notepad(text) => {
                 // Capture one current mode snapshot, unlock the emulator
                 // before any PTY write, then recheck multiline eligibility and
@@ -1091,7 +1274,10 @@ fn writer_main(mut writer: Box<dyn Write + Send>, shared: Arc<DeliveryShared>) {
                     emulator.modes()
                 };
                 match modes.paste(&text, true) {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => vec![InputSegment {
+                        origin: InputOrigin::Paste,
+                        bytes,
+                    }],
                     Err(rejection) => {
                         let _ = text;
                         complete_operation(
@@ -1099,8 +1285,8 @@ fn writer_main(mut writer: Box<dyn Write + Send>, shared: Arc<DeliveryShared>) {
                             origin,
                             accounted_bytes,
                             0,
-                            None,
-                            Some(rejection),
+                            completion.as_ref(),
+                            CompletedOperation::Rejected(rejection),
                         );
                         if shared.lock().closing {
                             break;
@@ -1110,20 +1296,15 @@ fn writer_main(mut writer: Box<dyn Write + Send>, shared: Arc<DeliveryShared>) {
                 }
             }
         };
-        let total = payload.len();
-        let report = write_payload(&mut *writer, &payload, origin, shared.recorder.get());
-        let failure = match (&report.write_error, &report.flush_error) {
-            (Some(error), _) => Some((error.kind(), error.to_string())),
-            (None, Some(error)) => Some((error.kind(), error.to_string())),
-            (None, None) => None,
-        };
+        let total = segments.iter().map(|segment| segment.bytes.len()).sum();
+        let report = write_segments(&mut *writer, &segments, shared.recorder.get());
         complete_operation(
             &shared,
             origin,
             accounted_bytes,
             total,
-            Some((report.written, failure)),
-            None,
+            completion.as_ref(),
+            CompletedOperation::Written(report),
         );
         if shared.lock().closing {
             break;
@@ -1135,69 +1316,113 @@ fn writer_main(mut writer: Box<dyn Write + Send>, shared: Arc<DeliveryShared>) {
     shared.wake.notify_all();
 }
 
+enum CompletedOperation {
+    Written(WriteReport),
+    Rejected(PasteRejection),
+    Cancelled,
+}
+
 fn complete_operation(
     shared: &Arc<DeliveryShared>,
     _origin: InputOrigin,
     accounted_bytes: usize,
     total: usize,
-    written: Option<(usize, Option<(io::ErrorKind, String)>)>,
-    delivery_rejection: Option<PasteRejection>,
+    completion: Option<&Arc<InputCompletion>>,
+    completed: CompletedOperation,
 ) {
     let mut state = shared.lock();
     state.in_flight = None;
     state.accounted_ops = state.accounted_ops.saturating_sub(1);
     state.accounted_bytes = state.accounted_bytes.saturating_sub(accounted_bytes);
-    if let Some(rejection) = delivery_rejection {
-        state.status.delivery_rejected_ops = state.status.delivery_rejected_ops.saturating_add(1);
-        push_feedback(
-            &mut state,
-            format!("Note paste refused at delivery · {}", rejection.reason()),
-        );
-    } else if let Some((written, failure)) = written {
-        match failure {
-            None => {
-                state.status.written_ops = state.status.written_ops.saturating_add(1);
-                state.status.written_bytes =
-                    state.status.written_bytes.saturating_add(written as u64);
+    match completed {
+        CompletedOperation::Rejected(rejection) => {
+            state.status.delivery_rejected_ops =
+                state.status.delivery_rejected_ops.saturating_add(1);
+            let reason = rejection.reason();
+            push_feedback(
+                &mut state,
+                format!("Note paste refused at delivery · {reason}"),
+            );
+            if let Some(completion) = completion {
+                completion.complete(InputOutcome::Rejected { reason });
             }
-            Some((kind, reason)) => {
-                let undelivered = total.saturating_sub(written);
-                if written > 0 && undelivered > 0 {
-                    state.status.partial_ops = state.status.partial_ops.saturating_add(1);
-                    state.status.partial_written_bytes = state
+        }
+        CompletedOperation::Cancelled => {
+            state.status.cancelled_ops = state.status.cancelled_ops.saturating_add(1);
+            state.status.cancelled_bytes = state
+                .status
+                .cancelled_bytes
+                .saturating_add(accounted_bytes as u64);
+            if let Some(completion) = completion {
+                completion.complete(InputOutcome::Cancelled);
+            }
+        }
+        CompletedOperation::Written(report) => {
+            let failure = match (&report.write_error, &report.flush_error) {
+                (Some(error), _) => Some((error.kind(), error.to_string())),
+                (None, Some(error)) => Some((error.kind(), error.to_string())),
+                (None, None) => None,
+            };
+            match failure {
+                None => {
+                    state.status.written_ops = state.status.written_ops.saturating_add(1);
+                    state.status.written_bytes = state
                         .status
-                        .partial_written_bytes
-                        .saturating_add(written as u64);
-                    state.status.partial_undelivered_bytes = state
-                        .status
-                        .partial_undelivered_bytes
-                        .saturating_add(undelivered as u64);
-                    push_feedback(
-                        &mut state,
-                        format!(
-                            "Terminal input partially written · {written} of {total} bytes delivered, {undelivered} not delivered ({kind:?}: {reason})"
-                        ),
-                    );
-                } else {
-                    state.status.failed_ops = state.status.failed_ops.saturating_add(1);
-                    state.status.failed_written_bytes = state
-                        .status
-                        .failed_written_bytes
-                        .saturating_add(written as u64);
-                    if written == total && total > 0 {
+                        .written_bytes
+                        .saturating_add(report.written as u64);
+                    if let Some(completion) = completion {
+                        completion.complete(InputOutcome::Confirmed {
+                            bytes: report.written,
+                        });
+                    }
+                }
+                Some((kind, reason)) => {
+                    let written = report.written;
+                    let undelivered = total.saturating_sub(written);
+                    if written > 0 && undelivered > 0 {
+                        state.status.partial_ops = state.status.partial_ops.saturating_add(1);
+                        state.status.partial_written_bytes = state
+                            .status
+                            .partial_written_bytes
+                            .saturating_add(written as u64);
+                        state.status.partial_undelivered_bytes = state
+                            .status
+                            .partial_undelivered_bytes
+                            .saturating_add(undelivered as u64);
                         push_feedback(
                             &mut state,
                             format!(
-                                "Terminal input flush failed · {written} of {total} bytes written ({kind:?}: {reason})"
+                                "Terminal input partially written · {written} of {total} bytes delivered, {undelivered} not delivered ({kind:?}: {reason})"
                             ),
                         );
                     } else {
-                        push_feedback(
-                            &mut state,
-                            format!(
-                                "Terminal input failed · {written} of {total} bytes delivered ({kind:?}: {reason})"
-                            ),
-                        );
+                        state.status.failed_ops = state.status.failed_ops.saturating_add(1);
+                        state.status.failed_written_bytes = state
+                            .status
+                            .failed_written_bytes
+                            .saturating_add(written as u64);
+                        if written == total && total > 0 {
+                            push_feedback(
+                                &mut state,
+                                format!(
+                                    "Terminal input flush failed · {written} of {total} bytes written ({kind:?}: {reason})"
+                                ),
+                            );
+                        } else {
+                            push_feedback(
+                                &mut state,
+                                format!(
+                                    "Terminal input failed · {written} of {total} bytes delivered ({kind:?}: {reason})"
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(completion) = completion {
+                        completion.complete(InputOutcome::Failed {
+                            written,
+                            total,
+                            reason: format!("{kind:?}: {reason}"),
+                        });
                     }
                 }
             }
@@ -1213,38 +1438,47 @@ struct WriteReport {
 }
 
 /// Existing write boundary: loop over partial writes, retry `Interrupted`,
-/// record only the confirmed written prefix, then flush even after a write
-/// error. Callers surface the write error in preference to a flush error.
-fn write_payload(
+/// record only the confirmed written prefix of each segment, then flush even
+/// after a write error. Callers surface the write error in preference to a
+/// flush error.
+fn write_segments(
     writer: &mut dyn Write,
-    bytes: &[u8],
-    origin: InputOrigin,
+    segments: &[InputSegment],
     recorder: Option<&TerminalRecorderHandle>,
 ) -> WriteReport {
     let mut written = 0usize;
     let mut write_error = None;
-    while written < bytes.len() {
-        match writer.write(&bytes[written..]) {
-            Ok(0) => {
-                write_error = Some(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write whole input buffer",
-                ));
-                break;
-            }
-            Ok(count) => {
-                written += count.min(bytes.len() - written);
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                write_error = Some(error);
-                break;
+    for segment in segments {
+        let bytes = &segment.bytes;
+        let mut segment_written = 0usize;
+        while segment_written < bytes.len() {
+            match writer.write(&bytes[segment_written..]) {
+                Ok(0) => {
+                    write_error = Some(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole input buffer",
+                    ));
+                    break;
+                }
+                Ok(count) => {
+                    let count = count.min(bytes.len() - segment_written);
+                    segment_written += count;
+                    written += count;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    write_error = Some(error);
+                    break;
+                }
             }
         }
-    }
-    if written > 0 {
-        if let Some(recorder) = recorder {
-            recorder.record_input(origin, &bytes[..written]);
+        if segment_written > 0 {
+            if let Some(recorder) = recorder {
+                recorder.record_input(segment.origin, &bytes[..segment_written]);
+            }
+        }
+        if write_error.is_some() {
+            break;
         }
     }
     let flush_error = writer.flush().err();
@@ -1262,7 +1496,11 @@ pub(super) fn write_to_pty(
     origin: InputOrigin,
     recorder: &TerminalRecorderHandle,
 ) -> io::Result<()> {
-    let report = write_payload(writer, bytes, origin, Some(recorder));
+    let segments = [InputSegment {
+        origin,
+        bytes: bytes.to_vec(),
+    }];
+    let report = write_segments(writer, &segments, Some(recorder));
     match report.write_error {
         Some(error) => Err(error),
         None => match report.flush_error {

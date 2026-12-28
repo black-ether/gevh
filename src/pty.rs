@@ -21,14 +21,14 @@ pub(crate) mod retention;
 pub(crate) use delivery::fail_next_input_writer_spawn;
 #[cfg(test)]
 pub(crate) use delivery::registry_scope;
-pub(crate) use delivery::{CloseReport, InputRejection};
-pub(crate) use input::{validate_paste_text, PasteRejection};
+pub(crate) use delivery::{CloseReport, InputOutcome, InputRejection, InputTicket};
+pub(crate) use input::{validate_paste_text, ExternalInputAction, InputKey, PasteRejection};
 pub(crate) use recording::{
     CaptureOptions, InputOrigin, RecorderOptions, StartInfo, TerminalRecorder,
 };
 
 use emulator::Emulator;
-pub use emulator::ScreenSnapshot;
+pub use emulator::{ScreenSnapshot, ScreenText, TextCaptureError};
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -221,6 +221,105 @@ fn take_fail_reader_spawn() -> bool {
     FAIL_NEXT_READER_SPAWN.with(|flag| flag.replace(false))
 }
 
+#[cfg(unix)]
+mod unix_signals {
+    use std::io;
+
+    pub(super) const SIGHUP: i32 = 1;
+    pub(super) const SIGKILL: i32 = 9;
+
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+
+    pub(super) fn send(pid: u32, signal: i32) -> io::Result<()> {
+        // SAFETY: kill takes no pointers and operates on the process id.
+        let result = unsafe { kill(pid as i32, signal) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<String> {
+    let Some(pid) = child.process_id() else {
+        return None;
+    };
+    let started = std::time::Instant::now();
+    let _sighup_result = unix_signals::send(pid, unix_signals::SIGHUP);
+    let grace_deadline = started + Duration::from_millis(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(test)]
+                {
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(200) {
+                        eprintln!(
+                            "PtyTab unix kill: pid={pid} phase=sighup sighup={_sighup_result:?} elapsed={elapsed:?} status={status}"
+                        );
+                    }
+                }
+                return Some(format!("exited: {status}"));
+            }
+            Ok(None) if std::time::Instant::now() < grace_deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => break,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!(
+                    "PtyTab unix kill: pid={pid} phase=grace-wait sighup={_sighup_result:?} elapsed={:?} error={error:?}",
+                    started.elapsed()
+                );
+                let _ = error;
+                return None;
+            }
+        }
+    }
+    let _kill_result = unix_signals::send(pid, unix_signals::SIGKILL);
+    let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(test)]
+                {
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(200) {
+                        eprintln!(
+                            "PtyTab unix kill: pid={pid} phase=sigkill sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={elapsed:?} status={status}"
+                        );
+                    }
+                }
+                return Some(format!("exited: {status}"));
+            }
+            Ok(None) if std::time::Instant::now() < kill_deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                #[cfg(test)]
+                eprintln!(
+                    "PtyTab unix kill: pid={pid} phase=sigkill-timeout sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={:?}",
+                    started.elapsed()
+                );
+                return None;
+            }
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!(
+                    "PtyTab unix kill: pid={pid} phase=sigkill-wait sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={:?} error={error:?}",
+                    started.elapsed()
+                );
+                let _ = error;
+                return None;
+            }
+        }
+    }
+}
+
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
     pub(crate) seen: std::collections::HashSet<PathBuf>,
@@ -257,7 +356,6 @@ impl PtyTab {
     }
 
     /// The size this tab's pty currently believes it has, in `(cols, rows)`.
-    #[cfg(test)]
     pub fn dimensions(&self) -> (u16, u16) {
         self.size
     }
@@ -316,6 +414,32 @@ impl PtyTab {
         )
     }
 
+    /// Spawn an explicit argv directly: `shell` is argv[0] and `launch.args`
+    /// are argv[1..]. No shell defaults (such as bash login flags) are added.
+    pub(crate) fn spawn_direct_with_options(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        launch: &ShellOptions,
+        directory: Option<PathBuf>,
+        capture: CaptureOptions,
+    ) -> std::io::Result<Self> {
+        Self::spawn_command_recording(
+            cols,
+            rows,
+            shell,
+            CommandBuilder::new(shell),
+            Some(launch),
+            directory,
+            RecorderOptions {
+                capture,
+                ..Default::default()
+            },
+            true,
+            false,
+        )
+    }
+
     fn spawn_with_directory(
         cols: u16,
         rows: u16,
@@ -324,19 +448,17 @@ impl PtyTab {
         directory: Option<PathBuf>,
         options: RecorderOptions,
     ) -> std::io::Result<Self> {
-        let mut command = CommandBuilder::new(shell);
-        let root = pane_environment(&mut command)?;
-        let mut tab = Self::spawn_command_recording(
+        Self::spawn_command_recording(
             cols,
             rows,
             shell,
-            command,
+            CommandBuilder::new(shell),
             Some(launch),
             directory,
             options,
-        )?;
-        tab.recording_root = root;
-        Ok(tab)
+            true,
+            true,
+        )
     }
 
     pub(crate) fn spawn_command(
@@ -353,6 +475,8 @@ impl PtyTab {
             None,
             recording::terminal_recordings_dir(),
             RecorderOptions::default(),
+            false,
+            true,
         )
     }
 
@@ -365,9 +489,12 @@ impl PtyTab {
         directory: Option<PathBuf>,
         options: RecorderOptions,
     ) -> std::io::Result<Self> {
-        Self::spawn_command_recording(cols, rows, shell, cmd, None, directory, options)
+        Self::spawn_command_recording(
+            cols, rows, shell, cmd, None, directory, options, false, true,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_command_recording(
         cols: u16,
         rows: u16,
@@ -376,6 +503,8 @@ impl PtyTab {
         launch: Option<&ShellOptions>,
         recording_directory: Option<PathBuf>,
         recorder_options: RecorderOptions,
+        inject_pane_environment: bool,
+        shell_defaults: bool,
     ) -> std::io::Result<Self> {
         let resources = TerminalResourceReservation::acquire_global(2).map_err(io_err)?;
         let result = Self::spawn_command_recording_reserved(
@@ -387,6 +516,8 @@ impl PtyTab {
             recording_directory,
             recorder_options,
             resources.clone(),
+            inject_pane_environment,
+            shell_defaults,
         );
         if result.is_err() {
             // Startup rollback cancels worker slots that were reserved but
@@ -408,11 +539,57 @@ impl PtyTab {
         recording_directory: Option<PathBuf>,
         recorder_options: RecorderOptions,
         resources: TerminalResourceReservation,
+        inject_pane_environment: bool,
+        shell_defaults: bool,
+    ) -> std::io::Result<Self> {
+        // Acquire the terminal reservation before allocating any managed
+        // recording root, so resource-limit rejection leaves nothing behind.
+        let recording_root = if inject_pane_environment {
+            pane_environment(&mut cmd)?
+        } else {
+            None
+        };
+        let result = Self::spawn_command_recording_inner(
+            cols,
+            rows,
+            shell,
+            cmd,
+            launch,
+            recording_directory,
+            recorder_options,
+            resources,
+            shell_defaults,
+        );
+        match result {
+            Ok(mut tab) => {
+                tab.recording_root = recording_root;
+                Ok(tab)
+            }
+            Err(error) => {
+                if let Some(root) = recording_root {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_command_recording_inner(
+        cols: u16,
+        rows: u16,
+        shell: &std::path::Path,
+        mut cmd: CommandBuilder,
+        launch: Option<&ShellOptions>,
+        recording_directory: Option<PathBuf>,
+        recorder_options: RecorderOptions,
+        resources: TerminalResourceReservation,
+        shell_defaults: bool,
     ) -> std::io::Result<Self> {
         let pty = portable_pty::native_pty_system();
         let size = PtySize {
             rows: rows.max(1),
-            cols: cols.max(1),
+            cols: cols.max(2),
             pixel_width: 0,
             pixel_height: 0,
         };
@@ -424,10 +601,10 @@ impl PtyTab {
         let default_launch = ShellOptions::default();
         let launch = launch.unwrap_or(&default_launch);
         // Custom arguments replace the default login flags; login mode remains
-        // the default for Bash when no explicit arguments were configured.
+        // the default for Bash only when no explicit argv was supplied.
         if !launch.args.is_empty() {
             cmd.args(&launch.args);
-        } else if title.eq_ignore_ascii_case("bash") {
+        } else if shell_defaults && title.eq_ignore_ascii_case("bash") {
             cmd.args(["--login", "-i"]);
         }
         // Inherit everything, including TERM/COLORTERM, so the shell behaves as it would in the
@@ -471,16 +648,17 @@ impl PtyTab {
         };
 
         let emulator = Arc::new(Mutex::new(Emulator::new(size.rows, size.cols)));
+        let terminal_recorder =
+            TerminalRecorder::start(recording_directory, start_info, recorder_options);
+        let mut recording_guard = StartupRecordingGuard::new(terminal_recorder);
         // The terminal reservation was acquired before starting workers,
         // recorder or child so resource exhaustion cannot leak any of them.
         let writer = pair.master.take_writer().map_err(io_err)?;
         let input =
             InputDelivery::spawn_global(resources.clone(), writer, Arc::clone(&emulator), None)?;
-        let terminal_recorder =
-            TerminalRecorder::start(recording_directory, start_info, recorder_options);
-        input.attach_recorder(terminal_recorder.handle());
-
-        let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+        input.attach_recorder(recording_guard.handle());
+        let mut child_guard =
+            StartupChildGuard::new(pair.slave.spawn_command(cmd).map_err(io_err)?);
         // The slave must be dropped on this side, or EOF never arrives when the child exits.
         drop(pair.slave);
 
@@ -489,7 +667,7 @@ impl PtyTab {
         let (reader_done_tx, reader_done) = mpsc::channel();
         let emulator_for_thread = Arc::clone(&emulator);
         let input_for_thread = input.handle();
-        let recorder_for_thread = terminal_recorder.handle();
+        let recorder_for_thread = recording_guard.handle();
         let Some((reader_guard, reader_token)) = resources.claim_worker() else {
             return Err(io::Error::other(
                 "terminal resource reservation has no reader slot",
@@ -541,6 +719,8 @@ impl PtyTab {
             })
             .map_err(|error| io::Error::other(format!("cannot start terminal reader: {error}")))?;
 
+        let child = child_guard.take();
+        let terminal_recorder = recording_guard.take();
         Ok(Self {
             recording_root: None,
             seen: Default::default(),
@@ -569,10 +749,20 @@ impl PtyTab {
         if let Some(status) = self.exit.clone() {
             return Some(status);
         }
-        let _ = self.child.kill();
-        match self.child.wait() {
-            Ok(status) => Some(format!("exited: {status}")),
-            Err(_) => None,
+        #[cfg(unix)]
+        {
+            // Escalate explicitly instead of relying on a kill helper that
+            // discards its error and then blocks in wait(). Keeping the UI
+            // bounded matters more than waiting for a child to exit naturally.
+            return terminate_unix_child(&mut *self.child);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+            match self.child.wait() {
+                Ok(status) => Some(format!("exited: {status}")),
+                Err(_) => None,
+            }
         }
     }
 
@@ -599,7 +789,9 @@ impl PtyTab {
 
     /// Resize the pty. Cheap when unchanged; this is called every frame.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let cols = cols.max(1);
+        // Alacritty requires at least two columns to hold full-width glyphs;
+        // keep the tracked pty dimensions identical to the emulator geometry.
+        let cols = cols.max(2);
         let rows = rows.max(1);
         if self.size == (cols, rows) {
             return;
@@ -663,6 +855,32 @@ impl PtyTab {
     #[cfg(test)]
     pub(crate) fn wait_for_input_idle(&self, timeout: Duration) -> bool {
         self.input.wait_until_idle(timeout)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn wait_for_screen_text(&mut self, expected: &str, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            self.pump();
+            let text = self
+                .screen_snapshot()
+                .lines
+                .iter()
+                .map(|line| {
+                    line.iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.contains(expected) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(test)]
@@ -782,20 +1000,41 @@ impl PtyTab {
             .map(|emulator| emulator.snapshot())
             .unwrap_or_default()
     }
+
+    /// Plain-text capture of the live active screen under one emulator lock.
+    /// Trailing blank spaces are trimmed while physical rows are retained;
+    /// viewport scrollback, selection and dimensions are untouched. Unavailable
+    /// emulator state and oversized captures are returned as errors.
+    pub fn capture_text(&self) -> Result<ScreenText, TextCaptureError> {
+        self.emulator
+            .lock()
+            .map_err(|_| TextCaptureError::EmulatorUnavailable)?
+            .capture_text()
+    }
 }
 
 impl Drop for PtyTab {
     fn drop(&mut self) {
+        #[cfg(test)]
+        let drop_started = std::time::Instant::now();
         // Stop accepting input, cancel queued operations and detach a writer
         // parked in a portable blocking write before touching process state.
         let close_report = self.input.close();
+        #[cfg(test)]
+        let input_closed = drop_started.elapsed();
         let confirmed_status = self.kill();
+        #[cfg(test)]
+        let child_reaped = drop_started.elapsed();
         // Close the master before joining the reader so it observes EOF after the
         // child is gone; the recorder then finalizes with every read output queued.
         self.master.take();
+        #[cfg(test)]
+        let mut reader_wait = Duration::ZERO;
         if let Some(thread) = self.reader_thread.take() {
             // A reader whose descendant keeps the slave open must not freeze
             // the UI either; late output is ignored once the recorder closes.
+            #[cfg(test)]
+            let reader_started = std::time::Instant::now();
             if self
                 .reader_done
                 .recv_timeout(Duration::from_millis(500))
@@ -808,12 +1047,90 @@ impl Drop for PtyTab {
                 // recorder handle and delivery shared state.
                 self.resources.mark_abandoned(token, 0);
             }
+            #[cfg(test)]
+            {
+                reader_wait = reader_started.elapsed();
+            }
         }
+        #[cfg(test)]
+        let recorder_started = std::time::Instant::now();
         if let Some(recorder) = self.terminal_recorder.take() {
             let _ = recorder.finalize_with_input_outcome(
                 confirmed_status,
                 close_report.unknown_in_flight_origin.is_some(),
             );
+        }
+        #[cfg(test)]
+        {
+            let total = drop_started.elapsed();
+            if total >= Duration::from_secs(1) {
+                let recorder_finalize = recorder_started.elapsed();
+                eprintln!(
+                    "PtyTab drop phases: input_close={input_closed:?} kill_wait={:?} reader_wait={reader_wait:?} recorder_finalize={recorder_finalize:?} total={total:?}",
+                    child_reaped.saturating_sub(input_closed)
+                );
+            }
+        }
+    }
+}
+
+struct StartupRecordingGuard {
+    recorder: Option<TerminalRecorder>,
+    path: Option<PathBuf>,
+}
+
+impl StartupRecordingGuard {
+    fn new(recorder: TerminalRecorder) -> Self {
+        let path = recorder.path().map(Path::to_path_buf);
+        Self {
+            recorder: Some(recorder),
+            path,
+        }
+    }
+
+    fn handle(&self) -> recording::TerminalRecorderHandle {
+        self.recorder
+            .as_ref()
+            .expect("recording guard owns recorder")
+            .handle()
+    }
+
+    fn take(&mut self) -> TerminalRecorder {
+        self.recorder.take().expect("recording guard owns recorder")
+    }
+}
+
+impl Drop for StartupRecordingGuard {
+    fn drop(&mut self) {
+        if let Some(recorder) = self.recorder.take() {
+            drop(recorder);
+            if let Some(path) = &self.path {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(recording::recording_lock_path(path));
+            }
+        }
+    }
+}
+
+struct StartupChildGuard {
+    child: Option<Box<dyn Child + Send + Sync>>,
+}
+
+impl StartupChildGuard {
+    fn new(child: Box<dyn Child + Send + Sync>) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn take(&mut self) -> Box<dyn Child + Send + Sync> {
+        self.child.take().expect("child guard owns child")
+    }
+}
+
+impl Drop for StartupChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -1406,5 +1723,44 @@ mod environment_tests {
         assert!(pane_environment_with_home(&mut missing_home, None).is_err());
         assert!(missing_home.get_env("GEV_AI_LOG_DIR").is_none());
         let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use portable_pty::CommandBuilder;
+
+    #[test]
+    fn capture_text_reports_unavailable_emulator_state_after_lock_poison() {
+        let (shell, command) = if cfg!(windows) {
+            let mut command = CommandBuilder::new("cmd.exe");
+            command.args(["/d", "/c", "exit 0"]);
+            (PathBuf::from("cmd.exe"), command)
+        } else {
+            let mut command = CommandBuilder::new("/bin/sh");
+            command.args(["-c", "exit 0"]);
+            (PathBuf::from("/bin/sh"), command)
+        };
+        let tab = PtyTab::spawn_command_with_recording(
+            80,
+            24,
+            &shell,
+            command,
+            None,
+            RecorderOptions::default(),
+        )
+        .unwrap();
+        let emulator = Arc::clone(&tab.emulator);
+        let joined = thread::spawn(move || {
+            let _guard = emulator.lock().expect("capture test lock");
+            panic!("poison emulator for unavailable-state test");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(
+            tab.capture_text(),
+            Err(TextCaptureError::EmulatorUnavailable)
+        );
     }
 }

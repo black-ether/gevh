@@ -1,0 +1,1 @@
+{"content":"Created notes/new.txt, updated README.md, and removed old.txt.","native":{"finish_reason":"stop","protocol":"openai_chat_completions_shell","tool_calls":[]},"partial":false,"reasoning":"The file delta is complete; report it."}

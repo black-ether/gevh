@@ -1393,11 +1393,64 @@ impl Sessions {
     }
 }
 
-/// Test-only count of canonical projection constructions, used to prove that
-/// prepared live/recorded installation never rebuilds on the UI thread.
+// Test-only scoped count of canonical projection constructions, used to prove
+// that prepared live/recorded installation never rebuilds on the UI thread.
 #[cfg(test)]
-pub(crate) static PROJECTION_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static TEST_PROJECTION_BUILDS: std::cell::RefCell<
+        Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ProjectionBuildScope {
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    previous: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+#[cfg(test)]
+pub(crate) fn projection_build_scope() -> ProjectionBuildScope {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let previous = TEST_PROJECTION_BUILDS
+        .with(|slot| slot.borrow_mut().replace(std::sync::Arc::clone(&counter)));
+    ProjectionBuildScope { counter, previous }
+}
+
+#[cfg(test)]
+impl ProjectionBuildScope {
+    pub(crate) fn count(&self) -> usize {
+        self.counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn reset(&self) {
+        self.counter
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProjectionBuildScope {
+    fn drop(&mut self) {
+        TEST_PROJECTION_BUILDS.with(|slot| {
+            slot.borrow_mut().clone_from(&self.previous);
+        });
+    }
+}
+
+#[cfg(test)]
+fn note_projection_build() {
+    TEST_PROJECTION_BUILDS.with(|slot| {
+        let slot = slot.borrow();
+        if let Some(counter) = slot.as_ref() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+
+#[cfg(test)]
+fn active_projection_build_counter() -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+    TEST_PROJECTION_BUILDS.with(|slot| slot.borrow().clone())
+}
 
 /// The derived, mode-independent view of one session's installed snapshot.
 #[derive(Default)]
@@ -1421,7 +1474,7 @@ impl Projection {
     /// including the canonical semantic projection cached on that snapshot.
     pub(crate) fn build(snapshot: &Snapshot) -> Self {
         #[cfg(test)]
-        PROJECTION_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_projection_build();
         let wall = crate::session::wall_projection(snapshot);
         let context = Context::new(snapshot);
         // Exactly one Round wall brick per model inference round, in
@@ -1944,12 +1997,13 @@ impl SessionRecord {
             .or_else(|| self.live().and_then(|live| live.native_id.clone()))
     }
 
-    /// The current conversation title metadata, or `Unavailable` when no
+    /// The resolved presentation title: the explicit recorded title, or the
+    /// first recorded user question/message fallback, or `Unavailable` when no
     /// recording metadata exists (including the demo placeholder).
     pub(crate) fn title(&self) -> SessionTitle {
         self.snapshot()
             .map_or(SessionTitle::Unavailable, |snapshot| {
-                snapshot.metadata.title.clone()
+                snapshot.resolved_title()
             })
     }
 
@@ -2394,10 +2448,22 @@ impl LiveBinding {
         // failed registration leaves the candidate recoverable for discovery.
         std::fs::File::open(&path)?;
         let source = path.clone();
+        #[cfg(test)]
+        let prepare = {
+            let counter = active_projection_build_counter();
+            move |snapshot: &Snapshot| {
+                if let Some(counter) = &counter {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Projection::build(snapshot)
+            }
+        };
+        #[cfg(not(test))]
+        let prepare = Projection::build;
         self.reader = Some(Reader::start(
             self.harness,
             move || Ok(Some(source.clone())),
-            Projection::build,
+            prepare,
         )?);
         self.path = Some(path);
         self.state = Lifecycle::Following;

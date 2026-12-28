@@ -276,7 +276,7 @@ impl Session {
         for o in items {
             let v = self.value(o).unwrap_or(&Value::Null);
             match o.role.as_str() {
-                "function_call" | "custom_tool_call" => {
+                "function_call" | "custom_tool_call" | "tool_call" => {
                     tool.name = v["name"].as_str().filter(|s| !s.is_empty()).or(tool.name);
                     let input_script = v["input"].as_str().filter(|_| v["name"] == "exec");
                     let arguments = match (&v["arguments"], &v["input"]) {
@@ -296,7 +296,7 @@ impl Session {
                         input_script,
                     });
                 }
-                "function_call_output" | "custom_tool_call_output" => {
+                "function_call_output" | "custom_tool_call_output" | "tool_output" => {
                     tool.results.push(result(
                         o.line,
                         v,
@@ -366,10 +366,13 @@ pub(super) fn shell<'a>(a: &Activity, v: &'a Value) -> Shell<'a> {
             .map(Command::Argv),
         _ => None,
     };
-    let (shell, script) = match &command {
+    let (mut shell, script) = match &command {
         Some(Command::Argv(args)) => wrapper(args).unzip(),
         _ => (None, None),
     };
+    if shell.is_none() {
+        shell = v["dialect"].as_str().or_else(|| v["shell"].as_str());
+    }
     Shell {
         command,
         shell,
@@ -413,6 +416,9 @@ pub struct Change<'a> {
     pub destination: Option<&'a str>,
     pub diff: Option<&'a str>,
     pub content: Option<&'a str>,
+    pub added_lines: Option<u64>,
+    pub removed_lines: Option<u64>,
+    pub binary: Option<bool>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -424,24 +430,52 @@ pub enum Operation<'a> {
     Other(&'a str),
 }
 
+fn file_operation(kind: &str) -> Operation<'_> {
+    match kind {
+        "add" | "create" | "created" => Operation::Add,
+        "update" | "modify" | "modified" => Operation::Update,
+        "delete" | "remove" | "deleted" => Operation::Delete,
+        "move" | "rename" => Operation::Move,
+        other => Operation::Other(other),
+    }
+}
+
 pub(super) fn files(v: &Value) -> Files<'_> {
-    let changes = v["changes"].as_object().map(|map| {
-        map.iter()
-            .map(|(path, c)| Change {
-                path,
-                operation: c["type"].as_str().map(|t| match t {
-                    "add" | "create" => Operation::Add,
-                    "update" | "modify" => Operation::Update,
-                    "delete" | "remove" => Operation::Delete,
-                    "move" | "rename" => Operation::Move,
-                    _ => Operation::Other(t),
-                }),
-                destination: c["move_path"].as_str(),
-                diff: c["unified_diff"].as_str().or_else(|| c["diff"].as_str()),
-                content: c["content"].as_str(),
-            })
-            .collect()
-    });
+    let changes = if let Some(map) = v["changes"].as_object() {
+        Some(
+            map.iter()
+                .map(|(path, c)| Change {
+                    path,
+                    operation: c["type"].as_str().map(file_operation),
+                    destination: c["move_path"].as_str(),
+                    diff: c["unified_diff"].as_str().or_else(|| c["diff"].as_str()),
+                    content: c["content"].as_str(),
+                    added_lines: None,
+                    removed_lines: None,
+                    binary: None,
+                })
+                .collect(),
+        )
+    } else {
+        v["files"].as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|c| {
+                    let path = c["path"].as_str()?;
+                    Some(Change {
+                        path,
+                        operation: c["classification"].as_str().map(file_operation),
+                        destination: None,
+                        diff: None,
+                        content: None,
+                        added_lines: c["added_lines"].as_u64(),
+                        removed_lines: c["removed_lines"].as_u64(),
+                        binary: c["binary"].as_bool(),
+                    })
+                })
+                .collect()
+        })
+    };
     Files {
         changes,
         stdout: v["stdout"].as_str(),

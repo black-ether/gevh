@@ -24,7 +24,10 @@ use alacritty_terminal::vte::ansi::{
 };
 use ratatui::style::{Color as R, Modifier};
 
-use super::{indexed_color, Cell, InputModes, MouseEncoding, MouseTracking, ScreenSnapshot};
+use super::{
+    indexed_color, Cell, InputModes, MouseEncoding, MouseTracking, ScreenSnapshot, ScreenText,
+    ScreenTextRow, TextCaptureError, TextCursor, TextDimensions,
+};
 
 #[derive(Clone, Default)]
 struct Listener {
@@ -463,6 +466,189 @@ impl Engine {
             history: grid.history_size() as u16,
         }
     }
+
+    pub fn capture_text(&self) -> Result<ScreenText, TextCaptureError> {
+        self.capture_text_with_limits(
+            super::MAX_CAPTURE_COLUMNS,
+            super::MAX_CAPTURE_ROWS,
+            super::MAX_CAPTURE_CELLS,
+            super::MAX_CAPTURE_TEXT_BYTES,
+        )
+    }
+
+    pub(super) fn capture_text_with_limits(
+        &self,
+        max_columns: usize,
+        max_rows: usize,
+        max_cells: usize,
+        max_text_bytes: usize,
+    ) -> Result<ScreenText, TextCaptureError> {
+        let columns = self.cols;
+        let rows = self.rows;
+        if columns > max_columns || rows > max_rows {
+            return Err(TextCaptureError::GeometryLimit {
+                columns,
+                rows,
+                max_columns,
+                max_rows,
+            });
+        }
+        let cells = columns
+            .checked_mul(rows)
+            .ok_or(TextCaptureError::CellLimitExceeded {
+                columns,
+                rows,
+                cells: usize::MAX,
+                max_cells,
+            })?;
+        if cells > max_cells {
+            return Err(TextCaptureError::CellLimitExceeded {
+                columns,
+                rows,
+                cells,
+                max_cells,
+            });
+        }
+        let Ok(columns_u16) = u16::try_from(columns) else {
+            return Err(TextCaptureError::GeometryLimit {
+                columns,
+                rows,
+                max_columns,
+                max_rows,
+            });
+        };
+        let Ok(rows_u16) = u16::try_from(rows) else {
+            return Err(TextCaptureError::GeometryLimit {
+                columns,
+                rows,
+                max_columns,
+                max_rows,
+            });
+        };
+
+        let grid = self.term.grid();
+        let mode = *self.term.mode();
+        let mut captured_rows = Vec::with_capacity(rows);
+        let mut used_bytes = 0usize;
+        for row_index in 0..rows {
+            let row = &grid[Line(row_index as i32)];
+            let wrapped = row[Column(columns.saturating_sub(1))]
+                .flags
+                .contains(Flags::WRAPLINE);
+            let mut text = String::new();
+            let mut pending_spaces = 0usize;
+            for col in 0..columns {
+                let cell = &row[Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let zerowidth = cell.zerowidth();
+                let plain_space =
+                    cell.c == ' ' && zerowidth.is_none_or(|characters| characters.is_empty());
+                if plain_space {
+                    pending_spaces = pending_spaces.saturating_add(1);
+                    continue;
+                }
+                push_capture_spaces(&mut text, &mut used_bytes, pending_spaces, max_text_bytes)?;
+                pending_spaces = 0;
+                push_capture_cell(
+                    &mut text,
+                    &mut used_bytes,
+                    cell.c,
+                    zerowidth.unwrap_or(&[]),
+                    max_text_bytes,
+                )?;
+            }
+            // Pending spaces at the row end are trailing blank space and are
+            // deliberately not appended; physical rows remain in `captured_rows`.
+            captured_rows.push(ScreenTextRow { text, wrapped });
+        }
+
+        let cursor_column = grid.cursor.point.column.0.min(columns.saturating_sub(1));
+        let cursor_row = grid
+            .cursor
+            .point
+            .line
+            .0
+            .clamp(0, rows.saturating_sub(1) as i32) as usize;
+        let cursor = TextCursor {
+            column: u16::try_from(cursor_column).unwrap_or(columns_u16.saturating_sub(1)),
+            row: u16::try_from(cursor_row).unwrap_or(rows_u16.saturating_sub(1)),
+            visible: mode.contains(TermMode::SHOW_CURSOR),
+        };
+        Ok(ScreenText {
+            rows: captured_rows,
+            dimensions: TextDimensions {
+                columns: columns_u16,
+                rows: rows_u16,
+            },
+            cursor,
+            alternate: mode.contains(TermMode::ALT_SCREEN),
+        })
+    }
+}
+
+fn push_capture_spaces(
+    text: &mut String,
+    used_bytes: &mut usize,
+    count: usize,
+    limit: usize,
+) -> Result<(), TextCaptureError> {
+    if count == 0 {
+        return Ok(());
+    }
+    let next = used_bytes
+        .checked_add(count)
+        .ok_or(TextCaptureError::TextLimitExceeded { limit_bytes: limit })?;
+    if next > limit {
+        return Err(TextCaptureError::TextLimitExceeded { limit_bytes: limit });
+    }
+    text.try_reserve(count)
+        .map_err(|_| TextCaptureError::AllocationFailed {
+            requested_bytes: count,
+        })?;
+    for _ in 0..count {
+        text.push(' ');
+    }
+    *used_bytes = next;
+    Ok(())
+}
+
+fn push_capture_cell(
+    text: &mut String,
+    used_bytes: &mut usize,
+    primary: char,
+    zerowidth: &[char],
+    limit: usize,
+) -> Result<(), TextCaptureError> {
+    let mut remaining = limit.saturating_sub(*used_bytes);
+    let primary_bytes = primary.len_utf8();
+    if primary_bytes > remaining {
+        return Err(TextCaptureError::TextLimitExceeded { limit_bytes: limit });
+    }
+    remaining -= primary_bytes;
+    let mut cell_bytes = primary_bytes;
+    for character in zerowidth {
+        let bytes = character.len_utf8();
+        if bytes > remaining {
+            return Err(TextCaptureError::TextLimitExceeded { limit_bytes: limit });
+        }
+        remaining -= bytes;
+        cell_bytes += bytes;
+    }
+    text.try_reserve(cell_bytes)
+        .map_err(|_| TextCaptureError::AllocationFailed {
+            requested_bytes: cell_bytes,
+        })?;
+    text.push(primary);
+    for character in zerowidth {
+        text.push(*character);
+    }
+    *used_bytes += cell_bytes;
+    Ok(())
 }
 
 fn capture_row(

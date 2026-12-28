@@ -17,6 +17,12 @@ fn snapshot(id: &str, title: SessionTitle) -> Snapshot {
     snapshot
 }
 
+fn snapshot_without_user_fallback(id: &str, title: SessionTitle) -> Snapshot {
+    let mut snapshot = snapshot(id, title);
+    snapshot.title_fallback = None;
+    snapshot
+}
+
 fn static_source(snapshot: Snapshot) -> SessionSource {
     SessionSource::Static(StaticSession { snapshot })
 }
@@ -70,11 +76,11 @@ fn enumeration_covers_active_detached_and_retained_sessions_with_metadata() {
             SessionTitle::Established("Active talk".into()),
         ),
     ));
-    let legacy = ws.insert_synthetic(static_source(snapshot(
+    let legacy = ws.insert_synthetic(static_source(snapshot_without_user_fallback(
         "legacy0000000001",
         SessionTitle::Unavailable,
     )));
-    let cleared = ws.insert_synthetic(static_source(snapshot(
+    let cleared = ws.insert_synthetic(static_source(snapshot_without_user_fallback(
         "cleared00000001",
         SessionTitle::Cleared,
     )));
@@ -390,7 +396,7 @@ fn live_session_status_shows_metadata_and_neutral_missing_title() {
     let cleared = app.ws.insert_synthetic(live_source(
         2,
         Lifecycle::Following,
-        snapshot("cleared-12345678", SessionTitle::Cleared),
+        snapshot_without_user_fallback("cleared-12345678", SessionTitle::Cleared),
     ));
     assert!(app.bind_session_view(view, cleared));
     let row = bottom_row(&mut app, 160, 24);
@@ -414,10 +420,12 @@ fn pickers_show_current_titles_and_neutral_missing_title_fallback() {
         "history12345678",
         SessionTitle::Established("History title".into()),
     )));
-    let _legacy = app.ws.insert_synthetic(static_source(snapshot(
-        "legacy123456789",
-        SessionTitle::Unavailable,
-    )));
+    let _legacy = app
+        .ws
+        .insert_synthetic(static_source(snapshot_without_user_fallback(
+            "legacy123456789",
+            SessionTitle::Unavailable,
+        )));
     assert_eq!(
         app.active_session_entries()
             .iter()

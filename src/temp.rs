@@ -13,7 +13,9 @@
 //! resolve here.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, TryLockError};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -143,17 +145,25 @@ fn sanitize_tag(tag: &str) -> String {
 }
 
 fn initialize_artifact(path: &Path, purpose: &str) -> io::Result<File> {
+    let marker_path = path.join(ARTIFACT_MARKER);
+    #[cfg(windows)]
+    let mut marker = crate::ipc::create_owned_file_new(&marker_path, false, true)?;
+    #[cfg(not(windows))]
     let mut marker = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path.join(ARTIFACT_MARKER))?;
+        .open(&marker_path)?;
     marker.write_all(artifact_marker_contents(purpose).as_bytes())?;
     marker.flush()?;
+    let lock_path = path.join(ARTIFACT_LOCK);
+    #[cfg(windows)]
+    let lock = crate::ipc::create_owned_file_new(&lock_path, true, true)?;
+    #[cfg(not(windows))]
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(path.join(ARTIFACT_LOCK))?;
+        .open(&lock_path)?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(TryLockError::WouldBlock) => Err(io::Error::new(
@@ -172,14 +182,23 @@ struct Artifact {
 
 impl Artifact {
     fn create(root: &Path, tag: &str, purpose: &'static str) -> io::Result<Self> {
+        #[cfg(windows)]
+        crate::ipc::create_owned_directory_all(root)?;
+        #[cfg(not(windows))]
         fs::create_dir_all(root)?;
         let stem = sanitize_tag(tag);
         loop {
             let path = root.join(format!("{stem}-{}", unique_suffix()));
-            let builder = &mut fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-            match builder.create(&path) {
+            #[cfg(windows)]
+            let created = crate::ipc::create_owned_directory(&path);
+            #[cfg(not(windows))]
+            let created = {
+                let builder = &mut fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+                builder.create(&path)
+            };
+            match created {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
@@ -302,22 +321,19 @@ pub(crate) struct RuntimeDir {
 
 impl RuntimeDir {
     pub(crate) fn try_new(tag: &str) -> io::Result<Self> {
+        Self::try_new_in(&runtime_root(), tag)
+    }
+
+    pub(crate) fn try_new_in(root: &Path, tag: &str) -> io::Result<Self> {
         Ok(Self {
-            artifact: Artifact::create(&runtime_root(), tag, app_data::TMP_RUNTIME)?,
+            artifact: Artifact::create(root, tag, app_data::TMP_RUNTIME)?,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn test_in(root: &Path, tag: &str) -> Self {
-        Self::try_in(root, tag).unwrap_or_else(|error| {
+        Self::try_new_in(root, tag).unwrap_or_else(|error| {
             panic!("create runtime artifact under {}: {error}", root.display())
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_in(root: &Path, tag: &str) -> io::Result<Self> {
-        Ok(Self {
-            artifact: Artifact::create(root, tag, app_data::TMP_RUNTIME)?,
         })
     }
 

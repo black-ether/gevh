@@ -1206,6 +1206,13 @@ impl Document {
                 if let Some(destination) = change.destination {
                     self.field("Destination", destination, None);
                 }
+                if change.binary == Some(true) {
+                    self.metrics("Binary file".into(), None);
+                } else if change.added_lines.is_some() || change.removed_lines.is_some() {
+                    let added = change.added_lines.unwrap_or(0);
+                    let removed = change.removed_lines.unwrap_or(0);
+                    self.metrics(format!("Lines · +{added} -{removed}"), None);
+                }
                 let reveal = Some(RevealSpec {
                     record,
                     unit: RevealUnit::Lines,
@@ -1735,8 +1742,8 @@ fn unavailable_category(role: &str) -> Category {
     match role {
         "user" => Category::UserInput,
         "assistant" | "reasoning" => Category::AgentFeedback,
-        "function_call" | "custom_tool_call" => Category::Action,
-        "function_call_output" | "custom_tool_call_output" => Category::ToolResult,
+        "function_call" | "custom_tool_call" | "tool_call" => Category::Action,
+        "function_call_output" | "custom_tool_call_output" | "tool_output" => Category::ToolResult,
         _ => Category::HarnessInput,
     }
 }
@@ -4019,6 +4026,13 @@ fn render_files_compact(
             document.field("Path", change.path, None);
             if let Some(destination) = change.destination {
                 document.field("Destination", destination, None);
+            }
+            if change.binary == Some(true) {
+                document.metrics("Binary file".into(), None);
+            } else if change.added_lines.is_some() || change.removed_lines.is_some() {
+                let added = change.added_lines.unwrap_or(0);
+                let removed = change.removed_lines.unwrap_or(0);
+                document.metrics(format!("Lines · +{added} -{removed}"), None);
             }
             let reveal = Some(RevealSpec {
                 record,

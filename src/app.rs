@@ -37,6 +37,14 @@ use playback::TimelineDrag;
 pub(crate) use search::SearchResult;
 pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
+pub use terminal_access::{
+    validate_terminal_geometry, PendingTerminalInput, TerminalAccessError, TerminalCapture,
+    TerminalCreateOptions, TerminalCreation, TerminalCursor, TerminalDimensions,
+    TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalKey,
+    TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
+    DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLUMNS,
+    MAX_TERMINAL_ROWS,
+};
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
 pub(crate) use workspace::{
@@ -113,17 +121,27 @@ pub struct DiscoverMenu {
     pub(crate) matches: Vec<usize>,
     pub(crate) filter: String,
     pub(crate) selected: usize,
+    /// Visible match positions selected by Shift+Up/Down.
+    pub(crate) marked: std::collections::BTreeSet<usize>,
+    pub(crate) range_anchor: Option<usize>,
+    /// Session tab that opened this standalone popup.
+    pub(crate) target_pane: Option<crate::bsp::PaneId>,
+    pub(crate) target_tab: Option<TabId>,
 }
 
 impl Default for DiscoverMenu {
     fn default() -> Self {
         Self {
-            harness: catalog::Harness::Codex,
+            harness: catalog::Harness::Gev,
             cache: [None, None],
             errors: [None, None],
             matches: Vec::new(),
             filter: String::new(),
             selected: 0,
+            marked: std::collections::BTreeSet::new(),
+            range_anchor: None,
+            target_pane: None,
+            target_tab: None,
         }
     }
 }
@@ -163,8 +181,45 @@ impl DiscoverMenu {
             .filter(|(_, entry)| entry.matches_filter(&needle))
             .map(|(index, _)| index)
             .collect();
+        self.marked.clear();
+        self.range_anchor = None;
         if self.selected >= self.matches.len() {
             self.selected = self.matches.len().saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn move_selection(&mut self, down: bool, extend: bool) {
+        let count = self.matches.len();
+        if count == 0 {
+            return;
+        }
+        let selected = self.selected.min(count - 1);
+        if extend {
+            let anchor = match self.range_anchor {
+                Some(anchor) => anchor.min(count - 1),
+                None => {
+                    self.range_anchor = Some(selected);
+                    selected
+                }
+            };
+            let next = if down {
+                (selected + 1).min(count - 1)
+            } else {
+                selected.saturating_sub(1)
+            };
+            self.selected = next;
+            self.marked.clear();
+            for index in anchor.min(next)..=anchor.max(next) {
+                self.marked.insert(index);
+            }
+        } else {
+            self.range_anchor = None;
+            self.marked.clear();
+            self.selected = if down {
+                (selected + 1).min(count - 1)
+            } else {
+                selected.saturating_sub(1)
+            };
         }
     }
 
@@ -363,6 +418,8 @@ pub struct DiscoverHits {
     pub rows_height: u16,
     pub first: usize,
     pub harness_tabs: Vec<(catalog::Harness, Rect)>,
+    /// Per-row delete buttons, keyed by visible match position.
+    pub delete_buttons: Vec<(usize, Rect)>,
     pub inspect: Option<Rect>,
     pub follow: Option<Rect>,
     pub refresh: Option<Rect>,
@@ -572,7 +629,7 @@ pub(crate) enum StorageButton {
 
 pub use catalog::Harness;
 pub use codex_watch::codex_sessions_dir;
-pub(crate) use window::{PendingShell, WindowState};
+pub(crate) use window::{LayoutKey, ParkedLayout, ParkedShell, PendingShell, WindowState};
 
 pub struct App {
     /// Sessions, the one current session and workspace terminal resources.
@@ -680,6 +737,7 @@ pub struct App {
     retention_rx: Option<std::sync::mpsc::Receiver<crate::pty::retention::RetentionReport>>,
     quit_retention_triggered: bool,
     loader: loading::SessionLoader,
+    catalog_counts: catalog::CountCache,
     pub(crate) last_retention_report: Option<crate::pty::retention::RetentionReport>,
     pub(crate) prompt: PromptInput,
     last_tick: Instant,
@@ -1141,6 +1199,7 @@ impl App {
             retention_rx: None,
             quit_retention_triggered: false,
             loader: loading::SessionLoader::default(),
+            catalog_counts: catalog::CountCache::default(),
             last_retention_report: None,
             theme: crate::appearance::Theme::default(),
             session_colors: crate::appearance::SessionColors::default(),
@@ -2586,6 +2645,10 @@ impl App {
         self.feedback = Some(message.into());
     }
 
+    pub fn feedback_message(&self) -> Option<&str> {
+        self.feedback.as_deref()
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
         self.clear_text_selection();
         if self.notepad_search_focused() && self.handle_notepad_search_paste(text) {
@@ -2624,6 +2687,7 @@ impl App {
         if self.layout_menu.is_some()
             || self.bottom_menu.is_some()
             || self.tab_menu.is_some() && self.custom_shell.is_none()
+            || self.discover_menu.is_some()
         {
             return;
         }
@@ -2801,6 +2865,7 @@ mod sessions;
 mod storage;
 mod tab_strip;
 mod tabs;
+mod terminal_access;
 mod terminal_recording;
 mod terminals;
 mod window;
@@ -2831,6 +2896,8 @@ mod detail_tests;
 mod execution_wall_tests;
 #[cfg(test)]
 mod flow_detail_tests;
+#[cfg(test)]
+mod ipc_integration_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
@@ -2887,6 +2954,8 @@ mod shortcut_tests;
 mod storage_tests;
 #[cfg(test)]
 mod tab_interaction_tests;
+#[cfg(test)]
+mod terminal_access_tests;
 #[cfg(test)]
 mod terminal_replace_confirmation_tests;
 #[cfg(test)]

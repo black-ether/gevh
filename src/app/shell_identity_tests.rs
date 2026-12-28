@@ -311,7 +311,14 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     };
     render(&mut terminal, &mut app);
 
-    run_in(&mut app, b, shell_b, "echo ZOOM_KEEPS");
+    if flavor(&app, shell_b) == "posix" {
+        // The echoed command must not itself contain the marker: the long
+        // prompt wraps the command line in a narrow split pane, while the
+        // short output line remains intact across zoom reflow.
+        run_in(&mut app, b, shell_b, "printf 'ZOOM_%s\\n' KEEPS");
+    } else {
+        run_in(&mut app, b, shell_b, "echo ZOOM_KEEPS");
+    }
     wait_for(&mut app, shell_b, "ZOOM_KEEPS");
 
     app.win.layout.set_focus(b);
@@ -329,9 +336,10 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     assert_eq!(app.kind_in(b), before);
     assert_eq!(open_shell_tabs(&app, a), vec![shell_a]);
     assert_eq!(open_shell_tabs(&app, b), vec![shell_b]);
+    let remaining_screen = screen(&app, shell_b);
     assert!(
-        screen(&app, shell_b).contains("ZOOM_KEEPS"),
-        "scrollback survives the zoom"
+        remaining_screen.contains("ZOOM_KEEPS"),
+        "scrollback survives the zoom; screen follows:\n{remaining_screen}"
     );
 }
 

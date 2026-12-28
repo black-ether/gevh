@@ -1190,6 +1190,7 @@ fn codex_recorded_metadata_reaches_summary_presentation_and_index_title() {
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
     app.tab_menu_tab = Some(tab_id);
     assert!(app.open_discover_menu());
+    app.select_discover_harness(super::Harness::Codex);
     let entries = app.discover_menu.as_ref().unwrap().entries();
     let entry = entries
         .iter()

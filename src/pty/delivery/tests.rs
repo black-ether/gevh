@@ -1308,3 +1308,200 @@ fn writer_completion_racing_recorder_finalization_preserves_marker_and_integrity
             .all(|record| record["kind"] != "recording_gap"));
     }
 }
+
+#[test]
+fn external_input_tickets_confirm_after_delivery_and_preserve_run_atomicity() {
+    let mut recording = Recording::start("delivery-ticket-order");
+    let (writer, gate, data) = gate_writer();
+    gate.block_next();
+    let mut delivery = spawn(
+        writer,
+        emulator(),
+        Some(recording.handle()),
+        InputLimits::default(),
+        registry(4),
+    );
+    let first = delivery
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Key,
+            bytes: b"k".to_vec(),
+        }])
+        .unwrap();
+    assert!(gate.wait_entered(WAIT));
+    assert_eq!(first.outcome(), None, "queue admission is not confirmation");
+    let run = delivery
+        .enqueue_segments(vec![
+            InputSegment {
+                origin: InputOrigin::Paste,
+                bytes: b"echo".to_vec(),
+            },
+            InputSegment {
+                origin: InputOrigin::Key,
+                bytes: b"\r".to_vec(),
+            },
+        ])
+        .unwrap();
+    let other = delivery
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Key,
+            bytes: b"x".to_vec(),
+        }])
+        .unwrap();
+    assert_eq!(run.outcome(), None);
+    assert_eq!(other.outcome(), None);
+    gate.release();
+    assert!(delivery.wait_until_idle(WAIT));
+    assert_eq!(first.outcome(), Some(InputOutcome::Confirmed { bytes: 1 }));
+    assert_eq!(run.outcome(), Some(InputOutcome::Confirmed { bytes: 5 }));
+    assert_eq!(other.outcome(), Some(InputOutcome::Confirmed { bytes: 1 }));
+    assert_eq!(&*lock(&data), b"kecho\rx");
+    let _ = delivery.close();
+    assert_eq!(
+        recording.finish(),
+        vec![
+            ("key".into(), b"k".to_vec()),
+            ("paste".into(), b"echo".to_vec()),
+            ("key".into(), b"\r".to_vec()),
+            ("key".into(), b"x".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn external_input_ticket_cancellation_failure_and_close_are_distinct() {
+    let (writer, gate, data) = gate_writer();
+    gate.block_next();
+    let mut delivery = spawn(
+        writer,
+        emulator(),
+        None,
+        InputLimits::default(),
+        registry(4),
+    );
+    let first = delivery
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Key,
+            bytes: b"a".to_vec(),
+        }])
+        .unwrap();
+    assert!(gate.wait_entered(WAIT));
+    let cancelled = delivery
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Paste,
+            bytes: b"cancel-me".to_vec(),
+        }])
+        .unwrap();
+    cancelled.cancel();
+    gate.release();
+    assert!(delivery.wait_until_idle(WAIT));
+    assert_eq!(first.outcome(), Some(InputOutcome::Confirmed { bytes: 1 }));
+    assert_eq!(cancelled.outcome(), Some(InputOutcome::Cancelled));
+    assert_eq!(&*lock(&data), b"a");
+    let _ = delivery.close();
+
+    let (writer, gate, _data) = gate_writer();
+    gate.block_next();
+    let mut delivery = spawn(
+        writer,
+        emulator(),
+        None,
+        InputLimits::default(),
+        registry(4),
+    );
+    let in_flight = delivery
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Key,
+            bytes: b"first".to_vec(),
+        }])
+        .unwrap();
+    assert!(gate.wait_entered(WAIT));
+    let queued = delivery
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Paste,
+            bytes: b"queued".to_vec(),
+        }])
+        .unwrap();
+    let report = delivery.close();
+    assert_eq!(report.cancelled_ops, 1);
+    assert_eq!(queued.outcome(), Some(InputOutcome::Cancelled));
+    assert_eq!(
+        in_flight.outcome(),
+        Some(InputOutcome::Unknown {
+            reason: "terminal input closed while delivery was in flight".into()
+        })
+    );
+    gate.release();
+    assert!(delivery.wait_for_writer_finished(WAIT));
+    assert_eq!(
+        in_flight.outcome(),
+        Some(InputOutcome::Unknown {
+            reason: "terminal input closed while delivery was in flight".into()
+        }),
+        "late writer completion cannot overwrite the unknown close outcome"
+    );
+
+    let mut failed = spawn(
+        Box::new(PartialThenFail {
+            data: Arc::new(Mutex::new(Vec::new())),
+            calls: 0,
+        }),
+        emulator(),
+        None,
+        InputLimits::default(),
+        registry(4),
+    );
+    let partial = failed
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Paste,
+            bytes: b"abcdef".to_vec(),
+        }])
+        .unwrap();
+    assert!(failed.wait_until_idle(WAIT));
+    match partial.outcome() {
+        Some(InputOutcome::Failed {
+            written,
+            total,
+            reason,
+        }) => {
+            assert_eq!((written, total), (3, 6));
+            assert!(
+                reason.contains("BrokenPipe") || reason.contains("partial"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected failed outcome, got {other:?}"),
+    }
+    let _ = failed.close();
+
+    let limits = InputLimits {
+        base_bytes: 4,
+        base_ops: 1,
+        reply_reserve_bytes: 0,
+        reply_reserve_ops: 0,
+    };
+    let (writer, gate, _data) = gate_writer();
+    gate.block_next();
+    let mut saturated = spawn(writer, emulator(), None, limits, registry(4));
+    let admitted = saturated
+        .enqueue_segments(vec![InputSegment {
+            origin: InputOrigin::Paste,
+            bytes: b"four".to_vec(),
+        }])
+        .unwrap();
+    assert!(gate.wait_entered(WAIT));
+    let rejected = match saturated.enqueue_segments(vec![InputSegment {
+        origin: InputOrigin::Key,
+        bytes: b"x".to_vec(),
+    }]) {
+        Err(rejection) => rejection,
+        Ok(_) => panic!("full input queue accepted another operation"),
+    };
+    assert!(matches!(rejected, InputRejection::QueueFull { .. }));
+    gate.release();
+    assert!(saturated.wait_until_idle(WAIT));
+    assert_eq!(
+        admitted.outcome(),
+        Some(InputOutcome::Confirmed { bytes: 4 })
+    );
+    let _ = saturated.close();
+}

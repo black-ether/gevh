@@ -421,16 +421,23 @@ fn same_retained_occurrence(session: &Session, a: &Occurrence, b: &Occurrence) -
         return true;
     }
     // gev records each request's complete message snapshot on a fresh record
-    // line. Identical non-tool-result messages in later requests are retained
-    // history, not new inputs.
-    session.source.starts_with("gev:")
-        && !a.role.ends_with("_output")
-        && !b.role.ends_with("_output")
-        && a.role != "result"
-        && b.role != "result"
-        && a.role == b.role
-        && a.content_id.is_some()
-        && a.content_id == b.content_id
+    // line. Identical messages in later requests are retained history, not new
+    // inputs. Tool outputs are identified by their call reference and content,
+    // so a repeated snapshot stays retained while a reused call ID with new
+    // content is still consumed.
+    if !session.source.starts_with("gev:")
+        || a.role != b.role
+        || a.role == "result"
+        || a.content_id.is_none()
+        || a.content_id != b.content_id
+    {
+        return false;
+    }
+    if a.role.ends_with("_output") {
+        a.reference.is_some() && a.reference == b.reference
+    } else {
+        !b.role.ends_with("_output")
+    }
 }
 
 /// Borrowed `same_membership` key. Reference-bearing occurrences match only
@@ -469,29 +476,35 @@ fn membership_key(occurrence: &Occurrence) -> Option<MembershipKey<'_>> {
     }
 }
 
-/// Borrowed key for the gev retained-history rule: identical messages with the
-/// same role and content ID are retained across request snapshots, excluding
-/// tool results and outputs.
+/// Borrowed key for the gev retained-history rule: identical messages are
+/// retained across request snapshots by role and content ID. Tool outputs also
+/// require their call reference so duplicate text from different calls stays
+/// distinct; tool results without a reference are not retained.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RetainedOccurrenceKey<'a> {
     role: &'a str,
     content_id: &'a str,
+    reference: Option<&'a str>,
 }
 
 fn retained_occurrence_key(
     occurrence: &Occurrence,
     gev: bool,
 ) -> Option<RetainedOccurrenceKey<'_>> {
-    if !gev || occurrence.role.ends_with("_output") || occurrence.role == "result" {
+    if !gev || occurrence.role == "result" {
         return None;
     }
-    occurrence
-        .content_id
-        .as_deref()
-        .map(|content_id| RetainedOccurrenceKey {
-            role: occurrence.role.as_str(),
-            content_id,
-        })
+    let content_id = occurrence.content_id.as_deref()?;
+    let reference = if occurrence.role.ends_with("_output") {
+        Some(occurrence.reference.as_deref()?)
+    } else {
+        None
+    };
+    Some(RetainedOccurrenceKey {
+        role: occurrence.role.as_str(),
+        content_id,
+        reference,
+    })
 }
 
 struct SeenOccurrences<'a> {

@@ -64,7 +64,75 @@ impl App {
         if harness == Harness::Codex {
             self.ws.refresh_codex_index();
         }
-        catalog::load(&self.ws, harness)
+        let (mut entries, error) = catalog::load(&self.ws, harness);
+        if harness == Harness::Codex {
+            self.prepare_codex_round_counts(&mut entries);
+        }
+        (entries, error)
+    }
+
+    /// Populate Codex round totals from completed background counts, or queue
+    /// the existing full-import counter off the UI thread for unavailable ones.
+    fn prepare_codex_round_counts(&mut self, entries: &mut [CatalogEntry]) {
+        for entry in entries {
+            if entry.harness != Harness::Codex || entry.rounds.is_some() {
+                continue;
+            }
+            let Some(path) = entry.path.clone() else {
+                continue;
+            };
+            let key = super::workspace::canonical_recording_path(&path);
+            let Some(fingerprint) = catalog::recording_fingerprint(&path) else {
+                continue;
+            };
+            match self.catalog_counts.lookup(&key, fingerprint) {
+                catalog::CachedRounds::Ready(Some(rounds)) => entry.rounds = Some(rounds),
+                catalog::CachedRounds::Ready(None) | catalog::CachedRounds::Pending => {}
+                catalog::CachedRounds::Missing => {
+                    let request = self.loader.reserve_request();
+                    self.loader.submit_catalog_count(request, path, fingerprint);
+                    self.catalog_counts.mark_pending(key, fingerprint);
+                }
+            }
+        }
+    }
+
+    /// Apply one completed background round count. Results for recordings
+    /// that changed since the count started are discarded; completed counts
+    /// are cached across popup lifetimes and update any open Discover row.
+    pub(super) fn apply_catalog_count(
+        &mut self,
+        path: &Path,
+        fingerprint: catalog::RecordingFingerprint,
+        rounds: Option<usize>,
+    ) -> bool {
+        let key = super::workspace::canonical_recording_path(path);
+        if catalog::recording_fingerprint(path) != Some(fingerprint) {
+            return self.catalog_counts.discard_pending(&key, fingerprint);
+        }
+        if !self.catalog_counts.complete(&key, fingerprint, rounds) {
+            return false;
+        }
+        let Some(rounds) = rounds else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(menu) = &mut self.discover_menu {
+            for entries in menu.cache.iter_mut().flatten() {
+                for entry in entries {
+                    if entry.harness == Harness::Codex
+                        && entry.rounds.is_none()
+                        && entry.path.as_deref().is_some_and(|entry_path| {
+                            super::workspace::canonical_recording_path(entry_path) == key
+                        })
+                    {
+                        entry.rounds = Some(rounds);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Open the harness-aware Discover popup from a Session tab's menu. The
@@ -73,10 +141,17 @@ impl App {
         if self.tab_menu.is_none() || !self.tab_menu_on_session_tab() {
             return false;
         }
+        let target_pane = self.tab_menu.map(|(pane, _)| pane);
+        let target_tab = self.tab_menu_tab;
+        self.tab_menu = None;
+        self.tab_menu_tab = None;
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
+        self.note_menu = None;
         let mut menu = DiscoverMenu::default();
+        menu.target_pane = target_pane;
+        menu.target_tab = target_tab;
         let harness = menu.harness;
         let (entries, error) = self.load_catalog(harness);
         menu.set_cache(harness, entries, error);
@@ -150,15 +225,71 @@ impl App {
         match action {
             DiscoverAction::Inspect => self.inspect_catalog_entry(&entry),
             DiscoverAction::Follow => self.follow_catalog_entry(&entry),
-            DiscoverAction::Remove => self.remove_catalog_entry(&entry),
+            DiscoverAction::Remove => self.remove_discover_visible(&[index]),
         }
     }
 
-    fn remove_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
-        let Some(session) = entry.session else {
+    /// Remove one or more visible Discover rows, including their session data.
+    pub(super) fn remove_discover_visible(&mut self, positions: &[usize]) -> bool {
+        let Some(menu) = &self.discover_menu else {
             return false;
         };
-        if !self.remove_session_record(session) {
+        let selected: Vec<CatalogEntry> = menu
+            .visible_entries()
+            .enumerate()
+            .filter(|(index, _)| positions.contains(index))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        if selected.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for entry in &selected {
+            changed |= self.remove_catalog_entry(entry);
+        }
+        if changed {
+            if let Some(menu) = &mut self.discover_menu {
+                menu.marked.clear();
+                menu.range_anchor = None;
+                menu.selected = menu.selected.min(menu.matches.len().saturating_sub(1));
+            }
+        }
+        changed
+    }
+
+    /// Remove all rows selected by Shift+Up/Down, or the cursor row when no
+    /// multi-selection is active.
+    pub(super) fn remove_discover_selected(&mut self) -> bool {
+        let Some(menu) = &self.discover_menu else {
+            return false;
+        };
+        let positions: Vec<usize> = if menu.marked.is_empty() {
+            vec![menu.selected]
+        } else {
+            menu.marked.iter().copied().collect()
+        };
+        self.remove_discover_visible(&positions)
+    }
+
+    fn remove_catalog_entry(&mut self, entry: &CatalogEntry) -> bool {
+        let mut removed = false;
+        if let Some(session) = entry.session {
+            removed |= self.remove_session_record(session);
+        }
+        if let Some(path) = &entry.path {
+            match remove_catalog_recording(entry.harness, path) {
+                Ok(()) => {
+                    self.catalog_counts
+                        .forget(&super::workspace::canonical_recording_path(path));
+                    removed = true;
+                }
+                Err(error) => {
+                    self.set_discover_error(format!("Delete failed: {error}"));
+                    return removed;
+                }
+            }
+        }
+        if !removed {
             return false;
         }
         let harness = self
@@ -167,7 +298,7 @@ impl App {
             .map_or(entry.harness, |menu| menu.harness);
         if let Some(menu) = &mut self.discover_menu {
             if let Some(slot) = menu.cache[harness.index()].as_mut() {
-                slot.retain(|cached| cached.session != Some(session));
+                slot.retain(|cached| cached != entry);
             }
             menu.error_clear();
             menu.refilter();
@@ -277,13 +408,14 @@ impl App {
     }
 
     fn finish_discover_selection(&mut self, session: SessionId) {
-        let pane = self.tab_menu.map(|(pane, _)| pane);
-        let tab = self.tab_menu_tab.take();
+        let menu = self.discover_menu.take();
+        let pane = menu.as_ref().and_then(|menu| menu.target_pane);
+        let tab = menu.as_ref().and_then(|menu| menu.target_tab);
         self.tab_menu = None;
+        self.tab_menu_tab = None;
         self.shell_menu = None;
         self.detached_menu = None;
         self.session_menu = None;
-        self.discover_menu = None;
         if let Some(pane) = pane {
             self.win.layout.set_focus(pane);
             self.bind_pane_session(pane, session, tab);
@@ -618,5 +750,39 @@ impl App {
             self.session_search = None;
         }
         self.closed_searches.remove(&session);
+    }
+}
+
+/// Remove the recording data backing one Discover row. GEV session directories
+/// are removed with their sidecars; Codex rollouts are individual files. Links
+/// and unexpected shapes are rejected instead of followed.
+fn remove_catalog_recording(harness: Harness, path: &Path) -> std::io::Result<()> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(std::io::Error::other("recording is not a regular file"));
+    }
+    match harness {
+        Harness::Codex => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+        Harness::Gev => {
+            if path.file_name() != Some(std::ffi::OsStr::new("events.jsonl")) {
+                return std::fs::remove_file(path);
+            }
+            let Some(parent) = path.parent() else {
+                return Err(std::io::Error::other("recording has no session directory"));
+            };
+            let parent_metadata = parent.symlink_metadata()?;
+            if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+                return Err(std::io::Error::other("session directory is unavailable"));
+            }
+            std::fs::remove_dir_all(parent)
+        }
     }
 }

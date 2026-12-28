@@ -54,6 +54,29 @@ fn records(path: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(unix)]
+fn wait_fixture_ready(mut tab: PtyTab) -> PtyTab {
+    assert!(
+        tab.wait_for_screen_text("READY", Duration::from_secs(5)),
+        "terminal fixture did not become ready: {}",
+        tab.screen_snapshot()
+            .lines
+            .iter()
+            .map(|line| line
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    tab
+}
+
+#[cfg(not(unix))]
+fn wait_fixture_ready(tab: PtyTab) -> PtyTab {
+    tab
+}
+
 fn spawn_recording_tab(dir: &std::path::Path) -> PtyTab {
     let (shell, command) = if cfg!(windows) {
         let mut command = CommandBuilder::new("cmd.exe");
@@ -61,18 +84,22 @@ fn spawn_recording_tab(dir: &std::path::Path) -> PtyTab {
         (std::path::PathBuf::from("cmd.exe"), command)
     } else {
         let mut command = CommandBuilder::new("/bin/sh");
-        command.args(["-c", "sleep 5"]);
+        // Raw/no-echo keeps control bytes such as Ctrl+C from signalling the
+        // fixture and avoids terminal echo filling the recorder queue.
+        command.args(["-c", "stty raw -echo; printf READY; sleep 5"]);
         (std::path::PathBuf::from("/bin/sh"), command)
     };
-    PtyTab::spawn_command_with_recording(
-        100,
-        30,
-        &shell,
-        command,
-        Some(dir.to_path_buf()),
-        RecorderOptions::default(),
+    wait_fixture_ready(
+        PtyTab::spawn_command_with_recording(
+            100,
+            30,
+            &shell,
+            command,
+            Some(dir.to_path_buf()),
+            RecorderOptions::default(),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 fn spawn_consuming_recording_tab(dir: &std::path::Path) -> PtyTab {
@@ -82,18 +109,20 @@ fn spawn_consuming_recording_tab(dir: &std::path::Path) -> PtyTab {
         (std::path::PathBuf::from("cmd.exe"), command)
     } else {
         let mut command = CommandBuilder::new("/bin/sh");
-        command.args(["-c", "cat >/dev/null"]);
+        command.args(["-c", "stty raw -echo; printf READY; cat >/dev/null"]);
         (std::path::PathBuf::from("/bin/sh"), command)
     };
-    PtyTab::spawn_command_with_recording(
-        100,
-        30,
-        &shell,
-        command,
-        Some(dir.to_path_buf()),
-        RecorderOptions::default(),
+    wait_fixture_ready(
+        PtyTab::spawn_command_with_recording(
+            100,
+            30,
+            &shell,
+            command,
+            Some(dir.to_path_buf()),
+            RecorderOptions::default(),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 fn spawn_nonreading_recording_tab(dir: &std::path::Path, seconds: u32) -> PtyTab {
@@ -104,18 +133,25 @@ fn spawn_nonreading_recording_tab(dir: &std::path::Path, seconds: u32) -> PtyTab
         (std::path::PathBuf::from("cmd.exe"), command)
     } else {
         let mut command = CommandBuilder::new("/bin/sh");
-        command.args(["-c", &format!("sleep {seconds}")]);
+        // Raw/no-echo keeps the child non-reading without discard-on-overflow
+        // or echo behaviour allowing an 8 MiB write to finish.
+        command.args([
+            "-c",
+            &format!("stty raw -echo; printf READY; sleep {seconds}"),
+        ]);
         (std::path::PathBuf::from("/bin/sh"), command)
     };
-    PtyTab::spawn_command_with_recording(
-        100,
-        30,
-        &shell,
-        command,
-        Some(dir.to_path_buf()),
-        RecorderOptions::default(),
+    wait_fixture_ready(
+        PtyTab::spawn_command_with_recording(
+            100,
+            30,
+            &shell,
+            command,
+            Some(dir.to_path_buf()),
+            RecorderOptions::default(),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 fn spawn_slow_consuming_recording_tab(dir: &std::path::Path) -> PtyTab {
@@ -129,18 +165,23 @@ fn spawn_slow_consuming_recording_tab(dir: &std::path::Path) -> PtyTab {
         (std::path::PathBuf::from("cmd.exe"), command)
     } else {
         let mut command = CommandBuilder::new("/bin/sh");
-        command.args(["-c", "sleep 0.2; cat >/dev/null"]);
+        command.args([
+            "-c",
+            "stty raw -echo; printf READY; sleep 0.2; cat >/dev/null",
+        ]);
         (std::path::PathBuf::from("/bin/sh"), command)
     };
-    PtyTab::spawn_command_with_recording(
-        100,
-        30,
-        &shell,
-        command,
-        Some(dir.to_path_buf()),
-        RecorderOptions::default(),
+    wait_fixture_ready(
+        PtyTab::spawn_command_with_recording(
+            100,
+            30,
+            &shell,
+            command,
+            Some(dir.to_path_buf()),
+            RecorderOptions::default(),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 fn wait_for_in_flight(tab: &PtyTab, timeout: Duration) -> bool {
@@ -448,6 +489,10 @@ fn non_reading_child_does_not_block_enqueue_or_termination() {
     std::thread::sleep(Duration::from_millis(50));
     let status = tab.input_status();
     assert!(!status.writer_finished);
+    assert!(
+        status.in_flight.is_some(),
+        "non-reading child did not keep the payload in flight: {status:?}"
+    );
     let drop_started = Instant::now();
     drop(tab);
     let termination = drop_started.elapsed();
@@ -505,6 +550,11 @@ fn repeated_blocked_terminals_terminate_within_bounded_time() {
             "cycle {cycle}: writer did not enter blocked delivery"
         );
         std::thread::sleep(Duration::from_millis(50));
+        let status = tab.input_status();
+        assert!(
+            status.in_flight.is_some(),
+            "cycle {cycle}: blocked delivery completed before termination: {status:?}"
+        );
         let started = Instant::now();
         drop(tab);
         assert!(
@@ -556,5 +606,127 @@ fn small_interactive_enqueue_latency_is_nonblocking() {
         total / samples.len() as u32
     );
     let _ = finish(tab);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn external_input_reuses_encoding_paste_safety_and_recording() {
+    let dir = temp_dir("external-input-recording");
+    let mut tab = spawn_recording_tab(dir.path());
+    tab.feed(b"\x1b[?2004h");
+    let run = tab
+        .external_input(ExternalInputAction::Run {
+            text: "echo café\nline2".into(),
+        })
+        .unwrap();
+    let send = tab
+        .external_input(ExternalInputAction::Send {
+            text: "raw\nlines".into(),
+        })
+        .unwrap();
+    let key = tab
+        .external_input(ExternalInputAction::Key {
+            key: InputKey::CtrlC,
+        })
+        .unwrap();
+    for invalid in [
+        "bad\x03",
+        "bad\x1b",
+        "bad\x1b[201~",
+        "bad\x7f",
+        "bad\u{0085}",
+    ] {
+        assert!(
+            tab.external_input(ExternalInputAction::Send {
+                text: invalid.into()
+            })
+            .map(|_| ())
+            .is_err(),
+            "unsafe external text was accepted: {invalid:?}"
+        );
+    }
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    assert!(matches!(
+        run.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    assert!(matches!(
+        send.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    assert!(matches!(
+        key.outcome(),
+        Some(InputOutcome::Confirmed { bytes: 1 })
+    ));
+    let (all, inputs) = finish(tab);
+    assert!(all.iter().all(|record| record["kind"] != "recording_gap"));
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin != "protocol_reply")
+        .collect();
+    assert_eq!(
+        inputs,
+        vec![
+            (
+                "external".into(),
+                b"\x1b[200~echo caf\xc3\xa9\nline2\x1b[201~".to_vec()
+            ),
+            ("external".into(), b"\r".to_vec()),
+            ("external".into(), b"\x1b[200~raw\nlines\x1b[201~".to_vec()),
+            ("external".into(), vec![0x03]),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+
+    let dir = temp_dir("external-input-raw-mode");
+    let mut tab = spawn_recording_tab(dir.path());
+    let send = tab
+        .external_input(ExternalInputAction::Send {
+            text: "first\nsecond".into(),
+        })
+        .unwrap();
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    assert!(matches!(
+        send.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    let (_all, inputs) = finish(tab);
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin != "protocol_reply")
+        .collect();
+    assert_eq!(inputs, vec![("external".into(), b"first\nsecond".to_vec())]);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn local_paste_key_and_external_origins_stay_distinct() {
+    let dir = temp_dir("mixed-input-origins");
+    let mut tab = spawn_recording_tab(dir.path());
+    tab.paste("local-paste").unwrap();
+    tab.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    let external = tab
+        .external_input(ExternalInputAction::Send {
+            text: "external".into(),
+        })
+        .unwrap();
+    assert!(tab.wait_for_input_idle(Duration::from_secs(5)));
+    assert!(matches!(
+        external.outcome(),
+        Some(InputOutcome::Confirmed { .. })
+    ));
+    let (_all, inputs) = finish(tab);
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .filter(|(origin, _)| origin != "protocol_reply")
+        .collect();
+    assert_eq!(
+        inputs,
+        vec![
+            ("paste".into(), b"local-paste".to_vec()),
+            ("key".into(), b"k".to_vec()),
+            ("external".into(), b"external".to_vec()),
+        ]
+    );
     let _ = std::fs::remove_dir_all(dir.path());
 }

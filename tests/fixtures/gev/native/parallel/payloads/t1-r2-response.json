@@ -1,0 +1,1 @@
+{"content":"Parallel batch finished: one, two, three.","native":{"finish_reason":"stop","protocol":"openai_chat_completions_shell","tool_calls":[]},"partial":false,"reasoning":"The three results are ready; summarize them."}

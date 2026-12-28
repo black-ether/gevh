@@ -26,11 +26,11 @@ The six positive integer upper bounds are in milliseconds and must increase stri
 
 ## Reading Detail
 
-In either profile the leading Execution timing row uses the duration scale. Recorded zero is green. An activity’s [own supported duration](ACTIVITY-DURATION.md) comes first, including explicit bounds or a qualified inferred script wrapper. The wrapper, native shell and nested commands keep separate measurements.
+In either profile the leading Execution timing row uses the duration scale. Recorded zero is green. An activity’s [own supported duration](../tasks/archive/ACTIVITY-DURATION.md) comes first, including explicit bounds or a qualified inferred script wrapper. The wrapper, native shell and nested commands keep separate measurements.
 
 **Call to result** measures the gap between one native call and one matching output after checking the call ID, event type, session, thread and turn. Recorded duration, explicit bounds and a qualified wrapper all take precedence. A delayed result may include waiting or delivery time. An explicitly scoped pair can span another turn. An unscoped result across a turn boundary, competing owners, partial or duplicate records, absent output, incompatible clocks and reversed endpoints stay unavailable. During replay the estimate can disappear if another result arrives. Accounting rows never supply these endpoints.
 
-Across the six fixtures and the private recording, Duration coloring gained **43 activities**, rising from 252/368 to 295/368. The original [activity duration distribution](ACTIVITY-DURATION.md) excludes response estimates.
+Across the six fixtures and the private recording, Duration coloring gained **43 activities**, rising from 252/368 to 295/368. The original [activity duration distribution](../tasks/archive/ACTIVITY-DURATION.md) excludes response estimates.
 
 | Recording | Before | After | Added |
 |---|---:|---:|---:|
@@ -41,7 +41,7 @@ Across the six fixtures and the private recording, Duration coloring gained **43
 
 The reference added 29 ms for `request_user_input_async` and 20.024 s for `sleep`. The 29 ms measures the recorded tool response. It cannot establish when the user replied.
 
-Some model dots lack an exact request duration. Their **Response** estimate runs from the last eligible sampled input to the correlated accounting observation. The UTC range shows those endpoints. **First output observed** can include hidden reasoning and does not establish when the first token arrived. A measurable but [uncertain interval](MODEL-RESPONSE-TIMING.md) stays gray and carries a warning. Metadata preserves own duration availability, source, observation span, cutoff and projection evidence. Neither playback nor simulated text reveal supplies timing.
+Some model dots lack an exact request duration. Their **Response** estimate runs from the last eligible sampled input to the correlated accounting observation. The UTC range shows those endpoints. **First output observed** can include hidden reasoning and does not establish when the first token arrived. A measurable but [uncertain interval](../tasks/archive/MODEL-RESPONSE-TIMING.md) stays gray and carries a warning. Metadata preserves own duration availability, source, observation span, cutoff and projection evidence. Neither playback nor simulated text reveal supplies timing.
 
 ## Same recording in both profiles
 
@@ -74,3 +74,25 @@ Observed · 8/8 (100%) · 00:00:07 / 00:11:09
 ```
 
 At EOF the same pinned item shows `Session · 8/169 (5%) · 00:00:07 / 00:11:09`. See [playback timing](playback/README.md#session-progress) for missing clocks and adjusted gaps.
+
+## Timing semantics
+
+An activity's own duration uses the strongest evidence available, in this
+order: a recorded duration (including zero), explicit start and completion
+times for the same activity, then a qualified inferred script wrapper.
+Reversed bounds fail rather than clamp. Call-to-result pairing and the
+model **Response** estimate are weaker, inferred intervals: the response
+interval runs from the latest eligible sampled input observation to the
+round's correlated accounting observation, and **First output observed**
+uses the earliest associated projected output. Both can include dispatch,
+queueing, streaming and recorder delays, and neither establishes exact
+request duration or first-token time. An unknown newer input, ambiguous
+call or accounting ownership, partial or duplicate records, absent output,
+incompatible clocks or reversed endpoints leave an interval unavailable; a
+measurable but uncertain interval stays gray with a warning and is excluded
+from Duration coloring. Playback speed, observation intervals and text
+reveal never supply timing, and overlapping activity durations must not be
+summed to estimate session time. The evidence and coverage measurements
+behind these rules are archived in
+[activity duration](../tasks/archive/ACTIVITY-DURATION.md) and
+[model response timing](../tasks/archive/MODEL-RESPONSE-TIMING.md).

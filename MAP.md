@@ -1,6 +1,6 @@
 ## Repo map — gevh
 
-Maintainer-controlled: do not modify this file without explicit permission; report inaccuracies instead. Verified against the source on 2026-12-16. This map covers architecture, ownership boundaries, module responsibilities, relationships and navigation. Local contracts and invariants belong in source comments, product behavior in `docs/`, and historical decisions and verification evidence in `tasks/archive/`.
+Maintainer-controlled: do not modify this file without explicit permission; report inaccuracies instead. Verified against the source on 2026-12-28. This map covers architecture, ownership boundaries, module responsibilities, relationships and navigation. Local contracts and invariants belong in source comments, product behavior in `docs/`, and historical decisions and verification evidence in `tasks/archive/`.
 
 ### Repository
 
@@ -8,7 +8,7 @@ One standalone Rust package, `gevh`: a shared library and three binaries, with n
 
 | Binary | Role |
 |---|---|
-| `gevh` | Interactive Session TUI |
+| `gevh` | Interactive Session TUI; also the `gevh terminal` CLI client for running instances |
 | `bench` | Headless renders of the same application |
 | `inspect` | Read-only JSON snapshot inspector |
 
@@ -37,6 +37,7 @@ Dependency direction:
 - `App` coordinates `Workspace` and `WindowState`; neither owner holds a reference to `App` or the other, though `Workspace` still names shared `DetailId`/`Mode` types.
 - `SessionView` binds a `SessionId` or the empty presentation and lives in `WindowState`; workspace entries never name panes, tabs or views.
 - Discovery is split into scanning (`discovery::scan`), selection policy (`discovery::policy`) and registration (`Workspace::register_live`).
+- `ipc` is the same-user local transport (Unix socket / Windows named pipe) behind `gevh terminal`; listener threads never touch `App` — bounded requests are forwarded to the main event-loop thread, which remains the sole owner of `App`/`Workspace`. See `docs/TERMINAL-ACCESS.md`.
 
 ### Ownership invariants
 
@@ -91,6 +92,8 @@ Dependency direction:
 | `src/session/live.rs` | Append-only live recording reader and update publication |
 | `src/session/playback.rs` | Normalized schedule and timed delivery of a fixed capture |
 | `src/session/semantic.rs` (`tools.rs`, `response.rs`) | Typed semantic views and timing projections; see `docs/SEMANTIC-ACTIVITY.md` |
+| `src/app/terminal_access.rs` | Transport-neutral terminal list/capture/input/create/kill operations over `Workspace` |
+| `src/ipc/` | Local IPC: endpoint discovery, identity, protocol framing, server, and the `gevh terminal` CLI client |
 | `src/bin/bench.rs` | Headless `TestBackend` render timing, `--widths` diagnostics and `--dump` captures |
 | `src/bin/inspect/main.rs` | Thin JSON CLI over the session library |
 
@@ -103,8 +106,9 @@ Tests live beside the module they exercise (inline or child `tests.rs` / `*_test
 - `docs/` — product and design documentation:
   - `docs/playback/README.md` — recorded playback, seeking and Live Detail.
   - `docs/context-wall/README.md` — Context wall, input references and panning.
-  - `docs/SEMANTIC-ACTIVITY.md`, `docs/ACTIVITY-DURATION.md`, `docs/MODEL-RESPONSE-TIMING.md`, `docs/DURATION-PROFILE.md` — semantic views, duration evidence, response timing and colors.
-  - `docs/SESSION-IMPORT.md`, `docs/TERMINAL.md` — import/discovery behavior and terminal input/ownership.
+  - `docs/SEMANTIC-ACTIVITY.md`, `docs/DURATION-PROFILE.md` — semantic views, duration/timing semantics and colors.
+  - `docs/SESSION-IMPORT.md`, `docs/TERMINAL.md`, `docs/TERMINAL-ACCESS.md` — import/discovery behavior, terminal input/ownership, and CLI terminal access with its same-user trust boundary.
+  - `docs/Flowork.md` — opt-in task management protocol.
 - `README.md` — usage, shortcuts and design background. `AGENTS.md` — workflow and documentation rules. `tasks/` — task records and archived verification evidence.
 - Local build and scratch trees such as `target/` are not repository components.
 

@@ -184,6 +184,9 @@ fn byte_replay_matches_offline() {
     for (adapter, file) in [
         ("gev", "gev/direct/events.jsonl"),
         ("gev", "gev/need/events.jsonl"),
+        ("gev", "gev/native/basic/events.jsonl"),
+        ("gev", "gev/native/parallel/events.jsonl"),
+        ("gev", "gev/native/files/events.jsonl"),
         ("gev", "broken.jsonl"),
         ("codex", "codex.jsonl"),
         ("codex", "window.jsonl"),
@@ -701,6 +704,108 @@ fn gev_title_metadata_states_and_activity_isolation() {
     assert_eq!(after.context(1).unwrap().inputs.len(), 1);
     assert!(after.diagnostics.is_empty());
     assert_eq!(after.session_id.as_deref(), Some("native-a"));
+}
+
+#[test]
+fn gev_title_resolution_falls_back_to_first_question_and_normalizes_display_only() {
+    let mut reader =
+        Ingestor::new("gev", Path::new("tests/fixtures/gev/direct/events.jsonl")).unwrap();
+    send(
+        &mut reader,
+        metadata_row("session_start", "native-fallback", json!({"title": null})),
+    );
+    send(
+        &mut reader,
+        metadata_row(
+            "turn_start",
+            "native-fallback",
+            json!({"turn_id": 1, "question": "  First line\nsecond line  "}),
+        ),
+    );
+    send(
+        &mut reader,
+        metadata_row(
+            "turn_start",
+            "native-fallback",
+            json!({"turn_id": 2, "question": "Later question"}),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    assert_eq!(snapshot.metadata.title, SessionTitle::Cleared);
+    assert_eq!(
+        snapshot.resolved_title(),
+        SessionTitle::Established("  First line\nsecond line  ".into())
+    );
+    assert_eq!(
+        snapshot.resolved_title().normalized_text().as_deref(),
+        Some("First line second line")
+    );
+
+    send(
+        &mut reader,
+        metadata_row(
+            "metadata_update",
+            "native-fallback",
+            json!({"title": "Explicit\nTitle"}),
+        ),
+    );
+    let snapshot = reader.snapshot();
+    assert_eq!(
+        snapshot.resolved_title(),
+        SessionTitle::Established("Explicit\nTitle".into())
+    );
+    assert_eq!(
+        snapshot.resolved_title().normalized_text().as_deref(),
+        Some("Explicit Title")
+    );
+    send(
+        &mut reader,
+        metadata_row("metadata_update", "native-fallback", json!({"title": null})),
+    );
+    assert_eq!(
+        reader.snapshot().resolved_title(),
+        SessionTitle::Established("  First line\nsecond line  ".into())
+    );
+
+    let dir = crate::temp::TestDir::new("title-fallback-payload");
+    std::fs::create_dir_all(dir.join("payloads")).unwrap();
+    let path = dir.join("events.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            metadata_row("session_start", "native-payload", json!({})),
+            metadata_row(
+                "request_start",
+                "native-payload",
+                json!({
+                    "turn_id": 1,
+                    "request_id": 1,
+                    "payload": "payloads/first.json"
+                })
+            )
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("payloads").join("first.json"),
+        json!({"messages":[
+            {"role":"system","content":""},
+            {"role":"user","content":"Payload question\nline two"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let imported = import("gev", &path).unwrap();
+    assert_eq!(imported.metadata.title, SessionTitle::Unavailable);
+    assert_eq!(
+        imported.resolved_title(),
+        SessionTitle::Established("Payload question\nline two".into())
+    );
+    assert_eq!(
+        imported.resolved_title().normalized_text().as_deref(),
+        Some("Payload question line two")
+    );
 }
 
 #[test]

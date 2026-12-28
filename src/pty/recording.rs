@@ -20,7 +20,7 @@
 //! confirmed recording loss (`recording_gap`/failure reasons) and confirmed
 //! non-delivery, and never fabricates delivered or lost byte counts.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -44,13 +44,14 @@ const INPUT_INCOMPLETE_REASON: &str =
     "input delivery outcome unknown at shutdown; input evidence may be incomplete";
 const UNKNOWN_INPUT_EVIDENCE: &str = "unknown_in_flight";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum InputOrigin {
     Key,
     Paste,
     Mouse,
     ProtocolReply,
+    External,
 }
 
 /// Input and output capture are independent so a later settings surface can
@@ -1850,6 +1851,7 @@ mod tests {
         handle.record_input(InputOrigin::Paste, b"p");
         handle.record_input(InputOrigin::Mouse, b"m");
         handle.record_input(InputOrigin::ProtocolReply, b"r");
+        handle.record_input(InputOrigin::External, b"e");
         handle.record_output(b"o");
         handle.record_resize(90, 20);
         let status = recorder.finalize(None);
@@ -1867,22 +1869,35 @@ mod tests {
                 "input",
                 "input",
                 "input",
+                "input",
                 "output",
                 "resize",
                 "recording_end"
             ]
         );
-        let origins: Vec<&str> = records[1..5]
+        let origins: Vec<&str> = records[1..6]
             .iter()
             .map(|record| record["origin"].as_str().unwrap())
             .collect();
-        assert_eq!(origins, ["key", "paste", "mouse", "protocol_reply"]);
-        assert_eq!(event_bytes(&records[5]), b"o");
-        assert_eq!(records[6]["columns"], 90);
-        assert_eq!(records[6]["rows"], 20);
-        assert_eq!(records[7]["complete"], true);
-        assert_eq!(records[7]["terminal_end_confirmed"], false);
-        assert_eq!(records[7]["event_count"], 7);
+        assert_eq!(
+            origins,
+            ["key", "paste", "mouse", "protocol_reply", "external"]
+        );
+        // Existing recordings without the new value still parse as input origins.
+        for existing in ["key", "paste", "mouse", "protocol_reply"] {
+            let parsed: InputOrigin = serde_json::from_value(serde_json::json!(existing)).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), existing);
+        }
+        assert_eq!(
+            serde_json::to_value(InputOrigin::External).unwrap(),
+            "external"
+        );
+        assert_eq!(event_bytes(&records[6]), b"o");
+        assert_eq!(records[7]["columns"], 90);
+        assert_eq!(records[7]["rows"], 20);
+        assert_eq!(records[8]["complete"], true);
+        assert_eq!(records[8]["terminal_end_confirmed"], false);
+        assert_eq!(records[8]["event_count"], 8);
         assert!(!records
             .iter()
             .any(|record| record["kind"] == "terminal_end"));

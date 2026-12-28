@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::catalog::{self, RecordingFingerprint};
 use super::workspace::{Projection, SessionId};
 use crate::session::playback::{LoadError, LoadProgress, Playback};
 use crate::session::Session;
@@ -54,12 +55,21 @@ pub(crate) enum LoaderEvent {
         session: SessionId,
         result: LoadResult,
     },
+    CatalogCount {
+        request: u64,
+        path: PathBuf,
+        fingerprint: RecordingFingerprint,
+        rounds: Option<usize>,
+    },
+}
+
+enum JobKind {
+    Load { session: SessionId, adapter: String },
+    CatalogCount { fingerprint: RecordingFingerprint },
 }
 
 struct Job {
-    request: u64,
-    session: SessionId,
-    adapter: String,
+    kind: JobKind,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -68,6 +78,11 @@ struct Job {
     gate: Option<Arc<LoadGate>>,
     #[cfg(test)]
     panic_stage: Option<LoadGateStage>,
+}
+
+enum WorkerWork {
+    Load { session: SessionId, adapter: String },
+    Count { fingerprint: RecordingFingerprint },
 }
 
 pub(crate) struct SessionLoader {
@@ -132,9 +147,7 @@ impl SessionLoader {
         self.jobs.insert(
             request,
             Job {
-                request,
-                session,
-                adapter,
+                kind: JobKind::Load { session, adapter },
                 path,
                 cancel: Arc::new(AtomicBool::new(false)),
                 done: Arc::new(AtomicBool::new(false)),
@@ -143,6 +156,30 @@ impl SessionLoader {
                 gate,
                 #[cfg(test)]
                 panic_stage,
+            },
+        );
+        self.queue.push_back(request);
+        self.start_queued();
+    }
+
+    pub(crate) fn submit_catalog_count(
+        &mut self,
+        request: u64,
+        path: PathBuf,
+        fingerprint: RecordingFingerprint,
+    ) {
+        self.jobs.insert(
+            request,
+            Job {
+                kind: JobKind::CatalogCount { fingerprint },
+                path,
+                cancel: Arc::new(AtomicBool::new(false)),
+                done: Arc::new(AtomicBool::new(false)),
+                started: false,
+                #[cfg(test)]
+                gate: None,
+                #[cfg(test)]
+                panic_stage: None,
             },
         );
         self.queue.push_back(request);
@@ -159,20 +196,34 @@ impl SessionLoader {
             };
             if job.cancel.load(Ordering::Relaxed) {
                 job.done.store(true, Ordering::Release);
-                let session = job.session;
-                let _ = self.tx.send(LoaderEvent::Finished {
-                    request,
-                    session,
-                    result: LoadResult::Cancelled,
-                });
+                let event = match &job.kind {
+                    JobKind::Load { session, .. } => LoaderEvent::Finished {
+                        request,
+                        session: *session,
+                        result: LoadResult::Cancelled,
+                    },
+                    JobKind::CatalogCount { fingerprint } => LoaderEvent::CatalogCount {
+                        request,
+                        path: job.path.clone(),
+                        fingerprint: *fingerprint,
+                        rounds: None,
+                    },
+                };
+                let _ = self.tx.send(event);
                 continue;
             }
-            let request = job.request;
-            let session = job.session;
-            let adapter = job.adapter.clone();
             let path = job.path.clone();
             let cancel = job.cancel.clone();
             let done = job.done.clone();
+            let work = match &job.kind {
+                JobKind::Load { session, adapter } => WorkerWork::Load {
+                    session: *session,
+                    adapter: adapter.clone(),
+                },
+                JobKind::CatalogCount { fingerprint } => WorkerWork::Count {
+                    fingerprint: *fingerprint,
+                },
+            };
             #[cfg(test)]
             let gate = job.gate.clone();
             #[cfg(not(test))]
@@ -185,49 +236,59 @@ impl SessionLoader {
             job.started = true;
             self.active += 1;
             #[cfg(test)]
-            let spawned = if std::mem::take(&mut self.fail_next_spawn) {
+            let fail_next_spawn = std::mem::take(&mut self.fail_next_spawn);
+            #[cfg(not(test))]
+            let fail_next_spawn = false;
+            let spawned = if fail_next_spawn {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
                     "injected session loading worker spawn failure",
                 ))
             } else {
-                spawn_session_worker(
-                    request,
-                    session,
-                    adapter,
-                    path,
-                    cancel,
-                    done,
-                    gate,
-                    panic_stage,
-                    tx,
-                )
+                match &work {
+                    WorkerWork::Load { session, adapter } => spawn_session_worker(
+                        request,
+                        *session,
+                        adapter.clone(),
+                        path.clone(),
+                        cancel,
+                        done,
+                        gate,
+                        panic_stage,
+                        tx,
+                    ),
+                    WorkerWork::Count { fingerprint } => spawn_catalog_count_worker(
+                        request,
+                        path.clone(),
+                        *fingerprint,
+                        cancel,
+                        done,
+                        tx,
+                    ),
+                }
             };
-            #[cfg(not(test))]
-            let spawned = spawn_session_worker(
-                request,
-                session,
-                adapter,
-                path,
-                cancel,
-                done,
-                gate,
-                panic_stage,
-                tx,
-            );
             if let Err(error) = spawned {
                 self.active = self.active.saturating_sub(1);
                 if let Some(job) = self.jobs.get_mut(&request) {
                     job.started = false;
                     job.done.store(true, Ordering::Release);
                 }
-                let _ = self.tx.send(LoaderEvent::Finished {
-                    request,
-                    session,
-                    result: LoadResult::Failed(format!(
-                        "cannot start session loading worker: {error}"
-                    )),
-                });
+                let event = match work {
+                    WorkerWork::Load { session, .. } => LoaderEvent::Finished {
+                        request,
+                        session,
+                        result: LoadResult::Failed(format!(
+                            "cannot start session loading worker: {error}"
+                        )),
+                    },
+                    WorkerWork::Count { fingerprint } => LoaderEvent::CatalogCount {
+                        request,
+                        path,
+                        fingerprint,
+                        rounds: None,
+                    },
+                };
+                let _ = self.tx.send(event);
             }
         }
     }
@@ -237,16 +298,19 @@ impl SessionLoader {
         loop {
             match self.rx.try_recv() {
                 Ok(event) => {
-                    if let LoaderEvent::Finished { request, .. } = &event {
-                        if let Some(job) = self.jobs.remove(request) {
+                    let terminal = match &event {
+                        LoaderEvent::Finished { request, .. }
+                        | LoaderEvent::CatalogCount { request, .. } => Some(*request),
+                        LoaderEvent::Progress { .. } => None,
+                    };
+                    if let Some(request) = terminal {
+                        if let Some(job) = self.jobs.remove(&request) {
                             if job.started {
                                 self.active = self.active.saturating_sub(1);
                             }
                         }
-                        events.push(event);
-                    } else {
-                        events.push(event);
                     }
+                    events.push(event);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -254,13 +318,22 @@ impl SessionLoader {
                         if job.started {
                             self.active = self.active.saturating_sub(1);
                         }
-                        events.push(LoaderEvent::Finished {
-                            request,
-                            session: job.session,
-                            result: LoadResult::Failed(
-                                "session loading worker stopped unexpectedly".into(),
-                            ),
-                        });
+                        let event = match job.kind {
+                            JobKind::Load { session, .. } => LoaderEvent::Finished {
+                                request,
+                                session,
+                                result: LoadResult::Failed(
+                                    "session loading worker stopped unexpectedly".into(),
+                                ),
+                            },
+                            JobKind::CatalogCount { fingerprint } => LoaderEvent::CatalogCount {
+                                request,
+                                path: job.path,
+                                fingerprint,
+                                rounds: None,
+                            },
+                        };
+                        events.push(event);
                     }
                     self.queue.clear();
                     break;
@@ -272,20 +345,30 @@ impl SessionLoader {
     }
 
     pub(crate) fn cancel(&mut self, request: u64) {
-        if let Some(job) = self.jobs.get_mut(&request) {
-            job.cancel.store(true, Ordering::Relaxed);
-            if !job.started {
-                self.queue.retain(|id| *id != request);
-                job.done.store(true, Ordering::Release);
-                let session = job.session;
-                self.jobs.remove(&request);
-                let _ = self.tx.send(LoaderEvent::Finished {
-                    request,
-                    session,
-                    result: LoadResult::Cancelled,
-                });
-            }
+        let Some(job) = self.jobs.get_mut(&request) else {
+            return;
+        };
+        job.cancel.store(true, Ordering::Relaxed);
+        if job.started {
+            return;
         }
+        self.queue.retain(|id| *id != request);
+        job.done.store(true, Ordering::Release);
+        let event = match &job.kind {
+            JobKind::Load { session, .. } => LoaderEvent::Finished {
+                request,
+                session: *session,
+                result: LoadResult::Cancelled,
+            },
+            JobKind::CatalogCount { fingerprint } => LoaderEvent::CatalogCount {
+                request,
+                path: job.path.clone(),
+                fingerprint: *fingerprint,
+                rounds: None,
+            },
+        };
+        self.jobs.remove(&request);
+        let _ = self.tx.send(event);
     }
 
     pub(crate) fn cancel_all(&mut self) {
@@ -332,7 +415,7 @@ impl SessionLoader {
     pub(crate) fn tokens(&self, session: SessionId) -> Option<(Arc<AtomicBool>, Arc<AtomicBool>)> {
         self.jobs
             .values()
-            .find(|job| job.session == session)
+            .find(|job| matches!(job.kind, JobKind::Load { session: id, .. } if id == session))
             .map(|job| (job.cancel.clone(), job.done.clone()))
     }
 }
@@ -441,6 +524,35 @@ fn spawn_session_worker(
                 request,
                 session,
                 result,
+            });
+            done.store(true, Ordering::Release);
+        })
+}
+
+fn spawn_catalog_count_worker(
+    request: u64,
+    path: PathBuf,
+    fingerprint: RecordingFingerprint,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    tx: Sender<LoaderEvent>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("catalog-count".into())
+        .spawn(move || {
+            let rounds = if cancel.load(Ordering::Relaxed) {
+                None
+            } else {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    catalog::recording_round_count("codex", &path)
+                }))
+                .unwrap_or(None)
+            };
+            let _ = tx.send(LoaderEvent::CatalogCount {
+                request,
+                path,
+                fingerprint,
+                rounds,
             });
             done.store(true, Ordering::Release);
         })
@@ -617,6 +729,14 @@ impl super::App {
                                 .set_load_phase(session, request, LoadPhase::Cancelled);
                         }
                     }
+                }
+                LoaderEvent::CatalogCount {
+                    path,
+                    fingerprint,
+                    rounds,
+                    ..
+                } => {
+                    changed |= self.apply_catalog_count(&path, fingerprint, rounds);
                 }
             }
         }
