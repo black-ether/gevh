@@ -481,6 +481,7 @@ fn duplicate_registration_does_not_create_duplicate_readers_or_records() {
         app.ws
             .get(first)
             .is_some_and(|record| record.live().is_some_and(|live| live.reader.is_none()))
+            && app.live_reader_count() == 0
     });
     assert_eq!(app.live_reader_count(), 0);
     // Same path after the first reader ended is still the same session record.

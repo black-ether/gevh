@@ -5,11 +5,14 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Arc, Condvar, LazyLock, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(not(test))]
+use std::sync::LazyLock;
 
 const POLL: Duration = Duration::from_millis(150);
 
@@ -390,22 +393,32 @@ impl LiveWorkerRegistry {
     }
 }
 
+#[cfg(not(test))]
 static GLOBAL_LIVE_WORKERS: LazyLock<Arc<LiveWorkerRegistry>> =
     LazyLock::new(|| Arc::new(LiveWorkerRegistry::new(MAX_LIVE_WORKER_GROUPS)));
 
 #[cfg(test)]
 thread_local! {
+    // Each test gets its own default registry on its test thread so parallel
+    // tests cannot exhaust the production process-wide worker-group cap.
+    static TEST_DEFAULT_LIVE_REGISTRY: Arc<LiveWorkerRegistry> =
+        Arc::new(LiveWorkerRegistry::new(MAX_LIVE_WORKER_GROUPS));
     static TEST_LIVE_REGISTRY: std::cell::RefCell<Option<Arc<LiveWorkerRegistry>>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_LIVE_SPAWN_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static LIVE_SPAWN_ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 fn active_live_registry() -> Arc<LiveWorkerRegistry> {
-    #[cfg(test)]
     if let Some(registry) = TEST_LIVE_REGISTRY.with(|slot| slot.borrow().clone()) {
         return registry;
     }
+    TEST_DEFAULT_LIVE_REGISTRY.with(Arc::clone)
+}
+
+#[cfg(not(test))]
+fn active_live_registry() -> Arc<LiveWorkerRegistry> {
     Arc::clone(&GLOBAL_LIVE_WORKERS)
 }
 

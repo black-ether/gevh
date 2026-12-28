@@ -28,7 +28,9 @@ use crate::host_input::MAX_PASTE_BYTES;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+#[cfg(not(test))]
+use std::sync::LazyLock;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 #[cfg(test)]
 use std::time::Duration;
@@ -548,11 +550,16 @@ impl WorkerRegistry {
     }
 }
 
+#[cfg(not(test))]
 static GLOBAL_WORKERS: LazyLock<Arc<WorkerRegistry>> =
     LazyLock::new(|| Arc::new(WorkerRegistry::new(MAX_TERMINAL_RESOURCES)));
 
 #[cfg(test)]
 thread_local! {
+    // Each test gets its own default resource registry on its test thread so
+    // parallel tests cannot exhaust the production process-wide resource cap.
+    static TEST_DEFAULT_REGISTRY: Arc<WorkerRegistry> =
+        Arc::new(WorkerRegistry::new(MAX_TERMINAL_RESOURCES));
     static TEST_REGISTRY: std::cell::RefCell<Option<Arc<WorkerRegistry>>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_NEXT_INPUT_WRITER_SPAWN: std::cell::Cell<bool> =
@@ -569,11 +576,16 @@ fn take_fail_input_writer_spawn() -> bool {
     FAIL_NEXT_INPUT_WRITER_SPAWN.with(|flag| flag.replace(false))
 }
 
+#[cfg(test)]
 fn active_registry() -> Arc<WorkerRegistry> {
-    #[cfg(test)]
     if let Some(registry) = TEST_REGISTRY.with(|slot| slot.borrow().clone()) {
         return registry;
     }
+    TEST_DEFAULT_REGISTRY.with(Arc::clone)
+}
+
+#[cfg(not(test))]
+fn active_registry() -> Arc<WorkerRegistry> {
     Arc::clone(&GLOBAL_WORKERS)
 }
 

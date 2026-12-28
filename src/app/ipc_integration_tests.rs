@@ -2035,6 +2035,13 @@ fn cli_terminal_new_and_kill_round_trip_with_external_recording() {
     assert!(!app.ws.shells.contains_key(&exited_id));
 
     // Spawn failure leaves no terminal, name reservation or recording root.
+    let live_recordings: Vec<_> = app
+        .ws
+        .shells
+        .values()
+        .filter_map(|tab| tab.recording_path())
+        .collect();
+    crate::pty::recording::wait_for_recording_artifacts(live_recordings);
     let managed = crate::pty::test_home()
         .join(".gev")
         .join("sessions")

@@ -240,6 +240,14 @@ fn multiple_panes_respect_each_negotiated_paste_mode_and_destination() {
         .feed(b"\x1b[?2004h");
     app.handle_paste("right\nframed");
 
+    assert!(
+        app.ws.shells[&left_shell].wait_for_input_idle(Duration::from_secs(5)),
+        "left pane pastes were not delivered before recording assertion"
+    );
+    assert!(
+        app.ws.shells[&right_shell].wait_for_input_idle(Duration::from_secs(5)),
+        "right pane pastes were not delivered before recording assertion"
+    );
     drop(app);
     let left_inputs = inputs(&left_path);
     let right_inputs = inputs(&right_path);

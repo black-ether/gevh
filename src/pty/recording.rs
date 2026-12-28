@@ -1691,6 +1691,36 @@ pub(crate) fn terminal_recordings_dir() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+pub(crate) fn wait_for_recording_artifacts(paths: impl IntoIterator<Item = PathBuf>) {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let missing: Vec<PathBuf> = paths
+            .iter()
+            .flat_map(|path| {
+                let lock = recording_lock_path(path);
+                let mut missing = Vec::new();
+                if !path.exists() {
+                    missing.push(path.clone());
+                }
+                if !lock.exists() {
+                    missing.push(lock);
+                }
+                missing
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recording artifacts did not appear: {missing:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
@@ -1713,6 +1743,19 @@ mod tests {
 
     fn start_recorder(dir: &Path, options: RecorderOptions) -> TerminalRecorder {
         TerminalRecorder::start(Some(dir.to_path_buf()), start_info(), options)
+    }
+
+    fn wait_until_removed(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !path.exists() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn read_records(path: &Path) -> Vec<Value> {
@@ -2385,8 +2428,9 @@ mod tests {
             .iter()
             .any(|record| record["kind"] == "recording_end" && record["complete"] == true));
         assert!(
-            !lock_path.exists(),
-            "writer releases companion lock on exit"
+            wait_until_removed(&lock_path, Duration::from_secs(5)),
+            "writer did not release companion lock on exit: {} still exists",
+            lock_path.display()
         );
         let _ = fs::remove_dir_all(dir);
     }

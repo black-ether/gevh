@@ -1427,6 +1427,10 @@ mod recording_transport_tests {
         tab.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         tab.resize(100, 30);
         tab.resize(100, 30);
+        assert!(
+            tab.wait_for_input_idle(Duration::from_secs(5)),
+            "recorded PTY inputs did not drain before terminal exit"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !tab.exited() {

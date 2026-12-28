@@ -97,6 +97,13 @@ fn recording_path(app: &App, shell: ShellId) -> std::path::PathBuf {
         .to_path_buf()
 }
 
+fn wait_for_input_delivery(app: &App, shell: ShellId) {
+    assert!(
+        app.ws.shells[&shell].wait_for_input_idle(std::time::Duration::from_secs(5)),
+        "accepted notepad paste was not delivered before recording assertion"
+    );
+}
+
 fn draw_text(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
@@ -219,6 +226,7 @@ fn notepad_paste_routes_complete_unsaved_document_to_selected_terminal() {
         Some(expected.as_str())
     );
     assert_eq!(app.take_clipboard_copy().as_deref(), Some("keep clipboard"));
+    wait_for_input_delivery(&app, right_shell);
     drop(app);
     let right_inputs = inputs(&right_path);
     let left_inputs = inputs(&left_path);
@@ -259,6 +267,7 @@ fn selector_deduplicates_shared_shell_and_routes_by_shell_id() {
 
     app.notepad_paste_target = Some(shared);
     assert!(app.paste_notepad_to_terminal(left));
+    wait_for_input_delivery(&app, shared);
     drop(app);
     let recorded = inputs(&path);
     assert_eq!(
@@ -471,6 +480,7 @@ fn notepad_paste_preserves_safe_loaded_newlines_and_unicode() {
     app.notepad_paste_target = Some(shell);
     assert!(app.paste_notepad_to_terminal(right));
     assert_eq!(app.focused_notepad_text().as_deref(), Some(content));
+    wait_for_input_delivery(&app, shell);
     drop(app);
     assert_eq!(
         inputs(&path),
@@ -506,6 +516,7 @@ fn multiline_delivery_is_refused_without_bracketed_paste_but_single_line_is_allo
     app.add_notepad_tab(right);
     app.handle_paste("single line café");
     assert!(app.paste_notepad_to_terminal(right));
+    wait_for_input_delivery(&app, shell);
     drop(app);
     assert_eq!(
         inputs(&path),

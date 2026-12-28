@@ -1089,6 +1089,13 @@ fn external_creation_validates_and_leaves_nothing_on_spawn_failure() {
     assert_eq!(app.ws.shells.len(), shells_before);
     assert!(app.ws.missing_shells.is_empty());
 
+    let live_recordings: Vec<_> = app
+        .ws
+        .shells
+        .values()
+        .filter_map(|tab| tab.recording_path())
+        .collect();
+    crate::pty::recording::wait_for_recording_artifacts(live_recordings);
     let managed = crate::pty::test_home()
         .join(".gev")
         .join("sessions")
@@ -1144,6 +1151,13 @@ fn external_creation_resource_limit_leaves_no_root_and_recovers() {
             argv: direct_sleep_argv(),
         })
         .unwrap();
+    let live_recordings: Vec<_> = app
+        .ws
+        .shells
+        .values()
+        .filter_map(|tab| tab.recording_path())
+        .collect();
+    crate::pty::recording::wait_for_recording_artifacts(live_recordings);
     let managed = crate::pty::test_home()
         .join(".gev")
         .join("sessions")

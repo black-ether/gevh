@@ -80,6 +80,10 @@ fn paste_and_wait(app: &mut App, shell: ShellId, marker: &str) {
         |text| text.contains(marker),
         &format!("shell never echoed {marker}"),
     );
+    assert!(
+        app.ws.shells[&shell].wait_for_input_idle(Duration::from_secs(5)),
+        "pasted input for {marker} did not drain before recording assertion"
+    );
 }
 
 fn read_records(path: &std::path::Path) -> Vec<serde_json::Value> {
@@ -329,6 +333,10 @@ fn run_marker(app: &mut App, shell: ShellId, marker: &str) {
             })
         },
         &format!("shell never printed {marker}"),
+    );
+    assert!(
+        app.ws.shells[&shell].wait_for_input_idle(Duration::from_secs(5)),
+        "input for {marker} did not drain before recording assertion"
     );
 }
 
