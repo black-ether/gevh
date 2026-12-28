@@ -2387,8 +2387,20 @@ mod exit_status_tests {
         let legacy = tab.kill().expect("kill must confirm stopped child end");
         assert!(legacy.starts_with("exited:"), "{legacy:?}");
         let exit = tab.exit_info.as_ref().expect("kill exit metadata");
+        let number = exit.signal.as_ref().and_then(|signal| signal.number);
+        // Kill escalation sends SIGHUP first, which stays pending while the
+        // child is stopped, then SIGKILL after the grace period. Linux
+        // records the death as SIGKILL; Darwin delivers the pending SIGHUP
+        // when SIGKILL wakes the child and may record SIGHUP instead. Both
+        // are the kernel's truthful terminating signal.
+        #[cfg(target_os = "macos")]
+        assert!(
+            matches!(number, Some(1) | Some(9)),
+            "stopped child needs SIGKILL escalation, got signal {number:?}"
+        );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
-            exit.signal.as_ref().and_then(|signal| signal.number),
+            number,
             Some(libc::SIGKILL as u32),
             "stopped child needs SIGKILL escalation"
         );
