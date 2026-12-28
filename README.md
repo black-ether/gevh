@@ -34,7 +34,9 @@ gevh terminal capture bash
 gevh terminal run bash "git status"
 ```
 
-No harness-specific plugin is required.
+No harness-specific plugin is required. See
+[Terminal access from the CLI](docs/TERMINAL-ACCESS.md) for selectors, the
+same-user trust boundary and exit codes.
 
 ## Getting started
 
