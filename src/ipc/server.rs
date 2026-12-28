@@ -40,6 +40,7 @@ pub(crate) struct ServerThreadTracker {
     live: Arc<AtomicUsize>,
     fail_after_publish: Arc<AtomicBool>,
     excess_connections: Arc<AtomicUsize>,
+    disconnected_waiters: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -49,6 +50,7 @@ impl ServerThreadTracker {
             live: Arc::new(AtomicUsize::new(0)),
             fail_after_publish: Arc::new(AtomicBool::new(false)),
             excess_connections: Arc::new(AtomicUsize::new(0)),
+            disconnected_waiters: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -62,6 +64,14 @@ impl ServerThreadTracker {
 
     fn record_excess_connection(&self) {
         self.excess_connections.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn disconnected_waiters(&self) -> usize {
+        self.disconnected_waiters.load(Ordering::Acquire)
+    }
+
+    fn record_disconnected_waiter(&self) {
+        self.disconnected_waiters.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn fail_next_start_after_publish(&self) {
@@ -943,6 +953,8 @@ fn handle_connection(context: &Arc<ServerContext>, connection: Connection) {
                 PeerStatus::Open => {}
                 PeerStatus::Closed => {
                     cancelled.store(true, Ordering::Release);
+                    #[cfg(test)]
+                    context.thread_tracker.record_disconnected_waiter();
                     return;
                 }
                 PeerStatus::ExtraData => {

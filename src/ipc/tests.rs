@@ -1587,6 +1587,7 @@ fn response_for_disconnected_waiter_is_discarded_without_blocking_dispatcher() {
     };
     let (server, dispatcher) = TerminalServer::start_in_with_limits(&root, limits).unwrap();
     let instance = server.instance().unwrap().clone();
+    let server_threads = server.thread_tracker();
 
     let stream = raw_connect(&instance);
     raw_send_request(
@@ -1598,7 +1599,19 @@ fn response_for_disconnected_waiter_is_discarded_without_blocking_dispatcher() {
         .recv_timeout(Duration::from_secs(1))
         .expect("request dispatched");
     drop(stream);
-    thread::sleep(Duration::from_millis(80));
+    let disconnect_wait = wait_for_ipc_state(
+        "connection worker did not observe disconnected waiter",
+        || server_threads.disconnected_waiters() >= 1,
+        || {
+            format!(
+                "active_connections={} disconnected_waiters={} cancelled={} deadline_expired={}",
+                server.active_connection_count(),
+                server_threads.disconnected_waiters(),
+                pending.is_cancelled(),
+                pending.is_deadline_expired(),
+            )
+        },
+    );
     let start = Instant::now();
     let outcome = pending.respond(Ok(OperationResult::List(vec![summary(shell(0), "late")])));
     assert!(
@@ -1606,7 +1619,7 @@ fn response_for_disconnected_waiter_is_discarded_without_blocking_dispatcher() {
             outcome,
             RespondOutcome::Cancelled | RespondOutcome::Disconnected
         ),
-        "unexpected respond outcome for disconnected waiter: {outcome:?}"
+        "unexpected respond outcome for disconnected waiter after {disconnect_wait:?}: {outcome:?}"
     );
     assert!(
         start.elapsed() < Duration::from_millis(200),
