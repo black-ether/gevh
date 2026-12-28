@@ -203,6 +203,27 @@ fn raw_connect(instance: &DiscoveredInstance) -> Arc<dyn LocalStream> {
     transport::connect(instance.endpoint(), deadline).expect("raw connection")
 }
 
+fn wait_for_ipc_state(
+    what: &str,
+    mut ready: impl FnMut() -> bool,
+    diagnostics: impl Fn() -> String,
+) -> Duration {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    loop {
+        if ready() {
+            return start.elapsed();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what} after {:?}; {}",
+            start.elapsed(),
+            diagnostics()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn raw_send_body(stream: &Arc<dyn LocalStream>, body: &[u8], deadline: Instant) {
     protocol::write_frame(stream.as_ref(), body, MAX_REQUEST_FRAME_BYTES, deadline).unwrap();
 }
@@ -1050,20 +1071,52 @@ fn excess_connection_drain_does_not_stall_listener_or_new_requests() {
 
     // Occupy the only connection slot with a silent accepted client.
     let slow = raw_connect(&instance);
-    thread::sleep(Duration::from_millis(40));
-    // Several excess clients connect and send nothing. Rejection drains them
-    // off the listener so they cannot serialize listener acceptance.
+    let diagnostics = || {
+        format!(
+            "active_connections={} excess_connections={}",
+            server.active_connection_count(),
+            server_threads.excess_connections()
+        )
+    };
+    let slow_accept_wait = wait_for_ipc_state(
+        "slow connection did not occupy the only slot",
+        || server.active_connection_count() == 1,
+        diagnostics,
+    );
+    // Several excess clients connect and send nothing. Wait until the listener
+    // has actually classified all of them as excess while the slot is still
+    // occupied; otherwise one could arrive after the slot frees and hold it.
     let excess: Vec<_> = (0..4).map(|_| raw_connect(&instance)).collect();
-    thread::sleep(Duration::from_millis(30));
+    let excess_accept_wait = wait_for_ipc_state(
+        "listener did not accept all excess connections",
+        || server_threads.excess_connections() >= 4,
+        diagnostics,
+    );
     drop(slow);
+    let slow_release_wait = wait_for_ipc_state(
+        "slow connection did not release its slot",
+        || server.active_connection_count() == 0,
+        diagnostics,
+    );
     let start = Instant::now();
-    let listed = request_list(&instance, Duration::from_millis(500))
-        .expect("new request served while excess connections drain");
+    let listed = match request_list(&instance, Duration::from_millis(500)) {
+        Ok(listed) => listed,
+        Err(error) => panic!(
+            "new request failed after {:?}; setup slow_accept={slow_accept_wait:?}; \
+             excess_accept={excess_accept_wait:?}; slow_release={slow_release_wait:?}; \
+             {}; error={error:?}",
+            start.elapsed(),
+            diagnostics()
+        ),
+    };
+    let elapsed = start.elapsed();
     assert_eq!(listed.terminals[0].summary.title, "served");
     assert!(
-        start.elapsed() < Duration::from_millis(350),
-        "listener stalled behind excess drain: {:?}",
-        start.elapsed()
+        elapsed < Duration::from_millis(350),
+        "listener stalled behind excess drain: request={elapsed:?}; \
+         setup slow_accept={slow_accept_wait:?} excess_accept={excess_accept_wait:?} \
+         slow_release={slow_release_wait:?}; {}",
+        diagnostics()
     );
     drop(excess);
     stop.store(true, Ordering::Release);

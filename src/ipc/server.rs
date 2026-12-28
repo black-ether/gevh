@@ -39,6 +39,7 @@ const REJECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) struct ServerThreadTracker {
     live: Arc<AtomicUsize>,
     fail_after_publish: Arc<AtomicBool>,
+    excess_connections: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -47,11 +48,20 @@ impl ServerThreadTracker {
         Self {
             live: Arc::new(AtomicUsize::new(0)),
             fail_after_publish: Arc::new(AtomicBool::new(false)),
+            excess_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub(crate) fn live(&self) -> usize {
         self.live.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn excess_connections(&self) -> usize {
+        self.excess_connections.load(Ordering::Acquire)
+    }
+
+    fn record_excess_connection(&self) {
+        self.excess_connections.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn fail_next_start_after_publish(&self) {
@@ -626,6 +636,13 @@ impl TerminalServer {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_connection_count(&self) -> usize {
+        self.inner.as_ref().map_or(0, |inner| {
+            inner.context.active_connections.load(Ordering::Acquire)
+        })
+    }
+
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
@@ -745,6 +762,8 @@ fn worker_loop(context: Arc<ServerContext>) {
 }
 
 fn reject_excess_connection(context: &ServerContext, stream: Arc<dyn LocalStream>) {
+    #[cfg(test)]
+    context.thread_tracker.record_excess_connection();
     // Hand excess connections to one bounded rejection worker so the listener
     // never stalls draining a slow or silent client. When the bounded queue is
     // saturated, close the excess stream immediately.
