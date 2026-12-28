@@ -3596,13 +3596,20 @@ fn exit_status_fields_are_additive_and_old_shapes_still_decode() {
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["kind"], "list_status");
     let terminal = &value["result"]["terminals"][0];
-    assert_eq!(terminal["exit_code"], 7);
+    assert_eq!(terminal["exit_code"], 137);
     assert_eq!(terminal["exit_signal"]["name"], "SIGKILL");
     assert_eq!(terminal["exit_signal"]["number"], 9);
     assert_eq!(terminal["exited_at"], "2026-01-02T03:04:05.678Z");
     match decode_response(&body, &instance, &Operation::ListStatus).unwrap() {
         protocol::ResponseOutcome::List(list) => {
-            assert_eq!(list.terminals[0].summary.exit, exited.exit);
+            let exit = list.terminals[0]
+                .summary
+                .exit
+                .as_ref()
+                .expect("decoded structured exit");
+            assert_eq!(exit.effective_code(), 137);
+            assert_eq!(exit.signal.as_ref().unwrap().label(), "SIGKILL (9)");
+            assert_eq!(exit.exited_at, "2026-01-02T03:04:05.678Z");
         }
         _ => panic!("expected list_status response"),
     }
@@ -3630,7 +3637,7 @@ fn exit_status_fields_are_additive_and_old_shapes_still_decode() {
     let body = protocol::serialize_response(&response, MAX_RESPONSE_FRAME_BYTES).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["kind"], "capture_status");
-    assert_eq!(value["result"]["capture"]["terminal"]["exit_code"], 7);
+    assert_eq!(value["result"]["capture"]["terminal"]["exit_code"], 137);
     match decode_response(
         &body,
         &instance,
@@ -3641,7 +3648,15 @@ fn exit_status_fields_are_additive_and_old_shapes_still_decode() {
     .unwrap()
     {
         protocol::ResponseOutcome::Capture(capture) => {
-            assert_eq!(capture.capture.terminal.exit, exited.exit);
+            let exit = capture
+                .capture
+                .terminal
+                .exit
+                .as_ref()
+                .expect("decoded structured exit");
+            assert_eq!(exit.effective_code(), 137);
+            assert_eq!(exit.signal.as_ref().unwrap().label(), "SIGKILL (9)");
+            assert_eq!(exit.exited_at, "2026-01-02T03:04:05.678Z");
         }
         _ => panic!("expected capture_status response"),
     }

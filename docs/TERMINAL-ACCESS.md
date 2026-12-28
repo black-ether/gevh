@@ -116,10 +116,11 @@ terminal identity even if its name changes meanwhile.
   characters and extend when needed to distinguish running instances. Plain
   output keeps its existing columns; `list --json` adds `exit_code`,
   `exit_signal` and `exited_at` to every terminal object (`null` while running
-  or unavailable, populated once exited). `exit_code` is the raw portable-pty
-  `u32`; on Unix a signal death also records `exit_signal` as the canonical
-  signal name and number, for example `"SIGKILL (9)"`, and `exited_at` is an
-  RFC3339 UTC observation timestamp. Windows reports `exit_signal: null`.
+  or unavailable, populated once exited). `exit_code` is the effective code:
+  the process exit code, or `128+signal` for a Unix signal death. `exit_signal`
+  still identifies a signal death as the canonical signal name and number, for
+  example `"SIGKILL (9)"`, and `exited_at` is an RFC3339 UTC observation
+  timestamp. Windows reports `exit_signal: null`.
   A new client talking to an older server falls back to the old list shape and
   reports exited terminals with null exit fields (exit code unknown) instead of
   inventing a value; old clients keep working against a new server because the

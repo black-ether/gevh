@@ -2748,7 +2748,7 @@ fn cli_wait_signal_death_uses_128_plus_signal_convention() {
         .iter()
         .find(|terminal| terminal["id"] == target)
         .unwrap();
-    assert_eq!(terminal["exit_code"], exit.code);
+    assert_eq!(terminal["exit_code"], effective);
     assert!(terminal["exit_signal"]
         .as_str()
         .is_some_and(|signal| signal.contains("SIG")));

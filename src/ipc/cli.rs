@@ -1230,7 +1230,7 @@ fn terminal_json(
         }),
         placement: placement_json(summary.placement),
         headless,
-        exit_code: summary.exit.as_ref().map(|exit| exit.code),
+        exit_code: summary.exit.as_ref().map(TerminalExit::effective_code),
         exit_signal: summary
             .exit
             .as_ref()
@@ -4326,7 +4326,7 @@ mod wait_tests {
         assert!(exited_json["exit_signal"].is_null());
         assert_eq!(exited_json["exited_at"], "2026-01-02T03:04:05.678Z");
         let legacy_json = serde_json::to_value(terminal_json(
-            &QualifiedTerminalId::new(instance_id, shell(2)),
+            &QualifiedTerminalId::new(instance_id.clone(), shell(2)),
             &legacy,
             false,
         ))
@@ -4338,6 +4338,30 @@ mod wait_tests {
         );
         assert!(legacy_json["exit_signal"].is_null());
         assert!(legacy_json["exited_at"].is_null());
+
+        let signaled = TerminalSummary {
+            id: shell(3),
+            title: "signaled".into(),
+            status: TerminalStatus::Exited,
+            dimensions: running.dimensions,
+            placement: TerminalPlacement::Detached,
+            exit: Some(TerminalExit {
+                code: 1,
+                signal: Some(TerminalSignal {
+                    name: "SIGKILL".into(),
+                    number: Some(9),
+                }),
+                exited_at: "2026-01-02T03:04:05.678Z".into(),
+            }),
+        };
+        let signaled_json = serde_json::to_value(terminal_json(
+            &QualifiedTerminalId::new(instance_id, shell(3)),
+            &signaled,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(signaled_json["exit_code"], 137);
+        assert_eq!(signaled_json["exit_signal"], "SIGKILL (9)");
     }
 
     #[test]

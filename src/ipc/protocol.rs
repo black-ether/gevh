@@ -24,11 +24,12 @@ use crate::{
 /// continue to work against a new server. Structured exit status is returned
 /// through the additive `list_status`/`capture_status` operations so the
 /// original `list`/`capture` response shapes remain byte-shape compatible with
-/// strict old decoders. `new` keeps its options JSON inside the existing
-/// `text` field so an older server's strict request decoder still reaches its
-/// unknown-operation response. Any incompatible shape or semantic change must
-/// bump this version and descriptor validation will reject mismatched
-/// instances.
+/// strict old decoders. `exit_code` is always the effective code (`128+signal`
+/// for signal deaths), while `exit_signal` identifies the signal. `new` keeps
+/// its options JSON inside the existing `text` field so an older server's
+/// strict request decoder still reaches its unknown-operation response. Any
+/// incompatible shape or semantic change must bump this version and descriptor
+/// validation will reject mismatched instances.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Hard protocol and transport bounds. Each bound is independent.
@@ -716,7 +717,7 @@ impl WireTerminalSummary {
         let exit = include_exit.then_some(summary.exit).flatten();
         let (exit_code, exit_signal, exited_at) = match exit {
             Some(exit) => (
-                Some(exit.code),
+                Some(exit.effective_code()),
                 exit.signal.as_ref().map(WireSignal::from_domain),
                 Some(exit.exited_at),
             ),
