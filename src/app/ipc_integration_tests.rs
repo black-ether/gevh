@@ -2775,3 +2775,60 @@ fn cli_wait_signal_death_uses_128_plus_signal_convention() {
         .as_str()
         .is_some_and(|signal| signal.contains("SIG")));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_wait_linux_unnamed_and_realtime_signals_keep_number_and_code() {
+    for (signal, expected_name, expected_code) in [(16, "SIGSTKFLT", 144), (34, "SIG34", 162)] {
+        let (_base, root) = runtime_root(&format!("app-cli-wait-linux-signal-{signal}"));
+        let mut app = App::new();
+        let pane = app.win.layout.focus();
+        let script = format!("kill -{signal} $$");
+        let signaled = spawn_terminal(&mut app, pane, 80, 24, "/bin/sh", &["-c", script.as_str()]);
+        app.rename_shell(signaled, Some("signaled".into())).unwrap();
+        let capture = wait_for_capture(
+            &mut app,
+            signaled,
+            "Linux signal death observed",
+            |capture| {
+                capture
+                    .terminal
+                    .exit
+                    .as_ref()
+                    .is_some_and(|exit| exit.signal.is_some())
+            },
+        );
+        let exit = capture.terminal.exit.as_ref().unwrap();
+        let recorded = exit.signal.as_ref().unwrap();
+        assert_eq!(recorded.name, expected_name, "signal {signal}");
+        assert_eq!(recorded.number, Some(signal), "signal {signal}");
+        assert_eq!(exit.effective_code(), expected_code, "signal {signal}");
+
+        let mut ipc = AppIpc::start_in(&root).unwrap();
+        let instance_id = ipc.instance_id().to_string();
+        let target = format!("{instance_id}:{signaled}");
+        let config = config_for(&root);
+
+        let (code, stdout, stderr) =
+            drive_cli(&mut [(&mut ipc, &mut app)], &config, &["wait", "signaled"]);
+        assert_eq!(code, expected_code as i32, "{stderr}");
+        assert_eq!(
+            stdout,
+            format!("{target}\texited\t{expected_code}\tsignal {expected_name} ({signal})\n")
+        );
+        assert!(stderr.is_empty(), "{stderr}");
+
+        let (code, stdout, stderr) = drive_cli(
+            &mut [(&mut ipc, &mut app)],
+            &config,
+            &["wait", "signaled", "--json"],
+        );
+        assert_eq!(code, expected_code as i32, "{stderr}");
+        let receipt: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(receipt["exit_code"], expected_code);
+        assert_eq!(
+            receipt["exit_signal"],
+            format!("{expected_name} ({signal})")
+        );
+    }
+}

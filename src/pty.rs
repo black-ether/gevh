@@ -244,7 +244,103 @@ mod unix_signals {
 }
 
 #[cfg(unix)]
-fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<ExitStatus> {
+mod unix_wait {
+    use std::io;
+    use std::mem::MaybeUninit;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum WaitOutcome {
+        StillRunning,
+        Exited,
+        Signaled(Option<u32>),
+    }
+
+    pub(super) fn peek(pid: u32) -> io::Result<WaitOutcome> {
+        loop {
+            // Zero on every peek: Darwin leaves the struct untouched when no
+            // event is available, and si_pid == 0 means "still running".
+            let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            let info = unsafe { info.assume_init() };
+            let (si_pid, si_code, si_status) =
+                unsafe { (info.si_pid(), info.si_code, info.si_status()) };
+            #[cfg(test)]
+            super::unix_wait_hooks::after_waitid();
+            if si_pid == 0 {
+                return Ok(WaitOutcome::StillRunning);
+            }
+            return match si_code {
+                libc::CLD_EXITED => Ok(WaitOutcome::Exited),
+                libc::CLD_KILLED | libc::CLD_DUMPED => {
+                    let number = u32::try_from(si_status).ok().filter(|&number| number > 0);
+                    Ok(WaitOutcome::Signaled(number))
+                }
+                // Only exited/killed/dumped count as exit. macOS waitid can
+                // report CLD_STOPPED despite WEXITED; stopped/continued/trapped
+                // remain running.
+                _ => Ok(WaitOutcome::StillRunning),
+            };
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_wait_hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_WAITID: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set_after_waitid(hook: Option<Box<dyn FnMut()>>) {
+        AFTER_WAITID.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub(super) fn after_waitid() {
+        let hook = AFTER_WAITID.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn try_reap_unix_child(child: &mut (dyn Child + Send + Sync)) -> io::Result<Option<ObservedExit>> {
+    let Some(pid) = child.process_id() else {
+        return Ok(None);
+    };
+    let signal = match unix_wait::peek(pid)? {
+        unix_wait::WaitOutcome::StillRunning => return Ok(None),
+        unix_wait::WaitOutcome::Exited => ExitSignalObservation::Exited,
+        unix_wait::WaitOutcome::Signaled(number) => ExitSignalObservation::Signaled(number),
+    };
+    // The child is a zombie observed by waitid(WNOWAIT); no other waiter can
+    // reap it, so this try_wait cannot race with a fresh exit.
+    match child.try_wait()? {
+        Some(status) => Ok(Some(ObservedExit { status, signal })),
+        None => Ok(None),
+    }
+}
+
+#[cfg(unix)]
+fn terminate_unix_child_impl(
+    child: &mut (dyn Child + Send + Sync),
+    kill_wait: Option<Duration>,
+) -> Option<ObservedExit> {
     let Some(pid) = child.process_id() else {
         return None;
     };
@@ -252,18 +348,19 @@ fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<ExitSta
     let _sighup_result = unix_signals::send(pid, unix_signals::SIGHUP);
     let grace_deadline = started + Duration::from_millis(200);
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
+        match try_reap_unix_child(child) {
+            Ok(Some(exit)) => {
                 #[cfg(test)]
                 {
                     let elapsed = started.elapsed();
                     if elapsed >= Duration::from_millis(200) {
                         eprintln!(
-                            "PtyTab unix kill: pid={pid} phase=sighup sighup={_sighup_result:?} elapsed={elapsed:?} status={status}"
+                            "PtyTab unix kill: pid={pid} phase=sighup sighup={_sighup_result:?} elapsed={elapsed:?} status={}",
+                            exit.status
                         );
                     }
                 }
-                return Some(status);
+                return Some(exit);
             }
             Ok(None) if std::time::Instant::now() < grace_deadline => {
                 thread::sleep(Duration::from_millis(10));
@@ -281,22 +378,25 @@ fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<ExitSta
         }
     }
     let _kill_result = unix_signals::send(pid, unix_signals::SIGKILL);
-    let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let kill_deadline = kill_wait.map(|wait| std::time::Instant::now() + wait);
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
+        match try_reap_unix_child(child) {
+            Ok(Some(exit)) => {
                 #[cfg(test)]
                 {
                     let elapsed = started.elapsed();
                     if elapsed >= Duration::from_millis(200) {
                         eprintln!(
-                            "PtyTab unix kill: pid={pid} phase=sigkill sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={elapsed:?} status={status}"
+                            "PtyTab unix kill: pid={pid} phase=sigkill sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={elapsed:?} status={}",
+                            exit.status
                         );
                     }
                 }
-                return Some(status);
+                return Some(exit);
             }
-            Ok(None) if std::time::Instant::now() < kill_deadline => {
+            Ok(None)
+                if kill_deadline.map_or(true, |deadline| std::time::Instant::now() < deadline) =>
+            {
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
@@ -318,6 +418,11 @@ fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<ExitSta
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<ObservedExit> {
+    terminate_unix_child_impl(child, Some(Duration::from_millis(500)))
 }
 
 /// Signal that ended a Unix terminal process, retaining both the canonical
@@ -384,44 +489,7 @@ fn now_utc_rfc3339() -> String {
     )
 }
 
-#[cfg(any(unix, test))]
-fn signal_number_for_name(name: &str) -> Option<u32> {
-    match name {
-        "SIGHUP" => Some(1),
-        "SIGINT" => Some(2),
-        "SIGQUIT" => Some(3),
-        "SIGILL" => Some(4),
-        "SIGTRAP" => Some(5),
-        "SIGABRT" => Some(6),
-        "SIGBUS" => Some(if cfg!(target_os = "macos") { 10 } else { 7 }),
-        "SIGFPE" => Some(8),
-        "SIGKILL" => Some(9),
-        "SIGUSR1" => Some(if cfg!(target_os = "macos") { 30 } else { 10 }),
-        "SIGSEGV" => Some(11),
-        "SIGUSR2" => Some(if cfg!(target_os = "macos") { 31 } else { 12 }),
-        "SIGPIPE" => Some(13),
-        "SIGALRM" => Some(14),
-        "SIGTERM" => Some(15),
-        "SIGCHLD" => Some(if cfg!(target_os = "macos") { 20 } else { 17 }),
-        "SIGCONT" => Some(if cfg!(target_os = "macos") { 19 } else { 18 }),
-        "SIGSTOP" => Some(if cfg!(target_os = "macos") { 17 } else { 19 }),
-        "SIGTSTP" => Some(if cfg!(target_os = "macos") { 18 } else { 20 }),
-        "SIGTTIN" => Some(21),
-        "SIGTTOU" => Some(22),
-        "SIGURG" => Some(if cfg!(target_os = "macos") { 16 } else { 23 }),
-        "SIGXCPU" => Some(24),
-        "SIGXFSZ" => Some(25),
-        "SIGVTALRM" => Some(26),
-        "SIGPROF" => Some(27),
-        "SIGWINCH" => Some(28),
-        "SIGIO" => Some(if cfg!(target_os = "macos") { 23 } else { 29 }),
-        "SIGPWR" => Some(30),
-        "SIGSYS" => Some(if cfg!(target_os = "macos") { 12 } else { 31 }),
-        _ => None,
-    }
-}
-
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn signal_name_for_number(number: u32) -> Option<&'static str> {
     match number {
         1 => Some("SIGHUP"),
@@ -448,6 +516,7 @@ fn signal_name_for_number(number: u32) -> Option<&'static str> {
         14 => Some("SIGALRM"),
         15 => Some("SIGTERM"),
         16 if cfg!(target_os = "macos") => Some("SIGURG"),
+        16 => Some("SIGSTKFLT"),
         17 => Some(if cfg!(target_os = "macos") {
             "SIGSTOP"
         } else {
@@ -495,7 +564,7 @@ fn signal_name_for_number(number: u32) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn terminal_signal_for_number(number: u32) -> TerminalSignal {
     let name = signal_name_for_number(number)
         .map(str::to_owned)
@@ -506,86 +575,58 @@ fn terminal_signal_for_number(number: u32) -> TerminalSignal {
     }
 }
 
-#[cfg(any(unix, test))]
-fn parse_unix_signal(raw: &str) -> TerminalSignal {
-    let trimmed = raw.trim();
-    // macOS strsignal descriptions carry a numeric suffix such as
-    // "Hangup: 1" or "Killed: 9"; the number is authoritative and the
-    // canonical name is derived from it.
-    if let Some((_, suffix)) = trimmed.rsplit_once(':') {
-        let suffix = suffix.trim();
-        if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-            if let Ok(number) = suffix.parse::<u32>() {
-                return terminal_signal_for_number(number);
-            }
-        }
+#[cfg(unix)]
+fn terminal_signal_for_optional_number(number: Option<u32>) -> TerminalSignal {
+    match number {
+        Some(number) => terminal_signal_for_number(number),
+        None => TerminalSignal {
+            name: "unknown".to_owned(),
+            number: None,
+        },
     }
-    let normalized = trimmed.to_ascii_lowercase();
-    let canonical = match normalized.as_str() {
-        "hangup" | "sighup" => Some("SIGHUP"),
-        "interrupt" | "sigint" => Some("SIGINT"),
-        "quit" | "sigquit" => Some("SIGQUIT"),
-        "illegal instruction" | "sigill" => Some("SIGILL"),
-        "trace/breakpoint trap" | "trace/bpt trap" | "sigtrap" => Some("SIGTRAP"),
-        "aborted" | "abort trap" | "abort" | "sigabrt" => Some("SIGABRT"),
-        "bus error" | "sigbus" => Some("SIGBUS"),
-        "floating point exception" | "sigfpe" => Some("SIGFPE"),
-        "killed" | "sigkill" => Some("SIGKILL"),
-        "user defined signal 1" | "sigusr1" => Some("SIGUSR1"),
-        "segmentation fault" | "sigsegv" => Some("SIGSEGV"),
-        "user defined signal 2" | "sigusr2" => Some("SIGUSR2"),
-        "broken pipe" | "sigpipe" => Some("SIGPIPE"),
-        "alarm clock" | "sigalrm" => Some("SIGALRM"),
-        "terminated" | "sigterm" => Some("SIGTERM"),
-        "stopped (signal)" | "stopped" | "sigstop" => Some("SIGSTOP"),
-        "stopped (tty input)" | "sigttin" => Some("SIGTTIN"),
-        "stopped (tty output)" | "sigttou" => Some("SIGTTOU"),
-        "suspended" | "sigtstp" => Some("SIGTSTP"),
-        "child exited" | "sigchld" => Some("SIGCHLD"),
-        "continued" | "sigcont" => Some("SIGCONT"),
-        "urgent i/o condition" | "sigurg" => Some("SIGURG"),
-        "cpu time limit exceeded" | "sigxcpu" => Some("SIGXCPU"),
-        "file size limit exceeded" | "sigxfsz" => Some("SIGXFSZ"),
-        "virtual timer expired" | "sigvtalrm" => Some("SIGVTALRM"),
-        "profiling timer expired" | "sigprof" => Some("SIGPROF"),
-        "window changed" | "sigwinch" => Some("SIGWINCH"),
-        "i/o possible" | "sigio" => Some("SIGIO"),
-        "power failure" | "sigpwr" => Some("SIGPWR"),
-        "bad system call" | "sigsys" => Some("SIGSYS"),
-        _ => None,
-    };
-    if let Some(name) = canonical {
-        return TerminalSignal {
-            name: name.to_owned(),
-            number: signal_number_for_name(name),
-        };
-    }
-    let numeric = trimmed
-        .strip_prefix("Signal ")
-        .or_else(|| trimmed.strip_prefix("signal "))
-        .and_then(|value| value.parse::<u32>().ok());
-    if let Some(number) = numeric {
-        return terminal_signal_for_number(number);
-    }
-    let name = trimmed.strip_prefix("SIG").map_or_else(
-        || trimmed.to_owned(),
-        |suffix| format!("SIG{}", suffix.to_ascii_uppercase()),
-    );
-    TerminalSignal { name, number: None }
 }
 
-fn terminal_exit_from_status(status: &ExitStatus) -> TerminalExit {
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExitSignalObservation {
+    Exited,
+    Signaled(Option<u32>),
+}
+
+struct ObservedExit {
+    status: ExitStatus,
     #[cfg(unix)]
-    let signal = status.signal().map(parse_unix_signal);
+    signal: ExitSignalObservation,
+}
+
+impl ObservedExit {
     #[cfg(not(unix))]
-    let signal = {
-        let _ = status.signal();
-        None
-    };
-    TerminalExit {
-        code: status.exit_code(),
-        signal,
-        exited_at: now_utc_rfc3339(),
+    fn from_status(status: ExitStatus) -> Self {
+        Self { status }
+    }
+
+    fn legacy_text(&self) -> String {
+        format!("exited: {}", self.status)
+    }
+
+    fn structured_exit(&self) -> TerminalExit {
+        #[cfg(unix)]
+        let signal = match &self.signal {
+            ExitSignalObservation::Exited => None,
+            ExitSignalObservation::Signaled(number) => {
+                Some(terminal_signal_for_optional_number(*number))
+            }
+        };
+        #[cfg(not(unix))]
+        let signal = {
+            let _ = self.status.signal();
+            None
+        };
+        TerminalExit {
+            code: self.status.exit_code(),
+            signal,
+            exited_at: now_utc_rfc3339(),
+        }
     }
 }
 
@@ -1016,12 +1057,12 @@ impl PtyTab {
         })
     }
 
-    fn record_exit(&mut self, status: ExitStatus) {
+    fn record_exit(&mut self, exit: ObservedExit) {
         if self.exit_info.is_none() {
-            self.exit = Some(format!("exited: {status}"));
-            self.exit_info = Some(terminal_exit_from_status(&status));
+            self.exit = Some(exit.legacy_text());
+            self.exit_info = Some(exit.structured_exit());
         } else if self.exit.is_none() {
-            self.exit = Some(format!("exited: {status}"));
+            self.exit = Some(exit.legacy_text());
         }
     }
 
@@ -1032,19 +1073,19 @@ impl PtyTab {
             return Some(status);
         }
         #[cfg(unix)]
-        let status = {
+        let exit = {
             // Escalate explicitly instead of relying on a kill helper that
             // discards its error and then blocks in wait(). Keeping the UI
             // bounded matters more than waiting for a child to exit naturally.
             terminate_unix_child(&mut *self.child)
         };
         #[cfg(not(unix))]
-        let status = {
+        let exit = {
             let _ = self.child.kill();
-            self.child.wait().ok()
+            self.child.wait().ok().map(ObservedExit::from_status)
         };
-        if let Some(status) = status {
-            self.record_exit(status);
+        if let Some(exit) = exit {
+            self.record_exit(exit);
         }
         self.exit.clone()
     }
@@ -1054,12 +1095,20 @@ impl PtyTab {
         if self.exit_info.is_some() || self.exit.is_some() {
             return true;
         }
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                self.record_exit(status);
-                true
-            }
-            _ => false,
+        #[cfg(unix)]
+        let exit = try_reap_unix_child(&mut *self.child).ok().flatten();
+        #[cfg(not(unix))]
+        let exit = self
+            .child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(ObservedExit::from_status);
+        if let Some(exit) = exit {
+            self.record_exit(exit);
+            true
+        } else {
+            false
         }
     }
 
@@ -1412,8 +1461,18 @@ impl StartupChildGuard {
 impl Drop for StartupChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(unix)]
+            {
+                // Keep startup rollback blocking until the child is reaped,
+                // while observing every reap through waitid instead of
+                // portable-pty's kill helper (which internally try_waits).
+                let _ = terminate_unix_child_impl(&mut *child, None);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -2199,39 +2258,140 @@ mod exit_status_tests {
         }
     }
 
+    #[cfg(unix)]
+    fn spawn_unix_script_tab(script: &str) -> PtyTab {
+        let shell = Path::new("/bin/sh");
+        let mut command = CommandBuilder::new(shell);
+        command.args(["-c", script]);
+        PtyTab::spawn_command_with_recording(
+            80,
+            24,
+            shell,
+            command,
+            None,
+            RecorderOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn unix_signal_parser_handles_linux_and_macos_descriptions() {
-        let cases = [
-            ("Hangup", "SIGHUP", 1),
-            ("Interrupt", "SIGINT", 2),
-            ("Quit", "SIGQUIT", 3),
-            ("Killed", "SIGKILL", 9),
-            ("Segmentation fault", "SIGSEGV", 11),
-            ("Broken pipe", "SIGPIPE", 13),
-            ("Alarm clock", "SIGALRM", 14),
-            ("Terminated", "SIGTERM", 15),
-            ("Hangup: 1", "SIGHUP", 1),
-            ("Interrupt: 2", "SIGINT", 2),
-            ("Quit: 3", "SIGQUIT", 3),
-            ("Killed: 9", "SIGKILL", 9),
-            ("Segmentation fault: 11", "SIGSEGV", 11),
-            ("Broken pipe: 13", "SIGPIPE", 13),
-            ("Alarm clock: 14", "SIGALRM", 14),
-            ("Terminated: 15", "SIGTERM", 15),
-            ("Hangup: 15", "SIGTERM", 15),
-            ("Unknown description: 9", "SIGKILL", 9),
-            ("Unknown description: 99", "SIG99", 99),
-        ];
-        for (raw, expected_name, expected_number) in cases {
-            let signal = parse_unix_signal(raw);
-            assert_eq!(
-                signal,
-                TerminalSignal {
-                    name: expected_name.to_owned(),
-                    number: Some(expected_number),
-                },
-                "raw description {raw:?}"
+    fn unix_real_children_record_os_signal_numbers_and_normal_exit() {
+        for (signal_arg, expected_name, expected_number) in [
+            ("HUP", "SIGHUP", 1),
+            ("KILL", "SIGKILL", 9),
+            ("TERM", "SIGTERM", 15),
+        ] {
+            let mut tab = spawn_unix_script_tab(&format!("kill -{signal_arg} $$"));
+            wait_exited(&mut tab);
+            let exit = tab
+                .exit_info
+                .as_ref()
+                .unwrap_or_else(|| panic!("signal {signal_arg} missing structured exit"));
+            let signal = exit
+                .signal
+                .as_ref()
+                .unwrap_or_else(|| panic!("signal {signal_arg} missing signal metadata"));
+            assert_eq!(signal.name, expected_name, "signal {signal_arg}");
+            assert_eq!(signal.number, Some(expected_number), "signal {signal_arg}");
+            assert_eq!(exit.effective_code(), 128 + expected_number);
+            assert!(exit.is_signaled());
+            assert_rfc3339(&exit.exited_at);
+            assert!(
+                tab.exit
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("exited:")),
+                "legacy display string must remain available: {:?}",
+                tab.exit
             );
         }
+
+        let mut normal = spawn_exit_tab(7);
+        wait_exited(&mut normal);
+        let exit = normal.exit_info.as_ref().expect("normal exit status");
+        assert_eq!(exit.code, 7);
+        assert!(exit.signal.is_none());
+        assert_eq!(exit.effective_code(), 7);
+        assert!(!exit.is_signaled());
+        assert_rfc3339(&exit.exited_at);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_exit_between_waitid_peek_and_reap_keeps_signal() {
+        for iteration in 0..24 {
+            let mut tab = spawn_sleep_tab();
+            let pid = tab.child.process_id().expect("Unix child pid");
+            let hook = move || {
+                let _ = unix_signals::send(pid, libc::SIGKILL as i32);
+                // Wait until the child is a reapable zombie without reaping it.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match unix_wait::peek(pid).expect("peek in race hook") {
+                        unix_wait::WaitOutcome::StillRunning => {
+                            assert!(Instant::now() < deadline, "child did not become zombie");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        _ => break,
+                    }
+                }
+            };
+            unix_wait_hooks::set_after_waitid(Some(Box::new(hook)));
+            assert!(
+                !tab.exited(),
+                "iteration {iteration}: peek reported running; child must not be reaped yet"
+            );
+            unix_wait_hooks::set_after_waitid(None);
+            wait_exited(&mut tab);
+            let exit = tab
+                .exit_info
+                .as_ref()
+                .unwrap_or_else(|| panic!("iteration {iteration}: missing structured exit"));
+            let signal = exit
+                .signal
+                .as_ref()
+                .unwrap_or_else(|| panic!("iteration {iteration}: signal was not recorded"));
+            assert_eq!(signal.name, "SIGKILL", "iteration {iteration}");
+            assert_eq!(
+                signal.number,
+                Some(libc::SIGKILL as u32),
+                "iteration {iteration}"
+            );
+            assert_eq!(exit.effective_code(), 128 + libc::SIGKILL as u32);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_child_is_not_reported_exited() {
+        let mut tab = spawn_sleep_tab();
+        let pid = tab.child.process_id().expect("Unix child pid");
+        unix_signals::send(pid, libc::SIGSTOP as i32).expect("send SIGSTOP");
+        thread::sleep(Duration::from_millis(120));
+        for attempt in 0..5 {
+            assert!(
+                !tab.exited(),
+                "stopped child reported exited at poll {attempt}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        unix_signals::send(pid, libc::SIGCONT as i32).expect("send SIGCONT");
+        thread::sleep(Duration::from_millis(60));
+        assert!(!tab.exited(), "continued child must still be running");
+        unix_signals::send(pid, libc::SIGSTOP as i32).expect("send second SIGSTOP");
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            !tab.exited(),
+            "stopped child must remain running before kill"
+        );
+        let legacy = tab.kill().expect("kill must confirm stopped child end");
+        assert!(legacy.starts_with("exited:"), "{legacy:?}");
+        let exit = tab.exit_info.as_ref().expect("kill exit metadata");
+        assert_eq!(
+            exit.signal.as_ref().and_then(|signal| signal.number),
+            Some(libc::SIGKILL as u32),
+            "stopped child needs SIGKILL escalation"
+        );
+        assert!(tab.exited());
     }
 }
