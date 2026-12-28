@@ -15,6 +15,7 @@ gevh terminal key <selector> <key> [--json]
 gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
 gevh terminal kill <selector> [--json]
 gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
+gevh terminal events [--instance <prefix>]
 gevh terminal server stop [<selector>] [--json]
 ```
 
@@ -23,9 +24,9 @@ start the TUI. Use `gevh --headless` to start a terminal server without a
 window; a TUI instance is not required. `terminal new` is the one exception
 that can start a server for you: from a cold start it auto-starts a detached
 headless server (see below). Every other terminal command, including `list`,
-`capture`, `run`, `send`, `key`, `kill`, `wait` and `server stop`, never spawns
-a server; `wait` in particular confirms no running instance with exit code 3
-and never creates a terminal or server.
+`capture`, `run`, `send`, `key`, `kill`, `wait`, `events` and `server stop`,
+never spawns a server; `wait` and `events` confirm no running instance with
+exit code 3 and never create a terminal or server.
 
 ## Headless server
 
@@ -49,7 +50,9 @@ has no terminals); `list --json` adds `"headless": true` to its terminal
 entries and an additive `instances` array with `instance_id` and `headless`.
 Non-headless descriptors and output keep their previous shape. Existing
 clients continue to use the v1 protocol; a new client talking to an older
-server receives the structured `unknown_operation` error for `server stop`.
+server receives the structured `unknown_operation` error for `server stop`
+and `subscribe` (with a clear non-zero CLI failure for `terminal events`).
+Subscriptions do not change the descriptor or discovery shape.
 
 `gevh terminal server stop` stops one running instance, including a TUI
 instance. With no selector it requires exactly one live instance and rejects
@@ -183,6 +186,58 @@ terminal identity even if its name changes meanwhile.
   The honest limit: capture is only the current screen, so text that scrolls
   off between polls can be missed; this waits for persistent states such as
   `READY`, a prompt or `Finished`, not transient output.
+- `events [--instance <prefix>]` connects to one running instance and streams
+  its terminal lifecycle events as NDJSON to stdout, one JSON object per line,
+  flushed per event. With no selector it requires exactly one running instance;
+  multiple instances are rejected as ambiguous, naming their ids. `--instance`
+  selects one instance by unique id prefix (8 to 32 lowercase hex characters,
+  like terminal selectors). It never auto-starts a server or creates terminals;
+  complete discovery with no instance exits 3. The command exits 0 on Ctrl+C or
+  client disconnect, and exits 0 after receiving the final `server_stopping`
+  event. If the server dies without sending `server_stopping`, it exits 5 with
+  a stderr note. If the subscriber falls behind and the server disconnects it,
+  the client notes the dropped count on stderr and exits 5.
+
+  Event envelope: `{"seq": <u64>, "ts": <rfc3339-utc>, "instance_id":
+  <id>, "type": <name>, "terminal_id": <qualified-id when applicable>,
+  ...payload}`. `seq` is monotonic per instance from server start; consumers
+  can detect a gap by comparing consecutive `seq` values. The first line is
+  always `subscribed`, carrying `terminals`: an array with the same terminal
+  fields as `list --json` at subscription registration. Snapshot and
+  subscription registration are atomic with respect to event emission on the
+  server's application thread, so a subscriber needs no separate list call and
+  misses nothing between the snapshot and live stream. V1 event types are:
+  - `subscribed`: `{terminals: [...]}` current-terminal snapshot.
+  - `terminal_created`: `terminal_id` plus summary fields `title`, `status`,
+    `dimensions`, `placement`, optional `headless`, and `exit_code`,
+    `exit_signal`, `exited_at`.
+  - `terminal_exited`: `terminal_id`, `exit_code` (effective: the process code
+    or `128+signal` for signal deaths), `exit_signal` (canonical signal label
+    such as `"SIGKILL (9)"` or `null`) and `exited_at`.
+  - `terminal_removed`: `terminal_id` and `reason` (`"killed"` or
+    `"dismissed"`).
+  - `server_stopping`: final event before a graceful stop; terminals that
+    actually die during shutdown emit `terminal_exited` before it, while
+    per-terminal `terminal_removed` events are not emitted for shutdown
+    teardown.
+  - `lagged`: best-effort final synthetic event with `dropped` naming how many
+    events were dropped before a slow subscriber is disconnected.
+
+  A terminal's `terminal_exited` always precedes its `terminal_removed`
+  (including `kill`); dismissing/removing an already-exited terminal emits only
+  `terminal_removed` because `terminal_exited` already fired. Renames/title
+  changes, placement changes, output and input are not v1 events. Output
+  streaming/attach is not included. Unknown future event types and additive
+  payload fields must be skippable: consumers should dispatch on `type` and
+  ignore types/fields they do not recognize while still advancing on `seq`.
+
+  V1 caps: at most 8 simultaneous subscribers, independent of the 4 request
+  connection slots and 4 transport workers. Each subscriber has a bounded queue
+  of 64 events or 256 KiB; a subscriber that falls behind is disconnected
+  rather than blocking application ticks, input delivery, other subscribers or
+  ordinary request commands, which keep full request capacity. Established
+  subscriptions are exempt from the request connection deadline; a disconnected
+  client's subscriber slot is freed promptly even when no events occur.
 - `server stop` stops one running gevh instance after terminating all owned
   terminals and removing its descriptor; its plain receipt names the instance
   id and `--json` prints `{"instance_id": "..."}`. With no selector it rejects
@@ -199,8 +254,9 @@ access, no accounts and no per-request approval.
 
 Terminal content may be sensitive, and it is not encrypted between
 processes of the same user. Any program running as your user can list,
-capture, type into, create and kill terminals — the same trust you already
-place in programs that can read your files and session recordings. Do not
+capture, subscribe to lifecycle events, type into, create and kill terminals
+— the same trust you already place in programs that can read your files and
+session recordings. Do not
 run gevh terminals containing secrets you would not expose to other
 same-user processes.
 
@@ -229,4 +285,7 @@ distinguishes them: a terminal exit (including code 8, or a pattern exit-before-
 match receipt on exit 6) writes a receipt, while a timeout exits 8 with stderr
 only and no receipt on stdout. Unix signal deaths use the conventional
 `128+signal` code, so `SIGKILL` (9) propagates as 137; `exit_signal` records the
-signal name and number and the plain receipt notes the signal.
+signal name and number and the plain receipt notes the signal. `events` uses
+exit 5 when an established event stream ends without `server_stopping` (server
+died without notice) or when the server disconnects it as lagged, with a clear
+stderr note.

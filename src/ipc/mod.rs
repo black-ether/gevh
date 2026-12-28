@@ -32,6 +32,8 @@ pub use cli::{
     INVENTORY_AGGREGATE_TIMEOUT, INVENTORY_INSTANCE_TIMEOUT,
 };
 
+#[allow(unused_imports)]
+pub(crate) use client::{read_event_stream, subscribe_events, EventStream, EventStreamRead};
 pub use client::{
     request_capture, request_capture_status, request_input, request_kill, request_list,
     request_list_status, request_new_terminal, request_stop, ClientError, InputRequestError,
@@ -50,11 +52,12 @@ pub use protocol::{
     RemoteTerminalCreated, RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList,
     WireError, WireErrorCode, MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES,
     MAX_DISCOVERY_ENTRIES, MAX_LIST_RESPONSE_BYTES, MAX_PENDING_REQUESTS, MAX_PENDING_RESPONSES,
-    MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_TRANSPORT_WORKERS, PROTOCOL_VERSION,
+    MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_SUBSCRIBERS, MAX_SUBSCRIBER_QUEUE_BYTES,
+    MAX_SUBSCRIBER_QUEUE_EVENTS, MAX_TRANSPORT_WORKERS, PROTOCOL_VERSION,
 };
 pub use server::{
-    PendingOperation, RespondOutcome, ServerDispatcher, ServerError, TerminalServer,
-    DEFAULT_CONNECTION_DEADLINE,
+    PendingOperation, PendingSubscription, RespondOutcome, ServerDispatcher, ServerError,
+    TerminalServer, DEFAULT_CONNECTION_DEADLINE,
 };
 
 #[cfg(test)]

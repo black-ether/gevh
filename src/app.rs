@@ -45,6 +45,7 @@ pub use terminal_access::{
     DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLUMNS,
     MAX_TERMINAL_ROWS,
 };
+pub use terminal_events::{TerminalEventKind, TerminalRemovedReason};
 pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
 pub(crate) use workspace::{
@@ -739,6 +740,7 @@ pub struct App {
     loader: loading::SessionLoader,
     catalog_counts: catalog::CountCache,
     pub(crate) last_retention_report: Option<crate::pty::retention::RetentionReport>,
+    pub(crate) terminal_events: terminal_events::TerminalEventTracker,
     pub(crate) prompt: PromptInput,
     last_tick: Instant,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
@@ -1201,6 +1203,7 @@ impl App {
             loader: loading::SessionLoader::default(),
             catalog_counts: catalog::CountCache::default(),
             last_retention_report: None,
+            terminal_events: terminal_events::TerminalEventTracker::default(),
             theme: crate::appearance::Theme::default(),
             session_colors: crate::appearance::SessionColors::default(),
             brick_weight: crate::appearance::BrickWeight::default(),
@@ -2437,6 +2440,7 @@ impl App {
         if changed {
             self.sync_terminal_selection_state();
         }
+        self.collect_terminal_events();
         changed
     }
 
@@ -2875,6 +2879,7 @@ mod storage;
 mod tab_strip;
 mod tabs;
 mod terminal_access;
+mod terminal_events;
 mod terminal_recording;
 mod terminals;
 mod window;

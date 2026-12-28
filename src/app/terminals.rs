@@ -86,6 +86,21 @@ impl App {
     /// Dropping the process ends its child; session records keep their
     /// installed history and live bindings observe the missing shell as exit.
     pub(super) fn terminate_terminal(&mut self, shell_id: ShellId) {
+        self.collect_terminal_events();
+        let live_running = self
+            .ws
+            .shells
+            .get_mut(&shell_id)
+            .is_some_and(|tab| !tab.exited());
+        let reason = if live_running {
+            TerminalRemovedReason::Killed
+        } else {
+            TerminalRemovedReason::Dismissed
+        };
+        let exit_sink = std::sync::Arc::new(std::sync::Mutex::new(None));
+        if let Some(tab) = self.ws.shells.get_mut(&shell_id) {
+            tab.observe_exit_into(std::sync::Arc::clone(&exit_sink));
+        }
         let shell_kind = TabKind::Shell(shell_id);
         let mut removed = Vec::new();
         for strip in self.win.tabs.values_mut() {
@@ -116,6 +131,10 @@ impl App {
             }
         }
         self.ws.remove_terminal(shell_id);
+        if let Some(exit) = exit_sink.lock().ok().and_then(|sink| sink.clone()) {
+            self.record_terminal_exit(shell_id, exit);
+        }
+        self.mark_terminal_removal(shell_id, reason);
         if let Some(message) = input_feedback {
             self.feedback = Some(message);
         }
@@ -144,6 +163,7 @@ impl App {
             self.clear_text_selection();
         }
         self.hits = HitRects::default();
+        self.collect_terminal_events();
     }
 
     /// Terminate a shell only when no tab placement selects it any more. Used

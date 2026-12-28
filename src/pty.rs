@@ -469,7 +469,7 @@ impl TerminalExit {
     }
 }
 
-fn now_utc_rfc3339() -> String {
+pub(crate) fn now_utc_rfc3339() -> String {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -659,6 +659,9 @@ pub struct PtyTab {
     /// Structured first-observation exit status retained alongside the legacy
     /// display string used by the TUI and recordings.
     pub exit_info: Option<TerminalExit>,
+    /// Optional app-owned observer used to retain the termination result when
+    /// a running terminal is killed during workspace removal.
+    exit_sink: Option<Arc<Mutex<Option<TerminalExit>>>>,
 }
 
 impl PtyTab {
@@ -1054,6 +1057,7 @@ impl PtyTab {
             options: persisted_options,
             exit: None,
             exit_info: None,
+            exit_sink: None,
         })
     }
 
@@ -1064,6 +1068,24 @@ impl PtyTab {
         } else if self.exit.is_none() {
             self.exit = Some(exit.legacy_text());
         }
+        self.publish_exit_to_sink();
+    }
+
+    fn publish_exit_to_sink(&self) {
+        if let (Some(sink), Some(exit)) = (&self.exit_sink, &self.exit_info) {
+            if let Ok(mut sink) = sink.lock() {
+                if sink.is_none() {
+                    *sink = Some(exit.clone());
+                }
+            }
+        }
+    }
+
+    /// Observe the terminal's existing or eventual termination result in the
+    /// supplied sink without changing the existing drop/kill lifecycle.
+    pub(crate) fn observe_exit_into(&mut self, sink: Arc<Mutex<Option<TerminalExit>>>) {
+        self.exit_sink = Some(sink);
+        self.publish_exit_to_sink();
     }
 
     /// Ends the shell. Closing a tab must not leave an orphan holding the pty open.

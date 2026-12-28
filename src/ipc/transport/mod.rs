@@ -28,7 +28,7 @@ compile_error!("local IPC transport requires Unix domain sockets or Windows name
 pub(super) use platform::{Acceptor, AcceptorWake};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PeerStatus {
+pub(crate) enum PeerStatus {
     /// The peer can still receive a response (including read-side half-close).
     Open,
     /// The peer connection is fully closed/reset and cannot receive a response.
@@ -37,7 +37,7 @@ pub(super) enum PeerStatus {
     ExtraData,
 }
 
-pub(super) trait LocalStream: Send + Sync {
+pub(crate) trait LocalStream: Send + Sync {
     fn read(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize>;
     fn write(&self, buffer: &[u8], deadline: Instant) -> io::Result<usize>;
     fn peer_status(&self) -> PeerStatus;

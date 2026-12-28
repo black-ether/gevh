@@ -13,8 +13,8 @@ use super::transport::LocalStream;
 use crate::{
     ShellId, TerminalAccessError, TerminalCapture, TerminalCreateOptions, TerminalCreation,
     TerminalCursor, TerminalDimensions, TerminalExit, TerminalInputAction, TerminalInputOutcome,
-    TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalScreenRow, TerminalSignal,
-    TerminalStatus, TerminalSummary,
+    TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalRemovedReason, TerminalScreenRow,
+    TerminalSignal, TerminalStatus, TerminalSummary,
 };
 
 /// Version 1 remains wire-compatible across the additive terminal-control
@@ -45,6 +45,12 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 4;
 pub const MAX_TRANSPORT_WORKERS: usize = 4;
 pub const MAX_PENDING_REQUESTS: usize = 32;
 pub const MAX_PENDING_RESPONSES: usize = 8;
+/// Independent long-lived event-subscription cap. Established subscriptions
+/// do not occupy request connection slots or transport workers.
+pub const MAX_SUBSCRIBERS: usize = 8;
+/// Per-subscriber bounded event queue (event count and serialized bytes).
+pub const MAX_SUBSCRIBER_QUEUE_EVENTS: usize = 64;
+pub const MAX_SUBSCRIBER_QUEUE_BYTES: usize = 256 * 1024;
 
 /// Transport-neutral parsed operation passed to a dispatcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +74,7 @@ pub enum Operation {
         terminal: QualifiedTerminalId,
     },
     Stop,
+    Subscribe,
 }
 
 /// Transport-neutral domain result returned by a dispatcher.
@@ -389,6 +396,17 @@ impl WireRequest {
             v: PROTOCOL_VERSION,
             instance_id: instance_id.clone(),
             op: "stop".into(),
+            id: None,
+            text: None,
+            key: None,
+        }
+    }
+
+    pub(super) fn subscribe(instance_id: &InstanceId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            op: "subscribe".into(),
             id: None,
             text: None,
             key: None,
@@ -1071,6 +1089,15 @@ pub(super) fn validate_request(
             }
             Ok(Operation::Stop)
         }
+        "subscribe" => {
+            if request.id.is_some() || request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "subscribe request must not include terminal or input fields",
+                ));
+            }
+            Ok(Operation::Subscribe)
+        }
         other => Err(WireError::new(
             WireErrorCode::UnknownOperation,
             format!("unknown operation {other:?}"),
@@ -1167,7 +1194,8 @@ pub(super) fn response_limit(operation: &Operation) -> usize {
         | Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
-        | Operation::Stop => MAX_LIST_RESPONSE_BYTES,
+        | Operation::Stop
+        | Operation::Subscribe => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
     }
 }
@@ -1226,7 +1254,8 @@ pub(super) fn decode_response(
         | Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
-        | Operation::Stop => MAX_LIST_RESPONSE_BYTES,
+        | Operation::Stop
+        | Operation::Subscribe => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
     };
     if body.len() > max_body {
@@ -1369,6 +1398,321 @@ pub(super) fn decode_response(
             "response must contain exactly one result or error",
         )),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalEventPayload {
+    Subscribed {
+        terminals: Vec<TerminalSummary>,
+    },
+    Created {
+        summary: TerminalSummary,
+    },
+    Exited {
+        id: ShellId,
+        exit: TerminalExit,
+    },
+    Removed {
+        id: ShellId,
+        reason: TerminalRemovedReason,
+    },
+    ServerStopping,
+    Lagged {
+        dropped: usize,
+    },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn event_status(status: TerminalStatus) -> WireStatus {
+    match status {
+        TerminalStatus::Running => WireStatus::Running,
+        TerminalStatus::Exited => WireStatus::Exited,
+        TerminalStatus::Unavailable => WireStatus::Unavailable,
+    }
+}
+
+fn event_placement(placement: TerminalPlacement) -> WirePlacement {
+    match placement {
+        TerminalPlacement::Attached { placements } => WirePlacement::Attached { placements },
+        TerminalPlacement::Detached => WirePlacement::Detached,
+    }
+}
+
+fn event_exit_fields(exit: Option<&TerminalExit>) -> (Option<u32>, Option<String>, Option<String>) {
+    match exit {
+        Some(exit) => (
+            Some(exit.effective_code()),
+            exit.signal.as_ref().map(TerminalSignal::label),
+            Some(exit.exited_at.clone()),
+        ),
+        None => (None, None, None),
+    }
+}
+
+#[derive(Serialize)]
+struct WireEventSummary {
+    title: String,
+    status: WireStatus,
+    dimensions: Option<WireDimensions>,
+    placement: WirePlacement,
+    #[serde(skip_serializing_if = "is_false")]
+    headless: bool,
+    exit_code: Option<u32>,
+    exit_signal: Option<String>,
+    exited_at: Option<String>,
+}
+
+impl WireEventSummary {
+    fn from_domain(summary: &TerminalSummary, headless: bool) -> Self {
+        let (exit_code, exit_signal, exited_at) = event_exit_fields(summary.exit.as_ref());
+        Self {
+            title: summary.title.clone(),
+            status: event_status(summary.status),
+            dimensions: summary.dimensions.map(|dimensions| WireDimensions {
+                columns: dimensions.columns,
+                rows: dimensions.rows,
+            }),
+            placement: event_placement(summary.placement),
+            headless,
+            exit_code,
+            exit_signal,
+            exited_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WireEventTerminal {
+    id: String,
+    instance_id: String,
+    #[serde(flatten)]
+    summary: WireEventSummary,
+}
+
+impl WireEventTerminal {
+    fn from_domain(instance_id: &InstanceId, summary: &TerminalSummary, headless: bool) -> Self {
+        Self {
+            id: QualifiedTerminalId::new(instance_id.clone(), summary.id).to_string(),
+            instance_id: instance_id.to_string(),
+            summary: WireEventSummary::from_domain(summary, headless),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WireEventSubscribed {
+    terminals: Vec<WireEventTerminal>,
+}
+
+#[derive(Serialize)]
+struct WireEventExited {
+    exit_code: u32,
+    exit_signal: Option<String>,
+    exited_at: String,
+}
+
+#[derive(Serialize)]
+struct WireEventRemoved {
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct WireEventLagged {
+    dropped: usize,
+}
+
+#[derive(Serialize)]
+struct WireEventEmpty {}
+
+#[derive(Serialize)]
+struct WireEventEnvelope<T: Serialize> {
+    seq: u64,
+    ts: String,
+    instance_id: InstanceId,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_id: Option<String>,
+    #[serde(flatten)]
+    payload: T,
+}
+
+fn serialize_event_envelope<T: Serialize>(
+    seq: u64,
+    ts: String,
+    instance_id: &InstanceId,
+    event_type: &'static str,
+    terminal_id: Option<String>,
+    payload: T,
+) -> Result<Vec<u8>, WireError> {
+    let envelope = WireEventEnvelope {
+        seq,
+        ts,
+        instance_id: instance_id.clone(),
+        event_type,
+        terminal_id,
+        payload,
+    };
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|error| WireError::new(WireErrorCode::Internal, error.to_string()))?;
+    if bytes.is_empty() || bytes.len() > MAX_RESPONSE_FRAME_BYTES {
+        return Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "event frame exceeds the response bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn serialize_event(
+    instance_id: &InstanceId,
+    seq: u64,
+    ts: String,
+    payload: &TerminalEventPayload,
+    headless: bool,
+) -> Result<Vec<u8>, WireError> {
+    let qualified = |id: ShellId| QualifiedTerminalId::new(instance_id.clone(), id).to_string();
+    match payload {
+        TerminalEventPayload::Subscribed { terminals } => serialize_event_envelope(
+            seq,
+            ts,
+            instance_id,
+            "subscribed",
+            None,
+            WireEventSubscribed {
+                terminals: terminals
+                    .iter()
+                    .map(|summary| WireEventTerminal::from_domain(instance_id, summary, headless))
+                    .collect(),
+            },
+        ),
+        TerminalEventPayload::Created { summary } => serialize_event_envelope(
+            seq,
+            ts,
+            instance_id,
+            "terminal_created",
+            Some(qualified(summary.id)),
+            WireEventSummary::from_domain(summary, headless),
+        ),
+        TerminalEventPayload::Exited { id, exit } => serialize_event_envelope(
+            seq,
+            ts,
+            instance_id,
+            "terminal_exited",
+            Some(qualified(*id)),
+            WireEventExited {
+                exit_code: exit.effective_code(),
+                exit_signal: exit.signal.as_ref().map(TerminalSignal::label),
+                exited_at: exit.exited_at.clone(),
+            },
+        ),
+        TerminalEventPayload::Removed { id, reason } => serialize_event_envelope(
+            seq,
+            ts,
+            instance_id,
+            "terminal_removed",
+            Some(qualified(*id)),
+            WireEventRemoved {
+                reason: reason.as_str(),
+            },
+        ),
+        TerminalEventPayload::ServerStopping => serialize_event_envelope(
+            seq,
+            ts,
+            instance_id,
+            "server_stopping",
+            None,
+            WireEventEmpty {},
+        ),
+        TerminalEventPayload::Lagged { dropped } => serialize_event_envelope(
+            seq,
+            ts,
+            instance_id,
+            "lagged",
+            None,
+            WireEventLagged { dropped: *dropped },
+        ),
+    }
+}
+
+pub(super) enum EventFrame {
+    Event { event_type: String, body: Vec<u8> },
+    Error(WireError),
+}
+
+pub(super) fn decode_event_frame(
+    body: &[u8],
+    expected_instance: &InstanceId,
+) -> Result<EventFrame, WireError> {
+    if body.len() > MAX_RESPONSE_FRAME_BYTES {
+        return Err(WireError::new(
+            WireErrorCode::TooLarge,
+            "event frame exceeds the response bound",
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| WireError::new(WireErrorCode::BadRequest, error.to_string()))?;
+    if value.get("v").is_some() || value.get("error").is_some() {
+        let response: WireResponse = serde_json::from_value(value)
+            .map_err(|error| WireError::new(WireErrorCode::BadRequest, error.to_string()))?;
+        if response.v != PROTOCOL_VERSION {
+            return Err(WireError::new(
+                WireErrorCode::UnsupportedVersion,
+                "response protocol version mismatch",
+            ));
+        }
+        if &response.instance_id != expected_instance {
+            return Err(WireError::new(
+                WireErrorCode::InstanceMismatch,
+                "response came from a different gevh instance",
+            ));
+        }
+        return match (response.result, response.error) {
+            (None, Some(error)) => Ok(EventFrame::Error(error)),
+            _ => Err(WireError::new(
+                WireErrorCode::BadRequest,
+                "subscribe did not receive a structured error or event",
+            )),
+        };
+    }
+    if value
+        .get("seq")
+        .and_then(serde_json::Value::as_u64)
+        .is_none()
+    {
+        return Err(WireError::new(
+            WireErrorCode::BadRequest,
+            "event is missing seq",
+        ));
+    }
+    let instance_text = value
+        .get("instance_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| WireError::new(WireErrorCode::BadRequest, "event is missing instance_id"))?;
+    let instance = InstanceId::parse(instance_text).ok_or_else(|| {
+        WireError::new(
+            WireErrorCode::BadRequest,
+            "event has an invalid instance_id",
+        )
+    })?;
+    if &instance != expected_instance {
+        return Err(WireError::new(
+            WireErrorCode::InstanceMismatch,
+            "event came from a different gevh instance",
+        ));
+    }
+    let event_type = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| WireError::new(WireErrorCode::BadRequest, "event is missing type"))?
+        .to_owned();
+    Ok(EventFrame::Event {
+        event_type,
+        body: body.to_vec(),
+    })
 }
 
 #[derive(Debug)]

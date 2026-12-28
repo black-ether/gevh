@@ -201,7 +201,8 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
         Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
-        | Operation::Stop => {
+        | Operation::Stop
+        | Operation::Subscribe => {
             unreachable!("non-list/capture operation in fake handler")
         }
     }
@@ -576,7 +577,8 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
-            | Operation::Stop => {
+            | Operation::Stop
+            | Operation::Subscribe => {
                 unreachable!("non-list/capture operation in bounds handler")
             }
         },
@@ -1568,7 +1570,8 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
-            | Operation::Stop => {
+            | Operation::Stop
+            | Operation::Subscribe => {
                 unreachable!("non-list/capture operation in errors handler")
             }
         },
@@ -1675,7 +1678,8 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
-            | Operation::Stop => {
+            | Operation::Stop
+            | Operation::Subscribe => {
                 unreachable!("non-list/capture operation in oversize handler")
             }
         },
@@ -2436,7 +2440,8 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                 Operation::Input { .. }
                 | Operation::New { .. }
                 | Operation::Kill { .. }
-                | Operation::Stop => {
+                | Operation::Stop
+                | Operation::Subscribe => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -2504,7 +2509,8 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                 Operation::Input { .. }
                 | Operation::New { .. }
                 | Operation::Kill { .. }
-                | Operation::Stop => {
+                | Operation::Stop
+                | Operation::Subscribe => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -3867,4 +3873,314 @@ fn new_client_falls_back_to_old_server_list_and_capture_without_inventing_exit()
     let seen = server.join().unwrap();
     assert_eq!(seen, ["list_status", "list", "capture_status", "capture"]);
     stop.store(true, Ordering::Release);
+}
+
+fn register_raw_subscription(
+    server: &TerminalServer,
+    dispatcher: &ServerDispatcher,
+    instance: &DiscoveredInstance,
+) -> Arc<dyn LocalStream> {
+    let stream = raw_connect(instance);
+    raw_send_request(
+        &stream,
+        &WireRequest::subscribe(instance.instance_id()),
+        Instant::now() + Duration::from_secs(2),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(pending) = dispatcher.try_recv_subscription() {
+            server.register_subscription(pending, Vec::new());
+            return stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "subscribe request did not reach subscription dispatcher"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn slow_subscriber_is_dropped_without_blocking_requests_or_other_subscribers() {
+    let (_base, root) = runtime_root("ipc-slow-subscriber");
+    let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+
+    let slow = register_raw_subscription(&server, &dispatcher, &instance);
+    let normal = register_raw_subscription(&server, &dispatcher, &instance);
+    assert_eq!(server.active_subscriber_count(), 2);
+
+    // Ordinary requests still complete promptly with a stuck subscriber attached.
+    let request_instance = instance.clone();
+    let request =
+        thread::spawn(move || request_list(&request_instance, Duration::from_millis(800)));
+    let request_start = Instant::now();
+    loop {
+        if let Some(pending) = dispatcher.try_recv() {
+            let _ = pending.respond(Ok(OperationResult::List(vec![summary(
+                shell(99),
+                "served",
+            )])));
+            break;
+        }
+        assert!(
+            request_start.elapsed() < Duration::from_millis(500),
+            "ordinary request did not reach dispatcher while slow subscriber attached"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let listed = request.join().unwrap().unwrap();
+    assert_eq!(listed.terminals[0].summary.title, "served");
+    assert!(
+        request_start.elapsed() < Duration::from_millis(500),
+        "ordinary request was delayed by slow subscriber: {:?}",
+        request_start.elapsed()
+    );
+
+    let normal_events = Arc::new(AtomicUsize::new(0));
+    let normal_events_reader = Arc::clone(&normal_events);
+    let normal_reader = thread::spawn(move || {
+        let mut created = 0usize;
+        loop {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            match protocol::read_frame(normal.as_ref(), MAX_RESPONSE_FRAME_BYTES, deadline) {
+                Ok(body) => {
+                    let event: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    if event["type"] == "terminal_created" {
+                        created += 1;
+                        normal_events_reader.store(created, Ordering::SeqCst);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let title = "x".repeat(4096);
+    let publish_start = Instant::now();
+    for index in 0..120u64 {
+        server.publish_terminal_event(protocol::TerminalEventPayload::Created {
+            summary: summary(shell(index), &title),
+        });
+        thread::sleep(Duration::from_millis(1));
+    }
+    let publish_elapsed = publish_start.elapsed();
+    assert!(
+        publish_elapsed < Duration::from_secs(1),
+        "publishing to a stuck subscriber blocked the app thread: {publish_elapsed:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while server.active_subscriber_count() > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "slow subscriber was never disconnected (active={})",
+            server.active_subscriber_count()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        server.active_subscriber_count(),
+        1,
+        "slow subscriber should be gone while normal subscriber remains"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while normal_events.load(Ordering::SeqCst) < 120 {
+        assert!(
+            Instant::now() < deadline,
+            "other subscriber missed events: {} of 120",
+            normal_events.load(Ordering::SeqCst)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(normal_events.load(Ordering::SeqCst), 120);
+    drop(slow);
+    server.shutdown();
+    normal_reader.join().unwrap();
+}
+
+#[test]
+fn subscribe_old_server_is_structured_unknown_operation_and_old_request_shape() {
+    let (_base, root) = runtime_root("ipc-subscribe-old-server");
+    let directory = allocate_instance_directory(&root).unwrap();
+    let instance_id = InstanceId::generate();
+    let descriptor = build_descriptor(directory.path(), instance_id.clone()).unwrap();
+    let (mut acceptor, _wake) = transport::bind(&descriptor.endpoint, 8).unwrap();
+    write_instance_descriptor(directory.path(), &descriptor).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server_instance = instance_id.clone();
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let stream = loop {
+                match acceptor.accept(&server_stop) {
+                    Ok(Some(stream)) => break stream,
+                    Ok(None) => {
+                        if server_stop.load(Ordering::Acquire) {
+                            return seen;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("fake old server accept failed: {error}"),
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let body = protocol::read_frame(stream.as_ref(), MAX_REQUEST_FRAME_BYTES, deadline)
+                .expect("old server request frame");
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let op = request["op"].as_str().unwrap().to_owned();
+            let is_probe = request["v"].as_u64() == Some(0);
+            if op == "subscribe" {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct OldWireRequest {
+                    v: u16,
+                    instance_id: InstanceId,
+                    op: String,
+                    #[serde(default)]
+                    id: Option<String>,
+                    #[serde(default)]
+                    text: Option<String>,
+                    #[serde(default)]
+                    key: Option<serde_json::Value>,
+                }
+                let object = request.as_object().unwrap();
+                assert!(
+                    object.keys().all(|key| matches!(
+                        key.as_str(),
+                        "v" | "instance_id" | "op" | "id" | "text" | "key"
+                    )),
+                    "subscribe request added a field an old server would reject: {object:?}"
+                );
+                let old: OldWireRequest = serde_json::from_value(request.clone()).unwrap();
+                assert_eq!(old.v, PROTOCOL_VERSION);
+                assert_eq!(old.instance_id, server_instance);
+                assert_eq!(old.op, "subscribe");
+                let _ = (old.id, old.text, old.key);
+            }
+            seen.push(op.clone());
+            let response = if is_probe {
+                serde_json::json!({
+                    "v": PROTOCOL_VERSION,
+                    "instance_id": server_instance.to_string(),
+                    "error": {
+                        "code": "unsupported_version",
+                        "message": "unsupported protocol version 0"
+                    }
+                })
+            } else {
+                assert_eq!(op, "subscribe");
+                serde_json::json!({
+                    "v": PROTOCOL_VERSION,
+                    "instance_id": server_instance.to_string(),
+                    "error": {
+                        "code": "unknown_operation",
+                        "message": "unknown operation \"subscribe\""
+                    }
+                })
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            protocol::write_frame(stream.as_ref(), &body, MAX_RESPONSE_FRAME_BYTES, deadline)
+                .unwrap();
+            stream.cancel();
+        }
+        seen
+    });
+
+    let config = CliConfig {
+        runtime_root: Some(root.clone()),
+        ..CliConfig::default()
+    };
+    let (code, out, err) = run_cli(&config, &["events"]);
+    assert_ne!(code, EXIT_OK, "old server must fail subscribe: {err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(err.contains("unknown_operation"), "{err}");
+    assert!(err.contains("subscribe"), "{err}");
+    let seen = server.join().unwrap();
+    assert_eq!(seen, ["list", "subscribe"]);
+    stop.store(true, Ordering::Release);
+}
+
+#[test]
+fn subscribe_validation_rejects_terminal_and_input_fields() {
+    let (_base, root) = runtime_root("ipc-subscribe-errors");
+    let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let qualified = format!("{}:0", instance.instance_id());
+    for body in [
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "subscribe",
+            "id": qualified,
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "subscribe",
+            "text": "x",
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "subscribe",
+            "key": "enter",
+        }),
+    ] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = raw_connect(&instance);
+        raw_send_body(&stream, &serde_json::to_vec(&body).unwrap(), deadline);
+        assert_eq!(
+            raw_error(&stream, deadline).code,
+            WireErrorCode::BadRequest,
+            "{body}"
+        );
+    }
+    server.shutdown();
+}
+
+#[test]
+fn event_frame_decode_passes_unknown_future_types_and_validates_identity() {
+    let instance = InstanceId::generate();
+    let body = serde_json::json!({
+        "seq": 7,
+        "ts": "2026-01-02T03:04:05.678Z",
+        "instance_id": instance.to_string(),
+        "type": "future_terminal_signal",
+        "terminal_id": format!("{instance}:0"),
+        "new_field": 42
+    });
+    let body = serde_json::to_vec(&body).unwrap();
+    match protocol::decode_event_frame(&body, &instance).unwrap() {
+        protocol::EventFrame::Event { event_type, body } => {
+            assert_eq!(event_type, "future_terminal_signal");
+            let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(decoded["new_field"], 42);
+        }
+        protocol::EventFrame::Error(error) => panic!("unexpected error frame: {error:?}"),
+    }
+    let other = InstanceId::generate();
+    assert_eq!(
+        match protocol::decode_event_frame(&body, &other) {
+            Err(error) => error.code,
+            Ok(_) => panic!("cross-instance event accepted"),
+        },
+        WireErrorCode::InstanceMismatch
+    );
+    let missing_seq = serde_json::to_vec(&serde_json::json!({
+        "ts": "2026-01-02T03:04:05.678Z",
+        "instance_id": instance.to_string(),
+        "type": "subscribed",
+        "terminals": []
+    }))
+    .unwrap();
+    assert_eq!(
+        match protocol::decode_event_frame(&missing_seq, &instance) {
+            Err(error) => error.code,
+            Ok(_) => panic!("event without seq accepted"),
+        },
+        WireErrorCode::BadRequest
+    );
 }

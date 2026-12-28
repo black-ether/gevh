@@ -1,14 +1,16 @@
 //! Local IPC client and request/response exchange.
 
 use std::io;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::discovery::{self, DiscoveredInstance};
-use super::identity::QualifiedTerminalId;
+use super::identity::{InstanceId, QualifiedTerminalId};
 use super::protocol::{
-    self, FrameError, Operation, RemoteServerStopped, RemoteTerminalCapture, RemoteTerminalCreated,
-    RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList, ResponseOutcome, WireError,
-    WireErrorCode, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
+    self, EventFrame, FrameError, Operation, RemoteServerStopped, RemoteTerminalCapture,
+    RemoteTerminalCreated, RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList,
+    ResponseOutcome, WireError, WireErrorCode, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES,
+    MAX_RESPONSE_FRAME_BYTES,
 };
 use super::transport;
 use crate::{TerminalCreateOptions, TerminalInputAction};
@@ -338,6 +340,108 @@ pub fn request_stop(
             WireErrorCode::BadRequest,
             "stop request received a mismatched response",
         )),
+    }
+}
+
+/// Established event stream. The first frame is the `subscribed` snapshot
+/// event; subsequent frames are live events until the server closes the
+/// stream or the client cancels it.
+pub(crate) struct EventStream {
+    stream: Arc<dyn transport::LocalStream>,
+    instance_id: InstanceId,
+    first_body: Vec<u8>,
+}
+
+impl EventStream {
+    pub(crate) fn into_parts(self) -> (Arc<dyn transport::LocalStream>, InstanceId, Vec<u8>) {
+        (self.stream, self.instance_id, self.first_body)
+    }
+}
+
+pub(crate) enum EventStreamRead {
+    Event { event_type: String, body: Vec<u8> },
+    Closed,
+    Error(ClientError),
+}
+
+/// Subscribe to one instance's terminal lifecycle event stream. The initial
+/// request and first `subscribed` frame use the request deadline; once
+/// established the stream has no request deadline.
+pub(crate) fn subscribe_events(
+    instance: &DiscoveredInstance,
+    timeout: Duration,
+) -> Result<EventStream, ClientError> {
+    if timeout.is_zero() {
+        return Err(ClientError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "local IPC deadline exceeded",
+        )));
+    }
+    instance.validate()?;
+    discovery::validate_descriptor_socket(instance.descriptor())?;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        ClientError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout overflow",
+        ))
+    })?;
+    let stream = transport::connect(instance.endpoint(), deadline)?;
+    let request = WireRequest::subscribe(instance.instance_id());
+    let body = protocol::encode_request(&request).map_err(ClientError::Protocol)?;
+    protocol::write_frame(stream.as_ref(), &body, MAX_REQUEST_FRAME_BYTES, deadline)
+        .map_err(map_frame_error)?;
+    let body = protocol::read_frame(stream.as_ref(), MAX_RESPONSE_FRAME_BYTES, deadline)
+        .map_err(map_frame_error)?;
+    match protocol::decode_event_frame(&body, instance.instance_id()) {
+        Ok(EventFrame::Error(error)) => {
+            stream.cancel();
+            Err(ClientError::Protocol(error))
+        }
+        Ok(EventFrame::Event { event_type, body }) if event_type == "subscribed" => {
+            Ok(EventStream {
+                stream,
+                instance_id: instance.instance_id().clone(),
+                first_body: body,
+            })
+        }
+        Ok(EventFrame::Event { .. }) => {
+            stream.cancel();
+            Err(ClientError::protocol(
+                WireErrorCode::BadRequest,
+                "subscribe stream did not start with a subscribed event",
+            ))
+        }
+        Err(error) => {
+            stream.cancel();
+            Err(ClientError::Protocol(error))
+        }
+    }
+}
+
+/// Read the next event frame from an established subscription.
+pub(crate) fn read_event_stream(
+    stream: &Arc<dyn transport::LocalStream>,
+    expected_instance: &InstanceId,
+    timeout: Duration,
+) -> EventStreamRead {
+    let deadline = match Instant::now().checked_add(timeout) {
+        Some(deadline) => deadline,
+        None => {
+            return EventStreamRead::Error(ClientError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "timeout overflow",
+            )))
+        }
+    };
+    let body = match protocol::read_frame(stream.as_ref(), MAX_RESPONSE_FRAME_BYTES, deadline) {
+        Ok(body) => body,
+        Err(FrameError::Closed) => return EventStreamRead::Closed,
+        Err(error) => return EventStreamRead::Error(map_frame_error(error)),
+    };
+    match protocol::decode_event_frame(&body, expected_instance) {
+        Ok(EventFrame::Event { event_type, body }) => EventStreamRead::Event { event_type, body },
+        Ok(EventFrame::Error(error)) => EventStreamRead::Error(ClientError::Protocol(error)),
+        Err(error) => EventStreamRead::Error(ClientError::Protocol(error)),
     }
 }
 

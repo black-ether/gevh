@@ -7,14 +7,15 @@
 
 #[cfg(test)]
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::discovery::DiscoveredInstance;
 use super::identity::InstanceId;
-use super::protocol::{Operation, OperationResult, MAX_PENDING_REQUESTS};
+use super::protocol::{Operation, OperationResult, TerminalEventPayload, MAX_PENDING_REQUESTS};
 use super::server::{PendingOperation, ServerDispatcher, ServerError, TerminalServer};
 use crate::{
-    App, PendingTerminalInput, TerminalAccessError, TerminalInputOutcome, TerminalInputReceipt,
+    App, PendingTerminalInput, ShellId, TerminalAccessError, TerminalEventKind,
+    TerminalInputOutcome, TerminalInputReceipt,
 };
 
 /// Small idle poll bound while the endpoint is active. Existing terminal
@@ -46,6 +47,7 @@ pub struct AppIpc {
     server: Option<TerminalServer>,
     dispatcher: ServerDispatcher,
     instance_id: InstanceId,
+    server_started_at: Instant,
     pending_inputs: Vec<AppPendingInput>,
 }
 
@@ -72,6 +74,7 @@ impl AppIpc {
             server: Some(server),
             dispatcher,
             instance_id,
+            server_started_at: Instant::now(),
             pending_inputs: Vec::new(),
         })
     }
@@ -100,6 +103,26 @@ impl AppIpc {
         self.server.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_subscriber_count(&self) -> usize {
+        self.server
+            .as_ref()
+            .map_or(0, TerminalServer::active_subscriber_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_in_with_connection_deadline(
+        root: &Path,
+        connection_deadline: Duration,
+    ) -> Result<Self, ServerError> {
+        let limits = super::server::ServerLimits {
+            connection_deadline,
+            ..super::server::ServerLimits::default()
+        };
+        let (server, dispatcher) = TerminalServer::start_in_with_limits(root, limits)?;
+        Self::from_server(server, dispatcher)
+    }
+
     pub fn is_headless(&self) -> bool {
         self.server.as_ref().is_some_and(|server| {
             server
@@ -110,6 +133,40 @@ impl AppIpc {
 
     pub fn poll_interval(&self) -> Duration {
         APP_IPC_POLL_INTERVAL
+    }
+
+    fn flush_terminal_events(&mut self, app: &mut App) {
+        app.collect_terminal_events();
+        let events = app.take_terminal_events();
+        if events.is_empty() {
+            return;
+        }
+        let Some(server) = self.server.as_ref() else {
+            return;
+        };
+        for event in events {
+            if event.at < self.server_started_at {
+                continue;
+            }
+            let payload = match event.kind {
+                TerminalEventKind::Created(summary) => TerminalEventPayload::Created { summary },
+                TerminalEventKind::Exited { id, exit } => TerminalEventPayload::Exited { id, exit },
+                TerminalEventKind::Removed { id, reason } => {
+                    TerminalEventPayload::Removed { id, reason }
+                }
+            };
+            server.publish_terminal_event(payload);
+        }
+    }
+
+    fn drain_subscriptions(&mut self, app: &mut App) {
+        self.flush_terminal_events(app);
+        while let Some(pending) = self.dispatcher.try_recv_subscription() {
+            if let Some(server) = self.server.as_ref() {
+                let snapshot = app.list_terminals();
+                server.register_subscription(pending, snapshot);
+            }
+        }
     }
 
     fn poll_pending_inputs(&mut self) -> usize {
@@ -177,9 +234,15 @@ impl AppIpc {
     /// terminate every owned terminal, resolve pending input receipts, wait
     /// briefly for response frames to be written, and remove the endpoint.
     fn shutdown_stopped(&mut self, app: &mut App) {
+        app.set_terminal_removed_events_suppressed(true);
         app.terminate_all_terminals();
+        app.set_terminal_removed_events_suppressed(false);
+        self.flush_terminal_events(app);
         let _ = self.resolve_pending_inputs_for_shutdown();
         if let Some(server) = self.server.as_ref() {
+            server.publish_terminal_event(TerminalEventPayload::ServerStopping);
+            server.close_subscribers_after_drain();
+            let _ = server.wait_for_subscribers(Duration::from_millis(1000));
             let _ = server.wait_for_active_connections(Duration::from_millis(1000));
         }
         if let Some(server) = self.server.take() {
@@ -203,6 +266,7 @@ impl AppIpc {
     /// thread and poll in-flight input completions without blocking. Request
     /// replies are non-blocking; expired or cancelled requests are skipped.
     pub fn dispatch_pending(&mut self, app: &mut App) -> DispatchReport {
+        self.drain_subscriptions(app);
         let mut handled = self.poll_pending_inputs();
         let mut attempted = 0usize;
         while attempted < MAX_DISPATCH_PER_ITERATION {
@@ -258,7 +322,9 @@ impl AppIpc {
                     let _ = pending.respond(result);
                 }
             }
+            self.flush_terminal_events(app);
         }
+        self.flush_terminal_events(app);
         handled += self.poll_pending_inputs();
         DispatchReport {
             handled,
@@ -317,5 +383,9 @@ fn execute(
                 .map(OperationResult::Kill)
         }
         Operation::Stop => Ok(OperationResult::Stop),
+        Operation::Subscribe => Err(TerminalAccessError::InputRejected {
+            id: ShellId::parse_decimal("0").expect("valid shell id"),
+            reason: "subscribe operation requires a subscription stream".into(),
+        }),
     }
 }

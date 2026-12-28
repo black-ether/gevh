@@ -7,16 +7,17 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-#[cfg(test)]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Once};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use super::client::{
-    request_capture, request_capture_status, request_input, request_kill, request_list,
-    request_list_status, request_new_terminal, request_stop, ClientError, InputRequestError,
-    DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    read_event_stream, request_capture, request_capture_status, request_input, request_kill,
+    request_list, request_list_status, request_new_terminal, request_stop, subscribe_events,
+    ClientError, EventStreamRead, InputRequestError, DEFAULT_CLIENT_TIMEOUT,
+    DISCOVERY_PROBE_TIMEOUT,
 };
 use super::discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -94,6 +95,7 @@ USAGE:
   gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
   gevh terminal kill <selector> [--json]
   gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
+  gevh terminal events [--instance <prefix>]
   gevh terminal server stop [<selector>] [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
@@ -151,6 +153,16 @@ current screen: text that scrolls off between polls can be missed, so this waits
 for persistent states (READY, a prompt, Finished), not transient output. If the
 terminal is dismissed/removed mid-wait the command exits 6; if the server stops
 it exits 5, never hanging or reporting success.
+`events` streams one running instance's terminal lifecycle events as NDJSON
+(one JSON object per line, flushed per event) until Ctrl+C, client disconnect,
+or a final `server_stopping` event. It never auto-starts a server or creates
+terminals; with no running instance it exits 3, and with multiple instances it
+rejects the ambiguity unless `--instance <prefix>` selects one by unique
+instance-id prefix. The first line is a `subscribed` event carrying the current
+terminal snapshot; later v1 events are `terminal_created`, `terminal_exited`,
+`terminal_removed`, `server_stopping`, plus `lagged` just before a slow
+subscriber is disconnected. Event output does not include terminal output or
+input streams.
 `server stop` stops one running gevh instance after terminating all terminals it
 owns and removing its IPC descriptor. With no selector it requires exactly one
 running instance and rejects multiple instances as ambiguous, naming them; a
@@ -203,6 +215,9 @@ pub enum TerminalCommand {
         pattern: Option<String>,
         timeout: Duration,
         json: bool,
+    },
+    Events {
+        instance: Option<String>,
     },
     ServerStop {
         selector: Option<String>,
@@ -791,6 +806,48 @@ fn parse_server_stop_command(rest: &[OsString]) -> Result<TerminalCommand, CliPa
     Ok(TerminalCommand::ServerStop { selector, json })
 }
 
+fn parse_events_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let mut instance: Option<String> = None;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let value = arg_text(&rest[index])?;
+        index += 1;
+        if matches!(value, "--help" | "-h") {
+            return Ok(TerminalCommand::Help);
+        }
+        if value == "--instance" || value.starts_with("--instance=") {
+            if instance.is_some() {
+                return Err(CliParseError::new("duplicate option `--instance`"));
+            }
+            let prefix = if let Some(prefix) = value.strip_prefix("--instance=") {
+                prefix.to_owned()
+            } else {
+                let next = rest
+                    .get(index)
+                    .ok_or_else(|| CliParseError::new("`--instance` requires an id prefix"))?;
+                index += 1;
+                arg_text(next)?.to_owned()
+            };
+            if !is_instance_selector_text(&prefix) {
+                return Err(CliParseError::new(format!(
+                    "invalid --instance prefix `{prefix}`; expected 8 to 32 lowercase hexadecimal characters"
+                )));
+            }
+            instance = Some(prefix);
+            continue;
+        }
+        if value.starts_with('-') && value != "-" {
+            return Err(CliParseError::new(format!(
+                "unexpected option `{value}` for `terminal events`"
+            )));
+        }
+        return Err(CliParseError::new(format!(
+            "unexpected argument `{value}` for `terminal events`"
+        )));
+    }
+    Ok(TerminalCommand::Events { instance })
+}
+
 fn parse_server_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
     let Some((subcommand, tail)) = rest.split_first() else {
         return Err(CliParseError::new(
@@ -810,7 +867,7 @@ fn parse_server_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseEr
 pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliParseError> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(CliParseError::new(
-            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait` or `server`; see `gevh terminal --help`",
+            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait`, `events` or `server`; see `gevh terminal --help`",
         ));
     };
     match arg_text(subcommand)? {
@@ -904,9 +961,10 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
         "new" => parse_new_command(rest),
         "kill" => parse_kill_command(rest),
         "wait" => parse_wait_command(rest),
+        "events" => parse_events_command(rest),
         "server" => parse_server_command(rest),
         other => Err(CliParseError::new(format!(
-            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait` or `server`"
+            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait`, `events` or `server`"
         ))),
     }
 }
@@ -1085,6 +1143,7 @@ pub fn run_terminal_cli_with<W: Write, E: Write>(
             out,
             err,
         ),
+        TerminalCommand::Events { instance } => run_events(config, instance.as_deref(), out, err),
         TerminalCommand::ServerStop { selector, json } => {
             run_server_stop(config, selector.as_deref(), json, out, err)
         }
@@ -2192,6 +2251,273 @@ fn run_server_stop<W: Write, E: Write>(
             }
         }
     }
+}
+
+mod events_interrupt {
+    use super::{AtomicBool, Once, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static INSTALLED: Once = Once::new();
+
+    pub(super) fn install() {
+        INSTALLED.call_once(platform::install);
+    }
+
+    pub(super) fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    mod platform {
+        use super::REQUESTED;
+        use std::os::raw::c_int;
+        use std::sync::atomic::Ordering;
+
+        extern "C" fn handle(_signal: c_int) {
+            REQUESTED.store(true, Ordering::SeqCst);
+        }
+
+        extern "C" {
+            fn signal(signal: c_int, handler: usize) -> usize;
+        }
+
+        pub(super) fn install() {
+            // SIGINT (2) and SIGTERM (15) on Unix.
+            unsafe {
+                signal(2, handle as *const () as usize);
+                signal(15, handle as *const () as usize);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    mod platform {
+        use super::REQUESTED;
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Console::{
+            SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+        };
+
+        unsafe extern "system" fn handle(event: u32) -> i32 {
+            if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+                REQUESTED.store(true, Ordering::SeqCst);
+                1
+            } else {
+                0
+            }
+        }
+
+        pub(super) fn install() {
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(handle), 1);
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    mod platform {
+        pub(super) fn install() {}
+    }
+}
+
+fn run_events<W: Write, E: Write>(
+    config: &CliConfig,
+    instance_prefix: Option<&str>,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let discovery = match discover_for_cli(config, err) {
+        Ok(discovery) => discovery,
+        Err(code) => return code,
+    };
+    let discovery_incomplete = discovery.incomplete;
+    if let Some(incomplete) = discovery_incomplete {
+        write_incomplete_line(err, incomplete);
+    }
+    let instance = if let Some(prefix) = instance_prefix {
+        let is_full = prefix.len() == super::identity::INSTANCE_ID_LEN;
+        match resolve_instance_prefix(&discovery.live, prefix, is_full, discovery_incomplete) {
+            InstanceResolution::Resolved(instance) => instance.clone(),
+            other => return write_instance_resolution_error(err, "events", prefix, other),
+        }
+    } else {
+        if discovery.live.is_empty() {
+            if let Some(incomplete) = discovery_incomplete {
+                let _ = writeln!(
+                    err,
+                    "gevh: no running gevh instance could be confirmed because discovery was incomplete ({incomplete})"
+                );
+                return incomplete_exit(incomplete);
+            }
+            let _ = writeln!(err, "gevh: no running gevh instances");
+            return EXIT_NO_INSTANCES;
+        }
+        if discovery.live.len() > 1 {
+            let ids = discovery
+                .live
+                .iter()
+                .map(|instance| instance.instance_id().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                err,
+                "gevh: terminal events is ambiguous; matches {} running instances ({ids}); use --instance <prefix>",
+                discovery.live.len()
+            );
+            return EXIT_USAGE;
+        }
+        if let Some(incomplete) = discovery_incomplete {
+            let _ = writeln!(
+                err,
+                "gevh: terminal events cannot target an instance safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
+            );
+            return incomplete_exit(incomplete);
+        }
+        discovery.live[0].clone()
+    };
+    events_interrupt::install();
+    let subscription = match subscribe_events(&instance, config.capture_timeout) {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            let kind = classify_client_error(&error);
+            let detail = client_error_detail(&error, kind);
+            return match &error {
+                ClientError::Protocol(wire) | ClientError::Operation(wire) => {
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot subscribe to instance {}: {}: {}",
+                        instance.instance_id(),
+                        wire.code.name(),
+                        wire.message
+                    );
+                    wire_failure_exit(wire)
+                }
+                ClientError::Io(_) => {
+                    let code = if kind == FailureKind::Timeout {
+                        EXIT_TIMEOUT
+                    } else {
+                        EXIT_REQUEST
+                    };
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot subscribe to instance {}: {}: {detail}",
+                        instance.instance_id(),
+                        kind.as_str()
+                    );
+                    code
+                }
+            };
+        }
+    };
+    let (stream, instance_id, first_body) = subscription.into_parts();
+    if let Err(error) = out
+        .write_all(&first_body)
+        .and_then(|_| out.write_all(b"\n"))
+        .and_then(|_| out.flush())
+    {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            stream.cancel();
+            return EXIT_OK;
+        }
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        stream.cancel();
+        return EXIT_REQUEST;
+    }
+    let (tx, rx) = mpsc::channel::<(String, Vec<u8>)>();
+    let reader_stream = Arc::clone(&stream);
+    let reader_instance = instance_id.clone();
+    let reader = std::thread::spawn(move || {
+        let wait = Duration::from_secs(24 * 60 * 60);
+        loop {
+            match read_event_stream(&reader_stream, &reader_instance, wait) {
+                EventStreamRead::Event { event_type, body } => {
+                    if tx.send((event_type, body)).is_err() {
+                        break;
+                    }
+                }
+                EventStreamRead::Closed => {
+                    let _ = tx.send((String::new(), Vec::new()));
+                    break;
+                }
+                EventStreamRead::Error(error) => {
+                    if matches!(&error, ClientError::Io(io_error) if io_is_reset(io_error)) {
+                        let _ = tx.send((String::new(), Vec::new()));
+                    } else {
+                        let _ = tx.send(("__error__".to_owned(), error.to_string().into_bytes()));
+                    }
+                    break;
+                }
+            }
+        }
+        reader_stream.cancel();
+    });
+    let mut saw_server_stopping = false;
+    let mut lagged_dropped: Option<u64> = None;
+    let mut read_error: Option<String> = None;
+    loop {
+        if events_interrupt::requested() {
+            stream.cancel();
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((event_type, body)) => {
+                if event_type.is_empty() {
+                    break;
+                }
+                if event_type == "__error__" {
+                    read_error = Some(String::from_utf8_lossy(&body).into_owned());
+                    break;
+                }
+                if let Err(error) = out
+                    .write_all(&body)
+                    .and_then(|_| out.write_all(b"\n"))
+                    .and_then(|_| out.flush())
+                {
+                    stream.cancel();
+                    let _ = reader.join();
+                    if error.kind() == io::ErrorKind::BrokenPipe {
+                        return EXIT_OK;
+                    }
+                    let _ = writeln!(err, "gevh: cannot write output: {error}");
+                    return EXIT_REQUEST;
+                }
+                if event_type == "server_stopping" {
+                    saw_server_stopping = true;
+                }
+                if event_type == "lagged" {
+                    lagged_dropped = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|value| value.get("dropped").and_then(serde_json::Value::as_u64));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    stream.cancel();
+    let _ = reader.join();
+    if events_interrupt::requested() && !saw_server_stopping {
+        return EXIT_OK;
+    }
+    if let Some(message) = read_error {
+        let _ = writeln!(err, "gevh: event stream failed: {message}");
+        return EXIT_REQUEST;
+    }
+    if saw_server_stopping {
+        return EXIT_OK;
+    }
+    if let Some(dropped) = lagged_dropped {
+        let _ = writeln!(
+            err,
+            "gevh: event subscription to instance {instance_id} was disconnected after lagging (dropped {dropped} events)"
+        );
+        return EXIT_UNAVAILABLE;
+    }
+    let _ = writeln!(
+        err,
+        "gevh: instance {instance_id} stopped without a server_stopping event"
+    );
+    EXIT_UNAVAILABLE
 }
 
 #[derive(Serialize)]
@@ -4425,5 +4751,59 @@ mod wait_tests {
         assert_eq!(json["status"], "matched");
         assert_eq!(json["pattern"], "Finished");
         assert_eq!(json["waited_ms"], 25);
+    }
+}
+
+#[cfg(test)]
+mod events_parse_tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parse_events_options_and_help() {
+        assert_eq!(
+            parse_terminal_command(&args(&["events"])).unwrap(),
+            TerminalCommand::Events { instance: None }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["events", "--instance", "01234567"])).unwrap(),
+            TerminalCommand::Events {
+                instance: Some("01234567".into())
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&[
+                "events",
+                "--instance=0123456789abcdef0123456789abcdef"
+            ]))
+            .unwrap(),
+            TerminalCommand::Events {
+                instance: Some("0123456789abcdef0123456789abcdef".into())
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["events", "--help"])).unwrap(),
+            TerminalCommand::Help
+        );
+        for invalid in [
+            vec!["events", "--instance"],
+            vec!["events", "--instance", "short"],
+            vec!["events", "--instance", "gggggggg"],
+            vec!["events", "--instance", "01234567", "--instance", "89abcdef"],
+            vec!["events", "--json"],
+            vec!["events", "extra"],
+        ] {
+            assert!(
+                parse_terminal_command(&args(&invalid)).is_err(),
+                "expected parse failure for {invalid:?}"
+            );
+        }
+        assert!(TERMINAL_HELP.contains("gevh terminal events [--instance <prefix>]"));
+        assert!(TERMINAL_HELP.contains("subscribed"));
+        assert!(TERMINAL_HELP.contains("terminal_exited"));
+        assert!(TERMINAL_HELP.contains("server_stopping"));
     }
 }

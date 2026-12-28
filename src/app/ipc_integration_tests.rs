@@ -9,11 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ipc::{
-    discover_instances_in, parse_terminal_command, request_capture, request_list,
-    run_terminal_cli_with, stalled_probe_artifact, AppIpc, CliConfig, DiscoveredInstance,
-    InstanceId, QualifiedTerminalId, TerminalCommand, TerminalSelector, WireErrorCode,
-    APP_IPC_POLL_INTERVAL, EXIT_INPUT_REJECTED, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST,
-    EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
+    discover_instances_in, parse_terminal_command, read_event_stream, request_capture,
+    request_list, run_terminal_cli_with, stalled_probe_artifact, subscribe_events, AppIpc,
+    CliConfig, DiscoveredInstance, EventStreamRead, InstanceId, QualifiedTerminalId,
+    TerminalCommand, TerminalSelector, WireErrorCode, APP_IPC_POLL_INTERVAL, EXIT_INPUT_REJECTED,
+    EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST, EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE,
+    EXIT_USAGE, MAX_DISPATCH_PER_ITERATION, MAX_SUBSCRIBERS,
 };
 use crate::pty::{PtyTab, RecorderOptions};
 
@@ -2831,4 +2832,580 @@ fn cli_wait_linux_unnamed_and_realtime_signals_keep_number_and_code() {
             format!("{expected_name} ({signal})")
         );
     }
+}
+
+fn wait_for_subscriber_count(ipc: &mut AppIpc, app: &mut App, expected: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        ipc.dispatch_pending(app);
+        app.pump_shells();
+        if ipc.active_subscriber_count() == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: subscriber count {} != {expected}",
+            ipc.active_subscriber_count()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn event_lines(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("invalid NDJSON event line {line:?}: {error}"))
+        })
+        .collect()
+}
+
+#[test]
+fn cli_events_snapshot_live_exit_remove_and_server_stopping_order() {
+    let (_base, root) = runtime_root("app-cli-events-order");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let a = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(a, Some("a".into())).unwrap();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().clone();
+    let config = config_for(&root);
+
+    let (events_handle, events_rx) = spawn_cli(&config, &["events"]);
+    wait_for_subscriber_count(&mut ipc, &mut app, 1, "events subscriber registration");
+
+    let (list_code, list_out, list_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(list_code, 0, "{list_err}");
+    let listed: serde_json::Value = serde_json::from_str(&list_out).unwrap();
+
+    let exit_argv = if cfg!(windows) {
+        vec![
+            "cmd.exe".to_string(),
+            "/d".into(),
+            "/c".into(),
+            "exit 7".into(),
+        ]
+    } else {
+        vec!["/bin/sh".into(), "-c".into(), "exit 7".into()]
+    };
+    let b = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("b".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: exit_argv,
+        })
+        .unwrap()
+        .id;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        ipc.dispatch_pending(&mut app);
+        app.pump_shells();
+        if app.ws.shells.get_mut(&b).is_some_and(|tab| tab.exited()) {
+            ipc.dispatch_pending(&mut app);
+            break;
+        }
+        assert!(Instant::now() < deadline, "terminal b never exited");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let (kill_code, kill_out, kill_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", "a"]);
+    assert_eq!(kill_code, 0, "{kill_err}");
+    assert!(!kill_out.is_empty());
+
+    let (stop_code, _stop_out, stop_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["server", "stop"]);
+    assert_eq!(stop_code, 0, "{stop_err}");
+    let (events_code, events_out, events_err) = events_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("events client must finish after server stop");
+    events_handle.join().unwrap();
+    assert_eq!(events_code, 0, "{events_err}");
+    assert!(events_err.is_empty(), "{events_err}");
+
+    let events = event_lines(&events_out);
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "subscribed",
+            "terminal_created",
+            "terminal_exited",
+            "terminal_exited",
+            "terminal_removed",
+            "server_stopping",
+        ],
+        "{events_out}"
+    );
+
+    let snapshot = events[0]["terminals"].as_array().unwrap();
+    assert_eq!(snapshot.len(), 1, "{}", events[0]);
+    assert_eq!(snapshot[0], listed["terminals"][0]);
+    assert_eq!(snapshot[0]["title"], "a");
+
+    let created = &events[1];
+    assert_eq!(created["terminal_id"], format!("{instance_id}:{b}"));
+    assert_eq!(created["title"], "b");
+    assert_eq!(created["status"], "running");
+
+    let exited_b = &events[2];
+    assert_eq!(exited_b["terminal_id"], format!("{instance_id}:{b}"));
+    assert_eq!(exited_b["exit_code"], 7);
+    assert!(exited_b["exit_signal"].is_null());
+    assert!(exited_b["exited_at"].is_string());
+
+    let exited_a = &events[3];
+    assert_eq!(exited_a["terminal_id"], format!("{instance_id}:{a}"));
+    assert!(exited_a["exit_code"].is_u64());
+    assert!(exited_a["exited_at"].is_string());
+
+    let removed_a = &events[4];
+    assert_eq!(removed_a["terminal_id"], format!("{instance_id}:{a}"));
+    assert_eq!(removed_a["reason"], "killed");
+
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|event| event["seq"].as_u64().expect("event seq"))
+        .collect();
+    assert!(seqs.windows(2).all(|pair| pair[1] > pair[0]), "{seqs:?}");
+    assert!(events.iter().all(|event| {
+        event["ts"].as_str().is_some()
+            && event["instance_id"] == instance_id.to_string()
+            && event["type"].is_string()
+    }));
+
+    assert!(!ipc.is_active());
+}
+
+#[test]
+fn cli_events_already_exited_terminal_removal_emits_only_removed() {
+    let (_base, root) = runtime_root("app-cli-events-removed");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let b = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(b, Some("b".into())).unwrap();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().clone();
+    let config = config_for(&root);
+
+    let (events_handle, events_rx) = spawn_cli(&config, &["events"]);
+    wait_for_subscriber_count(&mut ipc, &mut app, 1, "events subscriber registration");
+    app.kill_terminal(b).unwrap();
+    ipc.dispatch_pending(&mut app);
+    let (stop_code, _, stop_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["server", "stop"]);
+    assert_eq!(stop_code, 0, "{stop_err}");
+    let (events_code, events_out, events_err) = events_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("events client must finish");
+    events_handle.join().unwrap();
+    assert_eq!(events_code, 0, "{events_err}");
+    let events = event_lines(&events_out);
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "subscribed",
+            "terminal_exited",
+            "terminal_removed",
+            "server_stopping"
+        ],
+        "{events_out}"
+    );
+    assert_eq!(events[1]["terminal_id"], format!("{instance_id}:{b}"));
+    assert_eq!(events[2]["terminal_id"], format!("{instance_id}:{b}"));
+    assert_eq!(events[2]["reason"], "killed");
+}
+
+#[test]
+fn events_idle_deadline_exemption_disconnect_slots_cap_and_requests() {
+    let (_base, root) = runtime_root("app-cli-events-caps");
+    let mut app = App::new();
+    let pane = app.win.layout.focus();
+    let shell = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(shell, Some("idle".into())).unwrap();
+    let mut ipc =
+        AppIpc::start_in_with_connection_deadline(&root, Duration::from_millis(120)).unwrap();
+    let config = config_for(&root);
+
+    let stream = drive_client(&mut ipc, &mut app, "initial subscribe", |instance| {
+        subscribe_events(&instance, Duration::from_secs(2)).unwrap()
+    });
+    let (stream, instance_id, first) = stream.into_parts();
+    let first_event: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(first_event["type"], "subscribed");
+    assert_eq!(first_event["terminals"].as_array().unwrap().len(), 1);
+
+    let sleep_until = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < sleep_until {
+        ipc.dispatch_pending(&mut app);
+        app.pump_shells();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        ipc.active_subscriber_count(),
+        1,
+        "idle subscription must survive past connection_deadline"
+    );
+
+    let idle_argv = if cfg!(windows) {
+        vec![
+            "cmd.exe".into(),
+            "/d".into(),
+            "/c".into(),
+            "ping -n 30 127.0.0.1 >nul".into(),
+        ]
+    } else {
+        vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
+    };
+    app.create_terminal(TerminalCreateOptions {
+        name: Some("after-idle".into()),
+        working_directory: None,
+        columns: 80,
+        rows: 24,
+        argv: idle_argv,
+    })
+    .unwrap();
+    ipc.dispatch_pending(&mut app);
+    match read_event_stream(&stream, &instance_id, Duration::from_secs(2)) {
+        EventStreamRead::Event { event_type, body } => {
+            let event: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(event_type, "terminal_created");
+            assert_eq!(event["title"], "after-idle");
+        }
+        EventStreamRead::Closed => panic!("idle subscription was closed by deadline"),
+        EventStreamRead::Error(error) => panic!("idle subscription read failed: {error}"),
+    }
+    drop(stream);
+    wait_for_subscriber_count(&mut ipc, &mut app, 0, "disconnect frees slot");
+
+    for cycle in 0..MAX_SUBSCRIBERS + 4 {
+        let stream = drive_client(&mut ipc, &mut app, "churn subscribe", move |instance| {
+            subscribe_events(&instance, Duration::from_secs(2)).unwrap_or_else(|error| {
+                panic!("cycle {cycle}: disconnected slot was not freed promptly: {error}")
+            })
+        });
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while ipc.active_subscriber_count() != 0 {
+            ipc.dispatch_pending(&mut app);
+            app.pump_shells();
+            assert!(
+                Instant::now() < deadline,
+                "cycle {cycle}: disconnected subscriber slot was not freed promptly"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let mut held = Vec::new();
+    for index in 0..MAX_SUBSCRIBERS {
+        let stream = drive_client(&mut ipc, &mut app, "cap subscribe", move |instance| {
+            subscribe_events(&instance, Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!("subscriber {index} below cap failed: {error}"))
+        });
+        held.push(stream);
+    }
+    assert_eq!(ipc.active_subscriber_count(), MAX_SUBSCRIBERS);
+    let busy_code =
+        drive_client(
+            &mut ipc,
+            &mut app,
+            "over cap subscribe",
+            |instance| match subscribe_events(&instance, Duration::from_secs(2)) {
+                Ok(_) => panic!("subscriber above cap unexpectedly succeeded"),
+                Err(error) => error.wire_error().map(|wire| wire.code),
+            },
+        );
+    assert_eq!(busy_code, Some(WireErrorCode::Busy));
+
+    let started = Instant::now();
+    let (list_code, _out, list_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(list_code, 0, "{list_err}");
+    let (capture_code, _capture_out, capture_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["capture", "idle"]);
+    assert_eq!(capture_code, 0, "{capture_err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "ordinary requests stalled behind attached subscribers: {:?}",
+        started.elapsed()
+    );
+
+    drop(held);
+    wait_for_subscriber_count(&mut ipc, &mut app, 0, "drop all subscribers");
+}
+
+#[test]
+fn cli_events_no_instance_ambiguous_and_instance_prefix_selection() {
+    let (_base, root) = runtime_root("app-cli-events-no-instance");
+    let config = config_for(&root);
+    let (code, out, err) = run_cli_with_events(&config, &["events"]);
+    assert_eq!(code, EXIT_NO_INSTANCES, "{err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(err.contains("no running gevh instances"), "{err}");
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        0,
+        "events must not create runtime artifacts or auto-start"
+    );
+
+    let (_base_multi, root_multi) = runtime_root("app-cli-events-ambiguous");
+    let mut app_a = App::new();
+    let mut app_b = App::new();
+    let mut ipc_a = AppIpc::start_in(&root_multi).unwrap();
+    let mut ipc_b = AppIpc::start_in(&root_multi).unwrap();
+    let config_multi = config_for(&root_multi);
+    let id_a = ipc_a.instance_id().to_string();
+    let id_b = ipc_b.instance_id().to_string();
+    let (code, out, err) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config_multi,
+        &["events"],
+    );
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(out.is_empty());
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(err.contains(&id_a), "{err}");
+    assert!(err.contains(&id_b), "{err}");
+
+    let prefix_a = &id_a[..8];
+    let (events_handle, events_rx) = spawn_cli(&config_multi, &["events", "--instance", prefix_a]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ipc_a.active_subscriber_count() == 0 {
+        ipc_a.dispatch_pending(&mut app_a);
+        ipc_b.dispatch_pending(&mut app_b);
+        assert!(
+            Instant::now() < deadline,
+            "prefix-selected subscribe did not register"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let (stop_code, _, stop_err) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config_multi,
+        &["server", "stop", &id_a],
+    );
+    assert_eq!(stop_code, 0, "{stop_err}");
+    let (events_code, events_out, events_err) = events_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("prefix-selected events must finish");
+    events_handle.join().unwrap();
+    assert_eq!(events_code, 0, "{events_err}");
+    let events = event_lines(&events_out);
+    assert_eq!(events[0]["type"], "subscribed");
+    assert_eq!(events[0]["instance_id"], id_a);
+    assert_eq!(events.last().unwrap()["type"], "server_stopping");
+    assert_eq!(events.last().unwrap()["instance_id"], id_a);
+    assert!(
+        ipc_b.is_active(),
+        "stopping selected instance must not stop the other"
+    );
+    drive_cli(
+        &mut [(&mut ipc_b, &mut app_b)],
+        &config_multi,
+        &["server", "stop"],
+    );
+}
+
+fn run_cli_with_events(config: &CliConfig, args: &[&str]) -> (i32, String, String) {
+    let argv: Vec<OsString> = args.iter().map(Into::into).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(&argv, config, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).expect("utf8 stdout"),
+        String::from_utf8(err).expect("utf8 stderr"),
+    )
+}
+
+#[test]
+fn cli_events_concurrent_snapshot_create_has_no_gap_or_duplicate() {
+    let (_base, root) = runtime_root("app-cli-events-concurrent");
+    let mut app = App::new();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let config = config_for(&root);
+    let (events_handle, events_rx) = spawn_cli(&config, &["events"]);
+
+    // Let the subscribe request queue in the server without dispatching it,
+    // then create a terminal before the app-thread snapshot is taken.
+    thread::sleep(Duration::from_millis(80));
+    let concurrent = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("concurrent".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: if cfg!(windows) {
+                vec![
+                    "cmd.exe".into(),
+                    "/d".into(),
+                    "/c".into(),
+                    "ping -n 30 127.0.0.1 >nul".into(),
+                ]
+            } else {
+                vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
+            },
+        })
+        .unwrap()
+        .id;
+    wait_for_subscriber_count(
+        &mut ipc,
+        &mut app,
+        1,
+        "concurrent subscription registration",
+    );
+    let (stop_code, _, stop_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["server", "stop"]);
+    assert_eq!(stop_code, 0, "{stop_err}");
+    let (events_code, events_out, events_err) = events_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("events client must finish");
+    events_handle.join().unwrap();
+    assert_eq!(events_code, 0, "{events_err}");
+    let events = event_lines(&events_out);
+    let snapshot = events[0]["terminals"].as_array().unwrap();
+    let has_snapshot = snapshot
+        .iter()
+        .any(|terminal| terminal["title"] == "concurrent");
+    let created_events: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "terminal_created"
+                && event["terminal_id"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with(&format!(":{concurrent}")))
+        })
+        .collect();
+    assert_eq!(
+        created_events.len(),
+        if has_snapshot { 0 } else { 1 },
+        "snapshot/live must have no gap or duplicate: {events_out}"
+    );
+    let exited_events = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "terminal_exited"
+                && event["terminal_id"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with(&format!(":{concurrent}")))
+        })
+        .count();
+    assert_eq!(
+        exited_events, 1,
+        "server stop exits the live terminal once: {events_out}"
+    );
+}
+
+#[test]
+fn cli_events_natural_exit_then_dismiss_emits_exited_once_before_removed() {
+    let (_base, root) = runtime_root("app-cli-events-dismiss-exited");
+    let mut app = App::new();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().clone();
+    let config = config_for(&root);
+    let (events_handle, events_rx) = spawn_cli(&config, &["events"]);
+    wait_for_subscriber_count(&mut ipc, &mut app, 1, "events subscriber registration");
+
+    let exit_argv = if cfg!(windows) {
+        vec!["cmd.exe".into(), "/d".into(), "/c".into(), "exit 7".into()]
+    } else {
+        vec!["/bin/sh".into(), "-c".into(), "exit 7".into()]
+    };
+    let target = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("done".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: exit_argv,
+        })
+        .unwrap()
+        .id;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        ipc.dispatch_pending(&mut app);
+        app.pump_shells();
+        if app
+            .ws
+            .shells
+            .get_mut(&target)
+            .is_some_and(|tab| tab.exited())
+        {
+            ipc.dispatch_pending(&mut app);
+            break;
+        }
+        assert!(Instant::now() < deadline, "target never exited");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (kill_code, _, kill_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", "done"]);
+    assert_eq!(kill_code, 0, "{kill_err}");
+    let (stop_code, _, stop_err) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["server", "stop"]);
+    assert_eq!(stop_code, 0, "{stop_err}");
+    let (events_code, events_out, events_err) = events_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("events client must finish");
+    events_handle.join().unwrap();
+    assert_eq!(events_code, 0, "{events_err}");
+    let events = event_lines(&events_out);
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "subscribed",
+            "terminal_created",
+            "terminal_exited",
+            "terminal_removed",
+            "server_stopping"
+        ],
+        "{events_out}"
+    );
+    assert_eq!(events[2]["terminal_id"], format!("{instance_id}:{target}"));
+    assert_eq!(events[2]["exit_code"], 7);
+    assert_eq!(events[3]["terminal_id"], format!("{instance_id}:{target}"));
+    assert_eq!(events[3]["reason"], "dismissed");
+}
+
+#[test]
+fn cli_events_server_dying_without_notice_exits_unavailable() {
+    let (_base, root) = runtime_root("app-cli-events-dying");
+    let mut app = App::new();
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let config = config_for(&root);
+    let (events_handle, events_rx) = spawn_cli(&config, &["events"]);
+    wait_for_subscriber_count(&mut ipc, &mut app, 1, "events subscriber registration");
+    // Let the established client read the initial subscribed frame first.
+    thread::sleep(Duration::from_millis(100));
+    ipc.dispatch_pending(&mut app);
+    ipc.shutdown();
+    let (events_code, events_out, events_err) = events_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("events client must return when server dies");
+    events_handle.join().unwrap();
+    assert_eq!(events_code, EXIT_UNAVAILABLE, "{events_err}");
+    assert!(
+        events_out.contains("\"type\":\"subscribed\""),
+        "{events_out:?}"
+    );
+    assert!(
+        events_err.contains("without a server_stopping event"),
+        "{events_err}"
+    );
 }
