@@ -24,10 +24,18 @@ fn screen(app: &App, shell: ShellId) -> String {
         .join("\n")
 }
 
-fn flavor(app: &App, shell: ShellId) -> &'static str {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellFlavor {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+fn flavor(app: &App, shell: ShellId) -> ShellFlavor {
     match app.ws.shells[&shell].title() {
-        "cmd" | "powershell" | "pwsh" => "cmd",
-        _ => "posix",
+        "cmd" => ShellFlavor::Cmd,
+        "powershell" | "pwsh" => ShellFlavor::PowerShell,
+        _ => ShellFlavor::Posix,
     }
 }
 
@@ -152,14 +160,13 @@ fn process_and_output_survive_detachment_and_reattachment_recovers_the_terminal(
     draw(&mut app, &mut terminal);
     let dimensions = app.ws.shells[&shell].dimensions();
 
-    let posix = flavor(&app, shell) == "posix";
-    let history_command = if posix {
-        "seq 1 40"
-    } else {
-        "for /L %i in (1,1,40) do @echo HISTORY_%i"
+    let (history_command, history_marker) = match flavor(&app, shell) {
+        ShellFlavor::Posix => ("seq 1 40", "40"),
+        ShellFlavor::Cmd => ("for /L %i in (1,1,40) do @echo HISTORY_%i", "HISTORY_40"),
+        ShellFlavor::PowerShell => ("1..40 | ForEach-Object { 'HISTORY_' + $_ }", "HISTORY_40"),
     };
     run_in(&mut app, pane, shell, history_command);
-    wait_for(&mut app, shell, if posix { "40" } else { "HISTORY_40" });
+    wait_for(&mut app, shell, history_marker);
     let history_before = app.ws.shells[&shell].screen_snapshot().history;
     assert!(history_before > 0, "the test needs available scrollback");
     run_in(&mut app, pane, shell, "echo BEFORE_DETACH");
@@ -550,10 +557,12 @@ fn repeated_layout_switches_preserve_live_tabs_activity_identity_and_placement()
     app.layout_presets
         .push(("Alpha".to_owned(), alpha_body.clone()));
 
-    let delayed = if flavor(&app, first) == "posix" {
-        "sleep 0.4; echo ALPHA_INACTIVE_DONE"
-    } else {
-        "ping -n 2 127.0.0.1 >nul & echo ALPHA_INACTIVE_DONE"
+    let delayed = match flavor(&app, first) {
+        ShellFlavor::Posix => "sleep 0.4; echo ALPHA_INACTIVE_DONE",
+        ShellFlavor::Cmd => "ping -n 2 127.0.0.1 >nul & echo ALPHA_INACTIVE_DONE",
+        ShellFlavor::PowerShell => {
+            "Start-Sleep -Milliseconds 400; Write-Output ALPHA_INACTIVE_DONE"
+        }
     };
     run_in(&mut app, pane, first, delayed);
 

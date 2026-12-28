@@ -315,11 +315,24 @@ fn run_marker(app: &mut App, shell: ShellId, marker: &str) {
 }
 
 fn set_old(path: &std::path::Path) {
-    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "cannot open recording {} to age it: {error}",
+                path.display()
+            )
+        });
     file.set_modified(
         std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 24 * 60 * 60),
     )
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "cannot set modified time on recording {}: {error}",
+            path.display()
+        )
+    });
 }
 
 fn start_record(id: &str) -> String {
@@ -652,7 +665,13 @@ fn retention_preserves_active_recording_from_another_app_instance() {
     let mut second = App::new();
     let (_pane, shell) = spawn_recorded_shell(&mut second, &dir);
     wait_for_output(&mut second, shell);
-    let active = second.ws.shells[&shell].recording_path().unwrap();
+    let active = second.ws.shells[&shell]
+        .recording_path()
+        .expect("recording path unavailable");
+    // The recorder writer acquires the companion lock before creating the file;
+    // waiting for the file avoids racing its startup thread before set_old.
+    let not_created = format!("recording file {} was not created", active.display());
+    wait_for(&mut second, &not_created, |_| active.exists());
     set_old(&active);
     first.confirm_quit = true;
     wait_for(&mut first, "retention did not finish", |app| {

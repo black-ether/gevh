@@ -10,11 +10,19 @@ fn open_shared_shell(app: &mut App) -> ShellId {
     attach_shared_shell(app, &shell)
 }
 
-/// How to talk to a shell: cmd.exe and POSIX shells spell these differently.
-fn flavor(app: &App, shell: ShellId) -> &'static str {
+/// How to talk to a shell: cmd.exe, PowerShell and POSIX shells spell these differently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellFlavor {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+fn flavor(app: &App, shell: ShellId) -> ShellFlavor {
     match app.ws.shells[&shell].title() {
-        "cmd" | "powershell" | "pwsh" => "cmd",
-        _ => "posix",
+        "cmd" => ShellFlavor::Cmd,
+        "powershell" | "pwsh" => ShellFlavor::PowerShell,
+        _ => ShellFlavor::Posix,
     }
 }
 
@@ -109,26 +117,47 @@ fn terminals_in_two_panes_keep_working_directory_and_environment_separate() {
 
     let dir_a = crate::temp::TestDir::new("own-a");
     let dir_b = crate::temp::TestDir::new("own-b");
-    let posix_a = flavor(&app, shell_a) == "posix";
     let path_a = dir_a.to_string_lossy().replace('\\', "/");
     let path_b = dir_b.to_string_lossy().replace('\\', "/");
 
-    if posix_a {
-        run_in(&mut app, a, shell_a, &format!("cd \"{path_a}\""));
-        run_in(&mut app, a, shell_a, "export GEVH_PANE_VAR=alpha");
-        run_in(&mut app, a, shell_a, "echo PWD_A:$PWD");
-        run_in(&mut app, a, shell_a, "echo ENV_A:$GEVH_PANE_VAR");
-        run_in(&mut app, b, shell_b, &format!("cd \"{path_b}\""));
-        run_in(&mut app, b, shell_b, "echo PWD_B:$PWD");
-        run_in(&mut app, b, shell_b, "echo ENV_B:$GEVH_PANE_VAR");
-    } else {
-        run_in(&mut app, a, shell_a, &format!("cd /d \"{path_a}\""));
-        run_in(&mut app, a, shell_a, "set GEVH_PANE_VAR=alpha");
-        run_in(&mut app, a, shell_a, "echo PWD_A:%CD%");
-        run_in(&mut app, a, shell_a, "echo ENV_A:%GEVH_PANE_VAR%");
-        run_in(&mut app, b, shell_b, &format!("cd /d \"{path_b}\""));
-        run_in(&mut app, b, shell_b, "echo PWD_B:%CD%");
-        run_in(&mut app, b, shell_b, "echo ENV_B:%GEVH_PANE_VAR%");
+    match flavor(&app, shell_a) {
+        ShellFlavor::Posix => {
+            run_in(&mut app, a, shell_a, &format!("cd \"{path_a}\""));
+            run_in(&mut app, a, shell_a, "export GEVH_PANE_VAR=alpha");
+            run_in(&mut app, a, shell_a, "echo PWD_A:$PWD");
+            run_in(&mut app, a, shell_a, "echo ENV_A:$GEVH_PANE_VAR");
+            run_in(&mut app, b, shell_b, &format!("cd \"{path_b}\""));
+            run_in(&mut app, b, shell_b, "echo PWD_B:$PWD");
+            run_in(&mut app, b, shell_b, "echo ENV_B:$GEVH_PANE_VAR");
+        }
+        ShellFlavor::Cmd => {
+            run_in(&mut app, a, shell_a, &format!("cd /d \"{path_a}\""));
+            run_in(&mut app, a, shell_a, "set GEVH_PANE_VAR=alpha");
+            run_in(&mut app, a, shell_a, "echo PWD_A:%CD%");
+            run_in(&mut app, a, shell_a, "echo ENV_A:%GEVH_PANE_VAR%");
+            run_in(&mut app, b, shell_b, &format!("cd /d \"{path_b}\""));
+            run_in(&mut app, b, shell_b, "echo PWD_B:%CD%");
+            run_in(&mut app, b, shell_b, "echo ENV_B:%GEVH_PANE_VAR%");
+        }
+        ShellFlavor::PowerShell => {
+            run_in(&mut app, a, shell_a, &format!("cd \"{path_a}\""));
+            run_in(&mut app, a, shell_a, "$env:GEVH_PANE_VAR = 'alpha'");
+            run_in(&mut app, a, shell_a, "Write-Output \"PWD_A:$PWD\"");
+            run_in(
+                &mut app,
+                a,
+                shell_a,
+                "Write-Output \"ENV_A:$env:GEVH_PANE_VAR\"",
+            );
+            run_in(&mut app, b, shell_b, &format!("cd \"{path_b}\""));
+            run_in(&mut app, b, shell_b, "Write-Output \"PWD_B:$PWD\"");
+            run_in(
+                &mut app,
+                b,
+                shell_b,
+                "Write-Output \"ENV_B:$env:GEVH_PANE_VAR\"",
+            );
+        }
     }
 
     wait_for(&mut app, shell_a, "ENV_A:alpha");
@@ -190,10 +219,10 @@ fn interrupting_one_terminal_leaves_the_other_alone() {
     run_in(&mut app, b, shell_b, "echo BEFORE_B");
     wait_for(&mut app, shell_b, "BEFORE_B");
 
-    let busy = if flavor(&app, shell_a) == "posix" {
-        "sleep 30"
-    } else {
-        "ping -n 30 127.0.0.1 > nul"
+    let busy = match flavor(&app, shell_a) {
+        ShellFlavor::Posix => "sleep 30",
+        ShellFlavor::Cmd => "ping -n 30 127.0.0.1 > nul",
+        ShellFlavor::PowerShell => "ping -n 30 127.0.0.1 > nul",
     };
     run_in(&mut app, a, shell_a, busy);
     std::thread::sleep(Duration::from_millis(300));
@@ -311,15 +340,17 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     };
     render(&mut terminal, &mut app);
 
-    if flavor(&app, shell_b) == "posix" {
+    let zoom_command = match flavor(&app, shell_b) {
         // The echoed command must not itself contain the marker: the long
         // prompt wraps the command line in a narrow split pane, while the
         // short output line remains intact across zoom reflow.
-        run_in(&mut app, b, shell_b, "printf 'ZOOM_%s\\n' KEEPS");
-    } else {
-        run_in(&mut app, b, shell_b, "echo ZOOM_KEEPS");
-    }
+        ShellFlavor::Posix => "printf 'ZOOM_%s\\n' KEEPS",
+        ShellFlavor::Cmd => "echo ZOOM_%GEVH_ZOOM_EMPTY%KEEPS",
+        ShellFlavor::PowerShell => "Write-Output ('ZOOM_' + 'KEEPS')",
+    };
+    run_in(&mut app, b, shell_b, zoom_command);
     wait_for(&mut app, shell_b, "ZOOM_KEEPS");
+    wait_quiet(&mut app, shell_b);
 
     app.win.layout.set_focus(b);
     let before = app.kind_in(b);
@@ -336,11 +367,37 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     assert_eq!(app.kind_in(b), before);
     assert_eq!(open_shell_tabs(&app, a), vec![shell_a]);
     assert_eq!(open_shell_tabs(&app, b), vec![shell_b]);
+    wait_quiet(&mut app, shell_b);
     let remaining_screen = screen(&app, shell_b);
-    assert!(
-        remaining_screen.contains("ZOOM_KEEPS"),
-        "scrollback survives the zoom; screen follows:\n{remaining_screen}"
-    );
+    if !remaining_screen.contains("ZOOM_KEEPS") {
+        let history = app.ws.shells[&shell_b].screen_snapshot().history;
+        let retained = retained_terminal_text(&mut app, shell_b);
+        assert!(
+            retained.contains("ZOOM_KEEPS"),
+            "terminal output did not survive the zoom; history={history}; screen follows:\n{remaining_screen}"
+        );
+    }
+}
+
+/// Captures the terminal's visible rows plus all scrollback rows while
+/// preserving the current scroll position.
+fn retained_terminal_text(app: &mut App, shell: ShellId) -> String {
+    let tab = app.ws.shells.get_mut(&shell).expect("terminal is present");
+    let snapshot = tab.screen_snapshot();
+    let original_scrollback = snapshot.scrollback;
+    let mut text = String::new();
+    for offset in 0..=snapshot.history {
+        tab.scroll_to(offset);
+        let snapshot = tab.screen_snapshot();
+        for line in snapshot.lines {
+            for cell in line {
+                text.push_str(&cell.text);
+            }
+            text.push('\n');
+        }
+    }
+    tab.scroll_to(original_scrollback);
+    text
 }
 
 /// Adds a shell explicitly shared across panes. Nothing a key press or a panel

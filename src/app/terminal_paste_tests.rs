@@ -388,10 +388,22 @@ fn blocked_delivery_keeps_ui_responsive_and_termination_reports_cancelled_input(
         "expected cancellation/unknown feedback, got {feedback:?}"
     );
     let all = records(&recording_path);
-    assert!(!all.iter().any(|record| {
-        record["kind"] == "input"
-            && matches!(record["origin"].as_str(), Some("paste" | "key" | "mouse"))
-    }));
+    let recorded_inputs = inputs(&recording_path);
+    assert!(
+        recorded_inputs.iter().all(|(origin, bytes)| {
+            // Only bytes already confirmed written as a strict prefix of the
+            // blocked paste may be recorded; cancelled queued input (including
+            // queued-behind) and non-paste input must not appear.
+            origin.as_str() == "paste"
+                && bytes.len() < payload.len()
+                && payload.as_bytes().starts_with(bytes)
+        }),
+        "recorded input must be a confirmed prefix of the blocked paste only; recorded lengths: {:?}",
+        recorded_inputs
+            .iter()
+            .map(|(origin, bytes)| (origin.as_str(), bytes.len()))
+            .collect::<Vec<_>>()
+    );
     let gaps: Vec<_> = all
         .iter()
         .filter(|record| record["kind"] == "recording_gap")

@@ -538,6 +538,9 @@ fn child_exit_is_observed_while_delivery_is_blocked() {
 
 #[test]
 fn repeated_blocked_terminals_terminate_within_bounded_time() {
+    // Isolate this test's per-terminal reservations and abandoned workers from
+    // unrelated tests sharing the process-wide registry in parallel runs.
+    let _scope = registry_scope(super::delivery::MAX_TERMINAL_RESOURCES);
     let dir = temp_dir("paste-repeated-blocked");
     let payload = "z".repeat(4 * 1024 * 1024);
     let before = super::delivery::global_resource_snapshot();
