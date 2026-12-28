@@ -221,6 +221,103 @@ fn take_fail_reader_spawn() -> bool {
     FAIL_NEXT_READER_SPAWN.with(|flag| flag.replace(false))
 }
 
+#[cfg(unix)]
+mod unix_signals {
+    pub(super) const SIGHUP: i32 = 1;
+    pub(super) const SIGKILL: i32 = 9;
+
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+
+    pub(super) fn send(pid: u32, signal: i32) -> io::Result<()> {
+        // SAFETY: kill takes no pointers and operates on the process id.
+        let result = unsafe { kill(pid as i32, signal) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_unix_child(child: &mut (dyn Child + Send + Sync)) -> Option<String> {
+    let Some(pid) = child.process_id() else {
+        return None;
+    };
+    let started = std::time::Instant::now();
+    let _sighup_result = unix_signals::send(pid, unix_signals::SIGHUP);
+    let grace_deadline = started + Duration::from_millis(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(test)]
+                {
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(200) {
+                        eprintln!(
+                            "PtyTab unix kill: pid={pid} phase=sighup sighup={_sighup_result:?} elapsed={elapsed:?} status={status}"
+                        );
+                    }
+                }
+                return Some(format!("exited: {status}"));
+            }
+            Ok(None) if std::time::Instant::now() < grace_deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => break,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!(
+                    "PtyTab unix kill: pid={pid} phase=grace-wait sighup={_sighup_result:?} elapsed={:?} error={error:?}",
+                    started.elapsed()
+                );
+                let _ = error;
+                return None;
+            }
+        }
+    }
+    let _kill_result = unix_signals::send(pid, unix_signals::SIGKILL);
+    let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(test)]
+                {
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(200) {
+                        eprintln!(
+                            "PtyTab unix kill: pid={pid} phase=sigkill sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={elapsed:?} status={status}"
+                        );
+                    }
+                }
+                return Some(format!("exited: {status}"));
+            }
+            Ok(None) if std::time::Instant::now() < kill_deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                #[cfg(test)]
+                eprintln!(
+                    "PtyTab unix kill: pid={pid} phase=sigkill-timeout sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={:?}",
+                    started.elapsed()
+                );
+                return None;
+            }
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!(
+                    "PtyTab unix kill: pid={pid} phase=sigkill-wait sighup={_sighup_result:?} sigkill={_kill_result:?} elapsed={:?} error={error:?}",
+                    started.elapsed()
+                );
+                let _ = error;
+                return None;
+            }
+        }
+    }
+}
+
 pub struct PtyTab {
     pub(crate) recording_root: Option<PathBuf>,
     pub(crate) seen: std::collections::HashSet<PathBuf>,
@@ -650,10 +747,20 @@ impl PtyTab {
         if let Some(status) = self.exit.clone() {
             return Some(status);
         }
-        let _ = self.child.kill();
-        match self.child.wait() {
-            Ok(status) => Some(format!("exited: {status}")),
-            Err(_) => None,
+        #[cfg(unix)]
+        {
+            // Escalate explicitly instead of relying on a kill helper that
+            // discards its error and then blocks in wait(). Keeping the UI
+            // bounded matters more than waiting for a child to exit naturally.
+            return terminate_unix_child(&mut *self.child);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+            match self.child.wait() {
+                Ok(status) => Some(format!("exited: {status}")),
+                Err(_) => None,
+            }
         }
     }
 
@@ -746,6 +853,32 @@ impl PtyTab {
     #[cfg(test)]
     pub(crate) fn wait_for_input_idle(&self, timeout: Duration) -> bool {
         self.input.wait_until_idle(timeout)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn wait_for_screen_text(&mut self, expected: &str, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            self.pump();
+            let text = self
+                .screen_snapshot()
+                .lines
+                .iter()
+                .map(|line| {
+                    line.iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.contains(expected) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(test)]

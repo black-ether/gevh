@@ -811,6 +811,7 @@ fn slow_worker_does_not_starve_other_connections_beyond_deadline() {
     let (server, dispatcher) = TerminalServer::start_in_with_limits(&root, limits).unwrap();
     let instance = server.instance().unwrap().clone();
 
+    let slow_started = Instant::now();
     let slow = raw_connect(&instance);
     // A partial frame takes the only worker until its connection deadline.
     protocol::write_all_deadline(
@@ -835,9 +836,11 @@ fn slow_worker_does_not_starve_other_connections_beyond_deadline() {
     let response = raw_read_response(&client, start + Duration::from_secs(2));
     assert!(response.error.is_none());
     let elapsed = start.elapsed();
+    let since_slow_started = slow_started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(1),
-        "worker scheduling did not respect bounded deadline: {elapsed:?}"
+        since_slow_started >= Duration::from_millis(120)
+            && elapsed < Duration::from_secs(1),
+        "worker scheduling did not respect bounded deadline: since_slow={since_slow_started:?} since_client={elapsed:?}"
     );
     drop(slow);
     server.shutdown();

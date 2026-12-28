@@ -311,7 +311,14 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     };
     render(&mut terminal, &mut app);
 
-    run_in(&mut app, b, shell_b, "echo ZOOM_KEEPS");
+    if flavor(&app, shell_b) == "posix" {
+        // The echoed command must not itself contain the marker: the long
+        // prompt wraps the command line in a narrow split pane, while the
+        // short output line remains intact across zoom reflow.
+        run_in(&mut app, b, shell_b, "printf 'ZOOM_%s\\n' KEEPS");
+    } else {
+        run_in(&mut app, b, shell_b, "echo ZOOM_KEEPS");
+    }
     wait_for(&mut app, shell_b, "ZOOM_KEEPS");
 
     app.win.layout.set_focus(b);
