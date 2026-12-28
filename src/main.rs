@@ -25,6 +25,7 @@ struct Options {
     watch_codex: bool,
     export_transcript: bool,
     output: Option<std::path::PathBuf>,
+    headless: bool,
 }
 
 impl Options {
@@ -32,6 +33,7 @@ impl Options {
         let mut options = Self::default();
         while let Some(arg) = args.next() {
             match arg.to_str() {
+                Some("--headless") => options.headless = true,
                 Some("--stress" | "-s") => options.stress = true,
                 Some("--no-osc8") => options.no_osc8 = true,
                 Some("--watch-codex") => options.watch_codex = true,
@@ -51,6 +53,31 @@ impl Options {
                     options.source = Some((adapter.to_string_lossy().into_owned(), path.into()));
                 }
                 _ => return Err("unexpected argument, see gevh --help"),
+            }
+        }
+        if options.headless {
+            if options.watch_codex {
+                return Err(
+                    "--watch-codex cannot be combined with --headless; global Codex monitoring stays off in headless mode",
+                );
+            }
+            if options.stress {
+                return Err("--stress cannot be combined with --headless");
+            }
+            if options.gev.is_some() {
+                return Err("--gev cannot be combined with --headless");
+            }
+            if options.source.is_some() {
+                return Err("--session cannot be combined with --headless");
+            }
+            if options.export_transcript {
+                return Err("--export-transcript cannot be combined with --headless");
+            }
+            if options.output.is_some() {
+                return Err("--output cannot be combined with --headless");
+            }
+            if options.no_osc8 {
+                return Err("--no-osc8 cannot be combined with --headless");
             }
         }
         if options.gev.is_some() && (options.stress || options.source.is_some()) {
@@ -108,7 +135,16 @@ fn session_arguments_and_sources() {
     assert!(parse("").unwrap().load().unwrap().is_none());
     assert!(parse("--watch-codex").unwrap().watch_codex);
     assert!(!parse("").unwrap().watch_codex);
+    assert!(parse("--headless").unwrap().headless);
+    assert!(!parse("").unwrap().headless);
     for invalid in [
+        "--headless --watch-codex",
+        "--headless --gev file",
+        "--headless --session gev file",
+        "--headless --stress",
+        "--headless --export-transcript",
+        "--headless --session codex tests/fixtures/codex.jsonl --export-transcript",
+        "--headless --no-osc8",
         "--gev",
         "--gev file --stress",
         "--gev file --session gev file",
@@ -176,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "gevh — Session prototype\n\n\
              USAGE:\n  cargo run --release              synthetic demo\n  \
-             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <selector> [--wait <seconds>] [--json]\n                                  capture a live terminal screen as plain text\n  gevh terminal run <selector> <text> [--wait <seconds>]\n                                  submit text followed by Enter\n  gevh terminal send <selector> <text>\n                                  submit text without an extra Enter\n  gevh terminal key <selector> <key>\n                                  send a keyboard action\n  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]\n                                  create a detached terminal in a running instance\n  gevh terminal kill <selector> [--json]\n                                  terminate a terminal\n\n\
+             cargo run --release -- --stress  5,000 bricks\n  gevh --gev FILE                 monitor gev open FILE\n  gevh --session codex <rollout.jsonl> [--no-osc8]\n  gevh --session gev <events.jsonl> [--no-osc8]\n  gevh --session codex <rollout.jsonl> --export-transcript [--output FILE]\n  gevh --session gev <events.jsonl> --export-transcript [--output FILE]\n  gevh --watch-codex              force Codex monitoring for this run (CODEX_HOME or ~/.codex/sessions)\n  gevh --headless                 run a terminal server without a TUI\n  gevh terminal list [--json]     list terminals of running gevh instances\n  gevh terminal capture <selector> [--wait <seconds>] [--json]\n                                  capture a live terminal screen as plain text\n  gevh terminal run <selector> <text> [--wait <seconds>]\n                                  submit text followed by Enter\n  gevh terminal send <selector> <text>\n                                  submit text without an extra Enter\n  gevh terminal key <selector> <key>\n                                  send a keyboard action\n  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]\n                                  create a detached terminal in a running instance\n  gevh terminal kill <selector> [--json]\n                                  terminate a terminal\n  gevh terminal server stop [<selector>] [--json]\n                                  stop a running gevh instance and its terminals\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
@@ -186,6 +222,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let options = Options::parse(args.into_iter())?;
+    if options.headless {
+        return run_headless_process();
+    }
     if options.export_transcript {
         let (adapter, path) = options
             .source
@@ -316,7 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app_ipc.as_mut(),
     );
     if let Some(ipc) = app_ipc.as_mut() {
-        ipc.shutdown();
+        ipc.shutdown_with_app(&mut app);
     }
     if let Err(error) = app.flush_all_notes() {
         eprintln!("gevh: cannot save note at shutdown: {error}");
@@ -326,6 +365,121 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     execute!(io::stdout(), DisableBracketedPaste)?;
     ratatui::restore();
     res
+}
+
+mod stop_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    mod platform {
+        use super::{Ordering, REQUESTED};
+        use std::os::raw::c_int;
+
+        extern "C" fn handle(_signal: c_int) {
+            REQUESTED.store(true, Ordering::SeqCst);
+        }
+
+        extern "C" {
+            fn signal(signal: c_int, handler: usize) -> usize;
+        }
+
+        pub fn install() {
+            // SIGINT (2) and SIGTERM (15) are portable POSIX signal numbers.
+            unsafe {
+                signal(2, handle as *const () as usize);
+                signal(15, handle as *const () as usize);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    mod platform {
+        use super::{Ordering, REQUESTED};
+        use windows_sys::Win32::System::Console::{
+            SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+        };
+
+        unsafe extern "system" fn handle(event: u32) -> i32 {
+            if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+                REQUESTED.store(true, Ordering::SeqCst);
+                1
+            } else {
+                0
+            }
+        }
+
+        pub fn install() {
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(handle), 1);
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    mod platform {
+        pub fn install() {}
+    }
+
+    pub fn install() {
+        platform::install();
+    }
+}
+
+fn headless_app_with_data_paths(paths: Option<&gevh::ApplicationDataPaths>) -> App {
+    let mut app = App::new();
+    app.configure_headless_startup();
+    if let Some(paths) = paths {
+        app.configure_notes_directory(paths.notes.clone());
+    }
+    app
+}
+
+fn prepare_headless_app() -> App {
+    let paths = application_data_paths().ok();
+    headless_app_with_data_paths(paths.as_ref())
+}
+
+fn run_headless<E: Fn() -> bool>(app: &mut App, app_ipc: &mut AppIpc, stop: E) {
+    while !app.quit && !stop() {
+        let report = app_ipc.dispatch_pending(app);
+        if app.quit || stop() {
+            break;
+        }
+        let _ = app.tick();
+        if app.quit || stop() {
+            break;
+        }
+        let poll_for = if report.saturated {
+            Duration::ZERO
+        } else {
+            let ipc_poll = app_ipc.poll_interval();
+            app.next_wakeup()
+                .map_or(ipc_poll, |wakeup| wakeup.min(ipc_poll))
+        };
+        if !poll_for.is_zero() {
+            std::thread::sleep(poll_for);
+        }
+    }
+}
+
+fn run_headless_process() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = prepare_headless_app();
+    let mut app_ipc = AppIpc::start_headless()?;
+    println!("gevh headless instance {}", app_ipc.instance_id());
+    io::stdout().flush()?;
+    stop_signal::install();
+    run_headless(&mut app, &mut app_ipc, stop_signal::requested);
+    app_ipc.shutdown_with_app(&mut app);
+    if let Err(error) = app.flush_all_notes() {
+        eprintln!("gevh: cannot save note at shutdown: {error}");
+    }
+    Ok(())
 }
 
 fn read_preference_candidates(
@@ -797,6 +951,32 @@ fn shutdown_cleanup_does_not_overwrite_the_saved_shell_layout() {
         reopened.layout_preferences().contains("terminal"),
         "the persisted layout still has the shell tab"
     );
+}
+
+#[test]
+fn headless_startup_has_zero_terminals_and_no_layout_demo_or_codex_side_effects() {
+    let base = gevh::temp::TestDir::new("headless-startup");
+    let root = base.path().join("home").join(".gev").join("gevh");
+    let paths = gevh::ApplicationDataPaths {
+        root: root.clone(),
+        appearance: root.join("appearance.conf"),
+        shortcuts: root.join("shortcuts.conf"),
+        layout: root.join("layout.conf"),
+        notes: root.join("notes"),
+        terminal_recordings: root.join("terminal-recordings"),
+    };
+    let mut app = headless_app_with_data_paths(Some(&paths));
+    assert!(app.list_terminals().is_empty());
+    assert!(!app.has_terminals());
+    assert!(app.monitor_gev, "terminal-owned monitoring stays on");
+    assert!(!app.monitor_codex, "global Codex monitoring stays off");
+    assert!(app.next_wakeup().is_none());
+    assert!(
+        !paths.root.exists(),
+        "headless startup must not seed demo, layout or preference files"
+    );
+    assert!(app.flush_all_notes().is_ok());
+    let _ = std::fs::remove_dir_all(base.path());
 }
 
 #[test]

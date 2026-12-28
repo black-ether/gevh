@@ -1386,6 +1386,15 @@ impl App {
         }
     }
 
+    /// Configure startup state for a headless terminal-server instance.
+    /// Global Codex monitoring stays off so a headless server never duplicates
+    /// a running TUI's wall; terminal-owned session monitoring remains on.
+    pub fn configure_headless_startup(&mut self) {
+        self.monitor_codex = false;
+        self.codex_startup_override = false;
+        self.ws.stop_codex_watch();
+    }
+
     pub(crate) fn gev_monitoring_enabled(&self) -> bool {
         self.monitor_gev
     }

@@ -10,8 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::discovery::{
-    allocate_instance_directory, build_descriptor, discover_instances_in, read_instance_descriptor,
-    write_instance_descriptor,
+    allocate_instance_directory, build_descriptor, build_descriptor_with_headless,
+    discover_instances_in, read_instance_descriptor, write_instance_descriptor,
 };
 use super::identity::{InstanceId, QualifiedTerminalId};
 use super::protocol::{
@@ -109,7 +109,9 @@ pub(crate) fn stalled_probe_artifact(root: &Path, name: &str) -> StalledProbeArt
         use std::io::Write;
         let mut marker_file = crate::ipc::create_owned_file_new(&marker, false, true).unwrap();
         marker_file
-            .write_all(crate::temp::artifact_marker_contents(crate::app_data::TMP_RUNTIME).as_bytes())
+            .write_all(
+                crate::temp::artifact_marker_contents(crate::app_data::TMP_RUNTIME).as_bytes(),
+            )
             .unwrap();
         drop(crate::ipc::create_owned_file_new(&lock, true, true).unwrap());
     }
@@ -192,7 +194,10 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
             terminal.shell_id(),
             &format!("terminal {}", terminal.shell_id()),
         ))),
-        Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+        Operation::Input { .. }
+        | Operation::New { .. }
+        | Operation::Kill { .. }
+        | Operation::Stop => {
             unreachable!("non-list/capture operation in fake handler")
         }
     }
@@ -562,7 +567,10 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
                     wrapped: false,
                 }],
             })),
-            Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+            Operation::Input { .. }
+            | Operation::New { .. }
+            | Operation::Kill { .. }
+            | Operation::Stop => {
                 unreachable!("non-list/capture operation in bounds handler")
             }
         },
@@ -1225,15 +1233,13 @@ fn descriptor_validation_rejects_arbitrary_endpoints_oversized_and_unsafe_files(
     #[cfg(windows)]
     {
         use std::io::Write;
-        let mut file = crate::ipc::create_owned_file_new(&oversized_descriptor, false, true).unwrap();
-        file.write_all(&vec![b'x'; MAX_DESCRIPTOR_BYTES + 1]).unwrap();
+        let mut file =
+            crate::ipc::create_owned_file_new(&oversized_descriptor, false, true).unwrap();
+        file.write_all(&vec![b'x'; MAX_DESCRIPTOR_BYTES + 1])
+            .unwrap();
     }
     #[cfg(not(windows))]
-    fs::write(
-        &oversized_descriptor,
-        vec![b'x'; MAX_DESCRIPTOR_BYTES + 1],
-    )
-    .unwrap();
+    fs::write(&oversized_descriptor, vec![b'x'; MAX_DESCRIPTOR_BYTES + 1]).unwrap();
     assert!(read_instance_descriptor(oversized_dir.path()).is_err());
 
     // An artifact directory with a valid descriptor but arbitrary endpoint is
@@ -1549,7 +1555,10 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
                     max_cells: 50,
                 }),
             },
-            Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+            Operation::Input { .. }
+            | Operation::New { .. }
+            | Operation::Kill { .. }
+            | Operation::Stop => {
                 unreachable!("non-list/capture operation in errors handler")
             }
         },
@@ -1652,7 +1661,10 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
                 terminal.shell_id(),
                 &"z".repeat(1024 * 1024),
             ))),
-            Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+            Operation::Input { .. }
+            | Operation::New { .. }
+            | Operation::Kill { .. }
+            | Operation::Stop => {
                 unreachable!("non-list/capture operation in oversize handler")
             }
         },
@@ -2409,7 +2421,10 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                     terminal.shell_id(),
                     "delayed",
                 ))),
-                Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+                Operation::Input { .. }
+                | Operation::New { .. }
+                | Operation::Kill { .. }
+                | Operation::Stop => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -2438,7 +2453,8 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
         protocol::ResponseOutcome::Capture(_)
         | protocol::ResponseOutcome::Input(_)
         | protocol::ResponseOutcome::New(_)
-        | protocol::ResponseOutcome::Kill(_) => {
+        | protocol::ResponseOutcome::Kill(_)
+        | protocol::ResponseOutcome::Stop(_) => {
             panic!("list request returned a mismatched response")
         }
     }
@@ -2472,7 +2488,10 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                     terminal.shell_id(),
                     "delayed",
                 ))),
-                Operation::Input { .. } | Operation::New { .. } | Operation::Kill { .. } => {
+                Operation::Input { .. }
+                | Operation::New { .. }
+                | Operation::Kill { .. }
+                | Operation::Stop => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -2827,6 +2846,134 @@ fn new_and_kill_round_trip_and_old_wire_requests_get_unknown_operation() {
 
     stop.store(true, Ordering::Release);
     responder.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
+fn server_stop_round_trip_and_old_wire_requests_get_unknown_operation() {
+    let (_base, root) = runtime_root("ipc-server-stop");
+    let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        |operation| match operation {
+            Operation::Stop => Ok(OperationResult::Stop),
+            _ => unreachable!("unexpected operation"),
+        },
+    );
+    let instance = server.instance().unwrap().clone();
+    let stopped = request_stop(&instance, Duration::from_secs(2)).unwrap();
+    assert_eq!(stopped.instance_id, *instance.instance_id());
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldWireRequest {
+        v: u16,
+        instance_id: InstanceId,
+        op: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        key: Option<serde_json::Value>,
+    }
+    let request = WireRequest::stop(instance.instance_id());
+    let value = serde_json::to_value(&request).unwrap();
+    let object = value.as_object().unwrap();
+    assert!(
+        object.keys().all(|key| matches!(
+            key.as_str(),
+            "v" | "instance_id" | "op" | "id" | "text" | "key"
+        )),
+        "stop wire request added a field an old server would reject: {object:?}"
+    );
+    let old: OldWireRequest = serde_json::from_value(value).unwrap();
+    assert_eq!(old.v, PROTOCOL_VERSION);
+    assert_eq!(&old.instance_id, instance.instance_id());
+    let old_result = match old.op.as_str() {
+        "list" | "capture" | "run" | "send" | "key" | "new" | "kill" => {
+            panic!("unexpected old operation")
+        }
+        other => WireError::new(
+            WireErrorCode::UnknownOperation,
+            format!("unknown operation {other:?}"),
+        ),
+    };
+    assert_eq!(old_result.code, WireErrorCode::UnknownOperation);
+    let _ = (old.id, old.text, old.key);
+
+    stop.store(true, Ordering::Release);
+    responder.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
+fn descriptors_keep_the_old_shape_and_mark_headless_additively() {
+    let (_base, root) = runtime_root("ipc-headless-descriptor");
+    let directory = allocate_instance_directory(&root).unwrap();
+    let id = InstanceId::generate();
+    let old_descriptor = build_descriptor(directory.path(), id.clone()).unwrap();
+    assert!(!old_descriptor.headless);
+    let old_json = serde_json::to_value(&old_descriptor).unwrap();
+    assert!(
+        old_json.get("headless").is_none(),
+        "non-headless descriptor must keep the old wire shape: {old_json}"
+    );
+    // Old descriptors had no headless field and must still parse as TUI instances.
+    let mut legacy = old_json.clone();
+    legacy.as_object_mut().unwrap().remove("headless");
+    let decoded: InstanceDescriptor = serde_json::from_value(legacy).unwrap();
+    assert!(!decoded.headless);
+
+    let headless_descriptor = build_descriptor_with_headless(directory.path(), id, true).unwrap();
+    assert!(headless_descriptor.headless);
+    let json = serde_json::to_value(&headless_descriptor).unwrap();
+    assert_eq!(json["headless"], true);
+    write_instance_descriptor(directory.path(), &headless_descriptor).unwrap();
+    let read = read_instance_descriptor(directory.path()).unwrap();
+    assert!(read.headless);
+    drop(directory);
+}
+
+#[test]
+fn stop_request_validation_rejects_terminal_and_input_fields() {
+    let (_base, root) = runtime_root("ipc-stop-errors");
+    let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let deadline_for = || Instant::now() + Duration::from_secs(2);
+    let qualified = format!("{}:0", instance.instance_id());
+    for body in [
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "stop",
+            "id": qualified,
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "stop",
+            "text": "x",
+        }),
+        serde_json::json!({
+            "v": PROTOCOL_VERSION,
+            "instance_id": instance.instance_id().to_string(),
+            "op": "stop",
+            "key": "enter",
+        }),
+    ] {
+        let stream = raw_connect(&instance);
+        raw_send_body(&stream, &serde_json::to_vec(&body).unwrap(), deadline_for());
+        assert_eq!(
+            raw_error(&stream, deadline_for()).code,
+            WireErrorCode::BadRequest,
+            "{body}"
+        );
+    }
     server.shutdown();
 }
 

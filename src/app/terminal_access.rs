@@ -505,6 +505,25 @@ impl App {
         Ok(id)
     }
 
+    /// Terminate every terminal resource owned by this workspace, including
+    /// unavailable placeholders and pending restoration reservations. Dropping
+    /// each terminal closes its input queue and terminates its child process.
+    pub fn terminate_all_terminals(&mut self) {
+        let mut ids: Vec<ShellId> = self
+            .ws
+            .shells
+            .keys()
+            .chain(self.ws.missing_shells.keys())
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            self.terminate_terminal(id);
+        }
+        self.drop_pending_shell_tabs();
+    }
+
     /// Capture the live visible screen of one existing terminal resource.
     ///
     /// The screen comes from the live active emulator grid under one lock and

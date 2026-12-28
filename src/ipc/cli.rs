@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::client::{
-    request_capture, request_input, request_kill, request_list, request_new_terminal, ClientError,
-    InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_capture, request_input, request_kill, request_list, request_new_terminal, request_stop,
+    ClientError, InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 use super::discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -20,8 +20,8 @@ use super::identity::{
     InstanceId, QualifiedTerminalId, TerminalReference, TerminalReferenceError, TerminalSelector,
 };
 use super::protocol::{
-    RemoteTerminal, RemoteTerminalCapture, RemoteTerminalCreated, RemoteTerminalInput,
-    RemoteTerminalKilled, WireError, WireErrorCode,
+    RemoteServerStopped, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalCreated,
+    RemoteTerminalInput, RemoteTerminalKilled, WireError, WireErrorCode,
 };
 use crate::{
     validate_terminal_geometry, TerminalCapture, TerminalCreateOptions, TerminalDimensions,
@@ -72,11 +72,13 @@ USAGE:
   gevh terminal key <selector> <key> [--json]
   gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]
   gevh terminal kill <selector> [--json]
+  gevh terminal server stop [<selector>] [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
 The human-readable list shows terminal names first, retaining an abbreviated
 instance-prefix plus shell id; prefixes start at eight characters and extend
-when needed to distinguish running instances.
+when needed to distinguish running instances. Headless instances append a
+`headless` marker to their list rows (and appear in JSON instance metadata).
 A <selector> is a terminal name, an instance-qualified name, or the full or
 abbreviated canonical qualified terminal id. Names are resolved against
 verified instance inventories; an ambiguous name or an unresolved name during
@@ -105,6 +107,11 @@ a terminal requires exactly one running instance; multiple instances are
 rejected as ambiguous. `kill` resolves one selector and terminates that
 terminal (or dismisses an exited/unavailable entry) without confirmation; its
 receipt names the canonical terminal id.
+`server stop` stops one running gevh instance after terminating all terminals it
+owns and removing its IPC descriptor. With no selector it requires exactly one
+running instance and rejects multiple instances as ambiguous, naming them; a
+selector is an instance id/prefix or a terminal selector naming the owning
+instance. `--json` prints an instance receipt.
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +151,10 @@ pub enum TerminalCommand {
     },
     Kill {
         terminal: TerminalSelector,
+        json: bool,
+    },
+    ServerStop {
+        selector: Option<String>,
         json: bool,
     },
 }
@@ -554,11 +565,84 @@ fn parse_kill_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseErro
     Ok(TerminalCommand::Kill { terminal, json })
 }
 
+fn is_instance_selector_text(text: &str) -> bool {
+    let min = super::identity::MIN_INSTANCE_PREFIX_LEN;
+    let max = super::identity::INSTANCE_ID_LEN;
+    (min..=max).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn parse_server_stop_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let mut json = false;
+    let mut selector: Option<String> = None;
+    let mut literal = false;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let value = arg_text(&rest[index])?;
+        index += 1;
+        if !literal {
+            if value == "--" {
+                literal = true;
+                continue;
+            }
+            if value == "--json" {
+                if json {
+                    return Err(CliParseError::new(
+                        "duplicate option `--json` for `terminal server stop`",
+                    ));
+                }
+                json = true;
+                continue;
+            }
+            if matches!(value, "--help" | "-h") {
+                return Ok(TerminalCommand::Help);
+            }
+            if value.starts_with('-') && value != "-" {
+                return Err(CliParseError::new(format!(
+                    "unexpected option `{value}` for `terminal server stop`"
+                )));
+            }
+        }
+        if selector.is_some() {
+            return Err(CliParseError::new(
+                "`terminal server stop` accepts at most one selector",
+            ));
+        }
+        if value.is_empty() {
+            return Err(CliParseError::new(
+                "`terminal server stop` selector must not be empty",
+            ));
+        }
+        if !is_instance_selector_text(value) {
+            parse_terminal_selector(value, "server stop")?;
+        }
+        selector = Some(value.to_owned());
+    }
+    Ok(TerminalCommand::ServerStop { selector, json })
+}
+
+fn parse_server_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let Some((subcommand, tail)) = rest.split_first() else {
+        return Err(CliParseError::new(
+            "expected subcommand `stop` for `terminal server`; see `gevh terminal --help`",
+        ));
+    };
+    match arg_text(subcommand)? {
+        "help" | "--help" | "-h" => Ok(TerminalCommand::Help),
+        "stop" => parse_server_stop_command(tail),
+        other => Err(CliParseError::new(format!(
+            "unknown terminal server subcommand `{other}`; expected `stop`"
+        ))),
+    }
+}
+
 /// Parse arguments after the leading `terminal` word.
 pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliParseError> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(CliParseError::new(
-            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new` or `kill`; see `gevh terminal --help`",
+            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new`, `kill` or `server`; see `gevh terminal --help`",
         ));
     };
     match arg_text(subcommand)? {
@@ -651,8 +735,9 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
         "key" => parse_input_command("key", rest, false, true),
         "new" => parse_new_command(rest),
         "kill" => parse_kill_command(rest),
+        "server" => parse_server_command(rest),
         other => Err(CliParseError::new(format!(
-            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new` or `kill`"
+            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new`, `kill` or `server`"
         ))),
     }
 }
@@ -782,6 +867,9 @@ pub fn run_terminal_cli_with<W: Write, E: Write>(
             json,
         } => run_new(config, name, cwd, columns, rows, argv, json, out, err),
         TerminalCommand::Kill { terminal, json } => run_kill(config, &terminal, json, out, err),
+        TerminalCommand::ServerStop { selector, json } => {
+            run_server_stop(config, selector.as_deref(), json, out, err)
+        }
     }
 }
 
@@ -798,6 +886,10 @@ enum PlacementJson {
     Detached,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize)]
 struct TerminalJson {
     id: String,
@@ -806,6 +898,8 @@ struct TerminalJson {
     status: &'static str,
     dimensions: Option<DimensionsJson>,
     placement: PlacementJson,
+    #[serde(skip_serializing_if = "is_false")]
+    headless: bool,
 }
 
 #[derive(Serialize)]
@@ -855,6 +949,12 @@ struct FailedInstanceJson {
 }
 
 #[derive(Serialize)]
+struct ListedInstanceJson {
+    instance_id: String,
+    headless: bool,
+}
+
+#[derive(Serialize)]
 struct ListJson {
     terminals: Vec<TerminalJson>,
     incomplete: bool,
@@ -862,6 +962,8 @@ struct ListJson {
     discovery_incomplete: Option<IncompleteJson>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     failed_instances: Vec<FailedInstanceJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    instances: Vec<ListedInstanceJson>,
 }
 
 #[derive(Serialize)]
@@ -891,7 +993,11 @@ fn placement_json(placement: TerminalPlacement) -> PlacementJson {
     }
 }
 
-fn terminal_json(qualified: &QualifiedTerminalId, summary: &TerminalSummary) -> TerminalJson {
+fn terminal_json(
+    qualified: &QualifiedTerminalId,
+    summary: &TerminalSummary,
+    headless: bool,
+) -> TerminalJson {
     TerminalJson {
         id: qualified.to_string(),
         instance_id: qualified.instance_id().to_string(),
@@ -902,11 +1008,12 @@ fn terminal_json(qualified: &QualifiedTerminalId, summary: &TerminalSummary) -> 
             rows: dimensions.rows,
         }),
         placement: placement_json(summary.placement),
+        headless,
     }
 }
 
-fn remote_terminal_json(terminal: &RemoteTerminal) -> TerminalJson {
-    terminal_json(&terminal.qualified_id, &terminal.summary)
+fn remote_terminal_json(terminal: &RemoteTerminal, headless: bool) -> TerminalJson {
+    terminal_json(&terminal.qualified_id, &terminal.summary, headless)
 }
 
 fn placement_text(placement: TerminalPlacement) -> String {
@@ -1091,6 +1198,7 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
                 incomplete: false,
                 discovery_incomplete: None,
                 failed_instances: Vec::new(),
+                instances: Vec::new(),
             };
             if let Err(error) = write_json(out, &output) {
                 let _ = writeln!(err, "gevh: cannot write output: {error}");
@@ -1143,6 +1251,12 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
     }
 
     let incomplete = discovery_incomplete.is_some() || !failures.is_empty();
+    let headless_ids: std::collections::HashSet<InstanceId> = live
+        .iter()
+        .filter(|instance| instance.is_headless())
+        .map(|instance| instance.instance_id().clone())
+        .collect();
+    let any_headless = !headless_ids.is_empty();
     let prefixes = if json {
         std::collections::HashMap::new()
     } else {
@@ -1152,7 +1266,12 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
         let output = ListJson {
             terminals: terminals
                 .iter()
-                .map(remote_terminal_json)
+                .map(|terminal| {
+                    remote_terminal_json(
+                        terminal,
+                        headless_ids.contains(terminal.qualified_id.instance_id()),
+                    )
+                })
                 .collect::<Vec<_>>(),
             incomplete,
             discovery_incomplete: discovery_incomplete.map(Into::into),
@@ -1164,6 +1283,16 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
                     message: failure.message.clone(),
                 })
                 .collect(),
+            instances: if any_headless {
+                live.iter()
+                    .map(|instance| ListedInstanceJson {
+                        instance_id: instance.instance_id().to_string(),
+                        headless: instance.is_headless(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         };
         if let Err(error) = write_json(out, &output) {
             let _ = writeln!(err, "gevh: cannot write output: {error}");
@@ -1176,15 +1305,18 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
                 .get(terminal.qualified_id.instance_id())
                 .map(String::as_str)
                 .unwrap_or(terminal.qualified_id.instance_id().as_str());
+            let headless = headless_ids.contains(terminal.qualified_id.instance_id());
+            let marker = if headless { "\theadless" } else { "" };
             if let Err(error) = writeln!(
                 out,
-                "{}\t{}:{}\t{}\t{}\t{}",
+                "{}\t{}:{}\t{}\t{}\t{}{}",
                 sanitize_human_field(&summary.title),
                 prefix,
                 summary.id,
                 status_name(summary.status),
                 dimensions_text(summary.dimensions),
-                placement_text(summary.placement)
+                placement_text(summary.placement),
+                marker
             ) {
                 let _ = writeln!(err, "gevh: cannot write output: {error}");
                 return EXIT_REQUEST;
@@ -1205,6 +1337,16 @@ fn run_list<W: Write, E: Write>(config: &CliConfig, json: bool, out: &mut W, err
         }
         if any_incomplete {
             return EXIT_REQUEST;
+        }
+        if !json && any_headless {
+            for instance in &live {
+                if instance.is_headless() {
+                    if let Err(error) = writeln!(out, "headless\t{}", instance.instance_id()) {
+                        let _ = writeln!(err, "gevh: cannot write output: {error}");
+                        return EXIT_REQUEST;
+                    }
+                }
+            }
         }
         let _ = writeln!(err, "gevh: no terminals");
         return EXIT_NO_TERMINALS;
@@ -1650,6 +1792,174 @@ fn run_capture<W: Write, E: Write>(
         out,
         err,
     )
+}
+
+const SERVER_STOP_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Serialize)]
+struct StoppedJson {
+    instance_id: String,
+}
+
+fn write_stopped_receipt<W: Write, E: Write>(
+    stopped: &RemoteServerStopped,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    if json {
+        let output = StoppedJson {
+            instance_id: stopped.instance_id.to_string(),
+        };
+        if let Err(error) = write_json(out, &output) {
+            let _ = writeln!(err, "gevh: cannot write output: {error}");
+            return EXIT_REQUEST;
+        }
+        return EXIT_OK;
+    }
+    if let Err(error) = writeln!(out, "{}", stopped.instance_id) {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return EXIT_REQUEST;
+    }
+    EXIT_OK
+}
+
+fn wait_for_descriptor_removal(instance: &DiscoveredInstance, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match super::discovery::read_instance_descriptor(instance.directory()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return true,
+            Ok(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run_server_stop<W: Write, E: Write>(
+    config: &CliConfig,
+    selector: Option<&str>,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let discovery = match discover_for_cli(config, err) {
+        Ok(discovery) => discovery,
+        Err(code) => return code,
+    };
+    let discovery_incomplete = discovery.incomplete;
+    if let Some(incomplete) = discovery_incomplete {
+        write_incomplete_line(err, incomplete);
+    }
+    let instance = match selector {
+        None => {
+            if discovery.live.is_empty() {
+                if let Some(incomplete) = discovery_incomplete {
+                    let _ = writeln!(
+                        err,
+                        "gevh: no running gevh instance could be confirmed because discovery was incomplete ({incomplete})"
+                    );
+                    return incomplete_exit(incomplete);
+                }
+                let _ = writeln!(err, "gevh: no running gevh instances");
+                return EXIT_NO_INSTANCES;
+            }
+            if discovery.live.len() > 1 {
+                let ids = discovery
+                    .live
+                    .iter()
+                    .map(|instance| instance.instance_id().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    err,
+                    "gevh: terminal server stop is ambiguous; matches {} running instances ({ids})",
+                    discovery.live.len()
+                );
+                return EXIT_USAGE;
+            }
+            if let Some(incomplete) = discovery_incomplete {
+                let _ = writeln!(
+                    err,
+                    "gevh: terminal server stop cannot target an instance safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
+                );
+                return incomplete_exit(incomplete);
+            }
+            discovery.live[0].clone()
+        }
+        Some(selector) if is_instance_selector_text(selector) => {
+            let is_full = selector.len() == super::identity::INSTANCE_ID_LEN;
+            match resolve_instance_prefix(&discovery.live, selector, is_full, discovery_incomplete)
+            {
+                InstanceResolution::Resolved(instance) => instance.clone(),
+                other => {
+                    return write_instance_resolution_error(err, "server stop", selector, other)
+                }
+            }
+        }
+        Some(selector) => {
+            let terminal_selector = match TerminalSelector::parse(selector) {
+                Ok(selector) => selector,
+                Err(_) => {
+                    let _ = writeln!(
+                        err,
+                        "gevh: invalid selector `{selector}` for `terminal server stop`"
+                    );
+                    return EXIT_USAGE;
+                }
+            };
+            match resolve_terminal_selector(config, &terminal_selector, err) {
+                Ok(resolved) => resolved.instance,
+                Err(code) => return code,
+            }
+        }
+    };
+    match request_stop(&instance, config.capture_timeout) {
+        Ok(stopped) => {
+            if !wait_for_descriptor_removal(&instance, SERVER_STOP_SETTLE_TIMEOUT) {
+                let _ = writeln!(
+                    err,
+                    "gevh: stopped instance {} but its IPC descriptor was not removed before the deadline",
+                    stopped.instance_id
+                );
+                return EXIT_TIMEOUT;
+            }
+            write_stopped_receipt(&stopped, json, out, err)
+        }
+        Err(error) => {
+            let kind = classify_client_error(&error);
+            let detail = client_error_detail(&error, kind);
+            match &error {
+                ClientError::Operation(wire) | ClientError::Protocol(wire) => {
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot stop server {}: {}: {}",
+                        instance.instance_id(),
+                        wire.code.name(),
+                        wire.message
+                    );
+                    wire_failure_exit(wire)
+                }
+                ClientError::Io(_) => {
+                    let code = if kind == FailureKind::Timeout {
+                        EXIT_TIMEOUT
+                    } else {
+                        EXIT_REQUEST
+                    };
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot stop server {}: {}: {detail}",
+                        instance.instance_id(),
+                        kind.as_str()
+                    );
+                    code
+                }
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -2141,7 +2451,7 @@ fn capture_json_terminal(
     qualified: &QualifiedTerminalId,
     capture: &TerminalCapture,
 ) -> TerminalJson {
-    terminal_json(qualified, &capture.terminal)
+    terminal_json(qualified, &capture.terminal, false)
 }
 
 #[cfg(test)]
@@ -2156,6 +2466,7 @@ mod tests {
             instance_id,
             pid: 1,
             endpoint: endpoint.to_owned(),
+            headless: false,
         };
         DiscoveredInstance::new(PathBuf::from("fake-runtime"), descriptor)
     }
@@ -2320,6 +2631,52 @@ mod tests {
             ))),
             FailureKind::Unavailable
         );
+    }
+
+    #[test]
+    fn server_stop_parsing_is_strict_and_accepts_instance_or_terminal_selectors() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<OsString>>();
+        assert_eq!(
+            parse_terminal_command(&args(&["server", "stop"])).unwrap(),
+            TerminalCommand::ServerStop {
+                selector: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["server", "stop", "--json", "01234567"])).unwrap(),
+            TerminalCommand::ServerStop {
+                selector: Some("01234567".into()),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["server", "stop", "--", "smoke"])).unwrap(),
+            TerminalCommand::ServerStop {
+                selector: Some("smoke".into()),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["server", "--help"])).unwrap(),
+            TerminalCommand::Help
+        );
+        for invalid in [
+            vec!["server"],
+            vec!["server", "bogus"],
+            vec!["server", "stop", "--bad"],
+            vec!["server", "stop", "--json", "--json"],
+            vec!["server", "stop", "one", "two"],
+            vec!["server", "stop", "0123456"],
+            vec!["server", "stop", "01234567:"],
+            vec!["server", "stop", "-bad"],
+            vec!["server", "stop", ""],
+        ] {
+            assert!(
+                parse_terminal_command(&args(&invalid)).is_err(),
+                "expected parse failure for {invalid:?}"
+            );
+        }
     }
 
     #[test]

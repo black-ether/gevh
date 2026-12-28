@@ -13,7 +13,9 @@ use super::discovery::DiscoveredInstance;
 use super::identity::InstanceId;
 use super::protocol::{Operation, OperationResult, MAX_PENDING_REQUESTS};
 use super::server::{PendingOperation, ServerDispatcher, ServerError, TerminalServer};
-use crate::{App, PendingTerminalInput, TerminalAccessError, TerminalInputReceipt};
+use crate::{
+    App, PendingTerminalInput, TerminalAccessError, TerminalInputOutcome, TerminalInputReceipt,
+};
 
 /// Small idle poll bound while the endpoint is active. Existing terminal
 /// polling already uses 16 ms; applications with no terminals or timers are
@@ -50,6 +52,18 @@ pub struct AppIpc {
 impl AppIpc {
     pub fn start() -> Result<Self, ServerError> {
         let (server, dispatcher) = TerminalServer::start()?;
+        Self::from_server(server, dispatcher)
+    }
+
+    pub fn start_headless() -> Result<Self, ServerError> {
+        let (server, dispatcher) = TerminalServer::start_headless()?;
+        Self::from_server(server, dispatcher)
+    }
+
+    fn from_server(
+        server: TerminalServer,
+        dispatcher: ServerDispatcher,
+    ) -> Result<Self, ServerError> {
         let instance_id = server
             .instance_id()
             .expect("new terminal server has an instance id")
@@ -65,16 +79,13 @@ impl AppIpc {
     #[cfg(test)]
     pub(crate) fn start_in(root: &Path) -> Result<Self, ServerError> {
         let (server, dispatcher) = TerminalServer::start_in(root)?;
-        let instance_id = server
-            .instance_id()
-            .expect("new terminal server has an instance id")
-            .clone();
-        Ok(Self {
-            server: Some(server),
-            dispatcher,
-            instance_id,
-            pending_inputs: Vec::new(),
-        })
+        Self::from_server(server, dispatcher)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_headless_in(root: &Path) -> Result<Self, ServerError> {
+        let (server, dispatcher) = TerminalServer::start_headless_in(root)?;
+        Self::from_server(server, dispatcher)
     }
 
     pub fn instance_id(&self) -> &InstanceId {
@@ -87,6 +98,14 @@ impl AppIpc {
 
     pub fn is_active(&self) -> bool {
         self.server.is_some()
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.server.as_ref().is_some_and(|server| {
+            server
+                .descriptor()
+                .is_some_and(|descriptor| descriptor.headless)
+        })
     }
 
     pub fn poll_interval(&self) -> Duration {
@@ -120,6 +139,64 @@ impl AppIpc {
             index += 1;
         }
         completed
+    }
+
+    /// Resolve every pending input request after terminals have been closed:
+    /// queued operations report Cancelled and in-flight operations report
+    /// Unknown through the normal structured input receipt path.
+    fn resolve_pending_inputs_for_shutdown(&mut self) -> usize {
+        let mut completed = self.poll_pending_inputs();
+        let remaining = std::mem::take(&mut self.pending_inputs);
+        for entry in remaining {
+            let id = entry.input.id();
+            let outcome = match entry.input.outcome() {
+                Some(outcome) => outcome,
+                None => {
+                    entry.input.cancel();
+                    entry
+                        .input
+                        .outcome()
+                        .unwrap_or_else(|| TerminalInputOutcome::Unknown {
+                            reason: "terminal input closed during server shutdown".into(),
+                        })
+                }
+            };
+            let _ = entry
+                .pending
+                .respond(Ok(OperationResult::Input(TerminalInputReceipt {
+                    id,
+                    outcome,
+                })));
+            completed += 1;
+        }
+        completed += self.poll_pending_inputs();
+        completed
+    }
+
+    /// Stop a server instance after gracefully resolving in-flight work:
+    /// terminate every owned terminal, resolve pending input receipts, wait
+    /// briefly for response frames to be written, and remove the endpoint.
+    fn shutdown_stopped(&mut self, app: &mut App) {
+        app.terminate_all_terminals();
+        let _ = self.resolve_pending_inputs_for_shutdown();
+        if let Some(server) = self.server.as_ref() {
+            let _ = server.wait_for_active_connections(Duration::from_millis(1000));
+        }
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+    }
+
+    /// Terminate owned terminals, resolve pending input, and stop the endpoint.
+    /// Used by headless shutdown signals and by the interactive quit path.
+    pub fn shutdown_with_app(&mut self, app: &mut App) {
+        self.shutdown_stopped(app);
+        for entry in self.pending_inputs.drain(..) {
+            entry.input.cancel();
+        }
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
     }
 
     /// Process a bounded batch of pending requests on the owning application
@@ -164,6 +241,16 @@ impl AppIpc {
                         }
                     }
                     handled += 1;
+                }
+                Operation::Stop => {
+                    handled += 1;
+                    // Acknowledge first so the stop client's connection thread
+                    // can write and close its response while cleanup runs.
+                    let _ = pending.respond(Ok(OperationResult::Stop));
+                    app.quit = true;
+                    self.shutdown_stopped(app);
+                    attempted = MAX_DISPATCH_PER_ITERATION;
+                    break;
                 }
                 _ => {
                     let result = execute(app, &self.instance_id, &pending);
@@ -229,5 +316,6 @@ fn execute(
             app.kill_terminal(terminal.shell_id())
                 .map(OperationResult::Kill)
         }
+        Operation::Stop => Ok(OperationResult::Stop),
     }
 }

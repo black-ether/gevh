@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use super::discovery::{self, DiscoveredInstance};
 use super::identity::QualifiedTerminalId;
 use super::protocol::{
-    self, FrameError, Operation, RemoteTerminalCapture, RemoteTerminalCreated, RemoteTerminalInput,
-    RemoteTerminalKilled, RemoteTerminalList, ResponseOutcome, WireError, WireErrorCode,
-    WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
+    self, FrameError, Operation, RemoteServerStopped, RemoteTerminalCapture, RemoteTerminalCreated,
+    RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList, ResponseOutcome, WireError,
+    WireErrorCode, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
 };
 use super::transport;
 use crate::{TerminalCreateOptions, TerminalInputAction};
@@ -190,7 +190,8 @@ pub fn request_list(
         ResponseOutcome::Capture(_)
         | ResponseOutcome::Input(_)
         | ResponseOutcome::New(_)
-        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
+        | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "list request received a mismatched response",
         )),
@@ -211,7 +212,8 @@ pub fn request_capture(
         ResponseOutcome::List(_)
         | ResponseOutcome::Input(_)
         | ResponseOutcome::New(_)
-        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
+        | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "capture request received a mismatched response",
         )),
@@ -234,7 +236,8 @@ pub fn request_new_terminal(
         ResponseOutcome::List(_)
         | ResponseOutcome::Capture(_)
         | ResponseOutcome::Input(_)
-        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
+        | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "new request received a mismatched response",
         )),
@@ -256,9 +259,30 @@ pub fn request_kill(
         ResponseOutcome::List(_)
         | ResponseOutcome::Capture(_)
         | ResponseOutcome::Input(_)
-        | ResponseOutcome::New(_) => Err(ClientError::protocol(
+        | ResponseOutcome::New(_)
+        | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "kill request received a mismatched response",
+        )),
+    }
+}
+
+/// Stop a running gevh instance and wait for its structured acknowledgement.
+pub fn request_stop(
+    instance: &DiscoveredInstance,
+    timeout: Duration,
+) -> Result<RemoteServerStopped, ClientError> {
+    let operation = Operation::Stop;
+    let request = WireRequest::stop(instance.instance_id());
+    match exchange(instance, request, &operation, timeout)? {
+        ResponseOutcome::Stop(stopped) => Ok(stopped),
+        ResponseOutcome::List(_)
+        | ResponseOutcome::Capture(_)
+        | ResponseOutcome::Input(_)
+        | ResponseOutcome::New(_)
+        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "stop request received a mismatched response",
         )),
     }
 }

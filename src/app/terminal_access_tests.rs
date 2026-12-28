@@ -1309,3 +1309,88 @@ fn kill_resolves_pending_input_to_cancelled_or_unknown_and_never_confirmed() {
     );
     assert!(!app.ws.shells.contains_key(&created.id));
 }
+
+#[test]
+fn headless_startup_disables_global_codex_monitoring_and_keeps_gev_monitoring() {
+    let root = crate::temp::TestDir::new("headless-startup-monitor");
+    let mut app = App::new();
+    app.configure_codex_startup(root.path().to_path_buf(), false);
+    assert!(app.codex_monitoring_enabled());
+    assert!(app.ws.has_codex_watch());
+
+    app.configure_headless_startup();
+    assert!(!app.codex_monitoring_enabled());
+    assert!(app.gev_monitoring_enabled());
+    assert!(!app.ws.has_codex_watch());
+    // Even a later non-override startup configuration must stay off.
+    app.configure_codex_startup(root.path().to_path_buf(), false);
+    assert!(!app.codex_monitoring_enabled());
+    assert!(!app.ws.has_codex_watch());
+    let _ = std::fs::remove_dir_all(root.path());
+}
+
+#[test]
+fn terminate_all_terminals_closes_every_resource_and_resolves_pending_input() {
+    let mut app = App::new();
+    let first = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("Terminate All One".into()),
+            working_directory: None,
+            columns: 100,
+            rows: 30,
+            argv: direct_sleep_argv(),
+        })
+        .unwrap();
+    app.create_terminal(TerminalCreateOptions {
+        name: Some("Terminate All Two".into()),
+        working_directory: None,
+        columns: 100,
+        rows: 30,
+        argv: direct_sleep_argv(),
+    })
+    .unwrap();
+    let unavailable = app.insert_missing_shell(
+        app.win.layout.focus(),
+        std::path::PathBuf::from("missing-terminate-all"),
+        "could not start".into(),
+    );
+    let payload = "x".repeat(8 * 1024 * 1024);
+    let in_flight = app
+        .start_terminal_input(first.id, TerminalInputAction::Send { text: payload })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if app.ws.shells[&first.id].input_status().in_flight.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "large external input never became in flight"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let queued = app
+        .start_terminal_input(
+            first.id,
+            TerminalInputAction::Send {
+                text: "queued-before-terminate-all".into(),
+            },
+        )
+        .unwrap();
+    app.terminate_all_terminals();
+    assert_eq!(
+        wait_input_outcome(&queued, "queued input after terminate all"),
+        TerminalInputOutcome::Cancelled
+    );
+    let in_flight_outcome = wait_input_outcome(&in_flight, "in-flight input after terminate all");
+    assert!(
+        matches!(in_flight_outcome, TerminalInputOutcome::Unknown { .. }),
+        "in-flight input after terminate all must be unknown, got {in_flight_outcome:?}"
+    );
+    assert!(app.list_terminals().is_empty());
+    assert!(!app.has_terminals());
+    assert!(!app.ws.shells.contains_key(&first.id));
+    assert!(!app.ws.missing_shells.contains_key(&unavailable));
+    assert!(app.ws.missing_shells.is_empty());
+    assert!(app.win.pending_shells.is_empty());
+}

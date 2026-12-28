@@ -6,6 +6,7 @@ subcommands. No harness-specific plugin is required; anything that can run a
 command and read its output can use them.
 
 ```sh
+gevh --headless
 gevh terminal list [--json]
 gevh terminal capture <selector> [--wait <seconds>] [--json]
 gevh terminal run <selector> <text> [--wait <seconds>] [--json]
@@ -13,10 +14,48 @@ gevh terminal send <selector> <text> [--json]
 gevh terminal key <selector> <key> [--json]
 gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]
 gevh terminal kill <selector> [--json]
+gevh terminal server stop [<selector>] [--json]
 ```
 
 A gevh instance must already be running; these commands are short-lived
-clients of it and never start the TUI.
+clients of it and never start the TUI. Use `gevh --headless` to start a
+terminal server without a window; a TUI instance is not required.
+
+## Headless server
+
+`gevh --headless` runs the same `App` and `AppIpc` endpoint as the TUI with no
+ratatui, host input, mouse capture or bracketed paste, and works when stdin or
+stdout is piped or detached. It prints one startup line naming the instance
+id (`gevh headless instance <id>`) and then stays quiet. Startup skips the
+demo workspace, saved layout and restored terminals, the prompt workspace and
+appearance/shortcut preferences, so it starts with zero terminals; terminals
+arrive only through `terminal new`. Terminal-owned session monitoring remains
+enabled, while global Codex monitoring stays off. `--watch-codex` and TUI-only
+configurations (`--gev`, `--session`, `--stress`, `--export-transcript`,
+`--output`, `--no-osc8`) are rejected when combined with `--headless`.
+Multiple headless instances may run alongside a TUI or another headless
+instance; there is no single-instance lock.
+
+A headless instance appears through the existing IPC descriptor mechanism
+with an additive `headless` descriptor marker. `terminal list` marks its rows
+by appending a `headless` field (and shows a `headless` instance line when it
+has no terminals); `list --json` adds `"headless": true` to its terminal
+entries and an additive `instances` array with `instance_id` and `headless`.
+Non-headless descriptors and output keep their previous shape. Existing
+clients continue to use the v1 protocol; a new client talking to an older
+server receives the structured `unknown_operation` error for `server stop`.
+
+`gevh terminal server stop` stops one running instance, including a TUI
+instance. With no selector it requires exactly one live instance and rejects
+multiple instances as ambiguous, naming them. A selector is an instance id
+or unique prefix (at least eight hex characters), or a terminal selector
+whose owning instance is stopped. Stop terminates every owned terminal,
+resolves pending input as cancelled or unknown under the existing delivery
+rules, removes the IPC descriptor, and exits 0. Unix headless instances also
+perform this cleanup on SIGINT or SIGTERM; Windows handles console Ctrl+C (and
+Ctrl+Break).
+
+The same-user trust boundary below is unchanged by headless mode.
 
 ## Selectors
 
@@ -60,6 +99,10 @@ terminal identity even if its name changes meanwhile.
 - `kill` resolves one selector and terminates that terminal (or dismisses
   an exited/unavailable entry) without confirmation; its receipt names the
   canonical terminal id.
+- `server stop` stops one running gevh instance after terminating all owned
+  terminals and removing its descriptor; its plain receipt names the instance
+  id and `--json` prints `{"instance_id": "..."}`. With no selector it rejects
+  multiple running instances as ambiguous, naming every matching instance.
 
 ## Trust boundary
 

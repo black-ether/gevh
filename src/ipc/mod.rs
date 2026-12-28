@@ -33,8 +33,8 @@ pub use cli::{
 };
 
 pub use client::{
-    request_capture, request_input, request_kill, request_list, request_new_terminal, ClientError,
-    InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_capture, request_input, request_kill, request_list, request_new_terminal, request_stop,
+    ClientError, InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 pub use discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -45,11 +45,11 @@ pub use identity::{
     TerminalSelector, TerminalSelectorError, MIN_INSTANCE_PREFIX_LEN,
 };
 pub use protocol::{
-    Operation, OperationResult, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalCreated,
-    RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList, WireError, WireErrorCode,
-    MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES, MAX_DISCOVERY_ENTRIES,
-    MAX_LIST_RESPONSE_BYTES, MAX_PENDING_REQUESTS, MAX_PENDING_RESPONSES, MAX_REQUEST_FRAME_BYTES,
-    MAX_RESPONSE_FRAME_BYTES, MAX_TRANSPORT_WORKERS, PROTOCOL_VERSION,
+    Operation, OperationResult, RemoteServerStopped, RemoteTerminal, RemoteTerminalCapture,
+    RemoteTerminalCreated, RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList,
+    WireError, WireErrorCode, MAX_CONCURRENT_CONNECTIONS, MAX_DESCRIPTOR_BYTES,
+    MAX_DISCOVERY_ENTRIES, MAX_LIST_RESPONSE_BYTES, MAX_PENDING_REQUESTS, MAX_PENDING_RESPONSES,
+    MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_TRANSPORT_WORKERS, PROTOCOL_VERSION,
 };
 pub use server::{
     PendingOperation, RespondOutcome, ServerDispatcher, ServerError, TerminalServer,

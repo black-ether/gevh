@@ -32,6 +32,8 @@ pub struct InstanceDescriptor {
     pub instance_id: InstanceId,
     pub pid: u32,
     pub endpoint: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +64,10 @@ impl DiscoveredInstance {
 
     pub fn endpoint(&self) -> &str {
         &self.descriptor.endpoint
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.descriptor.headless
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
@@ -278,6 +284,14 @@ pub(crate) fn build_descriptor(
     directory: &Path,
     instance_id: InstanceId,
 ) -> io::Result<InstanceDescriptor> {
+    build_descriptor_with_headless(directory, instance_id, false)
+}
+
+pub(crate) fn build_descriptor_with_headless(
+    directory: &Path,
+    instance_id: InstanceId,
+    headless: bool,
+) -> io::Result<InstanceDescriptor> {
     let endpoint = transport::endpoint_for(directory, &instance_id)?;
     Ok(InstanceDescriptor {
         format: DESCRIPTOR_FORMAT.to_owned(),
@@ -285,6 +299,7 @@ pub(crate) fn build_descriptor(
         instance_id,
         pid: std::process::id(),
         endpoint,
+        headless,
     })
 }
 

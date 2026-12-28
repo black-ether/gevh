@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::discovery::{
-    allocate_instance_directory, build_descriptor, write_instance_descriptor, DiscoveredInstance,
-    InstanceDescriptor,
+    allocate_instance_directory, build_descriptor, build_descriptor_with_headless,
+    write_instance_descriptor, DiscoveredInstance, InstanceDescriptor,
 };
 use super::identity::InstanceId;
 use super::protocol::{
@@ -435,15 +435,29 @@ impl TerminalServer {
         Self::start_in(&root)
     }
 
+    pub fn start_headless() -> Result<(Self, ServerDispatcher), ServerError> {
+        let root = std::path::absolute(crate::temp::runtime_root())?;
+        Self::start_headless_in(&root)
+    }
+
     pub(crate) fn start_in(root: &Path) -> Result<(Self, ServerDispatcher), ServerError> {
         Self::start_in_with_limits(root, ServerLimits::default())
+    }
+
+    pub(crate) fn start_headless_in(root: &Path) -> Result<(Self, ServerDispatcher), ServerError> {
+        Self::start_in_internal(
+            root,
+            ServerLimits::default(),
+            ServerThreadTracker::new(),
+            true,
+        )
     }
 
     pub(crate) fn start_in_with_limits(
         root: &Path,
         limits: ServerLimits,
     ) -> Result<(Self, ServerDispatcher), ServerError> {
-        Self::start_in_internal(root, limits, ServerThreadTracker::new())
+        Self::start_in_internal(root, limits, ServerThreadTracker::new(), false)
     }
 
     #[cfg(test)]
@@ -451,13 +465,14 @@ impl TerminalServer {
         root: &Path,
         tracker: ServerThreadTracker,
     ) -> Result<(Self, ServerDispatcher), ServerError> {
-        Self::start_in_internal(root, ServerLimits::default(), tracker)
+        Self::start_in_internal(root, ServerLimits::default(), tracker, false)
     }
 
     fn start_in_internal(
         root: &Path,
         limits: ServerLimits,
         thread_tracker: ServerThreadTracker,
+        headless: bool,
     ) -> Result<(Self, ServerDispatcher), ServerError> {
         limits.validate()?;
         let root = std::path::absolute(root)?;
@@ -465,7 +480,11 @@ impl TerminalServer {
         let runtime = allocate_instance_directory(&root)?;
         let directory = runtime.path().to_path_buf();
         let instance_id = InstanceId::generate();
-        let descriptor = build_descriptor(&directory, instance_id.clone())?;
+        let descriptor = if headless {
+            build_descriptor_with_headless(&directory, instance_id.clone(), true)?
+        } else {
+            build_descriptor(&directory, instance_id.clone())?
+        };
         let max_pipe_instances = limits
             .max_connections
             .saturating_add(MAX_EXCESS_CONNECTION_QUEUE)
@@ -646,11 +665,23 @@ impl TerminalServer {
             .clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn active_connection_count(&self) -> usize {
         self.inner.as_ref().map_or(0, |inner| {
             inner.context.active_connections.load(Ordering::Acquire)
         })
+    }
+
+    pub(crate) fn wait_for_active_connections(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.active_connection_count() == 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub fn shutdown(mut self) {

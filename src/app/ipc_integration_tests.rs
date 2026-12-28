@@ -2153,3 +2153,160 @@ fn cli_terminal_new_without_instance_uses_no_instance_diagnostic() {
     let text = String::from_utf8_lossy(&err);
     assert!(text.contains("no running gevh instances"), "{text}");
 }
+
+#[test]
+fn cli_lists_headless_instances_and_server_stop_cleans_up_descriptor_and_terminals() {
+    let (_base, root) = runtime_root("app-cli-headless-stop");
+    let recordings = crate::temp::TestDir::new("app-cli-headless-stop-rec");
+    let mut app = App::new();
+    app.configure_headless_startup();
+    app.set_recording_directory_override(recordings.path().to_path_buf());
+    let mut ipc = AppIpc::start_headless_in(&root).unwrap();
+    assert!(ipc.is_headless());
+    let instance_id = ipc.instance_id().to_string();
+    let descriptor = ipc.instance().unwrap().descriptor().clone();
+    assert!(descriptor.headless);
+    let descriptor_dir = ipc.instance().unwrap().directory().to_path_buf();
+    let config = config_for(&root);
+
+    // Zero terminals still exposes the headless instance marker in plain and JSON list.
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
+    assert_eq!(code, EXIT_NO_TERMINALS, "{stderr}");
+    assert!(stdout.contains("headless"), "{stdout:?}");
+    assert!(stdout.contains(&instance_id), "{stdout:?}");
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, EXIT_NO_TERMINALS, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(json["terminals"].as_array().unwrap().is_empty());
+    assert_eq!(json["instances"][0]["instance_id"], instance_id);
+    assert_eq!(json["instances"][0]["headless"], true);
+    assert!(stderr.contains("no terminals"), "{stderr}");
+
+    let sleep_argv: Vec<&str> = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul"]
+    } else {
+        vec!["/bin/sh", "-c", "sleep 30"]
+    };
+    let mut args = vec!["new", "--name", "owned", "--json", "--"];
+    args.extend(sleep_argv);
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let owned_id = created["id"].as_str().unwrap().to_owned();
+    assert!(app.has_terminals());
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let terminal = listed["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|terminal| terminal["id"] == owned_id)
+        .expect("owned terminal listed");
+    assert_eq!(terminal["headless"], true);
+    assert_eq!(listed["instances"][0]["headless"], true);
+
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list"]);
+    assert_eq!(code, 0, "{stderr}");
+    let line = stdout.lines().find(|line| line.contains("owned")).unwrap();
+    assert!(line.ends_with("\theadless"), "{line:?}");
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["server", "stop"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(stdout.trim_end(), instance_id);
+    assert!(app.quit);
+    assert!(app.list_terminals().is_empty());
+    assert!(!app.has_terminals());
+    assert!(!ipc.is_active());
+    assert!(ipc.instance().is_none());
+    assert!(
+        !descriptor_dir.exists(),
+        "stop must remove the IPC runtime descriptor directory"
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(
+        &[OsString::from("list"), OsString::from("--json")],
+        &config,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, EXIT_NO_INSTANCES);
+    let listed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert!(listed["terminals"].as_array().unwrap().is_empty());
+    assert!(listed.get("instances").is_none(), "{listed}");
+    assert!(String::from_utf8_lossy(&err).contains("no running"));
+}
+
+#[test]
+fn cli_server_stop_rejects_ambiguous_instances_and_accepts_selectors() {
+    let (_base, root) = runtime_root("app-cli-server-stop-multi");
+    let mut app_a = App::new();
+    let mut app_b = App::new();
+    let mut ipc_a = AppIpc::start_in(&root).unwrap();
+    let mut ipc_b = AppIpc::start_headless_in(&root).unwrap();
+    let id_a = ipc_a.instance_id().to_string();
+    let id_b = ipc_b.instance_id().to_string();
+    let config = config_for(&root);
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["server", "stop"],
+    );
+    assert_eq!(code, EXIT_USAGE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ambiguous"), "{stderr}");
+    assert!(stderr.contains(&id_a), "{stderr}");
+    assert!(stderr.contains(&id_b), "{stderr}");
+    assert!(ipc_a.is_active() && ipc_b.is_active());
+
+    let prefix_b = &id_b[..8];
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["server", "stop", prefix_b],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.trim_end(), id_b);
+    assert!(app_b.quit);
+    assert!(!ipc_b.is_active());
+    assert!(ipc_a.is_active());
+
+    let sleep_argv = if cfg!(windows) {
+        vec![
+            "cmd.exe".to_string(),
+            "/d".to_string(),
+            "/c".to_string(),
+            "ping -n 30 127.0.0.1 >nul".to_string(),
+        ]
+    } else {
+        vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
+    };
+    app_a
+        .create_terminal(crate::TerminalCreateOptions {
+            name: Some("owned-a".into()),
+            working_directory: None,
+            columns: 80,
+            rows: 24,
+            argv: sleep_argv,
+        })
+        .unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc_a, &mut app_a), (&mut ipc_b, &mut app_b)],
+        &config,
+        &["server", "stop", "owned-a", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let stopped: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(stopped["instance_id"], id_a);
+    assert!(app_a.quit);
+    assert!(app_a.list_terminals().is_empty());
+    assert!(!ipc_a.is_active());
+}

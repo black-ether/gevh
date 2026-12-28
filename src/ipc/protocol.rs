@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Version 1 remains wire-compatible across the additive terminal-control
-/// operations (`run`, `send`, `key`, `new`, `kill`) and `list`/`capture`:
+/// operations (`run`, `send`, `key`, `new`, `kill`, `stop`) and `list`/`capture`:
 /// existing requests and responses are unchanged, new clients on an older
 /// server receive a structured `unknown_operation` error, and old clients
 /// continue to work against a new server. `new` keeps its options JSON inside
@@ -59,6 +59,7 @@ pub enum Operation {
     Kill {
         terminal: QualifiedTerminalId,
     },
+    Stop,
 }
 
 /// Transport-neutral domain result returned by a dispatcher.
@@ -69,6 +70,7 @@ pub enum OperationResult {
     Input(TerminalInputReceipt),
     New(TerminalCreation),
     Kill(ShellId),
+    Stop,
 }
 
 /// Domain-level list result with qualified external identities.
@@ -109,6 +111,11 @@ pub struct RemoteTerminalCreated {
 pub struct RemoteTerminalKilled {
     pub instance_id: InstanceId,
     pub qualified_id: QualifiedTerminalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteServerStopped {
+    pub instance_id: InstanceId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +353,17 @@ impl WireRequest {
             key: None,
         }
     }
+
+    pub(super) fn stop(instance_id: &InstanceId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            op: "stop".into(),
+            id: None,
+            text: None,
+            key: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +513,7 @@ enum WireResult {
     Kill {
         terminal: QualifiedTerminalId,
     },
+    Stop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,6 +598,12 @@ impl WireResponse {
                     error: None,
                 }
             }
+            Ok(OperationResult::Stop) if matches!(operation, Operation::Stop) => Self {
+                v: PROTOCOL_VERSION,
+                instance_id: instance_id.clone(),
+                result: Some(WireResult::Stop),
+                error: None,
+            },
             Ok(_) => Self::error(
                 instance_id,
                 WireError::new(
@@ -895,6 +920,15 @@ pub(super) fn validate_request(
             let terminal = parse_request_terminal(&request, server_instance, "kill")?;
             Ok(Operation::Kill { terminal })
         }
+        "stop" => {
+            if request.id.is_some() || request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "stop request must not include terminal or input fields",
+                ));
+            }
+            Ok(Operation::Stop)
+        }
         other => Err(WireError::new(
             WireErrorCode::UnknownOperation,
             format!("unknown operation {other:?}"),
@@ -989,7 +1023,8 @@ pub(super) fn response_limit(operation: &Operation) -> usize {
         Operation::List
         | Operation::Input { .. }
         | Operation::New { .. }
-        | Operation::Kill { .. } => MAX_LIST_RESPONSE_BYTES,
+        | Operation::Kill { .. }
+        | Operation::Stop => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
     }
 }
@@ -1034,6 +1069,7 @@ pub(super) enum ResponseOutcome {
     Input(RemoteTerminalInput),
     New(RemoteTerminalCreated),
     Kill(RemoteTerminalKilled),
+    Stop(RemoteServerStopped),
 }
 
 pub(super) fn decode_response(
@@ -1045,7 +1081,8 @@ pub(super) fn decode_response(
         Operation::List
         | Operation::Input { .. }
         | Operation::New { .. }
-        | Operation::Kill { .. } => MAX_LIST_RESPONSE_BYTES,
+        | Operation::Kill { .. }
+        | Operation::Stop => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } => MAX_RESPONSE_FRAME_BYTES,
     };
     if body.len() > max_body {
@@ -1170,6 +1207,9 @@ pub(super) fn decode_response(
                     qualified_id: terminal,
                 }))
             }
+            (WireResult::Stop, Operation::Stop) => Ok(ResponseOutcome::Stop(RemoteServerStopped {
+                instance_id: expected_instance.clone(),
+            })),
             _ => Err(WireError::new(
                 WireErrorCode::BadRequest,
                 "response operation does not match request",
