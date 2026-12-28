@@ -90,6 +90,22 @@ fn read_records(path: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Reads only complete output records already flushed to an active recording.
+fn recorded_output_text(path: &std::path::Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    for line in text.lines() {
+        if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
+            if record["kind"] == "output" && record["bytes"].as_str().is_some() {
+                bytes.extend(decode_bytes(&record));
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn decode_bytes(record: &serde_json::Value) -> Vec<u8> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let text = record["bytes"].as_str().unwrap();
@@ -657,21 +673,54 @@ fn quit_confirmation_runs_retention_once_and_cancel_keeps_terminals_running() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(windows)]
+fn recorded_fixture_command() -> (std::path::PathBuf, Vec<&'static str>) {
+    (
+        std::path::PathBuf::from("cmd.exe"),
+        vec!["/d", "/c", "echo READY & ping -n 30 127.0.0.1 >nul"],
+    )
+}
+
+#[cfg(not(windows))]
+fn recorded_fixture_command() -> (std::path::PathBuf, Vec<&'static str>) {
+    (
+        std::path::PathBuf::from("/bin/sh"),
+        vec!["-c", "printf READY; exec sleep 30"],
+    )
+}
+
 #[test]
 fn retention_preserves_active_recording_from_another_app_instance() {
     let dir = temp_dir("other-instance");
     let mut first = App::new();
     first.set_recording_directory_override(dir.to_path_buf());
     let mut second = App::new();
-    let (_pane, shell) = spawn_recorded_shell(&mut second, &dir);
-    wait_for_output(&mut second, shell);
+    // Use a fixed silent-after-startup child and wait until its READY output is
+    // flushed: late prompt output or a pending recorder flush after set_old
+    // would update the recording mtime and turn this into preserved_recent.
+    let (shell_path, args) = recorded_fixture_command();
+    let mut command = portable_pty::CommandBuilder::new(&shell_path);
+    command.args(args);
+    let tab = PtyTab::spawn_command_with_recording(
+        80,
+        24,
+        &shell_path,
+        command,
+        Some(dir.to_path_buf()),
+        crate::pty::RecorderOptions::default(),
+    )
+    .unwrap();
+    let pane = second.win.layout.focus();
+    let shell = second.insert_shell(tab, pane);
+    second.set_kind_in(pane, pane::Kind::Shell(shell));
+
     let active = second.ws.shells[&shell]
         .recording_path()
         .expect("recording path unavailable");
-    // The recorder writer acquires the companion lock before creating the file;
-    // waiting for the file avoids racing its startup thread before set_old.
-    let not_created = format!("recording file {} was not created", active.display());
-    wait_for(&mut second, &not_created, |_| active.exists());
+    let not_ready = format!("recording {} did not flush READY output", active.display());
+    wait_for(&mut second, &not_ready, |_| {
+        recorded_output_text(&active).contains("READY")
+    });
     set_old(&active);
     first.confirm_quit = true;
     wait_for(&mut first, "retention did not finish", |app| {
@@ -687,6 +736,7 @@ fn retention_preserves_active_recording_from_another_app_instance() {
     second.terminate_terminal(shell);
     let records = read_records(&active);
     assert_eq!(records.last().unwrap()["kind"], "recording_end");
+    assert_eq!(records.last().unwrap()["complete"], true);
     let _ = std::fs::remove_dir_all(dir);
 }
 
