@@ -4,11 +4,12 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::cli::{TestAutoStartProcess, TestAutoStartSpawn};
 use super::discovery::{
     allocate_instance_directory, build_descriptor, build_descriptor_with_headless,
     discover_instances_in, read_instance_descriptor, write_instance_descriptor,
@@ -3075,4 +3076,400 @@ fn new_and_kill_request_validation_and_error_codes_are_structured() {
         assert_eq!(protocol::access_error_to_wire(error).code, expected);
     }
     server.shutdown();
+}
+
+struct FakeAutoStartProcess {
+    pid: u32,
+    status: Option<String>,
+    ignore_kill: bool,
+    kill_called: Option<Arc<AtomicBool>>,
+}
+
+impl TestAutoStartProcess for FakeAutoStartProcess {
+    fn id(&self) -> u32 {
+        self.pid
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<String>> {
+        Ok(self.status.clone())
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        if let Some(called) = &self.kill_called {
+            called.store(true, Ordering::SeqCst);
+        }
+        if !self.ignore_kill {
+            self.status = Some("exit status: killed".into());
+        }
+        Ok(())
+    }
+}
+
+struct FakeAutoStartHub {
+    spawns: AtomicUsize,
+    next_terminal: AtomicU64,
+    spawn_delay: Duration,
+    stop: AtomicBool,
+    servers: Mutex<Vec<TerminalServer>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl FakeAutoStartHub {
+    fn new(spawn_delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            spawns: AtomicUsize::new(0),
+            next_terminal: AtomicU64::new(0),
+            spawn_delay,
+            stop: AtomicBool::new(false),
+            servers: Mutex::new(Vec::new()),
+            threads: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn spawn_hook(self: &Arc<Self>) -> TestAutoStartSpawn {
+        let hub = Arc::clone(self);
+        TestAutoStartSpawn(Arc::new(move |root, _log| hub.spawn_server(root)))
+    }
+
+    fn spawn_server(self: &Arc<Self>, root: &Path) -> io::Result<Box<dyn TestAutoStartProcess>> {
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+        if !self.spawn_delay.is_zero() {
+            thread::sleep(self.spawn_delay);
+        }
+        let (server, dispatcher) = TerminalServer::start_headless_in(root)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let pid = server
+            .instance()
+            .expect("fake headless instance")
+            .descriptor()
+            .pid;
+        self.servers.lock().unwrap().push(server);
+        let hub = Arc::clone(self);
+        let handle = thread::spawn(move || {
+            while !hub.stop.load(Ordering::Acquire) {
+                let Some(pending) = dispatcher.recv_timeout(Duration::from_millis(10)) else {
+                    continue;
+                };
+                let result = match pending.operation() {
+                    Operation::New { options } => {
+                        let next = hub.next_terminal.fetch_add(1, Ordering::Relaxed);
+                        let name = options
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("shell-{next}"));
+                        Ok(OperationResult::New(TerminalCreation {
+                            id: shell(next),
+                            name,
+                        }))
+                    }
+                    Operation::List => Ok(OperationResult::List(Vec::new())),
+                    Operation::Stop => Ok(OperationResult::Stop),
+                    _ => Err(TerminalAccessError::UnknownTerminal { id: shell(0) }),
+                };
+                let _ = pending.respond(result);
+            }
+        });
+        self.threads.lock().unwrap().push(handle);
+        Ok(Box::new(FakeAutoStartProcess {
+            pid,
+            status: None,
+            ignore_kill: false,
+            kill_called: None,
+        }))
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap());
+        for handle in threads {
+            handle.join().unwrap();
+        }
+        let servers = std::mem::take(&mut *self.servers.lock().unwrap());
+        for server in servers {
+            server.shutdown();
+        }
+    }
+}
+
+fn auto_start_config(root: &Path, spawn: TestAutoStartSpawn, timeout: Duration) -> CliConfig {
+    CliConfig {
+        runtime_root: Some(root.to_path_buf()),
+        auto_start_spawn: Some(spawn),
+        auto_start_timeout: Some(timeout),
+        auto_start_lock_timeout: Some(Duration::from_secs(3)),
+        ..CliConfig::default()
+    }
+}
+
+fn run_cli(config: &CliConfig, args: &[&str]) -> (i32, String, String) {
+    let argv: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_terminal_cli_with(&argv, config, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).expect("utf8 stdout"),
+        String::from_utf8(err).expect("utf8 stderr"),
+    )
+}
+
+#[test]
+fn cli_new_cold_start_auto_starts_headless_server_and_keeps_receipt_clean() {
+    let (_base, root) = runtime_root("ipc-autostart-cold");
+    let hub = FakeAutoStartHub::new(Duration::ZERO);
+    let config = auto_start_config(&root, hub.spawn_hook(), Duration::from_secs(3));
+    // A leftover lock file from a crashed holder is inert; the OS lock, not
+    // its contents, is what serializes auto-start. Previous logs append.
+    fs::write(root.join("headless-autostart.lock"), b"999999\n").unwrap();
+    fs::write(root.join("headless-server.log"), b"previous server log\n").unwrap();
+
+    let (code, out, err) = run_cli(&config, &["new", "--name", "cold"]);
+    let log_path = root.join("headless-server.log");
+    assert_eq!(code, EXIT_OK, "stdout={out:?} stderr={err:?}");
+    let line = out.trim_end();
+    assert_eq!(line.lines().count(), 1, "{out:?}");
+    let (qualified, name) = line.split_once('\t').expect("id<TAB>name");
+    assert_eq!(name, "cold");
+    let (instance_id, shell_id) = qualified.split_once(':').expect("qualified id");
+    assert_eq!(shell_id, "0");
+    assert!(err.contains("auto-started headless server"), "{err}");
+    assert!(err.contains(instance_id), "{err}");
+    assert!(err.contains(&log_path.display().to_string()), "{err}");
+    assert!(!out.contains("auto-started"), "{out:?}");
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 1);
+
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.starts_with("previous server log\n"), "{log:?}");
+    assert!(log.contains("auto-starting headless server"), "{log:?}");
+    let discovery = discover_instances_in(&root, Duration::from_secs(2)).unwrap();
+    assert_eq!(discovery.live.len(), 1);
+    assert_eq!(discovery.live[0].instance_id().as_str(), instance_id);
+    assert!(discovery.live[0].is_headless());
+
+    // A later cold-looking new reuses the running auto-started server.
+    let (code, out, err) = run_cli(&config, &["new", "--name", "warm", "--json"]);
+    assert_eq!(code, EXIT_OK, "stdout={out:?} stderr={err:?}");
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 1);
+    assert!(!err.contains("auto-started"), "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["instance_id"], instance_id);
+    assert_eq!(json["name"], "warm");
+    assert_eq!(json["id"], format!("{instance_id}:1"));
+    assert_eq!(json.as_object().unwrap().len(), 3);
+    hub.shutdown();
+}
+
+#[test]
+fn cli_new_cold_start_json_receipt_keeps_auto_start_note_on_stderr_only() {
+    let (_base, root) = runtime_root("ipc-autostart-cold-json");
+    let hub = FakeAutoStartHub::new(Duration::ZERO);
+    let config = auto_start_config(&root, hub.spawn_hook(), Duration::from_secs(3));
+    let (code, out, err) = run_cli(&config, &["new", "--name", "json-cold", "--json"]);
+    assert_eq!(code, EXIT_OK, "stdout={out:?} stderr={err:?}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let instance_id = json["instance_id"].as_str().unwrap();
+    assert_eq!(json["name"], "json-cold");
+    assert_eq!(json["id"], format!("{instance_id}:0"));
+    assert_eq!(json.as_object().unwrap().len(), 3);
+    assert!(err.contains("auto-started headless server"), "{err}");
+    assert!(err.contains(instance_id), "{err}");
+    assert!(!out.contains("auto-started"), "{out:?}");
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 1);
+    hub.shutdown();
+}
+
+#[test]
+fn cli_new_no_auto_start_and_other_commands_never_spawn() {
+    let (_base, root) = runtime_root("ipc-autostart-disabled");
+    let hub = FakeAutoStartHub::new(Duration::ZERO);
+    let config = auto_start_config(&root, hub.spawn_hook(), Duration::from_secs(1));
+    let (code, out, err) = run_cli(&config, &["new", "--name", "orphan", "--no-auto-start"]);
+    assert_eq!(code, EXIT_NO_INSTANCES, "{err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(err.contains("no running gevh instances"), "{err}");
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 0);
+    assert!(!root.join("headless-server.log").exists());
+
+    for args in [
+        vec!["list"],
+        vec!["capture", "missing"],
+        vec!["run", "missing", "echo"],
+        vec!["send", "missing", "echo"],
+        vec!["key", "missing", "Enter"],
+        vec!["kill", "missing"],
+        vec!["server", "stop"],
+    ] {
+        let (code, _out, _err) = run_cli(&config, &args);
+        assert_ne!(code, 0, "{args:?}");
+        assert_eq!(hub.spawns.load(Ordering::SeqCst), 0, "{args:?}");
+    }
+    assert!(!root.join("headless-server.log").exists());
+}
+
+#[test]
+fn cli_new_incomplete_discovery_never_spawns() {
+    let (_base, root) = runtime_root("ipc-autostart-incomplete");
+    let _stalled = stalled_probe_artifact(&root, "stalled");
+    let hub = FakeAutoStartHub::new(Duration::ZERO);
+    let mut config = auto_start_config(&root, hub.spawn_hook(), Duration::from_secs(1));
+    config.discovery_timeout = Duration::from_millis(100);
+    let (code, out, err) = run_cli(&config, &["new", "--name", "blocked"]);
+    assert_eq!(code, EXIT_TIMEOUT, "{err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(
+        err.contains("incomplete") || err.contains("could not be confirmed"),
+        "{err}"
+    );
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 0);
+    assert!(!root.join("headless-server.log").exists());
+}
+
+#[test]
+fn cli_new_concurrent_cold_starts_share_one_auto_started_server() {
+    let (_base, root) = runtime_root("ipc-autostart-race");
+    let hub = FakeAutoStartHub::new(Duration::from_millis(120));
+    let config = auto_start_config(&root, hub.spawn_hook(), Duration::from_secs(3));
+    let config_one = config.clone();
+    let config_two = config.clone();
+    let handle_one = thread::spawn(move || run_cli(&config_one, &["new", "--name", "race-one"]));
+    let handle_two = thread::spawn(move || run_cli(&config_two, &["new", "--name", "race-two"]));
+    let results = [handle_one.join().unwrap(), handle_two.join().unwrap()];
+    let mut instance_ids = Vec::new();
+    let mut names = Vec::new();
+    let mut shell_ids = Vec::new();
+    let mut auto_start_notes = 0usize;
+    for (code, out, err) in &results {
+        assert_eq!(*code, EXIT_OK, "stdout={out:?} stderr={err:?}");
+        assert_eq!(out.trim_end().lines().count(), 1, "{out:?}");
+        let (qualified, name) = out.trim_end().split_once('\t').expect("id<TAB>name");
+        let (instance_id, shell_id) = qualified.split_once(':').expect("qualified id");
+        instance_ids.push(instance_id.to_owned());
+        names.push(name.to_owned());
+        shell_ids.push(shell_id.to_owned());
+        auto_start_notes += err.matches("auto-started headless server").count();
+    }
+    assert_eq!(instance_ids[0], instance_ids[1]);
+    names.sort();
+    assert_eq!(names, ["race-one", "race-two"]);
+    shell_ids.sort();
+    assert_eq!(shell_ids, ["0", "1"]);
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(auto_start_notes, 1, "{results:?}");
+    let discovery = discover_instances_in(&root, Duration::from_secs(2)).unwrap();
+    assert_eq!(discovery.live.len(), 1);
+    assert!(discovery.live[0].is_headless());
+    assert_eq!(discovery.live[0].instance_id().as_str(), instance_ids[0]);
+    hub.shutdown();
+}
+
+#[test]
+fn cli_new_auto_start_spawn_failure_and_early_exit_are_structured() {
+    let (_base, root) = runtime_root("ipc-autostart-spawn-fail");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
+    let spawn = TestAutoStartSpawn(Arc::new(
+        move |_, _| -> io::Result<Box<dyn TestAutoStartProcess>> {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("simulated spawn failure"))
+        },
+    ));
+    let config = auto_start_config(&root, spawn, Duration::from_secs(1));
+    let log_path = root.join("headless-server.log");
+    fs::write(&log_path, b"old server log\n").unwrap();
+    let (code, out, err) = run_cli(&config, &["new", "--name", "spawnfail"]);
+    assert_eq!(code, EXIT_REQUEST, "{err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(err.contains("spawn failed"), "{err}");
+    assert!(err.contains("simulated spawn failure"), "{err}");
+    assert!(err.contains(&log_path.display().to_string()), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.starts_with("old server log\n"), "{log:?}");
+    assert!(log.contains("spawn failed"), "{log:?}");
+    assert!(discover_instances_in(&root, Duration::from_secs(1))
+        .unwrap()
+        .live
+        .is_empty());
+
+    let (_base2, root2) = runtime_root("ipc-autostart-early-exit");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
+    let spawn = TestAutoStartSpawn(Arc::new(
+        move |_, _| -> io::Result<Box<dyn TestAutoStartProcess>> {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeAutoStartProcess {
+                pid: 424200,
+                status: Some("exit status: 7".into()),
+                ignore_kill: false,
+                kill_called: None,
+            }))
+        },
+    ));
+    let config = auto_start_config(&root2, spawn, Duration::from_secs(1));
+    let log_path = root2.join("headless-server.log");
+    let (code, out, err) = run_cli(&config, &["new", "--name", "earlyexit"]);
+    assert_eq!(code, EXIT_REQUEST, "{err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(err.contains("exited during startup"), "{err}");
+    assert!(err.contains("exit status: 7"), "{err}");
+    assert!(err.contains(&log_path.display().to_string()), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cli_new_auto_start_timeout_is_structured_and_cleans_up_spawned_child() {
+    let (_base, root) = runtime_root("ipc-autostart-timeout");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let killed = Arc::new(AtomicBool::new(false));
+    let calls_hook = Arc::clone(&calls);
+    let killed_hook = Arc::clone(&killed);
+    let spawn = TestAutoStartSpawn(Arc::new(
+        move |_, _| -> io::Result<Box<dyn TestAutoStartProcess>> {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeAutoStartProcess {
+                pid: 424242,
+                status: None,
+                ignore_kill: false,
+                kill_called: Some(Arc::clone(&killed_hook)),
+            }))
+        },
+    ));
+    let config = auto_start_config(&root, spawn, Duration::from_millis(120));
+    let log_path = root.join("headless-server.log");
+    let (code, out, err) = run_cli(&config, &["new", "--name", "timeout"]);
+    assert_eq!(code, EXIT_TIMEOUT, "{err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(err.contains("did not become ready"), "{err}");
+    assert!(err.contains("terminated"), "{err}");
+    assert!(err.contains("424242"), "{err}");
+    assert!(err.contains(&log_path.display().to_string()), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(killed.load(Ordering::SeqCst));
+    assert!(discover_instances_in(&root, Duration::from_secs(1))
+        .unwrap()
+        .live
+        .is_empty());
+
+    let (_base2, root2) = runtime_root("ipc-autostart-unresponsive");
+    let killed = Arc::new(AtomicBool::new(false));
+    let killed_hook = Arc::clone(&killed);
+    let spawn = TestAutoStartSpawn(Arc::new(
+        move |_, _| -> io::Result<Box<dyn TestAutoStartProcess>> {
+            Ok(Box::new(FakeAutoStartProcess {
+                pid: 424243,
+                status: None,
+                ignore_kill: true,
+                kill_called: Some(Arc::clone(&killed_hook)),
+            }))
+        },
+    ));
+    let config = auto_start_config(&root2, spawn, Duration::from_millis(120));
+    let log_path = root2.join("headless-server.log");
+    let (code, out, err) = run_cli(&config, &["new", "--name", "unresponsive"]);
+    assert_eq!(code, EXIT_TIMEOUT, "{err}");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(err.contains("still running"), "{err}");
+    assert!(err.contains("424243"), "{err}");
+    assert!(err.contains(&log_path.display().to_string()), "{err}");
+    assert!(killed.load(Ordering::SeqCst));
 }

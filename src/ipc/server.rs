@@ -404,7 +404,7 @@ impl ServerContext {
     }
 }
 
-fn prepare_runtime_root(root: &Path) -> io::Result<()> {
+pub(crate) fn prepare_runtime_root(root: &Path) -> io::Result<()> {
     match fs::symlink_metadata(root) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

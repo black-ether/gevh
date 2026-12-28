@@ -12,14 +12,18 @@ gevh terminal capture <selector> [--wait <seconds>] [--json]
 gevh terminal run <selector> <text> [--wait <seconds>] [--json]
 gevh terminal send <selector> <text> [--json]
 gevh terminal key <selector> <key> [--json]
-gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]
+gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
 gevh terminal kill <selector> [--json]
 gevh terminal server stop [<selector>] [--json]
 ```
 
-A gevh instance must already be running; these commands are short-lived
-clients of it and never start the TUI. Use `gevh --headless` to start a
-terminal server without a window; a TUI instance is not required.
+These commands are short-lived clients of a running gevh instance and never
+start the TUI. Use `gevh --headless` to start a terminal server without a
+window; a TUI instance is not required. `terminal new` is the one exception
+that can start a server for you: from a cold start it auto-starts a detached
+headless server (see below). Every other terminal command, including `list`,
+`capture`, `run`, `send`, `key`, `kill` and `server stop`, keeps the no-instance
+behavior (exit code 3) and never spawns a server.
 
 ## Headless server
 
@@ -55,7 +59,41 @@ rules, removes the IPC descriptor, and exits 0. Unix headless instances also
 perform this cleanup on SIGINT or SIGTERM; Windows handles console Ctrl+C (and
 Ctrl+Break).
 
-The same-user trust boundary below is unchanged by headless mode.
+## Auto-start from `terminal new`
+
+When `terminal new` runs and discovery is complete with zero live instances, it
+starts a headless server itself: it spawns the current `gevh` executable with
+`--headless` detached from the launcher, waits a bounded five seconds for that
+server to be discoverable and probe-verified, notes the auto-started instance
+id on stderr (stdout receipts stay machine-clean in plain and `--json` form),
+and then creates the terminal exactly as if the server had already been
+running. The server is an ordinary headless instance: it is marked headless by
+`list`, stops cleanly with `gevh terminal server stop`, has no idle auto-exit,
+and its terminals survive the launching shell closing.
+
+Auto-start is opt-out: `gevh terminal new --no-auto-start ...` restores the
+previous behavior exactly and exits 3 with no server running. Incomplete
+discovery never auto-starts because uniqueness cannot be established, and
+multiple live instances remain ambiguous rather than starting another server.
+
+Concurrent cold-start `terminal new` calls serialize spawn and readiness under
+an OS file lock (`headless-autostart.lock` in the runtime root; `File::try_lock`
+with bounded retry). The lock holder re-runs discovery after acquiring the lock
+and after spawning, and a later waiter re-discovers the winner's server instead
+of spawning a second. Lock release follows OS file-lock semantics, so a crashed
+holder cannot wedge future auto-starts. Server stdin is null, stdout and stderr
+are appended to `<runtime-root>/headless-server.log` (the log is never
+truncated across starts), the server inherits the client's working directory
+and environment, and it is detached (Windows `CREATE_NO_WINDOW |
+DETACHED_PROCESS`; Unix new session/process group) so closing the launcher
+shell or pressing Ctrl+C there does not kill it.
+
+Auto-start failures are structured and non-zero, create no terminal, and name
+the log path. If the server exits during startup or exceeds the readiness
+timeout, the command terminates the server it spawned; if an unresponsive child
+still remains alive, the error names its pid instead of silently orphaning it.
+
+The same-user trust boundary below is unchanged by headless mode or auto-start.
 
 ## Selectors
 
@@ -95,7 +133,10 @@ terminal identity even if its name changes meanwhile.
   collisions; omitted names use automatic unique naming. `--cwd` must be an
   existing directory. Geometry defaults to 160x48 and must be non-zero
   within 4096x2048 and 2M cells. Creating a terminal requires exactly one
-  running instance; multiple instances are rejected as ambiguous.
+  running instance; multiple instances are rejected as ambiguous. With no
+  running instance and complete discovery, `new` auto-starts a detached
+  headless server first (noted on stderr, never stdout); `--no-auto-start`
+  disables this and restores exit code 3.
 - `kill` resolves one selector and terminates that terminal (or dismisses
   an exited/unavailable entry) without confirmation; its receipt names the
   canonical terminal id.

@@ -2143,7 +2143,12 @@ fn cli_terminal_new_without_instance_uses_no_instance_diagnostic() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_terminal_cli_with(
-        &["new".into(), "--name".into(), "orphan".into()],
+        &[
+            "new".into(),
+            "--name".into(),
+            "orphan".into(),
+            "--no-auto-start".into(),
+        ],
         &config,
         &mut out,
         &mut err,

@@ -2,8 +2,13 @@
 //! output formatting. Commands run before interactive terminal initialization.
 
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Child, Command, Stdio};
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -61,6 +66,19 @@ pub const INVENTORY_AGGREGATE_TIMEOUT: Duration = DEFAULT_CLIENT_TIMEOUT;
 /// Per-instance bound within the aggregate inventory deadline.
 pub const INVENTORY_INSTANCE_TIMEOUT: Duration = Duration::from_millis(500);
 
+const AUTO_START_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTO_START_LOCK_TIMEOUT: Duration = Duration::from_secs(6);
+const AUTO_START_LOCK_RETRY: Duration = Duration::from_millis(25);
+const AUTO_START_POLL: Duration = Duration::from_millis(25);
+const AUTO_START_KILL_WAIT: Duration = Duration::from_millis(500);
+const AUTO_START_LOCK_FILE: &str = "headless-autostart.lock";
+const HEADLESS_LOG_FILE: &str = "headless-server.log";
+
+#[cfg(unix)]
+extern "C" {
+    fn setsid() -> i32;
+}
+
 const TERMINAL_HELP: &str = "\
 gevh terminal — access and control terminals of running gevh instances
 
@@ -70,7 +88,7 @@ USAGE:
   gevh terminal run <selector> <text> [--wait <seconds>] [--json]
   gevh terminal send <selector> <text> [--json]
   gevh terminal key <selector> <key> [--json]
-  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--json] [-- <argv>...]
+  gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
   gevh terminal kill <selector> [--json]
   gevh terminal server stop [<selector>] [--json]
 
@@ -104,9 +122,15 @@ it executes argv[0] directly with argv[1..] as arguments and no shell wrapping.
 automatic unique naming. `--cwd` must be an existing directory. Geometry
 defaults to 160x48 and must be non-zero within 4096x2048 and 2M cells. Creating
 a terminal requires exactly one running instance; multiple instances are
-rejected as ambiguous. `kill` resolves one selector and terminates that
-terminal (or dismisses an exited/unavailable entry) without confirmation; its
-receipt names the canonical terminal id.
+rejected as ambiguous. When discovery is complete and no instance is running,
+`new` auto-starts a detached headless server, waits up to about five seconds
+for it to become discoverable, notes the auto-started instance id on stderr
+(keeping stdout receipt clean), and then creates the terminal. `--no-auto-start`
+disables this and restores the exit-3 no-instance behavior. Other commands
+never auto-start. The headless server log is appended to
+`<runtime-root>/headless-server.log`. `kill` resolves one selector and
+terminates that terminal (or dismisses an exited/unavailable entry) without
+confirmation; its receipt names the canonical terminal id.
 `server stop` stops one running gevh instance after terminating all terminals it
 owns and removing its IPC descriptor. With no selector it requires exactly one
 running instance and rejects multiple instances as ambiguous, naming them; a
@@ -147,6 +171,7 @@ pub enum TerminalCommand {
         columns: u16,
         rows: u16,
         argv: Vec<String>,
+        auto_start: bool,
         json: bool,
     },
     Kill {
@@ -379,6 +404,7 @@ fn parse_new_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError
     let mut cwd: Option<PathBuf> = None;
     let mut columns: Option<u16> = None;
     let mut rows: Option<u16> = None;
+    let mut auto_start = true;
     let mut json = false;
     let mut argv = Vec::new();
     let mut literal = false;
@@ -404,6 +430,15 @@ fn parse_new_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError
                 ));
             }
             json = true;
+            continue;
+        }
+        if text == "--no-auto-start" {
+            if !auto_start {
+                return Err(CliParseError::new(
+                    "duplicate option `--no-auto-start` for `terminal new`",
+                ));
+            }
+            auto_start = false;
             continue;
         }
         if text == "--name" || text.starts_with("--name=") {
@@ -515,6 +550,7 @@ fn parse_new_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError
         columns,
         rows,
         argv,
+        auto_start,
         json,
     })
 }
@@ -742,6 +778,26 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
     }
 }
 
+#[cfg(test)]
+pub(crate) trait TestAutoStartProcess {
+    fn id(&self) -> u32;
+    fn try_wait(&mut self) -> io::Result<Option<String>>;
+    fn kill(&mut self) -> io::Result<()>;
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestAutoStartSpawn(
+    pub(crate) Arc<dyn Fn(&Path, &Path) -> io::Result<Box<dyn TestAutoStartProcess>> + Send + Sync>,
+);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestAutoStartSpawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestAutoStartSpawn")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CliConfig {
     /// Explicit runtime root, used by tests; `None` resolves the environment
@@ -751,6 +807,12 @@ pub struct CliConfig {
     pub inventory_aggregate_timeout: Duration,
     pub inventory_instance_timeout: Duration,
     pub capture_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) auto_start_spawn: Option<TestAutoStartSpawn>,
+    #[cfg(test)]
+    pub(crate) auto_start_timeout: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) auto_start_lock_timeout: Option<Duration>,
 }
 
 impl Default for CliConfig {
@@ -761,6 +823,12 @@ impl Default for CliConfig {
             inventory_aggregate_timeout: INVENTORY_AGGREGATE_TIMEOUT,
             inventory_instance_timeout: INVENTORY_INSTANCE_TIMEOUT,
             capture_timeout: DEFAULT_CLIENT_TIMEOUT,
+            #[cfg(test)]
+            auto_start_spawn: None,
+            #[cfg(test)]
+            auto_start_timeout: None,
+            #[cfg(test)]
+            auto_start_lock_timeout: None,
         }
     }
 }
@@ -864,8 +932,11 @@ pub fn run_terminal_cli_with<W: Write, E: Write>(
             columns,
             rows,
             argv,
+            auto_start,
             json,
-        } => run_new(config, name, cwd, columns, rows, argv, json, out, err),
+        } => run_new(
+            config, name, cwd, columns, rows, argv, auto_start, json, out, err,
+        ),
         TerminalCommand::Kill { terminal, json } => run_kill(config, &terminal, json, out, err),
         TerminalCommand::ServerStop { selector, json } => {
             run_server_stop(config, selector.as_deref(), json, out, err)
@@ -1999,6 +2070,656 @@ fn write_created_receipt<W: Write, E: Write>(
     EXIT_OK
 }
 
+fn auto_start_timeout(config: &CliConfig) -> Duration {
+    #[cfg(not(test))]
+    let _ = config;
+    #[cfg(test)]
+    if let Some(timeout) = config.auto_start_timeout {
+        return timeout;
+    }
+    AUTO_START_TIMEOUT
+}
+
+fn auto_start_lock_timeout(config: &CliConfig) -> Duration {
+    #[cfg(not(test))]
+    let _ = config;
+    #[cfg(test)]
+    if let Some(timeout) = config.auto_start_lock_timeout {
+        return timeout;
+    }
+    AUTO_START_LOCK_TIMEOUT
+}
+
+fn configured_runtime_root(config: &CliConfig) -> PathBuf {
+    let root = match &config.runtime_root {
+        Some(root) => root.clone(),
+        None => crate::temp::runtime_root(),
+    };
+    std::path::absolute(&root).unwrap_or(root)
+}
+
+fn open_autostart_lock(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        match crate::ipc::create_owned_file_new(path, true, true) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+struct AutoStartLock {
+    _file: File,
+}
+
+impl AutoStartLock {
+    fn acquire(path: &Path, timeout: Duration) -> io::Result<Self> {
+        let file = open_autostart_lock(path)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("timed out waiting for auto-start lock {}", path.display()),
+                        ));
+                    }
+                    let sleep = AUTO_START_LOCK_RETRY.min(deadline.saturating_duration_since(now));
+                    std::thread::sleep(sleep);
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+}
+
+fn open_headless_log(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(windows)]
+mod windows_spawn {
+    use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::mem::{size_of, size_of_val};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    };
+
+    pub(super) struct WindowsChild {
+        handle: HANDLE,
+        pid: u32,
+    }
+
+    impl WindowsChild {
+        pub(super) fn id(&self) -> u32 {
+            self.pid
+        }
+
+        pub(super) fn try_wait(&mut self) -> io::Result<Option<String>> {
+            let result = unsafe { WaitForSingleObject(self.handle, 0) };
+            if result == WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            if result != WAIT_OBJECT_0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut code = 0u32;
+            if unsafe { GetExitCodeProcess(self.handle, &mut code) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(format!("exit code {code}")))
+        }
+
+        pub(super) fn kill(&mut self) -> io::Result<()> {
+            if unsafe { TerminateProcess(self.handle, 1) } == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(5) || self.try_wait()?.is_none() {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for WindowsChild {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    struct AttributeList {
+        storage: Vec<usize>,
+    }
+
+    impl AttributeList {
+        fn new(handles: &[HANDLE]) -> io::Result<Self> {
+            let mut size = 0usize;
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            }
+            if size == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let words = size.div_ceil(size_of::<usize>());
+            let mut storage = vec![0usize; words];
+            let pointer = storage.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+            if unsafe { InitializeProcThreadAttributeList(pointer, 1, 0, &mut size) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let list = Self { storage };
+            let updated = unsafe {
+                UpdateProcThreadAttribute(
+                    list.as_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr() as *const c_void,
+                    size_of_val(handles),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if updated == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(list)
+        }
+
+        fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.storage.as_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
+        }
+    }
+
+    impl Drop for AttributeList {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(
+                    self.storage.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
+                );
+            }
+        }
+    }
+
+    pub(super) fn spawn(exe: &Path, cwd: &Path, log: &File) -> io::Result<WindowsChild> {
+        let nul = OpenOptions::new().read(true).open(r"\\.\NUL")?;
+        let err_log = log.try_clone()?;
+        let handles = [
+            nul.as_raw_handle() as HANDLE,
+            log.as_raw_handle() as HANDLE,
+            err_log.as_raw_handle() as HANDLE,
+        ];
+        for handle in handles {
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let attributes = AttributeList::new(&handles)?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[2];
+        startup.lpAttributeList = attributes.as_ptr();
+
+        let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut command_line: Vec<u16> = Vec::new();
+        command_line.push(b'"' as u16);
+        command_line.extend(exe.as_os_str().encode_wide());
+        command_line.push(b'"' as u16);
+        command_line.push(b' ' as u16);
+        command_line.extend("--headless".encode_utf16());
+        command_line.push(0);
+        let cwd_wide: Vec<u16> = cwd.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut info = PROCESS_INFORMATION::default();
+        let created = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                command_line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_NO_WINDOW | DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                cwd_wide.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            CloseHandle(info.hThread);
+        }
+        Ok(WindowsChild {
+            handle: info.hProcess,
+            pid: info.dwProcessId,
+        })
+    }
+}
+
+enum ServerProcess {
+    #[cfg(unix)]
+    Child(Child),
+    #[cfg(windows)]
+    Child(windows_spawn::WindowsChild),
+    #[cfg(test)]
+    Test(Box<dyn TestAutoStartProcess>),
+}
+
+impl ServerProcess {
+    fn id(&self) -> u32 {
+        match self {
+            #[cfg(unix)]
+            Self::Child(child) => child.id(),
+            #[cfg(windows)]
+            Self::Child(child) => child.id(),
+            #[cfg(test)]
+            Self::Test(process) => process.id(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<String>> {
+        match self {
+            #[cfg(unix)]
+            Self::Child(child) => child
+                .try_wait()
+                .map(|status| status.map(|status| status.to_string())),
+            #[cfg(windows)]
+            Self::Child(child) => child.try_wait(),
+            #[cfg(test)]
+            Self::Test(process) => process.try_wait(),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Child(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Child(child) => child.kill(),
+            #[cfg(test)]
+            Self::Test(process) => process.kill(),
+        }
+    }
+}
+
+fn spawn_detached_headless(
+    config: &CliConfig,
+    root: &Path,
+    log_path: &Path,
+) -> io::Result<ServerProcess> {
+    let mut log = open_headless_log(log_path)?;
+    let _ = root;
+    #[cfg(not(test))]
+    let _ = config;
+    let header = format!(
+        "gevh: auto-starting headless server (client pid {})\n",
+        std::process::id()
+    );
+    log.write_all(header.as_bytes())?;
+    #[cfg(test)]
+    if let Some(hook) = &config.auto_start_spawn {
+        let result = hook.0(root, log_path);
+        if let Err(error) = &result {
+            let _ = writeln!(log, "gevh: auto-start spawn failed: {error}");
+        }
+        return result.map(ServerProcess::Test);
+    }
+    let exe = std::env::current_exe()?;
+    let cwd = std::env::current_dir()?;
+    #[cfg(windows)]
+    let result = windows_spawn::spawn(&exe, &cwd, &log).map(ServerProcess::Child);
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::process::CommandExt;
+        let stdout = log.try_clone()?;
+        let stderr = log.try_clone()?;
+        let mut command = Command::new(&exe);
+        command.arg("--headless");
+        command.current_dir(cwd);
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::from(stdout));
+        command.stderr(Stdio::from(stderr));
+        unsafe {
+            command.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().map(ServerProcess::Child)
+    };
+    match result {
+        Ok(child) => Ok(child),
+        Err(error) => {
+            let _ = writeln!(log, "gevh: auto-start spawn failed: {error}");
+            Err(error)
+        }
+    }
+}
+
+fn wait_for_process_exit(process: &mut ServerProcess, timeout: Duration) -> bool {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    loop {
+        match process.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => {}
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(now)));
+    }
+}
+
+fn terminate_spawned_process(process: &mut ServerProcess) {
+    let _ = process.kill();
+    let _ = wait_for_process_exit(process, AUTO_START_KILL_WAIT);
+}
+
+fn write_auto_start_timeout_error<E: Write>(
+    process: &mut ServerProcess,
+    pid: u32,
+    timeout: Duration,
+    log_path: &Path,
+    last_incomplete: Option<DiscoveryIncomplete>,
+    last_discovery_error: Option<&str>,
+    err: &mut E,
+) -> i32 {
+    let mut detail = String::new();
+    if let Some(incomplete) = last_incomplete {
+        detail.push_str(&format!("; discovery remained incomplete: {incomplete}"));
+    }
+    if let Some(error) = last_discovery_error {
+        detail.push_str(&format!("; last discovery error: {error}"));
+    }
+    match process.try_wait() {
+        Ok(Some(status)) => {
+            let _ = writeln!(
+                err,
+                "gevh: auto-started headless server (pid {pid}) exited during startup ({status}){detail}; log: {}",
+                log_path.display()
+            );
+            return EXIT_REQUEST;
+        }
+        _ => {}
+    }
+    let kill_result = process.kill();
+    let exited_after_kill =
+        kill_result.is_ok() && wait_for_process_exit(process, AUTO_START_KILL_WAIT);
+    if exited_after_kill {
+        let _ = writeln!(
+            err,
+            "gevh: auto-started headless server (pid {pid}) did not become ready within {:.1}s and was terminated{detail}; log: {}",
+            timeout.as_secs_f64(),
+            log_path.display()
+        );
+        return EXIT_TIMEOUT;
+    }
+    match process.try_wait() {
+        Ok(Some(status)) => {
+            let _ = writeln!(
+                err,
+                "gevh: auto-started headless server (pid {pid}) exited during startup ({status}){detail}; log: {}",
+                log_path.display()
+            );
+            EXIT_REQUEST
+        }
+        Ok(None) => {
+            let kill_detail = match kill_result {
+                Ok(()) => String::new(),
+                Err(error) => format!("; termination failed: {error}"),
+            };
+            let _ = writeln!(
+                err,
+                "gevh: auto-started headless server (pid {pid}) did not become ready within {:.1}s and is still running unresponsive{kill_detail}{detail}; log: {}",
+                timeout.as_secs_f64(),
+                log_path.display()
+            );
+            EXIT_TIMEOUT
+        }
+        Err(error) => {
+            let _ = writeln!(
+                err,
+                "gevh: auto-started headless server (pid {pid}) did not become ready within {:.1}s and its process state could not be confirmed ({error}){detail}; log: {}",
+                timeout.as_secs_f64(),
+                log_path.display()
+            );
+            EXIT_TIMEOUT
+        }
+    }
+}
+
+fn wait_for_auto_started_server<E: Write>(
+    config: &CliConfig,
+    root: &Path,
+    log_path: &Path,
+    process: &mut ServerProcess,
+    err: &mut E,
+) -> Result<DiscoveredInstance, i32> {
+    let timeout = auto_start_timeout(config);
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    let pid = process.id();
+    let mut last_incomplete = None;
+    let mut last_discovery_error: Option<String> = None;
+    loop {
+        match process.try_wait() {
+            Ok(Some(status)) => {
+                let _ = writeln!(
+                    err,
+                    "gevh: auto-started headless server (pid {pid}) exited during startup ({status}); log: {}",
+                    log_path.display()
+                );
+                return Err(EXIT_REQUEST);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                terminate_spawned_process(process);
+                let _ = writeln!(
+                    err,
+                    "gevh: cannot monitor auto-started headless server (pid {pid}): {error}; log: {}",
+                    log_path.display()
+                );
+                return Err(EXIT_REQUEST);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(write_auto_start_timeout_error(
+                process,
+                pid,
+                timeout,
+                log_path,
+                last_incomplete,
+                last_discovery_error.as_deref(),
+                err,
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let probe_timeout = config.discovery_timeout.min(remaining);
+        match discover_instances_in(root, probe_timeout) {
+            Ok(outcome) => {
+                last_incomplete = outcome.incomplete;
+                if outcome.incomplete.is_none() {
+                    if let Some(instance) = outcome
+                        .live
+                        .iter()
+                        .find(|instance| instance.descriptor().pid == pid)
+                    {
+                        if outcome.live.len() > 1 {
+                            write_new_ambiguous_error(&outcome.live, err);
+                            terminate_spawned_process(process);
+                            return Err(EXIT_USAGE);
+                        }
+                        match process.try_wait() {
+                            Ok(Some(status)) => {
+                                let _ = writeln!(
+                                    err,
+                                    "gevh: auto-started headless server (pid {pid}) exited during startup ({status}); log: {}",
+                                    log_path.display()
+                                );
+                                return Err(EXIT_REQUEST);
+                            }
+                            Ok(None) => return Ok(instance.clone()),
+                            Err(error) => {
+                                terminate_spawned_process(process);
+                                let _ = writeln!(
+                                    err,
+                                    "gevh: cannot monitor auto-started headless server (pid {pid}): {error}; log: {}",
+                                    log_path.display()
+                                );
+                                return Err(EXIT_REQUEST);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(DiscoveryError::Deadline) => {}
+            Err(error) => last_discovery_error = Some(error.to_string()),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            continue;
+        }
+        let sleep = AUTO_START_POLL.min(deadline.saturating_duration_since(now));
+        std::thread::sleep(sleep);
+    }
+}
+
+fn write_new_ambiguous_error<E: Write>(live: &[DiscoveredInstance], err: &mut E) {
+    let ids = live
+        .iter()
+        .map(|instance| instance.instance_id().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        err,
+        "gevh: terminal new is ambiguous; matches {} running instances ({ids})",
+        live.len()
+    );
+}
+
+fn auto_start_headless<E: Write>(
+    config: &CliConfig,
+    err: &mut E,
+) -> Result<(DiscoveredInstance, bool), i32> {
+    let root = configured_runtime_root(config);
+    if let Err(error) = super::server::prepare_runtime_root(&root) {
+        let _ = writeln!(
+            err,
+            "gevh: cannot auto-start headless server: cannot prepare runtime root {}: {error}",
+            root.display()
+        );
+        return Err(EXIT_DISCOVERY);
+    }
+    let lock_path = root.join(AUTO_START_LOCK_FILE);
+    let _lock = match AutoStartLock::acquire(&lock_path, auto_start_lock_timeout(config)) {
+        Ok(lock) => lock,
+        Err(error) => {
+            let _ = writeln!(
+                err,
+                "gevh: cannot auto-start headless server: cannot acquire lock {}: {error}",
+                lock_path.display()
+            );
+            return Err(if error.kind() == io::ErrorKind::TimedOut {
+                EXIT_TIMEOUT
+            } else {
+                EXIT_REQUEST
+            });
+        }
+    };
+    let discovery = match discover_for_cli(config, err) {
+        Ok(discovery) => discovery,
+        Err(code) => return Err(code),
+    };
+    if let Some(incomplete) = discovery.incomplete {
+        write_incomplete_line(err, incomplete);
+    }
+    if discovery.live.len() > 1 {
+        write_new_ambiguous_error(&discovery.live, err);
+        return Err(EXIT_USAGE);
+    }
+    if let Some(incomplete) = discovery.incomplete {
+        if discovery.live.is_empty() {
+            let _ = writeln!(
+                err,
+                "gevh: no running gevh instance could be confirmed because discovery was incomplete ({incomplete})"
+            );
+        } else {
+            let _ = writeln!(
+                err,
+                "gevh: terminal new cannot target an instance safely while discovery is incomplete ({incomplete}); uniqueness cannot be established"
+            );
+        }
+        return Err(incomplete_exit(incomplete));
+    }
+    if let Some(instance) = discovery.live.first() {
+        return Ok((instance.clone(), false));
+    }
+    let log_path = root.join(HEADLESS_LOG_FILE);
+    let mut process = match spawn_detached_headless(config, &root, &log_path) {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = writeln!(
+                err,
+                "gevh: cannot auto-start headless server: spawn failed: {error}; log: {}",
+                log_path.display()
+            );
+            return Err(EXIT_REQUEST);
+        }
+    };
+    let instance = wait_for_auto_started_server(config, &root, &log_path, &mut process, err)?;
+    drop(process);
+    Ok((instance, true))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_new<W: Write, E: Write>(
     config: &CliConfig,
@@ -2007,6 +2728,7 @@ fn run_new<W: Write, E: Write>(
     columns: u16,
     rows: u16,
     argv: Vec<String>,
+    auto_start: bool,
     json: bool,
     out: &mut W,
     err: &mut E,
@@ -2019,8 +2741,7 @@ fn run_new<W: Write, E: Write>(
     if let Some(incomplete) = discovery_incomplete {
         write_incomplete_line(err, incomplete);
     }
-    let live = &discovery.live;
-    if live.is_empty() {
+    let auto_started_instance = if discovery.live.is_empty() {
         if let Some(incomplete) = discovery_incomplete {
             let _ = writeln!(
                 err,
@@ -2028,20 +2749,34 @@ fn run_new<W: Write, E: Write>(
             );
             return incomplete_exit(incomplete);
         }
-        let _ = writeln!(err, "gevh: no running gevh instances");
-        return EXIT_NO_INSTANCES;
-    }
+        if !auto_start {
+            let _ = writeln!(err, "gevh: no running gevh instances");
+            return EXIT_NO_INSTANCES;
+        }
+        match auto_start_headless(config, err) {
+            Ok((instance, spawned)) => {
+                if spawned {
+                    let log_path = configured_runtime_root(config).join(HEADLESS_LOG_FILE);
+                    let _ = writeln!(
+                        err,
+                        "gevh: auto-started headless server {} (log: {})",
+                        instance.instance_id(),
+                        log_path.display()
+                    );
+                }
+                Some(instance)
+            }
+            Err(code) => return code,
+        }
+    } else {
+        None
+    };
+    let live: &[DiscoveredInstance] = match auto_started_instance.as_ref() {
+        Some(instance) => std::slice::from_ref(instance),
+        None => &discovery.live,
+    };
     if live.len() > 1 {
-        let ids = live
-            .iter()
-            .map(|instance| instance.instance_id().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(
-            err,
-            "gevh: terminal new is ambiguous; matches {} running instances ({ids})",
-            live.len()
-        );
+        write_new_ambiguous_error(live, err);
         return EXIT_USAGE;
     }
     if let Some(incomplete) = discovery_incomplete {
@@ -2690,6 +3425,7 @@ mod tests {
                 columns: 160,
                 rows: 48,
                 argv: Vec::new(),
+                auto_start: true,
                 json: false,
             }
         );
@@ -2721,6 +3457,7 @@ mod tests {
                     "literal".into(),
                     "--help".into()
                 ],
+                auto_start: true,
                 json: true,
             }
         );
@@ -2742,7 +3479,21 @@ mod tests {
                 json: true,
             }
         );
+        assert_eq!(
+            parse_terminal_command(&args(&["new", "--no-auto-start"])).unwrap(),
+            TerminalCommand::New {
+                name: None,
+                cwd: None,
+                columns: 160,
+                rows: 48,
+                argv: Vec::new(),
+                auto_start: false,
+                json: false,
+            }
+        );
         for invalid in [
+            vec!["new", "--no-auto-start", "--no-auto-start"],
+            vec!["new", "--no-auto-start=true"],
             vec!["new", "--name"],
             vec!["new", "--name", "one", "--name=two"],
             vec!["new", "--name", ""],
