@@ -384,9 +384,142 @@ fn now_utc_rfc3339() -> String {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
+fn signal_number_for_name(name: &str) -> Option<u32> {
+    match name {
+        "SIGHUP" => Some(1),
+        "SIGINT" => Some(2),
+        "SIGQUIT" => Some(3),
+        "SIGILL" => Some(4),
+        "SIGTRAP" => Some(5),
+        "SIGABRT" => Some(6),
+        "SIGBUS" => Some(if cfg!(target_os = "macos") { 10 } else { 7 }),
+        "SIGFPE" => Some(8),
+        "SIGKILL" => Some(9),
+        "SIGUSR1" => Some(if cfg!(target_os = "macos") { 30 } else { 10 }),
+        "SIGSEGV" => Some(11),
+        "SIGUSR2" => Some(if cfg!(target_os = "macos") { 31 } else { 12 }),
+        "SIGPIPE" => Some(13),
+        "SIGALRM" => Some(14),
+        "SIGTERM" => Some(15),
+        "SIGCHLD" => Some(if cfg!(target_os = "macos") { 20 } else { 17 }),
+        "SIGCONT" => Some(if cfg!(target_os = "macos") { 19 } else { 18 }),
+        "SIGSTOP" => Some(if cfg!(target_os = "macos") { 17 } else { 19 }),
+        "SIGTSTP" => Some(if cfg!(target_os = "macos") { 18 } else { 20 }),
+        "SIGTTIN" => Some(21),
+        "SIGTTOU" => Some(22),
+        "SIGURG" => Some(if cfg!(target_os = "macos") { 16 } else { 23 }),
+        "SIGXCPU" => Some(24),
+        "SIGXFSZ" => Some(25),
+        "SIGVTALRM" => Some(26),
+        "SIGPROF" => Some(27),
+        "SIGWINCH" => Some(28),
+        "SIGIO" => Some(if cfg!(target_os = "macos") { 23 } else { 29 }),
+        "SIGPWR" => Some(30),
+        "SIGSYS" => Some(if cfg!(target_os = "macos") { 12 } else { 31 }),
+        _ => None,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn signal_name_for_number(number: u32) -> Option<&'static str> {
+    match number {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        3 => Some("SIGQUIT"),
+        4 => Some("SIGILL"),
+        5 => Some("SIGTRAP"),
+        6 => Some("SIGABRT"),
+        7 if !cfg!(target_os = "macos") => Some("SIGBUS"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        10 => Some(if cfg!(target_os = "macos") {
+            "SIGBUS"
+        } else {
+            "SIGUSR1"
+        }),
+        11 => Some("SIGSEGV"),
+        12 => Some(if cfg!(target_os = "macos") {
+            "SIGSYS"
+        } else {
+            "SIGUSR2"
+        }),
+        13 => Some("SIGPIPE"),
+        14 => Some("SIGALRM"),
+        15 => Some("SIGTERM"),
+        16 if cfg!(target_os = "macos") => Some("SIGURG"),
+        17 => Some(if cfg!(target_os = "macos") {
+            "SIGSTOP"
+        } else {
+            "SIGCHLD"
+        }),
+        18 => Some(if cfg!(target_os = "macos") {
+            "SIGTSTP"
+        } else {
+            "SIGCONT"
+        }),
+        19 => Some(if cfg!(target_os = "macos") {
+            "SIGCONT"
+        } else {
+            "SIGSTOP"
+        }),
+        20 => Some(if cfg!(target_os = "macos") {
+            "SIGCHLD"
+        } else {
+            "SIGTSTP"
+        }),
+        21 => Some("SIGTTIN"),
+        22 => Some("SIGTTOU"),
+        23 => Some(if cfg!(target_os = "macos") {
+            "SIGIO"
+        } else {
+            "SIGURG"
+        }),
+        24 => Some("SIGXCPU"),
+        25 => Some("SIGXFSZ"),
+        26 => Some("SIGVTALRM"),
+        27 => Some("SIGPROF"),
+        28 => Some("SIGWINCH"),
+        29 if !cfg!(target_os = "macos") => Some("SIGIO"),
+        30 => Some(if cfg!(target_os = "macos") {
+            "SIGUSR1"
+        } else {
+            "SIGPWR"
+        }),
+        31 => Some(if cfg!(target_os = "macos") {
+            "SIGUSR2"
+        } else {
+            "SIGSYS"
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn terminal_signal_for_number(number: u32) -> TerminalSignal {
+    let name = signal_name_for_number(number)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("SIG{number}"));
+    TerminalSignal {
+        name,
+        number: Some(number),
+    }
+}
+
+#[cfg(any(unix, test))]
 fn parse_unix_signal(raw: &str) -> TerminalSignal {
     let trimmed = raw.trim();
+    // macOS strsignal descriptions carry a numeric suffix such as
+    // "Hangup: 1" or "Killed: 9"; the number is authoritative and the
+    // canonical name is derived from it.
+    if let Some((_, suffix)) = trimmed.rsplit_once(':') {
+        let suffix = suffix.trim();
+        if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Ok(number) = suffix.parse::<u32>() {
+                return terminal_signal_for_number(number);
+            }
+        }
+    }
     let normalized = trimmed.to_ascii_lowercase();
     let canonical = match normalized.as_str() {
         "hangup" | "sighup" => Some("SIGHUP"),
@@ -422,42 +555,9 @@ fn parse_unix_signal(raw: &str) -> TerminalSignal {
         _ => None,
     };
     if let Some(name) = canonical {
-        let number = match name {
-            "SIGHUP" => Some(1),
-            "SIGINT" => Some(2),
-            "SIGQUIT" => Some(3),
-            "SIGILL" => Some(4),
-            "SIGTRAP" => Some(5),
-            "SIGABRT" => Some(6),
-            "SIGBUS" => Some(if cfg!(target_os = "macos") { 10 } else { 7 }),
-            "SIGFPE" => Some(8),
-            "SIGKILL" => Some(9),
-            "SIGUSR1" => Some(if cfg!(target_os = "macos") { 30 } else { 10 }),
-            "SIGSEGV" => Some(11),
-            "SIGUSR2" => Some(if cfg!(target_os = "macos") { 31 } else { 12 }),
-            "SIGPIPE" => Some(13),
-            "SIGALRM" => Some(14),
-            "SIGTERM" => Some(15),
-            "SIGCHLD" => Some(if cfg!(target_os = "macos") { 20 } else { 17 }),
-            "SIGCONT" => Some(if cfg!(target_os = "macos") { 19 } else { 18 }),
-            "SIGSTOP" => Some(if cfg!(target_os = "macos") { 17 } else { 19 }),
-            "SIGTSTP" => Some(if cfg!(target_os = "macos") { 18 } else { 20 }),
-            "SIGTTIN" => Some(21),
-            "SIGTTOU" => Some(22),
-            "SIGURG" => Some(if cfg!(target_os = "macos") { 16 } else { 23 }),
-            "SIGXCPU" => Some(24),
-            "SIGXFSZ" => Some(25),
-            "SIGVTALRM" => Some(26),
-            "SIGPROF" => Some(27),
-            "SIGWINCH" => Some(28),
-            "SIGIO" => Some(if cfg!(target_os = "macos") { 23 } else { 29 }),
-            "SIGPWR" => Some(30),
-            "SIGSYS" => Some(if cfg!(target_os = "macos") { 12 } else { 31 }),
-            _ => None,
-        };
         return TerminalSignal {
             name: name.to_owned(),
-            number,
+            number: signal_number_for_name(name),
         };
     }
     let numeric = trimmed
@@ -465,10 +565,7 @@ fn parse_unix_signal(raw: &str) -> TerminalSignal {
         .or_else(|| trimmed.strip_prefix("signal "))
         .and_then(|value| value.parse::<u32>().ok());
     if let Some(number) = numeric {
-        return TerminalSignal {
-            name: format!("SIG{number}"),
-            number: Some(number),
-        };
+        return terminal_signal_for_number(number);
     }
     let name = trimmed.strip_prefix("SIG").map_or_else(
         || trimmed.to_owned(),
@@ -2099,6 +2196,42 @@ mod exit_status_tests {
         {
             assert!(exit.signal.is_none());
             assert!(!exit.is_signaled());
+        }
+    }
+
+    #[test]
+    fn unix_signal_parser_handles_linux_and_macos_descriptions() {
+        let cases = [
+            ("Hangup", "SIGHUP", 1),
+            ("Interrupt", "SIGINT", 2),
+            ("Quit", "SIGQUIT", 3),
+            ("Killed", "SIGKILL", 9),
+            ("Segmentation fault", "SIGSEGV", 11),
+            ("Broken pipe", "SIGPIPE", 13),
+            ("Alarm clock", "SIGALRM", 14),
+            ("Terminated", "SIGTERM", 15),
+            ("Hangup: 1", "SIGHUP", 1),
+            ("Interrupt: 2", "SIGINT", 2),
+            ("Quit: 3", "SIGQUIT", 3),
+            ("Killed: 9", "SIGKILL", 9),
+            ("Segmentation fault: 11", "SIGSEGV", 11),
+            ("Broken pipe: 13", "SIGPIPE", 13),
+            ("Alarm clock: 14", "SIGALRM", 14),
+            ("Terminated: 15", "SIGTERM", 15),
+            ("Hangup: 15", "SIGTERM", 15),
+            ("Unknown description: 9", "SIGKILL", 9),
+            ("Unknown description: 99", "SIG99", 99),
+        ];
+        for (raw, expected_name, expected_number) in cases {
+            let signal = parse_unix_signal(raw);
+            assert_eq!(
+                signal,
+                TerminalSignal {
+                    name: expected_name.to_owned(),
+                    number: Some(expected_number),
+                },
+                "raw description {raw:?}"
+            );
         }
     }
 }
