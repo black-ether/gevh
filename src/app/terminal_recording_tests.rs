@@ -310,7 +310,8 @@ fn newly_spawned_terminal_gets_a_new_recording_identity() {
 
 fn run_marker(app: &mut App, shell: ShellId, marker: &str) {
     let tab = app.ws.shells.get_mut(&shell).unwrap();
-    tab.paste(&format!(" echo {marker}")).unwrap();
+    let command = format!("echo {marker}");
+    tab.paste(&format!(" {command}")).unwrap();
     tab.key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
@@ -320,10 +321,11 @@ fn run_marker(app: &mut App, shell: ShellId, marker: &str) {
         shell,
         |text| {
             text.lines().any(|line| {
-                // The marker output may share a line with the POSIX
-                // prompt ("# MARKER"); exclude the echoed command line.
+                // The marker output may share a line with the POSIX prompt
+                // ("# MARKER"); exclude the echoed command itself, which can
+                // still carry a shell prompt prefix ("$  echo MARKER").
                 let line = line.trim();
-                line.ends_with(marker) && !line.starts_with("echo")
+                line.ends_with(marker) && !line.contains(&command)
             })
         },
         &format!("shell never printed {marker}"),
