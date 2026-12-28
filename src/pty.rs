@@ -223,6 +223,8 @@ fn take_fail_reader_spawn() -> bool {
 
 #[cfg(unix)]
 mod unix_signals {
+    use std::io;
+
     pub(super) const SIGHUP: i32 = 1;
     pub(super) const SIGKILL: i32 = 9;
 
