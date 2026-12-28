@@ -340,12 +340,24 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     };
     render(&mut terminal, &mut app);
 
+    // A prompt wider than the split pane wraps across rows; when the pane is
+    // zoomed the shell redraws that prompt on SIGWINCH and its line-clearing
+    // can overwrite earlier output (including in normal Gevh use). Use a fixed
+    // short prompt so this test isolates the terminal's own preservation from
+    // shell prompt redraw behavior.
+    let prompt_command = match flavor(&app, shell_b) {
+        ShellFlavor::Posix => "PS1='> '; PROMPT_COMMAND=''",
+        ShellFlavor::Cmd => "prompt $G$S",
+        ShellFlavor::PowerShell => "function prompt { '> ' }",
+    };
+    run_in(&mut app, b, shell_b, prompt_command);
+    wait_quiet(&mut app, shell_b);
+
     let zoom_command = match flavor(&app, shell_b) {
-        // The echoed command must not itself contain the marker: the long
-        // prompt wraps the command line in a narrow split pane, while the
-        // short output line remains intact across zoom reflow.
+        // The echoed command must not itself contain the marker, so finding it
+        // after zoom proves the output survived rather than matching the input.
         ShellFlavor::Posix => "printf 'ZOOM_%s\\n' KEEPS",
-        ShellFlavor::Cmd => "echo ZOOM_%GEVH_ZOOM_EMPTY%KEEPS",
+        ShellFlavor::Cmd => "echo ZOOM_KE^EPS",
         ShellFlavor::PowerShell => "Write-Output ('ZOOM_' + 'KEEPS')",
     };
     run_in(&mut app, b, shell_b, zoom_command);
@@ -360,6 +372,12 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     assert_eq!(app.kind_in(b), before, "the zoomed pane keeps its tab");
     assert_eq!(open_shell_tabs(&app, b), vec![shell_b]);
     assert!(app.ws.shells.contains_key(&shell_b));
+    wait_quiet(&mut app, shell_b);
+    let zoomed_screen = screen(&app, shell_b);
+    assert!(
+        zoomed_screen.contains("ZOOM_KEEPS"),
+        "terminal output did not survive zooming; screen follows:\n{zoomed_screen}"
+    );
 
     app.toggle_zoom();
     render(&mut terminal, &mut app);
@@ -369,35 +387,10 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     assert_eq!(open_shell_tabs(&app, b), vec![shell_b]);
     wait_quiet(&mut app, shell_b);
     let remaining_screen = screen(&app, shell_b);
-    if !remaining_screen.contains("ZOOM_KEEPS") {
-        let history = app.ws.shells[&shell_b].screen_snapshot().history;
-        let retained = retained_terminal_text(&mut app, shell_b);
-        assert!(
-            retained.contains("ZOOM_KEEPS"),
-            "terminal output did not survive the zoom; history={history}; screen follows:\n{remaining_screen}"
-        );
-    }
-}
-
-/// Captures the terminal's visible rows plus all scrollback rows while
-/// preserving the current scroll position.
-fn retained_terminal_text(app: &mut App, shell: ShellId) -> String {
-    let tab = app.ws.shells.get_mut(&shell).expect("terminal is present");
-    let snapshot = tab.screen_snapshot();
-    let original_scrollback = snapshot.scrollback;
-    let mut text = String::new();
-    for offset in 0..=snapshot.history {
-        tab.scroll_to(offset);
-        let snapshot = tab.screen_snapshot();
-        for line in snapshot.lines {
-            for cell in line {
-                text.push_str(&cell.text);
-            }
-            text.push('\n');
-        }
-    }
-    tab.scroll_to(original_scrollback);
-    text
+    assert!(
+        remaining_screen.contains("ZOOM_KEEPS"),
+        "terminal output did not survive unzooming; screen follows:\n{remaining_screen}"
+    );
 }
 
 /// Adds a shell explicitly shared across panes. Nothing a key press or a panel
