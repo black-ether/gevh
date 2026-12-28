@@ -1762,17 +1762,33 @@ mod unix_test_support {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
 
     extern "C" {
         fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
         fn connect(fd: i32, address: *const u8, length: u32) -> i32;
-        fn fcntl(fd: i32, command: i32, ...) -> i32;
         fn close(fd: i32) -> i32;
         fn listen(fd: i32, backlog: i32) -> i32;
     }
+
+    #[cfg(target_os = "macos")]
+    const CONNECT_EAGAIN: i32 = 35;
+    #[cfg(target_os = "macos")]
+    const CONNECT_EINPROGRESS: i32 = 36;
+    #[cfg(target_os = "macos")]
+    const CONNECT_EALREADY: i32 = 37;
+    #[cfg(target_os = "macos")]
+    const CONNECT_ECONNREFUSED: i32 = 61;
+    #[cfg(not(target_os = "macos"))]
+    const CONNECT_EAGAIN: i32 = 11;
+    #[cfg(not(target_os = "macos"))]
+    const CONNECT_EINPROGRESS: i32 = 115;
+    #[cfg(not(target_os = "macos"))]
+    const CONNECT_EALREADY: i32 = 114;
+    #[cfg(not(target_os = "macos"))]
+    const CONNECT_ECONNREFUSED: i32 = 111;
 
     pub(super) struct StalledListener {
         _runtime: crate::temp::RuntimeDir,
@@ -1791,17 +1807,16 @@ mod unix_test_support {
     }
 
     fn nonblocking_connect(endpoint: &str) -> (i32, i32) {
+        let (address, length) = transport::test_socket_address(endpoint).unwrap();
         // SAFETY: AF_UNIX/SOCK_STREAM with no pointer arguments.
         let fd = unsafe { socket(1, 1, 0) };
         assert!(fd >= 0);
-        assert!(unsafe { fcntl(fd, 4, 0x800) } >= 0);
-        let bytes = endpoint.as_bytes();
-        assert!(!bytes.is_empty() && bytes.len() < 107);
-        let mut address = [0u8; 110];
-        address[..2].copy_from_slice(&1i16.to_ne_bytes());
-        address[2..2 + bytes.len()].copy_from_slice(bytes);
+        // SAFETY: fd is a newly created descriptor owned by this stream.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        stream.set_nonblocking(true).unwrap();
+        let fd = stream.into_raw_fd();
         // SAFETY: address is initialized to length bytes of sockaddr_un.
-        let result = unsafe { connect(fd, address.as_ptr(), (2 + bytes.len() + 1) as u32) };
+        let result = unsafe { connect(fd, address.as_ptr(), length) };
         let errno = if result == 0 {
             0
         } else {
@@ -1820,20 +1835,39 @@ mod unix_test_support {
         assert_eq!(unsafe { listen(listener.as_raw_fd(), 1) }, 0);
         let mut pending = Vec::new();
         let mut saturated = false;
-        for _ in 0..16 {
+        for attempt in 0..64 {
             let (fd, errno) = nonblocking_connect(&descriptor.endpoint);
-            if errno == 0 || errno == 11 || errno == 115 {
+            let in_progress = errno == 0
+                || (cfg!(target_os = "macos")
+                    && (errno == CONNECT_EINPROGRESS || errno == CONNECT_EALREADY));
+            let linux_saturation = cfg!(not(target_os = "macos"))
+                && (errno == CONNECT_EINPROGRESS || errno == CONNECT_EALREADY);
+            if in_progress {
                 pending.push(fd);
-                if errno != 0 {
-                    saturated = true;
-                    break;
-                }
+            } else if errno == CONNECT_EAGAIN || linux_saturation {
+                pending.push(fd);
+                saturated = true;
+                break;
+            } else if errno == CONNECT_ECONNREFUSED && !pending.is_empty() {
+                // BSD/Darwin can report a full listen backlog as refused.
+                unsafe { close(fd) };
+                saturated = true;
+                break;
             } else {
                 unsafe { close(fd) };
-                panic!("unexpected nonblocking connect error {errno}");
+                panic!(
+                    "unexpected nonblocking connect error {errno} on attempt {attempt} (pending={}) endpoint={}",
+                    pending.len(),
+                    descriptor.endpoint
+                );
             }
         }
-        assert!(saturated, "listener backlog did not saturate");
+        assert!(
+            saturated,
+            "listener backlog did not saturate after {} pending connections for {}",
+            pending.len(),
+            descriptor.endpoint
+        );
         write_instance_descriptor(runtime.path(), &descriptor).unwrap();
         let instance = DiscoveredInstance::new(runtime.path().to_path_buf(), descriptor);
         StalledListener {

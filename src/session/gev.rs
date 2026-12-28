@@ -1326,6 +1326,10 @@ pub(crate) fn recordings(
             _ => return Err(io::Error::other("invalid gev recording")),
         }
     }
+    // `read_dir` order is filesystem-dependent (for example APFS differs from
+    // ext4/ntfs); sort so duplicate-identity discovery keeps a deterministic
+    // path across platforms.
+    found.sort();
     Ok(found)
 }
 

@@ -329,9 +329,10 @@ fn zooming_a_pane_does_not_change_its_terminal() {
     assert_eq!(app.kind_in(b), before);
     assert_eq!(open_shell_tabs(&app, a), vec![shell_a]);
     assert_eq!(open_shell_tabs(&app, b), vec![shell_b]);
+    let remaining_screen = screen(&app, shell_b);
     assert!(
-        screen(&app, shell_b).contains("ZOOM_KEEPS"),
-        "scrollback survives the zoom"
+        remaining_screen.contains("ZOOM_KEEPS"),
+        "scrollback survives the zoom; screen follows:\n{remaining_screen}"
     );
 }
 

@@ -191,6 +191,35 @@ fn socket_address(endpoint: &str) -> io::Result<([u8; sys::SOCKADDR_UN_LEN], u32
     Ok((address, length))
 }
 
+#[cfg(test)]
+pub(crate) fn socket_address_for_test(endpoint: &str) -> io::Result<(Vec<u8>, u32)> {
+    socket_address(endpoint).map(|(address, length)| (address.to_vec(), length))
+}
+
+fn address_diagnostics(address: &[u8], length: u32, path_len: usize) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "path_len={path_len} sockaddr_len={length} sun_len={} sun_family={}",
+            address[0], address[1]
+        )
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        format!(
+            "path_len={path_len} sockaddr_len={length} sun_family={}",
+            u16::from_ne_bytes([address[0], address[1]])
+        )
+    }
+}
+
+fn annotate_error(stage: &str, endpoint: &str, detail: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("Unix IPC {stage} endpoint={endpoint} {detail}: {error}"),
+    )
+}
+
 fn timeout_millis(remaining: Duration) -> i32 {
     let millis = remaining.as_nanos().div_ceil(1_000_000);
     if millis == 0 {
@@ -239,18 +268,31 @@ fn wait_socket(fd: i32, events: i16, deadline: Instant) -> io::Result<i16> {
 
 struct UnixLocalStream {
     stream: UnixStream,
+    endpoint: String,
     cancelled: AtomicBool,
 }
 
 impl UnixLocalStream {
-    fn new(stream: UnixStream) -> io::Result<Self> {
-        stream.set_nonblocking(false)?;
-        // Bounds are applied per operation from the caller's absolute deadline.
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
+    fn new(stream: UnixStream, endpoint: String) -> io::Result<Self> {
+        let setup = (|| -> io::Result<()> {
+            stream.set_nonblocking(false)?;
+            // Bounds are applied per operation from the caller's absolute deadline.
+            stream.set_read_timeout(None)?;
+            stream.set_write_timeout(None)?;
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            return Err(annotate_error(
+                "stream setup",
+                &endpoint,
+                "nonblocking=false timeout=None",
+                error,
+            ));
+        }
         sys::suppress_sigpipe(stream.as_raw_fd());
         Ok(Self {
             stream,
+            endpoint,
             cancelled: AtomicBool::new(false),
         })
     }
@@ -286,7 +328,14 @@ impl UnixLocalStream {
 impl LocalStream for UnixLocalStream {
     fn read(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
         let timeout = self.timeout_for(deadline)?;
-        self.stream.set_read_timeout(Some(timeout))?;
+        if let Err(error) = self.stream.set_read_timeout(Some(timeout)) {
+            return Err(annotate_error(
+                "set_read_timeout",
+                &self.endpoint,
+                &format!("timeout={timeout:?} len={}", buffer.len()),
+                error,
+            ));
+        }
         match (&self.stream).read(buffer) {
             Ok(read) => Ok(read),
             Err(error)
@@ -297,16 +346,33 @@ impl LocalStream for UnixLocalStream {
             {
                 Err(deadline_timeout())
             }
-            Err(error) => Err(error),
+            Err(error) => Err(annotate_error(
+                "read",
+                &self.endpoint,
+                &format!("timeout={timeout:?} len={}", buffer.len()),
+                error,
+            )),
         }
     }
 
     fn write(&self, buffer: &[u8], deadline: Instant) -> io::Result<usize> {
         let timeout = self.timeout_for(deadline)?;
-        self.stream.set_write_timeout(Some(timeout))?;
+        if let Err(error) = self.stream.set_write_timeout(Some(timeout)) {
+            return Err(annotate_error(
+                "set_write_timeout",
+                &self.endpoint,
+                &format!("timeout={timeout:?} len={}", buffer.len()),
+                error,
+            ));
+        }
         match (&self.stream).write(buffer) {
             Ok(written) => Ok(written),
-            Err(error) => Err(error),
+            Err(error) => Err(annotate_error(
+                "write",
+                &self.endpoint,
+                &format!("timeout={timeout:?} len={}", buffer.len()),
+                error,
+            )),
         }
     }
 
@@ -321,21 +387,17 @@ impl LocalStream for UnixLocalStream {
         if read > 0 {
             return PeerStatus::ExtraData;
         }
-        let read_error = (read < 0).then(io::Error::last_os_error);
-        if let Ok(revents) = poll_socket(fd, sys::POLLIN, 0) {
-            if revents & (sys::POLLHUP | sys::POLLERR | sys::POLLNVAL) != 0 {
-                return PeerStatus::Closed;
-            }
-        }
         if read == 0 {
-            // A read-side EOF is a half-close while the peer can still receive.
+            // Darwin may report POLLHUP as soon as the peer half-closes its
+            // write side. Decide from whether the peer can still receive
+            // instead of treating HUP as a full close.
             return if self.peer_can_receive() {
                 PeerStatus::Open
             } else {
                 PeerStatus::Closed
             };
         }
-        let error = read_error.unwrap_or_else(io::Error::last_os_error);
+        let error = io::Error::last_os_error();
         match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {
                 if self.peer_can_receive() {
@@ -364,67 +426,129 @@ impl LocalStream for UnixLocalStream {
     }
 }
 
-fn create_nonblocking_stream() -> io::Result<UnixStream> {
+fn create_nonblocking_stream(endpoint: &str, address_info: &str) -> io::Result<UnixStream> {
     // SAFETY: socket has no pointer arguments and returns a new descriptor.
     let fd = unsafe { sys::socket(sys::AF_UNIX, sys::SOCK_STREAM, 0) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(annotate_error(
+            "socket",
+            endpoint,
+            address_info,
+            io::Error::last_os_error(),
+        ));
     }
     // SAFETY: fd is a newly created descriptor owned by this stream.
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     // SAFETY: fcntl F_GETFD/F_SETFD take an integer flag.
     let flags = unsafe { sys::fcntl(fd, sys::F_GETFD) };
     if flags < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(annotate_error(
+            "fcntl(F_GETFD)",
+            endpoint,
+            address_info,
+            io::Error::last_os_error(),
+        ));
     }
     // SAFETY: fcntl F_SETFD sets close-on-exec on this descriptor.
     if unsafe { sys::fcntl(fd, sys::F_SETFD, flags | sys::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(annotate_error(
+            "fcntl(F_SETFD)",
+            endpoint,
+            address_info,
+            io::Error::last_os_error(),
+        ));
     }
-    stream.set_nonblocking(true)?;
+    stream
+        .set_nonblocking(true)
+        .map_err(|error| annotate_error("set_nonblocking(true)", endpoint, address_info, error))?;
     sys::suppress_sigpipe(fd);
     Ok(stream)
 }
 
 fn connect_stream(endpoint: &str, deadline: Instant) -> io::Result<UnixStream> {
-    let (address, length) = socket_address(endpoint)?;
-    let stream = create_nonblocking_stream()?;
+    let (address, length) = socket_address(endpoint).map_err(|error| {
+        annotate_error(
+            "socket_address",
+            endpoint,
+            &format!("path_len={}", endpoint.len()),
+            error,
+        )
+    })?;
+    let address_info = address_diagnostics(&address, length, endpoint.len());
+    let stream = create_nonblocking_stream(endpoint, &address_info)?;
     let fd = stream.as_raw_fd();
+    let mut connect_errnos: Vec<i32> = Vec::new();
     loop {
         if Instant::now() >= deadline {
-            return Err(deadline_timeout());
+            return Err(annotate_error(
+                "connect deadline",
+                endpoint,
+                &format!("{address_info} connect_errnos={connect_errnos:?}"),
+                deadline_timeout(),
+            ));
         }
         // SAFETY: address points to length bytes of initialized sockaddr_un.
         let result = unsafe { sys::connect(fd, address.as_ptr(), length) };
         if result == 0 {
             if Instant::now() >= deadline {
-                return Err(deadline_timeout());
+                return Err(annotate_error(
+                    "connect completion deadline",
+                    endpoint,
+                    &format!("{address_info} connect_errnos={connect_errnos:?}"),
+                    deadline_timeout(),
+                ));
             }
-            stream.set_nonblocking(false)?;
+            stream.set_nonblocking(false).map_err(|error| {
+                annotate_error("set_nonblocking(false)", endpoint, &address_info, error)
+            })?;
             return Ok(stream);
         }
         let error = io::Error::last_os_error();
         let code = error.raw_os_error().unwrap_or(0);
+        connect_errnos.push(code);
+        let connect_detail = format!("{address_info} connect_errnos={connect_errnos:?}");
         if code == sys::EINTR {
             continue;
         }
         if code == sys::EINPROGRESS || code == sys::EALREADY {
-            let revents = wait_socket(fd, sys::POLLOUT, deadline)?;
-            if let Some(error) = stream.take_error()? {
-                return Err(error);
+            let revents = wait_socket(fd, sys::POLLOUT, deadline).map_err(|error| {
+                annotate_error("poll(POLLOUT)", endpoint, &connect_detail, error)
+            })?;
+            if let Some(error) = stream
+                .take_error()
+                .map_err(|error| annotate_error("take_error", endpoint, &connect_detail, error))?
+            {
+                return Err(annotate_error(
+                    "take_error after connect",
+                    endpoint,
+                    &connect_detail,
+                    error,
+                ));
             }
             if revents & sys::POLLOUT == 0
                 || revents & (sys::POLLERR | sys::POLLHUP | sys::POLLNVAL) != 0
             {
-                return Err(io_error(
-                    io::ErrorKind::ConnectionRefused,
-                    "Unix socket connect did not complete",
+                return Err(annotate_error(
+                    "connect poll readiness",
+                    endpoint,
+                    &format!("{connect_detail} revents={revents:#x}"),
+                    io_error(
+                        io::ErrorKind::ConnectionRefused,
+                        "Unix socket connect did not complete",
+                    ),
                 ));
             }
             if Instant::now() >= deadline {
-                return Err(deadline_timeout());
+                return Err(annotate_error(
+                    "connect completion deadline",
+                    endpoint,
+                    &connect_detail,
+                    deadline_timeout(),
+                ));
             }
-            stream.set_nonblocking(false)?;
+            stream.set_nonblocking(false).map_err(|error| {
+                annotate_error("set_nonblocking(false)", endpoint, &connect_detail, error)
+            })?;
             return Ok(stream);
         }
         if code == sys::EAGAIN || code == sys::EWOULDBLOCK {
@@ -433,7 +557,12 @@ fn connect_stream(endpoint: &str, deadline: Instant) -> io::Result<UnixStream> {
             // absolute deadline.
             let now = Instant::now();
             if now >= deadline {
-                return Err(deadline_timeout());
+                return Err(annotate_error(
+                    "connect backlog deadline",
+                    endpoint,
+                    &connect_detail,
+                    deadline_timeout(),
+                ));
             }
             let sleep = deadline
                 .saturating_duration_since(now)
@@ -445,12 +574,19 @@ fn connect_stream(endpoint: &str, deadline: Instant) -> io::Result<UnixStream> {
         }
         if code == sys::EISCONN {
             if Instant::now() >= deadline {
-                return Err(deadline_timeout());
+                return Err(annotate_error(
+                    "connect already connected deadline",
+                    endpoint,
+                    &connect_detail,
+                    deadline_timeout(),
+                ));
             }
-            stream.set_nonblocking(false)?;
+            stream.set_nonblocking(false).map_err(|error| {
+                annotate_error("set_nonblocking(false)", endpoint, &connect_detail, error)
+            })?;
             return Ok(stream);
         }
-        return Err(error);
+        return Err(annotate_error("connect", endpoint, &connect_detail, error));
     }
 }
 
@@ -496,6 +632,7 @@ fn ensure_short_socket_directory(directory: &Path) -> io::Result<bool> {
 pub(crate) struct Acceptor {
     listener: UnixListener,
     endpoint: PathBuf,
+    endpoint_text: String,
     short_directory: Option<PathBuf>,
 }
 
@@ -560,6 +697,7 @@ pub(crate) fn bind(endpoint: &str, _max_instances: usize) -> io::Result<(Accepto
         Acceptor {
             listener,
             endpoint: path.clone(),
+            endpoint_text: endpoint.to_owned(),
             short_directory,
         },
         AcceptorWake { endpoint: path },
@@ -578,9 +716,10 @@ impl Acceptor {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         return Ok(None);
                     }
-                    return Ok(Some(
-                        Arc::new(UnixLocalStream::new(stream)?) as Arc<dyn LocalStream>
-                    ));
+                    return Ok(Some(Arc::new(UnixLocalStream::new(
+                        stream,
+                        self.endpoint_text.clone(),
+                    )?) as Arc<dyn LocalStream>));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -620,7 +759,7 @@ impl Drop for Acceptor {
 
 pub(crate) fn connect(endpoint: &str, deadline: Instant) -> io::Result<Arc<dyn LocalStream>> {
     let stream = connect_stream(endpoint, deadline)?;
-    Ok(Arc::new(UnixLocalStream::new(stream)?) as Arc<dyn LocalStream>)
+    Ok(Arc::new(UnixLocalStream::new(stream, endpoint.to_owned())?) as Arc<dyn LocalStream>)
 }
 
 pub(crate) fn endpoint_for(directory: &Path, instance_id: &InstanceId) -> io::Result<String> {

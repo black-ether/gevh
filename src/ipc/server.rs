@@ -698,10 +698,13 @@ fn listener_loop(mut acceptor: Acceptor, context: Arc<ServerContext>, stop: Arc<
                 });
             }
             Ok(None) => break,
-            Err(_) => {
+            Err(error) => {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                let _ = &error;
+                #[cfg(test)]
+                eprintln!("IPC listener accept failed, stopping listener: {error:?}");
                 // A failed accept cannot be retried without busy-spinning; the
                 // server stops accepting and shutdown remains clean.
                 break;

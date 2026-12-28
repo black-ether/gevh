@@ -18,6 +18,8 @@ mod windows;
 
 #[cfg(unix)]
 use unix as platform;
+#[cfg(all(test, unix))]
+pub(crate) use platform::socket_address_for_test as test_socket_address;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(not(any(unix, windows)))]

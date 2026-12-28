@@ -213,6 +213,8 @@ fn detached_reader_retains_reservation_until_descendant_exits() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(scope.snapshot().2, 1);
+    let reader_was_finished_before_drop = tab.reader_finished();
+    let snapshot_before_drop = scope.snapshot();
     let started = Instant::now();
     drop(tab);
     let termination = started.elapsed();
@@ -231,12 +233,14 @@ fn detached_reader_retains_reservation_until_descendant_exits() {
         assert_eq!(
             scope.snapshot().2,
             1,
-            "detached reader must keep the reservation occupied after workspace removal"
+            "detached reader must keep the reservation occupied after workspace removal (reader_finished_before_drop={reader_was_finished_before_drop}, before={snapshot_before_drop:?}, after={:?}, termination={termination:?})",
+            scope.snapshot()
         );
         assert_eq!(
             scope.snapshot().0,
             1,
-            "detached reader must be visible as pending shutdown"
+            "detached reader must be visible as pending shutdown (reader_finished_before_drop={reader_was_finished_before_drop}, before={snapshot_before_drop:?}, after={:?}, termination={termination:?})",
+            scope.snapshot()
         );
     }
     assert!(

@@ -880,16 +880,26 @@ impl PtyTab {
 
 impl Drop for PtyTab {
     fn drop(&mut self) {
+        #[cfg(test)]
+        let drop_started = std::time::Instant::now();
         // Stop accepting input, cancel queued operations and detach a writer
         // parked in a portable blocking write before touching process state.
         let close_report = self.input.close();
+        #[cfg(test)]
+        let input_closed = drop_started.elapsed();
         let confirmed_status = self.kill();
+        #[cfg(test)]
+        let child_reaped = drop_started.elapsed();
         // Close the master before joining the reader so it observes EOF after the
         // child is gone; the recorder then finalizes with every read output queued.
         self.master.take();
+        #[cfg(test)]
+        let mut reader_wait = Duration::ZERO;
         if let Some(thread) = self.reader_thread.take() {
             // A reader whose descendant keeps the slave open must not freeze
             // the UI either; late output is ignored once the recorder closes.
+            #[cfg(test)]
+            let reader_started = std::time::Instant::now();
             if self
                 .reader_done
                 .recv_timeout(Duration::from_millis(500))
@@ -902,12 +912,29 @@ impl Drop for PtyTab {
                 // recorder handle and delivery shared state.
                 self.resources.mark_abandoned(token, 0);
             }
+            #[cfg(test)]
+            {
+                reader_wait = reader_started.elapsed();
+            }
         }
+        #[cfg(test)]
+        let recorder_started = std::time::Instant::now();
         if let Some(recorder) = self.terminal_recorder.take() {
             let _ = recorder.finalize_with_input_outcome(
                 confirmed_status,
                 close_report.unknown_in_flight_origin.is_some(),
             );
+        }
+        #[cfg(test)]
+        {
+            let total = drop_started.elapsed();
+            if total >= Duration::from_secs(1) {
+                let recorder_finalize = recorder_started.elapsed();
+                eprintln!(
+                    "PtyTab drop phases: input_close={input_closed:?} kill_wait={:?} reader_wait={reader_wait:?} recorder_finalize={recorder_finalize:?} total={total:?}",
+                    child_reaped.saturating_sub(input_closed)
+                );
+            }
         }
     }
 }

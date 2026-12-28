@@ -358,7 +358,11 @@ fn blocked_delivery_keeps_ui_responsive_and_termination_reports_cancelled_input(
         record["kind"] == "input"
             && matches!(record["origin"].as_str(), Some("paste" | "key" | "mouse"))
     }));
-    assert!(all.iter().all(|record| record["kind"] != "recording_gap"));
+    let gaps: Vec<_> = all
+        .iter()
+        .filter(|record| record["kind"] == "recording_gap")
+        .collect();
+    assert!(gaps.is_empty(), "unexpected recording gap: {gaps:?}");
     let end = all.last().unwrap();
     assert_eq!(end["kind"], "recording_end");
     assert_eq!(end["complete"], false);

@@ -345,7 +345,15 @@ fn probe_descriptor(
             {
                 return Err(DiscoveryError::Deadline);
             }
-            return Ok(if endpoint_missing(&error) {
+            let missing = endpoint_missing(&error);
+            if !missing {
+                #[cfg(test)]
+                eprintln!(
+                    "IPC discovery probe connect failed for {}: {error:?}",
+                    descriptor.endpoint
+                );
+            }
+            return Ok(if missing {
                 ProbeOutcome::Stale
             } else {
                 ProbeOutcome::Unavailable
@@ -371,6 +379,13 @@ fn probe_descriptor(
         {
             return Err(DiscoveryError::Deadline);
         }
+        if !matches!(error, FrameError::TooLarge { .. } | FrameError::Empty) {
+            #[cfg(test)]
+            eprintln!(
+                "IPC discovery probe write failed for {}: {error:?}",
+                descriptor.endpoint
+            );
+        }
         return Ok(match error {
             FrameError::TooLarge { .. } | FrameError::Empty => ProbeOutcome::Stale,
             _ => ProbeOutcome::Unavailable,
@@ -386,6 +401,13 @@ fn probe_descriptor(
             if matches!(error, FrameError::Io(ref io_error) if matches!(io_error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
             {
                 return Err(DiscoveryError::Deadline);
+            }
+            if !matches!(error, FrameError::TooLarge { .. } | FrameError::Empty) {
+                #[cfg(test)]
+                eprintln!(
+                    "IPC discovery probe read failed for {}: {error:?}",
+                    descriptor.endpoint
+                );
             }
             return Ok(match error {
                 FrameError::TooLarge { .. } | FrameError::Empty => ProbeOutcome::Stale,
