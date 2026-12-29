@@ -799,51 +799,86 @@ struct WindowsInput {
     parser: InputParser,
     pending: VecDeque<Event>,
     notices: VecDeque<String>,
+    reader: Option<ConsoleReader>,
 }
 
 #[cfg(windows)]
-fn wait_millis(duration: Duration) -> u32 {
-    if duration.is_zero() {
-        return 0;
-    }
-    let mut millis = duration.as_millis();
-    if duration.subsec_nanos() != 0 {
-        millis += 1;
-    }
-    millis.min(u128::from(u32::MAX)) as u32
+struct ConsoleReader {
+    bytes: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 #[cfg(windows)]
-fn record_has_character(
-    record: &windows_sys::Win32::System::Console::INPUT_RECORD,
-    nul_key: i16,
-) -> bool {
-    use windows_sys::Win32::System::Console::{
-        KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
-        SHIFT_PRESSED,
-    };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+impl ConsoleReader {
+    fn start(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
 
-    if u32::from(record.EventType) != KEY_EVENT {
-        return false;
-    }
-    // SAFETY: KEY_EVENT identifies the KeyEvent member of the input record.
-    let key = unsafe { record.Event.KeyEvent };
-    if unsafe { key.uChar.UnicodeChar } != 0 {
-        // Alt+numpad can commit a character on Alt release.
-        return key.bKeyDown != 0 || key.wVirtualKeyCode == VK_MENU;
+        // A console can signal for a release or modifier without returning
+        // bytes. Keep the blocking character read off the event loop and let
+        // the console translate its own records, including VT input.
+        let (send, bytes) = mpsc::sync_channel(1);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stopping);
+        let handle = handle as usize;
+        let thread = std::thread::Builder::new()
+            .name("gevh-console-input".into())
+            .spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while !stopped.load(Ordering::Acquire) {
+                    let mut read = 0;
+                    // SAFETY: WindowsInput stops and joins this thread before
+                    // restoring the mode of the borrowed input handle.
+                    let ok = unsafe {
+                        ReadFile(
+                            handle as _,
+                            buffer.as_mut_ptr(),
+                            buffer.len() as u32,
+                            &mut read,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() != io::ErrorKind::Interrupted {
+                            let _ = send.send(Err(error));
+                            break;
+                        }
+                    } else if read != 0 && send.send(Ok(buffer[..read as usize].to_vec())).is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            bytes,
+            stopping,
+            thread,
+        })
     }
 
-    // ReadFile also accepts an actual NUL keystroke. VkKeyScanW supplies
-    // its virtual key and Shift/Ctrl/Alt mask for the keyboard layout.
-    let [virtual_key, modifiers] = nul_key.to_le_bytes();
-    let state = key.dwControlKeyState;
-    nul_key != -1
-        && key.bKeyDown != 0
-        && key.wVirtualKeyCode == u16::from(virtual_key)
-        && (state & SHIFT_PRESSED != 0) == (modifiers & 1 != 0)
-        && (state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0) == (modifiers & 2 != 0)
-        && (state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0) == (modifiers & 4 != 0)
+    fn stop(self) {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::System::IO::CancelSynchronousIo;
+
+        self.stopping.store(true, Ordering::Release);
+        drop(self.bytes); // Release a sender waiting for buffer space.
+        let handle = self.thread.as_raw_handle();
+        // Retry if the worker crossed its stop check but had yet to start
+        // ReadFile when we first tried to cancel.
+        while !self.thread.is_finished() {
+            // SAFETY: JoinHandle owns the thread handle until join.
+            unsafe {
+                CancelSynchronousIo(handle);
+                WaitForSingleObject(handle, 5);
+            }
+        }
+        let _ = self.thread.join();
+    }
 }
 
 #[cfg(windows)]
@@ -868,6 +903,10 @@ impl WindowsInput {
         if unsafe { SetConsoleMode(handle, mode) } == 0 {
             return Ok(None);
         }
+        let reader = ConsoleReader::start(handle).inspect_err(|_| {
+            // SAFETY: restore the mode if the worker could not be started.
+            unsafe { SetConsoleMode(handle, original_mode) };
+        })?;
         let last_size = crossterm::terminal::size().unwrap_or((80, 24));
         Ok(Some(Self {
             handle,
@@ -876,6 +915,7 @@ impl WindowsInput {
             parser: InputParser::new(),
             pending: VecDeque::new(),
             notices: VecDeque::new(),
+            reader: Some(reader),
         }))
     }
 
@@ -900,102 +940,13 @@ impl WindowsInput {
         }
     }
 
-    /// Check that the signaled console can supply bytes to the VT `ReadFile`
-    /// path. Key releases, standalone modifiers and focus/resize/menu records
-    /// can wake the wait without satisfying a character read.
-    fn has_character_input(&self) -> io::Result<bool> {
-        use windows_sys::Win32::System::Console::{
-            GetNumberOfConsoleInputEvents, PeekConsoleInputW, ReadConsoleInputW, INPUT_RECORD,
-        };
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
-        let mut count = 0u32;
-        // SAFETY: handle is the console input handle and count is writable.
-        if unsafe { GetNumberOfConsoleInputEvents(self.handle, &mut count) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if count == 0 {
-            return Ok(false);
-        }
-        let peek_count = count.min(64);
-        let mut records = [INPUT_RECORD::default(); 64];
-        let mut read = 0u32;
-        // SAFETY: records has room for peek_count entries.
-        if unsafe { PeekConsoleInputW(self.handle, records.as_mut_ptr(), peek_count, &mut read) }
-            == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let nul_key = unsafe { VkKeyScanW(0) };
-        if records[..read as usize]
-            .iter()
-            .any(|record| record_has_character(record, nul_key))
-        {
-            return Ok(true);
-        }
-        // Only discard records we inspected. A newly arrived character can
-        // still wake the next wait.
-        let mut drained = 0u32;
-        while drained < read {
-            let mut discard = INPUT_RECORD::default();
-            let mut got = 0u32;
-            // SAFETY: discard is one writable record.
-            if unsafe { ReadConsoleInputW(self.handle, &mut discard, 1, &mut got) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if got == 0 {
-                break;
-            }
-            drained += got;
-        }
-        Ok(false)
-    }
-
-    fn read_available(&mut self) -> io::Result<()> {
-        use windows_sys::Win32::Storage::FileSystem::ReadFile;
-        if !self.has_character_input()? {
-            return Ok(());
-        }
-        let mut buffer = [0u8; 4096];
-        let mut read = 0u32;
-        let ok = unsafe {
-            ReadFile(
-                self.handle,
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                &mut read,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        if read > 0 {
-            let events = self
-                .parser
-                .push_at(&buffer[..read as usize], Instant::now());
-            self.pending.extend(events);
-            self.collect_notices();
-        }
-        Ok(())
-    }
-
     fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
-        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::WaitForSingleObject;
-        self.check_resize();
-        self.advance_parser();
-        if !self.pending.is_empty() {
-            return Ok(true);
-        }
+        use std::sync::mpsc::RecvTimeoutError;
+
         let start = Instant::now();
         loop {
-            let now = Instant::now();
-            self.advance_parser();
             self.check_resize();
+            self.advance_parser();
             if !self.pending.is_empty() {
                 return Ok(true);
             }
@@ -1003,47 +954,30 @@ impl WindowsInput {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            let wait = self
-                .parser
-                .deadline()
-                .map(|deadline| deadline.saturating_duration_since(now))
-                .map_or(remaining, |deadline| deadline.min(remaining));
-            let result = unsafe { WaitForSingleObject(self.handle, wait_millis(wait)) };
-            if result == WAIT_OBJECT_0 {
-                self.read_available()?;
-                self.check_resize();
-                if !self.pending.is_empty() {
-                    return Ok(true);
+            let now = Instant::now();
+            let wait = self.parser.deadline().map_or(remaining, |deadline| {
+                deadline.saturating_duration_since(now).min(remaining)
+            });
+            match self.reader.as_ref().unwrap().bytes.recv_timeout(wait) {
+                Ok(bytes) => {
+                    let events = self.parser.push_at(&bytes?, Instant::now());
+                    self.pending.extend(events);
+                    self.collect_notices();
                 }
-            } else if result == WAIT_TIMEOUT {
-                // Loop to resolve an ESC deadline or the overall timeout.
-            } else {
-                return Err(io::Error::last_os_error());
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
             }
         }
     }
 
     fn read(&mut self) -> io::Result<Event> {
-        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::WaitForSingleObject;
         loop {
-            self.check_resize();
-            self.advance_parser();
             if let Some(event) = self.pending.pop_front() {
                 return Ok(event);
             }
-            let now = Instant::now();
-            let millis = self.parser.deadline().map_or(u32::MAX, |deadline| {
-                wait_millis(deadline.saturating_duration_since(now))
-            });
-            let result = unsafe { WaitForSingleObject(self.handle, millis) };
-            if result == WAIT_OBJECT_0 {
-                self.read_available()?;
-            } else if result == WAIT_TIMEOUT {
-                // Loop to resolve an ESC deadline.
-            } else {
-                return Err(io::Error::last_os_error());
-            }
+            self.poll(Duration::from_millis(50))?;
         }
     }
 }
@@ -1052,6 +986,9 @@ impl WindowsInput {
 impl Drop for WindowsInput {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Console::SetConsoleMode;
+        if let Some(reader) = self.reader.take() {
+            reader.stop();
+        }
         unsafe {
             SetConsoleMode(self.handle, self.original_mode);
         }
@@ -1062,40 +999,6 @@ impl Drop for WindowsInput {
 mod tests {
     use super::*;
     use crossterm::event::KeyEventKind;
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_readiness_requires_a_character_record() {
-        use windows_sys::Win32::System::Console::{
-            INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, LEFT_CTRL_PRESSED, SHIFT_PRESSED,
-        };
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_MENU, VK_RETURN, VK_SHIFT};
-
-        let nul_key = i16::from_le_bytes([b'2', 2]);
-        let ready = |down, virtual_key, ch, state| {
-            let mut key = KEY_EVENT_RECORD {
-                bKeyDown: down,
-                wVirtualKeyCode: virtual_key,
-                dwControlKeyState: state,
-                ..Default::default()
-            };
-            key.uChar.UnicodeChar = ch;
-            let mut record = INPUT_RECORD {
-                EventType: KEY_EVENT as u16,
-                ..Default::default()
-            };
-            record.Event.KeyEvent = key;
-            record_has_character(&record, nul_key)
-        };
-        assert!(!record_has_character(&INPUT_RECORD::default(), nul_key));
-        assert!(!ready(0, VK_RETURN, u16::from(b'\r'), 0));
-        assert!(!ready(1, VK_SHIFT, 0, SHIFT_PRESSED));
-        assert!(ready(1, VK_RETURN, u16::from(b'\r'), 0));
-        assert!(ready(1, 0, 0x1b, 0));
-        assert!(ready(0, VK_MENU, 0x00e9, 0));
-        assert!(ready(1, u16::from(b'2'), 0, LEFT_CTRL_PRESSED));
-        assert!(!ready(1, u16::from(b'2'), 0, 0));
-    }
 
     fn parse_chunks(chunks: &[&[u8]]) -> Vec<Event> {
         let base = Instant::now();
