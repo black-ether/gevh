@@ -65,7 +65,7 @@ impl ClientError {
         }
     }
 
-    fn protocol(code: WireErrorCode, message: impl Into<String>) -> Self {
+    pub(super) fn protocol(code: WireErrorCode, message: impl Into<String>) -> Self {
         Self::Protocol(WireError::new(code, message))
     }
 }

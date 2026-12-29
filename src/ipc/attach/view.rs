@@ -16,15 +16,15 @@ use crate::host_input::HostInput;
 use crate::ipc::cli::events_interrupt;
 use crate::ipc::ClientError;
 
-const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(16);
-const CLOSE_WAIT: Duration = Duration::from_millis(600);
+pub(in crate::ipc) const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(16);
+pub(in crate::ipc) const CLOSE_WAIT: Duration = Duration::from_millis(600);
 
-struct HostTerminal {
-    input: Option<HostInput>,
+pub(in crate::ipc) struct HostTerminal {
+    pub input: Option<HostInput>,
 }
 
 impl HostTerminal {
-    fn enter() -> io::Result<Self> {
+    pub fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let mut host = Self { input: None };
         crossterm::execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
@@ -149,18 +149,10 @@ fn host_message(
     screen: Option<&AttachScreen>,
 ) -> Option<AttachMessage> {
     match event {
-        Event::Key(mut event) if event.kind != KeyEventKind::Release => {
-            if event.modifiers == KeyModifiers::CONTROL {
-                match event.code {
-                    // Both Crossterm on Unix and Windows VT input decode raw
-                    // 0x1d as Ctrl+5 and raw 0x1c as Ctrl+4.
-                    KeyCode::Char(']' | '5' | '\u{1d}') => return Some(AttachMessage::Detach),
-                    KeyCode::Char('4' | '\u{1c}') => event.code = KeyCode::Char('\\'),
-                    _ => {}
-                }
-            }
-            Some(AttachMessage::Key { event })
-        }
+        Event::Key(event) if event.kind != KeyEventKind::Release => Some(
+            forwarded_key(event)
+                .map_or(AttachMessage::Detach, |event| AttachMessage::Key { event }),
+        ),
         Event::Mouse(mut event) if displayed.contains((event.column, event.row).into()) => {
             event.column -= displayed.x;
             event.row -= displayed.y;
@@ -177,6 +169,20 @@ fn host_message(
         Event::Resize(cols, rows) => Some(AttachMessage::Resize { cols, rows }),
         _ => None,
     }
+}
+
+pub(in crate::ipc) fn forwarded_key(
+    mut event: crossterm::event::KeyEvent,
+) -> Option<crossterm::event::KeyEvent> {
+    if event.modifiers == KeyModifiers::CONTROL {
+        match event.code {
+            // Unix and Windows VT decode raw 0x1d as Ctrl+5, 0x1c as Ctrl+4.
+            KeyCode::Char(']' | '5' | '\u{1d}') => return None,
+            KeyCode::Char('4' | '\u{1c}') => event.code = KeyCode::Char('\\'),
+            _ => {}
+        }
+    }
+    Some(event)
 }
 
 fn draw(frame: &mut Frame<'_>, screen: Option<&AttachScreen>) -> Rect {

@@ -22,13 +22,6 @@ const SIZE: Geometry = Geometry {
     rows: 70,
 };
 
-#[derive(Debug, Deserialize)]
-struct RunOwned {
-    x: u16,
-    y: u16,
-    cells: Vec<WorkspaceCell>,
-}
-
 #[derive(Deserialize)]
 struct Received {
     #[serde(rename = "type")]
@@ -42,7 +35,7 @@ struct Received {
     hit_revision: Option<u64>,
     cursor: Option<(u16, u16)>,
     lines: Option<Vec<Vec<WorkspaceCell>>>,
-    runs: Option<Vec<RunOwned>>,
+    runs: Option<Vec<OwnedRun>>,
     effect_id: Option<u64>,
     after_frame_id: Option<u64>,
     text: Option<String>,
@@ -66,56 +59,17 @@ impl Received {
         let header = self.header();
         let lines = self.lines.take().unwrap();
         assert_eq!(lines.len(), usize::from(header.rows));
-        assert!(lines
-            .iter()
-            .all(|row| row.len() == usize::from(header.cols)));
-        Grid { header, lines }
+        Grid::from_keyframe(header, lines).unwrap()
     }
 }
 
-// Conformance client for the test stream. Reject invalid deltas atomically.
 fn apply_delta(grid: &mut Grid, mut message: Received) -> bool {
     assert_eq!(message.kind, "delta");
-    let header = message.header();
-    if message.base_frame_id != Some(grid.frame_id())
-        || header.frame_id <= grid.frame_id()
-        || (header.cols, header.rows) != (grid.header.cols, grid.header.rows)
-        || header
-            .cursor
-            .is_some_and(|(x, y)| x >= header.cols || y >= header.rows)
-    {
-        return false;
-    }
-    let mut end = (0, 0);
-    let runs = message.runs.take().unwrap();
-    if runs.is_empty() && grid.header.cursor == header.cursor {
-        return false;
-    }
-    for run in &runs {
-        let x = usize::from(run.x);
-        let y = usize::from(run.y);
-        let right = x + run.cells.len();
-        let Some(old) = grid.lines.get(y) else {
-            return false;
-        };
-        if (y, x) < end
-            || run.cells.is_empty()
-            || right > old.len()
-            || old[x].wide_cont
-            || run.cells[0].wide_cont
-            || old.get(right).is_some_and(|cell| cell.wide_cont)
-            || (right < old.len() && run.cells.last().unwrap().wide)
-        {
-            return false;
-        }
-        end = (y, right);
-    }
-    for run in runs {
-        let x = usize::from(run.x);
-        grid.lines[usize::from(run.y)][x..x + run.cells.len()].clone_from_slice(&run.cells);
-    }
-    grid.header = header;
-    true
+    grid.apply(
+        message.base_frame_id.unwrap(),
+        message.header(),
+        message.runs.take().unwrap(),
+    )
 }
 
 fn render(id: u64, buffer: Buffer, cursor: Option<(u16, u16)>) -> Render {
@@ -222,7 +176,9 @@ fn malformed_delta_does_not_corrupt_the_base() {
         .push(decode(&delta).runs.unwrap().remove(0));
     let mut half = decode(&delta);
     half.runs.as_mut().unwrap()[0].cells.pop();
-    for malformed in [wrong_base, geometry, bounds, overlap, half] {
+    let mut cursor = decode(&delta);
+    cursor.cursor = Some((8, 0));
+    for malformed in [wrong_base, geometry, bounds, overlap, half, cursor] {
         assert!(!apply_delta(&mut client, malformed));
         assert_eq!(client.frame_id(), 5);
         assert_eq!(client.lines, first.lines);
@@ -415,14 +371,14 @@ fn renderer_uses_latest_resize_and_tracks_geometry_not_style() {
     app.configure_headless_startup();
     let viewer = Viewer::new(SIZE);
     let mut renderer = Renderer::default();
-    viewer.resize(Geometry {
+    assert!(viewer.enqueue(super::super::Input::Resize {
         cols: 160,
         rows: 48,
-    });
-    viewer.resize(Geometry {
+    }));
+    assert!(viewer.enqueue(super::super::Input::Resize {
         cols: 120,
         rows: 36,
-    });
+    }));
     renderer.render(&mut app, &viewer, false, false);
     let Output::Render(initial) = viewer.next_output() else {
         panic!("initial render missing")

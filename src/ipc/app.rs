@@ -239,13 +239,15 @@ impl AppIpc {
     }
 
     /// Render work triggered by headless dispatch, tick, or viewer controls.
-    pub fn render_workspace(&mut self, app: &mut App, dirty: bool) {
+    pub fn render_workspace(&mut self, app: &mut App, dirty: bool) -> bool {
         if let Some(viewer) = self
             .server
             .as_ref()
             .and_then(|server| server.workspace_viewer(false))
         {
-            self.workspace.render(app, &viewer, dirty, false);
+            self.workspace.render(app, &viewer, dirty, false)
+        } else {
+            false
         }
     }
 

@@ -4,26 +4,99 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::{Condvar, Mutex};
 
+use crossterm::event::{KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Size};
 use ratatui::Terminal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::attach;
 use super::protocol::{WireError, WireErrorCode, MAX_RESPONSE_FRAME_BYTES};
 use crate::app::{HitRects, WorkspaceMouseTargets};
+use crate::host_input::MAX_PASTE_BYTES;
 use crate::App;
 
 pub(super) mod frames;
+pub(super) mod view;
+
+#[cfg(test)]
+mod tests;
 
 const MAX_PENDING_RENDERS: usize = 4;
+const MAX_PENDING_INPUTS: usize = 128;
+const MAX_INPUTS_PER_POLL: usize = 32;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Geometry {
     pub cols: u16,
     pub rows: u16,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Input {
+    Key {
+        event: KeyEvent,
+    },
+    Mouse {
+        event: MouseEvent,
+        displayed_frame_id: u64,
+        hit_revision: u64,
+    },
+    Paste {
+        text: String,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Resync {
+        have_frame_id: u64,
+    },
+    Detach,
+}
+
+impl Input {
+    pub fn validate(&self) -> Result<(), WireError> {
+        match self {
+            Self::Resize { cols, rows } => attach::validate_geometry(*cols, *rows),
+            Self::Paste { text } => attach::validate_paste(text),
+            _ => Ok(()),
+        }
+    }
+
+    fn paste_bytes(&self) -> usize {
+        match self {
+            Self::Paste { text } => text.len(),
+            _ => 0,
+        }
+    }
+
+    fn supersedes(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (Self::Resize { .. }, Self::Resize { .. }) => true,
+            (
+                Self::Mouse {
+                    event,
+                    hit_revision,
+                    ..
+                },
+                Self::Mouse {
+                    event: last,
+                    hit_revision: last_revision,
+                    ..
+                },
+            ) => {
+                matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+                    && event.kind == last.kind
+                    && event.modifiers == last.modifiers
+                    && hit_revision == last_revision
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Geometry {
@@ -60,7 +133,8 @@ pub(super) enum Output {
 #[derive(Default)]
 struct Mailbox {
     initialized: bool,
-    resize: Option<Geometry>,
+    inputs: VecDeque<Input>,
+    paste_bytes: usize,
     resync: bool,
     renders: VecDeque<Render>,
     end: Option<Output>,
@@ -70,6 +144,7 @@ pub(super) struct Viewer {
     initial: Geometry,
     mailbox: Mutex<Mailbox>,
     ready: Condvar,
+    input_space: Condvar,
 }
 
 impl Viewer {
@@ -78,11 +153,61 @@ impl Viewer {
             initial,
             mailbox: Mutex::new(Mailbox::default()),
             ready: Condvar::new(),
+            input_space: Condvar::new(),
         }
     }
 
-    pub fn resize(&self, geometry: Geometry) {
-        self.mailbox.lock().unwrap().resize = Some(geometry);
+    pub fn enqueue(&self, input: Input) -> bool {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        let bytes = input.paste_bytes();
+        // A full queue pauses the socket reader. The app thread never waits
+        // for input and keys/pastes keep their place in the stream.
+        loop {
+            if mailbox.end.is_some() {
+                return false;
+            }
+            if let Some(tail) = mailbox
+                .inputs
+                .back_mut()
+                .filter(|tail| input.supersedes(tail))
+            {
+                *tail = input;
+                return true;
+            }
+            if mailbox.inputs.len() < MAX_PENDING_INPUTS
+                && mailbox.paste_bytes + bytes <= MAX_PASTE_BYTES
+            {
+                mailbox.paste_bytes += bytes;
+                mailbox.inputs.push_back(input);
+                return true;
+            }
+            mailbox = self.input_space.wait(mailbox).unwrap();
+        }
+    }
+
+    pub fn detach(&self) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        if mailbox.end.is_some() {
+            return;
+        }
+        if mailbox.inputs.is_empty() {
+            // Mark closed under the same lock used to check the input queue.
+            self.close_locked(mailbox);
+        } else {
+            // A single control notice can follow a full input queue.
+            mailbox.inputs.push_back(Input::Detach);
+        }
+    }
+
+    fn pop_input(&self) -> Option<Input> {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        if mailbox.end.is_some() {
+            return None;
+        }
+        let input = mailbox.inputs.pop_front()?;
+        mailbox.paste_bytes -= input.paste_bytes();
+        self.input_space.notify_one();
+        Some(input)
     }
 
     pub fn resync(&self) {
@@ -98,16 +223,24 @@ impl Viewer {
         if mailbox.end.is_none() {
             mailbox.end = Some(Output::Error(error));
             self.ready.notify_one();
+            self.input_space.notify_one();
         }
     }
 
     pub fn close(&self) {
-        let mut mailbox = self.mailbox.lock().unwrap();
+        self.close_locked(self.mailbox.lock().unwrap());
+    }
+
+    fn close_locked(&self, mut mailbox: std::sync::MutexGuard<'_, Mailbox>) {
         let renders = std::mem::take(&mut mailbox.renders);
+        let inputs = std::mem::take(&mut mailbox.inputs);
+        mailbox.paste_bytes = 0;
         mailbox.end = Some(Output::Closed);
         drop(mailbox);
         self.ready.notify_one();
+        self.input_space.notify_one();
         drop(renders);
+        drop(inputs);
     }
 
     pub fn next_output(&self) -> Output {
@@ -147,6 +280,7 @@ impl Viewer {
                 "workspace clipboard effect queue overflow",
             )));
             self.ready.notify_one();
+            self.input_space.notify_one();
             return;
         }
         // A frame with effects is a barrier. Only a pending, effect-free tail
@@ -160,6 +294,7 @@ impl Viewer {
         mailbox.initialized = true;
         if render.stopping {
             mailbox.end = Some(Output::Stopping);
+            self.input_space.notify_one();
         }
         mailbox.renders.push_back(render);
         drop(mailbox);
@@ -175,42 +310,133 @@ pub(super) struct Renderer {
     hit_revision: u64,
     last_targets: Option<WorkspaceMouseTargets>,
     last_hits: HitRects,
+    gesture: Option<MouseButton>,
 }
 
 impl Renderer {
-    pub fn render(&mut self, app: &mut App, viewer: &Viewer, dirty: bool, stopping: bool) {
-        if let Err(error) = self.try_render(app, viewer, dirty, stopping) {
-            viewer.fail(error);
+    pub fn render(&mut self, app: &mut App, viewer: &Viewer, dirty: bool, stopping: bool) -> bool {
+        match self.update(app, viewer, dirty, stopping) {
+            Ok(more) => more,
+            Err(error) => {
+                viewer.fail(error);
+                false
+            }
         }
     }
 
-    fn try_render(
+    fn update(
         &mut self,
         app: &mut App,
         viewer: &Viewer,
         dirty: bool,
         stopping: bool,
-    ) -> Result<(), WireError> {
-        let (initial, resize, resync) = {
+    ) -> Result<bool, WireError> {
+        let (initial, resync) = {
             let mut mailbox = viewer.mailbox.lock().unwrap();
             if mailbox.end.is_some() {
+                return Ok(false);
+            }
+            (!mailbox.initialized, std::mem::take(&mut mailbox.resync))
+        };
+        if initial {
+            self.gesture = None;
+        }
+        if initial || resync || dirty || stopping {
+            self.draw(
+                app,
+                viewer,
+                initial.then_some(viewer.initial),
+                initial,
+                resync,
+                stopping,
+            )?;
+        }
+        if initial || stopping {
+            return Ok(false);
+        }
+        for _ in 0..MAX_INPUTS_PER_POLL {
+            let Some(input) = viewer.pop_input() else {
+                return Ok(false);
+            };
+            self.dispatch(app, viewer, input)?;
+            if app.quit {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn dispatch(&mut self, app: &mut App, viewer: &Viewer, input: Input) -> Result<(), WireError> {
+        let height = app.hits.wall.height.max(1);
+        match input {
+            Input::Resize { cols, rows } => {
+                // Keep a pinned button through resize. Drag/release coordinates
+                // are interpreted using the newly rendered geometry.
+                return self.draw(
+                    app,
+                    viewer,
+                    Some(Geometry { cols, rows }),
+                    false,
+                    false,
+                    false,
+                );
+            }
+            Input::Key { event } if event.kind != KeyEventKind::Release => {
+                app.handle_key(event, height);
+            }
+            Input::Mouse {
+                event,
+                displayed_frame_id,
+                hit_revision,
+            } if self.accept_mouse(event.kind, displayed_frame_id, hit_revision) => {
+                app.handle_mouse(event, height);
+                if event.kind == MouseEventKind::Moved {
+                    return Ok(());
+                }
+            }
+            Input::Paste { text } => app.handle_paste(&text),
+            Input::Detach => {
+                viewer.close();
                 return Ok(());
             }
-            if mailbox.initialized {
-                (
-                    false,
-                    mailbox.resize.take(),
-                    std::mem::take(&mut mailbox.resync),
-                )
-            } else {
-                (true, Some(viewer.initial), false)
-            }
-        };
-        let keyframe = initial || resize.is_some() || resync;
-        if !(dirty || keyframe || stopping) {
-            return Ok(());
+            _ => return Ok(()),
         }
+        if !app.quit {
+            self.draw(app, viewer, None, false, false, false)?;
+        }
+        Ok(())
+    }
 
+    fn accept_mouse(&mut self, kind: MouseEventKind, frame_id: u64, revision: u64) -> bool {
+        if frame_id == 0 || frame_id > self.frame_id {
+            return false;
+        }
+        match kind {
+            MouseEventKind::Drag(button) => self.gesture == Some(button),
+            MouseEventKind::Up(button) if self.gesture == Some(button) => {
+                self.gesture = None;
+                true
+            }
+            MouseEventKind::Up(_) => false,
+            _ if revision != self.hit_revision => false,
+            MouseEventKind::Down(button) => {
+                self.gesture = Some(button);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn draw(
+        &mut self,
+        app: &mut App,
+        viewer: &Viewer,
+        resize: Option<Geometry>,
+        initial: bool,
+        resync: bool,
+        stopping: bool,
+    ) -> Result<(), WireError> {
+        let keyframe = initial || resize.is_some() || resync;
         if let Some(geometry) = resize {
             let size = Size::new(geometry.cols, geometry.rows);
             if self

@@ -1,14 +1,10 @@
 //! Workspace admission and duplex transport. The app thread only sees the
 //! viewer mailbox, while this writer owns the ordered wire stream and its base.
 
-use serde::Deserialize;
-
 use super::*;
-use crate::ipc::attach::IDLE_READ;
+use crate::ipc::attach::{IDLE_READ, MAX_MESSAGE_BYTES};
 use crate::ipc::client::{self, ClientError};
-use crate::ipc::workspace::{advance_id, frames, Geometry, Output, Viewer};
-
-const MAX_INPUT_BYTES: usize = 256;
+use crate::ipc::workspace::{advance_id, frames, Geometry, Input, Output, Viewer};
 
 #[derive(Default)]
 pub(super) struct ViewerSlot {
@@ -202,23 +198,10 @@ impl Writer<'_> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Input {
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
-    Resync {
-        #[serde(rename = "have_frame_id")]
-        _have_frame_id: u64,
-    },
-    Detach,
-}
-
 fn read_inputs(stream: &dyn LocalStream, viewer: &Viewer) {
     loop {
-        let body = match protocol::read_frame(stream, MAX_INPUT_BYTES, Instant::now() + IDLE_READ) {
+        let body = match protocol::read_frame(stream, MAX_MESSAGE_BYTES, Instant::now() + IDLE_READ)
+        {
             Ok(body) => body,
             Err(error) => {
                 if let ClientError::Protocol(error) = client::map_frame_error(error) {
@@ -228,22 +211,30 @@ fn read_inputs(stream: &dyn LocalStream, viewer: &Viewer) {
                 break;
             }
         };
-        match serde_json::from_slice(&body) {
-            Ok(Input::Resize { cols, rows }) => {
-                if let Err(error) = super::attach::validate_geometry(cols, rows) {
-                    viewer.fail(error);
-                    return;
-                }
-                viewer.resize(Geometry { cols, rows });
-            }
-            Ok(Input::Resync { .. }) => viewer.resync(),
-            Ok(Input::Detach) => break,
+        let input: Input = match serde_json::from_slice(&body) {
+            Ok(input) => input,
             Err(error) => {
                 viewer.fail(WireError::new(
                     WireErrorCode::BadRequest,
                     format!("invalid workspace input: {error}"),
                 ));
                 return;
+            }
+        };
+        if let Err(error) = input.validate() {
+            viewer.fail(error);
+            return;
+        }
+        match input {
+            Input::Resync { .. } => viewer.resync(),
+            Input::Detach => {
+                viewer.detach();
+                return;
+            }
+            input => {
+                if !viewer.enqueue(input) {
+                    return;
+                }
             }
         }
     }

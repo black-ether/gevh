@@ -24,9 +24,9 @@ use crate::ShellId;
 pub(super) mod view;
 
 pub(super) const IDLE_READ: Duration = Duration::from_secs(24 * 60 * 60);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 // Valid paste text needs at most two JSON bytes per original UTF-8 byte.
-const MAX_MESSAGE_BYTES: usize = 2 * MAX_PASTE_BYTES + 128;
+pub(super) const MAX_MESSAGE_BYTES: usize = 2 * MAX_PASTE_BYTES + 128;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -41,19 +41,21 @@ pub(crate) enum AttachMessage {
 impl AttachMessage {
     fn validate(&self) -> Result<(), WireError> {
         match self {
-            Self::Paste { text } => {
-                if text.len() > MAX_PASTE_BYTES {
-                    return Err(WireError::new(
-                        WireErrorCode::TooLarge,
-                        format!("paste exceeds the {MAX_PASTE_BYTES}-byte input limit"),
-                    ));
-                }
-                crate::pty::validate_paste_text(text)
-                    .map_err(|error| WireError::new(WireErrorCode::InputRejected, error.reason()))
-            }
+            Self::Paste { text } => validate_paste(text),
             _ => Ok(()),
         }
     }
+}
+
+pub(super) fn validate_paste(text: &str) -> Result<(), WireError> {
+    if text.len() > MAX_PASTE_BYTES {
+        return Err(WireError::new(
+            WireErrorCode::TooLarge,
+            format!("paste exceeds the {MAX_PASTE_BYTES}-byte input limit"),
+        ));
+    }
+    crate::pty::validate_paste_text(text)
+        .map_err(|error| WireError::new(WireErrorCode::InputRejected, error.reason()))
 }
 
 pub(super) fn validate_geometry(cols: u16, rows: u16) -> Result<(), WireError> {

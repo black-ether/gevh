@@ -110,7 +110,7 @@ USAGE:
   gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
   gevh terminal events [--instance <prefix>]
   gevh terminal frames <selector> [--instance <prefix>]
-  gevh attach <selector> [--instance <prefix>]
+  gevh attach [<selector>] [--instance <prefix>]
   gevh terminal server stop [<selector>] [--json]
 
 `list` discovers running instances and prints every existing terminal inventory.
@@ -211,8 +211,9 @@ like `events` and a terminal like `capture`. The stream begins with
 `subscribed` and the current `frame`, then emits frames on changes. Sequence
 gaps indicate skipped frames. A final frame and `terminal_exited`, a
 `server_stopping` notice, or Ctrl+C ends the command with exit 0.
-`gevh attach` opens a fullscreen terminal. Press Ctrl+] to detach and leave
-the terminal running.
+`gevh attach` opens a fullscreen headless workspace. Add a selector to view
+one terminal. Press Ctrl+] to detach. Headless settings use defaults and
+changes last for the session.
 `server stop` stops one running gevh instance after terminating all terminals it
 owns and removing its IPC descriptor. With no selector it requires exactly one
 running instance and rejects multiple instances as ambiguous, naming them; a
@@ -1113,7 +1114,7 @@ fn parse_subscription_args(
             "unexpected argument `{value}` for `{label}`"
         )));
     }
-    if command != "events" && terminal.is_none() {
+    if !matches!(command, "events" | "attach") && terminal.is_none() {
         return Err(CliParseError::new(format!("`{label}` requires a selector")));
     }
     Ok(Some(SubscriptionArgs { terminal, instance }))
@@ -2730,12 +2731,75 @@ fn resolve_screen_target(
 }
 
 const ATTACH_HELP: &str = "\
-Usage: gevh attach <selector> [--instance <prefix>]
+Usage: gevh attach [--instance <prefix>]
+       gevh attach <selector> [--instance <prefix>]
 
-Open a fullscreen view of a running terminal and send it keyboard, mouse and
-paste input. The terminal follows the client size. Press Ctrl+] to detach and
-leave the terminal running.
+Open the fullscreen workspace of a running headless instance, or supply a
+selector to open a single running terminal. Attach sends keyboard, mouse and
+paste input, and the view follows the client size. Press Ctrl+] to detach.
+Attach never starts an instance. Headless settings start with defaults, and
+changes last for the session and are not persisted.
 ";
+
+fn resolve_workspace_instance(
+    config: &CliConfig,
+    prefix: Option<&str>,
+    err: &mut impl Write,
+) -> Result<DiscoveredInstance, i32> {
+    let discovery = discover_for_cli(config, err)?;
+    if let Some(incomplete) = discovery.incomplete {
+        write_incomplete_line(err, incomplete);
+        return Err(incomplete_exit(incomplete));
+    }
+    let headless: Vec<_> = discovery
+        .live
+        .iter()
+        .filter(|instance| instance.is_headless())
+        .collect();
+    if let Some(prefix) = prefix.filter(|_| !discovery.live.is_empty()) {
+        match resolve_instance_prefix(&discovery.live, prefix, false, None) {
+            InstanceResolution::Resolved(instance) if instance.is_headless() => {
+                return Ok(instance.clone())
+            }
+            InstanceResolution::Resolved(instance) => {
+                let _ = writeln!(
+                    err,
+                    "gevh: workspace attach needs a headless instance; {} runs a TUI",
+                    instance.instance_id()
+                );
+                return Err(EXIT_USAGE);
+            }
+            InstanceResolution::NotFound { .. } if headless.is_empty() => {}
+            other => {
+                return Err(write_instance_resolution_error(
+                    err, "attach", prefix, other,
+                ))
+            }
+        }
+    }
+    match headless.as_slice() {
+        [] => {
+            let _ = writeln!(
+                err,
+                "gevh: workspace attach needs a running headless instance"
+            );
+            Err(EXIT_NO_INSTANCES)
+        }
+        [instance] => Ok((*instance).clone()),
+        _ => {
+            let ids = headless
+                .iter()
+                .map(|instance| instance.instance_id().as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                err,
+                "gevh: workspace attach matches multiple headless instances ({ids}); use --instance <prefix>"
+            );
+            Err(EXIT_USAGE)
+        }
+    }
+}
 
 pub fn run_attach_cli(args: &[OsString]) -> i32 {
     run_attach_cli_with(
@@ -2753,10 +2817,7 @@ pub(crate) fn run_attach_cli_with(
     err: &mut impl Write,
 ) -> i32 {
     let (terminal, prefix) = match parse_subscription_args(args, "attach") {
-        Ok(Some(args)) => (
-            args.terminal.expect("attach requires a selector"),
-            args.instance,
-        ),
+        Ok(Some(args)) => (args.terminal, args.instance),
         Ok(None) => {
             return if out.write_all(ATTACH_HELP.as_bytes()).is_ok() {
                 EXIT_OK
@@ -2768,6 +2829,17 @@ pub(crate) fn run_attach_cli_with(
             let _ = writeln!(err, "gevh: {error}");
             return EXIT_USAGE;
         }
+    };
+    let Some(terminal) = terminal else {
+        let instance = match resolve_workspace_instance(config, prefix.as_deref(), err) {
+            Ok(instance) => instance,
+            Err(code) => return code,
+        };
+        return report_attach_outcome(
+            super::workspace::view::run(&instance, config.capture_timeout, err),
+            instance.instance_id(),
+            err,
+        );
     };
     let (instance, target) =
         match resolve_screen_target(config, &terminal, prefix.as_deref(), "attach", err) {
@@ -5535,6 +5607,113 @@ mod events_parse_tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn workspace_attach_parse_and_help() {
+        let workspace = parse_subscription_args(&args(&["--instance=01234567"]), "attach")
+            .unwrap()
+            .unwrap();
+        assert!(workspace.terminal.is_none());
+        assert_eq!(workspace.instance.as_deref(), Some("01234567"));
+        let terminal =
+            parse_subscription_args(&args(&["shell", "--instance", "01234567"]), "attach")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            terminal.terminal,
+            Some(TerminalSelector::parse("shell").unwrap())
+        );
+        assert!(parse_subscription_args(&[], "frames").is_err());
+        let mut output = Vec::new();
+        assert_eq!(
+            run_attach_cli_with(
+                &args(&["--help"]),
+                &CliConfig::default(),
+                &mut output,
+                &mut Vec::new()
+            ),
+            EXIT_OK
+        );
+        let help = String::from_utf8(output).unwrap();
+        for expected in [
+            "attach [--instance",
+            "attach <selector>",
+            "defaults",
+            "for the session",
+            "not persisted",
+        ] {
+            assert!(help.contains(expected));
+        }
+    }
+
+    #[test]
+    fn workspace_attach_resolves_headless_instances_without_starting_one() {
+        use crate::ipc::{
+            tests::{runtime_root, stalled_probe_artifact},
+            AppIpc,
+        };
+
+        let (_base, root) = runtime_root("workspace-cli");
+        let config = CliConfig {
+            runtime_root: Some(root.clone()),
+            ..CliConfig::default()
+        };
+        let cli = |arguments: &[&str]| {
+            let mut err = Vec::new();
+            let code = run_attach_cli_with(&args(arguments), &config, &mut Vec::new(), &mut err);
+            (code, String::from_utf8(err).unwrap())
+        };
+        for arguments in [&[][..], &["--instance", "01234567"][..]] {
+            let (code, err) = cli(arguments);
+            assert_eq!(code, EXIT_NO_INSTANCES, "{err}");
+            assert!(err.contains("workspace attach needs a running headless"));
+        }
+        assert!(config.discover().unwrap().live.is_empty());
+        let tui = AppIpc::start_in(&root).unwrap();
+        assert_eq!(cli(&[]).0, EXIT_NO_INSTANCES);
+        let (code, err) = cli(&["--instance", tui.instance_id().as_str()]);
+        assert_eq!(code, EXIT_USAGE, "{err}");
+        assert!(err.contains("runs a TUI"));
+        assert_eq!(tui.active_subscriber_count(), 0);
+
+        let first = AppIpc::start_headless_in(&root).unwrap();
+        let instance = resolve_workspace_instance(&config, None, &mut Vec::new()).unwrap();
+        assert_eq!(instance.instance_id(), first.instance_id());
+        let second = AppIpc::start_headless_in(&root).unwrap();
+        let (code, err) = cli(&[]);
+        assert_eq!(code, EXIT_USAGE, "{err}");
+        for id in [first.instance_id(), second.instance_id()] {
+            assert!(err.contains(id.as_str()));
+        }
+        assert!(!err.contains(tui.instance_id().as_str()));
+        let instance = resolve_workspace_instance(
+            &config,
+            Some(&second.instance_id().as_str()[..8]),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(instance.instance_id(), second.instance_id());
+
+        let _stalled = stalled_probe_artifact(&root, "zzzz-stalled");
+        let incomplete = CliConfig {
+            discovery_timeout: Duration::from_millis(220),
+            ..config
+        };
+        let mut err = Vec::new();
+        assert_eq!(
+            run_attach_cli_with(
+                &args(&["--instance", second.instance_id().as_str()]),
+                &incomplete,
+                &mut Vec::new(),
+                &mut err,
+            ),
+            EXIT_TIMEOUT
+        );
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("discovery incomplete"));
+        assert_eq!(second.active_subscriber_count(), 0);
     }
 
     #[test]

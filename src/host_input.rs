@@ -14,6 +14,13 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
+pub fn copy_to_clipboard(out: &mut impl io::Write, text: &str) -> io::Result<()> {
+    crossterm::execute!(
+        out,
+        crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+    )
+}
+
 pub struct HostInput {
     #[cfg(windows)]
     windows: Option<WindowsInput>,

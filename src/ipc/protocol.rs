@@ -292,6 +292,17 @@ pub(super) struct WireRequest {
 }
 
 impl WireRequest {
+    pub(super) fn attach_workspace(instance_id: &InstanceId, text: String) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: instance_id.clone(),
+            op: "attach_workspace".into(),
+            id: None,
+            text: Some(text),
+            key: None,
+        }
+    }
+
     pub(super) fn list(instance_id: &InstanceId) -> Self {
         Self {
             v: PROTOCOL_VERSION,

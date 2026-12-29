@@ -463,12 +463,12 @@ fn run_headless<E: Fn() -> bool>(app: &mut App, app_ipc: &mut AppIpc, stop: E) {
             break;
         }
         let dirty = app.tick() || report.handled > 0;
-        app_ipc.render_workspace(app, dirty);
+        let workspace_more_pending = app_ipc.render_workspace(app, dirty);
         app_ipc.publish_terminal_frames(app);
         if app.quit || stop() {
             break;
         }
-        let poll_for = if report.saturated {
+        let poll_for = if report.saturated || workspace_more_pending {
             Duration::ZERO
         } else {
             let ipc_poll = app_ipc.poll_interval();
@@ -1117,25 +1117,13 @@ where
             terminal.draw(|f| draw(f, app))?;
             dirty = false;
             if let Some(text) = app.take_selection_copy() {
-                use crossterm::clipboard::CopyToClipboard;
-                let _ = crossterm::execute!(
-                    terminal.backend_mut(),
-                    CopyToClipboard::to_clipboard_from(text)
-                );
+                let _ = gevh::host_input::copy_to_clipboard(terminal.backend_mut(), text);
             }
             if let Some(text) = app.take_markdown_copy() {
-                use crossterm::clipboard::CopyToClipboard;
-                let _ = crossterm::execute!(
-                    terminal.backend_mut(),
-                    CopyToClipboard::to_clipboard_from(&text)
-                );
+                let _ = gevh::host_input::copy_to_clipboard(terminal.backend_mut(), &text);
             }
             if let Some(text) = app.take_clipboard_copy() {
-                use crossterm::clipboard::CopyToClipboard;
-                let _ = crossterm::execute!(
-                    terminal.backend_mut(),
-                    CopyToClipboard::to_clipboard_from(&text)
-                );
+                let _ = gevh::host_input::copy_to_clipboard(terminal.backend_mut(), &text);
             }
             // ratatui strips escape sequences from cells. Attach the hyperlink after drawing.
             if app.osc8 {

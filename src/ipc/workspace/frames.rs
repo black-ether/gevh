@@ -2,9 +2,8 @@
 
 use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::style::{Color, Modifier};
-#[cfg(test)]
-use serde::Deserialize;
-use serde::Serialize;
+use ratatui::Frame;
+use serde::{Deserialize, Serialize};
 
 use super::{Geometry, Render};
 use crate::ipc::identity::InstanceId;
@@ -13,25 +12,21 @@ use crate::ipc::protocol::{serialize_bounded, WireError, WireErrorCode, MAX_RESP
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(Clone, Deserialize))]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct WorkspaceCell {
     #[serde(rename = "t")]
     text: String,
     #[serde(serialize_with = "crate::pty::serialize_frame_color")]
-    #[cfg_attr(test, serde(deserialize_with = "crate::pty::deserialize_frame_color"))]
+    #[serde(deserialize_with = "crate::pty::deserialize_frame_color")]
     fg: Color,
     #[serde(serialize_with = "crate::pty::serialize_frame_color")]
-    #[cfg_attr(test, serde(deserialize_with = "crate::pty::deserialize_frame_color"))]
+    #[serde(deserialize_with = "crate::pty::deserialize_frame_color")]
     bg: Color,
     #[serde(serialize_with = "crate::pty::serialize_frame_color")]
-    #[cfg_attr(test, serde(deserialize_with = "crate::pty::deserialize_frame_color"))]
+    #[serde(deserialize_with = "crate::pty::deserialize_frame_color")]
     underline: Color,
     #[serde(rename = "m", serialize_with = "crate::pty::serialize_frame_modifiers")]
-    #[cfg_attr(
-        test,
-        serde(deserialize_with = "crate::pty::deserialize_frame_modifiers")
-    )]
+    #[serde(deserialize_with = "crate::pty::deserialize_frame_modifiers")]
     modifiers: Modifier,
     #[serde(rename = "w")]
     wide: bool,
@@ -39,22 +34,106 @@ pub(super) struct WorkspaceCell {
     wide_cont: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[cfg_attr(test, derive(Deserialize))]
-struct FrameHeader {
-    frame_id: u64,
-    hit_revision: u64,
-    cols: u16,
-    rows: u16,
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct FrameHeader {
+    pub frame_id: u64,
+    pub hit_revision: u64,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     cursor: Option<(u16, u16)>,
 }
 
+impl FrameHeader {
+    fn valid(self) -> bool {
+        self.frame_id > 0
+            && super::attach::validate_geometry(self.cols, self.rows).is_ok()
+            && self
+                .cursor
+                .is_none_or(|(x, y)| x < self.cols && y < self.rows)
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::ipc) struct Grid {
     header: FrameHeader,
     lines: Vec<Vec<WorkspaceCell>>,
 }
 
 impl Grid {
+    pub(super) fn from_keyframe(
+        header: FrameHeader,
+        lines: Vec<Vec<WorkspaceCell>>,
+    ) -> Option<Self> {
+        (header.valid()
+            && lines.len() == usize::from(header.rows)
+            && lines
+                .iter()
+                .all(|line| line.len() == usize::from(header.cols) && valid_cells(line, true)))
+        .then_some(Self { header, lines })
+    }
+
+    pub(super) fn apply(&mut self, base: u64, header: FrameHeader, runs: Vec<OwnedRun>) -> bool {
+        if base != self.frame_id()
+            || !header.valid()
+            || header.frame_id <= base
+            || header.hit_revision < self.hit_revision()
+            || (header.cols, header.rows) != (self.header.cols, self.header.rows)
+            || (runs.is_empty() && self.header.cursor == header.cursor)
+        {
+            return false;
+        }
+        let mut end = (0, 0);
+        // Validate the entire delta before changing the base. A run cannot
+        // start or end inside a glyph in either the old or the new grid.
+        for run in &runs {
+            let (x, y) = (usize::from(run.x), usize::from(run.y));
+            let right = x + run.cells.len();
+            let Some(line) = self.lines.get(y) else {
+                return false;
+            };
+            if (y, x) < end
+                || run.cells.is_empty()
+                || right > line.len()
+                || line[x].wide_cont
+                || line.get(right).is_some_and(|cell| cell.wide_cont)
+                || !valid_cells(&run.cells, right == line.len())
+            {
+                return false;
+            }
+            end = (y, right);
+        }
+        for run in runs {
+            let x = usize::from(run.x);
+            self.lines[usize::from(run.y)][x..x + run.cells.len()].clone_from_slice(&run.cells);
+        }
+        self.header = header;
+        true
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        let cols = area.width.min(self.header.cols);
+        let rows = area.height.min(self.header.rows);
+        let buffer = frame.buffer_mut();
+        for (y, line) in (0..rows).zip(&self.lines) {
+            for (x, source) in (0..cols).zip(line) {
+                let cell = &mut buffer[(area.x + x, area.y + y)];
+                let fits = !source.wide || source.text.cell_width() <= cols - x;
+                if !source.text.is_empty() && !source.wide_cont && fits {
+                    cell.set_symbol(&source.text);
+                }
+                cell.fg = source.fg;
+                cell.bg = source.bg;
+                cell.underline_color = source.underline;
+                cell.modifier = source.modifiers;
+            }
+        }
+        if let Some((x, y)) = self.header.cursor.filter(|&(x, y)| x < cols && y < rows) {
+            frame.set_cursor_position((area.x + x, area.y + y));
+        }
+    }
+
     pub fn capture(render: &Render) -> Result<Self, WireError> {
         let Buffer { area, ref content } = render.buffer;
         let lines = content
@@ -103,6 +182,18 @@ impl Grid {
 
     pub fn frame_id(&self) -> u64 {
         self.header.frame_id
+    }
+
+    pub fn hit_revision(&self) -> u64 {
+        self.header.hit_revision
+    }
+
+    #[cfg(test)]
+    pub(super) fn geometry(&self) -> Geometry {
+        Geometry {
+            cols: self.header.cols,
+            rows: self.header.rows,
+        }
     }
 
     fn keyframe(&self, seq: u64) -> Result<Vec<u8>, WireError> {
@@ -183,6 +274,35 @@ impl Grid {
         }
         (runs, changed)
     }
+}
+
+fn valid_cells(cells: &[WorkspaceCell], at_right_edge: bool) -> bool {
+    let mut trailing = 0u16;
+    for cell in cells {
+        if cell.text.chars().any(char::is_control) || cell.wide_cont != (trailing > 0) {
+            return false;
+        }
+        if trailing == 0 {
+            let width = cell.text.cell_width();
+            if cell.wide != (width > 1) {
+                return false;
+            }
+            trailing = width;
+        } else if cell.wide {
+            return false;
+        }
+        trailing = trailing.saturating_sub(1);
+    }
+    // 6c1a captures the Ratatui buffer at the right edge as-is. A clipped
+    // lead there may extend past that buffer, never into the following row.
+    trailing == 0 || at_right_edge
+}
+
+#[derive(Deserialize)]
+pub(super) struct OwnedRun {
+    x: u16,
+    y: u16,
+    cells: Vec<WorkspaceCell>,
 }
 
 #[derive(Serialize)]
