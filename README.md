@@ -38,6 +38,12 @@ No harness-specific plugin is required. See
 [Terminal access from the CLI](docs/TERMINAL-ACCESS.md) for selectors, the
 same-user trust boundary and exit codes.
 
+Use `gevh attach [--instance <prefix>]` to view a running headless workspace.
+It accepts one viewer and never starts a server. The latest resize sets the
+workspace size. Press **Ctrl+]** to detach and leave the workspace running.
+Headless settings start from defaults, and changes last only for the session.
+Use `gevh attach <selector>` to view one terminal.
+
 ## Getting started
 
 Build from source with Rust:

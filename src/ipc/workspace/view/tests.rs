@@ -36,42 +36,38 @@ fn viewer_recovers_once_and_delivers_effects_after_replacement() {
     let (first, render) = wire_grid(1, size, "界", None);
     let mut apply = Apply::new(size);
     let mailbox = Mailbox::default();
-    assert!(apply
-        .frame(
-            "keyframe",
-            &first.encode(2, None, &render).unwrap().unwrap(),
-            &mailbox
-        )
-        .is_none());
+    apply.frame(
+        "keyframe",
+        &first.encode(2, None, &render).unwrap().unwrap(),
+        &mailbox,
+    );
+    assert!(mailbox.take_update().resync.is_none());
 
     let (second, render) = wire_grid(2, size, "a", Some((1, 0)));
     let delta = second.encode(3, Some(&first), &render).unwrap().unwrap();
     let wrong_base = String::from_utf8(delta.clone())
         .unwrap()
         .replace("\"base_frame_id\":1", "\"base_frame_id\":99");
-    assert!(matches!(
-        apply.frame("delta", wrong_base.as_bytes(), &mailbox),
-        Some(Input::Resync { have_frame_id: 1 })
-    ));
+    apply.frame("delta", wrong_base.as_bytes(), &mailbox);
+    assert_eq!(mailbox.take_update().resync, Some(1));
     assert_eq!(apply.frame_id(), 1);
-    assert!(apply.frame("delta", &delta, &mailbox).is_none());
+    apply.frame("delta", &delta, &mailbox);
+    assert!(mailbox.take_update().resync.is_none());
     assert_eq!(apply.frame_id(), 1);
 
     let effect = frames::clipboard(4, 1, 2, "first").unwrap();
     apply.effect(&effect, &mailbox).unwrap();
     assert!(mailbox.take_update().effects.is_empty());
-    assert!(apply
-        .frame(
-            "keyframe",
-            &second.encode(5, None, &render).unwrap().unwrap(),
-            &mailbox
-        )
-        .is_none());
+    apply.frame(
+        "keyframe",
+        &second.encode(5, None, &render).unwrap().unwrap(),
+        &mailbox,
+    );
     apply.effect(&effect, &mailbox).unwrap();
 
     let (third, render) = wire_grid(3, size, "語", Some((2, 0)));
     let delta = third.encode(6, Some(&second), &render).unwrap().unwrap();
-    assert!(apply.frame("delta", &delta, &mailbox).is_none());
+    apply.frame("delta", &delta, &mailbox);
     apply
         .effect(&frames::clipboard(7, 2, 3, "second").unwrap(), &mailbox)
         .unwrap();
@@ -100,10 +96,8 @@ fn viewer_recovers_once_and_delivers_effects_after_replacement() {
     let malformed = String::from_utf8(fourth.encode(8, Some(&third), &render).unwrap().unwrap())
         .unwrap()
         .replace("\"x\":1", "\"x\":5");
-    assert!(matches!(
-        apply.frame("delta", malformed.as_bytes(), &mailbox),
-        Some(Input::Resync { have_frame_id: 3 })
-    ));
+    apply.frame("delta", malformed.as_bytes(), &mailbox);
+    assert_eq!(mailbox.take_update().resync, Some(3));
     assert_eq!(apply.frame_id(), 3);
 }
 
@@ -312,8 +306,10 @@ fn workspace_client_forwards_input_and_preserves_terminal_on_reattach() {
     until(|| sees_shell_text("KEY_PASTE"));
 
     viewer.send(Input::Detach).unwrap();
-    viewer.mailbox.wait_for_end(CLOSE_WAIT);
-    until(|| ipc.active_subscriber_count() == 0);
+    until(|| {
+        ipc.render_workspace(&mut app, false);
+        ipc.active_subscriber_count() == 0
+    });
     assert_eq!(app.list_terminals()[0].id, terminal.id);
     assert!(app.kind_is_shell());
 
@@ -362,7 +358,7 @@ fn workspace_viewer_reports_structured_error_and_silent_loss() {
         ipc.render_workspace(&mut app, false);
     });
     protocol::write_frame(
-        viewer.wire.stream.as_ref(),
+        viewer.stream.as_ref(),
         br#"{"type":"resize","cols":0,"rows":32}"#,
         MAX_MESSAGE_BYTES,
         Instant::now() + TIMEOUT,

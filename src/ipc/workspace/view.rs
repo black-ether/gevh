@@ -59,8 +59,12 @@ pub(in crate::ipc) fn run(
     if outcome.is_none() {
         // Restore the host first. Wait briefly so the server can release its
         // viewer slot before the next attach.
-        let _ = connection.send(Input::Detach);
-        connection.mailbox.wait_for_end(CLOSE_WAIT);
+        let deadline = Instant::now() + CLOSE_WAIT;
+        if connection.send_before(Input::Detach, deadline).is_ok() {
+            connection
+                .mailbox
+                .wait_for_end(deadline.saturating_duration_since(Instant::now()));
+        }
     }
     Ok(outcome)
 }
@@ -74,6 +78,7 @@ fn drive(
     let size = terminal.size()?;
     let mut redraw = true;
     let mut displayed = None;
+    let mut write_failure = None;
     let mut sent = if (size.width, size.height) == (geometry.cols, geometry.rows) {
         Ok(())
     } else {
@@ -90,16 +95,15 @@ fn drive(
         if events_interrupt::requested() {
             return Ok(None);
         }
-        let write_error = match sent {
-            Ok(()) => None,
+        match std::mem::replace(&mut sent, Ok(())) {
+            Ok(()) => {}
             Err(ClientError::Io(error)) => {
                 // A concurrent server stop can beat a write. Consume the
                 // final frame and effects before reporting the end notice.
-                connection.mailbox.wait_for_end(CLOSE_WAIT);
-                Some(error)
+                write_failure = Some((Instant::now() + CLOSE_WAIT, error));
             }
             Err(error) => return Err(error),
-        };
+        }
         let update = connection.mailbox.take_update();
         if let Some(grid) = update.grid {
             displayed = Some(grid);
@@ -119,11 +123,19 @@ fn drive(
         if let Some(end) = update.end {
             return Ok(Some(end));
         }
-        if let Some(error) = write_error {
-            return Err(error.into());
+        if let Some((deadline, error)) = write_failure.take() {
+            if Instant::now() >= deadline {
+                return Err(error.into());
+            }
+            connection.mailbox.wait_for_output(deadline);
+            write_failure = Some((deadline, error));
+            continue;
+        }
+        if let Some(have_frame_id) = update.resync {
+            sent = connection.send(Input::Resync { have_frame_id });
+            continue;
         }
 
-        sent = Ok(());
         let ready = input.poll(INPUT_POLL_INTERVAL)?;
         if let Some(notice) = input.take_notice() {
             return Err(ClientError::protocol(WireErrorCode::InputRejected, notice));
@@ -167,32 +179,9 @@ fn host_message(event: Event, displayed: Option<&Grid>) -> Option<Input> {
 }
 
 struct Connection {
-    wire: Arc<Wire>,
+    stream: Arc<dyn LocalStream>,
     mailbox: Arc<Mailbox>,
     reader: Option<JoinHandle<()>>,
-}
-
-struct Wire {
-    stream: Arc<dyn LocalStream>,
-    // The reader sends resync; the host sends input. A framed write must
-    // hold this lock for both the length prefix and the body.
-    write: Mutex<()>,
-}
-
-impl Wire {
-    fn send(&self, input: Input) -> Result<(), ClientError> {
-        input.validate().map_err(ClientError::Protocol)?;
-        let body = protocol::serialize_bounded(&input, MAX_MESSAGE_BYTES)
-            .map_err(ClientError::Protocol)?;
-        let _lock = self.write.lock().unwrap();
-        protocol::write_frame(
-            self.stream.as_ref(),
-            &body,
-            MAX_MESSAGE_BYTES,
-            Instant::now() + WRITE_TIMEOUT,
-        )
-        .map_err(client::map_frame_error)
-    }
 }
 
 impl Connection {
@@ -220,35 +209,39 @@ impl Connection {
                 "invalid workspace subscription sequence or geometry",
             ));
         }
-        let wire = Arc::new(Wire {
-            stream,
-            write: Mutex::new(()),
-        });
         let mailbox = Arc::new(Mailbox::default());
-        let reader_wire = Arc::clone(&wire);
+        let reader_stream = Arc::clone(&stream);
         let reader_mailbox = Arc::clone(&mailbox);
         let reader = thread::Builder::new()
             .name("gevh-workspace-frames".into())
             .spawn(move || {
-                let end = read_stream(&reader_wire, &instance, size, &reader_mailbox)
+                let end = read_stream(reader_stream.as_ref(), &instance, size, &reader_mailbox)
                     .map_or_else(AttachEnd::Error, |_| AttachEnd::Stopping);
                 reader_mailbox.set_end(end);
             })?;
         Ok(Self {
-            wire,
+            stream,
             mailbox,
             reader: Some(reader),
         })
     }
 
     fn send(&self, input: Input) -> Result<(), ClientError> {
-        self.wire.send(input)
+        self.send_before(input, Instant::now() + WRITE_TIMEOUT)
+    }
+
+    fn send_before(&self, input: Input, deadline: Instant) -> Result<(), ClientError> {
+        input.validate().map_err(ClientError::Protocol)?;
+        let body = protocol::serialize_bounded(&input, MAX_MESSAGE_BYTES)
+            .map_err(ClientError::Protocol)?;
+        protocol::write_frame(self.stream.as_ref(), &body, MAX_MESSAGE_BYTES, deadline)
+            .map_err(client::map_frame_error)
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.wire.stream.cancel();
+        self.stream.cancel();
         let mut queue = self.mailbox.queue.lock().unwrap();
         queue.closed = true;
         self.mailbox.changed.notify_all();
@@ -264,6 +257,7 @@ struct Update {
     grid: Option<Arc<Grid>>,
     effects: Vec<Effect>,
     end: Option<AttachEnd>,
+    resync: Option<u64>,
 }
 
 #[derive(Default)]
@@ -274,6 +268,7 @@ struct Queue {
     effect_bytes: usize,
     end: Option<AttachEnd>,
     closed: bool,
+    resync: Option<u64>,
 }
 
 #[derive(Default)]
@@ -287,6 +282,8 @@ impl Mailbox {
         let mut queue = self.queue.lock().unwrap();
         queue.applied_id = grid.frame_id();
         queue.grid = Some(grid);
+        queue.resync = None;
+        self.changed.notify_all();
     }
 
     fn push_effect(&self, effect: Effect) -> Result<(), ClientError> {
@@ -297,6 +294,7 @@ impl Mailbox {
             {
                 queue.effect_bytes += effect.text.len();
                 queue.effects.push_back(effect);
+                self.changed.notify_all();
                 return Ok(());
             }
             if queue
@@ -327,11 +325,28 @@ impl Mailbox {
         );
     }
 
+    fn wait_for_output(&self, deadline: Instant) {
+        let queue = self.queue.lock().unwrap();
+        drop(self.changed.wait_timeout_while(
+            queue,
+            deadline.saturating_duration_since(Instant::now()),
+            |queue| {
+                queue.end.is_none()
+                    && queue.grid.is_none()
+                    && queue
+                        .effects
+                        .front()
+                        .is_none_or(|effect| effect.after_frame_id > queue.applied_id)
+            },
+        ));
+    }
+
     fn take_update(&self) -> Update {
         let mut queue = self.queue.lock().unwrap();
         let mut update = Update {
             grid: queue.grid.take(),
             end: queue.end.take(),
+            resync: queue.resync.take(),
             ..Update::default()
         };
         while queue
@@ -452,7 +467,7 @@ impl Apply {
         })
     }
 
-    fn frame(&mut self, kind: &str, body: &[u8], mailbox: &Mailbox) -> Option<Input> {
+    fn frame(&mut self, kind: &str, body: &[u8], mailbox: &Mailbox) {
         let applied = if kind == "keyframe" {
             self.keyframe(body)
         } else {
@@ -461,11 +476,10 @@ impl Apply {
         if applied {
             mailbox.publish(Arc::clone(self.grid.as_ref().unwrap()));
         } else if !std::mem::replace(&mut self.resync_pending, true) {
-            return Some(Input::Resync {
-                have_frame_id: self.frame_id(),
-            });
+            // Only the host writes input. Recovery must not park the reader
+            // behind a backpressured input write or delay a final keyframe.
+            mailbox.queue.lock().unwrap().resync = Some(self.frame_id());
         }
-        None
     }
 
     fn effect(&mut self, body: &[u8], mailbox: &Mailbox) -> Result<(), ClientError> {
@@ -487,7 +501,7 @@ impl Apply {
 }
 
 fn read_stream(
-    wire: &Wire,
+    stream: &dyn LocalStream,
     instance: &InstanceId,
     size: Geometry,
     mailbox: &Mailbox,
@@ -499,17 +513,14 @@ fn read_stream(
     let mut apply = Apply::new(size);
     let mut seq = 1u64;
     loop {
-        let body = protocol::read_frame(
-            wire.stream.as_ref(),
-            MAX_RESPONSE_FRAME_BYTES,
-            Instant::now() + IDLE_READ,
-        )
-        .map_err(|error| match client::map_frame_error(error) {
-            ClientError::Io(error) => {
-                ClientError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, error))
-            }
-            error => error,
-        })?;
+        let body =
+            protocol::read_frame(stream, MAX_RESPONSE_FRAME_BYTES, Instant::now() + IDLE_READ)
+                .map_err(|error| match client::map_frame_error(error) {
+                    ClientError::Io(error) => {
+                        ClientError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, error))
+                    }
+                    error => error,
+                })?;
         let (kind, body) =
             match protocol::decode_screen_frame(body, instance).map_err(ClientError::Protocol)? {
                 EventFrame::Error(error) => return Err(ClientError::Protocol(error)),
@@ -523,17 +534,9 @@ fn read_stream(
         }
         seq = next;
         match kind.as_str() {
-            "keyframe" | "delta" => {
-                if let Some(resync) = apply.frame(&kind, &body, mailbox) {
-                    wire.send(resync)?;
-                }
-            }
+            "keyframe" | "delta" => apply.frame(&kind, &body, mailbox),
             "effect" => apply.effect(&body, mailbox)?,
-            "server_stopping"
-                if !apply.resync_pending
-                    && apply.frame_id() > 0
-                    && apply.frame_id() >= apply.effect_frame =>
-            {
+            "server_stopping" if apply.frame_id() > 0 && apply.frame_id() >= apply.effect_frame => {
                 return Ok(());
             }
             _ => return Err(malformed("invalid workspace stream message")),

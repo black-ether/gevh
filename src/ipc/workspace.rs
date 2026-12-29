@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::{Backend, ClearType, WindowSize};
@@ -23,9 +24,10 @@ pub(super) mod view;
 #[cfg(test)]
 mod tests;
 
-const MAX_PENDING_RENDERS: usize = 4;
+pub(super) const MAX_PENDING_RENDERS: usize = 4;
 const MAX_PENDING_INPUTS: usize = 128;
 const MAX_INPUTS_PER_POLL: usize = 32;
+const INPUT_PEER_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -157,14 +159,25 @@ impl Viewer {
         }
     }
 
-    pub fn enqueue(&self, input: Input) -> bool {
+    #[cfg(test)]
+    fn enqueue(&self, input: Input) -> bool {
+        self.enqueue_until(input, Instant::now() + attach::WRITE_TIMEOUT, || false)
+            .unwrap()
+    }
+
+    pub fn enqueue_until(
+        &self,
+        input: Input,
+        deadline: Instant,
+        peer_closed: impl Fn() -> bool,
+    ) -> Result<bool, WireError> {
         let mut mailbox = self.mailbox.lock().unwrap();
         let bytes = input.paste_bytes();
         // A full queue pauses the socket reader. The app thread never waits
         // for input and keys/pastes keep their place in the stream.
         loop {
             if mailbox.end.is_some() {
-                return false;
+                return Ok(false);
             }
             if let Some(tail) = mailbox
                 .inputs
@@ -172,30 +185,50 @@ impl Viewer {
                 .filter(|tail| input.supersedes(tail))
             {
                 *tail = input;
-                return true;
+                return Ok(true);
             }
             if mailbox.inputs.len() < MAX_PENDING_INPUTS
                 && mailbox.paste_bytes + bytes <= MAX_PASTE_BYTES
             {
                 mailbox.paste_bytes += bytes;
                 mailbox.inputs.push_back(input);
-                return true;
+                return Ok(true);
             }
-            mailbox = self.input_space.wait(mailbox).unwrap();
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(WireError::new(
+                    WireErrorCode::Busy,
+                    "workspace input queue did not drain",
+                ));
+            }
+            let (next, elapsed) = self
+                .input_space
+                .wait_timeout(mailbox, wait.min(INPUT_PEER_POLL))
+                .unwrap();
+            mailbox = next;
+            if elapsed.timed_out() {
+                drop(mailbox);
+                if peer_closed() {
+                    return Ok(false);
+                }
+                mailbox = self.mailbox.lock().unwrap();
+            }
         }
     }
 
-    pub fn detach(&self) {
+    pub fn detach(&self) -> bool {
         let mut mailbox = self.mailbox.lock().unwrap();
         if mailbox.end.is_some() {
-            return;
+            return false;
         }
-        if mailbox.inputs.is_empty() {
-            // Mark closed under the same lock used to check the input queue.
+        if !mailbox.initialized && mailbox.inputs.is_empty() {
+            // Before the first frame, there cannot be an input in dispatch.
             self.close_locked(mailbox);
+            false
         } else {
             // A single control notice can follow a full input queue.
             mailbox.inputs.push_back(Input::Detach);
+            true
         }
     }
 
@@ -229,6 +262,25 @@ impl Viewer {
 
     pub fn close(&self) {
         self.close_locked(self.mailbox.lock().unwrap());
+    }
+
+    fn finish_detach(&self) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        if mailbox.end.is_none() {
+            // Drain output already published by earlier input, then
+            // release the connection. No detach frame is sent.
+            mailbox.end = Some(Output::Closed);
+            self.ready.notify_one();
+        }
+    }
+
+    pub fn reader_closed(&self) {
+        let mailbox = self.mailbox.lock().unwrap();
+        // Once shutdown or a structured error is queued, the writer owns
+        // the end of the stream. A read-side EOF must not truncate it.
+        if mailbox.end.is_none() {
+            self.close_locked(mailbox);
+        }
     }
 
     fn close_locked(&self, mut mailbox: std::sync::MutexGuard<'_, Mailbox>) {
@@ -266,14 +318,17 @@ impl Viewer {
             .renders
             .back()
             .is_some_and(|tail| !tail.initial && tail.effects.is_empty());
+        // Reserve one final render and its own effect budget on shutdown.
+        // Earlier clipboard barriers must still drain in order.
         let effects = mailbox
             .renders
             .iter()
+            .filter(|_| !render.stopping)
             .flat_map(|item| item.effects.iter())
             .chain(&render.effects);
         let effect_bytes = effects.fold(0usize, |bytes, text| bytes.saturating_add(text.len()));
         if effect_bytes > MAX_RESPONSE_FRAME_BYTES
-            || (!replace && mailbox.renders.len() >= MAX_PENDING_RENDERS)
+            || (!render.stopping && !replace && mailbox.renders.len() >= MAX_PENDING_RENDERS)
         {
             mailbox.end = Some(Output::Error(WireError::new(
                 WireErrorCode::TooLarge,
@@ -310,10 +365,19 @@ pub(super) struct Renderer {
     hit_revision: u64,
     last_targets: Option<WorkspaceMouseTargets>,
     last_hits: HitRects,
-    gesture: Option<MouseButton>,
+    gesture: Option<(MouseButton, MouseEvent)>,
 }
 
 impl Renderer {
+    pub fn release_mouse(&mut self, app: &mut App) {
+        if let Some((button, event)) = self.gesture.take() {
+            app.cancel_workspace_mouse(MouseEvent {
+                kind: MouseEventKind::Up(button),
+                ..event
+            });
+        }
+    }
+
     pub fn render(&mut self, app: &mut App, viewer: &Viewer, dirty: bool, stopping: bool) -> bool {
         match self.update(app, viewer, dirty, stopping) {
             Ok(more) => more,
@@ -339,7 +403,7 @@ impl Renderer {
             (!mailbox.initialized, std::mem::take(&mut mailbox.resync))
         };
         if initial {
-            self.gesture = None;
+            self.release_mouse(app);
         }
         if initial || resync || dirty || stopping {
             self.draw(
@@ -388,7 +452,7 @@ impl Renderer {
                 event,
                 displayed_frame_id,
                 hit_revision,
-            } if self.accept_mouse(event.kind, displayed_frame_id, hit_revision) => {
+            } if self.accept_mouse(event, displayed_frame_id, hit_revision) => {
                 app.handle_mouse(event, height);
                 if event.kind == MouseEventKind::Moved {
                     return Ok(());
@@ -396,7 +460,7 @@ impl Renderer {
             }
             Input::Paste { text } => app.handle_paste(&text),
             Input::Detach => {
-                viewer.close();
+                viewer.finish_detach();
                 return Ok(());
             }
             _ => return Ok(()),
@@ -407,20 +471,24 @@ impl Renderer {
         Ok(())
     }
 
-    fn accept_mouse(&mut self, kind: MouseEventKind, frame_id: u64, revision: u64) -> bool {
+    fn accept_mouse(&mut self, event: MouseEvent, frame_id: u64, revision: u64) -> bool {
         if frame_id == 0 || frame_id > self.frame_id {
             return false;
         }
-        match kind {
-            MouseEventKind::Drag(button) => self.gesture == Some(button),
-            MouseEventKind::Up(button) if self.gesture == Some(button) => {
+        let held = self.gesture.map(|(button, _)| button);
+        match event.kind {
+            MouseEventKind::Drag(button) if held == Some(button) => {
+                self.gesture = Some((button, event));
+                true
+            }
+            MouseEventKind::Up(button) if held == Some(button) => {
                 self.gesture = None;
                 true
             }
-            MouseEventKind::Up(_) => false,
+            MouseEventKind::Drag(_) | MouseEventKind::Up(_) => false,
             _ if revision != self.hit_revision => false,
             MouseEventKind::Down(button) => {
-                self.gesture = Some(button);
+                self.gesture = Some((button, event));
                 true
             }
             _ => true,
@@ -436,7 +504,9 @@ impl Renderer {
         resync: bool,
         stopping: bool,
     ) -> Result<(), WireError> {
-        let keyframe = initial || resize.is_some() || resync;
+        // The viewer may have sent a resync just as the server stopped
+        // dispatching input. A final keyframe can always close that gap.
+        let keyframe = initial || resize.is_some() || resync || stopping;
         if let Some(geometry) = resize {
             let size = Size::new(geometry.cols, geometry.rows);
             if self

@@ -42,6 +42,34 @@ pub(super) struct Drag {
 }
 
 impl App {
+    pub(crate) fn cancel_workspace_mouse(&mut self, release: MouseEvent) {
+        // Release a button already reported to a child without completing a
+        // workspace click, seek or clipboard selection on a dead viewer's behalf.
+        self.child_gesture(release);
+        self.child_drag = None;
+        self.drag = None;
+        self.context_drag = None;
+        self.timeline_drag = None;
+        self.shell_scroll_drag = None;
+        self.detail_scroll_drag = None;
+        self.notepad_drag = None;
+        self.notepad_scroll_drag = None;
+        if self
+            .terminal_selection
+            .as_ref()
+            .is_some_and(|selection| selection.dragging)
+        {
+            self.clear_terminal_selection();
+        }
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.dragging)
+        {
+            self.clear_rendered_selection();
+        }
+    }
+
     /// `Flow` is a reusable cache. Input must query it at the receiving pane's width
     /// before the default wall height is derived from it.
     pub(super) fn session_input_geometry(

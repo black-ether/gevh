@@ -2,9 +2,11 @@
 //! viewer mailbox, while this writer owns the ordered wire stream and its base.
 
 use super::*;
-use crate::ipc::attach::{IDLE_READ, MAX_MESSAGE_BYTES};
+use crate::ipc::attach::{IDLE_READ, MAX_MESSAGE_BYTES, WRITE_TIMEOUT};
 use crate::ipc::client::{self, ClientError};
-use crate::ipc::workspace::{advance_id, frames, Geometry, Input, Output, Viewer};
+use crate::ipc::workspace::{
+    advance_id, frames, Geometry, Input, Output, Viewer, MAX_PENDING_RENDERS,
+};
 
 #[derive(Default)]
 pub(super) struct ViewerSlot {
@@ -17,6 +19,20 @@ impl TerminalServer {
         let mut slot = self.inner.as_ref()?.context.workspace.lock().unwrap();
         slot.stopping |= stopping;
         slot.viewer.upgrade()
+    }
+
+    pub(in crate::ipc) fn drain_workspace(&self) {
+        let Some(inner) = &self.inner else { return };
+        let context = &inner.context;
+        // A frame may be in flight in addition to the regular queue and
+        // the reserved final frame. Each can carry three clipboard effects.
+        let writes = (MAX_PENDING_RENDERS + 2) * 4 + 2; // subscribed and server_stopping
+        let guard = context.workspace.lock().unwrap();
+        drop(context.workspace_finished.wait_timeout_while(
+            guard,
+            SUBSCRIBER_WRITE_TIMEOUT * writes as u32,
+            |slot| slot.viewer.strong_count() != 0,
+        ));
     }
 }
 
@@ -81,6 +97,7 @@ fn start_viewer(
             slot.viewer = Weak::new();
             drop(permit);
             drop(registration);
+            writer_context.workspace_finished.notify_all();
         })
         .map_err(|error| {
             WireError::new(
@@ -101,9 +118,15 @@ fn run_connection(
 ) {
     let reader_stream = Arc::clone(stream);
     let reader_viewer = Arc::clone(viewer);
+    #[cfg(test)]
+    let tracker = context.thread_tracker.clone();
     let reader = thread::Builder::new()
         .name("gevh-ipc-workspace-input".into())
-        .spawn(move || read_inputs(reader_stream.as_ref(), &reader_viewer));
+        .spawn(move || {
+            #[cfg(test)]
+            let _thread_guard = ServerThreadGuard::start(tracker);
+            read_inputs(reader_stream.as_ref(), &reader_viewer);
+        });
     let result = match &reader {
         Ok(_) => Writer {
             stream: stream.as_ref(),
@@ -200,8 +223,12 @@ impl Writer<'_> {
 
 fn read_inputs(stream: &dyn LocalStream, viewer: &Viewer) {
     loop {
-        let body = match protocol::read_frame(stream, MAX_MESSAGE_BYTES, Instant::now() + IDLE_READ)
-        {
+        let body = match protocol::read_workspace_input(
+            stream,
+            MAX_MESSAGE_BYTES,
+            Instant::now() + IDLE_READ,
+            WRITE_TIMEOUT,
+        ) {
             Ok(body) => body,
             Err(error) => {
                 if let ClientError::Protocol(error) = client::map_frame_error(error) {
@@ -228,16 +255,27 @@ fn read_inputs(stream: &dyn LocalStream, viewer: &Viewer) {
         match input {
             Input::Resync { .. } => viewer.resync(),
             Input::Detach => {
-                viewer.detach();
-                return;
+                if viewer.detach() {
+                    // Keep observing EOF while the ordered detach is behind
+                    // input. A peer that disappears cannot leave the writer
+                    // parked waiting for the app to consume the queue.
+                    let _ = stream.read(&mut [0], Instant::now() + WRITE_TIMEOUT);
+                }
+                break;
             }
             input => {
-                if !viewer.enqueue(input) {
-                    return;
+                match viewer.enqueue_until(input, Instant::now() + WRITE_TIMEOUT, || {
+                    stream.peer_status() == PeerStatus::Closed
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        viewer.fail(error);
+                        return;
+                    }
                 }
             }
         }
     }
-    viewer.close();
-    stream.cancel();
+    viewer.reader_closed();
 }

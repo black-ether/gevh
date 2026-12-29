@@ -507,6 +507,7 @@ struct ServerContext {
     active_connections: AtomicUsize,
     active_subscribers: Arc<AtomicUsize>,
     workspace: Mutex<workspace::ViewerSlot>,
+    workspace_finished: Condvar,
     subscribers: Mutex<Vec<RegisteredSubscriber>>,
     subscriber_threads: Mutex<Vec<JoinHandle<()>>>,
     next_connection_id: AtomicU64,
@@ -861,6 +862,7 @@ impl TerminalServer {
             active_connections: AtomicUsize::new(0),
             active_subscribers: Arc::new(AtomicUsize::new(0)),
             workspace: Mutex::new(workspace::ViewerSlot::default()),
+            workspace_finished: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
             subscriber_threads: Mutex::new(Vec::new()),
             next_connection_id: AtomicU64::new(1),
@@ -1148,6 +1150,11 @@ impl TerminalServer {
     }
 
     fn shutdown_inner(&mut self) {
+        if let Some(viewer) = self.workspace_viewer(true) {
+            // Closing the transport alone cannot wake a reader waiting for
+            // input space or a writer waiting for the first render.
+            viewer.close();
+        }
         let Some(mut inner) = self.inner.take() else {
             return;
         };

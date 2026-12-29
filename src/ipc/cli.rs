@@ -211,9 +211,10 @@ like `events` and a terminal like `capture`. The stream begins with
 `subscribed` and the current `frame`, then emits frames on changes. Sequence
 gaps indicate skipped frames. A final frame and `terminal_exited`, a
 `server_stopping` notice, or Ctrl+C ends the command with exit 0.
-`gevh attach` opens a fullscreen headless workspace. Add a selector to view
-one terminal. Press Ctrl+] to detach. Headless settings use defaults and
-changes last for the session.
+`gevh attach` opens a running headless workspace with one viewer. The latest
+resize sets the workspace size. Attach never starts an instance. Add a
+selector to view one terminal. Press Ctrl+] to detach. Headless settings use
+defaults and changes last for the session.
 `server stop` stops one running gevh instance after terminating all terminals it
 owns and removing its IPC descriptor. With no selector it requires exactly one
 running instance and rejects multiple instances as ambiguous, naming them; a
@@ -2736,9 +2737,10 @@ Usage: gevh attach [--instance <prefix>]
 
 Open the fullscreen workspace of a running headless instance, or supply a
 selector to open a single running terminal. Attach sends keyboard, mouse and
-paste input, and the view follows the client size. Press Ctrl+] to detach.
+paste input. A workspace accepts one viewer, and the latest resize sets its
+size. Press Ctrl+] to detach and leave the workspace running at that size.
 Attach never starts an instance. Headless settings start with defaults, and
-changes last for the session and are not persisted.
+settings and layout changes last for the session and are not persisted.
 ";
 
 fn resolve_workspace_instance(

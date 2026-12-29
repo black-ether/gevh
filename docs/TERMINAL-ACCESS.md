@@ -19,6 +19,7 @@ gevh terminal transcript <selector> [--tail <lines>] [--json]
 gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
 gevh terminal events [--instance <prefix>]
 gevh terminal frames <selector> [--instance <prefix>]
+gevh attach [--instance <prefix>]
 gevh attach <selector> [--instance <prefix>]
 gevh terminal server stop [<selector>] [--json]
 ```
@@ -30,9 +31,9 @@ and `attach` report no running instance with exit code 3.
 
 ## Headless server
 
-`gevh --headless` runs the same `App` and `AppIpc` endpoint as the TUI with no
-ratatui, host input, mouse capture or bracketed paste, and works when stdin or
-stdout is piped or detached. It prints one startup line naming the instance
+`gevh --headless` runs the same `App` and `AppIpc` endpoint as the TUI without
+using the server's host terminal. It works when stdin or stdout is piped or
+detached. It prints one startup line naming the instance
 id (`gevh headless instance <id>`) and then stays quiet. Startup skips the
 demo workspace, saved layout and restored terminals, the prompt workspace and
 appearance/shortcut preferences, so it starts with zero terminals; terminals
@@ -267,7 +268,7 @@ terminal identity even if its name changes meanwhile.
   ignore types/fields they do not recognize while still advancing on `seq`.
 
   V1 caps: at most 8 simultaneous subscriptions shared by `events`,
-  `frames` and `attach`, independent of the 4 request connection slots and 4 transport
+  `frames`, terminal attach and workspace attach, independent of the 4 request connection slots and 4 transport
   workers. Each event subscriber has a bounded queue
   of 64 events or 256 KiB; a subscriber that falls behind is disconnected
   rather than blocking application ticks, input delivery, other subscribers or
@@ -334,6 +335,30 @@ terminal identity even if its name changes meanwhile.
 
 ## Fullscreen attach
 
+### Workspace
+
+`gevh attach [--instance <prefix>]` opens the fullscreen workspace of a
+running headless instance and forwards keyboard, mouse and paste input.
+It never starts a server. With no running headless instance it exits 3.
+With multiple headless instances it names their IDs and exits 2 unless
+`--instance` selects one. An explicit TUI target exits 2. Attach refuses
+to choose while discovery is incomplete.
+
+One workspace viewer is allowed per instance. A second viewer receives
+`busy`, and the workspace viewer uses one of the eight shared subscriber
+slots. The latest accepted resize sets the workspace size. Press **Ctrl+]**
+to detach and leave the server, workspace and terminals running at their
+current size. Reattach starts with a fresh workspace frame.
+
+Headless settings start from defaults. Settings and layout changes last
+for the session and are not saved. Confirming quit in the workspace stops
+the headless server. On graceful server stop, the viewer shows the final
+frame, handles pending clipboard actions, restores the host terminal and
+exits 0. If the connection closes unexpectedly, it restores the host
+terminal and exits 5.
+
+### Single terminal
+
 `gevh attach <selector> [--instance <prefix>]` opens a terminal fullscreen.
 Press **Ctrl+]** to detach and leave the terminal running. Ctrl+C, Ctrl+Z
 and Ctrl+\ go to the attached terminal. The client prints the terminal name
@@ -355,7 +380,7 @@ grid. Padded cells ignore mouse input, and wheel input goes to the child
 while it has mouse reporting enabled. Input from attach is recorded with
 `origin: "attach"`.
 
-### Attach IPC
+### Terminal attach IPC
 
 The v1 request uses `op: "attach"` and the same qualified terminal `id` as
 `subscribe_frames`. After the server acknowledges with `subscribed`, the

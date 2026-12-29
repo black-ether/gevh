@@ -121,6 +121,11 @@ impl AppIpc {
     }
 
     #[cfg(test)]
+    pub(super) fn server(&self) -> &TerminalServer {
+        self.server.as_ref().expect("active test server")
+    }
+
+    #[cfg(test)]
     pub(crate) fn produced_frames(&self) -> usize {
         self.frames.as_ref().map_or(0, FrameSubscriptions::produced)
     }
@@ -247,6 +252,7 @@ impl AppIpc {
         {
             self.workspace.render(app, &viewer, dirty, false)
         } else {
+            self.workspace.release_mouse(app);
             false
         }
     }
@@ -336,6 +342,7 @@ impl AppIpc {
             server.close_subscribers_after_drain();
             let _ = server.wait_for_subscribers(Duration::from_millis(1000));
             let _ = server.wait_for_active_connections(Duration::from_millis(1000));
+            server.drain_workspace();
         }
         if let Some(server) = self.server.take() {
             server.shutdown();

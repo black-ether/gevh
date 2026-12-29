@@ -11,10 +11,10 @@ use crate::ipc::protocol::{self, FrameError, WireRequest, WireResponse, MAX_REQU
 use crate::ipc::tests::runtime_root;
 use crate::ipc::transport::{self, LocalStream};
 use crate::ipc::{
-    request_list, request_stop, subscribe_events, AppIpc, ClientError, DiscoveredInstance,
-    Operation, QualifiedTerminalId, MAX_SUBSCRIBERS,
+    request_input, request_list, request_stop, subscribe_events, AppIpc, ClientError,
+    DiscoveredInstance, Operation, QualifiedTerminalId, MAX_SUBSCRIBERS,
 };
-use crate::{App, ShellId};
+use crate::{App, ShellId, TerminalCreateOptions, TerminalInputAction, TerminalInputOutcome};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const SIZE: Geometry = Geometry {
@@ -445,40 +445,74 @@ fn wire_error(stream: &dyn LocalStream) -> WireErrorCode {
     error.error.unwrap().code
 }
 
-fn render_until_read(app: &mut App, ipc: &mut AppIpc, stream: &dyn LocalStream) -> Received {
-    thread::scope(|scope| {
-        let reader = scope.spawn(|| read(stream));
-        while !reader.is_finished() {
-            ipc.render_workspace(app, false);
-            thread::sleep(Duration::from_millis(5));
-        }
-        decode(&reader.join().unwrap())
-    })
+#[test]
+fn workspace_settings_delta_at_large_geometry() {
+    let mut app = App::new();
+    app.configure_headless_startup();
+    let mut renderer = Renderer::default();
+    let viewer = Viewer::new(SIZE);
+    renderer.render(&mut app, &viewer, false, false);
+    let Output::Render(initial) = viewer.next_output() else {
+        panic!("initial frame missing")
+    };
+    let initial = Grid::capture(&initial).unwrap();
+    let mut applied = decode(&initial.keyframe(2).unwrap()).keyframe();
+    app.handle_key(
+        KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE),
+        app.hits.wall.height,
+    );
+    renderer.render(&mut app, &viewer, true, false);
+    let Output::Render(update) = viewer.next_output() else {
+        panic!("settings frame missing")
+    };
+    let current = Grid::capture(&update).unwrap();
+    let delta = current.encode(3, Some(&initial), &update).unwrap().unwrap();
+    let delta_body = decode(&delta);
+    let changed_cells: usize = delta_body
+        .runs
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|run| run.cells.len())
+        .sum();
+    assert!(apply_delta(&mut applied, delta_body));
+    assert_eq!(applied.lines, current.lines);
+    assert!(applied.hit_revision() > initial.hit_revision());
+    println!(
+        "settings overlay at 240x70: {} changed cells, {} B delta, {} B keyframe (JSON bodies)",
+        changed_cells,
+        delta.len(),
+        current.keyframe(3).unwrap().len()
+    );
 }
 
 #[test]
 fn headless_workspace_stream_lifecycle() {
+    use super::super::Input;
+    // Exercise the lifecycle with frames small enough to fit the transport
+    // buffer even if the reader is descheduled. The 240x70 delta contract
+    // above runs without a socket or a subscriber write deadline.
+    let size = Geometry { cols: 60, rows: 12 };
     let (_base, root) = runtime_root("workspace-stream");
     let mut ipc = AppIpc::start_headless_in(&root).unwrap();
     let instance = ipc.instance().unwrap().clone();
     let mut app = App::new();
     app.configure_headless_startup();
 
-    let viewer = attach(&instance, SIZE);
+    let viewer = attach(&instance, size);
     let subscribed = decode(&read(viewer.as_ref()));
     assert_eq!(
         (subscribed.kind.as_str(), subscribed.seq),
         ("subscribed", 1)
     );
     assert_eq!(subscribed.instance_id.as_ref(), Some(ipc.instance_id()));
-    assert_eq!((subscribed.cols, subscribed.rows), (Some(240), Some(70)));
+    assert_eq!((subscribed.cols, subscribed.rows), (Some(60), Some(12)));
     assert_eq!(ipc.active_subscriber_count(), 1);
+    let state = ipc.server().workspace_viewer(false).unwrap();
     ipc.render_workspace(&mut app, false);
-    let initial_bytes = read(viewer.as_ref());
-    let mut grid = decode(&initial_bytes).keyframe();
-    assert_eq!((grid.header.cols, grid.header.rows), (240, 70));
+    let mut grid = decode(&read(viewer.as_ref())).keyframe();
 
-    let busy = attach(&instance, SIZE);
+    let busy = attach(&instance, size);
     assert_eq!(wire_error(busy.as_ref()), WireErrorCode::Busy);
 
     app.handle_key(
@@ -486,25 +520,14 @@ fn headless_workspace_stream_lifecycle() {
         app.hits.wall.height,
     );
     ipc.render_workspace(&mut app, true);
-    let delta_bytes = read(viewer.as_ref());
-    let delta = decode(&delta_bytes);
-    assert_eq!(delta.seq, 3);
-    assert!(delta.hit_revision.unwrap() > grid.header.hit_revision);
-    let changed_cells: usize = delta
-        .runs
-        .as_ref()
-        .unwrap()
-        .iter()
-        .map(|run| run.cells.len())
-        .sum();
-    assert!(apply_delta(&mut grid, delta));
-    let same_update_keyframe = grid.keyframe(3).unwrap();
-    println!(
-        "settings overlay at 240x70: {} changed cells, {} B delta, {} B keyframe (JSON bodies)",
-        changed_cells,
-        delta_bytes.len(),
-        same_update_keyframe.len()
-    );
+    let changed = decode(&read(viewer.as_ref()));
+    assert_eq!(changed.seq, 3);
+    assert!(changed.hit_revision.unwrap() > grid.header.hit_revision);
+    if changed.kind == "delta" {
+        assert!(apply_delta(&mut grid, changed));
+    } else {
+        grid = changed.keyframe();
+    }
 
     for _ in 0..4 {
         let dirty = app.tick();
@@ -520,20 +543,33 @@ fn headless_workspace_stream_lifecycle() {
     ));
 
     send(viewer.as_ref(), br#"{"type":"resync","have_frame_id":0}"#);
-    let resynced = render_until_read(&mut app, &mut ipc, viewer.as_ref()).keyframe();
+    wait_for(|| state.mailbox.lock().unwrap().resync);
+    ipc.render_workspace(&mut app, false);
+    let resynced = decode(&read(viewer.as_ref())).keyframe();
     assert_eq!(grid.header.hit_revision, resynced.header.hit_revision);
     assert_eq!(grid.lines, resynced.lines);
 
-    send(
-        viewer.as_ref(),
-        br#"{"type":"resize","cols":100,"rows":30}"#,
-    );
-    let resized = render_until_read(&mut app, &mut ipc, viewer.as_ref()).keyframe();
-    assert_eq!((resized.header.cols, resized.header.rows), (100, 30));
+    send(viewer.as_ref(), br#"{"type":"resize","cols":54,"rows":13}"#);
+    wait_for(|| {
+        matches!(
+            state.mailbox.lock().unwrap().inputs.back(),
+            Some(Input::Resize { .. })
+        )
+    });
+    ipc.render_workspace(&mut app, false);
+    let resized = decode(&read(viewer.as_ref())).keyframe();
+    assert_eq!((resized.header.cols, resized.header.rows), (54, 13));
     send(viewer.as_ref(), br#"{"type":"detach"}"#);
+    wait_for(|| {
+        matches!(
+            state.mailbox.lock().unwrap().inputs.back(),
+            Some(Input::Detach)
+        )
+    });
+    ipc.render_workspace(&mut app, false);
     wait_for(|| ipc.active_subscriber_count() == 0);
 
-    let viewer = attach(&instance, SIZE);
+    let viewer = attach(&instance, size);
     let subscribed = decode(&read(viewer.as_ref()));
     assert_eq!(
         (subscribed.kind.as_str(), subscribed.seq),
@@ -543,6 +579,17 @@ fn headless_workspace_stream_lifecycle() {
     let reattached = decode(&read(viewer.as_ref())).keyframe();
     assert!(reattached.frame_id() > resized.frame_id());
     assert_eq!(reattached.lines, resynced.lines);
+    let state = ipc.server().workspace_viewer(false).unwrap();
+    send(
+        viewer.as_ref(),
+        br#"{"type":"paste","text":"queued before stop"}"#,
+    );
+    wait_for(|| {
+        matches!(
+            state.mailbox.lock().unwrap().inputs.front(),
+            Some(Input::Paste { .. })
+        )
+    });
 
     app.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -563,7 +610,7 @@ fn headless_workspace_stream_lifecycle() {
             let frame = decode(&read(viewer.as_ref()));
             let effect = decode(&read(viewer.as_ref()));
             let stopping = decode(&read(viewer.as_ref()));
-            assert!(matches!(frame.kind.as_str(), "keyframe" | "delta"));
+            assert_eq!(frame.kind, "keyframe");
             assert_eq!(frame.seq, 3);
             assert!(
                 frame.cursor.is_some(),
@@ -613,22 +660,72 @@ fn workspace_checks_headless_and_slow_viewer_releases_its_slot() {
     let instance = ipc.instance().unwrap().clone();
     let mut app = App::new();
     app.configure_headless_startup();
+    app.set_recording_directory_override(root.join("recordings"));
+    let events = thread::scope(|scope| {
+        let client = scope.spawn(|| subscribe_events(&instance, TIMEOUT));
+        while !client.is_finished() {
+            ipc.dispatch_pending(&mut app);
+            thread::sleep(Duration::from_millis(1));
+        }
+        client.join().unwrap().unwrap().into_parts().0
+    });
     let slow = attach(&instance, SIZE);
     assert_eq!(decode(&read(slow.as_ref())).kind, "subscribed");
+    assert_eq!(ipc.active_subscriber_count(), 2);
     ipc.render_workspace(&mut app, false);
+    let argv = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "echo READY & findstr /r /c:.*"]
+    } else {
+        vec!["/bin/sh", "-c", "echo READY; cat"]
+    };
+    let terminal = app
+        .create_terminal(TerminalCreateOptions {
+            name: Some("workspace slow viewer".into()),
+            working_directory: Some(root.clone()),
+            columns: 80,
+            rows: 24,
+            argv: argv.into_iter().map(str::to_owned).collect(),
+        })
+        .unwrap();
+    let target = QualifiedTerminalId::new(instance.instance_id().clone(), terminal.id);
     thread::scope(|scope| {
         let list = scope.spawn(|| request_list(&instance, TIMEOUT));
-        while !list.is_finished() {
+        let run = scope.spawn(|| {
+            request_input(
+                &instance,
+                &target,
+                TerminalInputAction::Run {
+                    text: "RUN_WHILE_STALLED".into(),
+                },
+                TIMEOUT,
+            )
+        });
+        while !list.is_finished() || !run.is_finished() {
             ipc.dispatch_pending(&mut app);
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(1));
         }
-        assert!(list.join().unwrap().unwrap().terminals.is_empty());
+        assert_eq!(
+            list.join().unwrap().unwrap().terminals[0].qualified_id,
+            target
+        );
+        assert!(matches!(
+            run.join().unwrap().unwrap().outcome,
+            TerminalInputOutcome::Confirmed { .. }
+        ));
     });
-    wait_for(|| ipc.active_subscriber_count() == 0);
+    let created = read(events.as_ref());
+    assert!(std::str::from_utf8(&created)
+        .unwrap()
+        .contains("\"type\":\"terminal_created\""));
+    wait_for(|| ipc.active_subscriber_count() == 1);
     let fresh = attach(&instance, SIZE);
     assert_eq!(decode(&read(fresh.as_ref())).kind, "subscribed");
     drop(fresh);
+    drop(events);
     wait_for(|| ipc.active_subscriber_count() == 0);
+    assert_eq!(app.list_terminals()[0].id, terminal.id);
+    ipc.shutdown_with_app(&mut app);
+    assert!(!instance.directory().exists());
 }
 
 #[test]

@@ -2206,6 +2206,30 @@ pub(super) fn read_frame(
 ) -> Result<Vec<u8>, FrameError> {
     let mut header = [0u8; 4];
     read_exact_deadline(stream, &mut header, deadline, false)?;
+    read_frame_body(stream, max_body, deadline, header)
+}
+
+/// An idle workspace may wait for a new message, but a partial message
+/// must finish within the sender's write budget.
+pub(super) fn read_workspace_input(
+    stream: &dyn LocalStream,
+    max_body: usize,
+    idle_deadline: Instant,
+    transfer_timeout: std::time::Duration,
+) -> Result<Vec<u8>, FrameError> {
+    let mut header = [0u8; 4];
+    read_exact_deadline(stream, &mut header[..1], idle_deadline, false)?;
+    let deadline = Instant::now() + transfer_timeout;
+    read_exact_deadline(stream, &mut header[1..], deadline, true)?;
+    read_frame_body(stream, max_body, deadline, header)
+}
+
+fn read_frame_body(
+    stream: &dyn LocalStream,
+    max_body: usize,
+    deadline: Instant,
+    header: [u8; 4],
+) -> Result<Vec<u8>, FrameError> {
     let declared = u32::from_be_bytes(header) as usize;
     if declared == 0 {
         return Err(FrameError::Empty);
