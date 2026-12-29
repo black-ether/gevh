@@ -130,6 +130,8 @@ pub(crate) struct InputParser {
     discarding_control: bool,
     max_control_bytes: usize,
     max_paste_bytes: usize,
+    #[cfg(windows)]
+    win32_surrogate: Option<u16>,
 }
 
 impl Default for InputParser {
@@ -143,6 +145,8 @@ impl Default for InputParser {
             discarding_control: false,
             max_control_bytes: MAX_CONTROL_SEQUENCE_BYTES,
             max_paste_bytes: MAX_PASTE_BYTES,
+            #[cfg(windows)]
+            win32_surrogate: None,
         }
     }
 }
@@ -321,10 +325,25 @@ impl InputParser {
                 }
                 Step::Event(count, event) => {
                     self.buffer.drain(..count);
+                    #[cfg(windows)]
+                    {
+                        self.win32_surrogate = None;
+                    }
                     self.events.push_back(event);
+                }
+                #[cfg(windows)]
+                Step::Win32Key(count, record) => {
+                    self.buffer.drain(..count);
+                    if let Some(event) = record.event(&mut self.win32_surrogate) {
+                        self.events.push_back(event);
+                    }
                 }
                 Step::EnterPaste(count) => {
                     self.buffer.drain(..count);
+                    #[cfg(windows)]
+                    {
+                        self.win32_surrogate = None;
+                    }
                     self.paste = Some(PasteState::default());
                     self.escape_started = None;
                 }
@@ -345,6 +364,8 @@ enum Step {
     NeedMore,
     Drop(usize),
     Event(usize, Event),
+    #[cfg(windows)]
+    Win32Key(usize, Win32Key),
     EnterPaste(usize),
 }
 
@@ -521,6 +542,11 @@ fn parse_csi(buffer: &[u8]) -> Step {
 
 fn parse_csi_complete(end: usize, final_byte: u8, body: &[u8]) -> Step {
     match final_byte {
+        #[cfg(windows)]
+        b'_' => match Win32Key::parse(body) {
+            Some(record) => Step::Win32Key(end, record),
+            None => Step::Drop(end),
+        },
         b'M' | b'm' if body.starts_with(b"<") => match parse_sgr_mouse(body, final_byte) {
             Some(mouse) => Step::Event(end, Event::Mouse(mouse)),
             None => Step::Drop(end),
@@ -629,6 +655,111 @@ fn parse_special_key(body: &[u8]) -> Option<(KeyCode, KeyModifiers)> {
         _ => return None,
     };
     Some((code, modifiers))
+}
+
+#[cfg(windows)]
+struct Win32Key {
+    virtual_key: u16,
+    unicode: u16,
+    state: u32,
+}
+
+#[cfg(windows)]
+impl Win32Key {
+    fn parse(body: &[u8]) -> Option<Self> {
+        // Win32 input mode: CSI Vk;Sc;Uc;Kd;Cs;Rc _. Only key-down records
+        // produce input, just as on the ordinary VT path.
+        let mut params = std::str::from_utf8(body).ok()?.split(';');
+        let mut fields = [0, 0, 0, 0, 0, 1];
+        for (value, param) in fields.iter_mut().zip(params.by_ref()) {
+            if !param.is_empty() {
+                *value = param.parse().ok()?;
+            }
+        }
+        let [virtual_key, _scan, unicode, down, state, repeat] = fields;
+        if down != 1 || repeat == 0 || params.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            virtual_key: virtual_key.try_into().ok()?,
+            unicode: unicode.try_into().ok()?,
+            state,
+        })
+    }
+
+    fn event(self, surrogate: &mut Option<u16>) -> Option<Event> {
+        use windows_sys::Win32::System::Console::{
+            LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
+            SHIFT_PRESSED,
+        };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MapVirtualKeyW, MAPVK_VK_TO_CHAR, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+            VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
+            VK_LSHIFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+            VK_RSHIFT, VK_SHIFT, VK_TAB, VK_UP,
+        };
+
+        let mut modifiers = KeyModifiers::NONE;
+        if self.state & SHIFT_PRESSED != 0 {
+            modifiers |= KeyModifiers::SHIFT;
+        }
+        if self.state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0 {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if self.state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0 {
+            modifiers |= KeyModifiers::ALT;
+        }
+
+        let code = match self.virtual_key {
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU
+            | VK_LMENU | VK_RMENU => return None,
+            VK_BACK => KeyCode::Backspace,
+            VK_RETURN => KeyCode::Enter,
+            VK_ESCAPE => KeyCode::Esc,
+            VK_TAB if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
+            VK_TAB => KeyCode::Tab,
+            VK_LEFT => KeyCode::Left,
+            VK_RIGHT => KeyCode::Right,
+            VK_UP => KeyCode::Up,
+            VK_DOWN => KeyCode::Down,
+            VK_HOME => KeyCode::Home,
+            VK_END => KeyCode::End,
+            VK_INSERT => KeyCode::Insert,
+            VK_DELETE => KeyCode::Delete,
+            VK_PRIOR => KeyCode::PageUp,
+            VK_NEXT => KeyCode::PageDown,
+            vk @ VK_F1..=VK_F24 => KeyCode::F((vk - VK_F1 + 1) as u8),
+            _ => {
+                let ch = match self.unicode {
+                    high @ 0xd800..=0xdbff => {
+                        *surrogate = Some(high);
+                        return None;
+                    }
+                    low @ 0xdc00..=0xdfff => {
+                        char::decode_utf16([surrogate.take()?, low]).next()?.ok()?
+                    }
+                    1..=26 if modifiers.contains(KeyModifiers::CONTROL) => {
+                        char::from(b'a' + self.unicode as u8 - 1)
+                    }
+                    0..=31 | 127
+                        if modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        // Control chords can carry NUL or a C0 byte instead of the key's text.
+                        let mapped = unsafe {
+                            MapVirtualKeyW(u32::from(self.virtual_key), MAPVK_VK_TO_CHAR)
+                        };
+                        char::from_u32(mapped)
+                            .filter(|ch| !ch.is_control())?
+                            .to_ascii_lowercase()
+                    }
+                    unit => char::from_u32(u32::from(unit)).filter(|ch| !ch.is_control())?,
+                };
+                KeyCode::Char(ch)
+            }
+        };
+        *surrogate = None;
+        Some(key(code, modifiers))
+    }
 }
 
 fn parse_normal_mouse(buffer: &[u8]) -> Option<MouseEvent> {
@@ -1153,6 +1284,46 @@ mod tests {
         assert_eq!(
             key_pairs(&events),
             vec![(KeyCode::Left, KeyModifiers::CONTROL)]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_terminal_win32_key_records_after_codex_exit() {
+        // F12, a, and Alt+Shift+Q captured in the affected foreground tab.
+        let events = parse_chunks(&[
+            b"\x1b[123;88;0;1;32;1_\x1b[123;88;0;0;32;1_",
+            b"\x1b[65;30;97;1;",
+            b"32;1_\x1b[65;30;97;0;32;1_",
+            b"\x1b[18;56;0;1;34;1_\x1b[16;42;0;1;50;1_",
+            b"\x1b[81;16;81;1;50;1_\x1b[81;16;81;0;50;1_",
+            b"\x1b[<0;2;3M",
+        ]);
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::F(12), KeyModifiers::NONE),
+                (KeyCode::Char('a'), KeyModifiers::NONE),
+                (KeyCode::Char('Q'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            ]
+        );
+        assert!(matches!(events.last(), Some(Event::Mouse(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_keys_preserve_control_and_unicode_text() {
+        let events = parse_chunks(&[
+            b"\x1b[67;46;3;1;8;1_\x1b[13;28;13;1;0;1_",
+            b"\x1b[231;0;55357;1;0;1_\x1b[231;0;56832;1;0;1_",
+        ]);
+        assert_eq!(
+            key_pairs(&events),
+            vec![
+                (KeyCode::Char('c'), KeyModifiers::CONTROL),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Char('😀'), KeyModifiers::NONE),
+            ]
         );
     }
 

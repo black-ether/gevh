@@ -36,12 +36,14 @@ impl HostTerminal {
 
 impl Drop for HostTerminal {
     fn drop(&mut self) {
+        // End bracketed paste while the attach screen is active, before
+        // waiting for the Windows console reader to stop.
+        let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
         if let Some(mut input) = self.input.take() {
             let _ = input.disable_mouse_capture();
             // Windows HostInput restores the mode it saw at construction.
             drop(input);
         }
-        let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
         let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen);
         let _ = crossterm::execute!(io::stdout(), Show);
         let _ = terminal::disable_raw_mode();
