@@ -4,7 +4,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::ipc::protocol::{self, WireRequest, MAX_REQUEST_FRAME_BYTES};
+use crate::ipc::protocol::{
+    self, WireErrorCode, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES,
+};
 use crate::ipc::server::TerminalServer;
 use crate::ipc::tests::runtime_root;
 use crate::ipc::transport::{self, LocalStream};
@@ -63,6 +65,61 @@ fn wait_for(condition: impl Fn() -> bool) -> bool {
         thread::sleep(Duration::from_millis(1));
     }
     true
+}
+
+#[test]
+fn workspace_geometry_cap_admits_limit_and_rejects_cap_plus_one_before_stream_state() {
+    let (_base, root) = runtime_root("workspace-geometry-cap");
+    let (server, _dispatcher) = TerminalServer::start_headless_in(&root).unwrap();
+    let instance = server.instance().unwrap();
+    let tracker = server.thread_tracker();
+    let baseline = crate::ipc::MAX_TRANSPORT_WORKERS + 2;
+    assert!(wait_for(|| tracker.live() == baseline));
+
+    let over_cap = Geometry {
+        cols: 123,
+        rows: 749,
+    };
+    assert_eq!(
+        usize::from(over_cap.cols) * usize::from(over_cap.rows),
+        super::frames::MAX_WORKSPACE_CELLS + 1
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    let stream = transport::connect(instance.endpoint(), deadline).unwrap();
+    let request = WireRequest::attach_workspace(
+        instance.instance_id(),
+        serde_json::to_string(&over_cap).unwrap(),
+    );
+    protocol::write_frame(
+        stream.as_ref(),
+        &protocol::encode_request(&request).unwrap(),
+        MAX_REQUEST_FRAME_BYTES,
+        deadline,
+    )
+    .unwrap();
+    let response: WireResponse = serde_json::from_slice(&read_output(stream.as_ref())).unwrap();
+    assert_eq!(response.error.unwrap().code, WireErrorCode::InvalidGeometry);
+    assert_eq!(server.active_subscriber_count(), 0);
+    assert!(server.workspace_viewer(false).is_none());
+    assert!(wait_for(|| tracker.live() == baseline));
+    drop(stream);
+
+    let at_cap = Geometry {
+        cols: 146,
+        rows: 631,
+    };
+    assert_eq!(
+        usize::from(at_cap.cols) * usize::from(at_cap.rows),
+        super::frames::MAX_WORKSPACE_CELLS
+    );
+    let stream = raw_workspace(instance, at_cap);
+    assert_eq!(server.active_subscriber_count(), 1);
+    assert!(server.workspace_viewer(false).is_some());
+    drop(stream);
+    assert!(wait_for(|| server.active_subscriber_count() == 0));
+    assert!(wait_for(|| tracker.live() == baseline));
+    server.shutdown();
+    assert_eq!(tracker.live(), 0);
 }
 
 #[test]

@@ -9,6 +9,18 @@ use super::{Geometry, Render};
 use crate::ipc::identity::InstanceId;
 use crate::ipc::protocol::{serialize_bounded, WireError, WireErrorCode, MAX_RESPONSE_FRAME_BYTES};
 
+// A compact-encoded WorkspaceCell peaks at 90 bytes: 47 bytes of field
+// framing, 6 for a 4-byte UTF-8 glyph and its quotes, 24 for three maximum
+// RGB values, 3 for the 511 maximum modifier bits, and 10 for both booleans.
+// Reserve one separator byte per cell plus a 1 KiB header allowance and two
+// row brackets per maximum-height row. Every admitted geometry can therefore
+// serialize a full worst-case keyframe under the response cap.
+const MAX_WORKSPACE_CELL_BYTES: usize = 90;
+const CELL_SEPARATOR_BYTES: usize = 1;
+const KEYFRAME_OVERHEAD_BYTES: usize = 1024 + 2 * crate::MAX_TERMINAL_ROWS as usize;
+pub(super) const MAX_WORKSPACE_CELLS: usize = (MAX_RESPONSE_FRAME_BYTES - KEYFRAME_OVERHEAD_BYTES)
+    / (MAX_WORKSPACE_CELL_BYTES + CELL_SEPARATOR_BYTES);
+
 #[cfg(test)]
 mod tests;
 
@@ -47,7 +59,7 @@ pub(super) struct FrameHeader {
 impl FrameHeader {
     fn valid(self) -> bool {
         self.frame_id > 0
-            && super::attach::validate_geometry(self.cols, self.rows).is_ok()
+            && super::validate_geometry(self.cols, self.rows).is_ok()
             && self
                 .cursor
                 .is_none_or(|(x, y)| x < self.cols && y < self.rows)

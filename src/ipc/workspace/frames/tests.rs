@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 
-use super::super::{Output, Renderer, Viewer};
+use super::super::{Input, Output, Renderer, Viewer};
 use super::*;
 use crate::ipc::protocol::{self, FrameError, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES};
 use crate::ipc::tests::runtime_root;
@@ -265,7 +265,14 @@ fn workspace_request_is_strict_and_legacy_requests_keep_their_shapes() {
             Some(r#"{"cols":65535,"rows":70}"#),
             WireErrorCode::InvalidGeometry,
         ),
-        (Some(r#"{"cols":240,"rows":1000}"#), WireErrorCode::TooLarge),
+        (
+            Some(r#"{"cols":240,"rows":1000}"#),
+            WireErrorCode::InvalidGeometry,
+        ),
+        (
+            Some(r#"{"cols":500,"rows":299}"#),
+            WireErrorCode::InvalidGeometry,
+        ),
     ] {
         assert_eq!(
             protocol::validate_request(request(text), &instance)
@@ -765,4 +772,89 @@ fn workspace_shares_the_subscriber_limit_with_terminal_events() {
     ));
     send(viewer.as_ref(), br#"{"type":"detach"}"#);
     wait_for(|| ipc.active_subscriber_count() == MAX_SUBSCRIBERS - 1);
+}
+
+#[test]
+fn workspace_geometry_cap_matches_worst_case_cell_and_blank_keyframe() {
+    use ratatui::layout::Rect;
+
+    let worst_cell = WorkspaceCell {
+        text: "\u{1D400}".into(),
+        fg: Color::Rgb(255, 255, 255),
+        bg: Color::Rgb(255, 255, 255),
+        underline: Color::Rgb(255, 255, 255),
+        modifiers: Modifier::all(),
+        wide: false,
+        wide_cont: false,
+    };
+    let encoded_worst = serde_json::to_vec(&worst_cell).unwrap();
+    assert_eq!(
+        encoded_worst.len(),
+        MAX_WORKSPACE_CELL_BYTES,
+        "{}",
+        String::from_utf8_lossy(&encoded_worst)
+    );
+
+    let at_cap = Geometry {
+        cols: 146,
+        rows: 631,
+    };
+    let over_cap = Geometry {
+        cols: 123,
+        rows: 749,
+    };
+    assert_eq!(
+        usize::from(at_cap.cols) * usize::from(at_cap.rows),
+        MAX_WORKSPACE_CELLS
+    );
+    assert_eq!(
+        usize::from(over_cap.cols) * usize::from(over_cap.rows),
+        MAX_WORKSPACE_CELLS + 1
+    );
+
+    let instance = InstanceId::generate();
+    let request = |size: Geometry| WireRequest {
+        v: 1,
+        instance_id: instance.clone(),
+        op: "attach_workspace".into(),
+        id: None,
+        text: Some(serde_json::to_string(&size).unwrap()),
+        key: None,
+    };
+    assert_eq!(
+        protocol::validate_request(request(at_cap), &instance).unwrap(),
+        Operation::AttachWorkspace {
+            cols: at_cap.cols,
+            rows: at_cap.rows
+        }
+    );
+    assert_eq!(
+        protocol::validate_request(request(over_cap), &instance)
+            .unwrap_err()
+            .code,
+        WireErrorCode::InvalidGeometry
+    );
+    assert_eq!(
+        Input::Resize {
+            cols: over_cap.cols,
+            rows: over_cap.rows
+        }
+        .validate()
+        .unwrap_err()
+        .code,
+        WireErrorCode::InvalidGeometry
+    );
+
+    let render = render(
+        1,
+        Buffer::empty(Rect::new(0, 0, at_cap.cols, at_cap.rows)),
+        None,
+    );
+    let grid = Grid::capture(&render).unwrap();
+    let keyframe = grid.keyframe(2).unwrap();
+    assert!(
+        keyframe.len() <= MAX_RESPONSE_FRAME_BYTES,
+        "blank keyframe at cap is {} bytes",
+        keyframe.len()
+    );
 }

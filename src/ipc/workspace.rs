@@ -29,6 +29,21 @@ const MAX_PENDING_INPUTS: usize = 128;
 const MAX_INPUTS_PER_POLL: usize = 32;
 const INPUT_PEER_POLL: Duration = Duration::from_millis(25);
 
+pub(super) fn validate_geometry(cols: u16, rows: u16) -> Result<(), WireError> {
+    crate::validate_terminal_geometry(cols, rows)
+        .map_err(|error| WireError::new(WireErrorCode::InvalidGeometry, error))?;
+    if usize::from(cols) * usize::from(rows) > frames::MAX_WORKSPACE_CELLS {
+        return Err(WireError::new(
+            WireErrorCode::InvalidGeometry,
+            format!(
+                "geometry {cols}x{rows} exceeds the workspace keyframe cell limit of {}",
+                frames::MAX_WORKSPACE_CELLS
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Geometry {
@@ -63,7 +78,7 @@ pub(super) enum Input {
 impl Input {
     pub fn validate(&self) -> Result<(), WireError> {
         match self {
-            Self::Resize { cols, rows } => attach::validate_geometry(*cols, *rows),
+            Self::Resize { cols, rows } => validate_geometry(*cols, *rows),
             Self::Paste { text } => attach::validate_paste(text),
             _ => Ok(()),
         }
@@ -109,7 +124,7 @@ impl Geometry {
                 "workspace attach text must contain a JSON object with cols and rows",
             )
         })?;
-        attach::validate_geometry(geometry.cols, geometry.rows)?;
+        validate_geometry(geometry.cols, geometry.rows)?;
         Ok(geometry)
     }
 }

@@ -11,12 +11,10 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use serde::Deserialize;
 
 use super::frames::{FrameHeader, Grid, OwnedRun, WorkspaceCell};
-use super::{Geometry, Input};
+use super::{validate_geometry, Geometry, Input};
 use crate::host_input::{copy_to_clipboard, HostInput};
 use crate::ipc::attach::view::{forwarded_key, HostTerminal, CLOSE_WAIT, INPUT_POLL_INTERVAL};
-use crate::ipc::attach::{
-    validate_geometry, AttachEnd, IDLE_READ, MAX_MESSAGE_BYTES, WRITE_TIMEOUT,
-};
+use crate::ipc::attach::{AttachEnd, IDLE_READ, MAX_MESSAGE_BYTES, WRITE_TIMEOUT};
 use crate::ipc::cli::events_interrupt;
 use crate::ipc::client::{self, ClientError};
 use crate::ipc::discovery::DiscoveredInstance;
