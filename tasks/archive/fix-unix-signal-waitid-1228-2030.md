@@ -54,3 +54,52 @@ End time: 2026-12-28T20:49:06+08:00
 - No local macOS runtime evidence; no waitid unreliability beyond the two documented quirks was observed on Linux. No PTY/termination invariant weakening was needed (startup rollback remains blocking after SIGKILL; PtyTab bounds preserved).
 
 ## Original prompt
+Follow Flowork.
+Replace description-based signal numbers with the OS value on Unix.
+
+Branch: feat/headless-server, base 2e5b350. Report branch, HEAD
+and git status before editing; preserve unrelated changes.
+
+Goal: the signal number comes from the OS, never from parsing
+portable-pty's description string.
+
+Approach: before reaping, peek with
+waitid(P_PID, WEXITED | WNOHANG | WNOWAIT). For CLD_KILLED or
+CLD_DUMPED, take the number from si_status. Verify this against
+the current code first.
+
+Requirements:
+- Zero the siginfo before each peek; si_pid == 0 means still
+  running (Darwin leaves the struct untouched on no-event).
+- Only CLD_EXITED, CLD_KILLED and CLD_DUMPED count as exit.
+  macOS waitid can report CLD_STOPPED despite WEXITED; treat
+  stopped/continued as still running.
+- No race: a child that exits between the peek and try_wait must
+  not be reaped without its signal recorded. Only reap once the
+  peek has reported the exit.
+- Keep existing termination bounds and escalation behavior, and
+  cover every path that reaps a child.
+- Derive the canonical signal name from the number, per platform.
+- If the number cannot be obtained, report it as unknown; never
+  guess. Remove the description parser once nothing needs it.
+- No change to Windows behavior or the JSON shape.
+
+Tests: on Unix, spawn real children killed by SIGHUP, SIGKILL and
+SIGTERM, plus one normal non-zero exit. Include a repeated test
+for the exit-during-poll race, and a test that SIGSTOPs a child
+and asserts it is not reported exited (must run in macOS CI).
+
+This fixes the blocker found at 2e5b350: Linux signals 16 and 34
+lose their number. Add Linux tests showing wait exits 144 and 162
+for them. Unnamed and real-time signals must keep their number.
+
+Verify locally and run the Linux target check. Commit and push
+once; do not watch or poll CI.
+
+Stop and report, without working around it, if waitid gives
+unreliable results on macOS beyond the two documented quirks
+above, or this needs a change that weakens PTY or termination
+invariants.
+
+Report: changes, every reap path found and how each records the
+signal, verification, and what still needs CI.

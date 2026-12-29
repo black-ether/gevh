@@ -41,3 +41,90 @@ End time: 2026-12-29T19:27:55.9699742+08:00
 - Full test suites, CI runs and polling, Linux/macOS runtime verification, the performance campaign, and the physical Windows Terminal viewer test were not run.
 
 ## Original prompt
+6c1a prompt — workspace frame stream (server only)
+Follow Flowork
+
+Long contract stays in
+GEVH-WORKSPACE-ATTACH-6C1-BRIEF-S.md; this is slice 1 of 3.
+
+Implement 6c1a: server-side workspace frame stream for gevh. No
+viewer CLI yet.
+Base: `origin/main @
+24b29d91e638c9185bc1fb74d111d52384d673f0` (headless-server merged
+2026-12-29). Create feat/workspace-attach from origin/main.
+Preserve any pre-existing uncommitted user changes, including
+tasks/archive/fix-unix-signal-waitid-1228-2030.md.
+Read first: src/main.rs headless loop (~459) and TUI loop (~1080),
+src/ui.rs:24 draw, src/app.rs:335 HitRects and :636 App,
+src/ipc/protocol.rs:37-95, src/ipc/frames.rs,
+src/ipc/server.rs:343-445 subscriber queue, src/ipc/attach.rs.
+6c0 spike (origin/spike/6c0-workspace-frames @ 15ffcff) is
+measurement evidence only; do not copy its marker shell id,
+env-var geometry, or full-grid framing.
+Build
+New additive IPC op attach_workspace. Initial geometry as JSON
+   in text: {"cols":240,"rows":70}. Validate with existing
+   attach geometry bounds; 240x70 must pass. Server re-checks the
+   instance is headless. One workspace viewer at a time (second gets
+   structured busy); viewer consumes one shared subscriber slot.
+   No auto-start anywhere in this slice.
+Server renders the headless App with unmodified ui::draw at
+   viewer geometry, on the app thread, capturing cell grid + frame
+   cursor + hit_revision. Draw mutates App/hits/PTY sizes; keep
+   ordering dispatch → tick/input → render → effects. Idle sends
+   nothing; do not render every poll unconditionally.
+Stream messages, length-prefixed JSON, per-connection seq:
+   subscribed, `keyframe {frame_id, hit_revision, cols, rows,
+   cursor, lines}, delta {base_frame_id, frame_id, hit_revision,
+   cols, rows, cursor, runs:[{x,y,cells}]}, effect {effect_id,
+   after_frame_id, kind:"clipboard", text}, server_stopping`
+   final. Workspace cell carries symbol/fg/bg/underline
+   colour/modifiers/wide/wide_cont. Direct serde derive only, never
+   serde_json::Value for frame bodies.
+Delta rules: changed-cell runs only, sorted, non-overlapping,
+   in bounds, wide-glyph halves together. Keyframe on attach,
+   resize, resync, and any dropped/coalesced/missed update. Server
+   tracks last queued frame per viewer; a delta's base is exactly
+   that frame. Queue coalescing must rebase or keyframe — never
+   reuse the replaceable-latest full-frame behaviour unchanged.
+   High-damage updates may keyframe; sparse updates must delta.
+hit_revision changes only when mouse-relevant HitRects
+   projection changes (pane/divider/tab/menu/button/wall/selection/
+   scrollbar/modal geometry and identities), not on cell text/style
+   changes alone.
+Clipboard effects: drain selection/markdown/clipboard queues
+   after the validating render into a non-replaceable ordered
+   bounded queue. Frame coalescing/resync must not drop, reorder,
+   or duplicate effects. Overflow = structured disconnect, never
+   silent drop/truncate. Queued effects precede server_stopping.
+Viewer-to-server in this slice: resize, `resync
+   {have_frame_id}, detach` only. Resize = last-resize-wins +
+   keyframe. Detach frees viewer/subscriber slots, server and
+   terminals keep running. Slow viewer disconnects bounded without
+   stalling app loop or other subscribers.
+Out of scope: viewer CLI/rendering, key/mouse/paste dispatch,
+stale-mouse enforcement, clipboard execution, TUI attach,
+auto-start, multi-viewer, settings/layout persistence (headless
+defaults, session-only changes — accepted limitation), OSC 8,
+RLE/binary, UI changes.
+Focused tests only
+Delta chain reproduces exact grid/cursor; wrong-base/resync,
+  resize keyframe, coalesced update rebases or keyframes, malformed
+  runs rejected.
+Cell round-trip incl. underline colour and wide cells; geometry
+  bounds incl. 240x70; old op shapes unchanged.
+Integration with a test client: attach headless → subscribed →
+  keyframe at geometry; settings-overlay-sized change is a delta;
+  idle sends nothing; second viewer busy; detach/reattach fresh
+  keyframe; server stop final frame → effects → server_stopping.
+Compile/all-target check, fmt/clippy per repo convention, basic
+  smoke. No full suites, no CI polling, no performance campaign —
+  acceptance owners handle those.
+Stop and report if: base not merged; delta invariant cannot hold
+under coalescing/slow viewer; rendering needs UI refactor or
+duplicated workspace state; a buffer property cannot be represented
+without silent loss.
+Report: branch/base/commits, files touched, protocol summary,
+focused test commands/counts, delta vs keyframe byte sizes for one
+sparse update at 240x70, explicit not-run list. Commit/push once
+when focused checks pass.
