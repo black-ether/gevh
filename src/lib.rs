@@ -30,9 +30,10 @@ pub use app::{
     PendingTerminalInput, SettingsPage, ShellId, TabId, TerminalAccessError, TerminalCapture,
     TerminalCreateOptions, TerminalCreation, TerminalCursor, TerminalDimensions, TerminalEventKind,
     TerminalExit, TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalKey,
-    TerminalPlacement, TerminalRemovedReason, TerminalScreenRow, TerminalSignal, TerminalStatus,
-    TerminalSummary, DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS,
-    MAX_TERMINAL_COLUMNS, MAX_TERMINAL_ROWS,
+    TerminalPlacement, TerminalRecording, TerminalRecordingState, TerminalRemovedReason,
+    TerminalResize, TerminalScreenRow, TerminalSignal, TerminalStatus, TerminalSummary,
+    DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLUMNS,
+    MAX_TERMINAL_ROWS,
 };
 pub use app_data::{
     application_data_paths, preference_candidates, ApplicationDataPaths, PreferenceKind,

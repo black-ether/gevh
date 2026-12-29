@@ -278,7 +278,6 @@ impl TerminalRecorderHandle {
         lock(&self.shared.status).clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn capture(&self) -> CaptureOptions {
         lock(&self.shared.state).capture
     }
@@ -587,7 +586,6 @@ impl TerminalRecorder {
         self.handle.status()
     }
 
-    #[cfg(test)]
     pub(crate) fn recording_id(&self) -> &str {
         self.handle.recording_id()
     }

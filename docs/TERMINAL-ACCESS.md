@@ -14,6 +14,8 @@ gevh terminal send <selector> <text> [--json]
 gevh terminal key <selector> <key> [--json]
 gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
 gevh terminal kill <selector> [--json]
+gevh terminal resize <selector> --cols <n> --rows <n> [--json]
+gevh terminal transcript <selector> [--tail <lines>] [--json]
 gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
 gevh terminal events [--instance <prefix>]
 gevh terminal frames <selector> [--instance <prefix>]
@@ -156,6 +158,36 @@ terminal identity even if its name changes meanwhile.
 - `kill` resolves one selector and terminates that terminal (or dismisses
   an exited/unavailable entry) without confirmation; its receipt names the
   canonical terminal id.
+- `resize` resolves one selector and resizes the terminal through the existing
+  `PtyTab::resize` path so the PTY, emulator and recording resize event stay
+  consistent. `--cols` and `--rows` are both required and use the existing
+  `validate_terminal_geometry` bounds (non-zero, at most 4096 columns by 2048
+  rows and 2M cells), the same limits as `terminal new`. There is no new
+  geometry authority: a later attach resize or TUI viewport change still wins,
+  exactly as before. Plain output is one line with the canonical terminal id,
+  previous dimensions and new dimensions; `--json` reports `selector`,
+  `previous`, `dimensions` and `new` dimensions (plus `instance_id` and `id`).
+  Exit codes mirror `kill`: 3 with no running instance, 6 for an unknown/stale
+  selector and 0 on success. It never auto-starts a server.
+- `transcript` resolves one selector and reads that terminal's recording file
+  locally; the IPC request returns only the recording id, path and state, never
+  the file contents or base64. Plain rendering decodes output bytes lossily in
+  record order, shows input as `[input:<origin>] <text>`, resize as
+  `[resize <cols>x<rows>]`, and recording loss as
+  `[recording gap: <dropped_events> events, <dropped_bytes> bytes]` (gaps are
+  never silently omitted). By default it prints only the last 2,000 rendered
+  lines; `--tail <lines>` changes that bound and `--tail 0` prints the whole
+  recording. `--json` emits one object with recording id, state, complete flag,
+  path and the bounded records (`seq`, `timestamp`, `kind`, `origin` where
+  present, and decoded `text`) with no base64. A partial final line from a live
+  writer (which flushes about once per second) is skipped rather than treated
+  as an error. Missing, disabled or failed recordings produce a clear stderr
+  error and distinct exit codes (14, 15 and 16) with no empty success;
+  incomplete recordings still render with `complete: false`. `transcript`
+  never auto-starts a server and works for an exited-but-retained terminal
+  while its selector still resolves.
+  Recordings contain raw terminal input (including typed passwords) and raw
+  output, with no secrets filter. Treat recording files like shell history.
 - `wait` resolves one selector once to canonical identity (using the same
   selector, ambiguity, incomplete-discovery and stale/unavailable rules as
   `capture`/`kill`), then polls the existing server every ~75ms without holding
@@ -364,11 +396,13 @@ access, no accounts and no per-request approval.
 
 Terminal content may be sensitive, and it is not encrypted between
 processes of the same user. Any program running as your user can list,
-capture, stream screens, subscribe to lifecycle events, type into, create and kill terminals
-— the same trust you already place in programs that can read your files and
-session recordings. Do not
-run gevh terminals containing secrets you would not expose to other
-same-user processes.
+capture, stream screens, subscribe to lifecycle events, type into, create,
+resize, read transcripts of and kill terminals — the same trust you already
+place in programs that can read your files and session recordings. Terminal
+recordings contain raw input (including typed passwords) and raw output with no
+secrets filter; treat recording files like shell history. Do not run gevh
+terminals containing secrets you would not expose to other same-user
+processes.
 
 ## Exit codes
 
@@ -387,6 +421,9 @@ same-user processes.
 | 11 | Input cancelled before delivery |
 | 12 | Input delivery failed or was only partially written |
 | 13 | Input delivery outcome unknown; never automatically retried |
+| 14 | Terminal transcript recording file is missing |
+| 15 | Terminal transcript recording is disabled (input and output capture off) |
+| 16 | Terminal transcript recording failed |
 
 `gevh terminal wait` propagates the terminal's own exit code as its process
 exit code, so codes can collide with this client's status codes (notably a

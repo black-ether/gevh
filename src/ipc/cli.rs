@@ -16,9 +16,9 @@ use serde::Serialize;
 use super::attach::{self, AttachConnection, AttachEnd};
 use super::client::{
     read_event_stream, read_frame_stream, request_capture, request_capture_status, request_input,
-    request_kill, request_list, request_list_status, request_new_terminal, request_stop,
-    subscribe_events, subscribe_frames, ClientError, EventStreamRead, InputRequestError,
-    DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
+    request_kill, request_list, request_list_status, request_new_terminal, request_recording,
+    request_resize, request_stop, subscribe_events, subscribe_frames, ClientError, EventStreamRead,
+    InputRequestError, DEFAULT_CLIENT_TIMEOUT, DISCOVERY_PROBE_TIMEOUT,
 };
 use super::discovery::{
     discover_instances, discover_instances_in, DiscoveredInstance, DiscoveryError,
@@ -29,13 +29,14 @@ use super::identity::{
 };
 use super::protocol::{
     RemoteServerStopped, RemoteTerminal, RemoteTerminalCapture, RemoteTerminalCreated,
-    RemoteTerminalInput, RemoteTerminalKilled, WireError, WireErrorCode,
+    RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalResized, WireError, WireErrorCode,
 };
+use super::transcript::{read_recording, timestamp_rfc3339, TranscriptError};
 use crate::{
     validate_terminal_geometry, TerminalCapture, TerminalCreateOptions, TerminalDimensions,
     TerminalExit, TerminalInputAction, TerminalInputOutcome, TerminalKey, TerminalPlacement,
-    TerminalStatus, TerminalSummary, DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS,
-    MAX_TERMINAL_COLUMNS, MAX_TERMINAL_ROWS,
+    TerminalRecordingState, TerminalStatus, TerminalSummary, DEFAULT_TERMINAL_COLUMNS,
+    DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_COLUMNS, MAX_TERMINAL_ROWS,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -63,6 +64,15 @@ pub const EXIT_INPUT_CANCELLED: i32 = 11;
 pub const EXIT_INPUT_FAILED: i32 = 12;
 /// Terminal input delivery outcome is unknown; never automatically retried.
 pub const EXIT_INPUT_UNKNOWN: i32 = 13;
+/// Terminal transcript recording file is missing or absent.
+pub const EXIT_RECORDING_MISSING: i32 = 14;
+/// Terminal recording is disabled because input and output capture are off.
+pub const EXIT_RECORDING_DISABLED: i32 = 15;
+/// Terminal recording failed and has no usable transcript.
+pub const EXIT_RECORDING_FAILED: i32 = 16;
+
+/// Default rendered-line bound for `terminal transcript`; `--tail 0` shows all.
+pub const TRANSCRIPT_DEFAULT_TAIL_LINES: usize = 2_000;
 
 /// Aggregate bound for all per-instance inventory requests issued by `list`.
 pub const INVENTORY_AGGREGATE_TIMEOUT: Duration = DEFAULT_CLIENT_TIMEOUT;
@@ -95,6 +105,8 @@ USAGE:
   gevh terminal key <selector> <key> [--json]
   gevh terminal new [--name <name>] [--cwd <dir>] [--cols <n>] [--rows <n>] [--no-auto-start] [--json] [-- <argv>...]
   gevh terminal kill <selector> [--json]
+  gevh terminal resize <selector> --cols <n> --rows <n> [--json]
+  gevh terminal transcript <selector> [--tail <lines>] [--json]
   gevh terminal wait <selector> [--pattern <text>] [--timeout <seconds>] [--json]
   gevh terminal events [--instance <prefix>]
   gevh terminal frames <selector> [--instance <prefix>]
@@ -140,6 +152,29 @@ never auto-start. The headless server log is appended to
 `<runtime-root>/headless-server.log`. `kill` resolves one selector and
 terminates that terminal (or dismisses an exited/unavailable entry) without
 confirmation; its receipt names the canonical terminal id.
+`resize` resolves one selector and resizes its terminal to the requested
+geometry through the normal PTY/emulator resize path. `--cols` and `--rows`
+are both required and use the same non-zero 4096x2048 / 2M-cell bounds as
+`new`; a later attach or TUI viewport change still wins, as before. It never
+auto-starts a server. Plain output is one line naming the terminal and the
+previous and new dimensions; `--json` includes the selector, previous and new
+dimensions. Its exit codes mirror `kill` (3 no running instance, 6 stale or
+unknown selector, 0 success).
+`transcript` resolves one selector and reads that terminal's recording file
+locally (the IPC request returns only recording id, path and state). Plain
+output decodes output bytes lossily in record order, shows input as
+`[input:<origin>] <text>`, resize as `[resize <cols>x<rows>]`, and recording
+loss as `[recording gap: <dropped_events> events, <dropped_bytes> bytes]`.
+By default only the last 2,000 rendered lines are shown; `--tail <lines>`
+changes the bound and `--tail 0` shows the whole recording. `--json` emits one
+object with recording id, state, complete flag and bounded records (seq,
+timestamp, kind, origin where present, decoded text) with no base64. A partial
+final line from a live writer is skipped, not an error. Missing, disabled or
+failed recordings exit distinctly (14, 15, 16) with a clear error and no empty
+success. `transcript` never auto-starts a server and also works for an
+exited-but-retained terminal while its selector still resolves.
+Recordings contain raw terminal input (including typed passwords) and raw
+output with no secrets filter; treat recording files like shell history.
 `wait` resolves one selector once to its canonical terminal identity, then
 polls until that terminal exits (or, with `--pattern <text>`, until the current
 visible screen contains `<text>` as a plain case-sensitive substring). It never
@@ -218,6 +253,17 @@ pub enum TerminalCommand {
     },
     Kill {
         terminal: TerminalSelector,
+        json: bool,
+    },
+    Resize {
+        terminal: TerminalSelector,
+        columns: u16,
+        rows: u16,
+        json: bool,
+    },
+    Transcript {
+        terminal: TerminalSelector,
+        tail: usize,
         json: bool,
     },
     Wait {
@@ -656,6 +702,191 @@ fn parse_kill_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseErro
     Ok(TerminalCommand::Kill { terminal, json })
 }
 
+fn parse_resize_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let mut json = false;
+    let mut columns: Option<u16> = None;
+    let mut rows: Option<u16> = None;
+    let mut terminal: Option<TerminalSelector> = None;
+    let mut literal = false;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let value = arg_text(&rest[index])?;
+        index += 1;
+        if !literal {
+            if value == "--" {
+                literal = true;
+                continue;
+            }
+            if matches!(value, "--help" | "-h") {
+                return Ok(TerminalCommand::Help);
+            }
+            if value == "--json" {
+                if json {
+                    return Err(CliParseError::new(
+                        "duplicate option `--json` for `terminal resize`",
+                    ));
+                }
+                json = true;
+                continue;
+            }
+            if value == "--cols" || value.starts_with("--cols=") {
+                if columns.is_some() {
+                    return Err(CliParseError::new("duplicate option `--cols`"));
+                }
+                let raw = if let Some(raw) = value.strip_prefix("--cols=") {
+                    raw.to_owned()
+                } else {
+                    let next = rest
+                        .get(index)
+                        .ok_or_else(|| CliParseError::new("`--cols` requires a value"))?;
+                    let raw = arg_text(next)?;
+                    if raw.starts_with("--") {
+                        return Err(CliParseError::new("`--cols` requires a value"));
+                    }
+                    index += 1;
+                    raw.to_owned()
+                };
+                columns = Some(parse_dimension(&raw, "cols", MAX_TERMINAL_COLUMNS)?);
+                continue;
+            }
+            if value == "--rows" || value.starts_with("--rows=") {
+                if rows.is_some() {
+                    return Err(CliParseError::new("duplicate option `--rows`"));
+                }
+                let raw = if let Some(raw) = value.strip_prefix("--rows=") {
+                    raw.to_owned()
+                } else {
+                    let next = rest
+                        .get(index)
+                        .ok_or_else(|| CliParseError::new("`--rows` requires a value"))?;
+                    let raw = arg_text(next)?;
+                    if raw.starts_with("--") {
+                        return Err(CliParseError::new("`--rows` requires a value"));
+                    }
+                    index += 1;
+                    raw.to_owned()
+                };
+                rows = Some(parse_dimension(&raw, "rows", MAX_TERMINAL_ROWS)?);
+                continue;
+            }
+            if value.starts_with('-') && value != "-" {
+                return Err(CliParseError::new(format!(
+                    "unexpected option `{value}` for `terminal resize`"
+                )));
+            }
+        }
+        if terminal.is_some() {
+            return Err(CliParseError::new(
+                "`terminal resize` accepts exactly one terminal selector",
+            ));
+        }
+        terminal = Some(parse_terminal_selector(value, "resize")?);
+    }
+    let terminal = terminal.ok_or_else(|| {
+        CliParseError::new(
+            "`terminal resize` requires <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>",
+        )
+    })?;
+    let columns =
+        columns.ok_or_else(|| CliParseError::new("`terminal resize` requires --cols <n>"))?;
+    let rows = rows.ok_or_else(|| CliParseError::new("`terminal resize` requires --rows <n>"))?;
+    validate_terminal_geometry(columns, rows).map_err(|reason| {
+        CliParseError::new(format!(
+            "invalid terminal geometry {columns}x{rows}: {reason}"
+        ))
+    })?;
+    Ok(TerminalCommand::Resize {
+        terminal,
+        columns,
+        rows,
+        json,
+    })
+}
+
+fn parse_tail_lines(value: &str) -> Result<usize, CliParseError> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CliParseError::new(format!(
+            "invalid --tail value `{value}`; expected a nonnegative integer number of lines"
+        )));
+    }
+    value.parse::<usize>().map_err(|_| {
+        CliParseError::new(format!(
+            "invalid --tail value `{value}`; line count is out of range"
+        ))
+    })
+}
+
+fn parse_transcript_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseError> {
+    let mut json = false;
+    let mut tail: Option<usize> = None;
+    let mut terminal: Option<TerminalSelector> = None;
+    let mut literal = false;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let value = arg_text(&rest[index])?;
+        index += 1;
+        if !literal {
+            if value == "--" {
+                literal = true;
+                continue;
+            }
+            if matches!(value, "--help" | "-h") {
+                return Ok(TerminalCommand::Help);
+            }
+            if value == "--json" {
+                if json {
+                    return Err(CliParseError::new(
+                        "duplicate option `--json` for `terminal transcript`",
+                    ));
+                }
+                json = true;
+                continue;
+            }
+            if value == "--tail" || value.starts_with("--tail=") {
+                if tail.is_some() {
+                    return Err(CliParseError::new("duplicate option `--tail`"));
+                }
+                let raw = if let Some(raw) = value.strip_prefix("--tail=") {
+                    raw.to_owned()
+                } else {
+                    let next = rest
+                        .get(index)
+                        .ok_or_else(|| CliParseError::new("`--tail` requires a line count"))?;
+                    let raw = arg_text(next)?;
+                    if raw.starts_with("--") {
+                        return Err(CliParseError::new("`--tail` requires a line count"));
+                    }
+                    index += 1;
+                    raw.to_owned()
+                };
+                tail = Some(parse_tail_lines(&raw)?);
+                continue;
+            }
+            if value.starts_with('-') && value != "-" {
+                return Err(CliParseError::new(format!(
+                    "unexpected option `{value}` for `terminal transcript`"
+                )));
+            }
+        }
+        if terminal.is_some() {
+            return Err(CliParseError::new(
+                "`terminal transcript` accepts exactly one terminal selector",
+            ));
+        }
+        terminal = Some(parse_terminal_selector(value, "transcript")?);
+    }
+    let terminal = terminal.ok_or_else(|| {
+        CliParseError::new(
+            "`terminal transcript` requires <name>, <instance_prefix>:<name>, or <instance_prefix>:<shell_id>",
+        )
+    })?;
+    Ok(TerminalCommand::Transcript {
+        terminal,
+        tail: tail.unwrap_or(TRANSCRIPT_DEFAULT_TAIL_LINES),
+        json,
+    })
+}
+
 fn parse_timeout_seconds(value: &str) -> Result<Duration, CliParseError> {
     let seconds: f64 = value.parse().map_err(|_| {
         CliParseError::new(format!(
@@ -919,7 +1150,7 @@ fn parse_server_command(rest: &[OsString]) -> Result<TerminalCommand, CliParseEr
 pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliParseError> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(CliParseError::new(
-            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait`, `events`, `frames` or `server`; see `gevh terminal --help`",
+            "expected subcommand `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `resize`, `transcript`, `wait`, `events`, `frames` or `server`; see `gevh terminal --help`",
         ));
     };
     match arg_text(subcommand)? {
@@ -1012,11 +1243,13 @@ pub fn parse_terminal_command(args: &[OsString]) -> Result<TerminalCommand, CliP
         "key" => parse_input_command("key", rest, false, true),
         "new" => parse_new_command(rest),
         "kill" => parse_kill_command(rest),
+        "resize" => parse_resize_command(rest),
+        "transcript" => parse_transcript_command(rest),
         "wait" => parse_wait_command(rest),
         command @ ("events" | "frames") => parse_subscription_command(rest, command),
         "server" => parse_server_command(rest),
         other => Err(CliParseError::new(format!(
-            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `wait`, `events`, `frames` or `server`"
+            "unknown terminal subcommand `{other}`; expected `list`, `capture`, `run`, `send`, `key`, `new`, `kill`, `resize`, `transcript`, `wait`, `events`, `frames` or `server`"
         ))),
     }
 }
@@ -1181,6 +1414,17 @@ pub fn run_terminal_cli_with<W: Write, E: Write>(
             config, name, cwd, columns, rows, argv, auto_start, json, out, err,
         ),
         TerminalCommand::Kill { terminal, json } => run_kill(config, &terminal, json, out, err),
+        TerminalCommand::Resize {
+            terminal,
+            columns,
+            rows,
+            json,
+        } => run_resize(config, &terminal, columns, rows, json, out, err),
+        TerminalCommand::Transcript {
+            terminal,
+            tail,
+            json,
+        } => run_transcript(config, &terminal, tail, json, out, err),
         TerminalCommand::Wait {
             terminal,
             pattern,
@@ -3608,6 +3852,309 @@ fn run_kill<W: Write, E: Write>(
 }
 
 #[derive(Serialize)]
+struct ResizedJson {
+    instance_id: String,
+    id: String,
+    selector: String,
+    previous: DimensionsJson,
+    dimensions: DimensionsJson,
+    #[serde(rename = "new")]
+    new_dimensions: DimensionsJson,
+}
+
+fn dimensions_json(dimensions: TerminalDimensions) -> DimensionsJson {
+    DimensionsJson {
+        columns: dimensions.columns,
+        rows: dimensions.rows,
+    }
+}
+
+fn write_resized_receipt<W: Write, E: Write>(
+    remote: &RemoteTerminalResized,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    if json {
+        let output = ResizedJson {
+            instance_id: remote.instance_id.to_string(),
+            id: remote.qualified_id.to_string(),
+            selector: remote.qualified_id.to_string(),
+            previous: dimensions_json(remote.previous),
+            dimensions: dimensions_json(remote.dimensions),
+            new_dimensions: dimensions_json(remote.dimensions),
+        };
+        if let Err(error) = write_json(out, &output) {
+            let _ = writeln!(err, "gevh: cannot write output: {error}");
+            return EXIT_REQUEST;
+        }
+        return EXIT_OK;
+    }
+    if let Err(error) = writeln!(
+        out,
+        "{}\t{}x{}\t{}x{}",
+        remote.qualified_id,
+        remote.previous.columns,
+        remote.previous.rows,
+        remote.dimensions.columns,
+        remote.dimensions.rows
+    ) {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return EXIT_REQUEST;
+    }
+    EXIT_OK
+}
+
+fn run_resize<W: Write, E: Write>(
+    config: &CliConfig,
+    selector: &TerminalSelector,
+    columns: u16,
+    rows: u16,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let resolved = match resolve_terminal_selector(config, selector, err) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+    match request_resize(
+        &resolved.instance,
+        &resolved.target,
+        columns,
+        rows,
+        config.capture_timeout,
+    ) {
+        Ok(resized) => write_resized_receipt(&resized, json, out, err),
+        Err(error) => {
+            let kind = classify_client_error(&error);
+            let detail = client_error_detail(&error, kind);
+            match &error {
+                ClientError::Operation(wire) | ClientError::Protocol(wire) => {
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot resize terminal {}: {}: {}",
+                        resolved.target,
+                        wire.code.name(),
+                        wire.message
+                    );
+                    wire_failure_exit(wire)
+                }
+                ClientError::Io(_) => {
+                    let code = if kind == FailureKind::Timeout {
+                        EXIT_TIMEOUT
+                    } else {
+                        EXIT_REQUEST
+                    };
+                    let _ = writeln!(
+                        err,
+                        "gevh: cannot resize terminal {}: {}: {detail}",
+                        resolved.target,
+                        kind.as_str()
+                    );
+                    code
+                }
+            }
+        }
+    }
+}
+
+fn recording_state_name(state: TerminalRecordingState) -> &'static str {
+    match state {
+        TerminalRecordingState::Active => "active",
+        TerminalRecordingState::Complete => "complete",
+        TerminalRecordingState::Incomplete => "incomplete",
+        TerminalRecordingState::Failed => "failed",
+        TerminalRecordingState::Disabled => "disabled",
+        TerminalRecordingState::Missing => "missing",
+    }
+}
+
+#[derive(Serialize)]
+struct TranscriptRecordJson {
+    seq: u64,
+    timestamp: String,
+    timestamp_unix_ms: u64,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dropped_events: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dropped_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct TranscriptJson {
+    instance_id: String,
+    id: String,
+    recording_id: String,
+    path: String,
+    state: &'static str,
+    complete: bool,
+    records: Vec<TranscriptRecordJson>,
+}
+
+fn run_transcript<W: Write, E: Write>(
+    config: &CliConfig,
+    selector: &TerminalSelector,
+    tail: usize,
+    json: bool,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    let resolved = match resolve_terminal_selector(config, selector, err) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
+    let recording =
+        match request_recording(&resolved.instance, &resolved.target, config.capture_timeout) {
+            Ok(recording) => recording,
+            Err(error) => {
+                let kind = classify_client_error(&error);
+                let detail = client_error_detail(&error, kind);
+                match &error {
+                    ClientError::Operation(wire) | ClientError::Protocol(wire) => {
+                        let _ = writeln!(
+                            err,
+                            "gevh: cannot read recording metadata for terminal {}: {}: {}",
+                            resolved.target,
+                            wire.code.name(),
+                            wire.message
+                        );
+                        return wire_failure_exit(wire);
+                    }
+                    ClientError::Io(_) => {
+                        let code = if kind == FailureKind::Timeout {
+                            EXIT_TIMEOUT
+                        } else {
+                            EXIT_REQUEST
+                        };
+                        let _ = writeln!(
+                            err,
+                            "gevh: cannot read recording metadata for terminal {}: {}: {detail}",
+                            resolved.target,
+                            kind.as_str()
+                        );
+                        return code;
+                    }
+                }
+            }
+        };
+    match recording.state {
+        TerminalRecordingState::Missing => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {selector} ({}) has no recording file",
+                resolved.target
+            );
+            return EXIT_RECORDING_MISSING;
+        }
+        TerminalRecordingState::Disabled => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {selector} ({}) recording is disabled (input and output capture are off)",
+                resolved.target
+            );
+            return EXIT_RECORDING_DISABLED;
+        }
+        TerminalRecordingState::Failed => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {selector} ({}) recording failed; no usable transcript",
+                resolved.target
+            );
+            return EXIT_RECORDING_FAILED;
+        }
+        TerminalRecordingState::Active
+        | TerminalRecordingState::Complete
+        | TerminalRecordingState::Incomplete => {}
+    }
+    let Some(path) = recording.path.clone() else {
+        let _ = writeln!(
+            err,
+            "gevh: terminal {selector} ({}) has no recording file path",
+            resolved.target
+        );
+        return EXIT_RECORDING_MISSING;
+    };
+    let Some(recording_id) = recording.recording_id.clone() else {
+        let _ = writeln!(
+            err,
+            "gevh: terminal {selector} ({}) has no recording id",
+            resolved.target
+        );
+        return EXIT_RECORDING_MISSING;
+    };
+    let rendered = match read_recording(&path, tail) {
+        Ok(rendered) => rendered,
+        Err(TranscriptError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            let _ = writeln!(
+                err,
+                "gevh: terminal {selector} ({}) recording file is missing: {}",
+                resolved.target,
+                path.display()
+            );
+            return EXIT_RECORDING_MISSING;
+        }
+        Err(error) => {
+            let _ = writeln!(
+                err,
+                "gevh: cannot read recording {} for terminal {}: {error}",
+                path.display(),
+                resolved.target
+            );
+            return EXIT_REQUEST;
+        }
+    };
+    let complete = rendered
+        .end_complete
+        .unwrap_or(recording.state == TerminalRecordingState::Complete);
+    if json {
+        let output = TranscriptJson {
+            instance_id: recording.instance_id.to_string(),
+            id: recording.qualified_id.to_string(),
+            recording_id,
+            path: path.to_string_lossy().into_owned(),
+            state: recording_state_name(recording.state),
+            complete,
+            records: rendered
+                .records
+                .into_iter()
+                .map(|record| TranscriptRecordJson {
+                    seq: record.seq,
+                    timestamp: timestamp_rfc3339(record.timestamp_unix_ms),
+                    timestamp_unix_ms: record.timestamp_unix_ms,
+                    kind: record.kind,
+                    origin: record.origin,
+                    text: record.text,
+                    columns: record.columns,
+                    rows: record.rows,
+                    dropped_events: record.dropped_events,
+                    dropped_bytes: record.dropped_bytes,
+                })
+                .collect(),
+        };
+        if let Err(error) = write_json(out, &output) {
+            let _ = writeln!(err, "gevh: cannot write output: {error}");
+            return EXIT_REQUEST;
+        }
+        return EXIT_OK;
+    }
+    if let Err(error) = out.write_all(rendered.text.as_bytes()) {
+        let _ = writeln!(err, "gevh: cannot write output: {error}");
+        return EXIT_REQUEST;
+    }
+    EXIT_OK
+}
+
+#[derive(Serialize)]
 struct WaitExitJson {
     id: String,
     status: &'static str,
@@ -5054,5 +5601,111 @@ mod events_parse_tests {
             TerminalCommand::Help
         );
         assert!(TERMINAL_HELP.contains("gevh terminal frames <selector> [--instance <prefix>]"));
+    }
+
+    #[test]
+    fn resize_and_transcript_parsing_is_strict_and_validates_fields() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<OsString>>();
+        assert_eq!(
+            parse_terminal_command(&args(&[
+                "resize",
+                "smoke",
+                "--cols",
+                "160",
+                "--rows=48",
+                "--json"
+            ]))
+            .unwrap(),
+            TerminalCommand::Resize {
+                terminal: TerminalSelector::parse("smoke").unwrap(),
+                columns: 160,
+                rows: 48,
+                json: true,
+            }
+        );
+        assert!(
+            parse_terminal_command(&args(&["resize", "--cols", "1", "--rows", "1", "smoke"]))
+                .is_ok()
+        );
+        for invalid in [
+            vec!["resize"],
+            vec!["resize", "smoke"],
+            vec!["resize", "smoke", "--cols", "80"],
+            vec!["resize", "--rows", "24", "smoke"],
+            vec!["resize", "smoke", "--cols", "0", "--rows", "24"],
+            vec!["resize", "smoke", "--cols", "4097", "--rows", "24"],
+            vec!["resize", "smoke", "--cols", "4096", "--rows", "513"],
+            vec!["resize", "smoke", "--cols", "abc", "--rows", "24"],
+            vec![
+                "resize", "smoke", "--cols", "80", "--rows", "24", "--cols", "90",
+            ],
+            vec![
+                "resize", "smoke", "--cols", "80", "--rows", "24", "--json", "--json",
+            ],
+            vec!["resize", "smoke", "other", "--cols", "80", "--rows", "24"],
+            vec!["resize", "smoke", "--cols", "80", "--rows", "24", "--bad"],
+        ] {
+            assert!(
+                parse_terminal_command(&args(&invalid)).is_err(),
+                "expected parse failure for {invalid:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_terminal_command(&args(&["transcript", "smoke"])).unwrap(),
+            TerminalCommand::Transcript {
+                terminal: TerminalSelector::parse("smoke").unwrap(),
+                tail: TRANSCRIPT_DEFAULT_TAIL_LINES,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["transcript", "--json", "smoke", "--tail=0"])).unwrap(),
+            TerminalCommand::Transcript {
+                terminal: TerminalSelector::parse("smoke").unwrap(),
+                tail: 0,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["transcript", "smoke", "--tail", "12"])).unwrap(),
+            TerminalCommand::Transcript {
+                terminal: TerminalSelector::parse("smoke").unwrap(),
+                tail: 12,
+                json: false,
+            }
+        );
+        for invalid in [
+            vec!["transcript"],
+            vec!["transcript", "smoke", "--tail"],
+            vec!["transcript", "smoke", "--tail", "-1"],
+            vec!["transcript", "smoke", "--tail=abc"],
+            vec!["transcript", "smoke", "--tail", "1", "--tail", "2"],
+            vec!["transcript", "smoke", "--json", "--json"],
+            vec!["transcript", "one", "two"],
+            vec!["transcript", "smoke", "--bad"],
+        ] {
+            assert!(
+                parse_terminal_command(&args(&invalid)).is_err(),
+                "expected parse failure for {invalid:?}"
+            );
+        }
+        assert_eq!(
+            parse_terminal_command(&args(&["resize", "--help"])).unwrap(),
+            TerminalCommand::Help
+        );
+        assert_eq!(
+            parse_terminal_command(&args(&["transcript", "--help"])).unwrap(),
+            TerminalCommand::Help
+        );
+        assert!(TERMINAL_HELP
+            .contains("gevh terminal resize <selector> --cols <n> --rows <n> [--json]"));
+        assert!(
+            TERMINAL_HELP.contains("gevh terminal transcript <selector> [--tail <lines>] [--json]")
+        );
+        assert!(TERMINAL_HELP.contains("2,000"));
+        assert!(TERMINAL_HELP.contains("--tail 0"));
+        assert!(TERMINAL_HELP.contains("typed passwords"));
+        assert!(TERMINAL_HELP.contains("no secrets filter"));
     }
 }

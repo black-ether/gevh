@@ -1334,14 +1334,12 @@ impl PtyTab {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn recording_status(&self) -> Option<recording::RecordingStatus> {
         self.terminal_recorder
             .as_ref()
             .map(TerminalRecorder::status)
     }
 
-    #[cfg(test)]
     pub(crate) fn recording_id(&self) -> Option<&str> {
         self.terminal_recorder
             .as_ref()
@@ -1360,7 +1358,6 @@ impl PtyTab {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn recording_capture(&self) -> Option<CaptureOptions> {
         self.terminal_recorder
             .as_ref()

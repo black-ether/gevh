@@ -66,6 +66,30 @@ pub struct TerminalCreation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalResize {
+    pub previous: TerminalDimensions,
+    pub dimensions: TerminalDimensions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalRecordingState {
+    Active,
+    Complete,
+    Incomplete,
+    Failed,
+    Disabled,
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalRecording {
+    pub id: ShellId,
+    pub recording_id: Option<String>,
+    pub path: Option<std::path::PathBuf>,
+    pub state: TerminalRecordingState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalCursor {
     pub column: u16,
     pub row: u16,
@@ -522,6 +546,88 @@ impl App {
                 .unwrap_or_default();
             Ok(TerminalCreation { id, name })
         }
+    }
+
+    /// Resize one existing terminal through the same `PtyTab::resize` path
+    /// used by local viewports and attach. This records the resize event and
+    /// updates PTY and emulator together; it owns no geometry authority, so a
+    /// later attach or local viewport change still wins as usual.
+    pub fn resize_terminal(
+        &mut self,
+        id: ShellId,
+        columns: u16,
+        rows: u16,
+    ) -> Result<TerminalResize, TerminalAccessError> {
+        validate_terminal_geometry(columns, rows).map_err(|reason| {
+            TerminalAccessError::InvalidGeometry {
+                columns,
+                rows,
+                reason,
+            }
+        })?;
+        let Some(tab) = self.ws.shells.get_mut(&id) else {
+            return if self.ws.missing_shells.contains_key(&id) {
+                Err(TerminalAccessError::UnavailableTerminal { id })
+            } else {
+                Err(TerminalAccessError::UnknownTerminal { id })
+            };
+        };
+        let previous = tab.dimensions();
+        tab.resize(columns, rows);
+        let dimensions = tab.dimensions();
+        Ok(TerminalResize {
+            previous: TerminalDimensions {
+                columns: previous.0,
+                rows: previous.1,
+            },
+            dimensions: TerminalDimensions {
+                columns: dimensions.0,
+                rows: dimensions.1,
+            },
+        })
+    }
+
+    /// Return one existing terminal's recording identity, path and state
+    /// without reading or streaming recording contents over IPC.
+    pub fn recording_terminal(
+        &self,
+        id: ShellId,
+    ) -> Result<TerminalRecording, TerminalAccessError> {
+        use crate::pty::recording::RecordingState;
+        let Some(tab) = self.ws.shells.get(&id) else {
+            return if self.ws.missing_shells.contains_key(&id) {
+                Err(TerminalAccessError::UnavailableTerminal { id })
+            } else {
+                Err(TerminalAccessError::UnknownTerminal { id })
+            };
+        };
+        let recording_id = tab.recording_id().map(str::to_owned);
+        let path = tab.recording_path();
+        let status = tab.recording_status();
+        let capture = tab.recording_capture();
+        let state = match (status, capture) {
+            (Some(status), Some(capture)) if status.path.is_some() => {
+                if status.state == RecordingState::Failed {
+                    TerminalRecordingState::Failed
+                } else if !capture.input && !capture.output {
+                    TerminalRecordingState::Disabled
+                } else {
+                    match status.state {
+                        RecordingState::Active => TerminalRecordingState::Active,
+                        RecordingState::Complete => TerminalRecordingState::Complete,
+                        RecordingState::Incomplete => TerminalRecordingState::Incomplete,
+                        RecordingState::Failed => TerminalRecordingState::Failed,
+                    }
+                }
+            }
+            _ => TerminalRecordingState::Missing,
+        };
+        Ok(TerminalRecording {
+            id,
+            recording_id,
+            path,
+            state,
+        })
     }
 
     /// Terminate one existing terminal resource (or dismiss an exited or

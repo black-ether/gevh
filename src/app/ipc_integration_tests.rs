@@ -13,7 +13,8 @@ use crate::ipc::{
     request_capture, request_list, run_terminal_cli_with, stalled_probe_artifact, subscribe_events,
     subscribe_frames, AppIpc, CliConfig, DiscoveredInstance, EventStreamRead, InstanceId,
     LocalStream, QualifiedTerminalId, TerminalCommand, TerminalSelector, WireErrorCode,
-    APP_IPC_POLL_INTERVAL, EXIT_INPUT_REJECTED, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS, EXIT_REQUEST,
+    APP_IPC_POLL_INTERVAL, EXIT_INPUT_REJECTED, EXIT_NO_INSTANCES, EXIT_NO_TERMINALS,
+    EXIT_RECORDING_DISABLED, EXIT_RECORDING_FAILED, EXIT_RECORDING_MISSING, EXIT_REQUEST,
     EXIT_STALE, EXIT_TIMEOUT, EXIT_UNAVAILABLE, EXIT_USAGE, MAX_DISPATCH_PER_ITERATION,
     MAX_SUBSCRIBERS,
 };
@@ -3774,4 +3775,415 @@ fn cli_frames_graceful_and_silent_server_close() {
             assert!(err.contains("closed without"), "{err}");
         }
     }
+}
+
+fn recording_records(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn wait_for_recording_kind(path: &Path, what: &str, ready: impl Fn(&[serde_json::Value]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let records = recording_records(path);
+        if ready(&records) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: last recording records: {records:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn cli_terminal_resize_updates_geometry_and_records_resize_event() {
+    let (_base, root) = runtime_root("app-cli-resize");
+    let recordings = crate::temp::TestDir::new("app-cli-resize-rec");
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.path().to_path_buf());
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let instance_id = ipc.instance_id().to_string();
+    let config = config_for(&root);
+    let sleep_argv: Vec<&str> = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul"]
+    } else {
+        vec!["/bin/sh", "-c", "sleep 30"]
+    };
+    let mut args = vec![
+        "new",
+        "--name",
+        "resize-smoke",
+        "--cols",
+        "40",
+        "--rows",
+        "10",
+        "--json",
+        "--",
+    ];
+    args.extend(sleep_argv.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let id_text = created["id"].as_str().unwrap().to_owned();
+    let id = ShellId::parse_decimal(id_text.split_once(':').unwrap().1).unwrap();
+    assert_eq!(id_text, format!("{instance_id}:{id}"));
+    let recording = app.ws.shells[&id].recording_path().unwrap();
+    crate::pty::recording::wait_for_recording_artifacts([recording.clone()]);
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &[
+            "resize",
+            "resize-smoke",
+            "--cols",
+            "160",
+            "--rows",
+            "48",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let resized: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(resized["selector"], id_text);
+    assert_eq!(resized["id"], id_text);
+    assert_eq!(resized["previous"]["columns"], 40);
+    assert_eq!(resized["previous"]["rows"], 10);
+    assert_eq!(resized["dimensions"]["columns"], 160);
+    assert_eq!(resized["dimensions"]["rows"], 48);
+    assert_eq!(resized["new"]["columns"], 160);
+    assert_eq!(resized["new"]["rows"], 48);
+
+    let (code, stdout, stderr) =
+        drive_cli(&mut [(&mut ipc, &mut app)], &config, &["list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let terminal = listed["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|terminal| terminal["id"] == id_text)
+        .expect("resized terminal listed");
+    assert_eq!(terminal["dimensions"]["columns"], 160);
+    assert_eq!(terminal["dimensions"]["rows"], 48);
+
+    wait_for_recording_kind(&recording, "resize event recorded", |records| {
+        records.iter().any(|record| {
+            record["kind"] == "resize" && record["columns"] == 160 && record["rows"] == 48
+        })
+    });
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["resize", "resize-smoke", "--cols", "100", "--rows", "30"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    assert!(stdout.contains("160x48"), "{stdout}");
+    assert!(stdout.contains("100x30"), "{stdout}");
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["resize", "missing-terminal", "--cols", "80", "--rows", "24"],
+    );
+    assert_eq!(code, EXIT_STALE, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+
+    let (code, _stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["kill", "resize-smoke"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    ipc.shutdown();
+}
+
+#[test]
+fn cli_terminal_transcript_renders_recording_tail_and_exited_retained() {
+    let (_base, root) = runtime_root("app-cli-transcript");
+    let recordings = crate::temp::TestDir::new("app-cli-transcript-rec");
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.path().to_path_buf());
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let config = config_for(&root);
+    let print_and_sleep: Vec<&str> = if cfg!(windows) {
+        vec![
+            "cmd.exe",
+            "/d",
+            "/c",
+            "echo TRANSCRIPT_MARKER & ping -n 30 127.0.0.1 >nul",
+        ]
+    } else {
+        vec!["/bin/sh", "-c", "printf 'TRANSCRIPT_MARKER\\n'; sleep 30"]
+    };
+    let mut args = vec![
+        "new",
+        "--name",
+        "transcript-smoke",
+        "--cols",
+        "80",
+        "--rows",
+        "24",
+        "--json",
+        "--",
+    ];
+    args.extend(print_and_sleep.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let id_text = created["id"].as_str().unwrap().to_owned();
+    let id = ShellId::parse_decimal(id_text.split_once(':').unwrap().1).unwrap();
+    let recording = app.ws.shells[&id].recording_path().unwrap();
+    crate::pty::recording::wait_for_recording_artifacts([recording.clone()]);
+    pump_capture_until(
+        &mut ipc,
+        &mut app,
+        id,
+        "TRANSCRIPT_MARKER",
+        "transcript fixture output",
+    );
+    let (code, _stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["run", "transcript-smoke", "INPUT_MARKER"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let (code, _stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &[
+            "resize",
+            "transcript-smoke",
+            "--cols",
+            "100",
+            "--rows",
+            "30",
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    wait_for_recording_kind(&recording, "transcript events flushed", |records| {
+        records
+            .iter()
+            .any(|record| record["kind"] == "output" && record["bytes"].is_string())
+            && records
+                .iter()
+                .any(|record| record["kind"] == "input" && record["origin"] == "external")
+            && records.iter().any(|record| {
+                record["kind"] == "resize" && record["columns"] == 100 && record["rows"] == 30
+            })
+    });
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "transcript-smoke"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stdout.contains("TRANSCRIPT_MARKER"), "{stdout}");
+    assert!(stdout.contains("[input:external] INPUT_MARKER"), "{stdout}");
+    assert!(stdout.contains("[resize 100x30]"), "{stdout}");
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "transcript-smoke", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["state"], "active");
+    assert_eq!(json["complete"], false);
+    assert!(json["recording_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    let records = json["records"].as_array().unwrap();
+    assert!(records.iter().any(|record| {
+        record["kind"] == "output"
+            && record["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("TRANSCRIPT_MARKER"))
+    }));
+    assert!(records.iter().any(|record| {
+        record["kind"] == "input"
+            && record["origin"] == "external"
+            && record["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("INPUT_MARKER"))
+    }));
+    assert!(records.iter().any(|record| {
+        record["kind"] == "resize" && record["columns"] == 100 && record["rows"] == 30
+    }));
+    assert!(records.iter().all(|record| record.get("bytes").is_none()));
+    assert!(!stdout.contains("\"bytes\""), "{stdout}");
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "transcript-smoke", "--tail", "1"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    assert!(!stdout.contains("INPUT_MARKER"), "{stdout}");
+
+    {
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&recording)
+            .unwrap();
+        file.write_all(b"{\"seq\":9999,\"kind\":\"output\",\"bytes\":\"")
+            .unwrap();
+        file.flush().unwrap();
+    }
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "transcript-smoke"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("TRANSCRIPT_MARKER"), "{stdout}");
+    assert!(stdout.contains("[resize 100x30]"), "{stdout}");
+
+    let exit_argv: Vec<&str> = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "echo EXITED_TRANSCRIPT_MARKER"]
+    } else {
+        vec!["/bin/sh", "-c", "printf 'EXITED_TRANSCRIPT_MARKER\\n'"]
+    };
+    let mut args = vec!["new", "--name", "exited-transcript", "--json", "--"];
+    args.extend(exit_argv.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let exited: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let exited_id =
+        ShellId::parse_decimal(exited["id"].as_str().unwrap().split_once(':').unwrap().1).unwrap();
+    wait_for_status(
+        &mut app,
+        exited_id,
+        TerminalStatus::Exited,
+        Some("EXITED_TRANSCRIPT_MARKER"),
+        "exited retained transcript fixture",
+    );
+    let exited_recording = app.ws.shells[&exited_id].recording_path().unwrap();
+    wait_for_recording_kind(&exited_recording, "exited output flushed", |records| {
+        records
+            .iter()
+            .any(|record| record["kind"] == "output" && record["bytes"].is_string())
+    });
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "exited-transcript"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("EXITED_TRANSCRIPT_MARKER"), "{stdout}");
+
+    for selector in ["transcript-smoke", "exited-transcript"] {
+        let (code, _stdout, stderr) =
+            drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", selector]);
+        assert_eq!(code, 0, "{selector}: {stderr}");
+    }
+    ipc.shutdown();
+}
+
+#[test]
+fn cli_terminal_transcript_reports_missing_disabled_and_failed_distinctly() {
+    let (_base, root) = runtime_root("app-cli-transcript-errors");
+    let recordings = crate::temp::TestDir::new("app-cli-transcript-errors-rec");
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.path().to_path_buf());
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let config = config_for(&root);
+    let sleep_argv: Vec<&str> = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul"]
+    } else {
+        vec!["/bin/sh", "-c", "sleep 30"]
+    };
+
+    // Missing recording metadata (spawned without a recording directory).
+    let pane = app.win.layout.focus();
+    let missing = spawn_idle_terminal(&mut app, pane, 80, 24);
+    app.rename_shell(missing, Some("no-recording".into()))
+        .unwrap();
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "no-recording"],
+    );
+    assert_eq!(code, EXIT_RECORDING_MISSING, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("no recording"), "{stderr}");
+
+    // Disabled recording: both input and output capture off.
+    app.set_terminal_input_recording(false);
+    app.set_terminal_output_recording(false);
+    let mut args = vec!["new", "--name", "disabled-recording", "--json", "--"];
+    args.extend(sleep_argv.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("disabled-recording"));
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "disabled-recording"],
+    );
+    assert_eq!(code, EXIT_RECORDING_DISABLED, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("disabled"), "{stderr}");
+    for selector in ["no-recording", "disabled-recording"] {
+        let (code, _stdout, stderr) =
+            drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", selector]);
+        assert_eq!(code, 0, "{selector}: {stderr}");
+    }
+    ipc.shutdown();
+
+    // Failed recording: directory creation blocked by a regular file.
+    let (_base2, root2) = runtime_root("app-cli-transcript-failed");
+    let blocked = crate::temp::TestDir::new("app-cli-transcript-failed-rec");
+    let blocker = blocked.path().join("blocker");
+    fs::write(&blocker, b"x").unwrap();
+    let mut app = App::new();
+    app.set_recording_directory_override(blocker.join("recordings"));
+    let mut ipc = AppIpc::start_in(&root2).unwrap();
+    let config = config_for(&root2);
+    let mut args = vec!["new", "--name", "failed-recording", "--json", "--"];
+    args.extend(sleep_argv.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let failed_id =
+        ShellId::parse_decimal(created["id"].as_str().unwrap().split_once(':').unwrap().1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.ws.shells[&failed_id]
+        .recording_status()
+        .is_none_or(|status| status.state != crate::pty::recording::RecordingState::Failed)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "recording never entered failed state"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "failed-recording"],
+    );
+    assert_eq!(code, EXIT_RECORDING_FAILED, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("failed"), "{stderr}");
+    let (code, _stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["kill", "failed-recording"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    ipc.shutdown();
 }

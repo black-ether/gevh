@@ -13,7 +13,8 @@ use super::transport::LocalStream;
 use crate::{
     ShellId, TerminalAccessError, TerminalCapture, TerminalCreateOptions, TerminalCreation,
     TerminalCursor, TerminalDimensions, TerminalExit, TerminalInputAction, TerminalInputOutcome,
-    TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalRemovedReason, TerminalScreenRow,
+    TerminalInputReceipt, TerminalKey, TerminalPlacement, TerminalRecording,
+    TerminalRecordingState, TerminalRemovedReason, TerminalResize, TerminalScreenRow,
     TerminalSignal, TerminalStatus, TerminalSummary,
 };
 
@@ -73,6 +74,14 @@ pub enum Operation {
     Kill {
         terminal: QualifiedTerminalId,
     },
+    Resize {
+        terminal: QualifiedTerminalId,
+        columns: u16,
+        rows: u16,
+    },
+    Recording {
+        terminal: QualifiedTerminalId,
+    },
     Stop,
     Subscribe,
     SubscribeFrames {
@@ -91,6 +100,8 @@ pub enum OperationResult {
     Input(TerminalInputReceipt),
     New(TerminalCreation),
     Kill(ShellId),
+    Resize(TerminalResize),
+    Recording(TerminalRecording),
     Stop,
 }
 
@@ -132,6 +143,23 @@ pub struct RemoteTerminalCreated {
 pub struct RemoteTerminalKilled {
     pub instance_id: InstanceId,
     pub qualified_id: QualifiedTerminalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminalResized {
+    pub instance_id: InstanceId,
+    pub qualified_id: QualifiedTerminalId,
+    pub previous: TerminalDimensions,
+    pub dimensions: TerminalDimensions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTerminalRecording {
+    pub instance_id: InstanceId,
+    pub qualified_id: QualifiedTerminalId,
+    pub recording_id: Option<String>,
+    pub path: Option<std::path::PathBuf>,
+    pub state: TerminalRecordingState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,6 +425,35 @@ impl WireRequest {
         }
     }
 
+    pub(super) fn resize(
+        terminal: &QualifiedTerminalId,
+        columns: u16,
+        rows: u16,
+    ) -> Result<Self, WireError> {
+        let payload = WireResizeTerminal { columns, rows };
+        let text = serde_json::to_string(&payload)
+            .map_err(|error| WireError::new(WireErrorCode::Internal, error.to_string()))?;
+        Ok(Self {
+            v: PROTOCOL_VERSION,
+            instance_id: terminal.instance_id().clone(),
+            op: "resize".into(),
+            id: Some(terminal.to_string()),
+            text: Some(text),
+            key: None,
+        })
+    }
+
+    pub(super) fn recording(terminal: &QualifiedTerminalId) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            instance_id: terminal.instance_id().clone(),
+            op: "recording".into(),
+            id: Some(terminal.to_string()),
+            text: None,
+            key: None,
+        }
+    }
+
     pub(super) fn stop(instance_id: &InstanceId) -> Self {
         Self {
             v: PROTOCOL_VERSION,
@@ -442,6 +499,13 @@ struct WireNewTerminal {
     cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     argv: Vec<String>,
+    columns: u16,
+    rows: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireResizeTerminal {
     columns: u16,
     rows: u16,
 }
@@ -590,6 +654,41 @@ impl WireInputOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireRecordingState {
+    Active,
+    Complete,
+    Incomplete,
+    Failed,
+    Disabled,
+    Missing,
+}
+
+impl WireRecordingState {
+    fn from_domain(state: TerminalRecordingState) -> Self {
+        match state {
+            TerminalRecordingState::Active => Self::Active,
+            TerminalRecordingState::Complete => Self::Complete,
+            TerminalRecordingState::Incomplete => Self::Incomplete,
+            TerminalRecordingState::Failed => Self::Failed,
+            TerminalRecordingState::Disabled => Self::Disabled,
+            TerminalRecordingState::Missing => Self::Missing,
+        }
+    }
+
+    fn into_domain(self) -> TerminalRecordingState {
+        match self {
+            Self::Active => TerminalRecordingState::Active,
+            Self::Complete => TerminalRecordingState::Complete,
+            Self::Incomplete => TerminalRecordingState::Incomplete,
+            Self::Failed => TerminalRecordingState::Failed,
+            Self::Disabled => TerminalRecordingState::Disabled,
+            Self::Missing => TerminalRecordingState::Missing,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum WireResult {
@@ -615,6 +714,19 @@ enum WireResult {
     },
     Kill {
         terminal: QualifiedTerminalId,
+    },
+    Resize {
+        terminal: QualifiedTerminalId,
+        previous: WireDimensions,
+        dimensions: WireDimensions,
+    },
+    Recording {
+        terminal: QualifiedTerminalId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        state: WireRecordingState,
     },
     Stop,
 }
@@ -726,6 +838,44 @@ impl WireResponse {
                     instance_id: instance_id.clone(),
                     result: Some(WireResult::Kill {
                         terminal: QualifiedTerminalId::new(instance_id.clone(), id),
+                    }),
+                    error: None,
+                }
+            }
+            Ok(OperationResult::Resize(resize))
+                if matches!(operation, Operation::Resize { .. }) =>
+            {
+                let Operation::Resize { terminal, .. } = operation else {
+                    unreachable!("matched resize operation")
+                };
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::Resize {
+                        terminal: terminal.clone(),
+                        previous: WireDimensions {
+                            columns: resize.previous.columns,
+                            rows: resize.previous.rows,
+                        },
+                        dimensions: WireDimensions {
+                            columns: resize.dimensions.columns,
+                            rows: resize.dimensions.rows,
+                        },
+                    }),
+                    error: None,
+                }
+            }
+            Ok(OperationResult::Recording(recording)) if matches!(operation, Operation::Recording { terminal } if terminal.shell_id() == recording.id) => {
+                Self {
+                    v: PROTOCOL_VERSION,
+                    instance_id: instance_id.clone(),
+                    result: Some(WireResult::Recording {
+                        terminal: QualifiedTerminalId::new(instance_id.clone(), recording.id),
+                        recording_id: recording.recording_id,
+                        path: recording
+                            .path
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        state: WireRecordingState::from_domain(recording.state),
                     }),
                     error: None,
                 }
@@ -1099,6 +1249,51 @@ pub(super) fn validate_request(
             let terminal = parse_request_terminal(&request, server_instance, "kill")?;
             Ok(Operation::Kill { terminal })
         }
+        "resize" => {
+            if request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "resize request must not include a key",
+                ));
+            }
+            let text = request.text.as_deref().ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::BadRequest,
+                    "resize request requires geometry",
+                )
+            })?;
+            let wire: WireResizeTerminal = serde_json::from_str(text).map_err(|error| {
+                WireError::new(
+                    WireErrorCode::BadRequest,
+                    format!("invalid resize request geometry: {error}"),
+                )
+            })?;
+            crate::validate_terminal_geometry(wire.columns, wire.rows).map_err(|reason| {
+                WireError::new(
+                    WireErrorCode::InvalidGeometry,
+                    format!(
+                        "invalid terminal geometry {}x{}: {reason}",
+                        wire.columns, wire.rows
+                    ),
+                )
+            })?;
+            let terminal = parse_request_terminal(&request, server_instance, "resize")?;
+            Ok(Operation::Resize {
+                terminal,
+                columns: wire.columns,
+                rows: wire.rows,
+            })
+        }
+        "recording" | "transcript" => {
+            if request.text.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "recording request must not include input fields",
+                ));
+            }
+            let terminal = parse_request_terminal(&request, server_instance, "recording")?;
+            Ok(Operation::Recording { terminal })
+        }
         "stop" => {
             if request.id.is_some() || request.text.is_some() || request.key.is_some() {
                 return Err(WireError::new(
@@ -1234,6 +1429,8 @@ pub(super) fn response_limit(operation: &Operation) -> usize {
         | Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
+        | Operation::Resize { .. }
+        | Operation::Recording { .. }
         | Operation::Stop
         | Operation::Subscribe
         | Operation::SubscribeFrames { .. }
@@ -1282,6 +1479,8 @@ pub(super) enum ResponseOutcome {
     Input(RemoteTerminalInput),
     New(RemoteTerminalCreated),
     Kill(RemoteTerminalKilled),
+    Resize(RemoteTerminalResized),
+    Recording(RemoteTerminalRecording),
     Stop(RemoteServerStopped),
 }
 
@@ -1416,6 +1615,70 @@ pub(super) fn decode_response(
                 Ok(ResponseOutcome::Kill(RemoteTerminalKilled {
                     instance_id: expected_instance.clone(),
                     qualified_id: terminal,
+                }))
+            }
+            (
+                WireResult::Resize {
+                    terminal,
+                    previous,
+                    dimensions,
+                },
+                Operation::Resize {
+                    terminal: expected, ..
+                },
+            ) => {
+                if terminal.instance_id() != expected_instance {
+                    return Err(WireError::new(
+                        WireErrorCode::InstanceMismatch,
+                        "resize response terminal belongs to a different gevh instance",
+                    ));
+                }
+                if &terminal != expected {
+                    return Err(WireError::new(
+                        WireErrorCode::BadRequest,
+                        "resize response identifies a different terminal",
+                    ));
+                }
+                Ok(ResponseOutcome::Resize(RemoteTerminalResized {
+                    instance_id: expected_instance.clone(),
+                    qualified_id: terminal,
+                    previous: TerminalDimensions {
+                        columns: previous.columns,
+                        rows: previous.rows,
+                    },
+                    dimensions: TerminalDimensions {
+                        columns: dimensions.columns,
+                        rows: dimensions.rows,
+                    },
+                }))
+            }
+            (
+                WireResult::Recording {
+                    terminal,
+                    recording_id,
+                    path,
+                    state,
+                },
+                Operation::Recording { terminal: expected },
+            ) => {
+                if terminal.instance_id() != expected_instance {
+                    return Err(WireError::new(
+                        WireErrorCode::InstanceMismatch,
+                        "recording response terminal belongs to a different gevh instance",
+                    ));
+                }
+                if &terminal != expected {
+                    return Err(WireError::new(
+                        WireErrorCode::BadRequest,
+                        "recording response identifies a different terminal",
+                    ));
+                }
+                Ok(ResponseOutcome::Recording(RemoteTerminalRecording {
+                    instance_id: expected_instance.clone(),
+                    qualified_id: terminal,
+                    recording_id,
+                    path: path.map(std::path::PathBuf::from),
+                    state: state.into_domain(),
                 }))
             }
             (WireResult::Stop, Operation::Stop) => Ok(ResponseOutcome::Stop(RemoteServerStopped {

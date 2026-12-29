@@ -492,6 +492,28 @@ fn execute(
             app.kill_terminal(terminal.shell_id())
                 .map(OperationResult::Kill)
         }
+        Operation::Resize {
+            terminal,
+            columns,
+            rows,
+        } => {
+            if terminal.instance_id() != instance_id {
+                return Err(TerminalAccessError::UnknownTerminal {
+                    id: terminal.shell_id(),
+                });
+            }
+            app.resize_terminal(terminal.shell_id(), *columns, *rows)
+                .map(OperationResult::Resize)
+        }
+        Operation::Recording { terminal } => {
+            if terminal.instance_id() != instance_id {
+                return Err(TerminalAccessError::UnknownTerminal {
+                    id: terminal.shell_id(),
+                });
+            }
+            app.recording_terminal(terminal.shell_id())
+                .map(OperationResult::Recording)
+        }
         Operation::Stop => Ok(OperationResult::Stop),
         Operation::Subscribe | Operation::SubscribeFrames { .. } | Operation::Attach { .. } => {
             Err(TerminalAccessError::InputRejected {

@@ -9,8 +9,8 @@ use super::identity::{InstanceId, QualifiedTerminalId};
 use super::protocol::{
     self, EventFrame, FrameError, Operation, RemoteServerStopped, RemoteTerminalCapture,
     RemoteTerminalCreated, RemoteTerminalInput, RemoteTerminalKilled, RemoteTerminalList,
-    ResponseOutcome, WireError, WireErrorCode, WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES,
-    MAX_RESPONSE_FRAME_BYTES,
+    RemoteTerminalRecording, RemoteTerminalResized, ResponseOutcome, WireError, WireErrorCode,
+    WireRequest, WireResponse, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
 };
 use super::transport;
 use crate::{TerminalCreateOptions, TerminalInputAction};
@@ -193,6 +193,8 @@ pub fn request_list(
         | ResponseOutcome::Input(_)
         | ResponseOutcome::New(_)
         | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Resize(_)
+        | ResponseOutcome::Recording(_)
         | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "list request received a mismatched response",
@@ -215,6 +217,8 @@ pub fn request_capture(
         | ResponseOutcome::Input(_)
         | ResponseOutcome::New(_)
         | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Resize(_)
+        | ResponseOutcome::Recording(_)
         | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "capture request received a mismatched response",
@@ -293,6 +297,8 @@ pub fn request_new_terminal(
         | ResponseOutcome::Capture(_)
         | ResponseOutcome::Input(_)
         | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Resize(_)
+        | ResponseOutcome::Recording(_)
         | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "new request received a mismatched response",
@@ -316,11 +322,77 @@ pub fn request_kill(
         | ResponseOutcome::Capture(_)
         | ResponseOutcome::Input(_)
         | ResponseOutcome::New(_)
+        | ResponseOutcome::Resize(_)
+        | ResponseOutcome::Recording(_)
         | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "kill request received a mismatched response",
         )),
     }
+}
+
+/// Resize one terminal in a running instance.
+pub fn request_resize(
+    instance: &DiscoveredInstance,
+    terminal: &QualifiedTerminalId,
+    columns: u16,
+    rows: u16,
+    timeout: Duration,
+) -> Result<RemoteTerminalResized, ClientError> {
+    let operation = Operation::Resize {
+        terminal: terminal.clone(),
+        columns,
+        rows,
+    };
+    let request = WireRequest::resize(terminal, columns, rows).map_err(ClientError::Protocol)?;
+    match exchange(instance, request, &operation, timeout)? {
+        ResponseOutcome::Resize(resized) => Ok(resized),
+        ResponseOutcome::List(_)
+        | ResponseOutcome::Capture(_)
+        | ResponseOutcome::Input(_)
+        | ResponseOutcome::New(_)
+        | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Recording(_)
+        | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "resize request received a mismatched response",
+        )),
+    }
+}
+
+/// Return one terminal's recording identity, path and state without streaming
+/// the recording contents over IPC.
+pub fn request_recording(
+    instance: &DiscoveredInstance,
+    terminal: &QualifiedTerminalId,
+    timeout: Duration,
+) -> Result<RemoteTerminalRecording, ClientError> {
+    let operation = Operation::Recording {
+        terminal: terminal.clone(),
+    };
+    let request = WireRequest::recording(terminal);
+    match exchange(instance, request, &operation, timeout)? {
+        ResponseOutcome::Recording(recording) => Ok(recording),
+        ResponseOutcome::List(_)
+        | ResponseOutcome::Capture(_)
+        | ResponseOutcome::Input(_)
+        | ResponseOutcome::New(_)
+        | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Resize(_)
+        | ResponseOutcome::Stop(_) => Err(ClientError::protocol(
+            WireErrorCode::BadRequest,
+            "recording request received a mismatched response",
+        )),
+    }
+}
+
+/// Alias matching the `terminal transcript` CLI verb.
+pub fn request_transcript(
+    instance: &DiscoveredInstance,
+    terminal: &QualifiedTerminalId,
+    timeout: Duration,
+) -> Result<RemoteTerminalRecording, ClientError> {
+    request_recording(instance, terminal, timeout)
 }
 
 /// Stop a running gevh instance and wait for its structured acknowledgement.
@@ -336,7 +408,9 @@ pub fn request_stop(
         | ResponseOutcome::Capture(_)
         | ResponseOutcome::Input(_)
         | ResponseOutcome::New(_)
-        | ResponseOutcome::Kill(_) => Err(ClientError::protocol(
+        | ResponseOutcome::Kill(_)
+        | ResponseOutcome::Resize(_)
+        | ResponseOutcome::Recording(_) => Err(ClientError::protocol(
             WireErrorCode::BadRequest,
             "stop request received a mismatched response",
         )),

@@ -27,7 +27,8 @@ use crate::temp::TestDir;
 use crate::{
     ShellId, TerminalAccessError, TerminalCapture, TerminalCreateOptions, TerminalCreation,
     TerminalCursor, TerminalDimensions, TerminalInputAction, TerminalInputOutcome,
-    TerminalInputReceipt, TerminalPlacement, TerminalScreenRow, TerminalStatus, TerminalSummary,
+    TerminalInputReceipt, TerminalPlacement, TerminalRecording, TerminalRecordingState,
+    TerminalResize, TerminalScreenRow, TerminalStatus, TerminalSummary,
 };
 
 #[cfg(unix)]
@@ -201,6 +202,8 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
         Operation::Input { .. }
         | Operation::New { .. }
         | Operation::Kill { .. }
+        | Operation::Resize { .. }
+        | Operation::Recording { .. }
         | Operation::Stop
         | Operation::Subscribe
         | Operation::SubscribeFrames { .. }
@@ -579,6 +582,8 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
+            | Operation::Resize { .. }
+            | Operation::Recording { .. }
             | Operation::Stop
             | Operation::Subscribe
             | Operation::SubscribeFrames { .. }
@@ -1574,6 +1579,8 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
+            | Operation::Resize { .. }
+            | Operation::Recording { .. }
             | Operation::Stop
             | Operation::Subscribe
             | Operation::SubscribeFrames { .. }
@@ -1684,6 +1691,8 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
             Operation::Input { .. }
             | Operation::New { .. }
             | Operation::Kill { .. }
+            | Operation::Resize { .. }
+            | Operation::Recording { .. }
             | Operation::Stop
             | Operation::Subscribe
             | Operation::SubscribeFrames { .. }
@@ -2448,6 +2457,8 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                 Operation::Input { .. }
                 | Operation::New { .. }
                 | Operation::Kill { .. }
+                | Operation::Resize { .. }
+                | Operation::Recording { .. }
                 | Operation::Stop
                 | Operation::Subscribe
                 | Operation::SubscribeFrames { .. }
@@ -2481,6 +2492,8 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
         | protocol::ResponseOutcome::Input(_)
         | protocol::ResponseOutcome::New(_)
         | protocol::ResponseOutcome::Kill(_)
+        | protocol::ResponseOutcome::Resize(_)
+        | protocol::ResponseOutcome::Recording(_)
         | protocol::ResponseOutcome::Stop(_) => {
             panic!("list request returned a mismatched response")
         }
@@ -2519,6 +2532,8 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                 Operation::Input { .. }
                 | Operation::New { .. }
                 | Operation::Kill { .. }
+                | Operation::Resize { .. }
+                | Operation::Recording { .. }
                 | Operation::Stop
                 | Operation::Subscribe
                 | Operation::SubscribeFrames { .. }
@@ -2877,6 +2892,202 @@ fn new_and_kill_round_trip_and_old_wire_requests_get_unknown_operation() {
 
     stop.store(true, Ordering::Release);
     responder.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
+fn resize_and_recording_round_trip_and_old_wire_requests_get_unknown_operation() {
+    let (_base, root) = runtime_root("ipc-resize-recording");
+    let (server, dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let operations = Arc::new(AtomicUsize::new(0));
+    let responder = fake_responder(
+        dispatcher,
+        Arc::clone(&stop),
+        Arc::clone(&operations),
+        |operation| match operation {
+            Operation::Resize {
+                terminal,
+                columns,
+                rows,
+            } => {
+                assert_eq!(terminal.shell_id(), shell(7));
+                assert_eq!((*columns, *rows), (160, 48));
+                Ok(OperationResult::Resize(TerminalResize {
+                    previous: TerminalDimensions {
+                        columns: 80,
+                        rows: 24,
+                    },
+                    dimensions: TerminalDimensions {
+                        columns: 160,
+                        rows: 48,
+                    },
+                }))
+            }
+            Operation::Recording { terminal } => {
+                assert_eq!(terminal.shell_id(), shell(7));
+                Ok(OperationResult::Recording(TerminalRecording {
+                    id: terminal.shell_id(),
+                    recording_id: Some("rec-id".into()),
+                    path: Some(PathBuf::from("rec-id.jsonl")),
+                    state: TerminalRecordingState::Active,
+                }))
+            }
+            _ => unreachable!("unexpected operation"),
+        },
+    );
+    let instance = server.instance().unwrap().clone();
+    let target = QualifiedTerminalId::new(instance.instance_id().clone(), shell(7));
+    let resized = request_resize(&instance, &target, 160, 48, Duration::from_secs(2)).unwrap();
+    assert_eq!(resized.qualified_id, target);
+    assert_eq!(resized.previous.columns, 80);
+    assert_eq!(resized.previous.rows, 24);
+    assert_eq!(resized.dimensions.columns, 160);
+    assert_eq!(resized.dimensions.rows, 48);
+
+    let recording = request_recording(&instance, &target, Duration::from_secs(2)).unwrap();
+    assert_eq!(recording.qualified_id, target);
+    assert_eq!(recording.recording_id.as_deref(), Some("rec-id"));
+    assert_eq!(recording.path, Some(PathBuf::from("rec-id.jsonl")));
+    assert_eq!(recording.state, TerminalRecordingState::Active);
+    assert_eq!(
+        request_transcript(&instance, &target, Duration::from_secs(2)).unwrap(),
+        recording
+    );
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldWireRequest {
+        v: u16,
+        instance_id: InstanceId,
+        op: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        key: Option<serde_json::Value>,
+    }
+    for request in [
+        WireRequest::resize(&target, 160, 48).unwrap(),
+        WireRequest::recording(&target),
+    ] {
+        let value = serde_json::to_value(&request).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(
+            object.keys().all(|key| matches!(
+                key.as_str(),
+                "v" | "instance_id" | "op" | "id" | "text" | "key"
+            )),
+            "new wire request added a field an old server would reject: {object:?}"
+        );
+        let old: OldWireRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(old.v, PROTOCOL_VERSION);
+        assert_eq!(&old.instance_id, instance.instance_id());
+        let other = old.op.as_str();
+        let old_error = WireError::new(
+            WireErrorCode::UnknownOperation,
+            format!("unknown operation {other:?}"),
+        );
+        assert_eq!(old_error.code, WireErrorCode::UnknownOperation);
+        let _ = (old.id, old.text, old.key);
+    }
+
+    stop.store(true, Ordering::Release);
+    responder.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
+fn resize_and_recording_request_validation_and_errors_are_structured() {
+    let (_base, root) = runtime_root("ipc-resize-recording-errors");
+    let (server, _dispatcher) = TerminalServer::start_in(&root).unwrap();
+    let instance = server.instance().unwrap().clone();
+    let deadline_for = || Instant::now() + Duration::from_secs(2);
+    let qualified = format!("{}:0", instance.instance_id());
+    for (body, expected) in [
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "resize",
+                "id": qualified,
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "resize",
+                "id": qualified,
+                "text": "not-json",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "resize",
+                "id": qualified,
+                "text": "{\"columns\":0,\"rows\":24}",
+            }),
+            WireErrorCode::InvalidGeometry,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "resize",
+                "id": qualified,
+                "text": "{\"columns\":4096,\"rows\":513}",
+            }),
+            WireErrorCode::InvalidGeometry,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "resize",
+                "text": "{\"columns\":80,\"rows\":24}",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "resize",
+                "id": qualified,
+                "text": "{\"columns\":80,\"rows\":24}",
+                "key": "enter",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "recording",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+        (
+            serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "instance_id": instance.instance_id().to_string(),
+                "op": "recording",
+                "id": qualified,
+                "text": "x",
+            }),
+            WireErrorCode::BadRequest,
+        ),
+    ] {
+        let stream = raw_connect(&instance);
+        raw_send_body(&stream, &serde_json::to_vec(&body).unwrap(), deadline_for());
+        assert_eq!(raw_error(&stream, deadline_for()).code, expected, "{body}");
+    }
     server.shutdown();
 }
 
@@ -4136,7 +4347,11 @@ fn check_old_server_subscription(operation: &'static str) {
         let mut err = Vec::new();
         let code = super::run_attach_cli_with(&[target.into()], &config, &mut out, &mut err);
         assert_eq!(code, EXIT_REQUEST);
-        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
     } else {
         run_cli(&config, args)
     };
