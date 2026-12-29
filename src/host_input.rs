@@ -814,6 +814,39 @@ fn wait_millis(duration: Duration) -> u32 {
 }
 
 #[cfg(windows)]
+fn record_has_character(
+    record: &windows_sys::Win32::System::Console::INPUT_RECORD,
+    nul_key: i16,
+) -> bool {
+    use windows_sys::Win32::System::Console::{
+        KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
+        SHIFT_PRESSED,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+
+    if u32::from(record.EventType) != KEY_EVENT {
+        return false;
+    }
+    // SAFETY: KEY_EVENT identifies the KeyEvent member of the input record.
+    let key = unsafe { record.Event.KeyEvent };
+    if unsafe { key.uChar.UnicodeChar } != 0 {
+        // Alt+numpad can commit a character on Alt release.
+        return key.bKeyDown != 0 || key.wVirtualKeyCode == VK_MENU;
+    }
+
+    // ReadFile also accepts an actual NUL keystroke. VkKeyScanW supplies
+    // its virtual key and Shift/Ctrl/Alt mask for the keyboard layout.
+    let [virtual_key, modifiers] = nul_key.to_le_bytes();
+    let state = key.dwControlKeyState;
+    nul_key != -1
+        && key.bKeyDown != 0
+        && key.wVirtualKeyCode == u16::from(virtual_key)
+        && (state & SHIFT_PRESSED != 0) == (modifiers & 1 != 0)
+        && (state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0) == (modifiers & 2 != 0)
+        && (state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0) == (modifiers & 4 != 0)
+}
+
+#[cfg(windows)]
 impl WindowsInput {
     fn try_new() -> io::Result<Option<Self>> {
         use windows_sys::Win32::System::Console::{
@@ -867,15 +900,14 @@ impl WindowsInput {
         }
     }
 
-    /// Drain non-key console records (focus/resize/menu events) that signal
-    /// the input handle but produce no bytes for the VT `ReadFile` path. Without
-    /// this, a signaled non-key record makes the otherwise deadline-bounded
-    /// poll block inside `ReadFile` until a key arrives.
-    fn drain_non_key_records(&self) -> io::Result<bool> {
+    /// Check that the signaled console can supply bytes to the VT `ReadFile`
+    /// path. Key releases, standalone modifiers and focus/resize/menu records
+    /// can wake the wait without satisfying a character read.
+    fn has_character_input(&self) -> io::Result<bool> {
         use windows_sys::Win32::System::Console::{
             GetNumberOfConsoleInputEvents, PeekConsoleInputW, ReadConsoleInputW, INPUT_RECORD,
-            KEY_EVENT,
         };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
         let mut count = 0u32;
         // SAFETY: handle is the console input handle and count is writable.
         if unsafe { GetNumberOfConsoleInputEvents(self.handle, &mut count) } == 0 {
@@ -893,14 +925,15 @@ impl WindowsInput {
         {
             return Err(io::Error::last_os_error());
         }
+        let nul_key = unsafe { VkKeyScanW(0) };
         if records[..read as usize]
             .iter()
-            .any(|record| u32::from(record.EventType) == KEY_EVENT)
+            .any(|record| record_has_character(record, nul_key))
         {
             return Ok(true);
         }
-        // No key record is pending among the observed entries; consume those
-        // non-key entries so the next wait can sleep without a spurious signal.
+        // Only discard records we inspected. A newly arrived character can
+        // still wake the next wait.
         let mut drained = 0u32;
         while drained < read {
             let mut discard = INPUT_RECORD::default();
@@ -919,7 +952,7 @@ impl WindowsInput {
 
     fn read_available(&mut self) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
-        if !self.drain_non_key_records()? {
+        if !self.has_character_input()? {
             return Ok(());
         }
         let mut buffer = [0u8; 4096];
@@ -1029,6 +1062,40 @@ impl Drop for WindowsInput {
 mod tests {
     use super::*;
     use crossterm::event::KeyEventKind;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readiness_requires_a_character_record() {
+        use windows_sys::Win32::System::Console::{
+            INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, LEFT_CTRL_PRESSED, SHIFT_PRESSED,
+        };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_MENU, VK_RETURN, VK_SHIFT};
+
+        let nul_key = i16::from_le_bytes([b'2', 2]);
+        let ready = |down, virtual_key, ch, state| {
+            let mut key = KEY_EVENT_RECORD {
+                bKeyDown: down,
+                wVirtualKeyCode: virtual_key,
+                dwControlKeyState: state,
+                ..Default::default()
+            };
+            key.uChar.UnicodeChar = ch;
+            let mut record = INPUT_RECORD {
+                EventType: KEY_EVENT as u16,
+                ..Default::default()
+            };
+            record.Event.KeyEvent = key;
+            record_has_character(&record, nul_key)
+        };
+        assert!(!record_has_character(&INPUT_RECORD::default(), nul_key));
+        assert!(!ready(0, VK_RETURN, u16::from(b'\r'), 0));
+        assert!(!ready(1, VK_SHIFT, 0, SHIFT_PRESSED));
+        assert!(ready(1, VK_RETURN, u16::from(b'\r'), 0));
+        assert!(ready(1, 0, 0x1b, 0));
+        assert!(ready(0, VK_MENU, 0x00e9, 0));
+        assert!(ready(1, u16::from(b'2'), 0, LEFT_CTRL_PRESSED));
+        assert!(!ready(1, u16::from(b'2'), 0, 0));
+    }
 
     fn parse_chunks(chunks: &[&[u8]]) -> Vec<Event> {
         let base = Instant::now();
