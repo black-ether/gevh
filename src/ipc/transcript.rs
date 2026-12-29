@@ -33,6 +33,25 @@ pub(crate) struct RenderedTranscript {
     pub end_complete: Option<bool>,
     pub records: Vec<TranscriptRecord>,
     pub text: String,
+    pub truncated: bool,
+    pub total_lines: usize,
+    pub shown_lines: usize,
+}
+
+impl RenderedTranscript {
+    pub(crate) fn plain_output(&self) -> String {
+        let mut output = String::new();
+        if self.truncated {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                output,
+                "[transcript truncated: showing last {} of {} lines]",
+                self.shown_lines, self.total_lines
+            );
+        }
+        output.push_str(&self.text);
+        output
+    }
 }
 
 #[derive(Debug)]
@@ -102,6 +121,7 @@ pub(crate) fn read_recording(
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut events: VecDeque<EventEntry> = VecDeque::new();
+    let mut total_lines = 0usize;
     let mut retained_lines = 0usize;
     let mut end_complete = None;
     let mut line = Vec::new();
@@ -253,7 +273,9 @@ pub(crate) fn read_recording(
             _ => None,
         };
         if let Some(entry) = entry {
-            retained_lines = retained_lines.saturating_add(entry.pieces.len());
+            let entry_lines = entry.pieces.len();
+            total_lines = total_lines.saturating_add(entry_lines);
+            retained_lines = retained_lines.saturating_add(entry_lines);
             events.push_back(entry);
             if tail > 0 {
                 trim_tail(&mut events, &mut retained_lines, tail);
@@ -289,10 +311,15 @@ pub(crate) fn read_recording(
             dropped_bytes: event.dropped_bytes,
         });
     }
+    let shown_lines = retained_lines;
+    let truncated = total_lines > shown_lines;
     Ok(RenderedTranscript {
         end_complete,
         records,
         text,
+        truncated,
+        total_lines,
+        shown_lines,
     })
 }
 
@@ -496,6 +523,10 @@ mod tests {
             write_recording(&lines, Some("{\"seq\":8,\"kind\":\"output\",\"bytes\":\""));
         let rendered = read_recording(&path, 0).unwrap();
         assert_eq!(rendered.end_complete, Some(true));
+        assert!(!rendered.truncated);
+        assert_eq!(rendered.total_lines, 5);
+        assert_eq!(rendered.shown_lines, 5);
+        assert!(!rendered.plain_output().starts_with("[transcript truncated"));
         assert_eq!(
             rendered.text,
             "[input:paste] echo hi\nhello\n[resize 160x48]\n[recording gap: 2 events, 99 bytes]\n[input:key] x\n"
@@ -521,6 +552,13 @@ mod tests {
         let (_dir, path) = write_recording(&lines, None);
         let rendered = read_recording(&path, 2).unwrap();
         assert_eq!(rendered.text, "[resize 100x30]\nthree\n");
+        assert!(rendered.truncated);
+        assert_eq!(rendered.total_lines, 4);
+        assert_eq!(rendered.shown_lines, 2);
+        assert_eq!(
+            rendered.plain_output(),
+            "[transcript truncated: showing last 2 of 4 lines]\n[resize 100x30]\nthree\n"
+        );
         assert_eq!(rendered.records.len(), 2);
         assert_eq!(rendered.records[0].kind, "resize");
         assert_eq!(rendered.records[1].text.as_deref(), Some("three\n"));
@@ -533,6 +571,39 @@ mod tests {
         let bounded = read_recording(&path2, 2).unwrap();
         assert_eq!(bounded.text, "c\nd\n");
         assert_eq!(bounded.records[0].text.as_deref(), Some("c\nd\n"));
+        assert!(bounded.truncated);
+        assert_eq!(bounded.total_lines, 4);
+        assert_eq!(bounded.shown_lines, 2);
+    }
+
+    #[test]
+    fn truncation_metadata_and_plain_marker_cover_mid_record_and_tail_zero() {
+        let lines = [
+            START,
+            r#"{"format":"gevh-terminal-recording","version":1,"seq":2,"timestamp_unix_ms":1001,"kind":"output","bytes":"YWxwaGEKYmV0YQpnYW1tYQo="}"#,
+            r#"{"format":"gevh-terminal-recording","version":1,"seq":3,"timestamp_unix_ms":1002,"kind":"resize","columns":90,"rows":20}"#,
+        ];
+        let (_dir, path) = write_recording(&lines, None);
+        let full = "alpha\nbeta\ngamma\n[resize 90x20]\n";
+
+        for tail in [0, 4, 10] {
+            let rendered = read_recording(&path, tail).unwrap();
+            assert!(!rendered.truncated, "tail {tail}");
+            assert_eq!(rendered.total_lines, 4, "tail {tail}");
+            assert_eq!(rendered.shown_lines, 4, "tail {tail}");
+            assert_eq!(rendered.plain_output(), full, "tail {tail}");
+        }
+
+        let truncated = read_recording(&path, 2).unwrap();
+        assert!(truncated.truncated);
+        assert_eq!(truncated.total_lines, 4);
+        assert_eq!(truncated.shown_lines, 2);
+        assert_eq!(truncated.text, "gamma\n[resize 90x20]\n");
+        assert_eq!(
+            truncated.plain_output(),
+            "[transcript truncated: showing last 2 of 4 lines]\ngamma\n[resize 90x20]\n"
+        );
+        assert_eq!(truncated.records[0].text.as_deref(), Some("gamma\n"));
     }
 
     #[test]

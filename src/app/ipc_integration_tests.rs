@@ -4030,7 +4030,11 @@ fn cli_terminal_transcript_renders_recording_tail_and_exited_retained() {
         &["transcript", "transcript-smoke", "--tail", "1"],
     );
     assert_eq!(code, 0, "{stderr}");
-    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    assert_eq!(stdout.lines().count(), 2, "{stdout:?}");
+    assert!(
+        stdout.starts_with("[transcript truncated: showing last 1 of "),
+        "{stdout}"
+    );
     assert!(!stdout.contains("INPUT_MARKER"), "{stdout}");
 
     {
@@ -4090,6 +4094,117 @@ fn cli_terminal_transcript_renders_recording_tail_and_exited_retained() {
             drive_cli(&mut [(&mut ipc, &mut app)], &config, &["kill", selector]);
         assert_eq!(code, 0, "{selector}: {stderr}");
     }
+    ipc.shutdown();
+}
+
+#[test]
+fn cli_terminal_transcript_reports_truncation_in_plain_and_json() {
+    let (_base, root) = runtime_root("app-cli-transcript-truncation");
+    let recordings = crate::temp::TestDir::new("app-cli-transcript-truncation-rec");
+    let mut app = App::new();
+    app.set_recording_directory_override(recordings.path().to_path_buf());
+    let mut ipc = AppIpc::start_in(&root).unwrap();
+    let config = config_for(&root);
+    let exit_argv: Vec<&str> = if cfg!(windows) {
+        vec!["cmd.exe", "/d", "/c", "echo TRUNCATION_FIXTURE"]
+    } else {
+        vec!["/bin/sh", "-c", "printf 'TRUNCATION_FIXTURE\\n'"]
+    };
+    let mut args = vec!["new", "--name", "truncation-fixture", "--json", "--"];
+    args.extend(exit_argv.iter().copied());
+    let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+    assert_eq!(code, 0, "{stderr}");
+    let created: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let id =
+        ShellId::parse_decimal(created["id"].as_str().unwrap().split_once(':').unwrap().1).unwrap();
+    wait_for_status(
+        &mut app,
+        id,
+        TerminalStatus::Exited,
+        Some("TRUNCATION_FIXTURE"),
+        "truncation fixture exited",
+    );
+    let recording = app.ws.shells[&id].recording_path().unwrap();
+    wait_for_recording_kind(&recording, "truncation fixture output flushed", |records| {
+        records.iter().any(|record| {
+            record["kind"] == "output"
+                && record["bytes"]
+                    .as_str()
+                    .is_some_and(|bytes| bytes.contains("VFJVTkNBVElPTl9GSVhUVVJF"))
+        })
+    });
+    let fixture = concat!(
+        "{\"seq\":1,\"timestamp_unix_ms\":1000,\"kind\":\"output\",\"bytes\":\"YWxwaGEKYmV0YQpnYW1tYQo=\"}\n",
+        "{\"seq\":2,\"timestamp_unix_ms\":1001,\"kind\":\"resize\",\"columns\":90,\"rows\":20}\n"
+    );
+    fs::write(&recording, fixture).unwrap();
+
+    let full_text = "alpha\nbeta\ngamma\n[resize 90x20]\n";
+    let marker = "[transcript truncated: showing last 2 of 4 lines]\n";
+    let tail_text = "gamma\n[resize 90x20]\n";
+
+    for args in [
+        vec!["transcript", "truncation-fixture"],
+        vec!["transcript", "truncation-fixture", "--tail", "0"],
+        vec!["transcript", "truncation-fixture", "--tail", "4"],
+        vec!["transcript", "truncation-fixture", "--tail", "10"],
+    ] {
+        let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert_eq!(stdout, full_text, "{args:?}");
+        assert!(
+            !stdout.contains("transcript truncated"),
+            "{args:?}: {stdout}"
+        );
+    }
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "truncation-fixture", "--tail", "2"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, format!("{marker}{tail_text}"));
+    assert_eq!(stdout.lines().count(), 3, "{stdout:?}");
+
+    for args in [
+        vec!["transcript", "truncation-fixture", "--json"],
+        vec!["transcript", "truncation-fixture", "--json", "--tail", "0"],
+        vec!["transcript", "truncation-fixture", "--json", "--tail", "4"],
+    ] {
+        let (code, stdout, stderr) = drive_cli(&mut [(&mut ipc, &mut app)], &config, &args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["truncated"], false, "{args:?}: {stdout}");
+        assert_eq!(json["total_lines"], 4, "{args:?}: {stdout}");
+        assert_eq!(json["shown_lines"], 4, "{args:?}: {stdout}");
+        let records = json["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2, "{args:?}: {stdout}");
+        assert_eq!(records[0]["text"], "alpha\nbeta\ngamma\n");
+        assert_eq!(records[1]["kind"], "resize");
+    }
+
+    let (code, stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["transcript", "truncation-fixture", "--json", "--tail", "2"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["truncated"], true, "{stdout}");
+    assert_eq!(json["total_lines"], 4, "{stdout}");
+    assert_eq!(json["shown_lines"], 2, "{stdout}");
+    let records = json["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2, "{stdout}");
+    assert_eq!(records[0]["text"], "gamma\n");
+    assert_eq!(records[1]["kind"], "resize");
+
+    let (code, _stdout, stderr) = drive_cli(
+        &mut [(&mut ipc, &mut app)],
+        &config,
+        &["kill", "truncation-fixture"],
+    );
+    assert_eq!(code, 0, "{stderr}");
     ipc.shutdown();
 }
 

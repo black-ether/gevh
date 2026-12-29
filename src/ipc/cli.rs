@@ -166,10 +166,15 @@ output decodes output bytes lossily in record order, shows input as
 `[input:<origin>] <text>`, resize as `[resize <cols>x<rows>]`, and recording
 loss as `[recording gap: <dropped_events> events, <dropped_bytes> bytes]`.
 By default only the last 2,000 rendered lines are shown; `--tail <lines>`
-changes the bound and `--tail 0` shows the whole recording. `--json` emits one
-object with recording id, state, complete flag and bounded records (seq,
-timestamp, kind, origin where present, decoded text) with no base64. A partial
-final line from a live writer is skipped, not an error. Missing, disabled or
+changes the bound and `--tail 0` shows the whole recording. When anything is
+omitted, plain output begins with a marker line
+`[transcript truncated: showing last <shown> of <total> lines]`; no marker is
+printed when nothing is omitted, including when a record is split mid-record.
+`--json` emits one object with recording id, state, complete flag, `truncated`,
+`total_lines`, `shown_lines` and bounded records (seq, timestamp, kind, origin
+where present, decoded text) with no base64. `--tail 0` shows everything and
+never reports truncation. A partial final line from a live writer is skipped,
+not an error. Missing, disabled or
 failed recordings exit distinctly (14, 15, 16) with a clear error and no empty
 success. `transcript` never auto-starts a server and also works for an
 exited-but-retained terminal while its selector still resolves.
@@ -3998,6 +4003,9 @@ struct TranscriptJson {
     path: String,
     state: &'static str,
     complete: bool,
+    truncated: bool,
+    total_lines: usize,
+    shown_lines: usize,
     records: Vec<TranscriptRecordJson>,
 }
 
@@ -4124,6 +4132,9 @@ fn run_transcript<W: Write, E: Write>(
             path: path.to_string_lossy().into_owned(),
             state: recording_state_name(recording.state),
             complete,
+            truncated: rendered.truncated,
+            total_lines: rendered.total_lines,
+            shown_lines: rendered.shown_lines,
             records: rendered
                 .records
                 .into_iter()
@@ -4147,7 +4158,7 @@ fn run_transcript<W: Write, E: Write>(
         }
         return EXIT_OK;
     }
-    if let Err(error) = out.write_all(rendered.text.as_bytes()) {
+    if let Err(error) = out.write_all(rendered.plain_output().as_bytes()) {
         let _ = writeln!(err, "gevh: cannot write output: {error}");
         return EXIT_REQUEST;
     }
@@ -5705,6 +5716,12 @@ mod events_parse_tests {
         );
         assert!(TERMINAL_HELP.contains("2,000"));
         assert!(TERMINAL_HELP.contains("--tail 0"));
+        assert!(
+            TERMINAL_HELP.contains("[transcript truncated: showing last <shown> of <total> lines]")
+        );
+        assert!(TERMINAL_HELP.contains("`truncated`"));
+        assert!(TERMINAL_HELP.contains("`total_lines`"));
+        assert!(TERMINAL_HELP.contains("`shown_lines`"));
         assert!(TERMINAL_HELP.contains("typed passwords"));
         assert!(TERMINAL_HELP.contains("no secrets filter"));
     }

@@ -177,11 +177,15 @@ terminal identity even if its name changes meanwhile.
   `[recording gap: <dropped_events> events, <dropped_bytes> bytes]` (gaps are
   never silently omitted). By default it prints only the last 2,000 rendered
   lines; `--tail <lines>` changes that bound and `--tail 0` prints the whole
-  recording. `--json` emits one object with recording id, state, complete flag,
-  path and the bounded records (`seq`, `timestamp`, `kind`, `origin` where
-  present, and decoded `text`) with no base64. A partial final line from a live
-  writer (which flushes about once per second) is skipped rather than treated
-  as an error. Missing, disabled or failed recordings produce a clear stderr
+  recording. When anything is omitted — including when the bound splits a
+  record mid-record — plain output starts with one marker line
+  `[transcript truncated: showing last <shown> of <total> lines]`; when nothing
+  is omitted there is no marker, and `--tail 0` never reports truncation.
+  `--json` emits one object with recording id, state, complete flag, path,
+  `truncated`, `total_lines`, `shown_lines` and the bounded records (`seq`,
+  `timestamp`, `kind`, `origin` where present, and decoded `text`) with no
+  base64. A partial final line from a live writer (which flushes about once per
+  second) is skipped rather than treated as an error. Missing, disabled or failed recordings produce a clear stderr
   error and distinct exit codes (14, 15 and 16) with no empty success;
   incomplete recordings still render with `complete: false`. `transcript`
   never auto-starts a server and works for an exited-but-retained terminal
