@@ -88,7 +88,7 @@ pub struct Pane {
 }
 
 /// A draggable line between two panes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Divider {
     pub split: u32,
     pub dir: Dir,

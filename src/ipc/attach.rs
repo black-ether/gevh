@@ -23,7 +23,7 @@ use crate::ShellId;
 
 pub(super) mod view;
 
-const IDLE_READ: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const IDLE_READ: Duration = Duration::from_secs(24 * 60 * 60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 // Valid paste text needs at most two JSON bytes per original UTF-8 byte.
 const MAX_MESSAGE_BYTES: usize = 2 * MAX_PASTE_BYTES + 128;

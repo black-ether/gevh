@@ -20,6 +20,7 @@ mod protocol;
 mod server;
 mod transcript;
 mod transport;
+mod workspace;
 
 #[cfg(test)]
 pub(crate) use transport::LocalStream;

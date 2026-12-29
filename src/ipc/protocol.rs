@@ -90,6 +90,10 @@ pub enum Operation {
     Attach {
         terminal: QualifiedTerminalId,
     },
+    AttachWorkspace {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 /// Transport-neutral domain result returned by a dispatcher.
@@ -1312,6 +1316,19 @@ pub(super) fn validate_request(
             }
             Ok(Operation::Subscribe)
         }
+        "attach_workspace" => {
+            if request.id.is_some() || request.key.is_some() {
+                return Err(WireError::new(
+                    WireErrorCode::BadRequest,
+                    "workspace attach must not include terminal or key fields",
+                ));
+            }
+            let geometry = super::workspace::Geometry::parse(request.text.as_deref())?;
+            Ok(Operation::AttachWorkspace {
+                cols: geometry.cols,
+                rows: geometry.rows,
+            })
+        }
         "subscribe_frames" | "attach" => {
             if request.text.is_some() || request.key.is_some() {
                 return Err(WireError::new(
@@ -1434,7 +1451,8 @@ pub(super) fn response_limit(operation: &Operation) -> usize {
         | Operation::Stop
         | Operation::Subscribe
         | Operation::SubscribeFrames { .. }
-        | Operation::Attach { .. } => MAX_LIST_RESPONSE_BYTES,
+        | Operation::Attach { .. }
+        | Operation::AttachWorkspace { .. } => MAX_LIST_RESPONSE_BYTES,
         Operation::Capture { .. } | Operation::CaptureStatus { .. } => MAX_RESPONSE_FRAME_BYTES,
     }
 }

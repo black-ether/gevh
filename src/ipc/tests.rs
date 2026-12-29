@@ -69,7 +69,7 @@ fn short_test_dir(label: &str) -> (TestDir, PathBuf) {
     (base, path)
 }
 
-fn runtime_root(label: &str) -> (impl Sized, PathBuf) {
+pub(super) fn runtime_root(label: &str) -> (impl Sized, PathBuf) {
     let (base, base_path) = short_test_dir(label);
     let root = base_path.join("runtime");
     #[cfg(windows)]
@@ -207,7 +207,8 @@ fn echo_handler() -> impl Fn(&Operation) -> Result<OperationResult, TerminalAcce
         | Operation::Stop
         | Operation::Subscribe
         | Operation::SubscribeFrames { .. }
-        | Operation::Attach { .. } => {
+        | Operation::Attach { .. }
+        | Operation::AttachWorkspace { .. } => {
             unreachable!("non-list/capture operation in fake handler")
         }
     }
@@ -587,7 +588,8 @@ fn list_and_capture_responses_enforce_independent_serialized_bounds() {
             | Operation::Stop
             | Operation::Subscribe
             | Operation::SubscribeFrames { .. }
-            | Operation::Attach { .. } => {
+            | Operation::Attach { .. }
+            | Operation::AttachWorkspace { .. } => {
                 unreachable!("non-list/capture operation in bounds handler")
             }
         },
@@ -1584,7 +1586,8 @@ fn structured_dispatcher_errors_map_to_wire_codes() {
             | Operation::Stop
             | Operation::Subscribe
             | Operation::SubscribeFrames { .. }
-            | Operation::Attach { .. } => {
+            | Operation::Attach { .. }
+            | Operation::AttachWorkspace { .. } => {
                 unreachable!("non-list/capture operation in errors handler")
             }
         },
@@ -1696,7 +1699,8 @@ fn slow_reader_response_write_is_bounded_and_releases_worker() {
             | Operation::Stop
             | Operation::Subscribe
             | Operation::SubscribeFrames { .. }
-            | Operation::Attach { .. } => {
+            | Operation::Attach { .. }
+            | Operation::AttachWorkspace { .. } => {
                 unreachable!("non-list/capture operation in oversize handler")
             }
         },
@@ -2462,7 +2466,8 @@ fn half_closed_request_receives_response_after_delayed_dispatch() {
                 | Operation::Stop
                 | Operation::Subscribe
                 | Operation::SubscribeFrames { .. }
-                | Operation::Attach { .. } => {
+                | Operation::Attach { .. }
+                | Operation::AttachWorkspace { .. } => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }
@@ -2537,7 +2542,8 @@ fn trailing_request_bytes_are_rejected_deterministically_before_dispatch() {
                 | Operation::Stop
                 | Operation::Subscribe
                 | Operation::SubscribeFrames { .. }
-                | Operation::Attach { .. } => {
+                | Operation::Attach { .. }
+                | Operation::AttachWorkspace { .. } => {
                     unreachable!("non-list/capture operation in delayed handler")
                 }
             }

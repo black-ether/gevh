@@ -29,6 +29,9 @@ pub(crate) use recording::{
 
 pub(crate) use emulator::Cell as ScreenCell;
 use emulator::Emulator;
+#[cfg(test)]
+pub(crate) use emulator::{deserialize_frame_color, deserialize_frame_modifiers};
+pub(crate) use emulator::{serialize_frame_color, serialize_frame_modifiers};
 pub use emulator::{ScreenSnapshot, ScreenText, TextCaptureError};
 
 use std::ffi::{OsStr, OsString};

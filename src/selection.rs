@@ -72,14 +72,14 @@ impl DocPosition {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DetailSurfaceCell {
     pub x: u16,
     pub width: u16,
     pub char: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DetailSurfaceRow {
     pub y: u16,
     pub place: Option<FlowPlace>,
@@ -143,6 +143,15 @@ pub(crate) struct DetailSurface {
 }
 
 impl DetailSurface {
+    pub(crate) fn same_mouse_target(&self, other: &Self) -> bool {
+        self.pane == other.pane
+            && self.kind == other.kind
+            && self.key.session == other.key.session
+            && self.key.flow == other.key.flow
+            && self.key.target == other.key.target
+            && self.rows == other.rows
+    }
+
     pub(crate) fn position_at(&self, area: TextArea, point: (u16, u16)) -> Option<DocPosition> {
         let (row_y, x) = area.clamp(point);
         let row = self

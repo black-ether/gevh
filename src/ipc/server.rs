@@ -26,6 +26,8 @@ use super::transport::{self, Acceptor, AcceptorWake, LocalStream, PeerStatus};
 use crate::temp::RuntimeDir;
 use crate::{TerminalAccessError, TerminalSummary};
 
+mod workspace;
+
 pub const DEFAULT_CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -504,6 +506,7 @@ struct ServerContext {
     active_streams: Mutex<HashMap<u64, Weak<dyn LocalStream>>>,
     active_connections: AtomicUsize,
     active_subscribers: Arc<AtomicUsize>,
+    workspace: Mutex<workspace::ViewerSlot>,
     subscribers: Mutex<Vec<RegisteredSubscriber>>,
     subscriber_threads: Mutex<Vec<JoinHandle<()>>>,
     next_connection_id: AtomicU64,
@@ -857,6 +860,7 @@ impl TerminalServer {
             active_streams: Mutex::new(HashMap::new()),
             active_connections: AtomicUsize::new(0),
             active_subscribers: Arc::new(AtomicUsize::new(0)),
+            workspace: Mutex::new(workspace::ViewerSlot::default()),
             subscribers: Mutex::new(Vec::new()),
             subscriber_threads: Mutex::new(Vec::new()),
             next_connection_id: AtomicU64::new(1),
@@ -1587,6 +1591,9 @@ fn handle_connection(context: &Arc<ServerContext>, connection: Connection) -> bo
                 Some(terminal),
                 true,
             );
+        }
+        Operation::AttachWorkspace { cols, rows } => {
+            return workspace::attach(context, &stream, stream_id, deadline, cols, rows);
         }
         _ => {}
     }

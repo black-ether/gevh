@@ -462,7 +462,8 @@ fn run_headless<E: Fn() -> bool>(app: &mut App, app_ipc: &mut AppIpc, stop: E) {
         if app.quit || stop() {
             break;
         }
-        let _ = app.tick();
+        let dirty = app.tick() || report.handled > 0;
+        app_ipc.render_workspace(app, dirty);
         app_ipc.publish_terminal_frames(app);
         if app.quit || stop() {
             break;

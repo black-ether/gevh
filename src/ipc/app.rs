@@ -19,6 +19,7 @@ use super::protocol::{
     WireErrorCode, MAX_PENDING_REQUESTS,
 };
 use super::server::{PendingOperation, ServerDispatcher, ServerError, TerminalServer};
+use super::workspace;
 use crate::{
     App, PendingTerminalInput, ShellId, TerminalAccessError, TerminalEventKind,
     TerminalInputOutcome, TerminalInputReceipt,
@@ -55,6 +56,7 @@ pub struct AppIpc {
     server_started_at: Instant,
     pending_inputs: Vec<AppPendingInput>,
     frames: Option<FrameSubscriptions>,
+    workspace: workspace::Renderer,
 }
 
 impl AppIpc {
@@ -83,6 +85,7 @@ impl AppIpc {
             server_started_at: Instant::now(),
             pending_inputs: Vec::new(),
             frames: None,
+            workspace: workspace::Renderer::default(),
         })
     }
 
@@ -235,6 +238,17 @@ impl AppIpc {
         }
     }
 
+    /// Render work triggered by headless dispatch, tick, or viewer controls.
+    pub fn render_workspace(&mut self, app: &mut App, dirty: bool) {
+        if let Some(viewer) = self
+            .server
+            .as_ref()
+            .and_then(|server| server.workspace_viewer(false))
+        {
+            self.workspace.render(app, &viewer, dirty, false);
+        }
+    }
+
     fn poll_pending_inputs(&mut self) -> usize {
         let mut completed = 0usize;
         let mut index = 0usize;
@@ -300,9 +314,16 @@ impl AppIpc {
     /// terminate every owned terminal, resolve pending input receipts, wait
     /// briefly for response frames to be written, and remove the endpoint.
     fn shutdown_stopped(&mut self, app: &mut App) {
+        let viewer = self
+            .server
+            .as_ref()
+            .and_then(|server| server.workspace_viewer(true));
         app.set_terminal_removed_events_suppressed(true);
         app.terminate_all_terminals();
         app.set_terminal_removed_events_suppressed(false);
+        if let Some(viewer) = viewer {
+            self.workspace.render(app, &viewer, true, true);
+        }
         self.flush_terminal_events(app);
         if let Some(frames) = &mut self.frames {
             frames.tick(app, true);
@@ -515,11 +536,12 @@ fn execute(
                 .map(OperationResult::Recording)
         }
         Operation::Stop => Ok(OperationResult::Stop),
-        Operation::Subscribe | Operation::SubscribeFrames { .. } | Operation::Attach { .. } => {
-            Err(TerminalAccessError::InputRejected {
-                id: ShellId::parse_decimal("0").expect("valid shell id"),
-                reason: "subscribe operation requires a subscription stream".into(),
-            })
-        }
+        Operation::Subscribe
+        | Operation::SubscribeFrames { .. }
+        | Operation::Attach { .. }
+        | Operation::AttachWorkspace { .. } => Err(TerminalAccessError::InputRejected {
+            id: ShellId::parse_decimal("0").expect("valid shell id"),
+            reason: "subscribe operation requires a subscription stream".into(),
+        }),
     }
 }

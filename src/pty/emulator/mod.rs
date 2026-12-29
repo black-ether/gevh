@@ -336,7 +336,9 @@ fn decode_frame_color<E: serde::de::Error>(value: u32) -> Result<Color, E> {
     }
 }
 
-fn deserialize_frame_color<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Color, D::Error> {
+pub(crate) fn deserialize_frame_color<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Color, D::Error> {
     decode_frame_color(serde::Deserialize::deserialize(de)?)
 }
 
@@ -347,7 +349,7 @@ fn deserialize_frame_background<'de, D: serde::Deserializer<'de>>(
     value.map(decode_frame_color).transpose()
 }
 
-fn deserialize_frame_modifiers<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_frame_modifiers<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<ratatui::style::Modifier, D::Error> {
     let bits = serde::Deserialize::deserialize(de)?;
@@ -404,7 +406,7 @@ fn screen_frame_color_encodes_named_indexed_and_rgb_without_aliases() {
     assert_eq!(decoded.modifiers, cell.modifiers);
 }
 
-fn serialize_frame_color<S: serde::Serializer>(
+pub(crate) fn serialize_frame_color<S: serde::Serializer>(
     color: &Color,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -421,7 +423,7 @@ fn serialize_frame_background<S: serde::Serializer>(
     }
 }
 
-fn serialize_frame_modifiers<S: serde::Serializer>(
+pub(crate) fn serialize_frame_modifiers<S: serde::Serializer>(
     modifiers: &ratatui::style::Modifier,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {

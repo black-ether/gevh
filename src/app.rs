@@ -412,7 +412,80 @@ pub struct HitRects {
     pub(crate) note_conflict_buttons: Vec<(NoteConflictChoice, Rect)>,
 }
 
-#[derive(Clone, Default)]
+impl HitRects {
+    /// Compare the geometry and identities that can affect mouse dispatch.
+    pub(crate) fn same_mouse_targets(&self, other: &Self) -> bool {
+        self.tree == other.tree
+            && self.bodies == other.bodies
+            && self.text_areas == other.text_areas
+            && self.notepad_areas == other.notepad_areas
+            && self.notepad_scrollbars == other.notepad_scrollbars
+            && self.notepad_settings_buttons == other.notepad_settings_buttons
+            && self.notepad_settings_rows == other.notepad_settings_rows
+            && self.notepad_settings_popup == other.notepad_settings_popup
+            && self.notepad_search_bars == other.notepad_search_bars
+            && self.notepad_paste_selectors == other.notepad_paste_selectors
+            && self.notepad_paste_buttons == other.notepad_paste_buttons
+            && self.notepad_paste_menu == other.notepad_paste_menu
+            && self.notepad_paste_menu_rows == other.notepad_paste_menu_rows
+            && self.timeline_toggle == other.timeline_toggle
+            && self.timeline_track == other.timeline_track
+            && self.playback_buttons == other.playback_buttons
+            && self.live_buttons == other.live_buttons
+            && self.bottom_buttons == other.bottom_buttons
+            && self.bottom_popup == other.bottom_popup
+            && self.layout_button == other.layout_button
+            && self.layout_menu == other.layout_menu
+            && self.wall == other.wall
+            && self.size_buttons == other.size_buttons
+            && self.mode_buttons == other.mode_buttons
+            && self.blocks == other.blocks
+            && self.detail_scrollbars == other.detail_scrollbars
+            && self.detail_section_buttons == other.detail_section_buttons
+            && self.metadata_buttons == other.metadata_buttons
+            && self.detail_pin_buttons == other.detail_pin_buttons
+            && self.detail_settings_buttons == other.detail_settings_buttons
+            && self.detail_settings_rows == other.detail_settings_rows
+            && self.detail_settings_popup == other.detail_settings_popup
+            && self.session_path_buttons == other.session_path_buttons
+            && self.detail_copy_buttons == other.detail_copy_buttons
+            && self.export_buttons == other.export_buttons
+            && self.export_menu == other.export_menu
+            && self.export_menu_rows == other.export_menu_rows
+            && self.search_bar == other.search_bar
+            && self.shell_scrollbars == other.shell_scrollbars
+            && self.tabs == other.tabs
+            && self.tab_menu == other.tab_menu
+            && self.shell_menu_trigger == other.shell_menu_trigger
+            && self.shell_menu == other.shell_menu
+            && self.detached_menu == other.detached_menu
+            && self.detached_indicator == other.detached_indicator
+            && self.session_menu == other.session_menu
+            && self.note_menu == other.note_menu
+            && self.discover == other.discover
+            && self.storage_buttons == other.storage_buttons
+            && self.add_session_tabs == other.add_session_tabs
+            && self.dividers == other.dividers
+            && self.pane_rects == other.pane_rects
+            && self.panel == other.panel
+            && self.wall_bodies == other.wall_bodies
+            && self.terminal_replace_buttons == other.terminal_replace_buttons
+            && self.note_conflict_buttons == other.note_conflict_buttons
+            && self
+                .file_links
+                .iter()
+                .map(FileLink::mouse_target)
+                .eq(other.file_links.iter().map(FileLink::mouse_target))
+            && self.detail_surfaces.len() == other.detail_surfaces.len()
+            && self
+                .detail_surfaces
+                .iter()
+                .zip(&other.detail_surfaces)
+                .all(|(left, right)| left.same_mouse_target(right))
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
 pub struct DiscoverHits {
     pub popup: Rect,
     /// Vertical bounds of the clickable entry rows.
@@ -427,7 +500,7 @@ pub struct DiscoverHits {
     pub refresh: Option<Rect>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SearchBarHits {
     pub(crate) pane: crate::bsp::PaneId,
     pub(crate) rect: Rect,
@@ -437,7 +510,7 @@ pub(crate) struct SearchBarHits {
     pub(crate) close: Rect,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Scrollbar {
     pub pane: crate::bsp::PaneId,
     pub track: Rect,
@@ -462,6 +535,44 @@ pub struct FileLink {
     pub url: String,
     /// The visible text, for the OSC 8 injection after the frame.
     pub text: String,
+}
+
+impl FileLink {
+    fn mouse_target(&self) -> (Option<crate::bsp::PaneId>, Rect, &str) {
+        (self.imported_pane, self.rect, &self.url)
+    }
+}
+
+#[derive(PartialEq)]
+enum WorkspaceMenuTarget {
+    Tab(TabId),
+    TabAction(TabMenuAction),
+    Bottom(BottomField),
+    Layout(String),
+    Shell(std::path::PathBuf),
+    Detached(ShellId),
+    Session(SessionId),
+    Note(Option<NoteId>),
+    DiscoverRow(Harness, String, Option<std::path::PathBuf>),
+    DiscoverSelection(usize),
+}
+
+#[derive(PartialEq)]
+pub(crate) struct WorkspaceMouseTargets {
+    modals: [bool; 12],
+    panes: Vec<(crate::bsp::PaneId, Option<TabId>, Option<SessionId>)>,
+    menus: Vec<WorkspaceMenuTarget>,
+}
+
+fn visible_menu_rows<T>(
+    items: impl IntoIterator<Item = T>,
+    popup: (Rect, usize),
+) -> impl Iterator<Item = T> {
+    let (rect, first) = popup;
+    items
+        .into_iter()
+        .skip(first)
+        .take(usize::from(rect.height.saturating_sub(2)))
 }
 
 /// Open shell-tab rename prompt.
@@ -1387,6 +1498,99 @@ impl App {
             self.ws.watch_codex(root);
         } else {
             self.ws.configure_codex_recordings(root);
+        }
+    }
+
+    pub(crate) fn workspace_mouse_targets(&self) -> WorkspaceMouseTargets {
+        use WorkspaceMenuTarget as Target;
+
+        let modals = [
+            self.settings_open,
+            self.settings_open && self.settings_page == SettingsPage::DataStorage,
+            self.confirm_quit,
+            self.pending_discard.is_some(),
+            self.pending_terminal_replace.is_some(),
+            self.note_conflict.is_some(),
+            self.custom_shell.is_some(),
+            self.layout_name.is_some(),
+            self.note_rename.is_some(),
+            self.shell_rename.is_some(),
+            self.export_prompt.is_some(),
+            self.export_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.saved.is_some()),
+        ];
+        let panes = self
+            .hits
+            .bodies
+            .iter()
+            .map(|&(pane, kind, _)| {
+                let session = matches!(kind, pane::Kind::Wall | pane::Kind::SessionTab(_))
+                    .then(|| self.session_view(pane))
+                    .flatten()
+                    .and_then(|view| self.win.views.get(view).session);
+                (pane, self.effective_tab_id(pane), session)
+            })
+            .collect();
+        let mut menus = Vec::new();
+        if self.hits.tab_menu.is_some() {
+            menus.extend(self.tab_menu_target_tab().map(|tab| Target::Tab(tab.id())));
+            menus.extend(
+                self.tab_menu_rows()
+                    .into_iter()
+                    .map(|row| Target::TabAction(row.action)),
+            );
+        }
+        if self.hits.bottom_popup.is_some() {
+            menus.extend(self.bottom_menu.map(|(field, _)| Target::Bottom(field)));
+        }
+        if let Some(popup) = self.hits.layout_menu {
+            menus.extend(visible_menu_rows(self.layout_labels(), popup).map(Target::Layout));
+        }
+        if let (Some(popup), Some(menu)) = (self.hits.shell_menu, &self.shell_menu) {
+            menus.extend(
+                visible_menu_rows(&menu.choices, popup)
+                    .cloned()
+                    .map(Target::Shell),
+            );
+        }
+        if let Some(popup) = self.hits.detached_menu {
+            menus.extend(visible_menu_rows(self.detached_terminals(), popup).map(Target::Detached));
+        }
+        if let Some(popup) = self.hits.session_menu {
+            menus.extend(
+                visible_menu_rows(self.session_menu_entries(), popup)
+                    .map(|entry| Target::Session(entry.id)),
+            );
+        }
+        if let Some(popup) = self.hits.note_menu {
+            let notes = self.saved_notes().into_iter().map(|note| Some(note.id));
+            menus.extend(
+                visible_menu_rows(std::iter::once(None).chain(notes), popup).map(Target::Note),
+            );
+        }
+        if let (Some(hits), Some(menu)) = (&self.hits.discover, &self.discover_menu) {
+            menus.extend(menu.target_tab.map(Target::Tab));
+            if hits.inspect.is_some() || hits.follow.is_some() {
+                menus.push(Target::DiscoverSelection(menu.selected));
+            }
+            menus.extend(
+                menu.visible_entries()
+                    .skip(hits.first)
+                    .take(usize::from(hits.rows_height))
+                    .map(|entry| {
+                        Target::DiscoverRow(
+                            entry.harness,
+                            entry.native_id.clone(),
+                            entry.path.clone(),
+                        )
+                    }),
+            );
+        }
+        WorkspaceMouseTargets {
+            modals,
+            panes,
+            menus,
         }
     }
 
