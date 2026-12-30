@@ -313,3 +313,230 @@ fn export_prefers_existing_file_or_directory_to_matching_prefix() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("has no events.jsonl file"));
 }
+
+fn codex_command(temp: &TestDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gevh"));
+    command.current_dir(&temp.0).args(["--session", "codex"]);
+    command
+}
+
+fn write_codex_rollout(path: &Path, rows: &[Value]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn codex_list_is_recursive_newest_first_and_uses_recorded_title_cwd() {
+    let temp = TestDir::new();
+    let root = temp.0.join("sessions");
+    let newest = root
+        .join("2026")
+        .join("12")
+        .join("30")
+        .join("rollout-2026-12-30T12-00-00-11111111-1111-1111-1111-111111111111.jsonl");
+    let older = root
+        .join("archive")
+        .join("2026")
+        .join("12")
+        .join("29")
+        .join("rollout-2026-12-29T12-00-00-22222222-2222-2222-2222-222222222222.jsonl");
+    let long_title = "A very long first user message ".repeat(5);
+    write_codex_rollout(
+        &newest,
+        &[
+            json!({
+                "type":"session_meta", "timestamp":"2026-12-30T12:00:00Z",
+                "payload":{"id":"codex-new","session_id":"codex-new","timestamp":"2026-12-30T12:00:00Z","cwd":"/work/new"}
+            }),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":long_title}]}}),
+        ],
+    );
+    write_codex_rollout(
+        &older,
+        &[
+            json!({
+                "type":"session_meta", "timestamp":"2026-12-29T12:00:00Z",
+                "payload":{"id":"codex-old","session_id":"codex-old"}
+            }),
+            json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"No user prompt here."}]}}),
+        ],
+    );
+    write_codex_rollout(&root.join("2026/12/31/rollout-empty.jsonl"), &[]);
+    let list = |extra: &[&str]| {
+        codex_command(&temp)
+            .arg("--list")
+            .arg("--sessions-root")
+            .arg(&root)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let listed = rows(&list(&[]));
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["id"], "codex-new");
+    assert_eq!(listed[0]["path"], json!(newest));
+    assert_eq!(listed[0]["started_at"], "2026-12-30T12:00:00Z");
+    assert_eq!(listed[0]["cwd"], "/work/new");
+    let title = listed[0]["title"].as_str().unwrap();
+    assert_eq!(title.chars().count(), 80);
+    assert!(title.ends_with('…'));
+    assert!(title.starts_with("A very long first user message"));
+    assert_eq!(listed[1]["id"], "codex-old");
+    assert_eq!(listed[1]["path"], json!(older));
+    assert_eq!(listed[1]["title"], Value::Null);
+    assert_eq!(listed[1]["started_at"], "2026-12-29T12:00:00Z");
+    assert_eq!(listed[1]["cwd"], Value::Null);
+    assert_eq!(rows(&list(&["--limit", "1"])), listed[..1]);
+    assert!(rows(&list(&["--limit", "0"])).is_empty());
+
+    let missing = temp.0.join("missing");
+    let output = codex_command(&temp)
+        .arg("--list")
+        .arg("--sessions-root")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert!(output.stdout.is_empty());
+
+    let codex_home = temp.0.join("codex-home");
+    write_codex_rollout(
+        &codex_home
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("30")
+            .join("rollout-2026-12-30T13-00-00-env.jsonl"),
+        &[
+            json!({
+                "type":"session_meta", "timestamp":"2026-12-30T13:00:00Z",
+                "payload":{"id":"env-id","session_id":"env-id"}
+            }),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"From environment"}}),
+        ],
+    );
+    let env_output = codex_command(&temp)
+        .arg("--list")
+        .env("CODEX_HOME", &codex_home)
+        .output()
+        .unwrap();
+    let env_rows = rows(&env_output);
+    assert_eq!(env_rows.len(), 1);
+    assert_eq!(env_rows[0]["id"], "env-id");
+    assert_eq!(env_rows[0]["title"], "From environment");
+}
+
+#[test]
+fn codex_export_resolves_id_and_rollout_filename_prefix_with_path_precedence() {
+    let temp = TestDir::new();
+    let root = temp.0.join("sessions");
+    let first = root
+        .join("2026")
+        .join("12")
+        .join("30")
+        .join("rollout-2026-12-30T10-00-00-abc111.jsonl");
+    let second = root
+        .join("2026")
+        .join("12")
+        .join("31")
+        .join("rollout-2026-12-31T10-00-00-abc222.jsonl");
+    let rollout = |id: &str, text: &str| {
+        [
+            json!({"type":"session_meta","timestamp":"2026-12-30T10:00:00Z","payload":{"id":id,"session_id":id}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":text}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":format!("answer {id}")}}),
+        ]
+    };
+    write_codex_rollout(&first, &rollout("abc111-full", "First request"));
+    write_codex_rollout(&second, &rollout("abc222-full", "Second request"));
+
+    let run = |input: &Path, destination: &str, bundle: bool| {
+        let mut command = codex_command(&temp);
+        command
+            .arg(input)
+            .arg("--export-transcript")
+            .args(["--sessions-root"])
+            .arg(&root)
+            .arg("--output")
+            .arg(destination);
+        if bundle {
+            command.arg("--bundle");
+        }
+        command.output().unwrap()
+    };
+    for bundle in [false, true] {
+        let via_id = format!("id-{bundle}.out");
+        let via_name = format!("name-{bundle}.out");
+        let via_path = format!("path-{bundle}.out");
+        assert_success(&run(Path::new("abc111"), &via_id, bundle));
+        assert_success(&run(Path::new("rollout-2026-12-30T10"), &via_name, bundle));
+        assert_success(&run(&first, &via_path, bundle));
+        let read = |name: &str| {
+            let path = temp.0.join(name);
+            if bundle {
+                let mut files = Vec::new();
+                let mut stack = vec![path];
+                while let Some(path) = stack.pop() {
+                    if path.is_dir() {
+                        for entry in fs::read_dir(&path).unwrap() {
+                            stack.push(entry.unwrap().path());
+                        }
+                    } else {
+                        let relative = path
+                            .strip_prefix(&temp.0.join(name))
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        files.push((relative, fs::read(path).unwrap()));
+                    }
+                }
+                files.sort();
+                files
+            } else {
+                vec![(String::new(), fs::read(path).unwrap())]
+            }
+        };
+        assert_eq!(read(&via_id), read(&via_path));
+        assert_eq!(read(&via_name), read(&via_path));
+    }
+
+    let local = temp.0.join("abc111");
+    write_codex_rollout(
+        &local,
+        &[
+            json!({"type":"session_meta","payload":{"id":"local-id","session_id":"local-id"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Local path wins"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"Local answer"}}),
+        ],
+    );
+    assert_success(&run(Path::new("abc111"), "local.md", false));
+    let local_text = fs::read_to_string(temp.0.join("local.md")).unwrap();
+    assert!(local_text.contains("Local path wins"), "{local_text}");
+    assert!(local_text.contains("local-id"), "{local_text}");
+
+    let ambiguous = run(Path::new("abc"), "ambiguous.md", false);
+    assert!(!ambiguous.status.success());
+    let error = String::from_utf8_lossy(&ambiguous.stderr);
+    for term in [
+        "ambiguous",
+        "abc111-full (rollout-2026-12-30T10-00-00-abc111.jsonl)",
+        "abc222-full (rollout-2026-12-31T10-00-00-abc222.jsonl)",
+    ] {
+        assert!(error.contains(term), "{error}");
+    }
+    assert!(!temp.0.join("ambiguous.md").exists());
+    let missing = run(Path::new("zzz"), "missing.md", false);
+    assert!(!missing.status.success());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        error.contains("zzz")
+            && error.contains(&root.display().to_string().escape_debug().to_string()),
+        "{error}"
+    );
+}

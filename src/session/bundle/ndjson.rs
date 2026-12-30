@@ -1,8 +1,8 @@
 use super::slice::{Errors, RecordedError};
 use super::tools::{hex, round_calls, CallEvidence};
 use super::{
-    group_rounds, line_source_ids, round_text, saved_answer_round, source_ids, Only, Passage,
-    Payloads, RoundEvidence, SavedSession, Session, Slice,
+    codex, group_rounds, is_codex_session, line_source_ids, round_text, saved_answer_round,
+    source_ids, with_turn_id, Only, Passage, Payloads, RoundEvidence, SavedSession, Session, Slice,
 };
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -14,6 +14,7 @@ pub(super) fn render(
     payloads: &Payloads,
     slice: &Slice,
 ) -> io::Result<String> {
+    let codex = is_codex_session(session);
     let (turn_count, turns) = group_rounds(session);
     slice.validate(&turns, turn_count)?;
     let answer_round = saved_answer_round(&turns, saved, payloads);
@@ -23,10 +24,14 @@ pub(super) fn render(
         Errors::default()
     };
     let mut out = String::new();
-    let start = session
-        .records
-        .iter()
-        .find(|record| record.event == "session_start");
+    let start = session.records.iter().find(|record| {
+        record.event
+            == if codex {
+                "session_meta"
+            } else {
+                "session_start"
+            }
+    });
     let row = start
         .and_then(|record| session.raw_record_value(record.line))
         .unwrap_or(&Value::Null);
@@ -36,19 +41,35 @@ pub(super) fn render(
         ids.get_or_insert_with(Default::default)
             .insert("session_id", vec![json!(id)]);
     }
+    let codex_title = codex.then(|| codex::title(session)).flatten();
     let resolved_title = session.resolved_title();
-    let title = session
-        .metadata
-        .title
-        .text()
-        .or(saved.title.as_deref())
-        .or(resolved_title.text());
+    let title = if codex {
+        codex_title.as_deref()
+    } else {
+        session
+            .metadata
+            .title
+            .text()
+            .or(saved.title.as_deref())
+            .or(resolved_title.text())
+    };
+    let provider = if codex {
+        json!(codex::provider(session))
+    } else {
+        row["provider"].clone()
+    };
+    let model = if codex {
+        json!(codex::model(session))
+    } else {
+        row["model"].clone()
+    };
+    let harness = if codex { "codex" } else { "gev" };
     push(
         &mut out,
         json!({
-            "type": "session", "address": "session", "source_ids": ids, "harness": "gev",
+            "type": "session", "address": "session", "source_ids": ids, "harness": harness,
             "session": id, "title": title, "started_at": start.and_then(|record| record.observed_at.as_deref()),
-            "provider": row["provider"], "model": row["model"],
+            "provider": provider, "model": model,
         }),
     );
 
@@ -58,7 +79,11 @@ pub(super) fn render(
             if !slice.includes(turn, number) {
                 continue;
             }
-            let mut evidence = RoundEvidence::read(round, payloads);
+            let mut evidence = if codex {
+                RoundEvidence::read_codex()
+            } else {
+                RoundEvidence::read(round, payloads)
+            };
             let calls = if slice.tools() {
                 round_calls(
                     session,
@@ -72,7 +97,7 @@ pub(super) fn render(
             let round_errors = errors.get(turn, number);
             if slice.only == Some(Only::Failures)
                 && round_errors.is_empty()
-                && !calls.iter().any(CallEvidence::failed)
+                && !calls.iter().any(|call| call.failed_for(session))
             {
                 continue;
             }
@@ -88,8 +113,13 @@ pub(super) fn render(
                     &mut evidence,
                 )
             });
+            let round_ids = if codex {
+                with_turn_id(source_ids(session, round.model().records()), round.turn())
+            } else {
+                source_ids(session, round.model().records())
+            };
             let mut record = json!({
-                "type": "round", "address": address, "source_ids": source_ids(session, round.model().records()),
+                "type": "round", "address": address, "source_ids": round_ids,
                 "turn": turn, "round": number,
             });
             if slice.whole_round() && !evidence.fidelity_notes.is_empty() {
@@ -127,7 +157,10 @@ pub(super) fn render(
                         json!({
                             "type":"usage", "address":address,
                             "source_ids":source_ids(session, round.model().records().iter().filter(|record| {
-                                session.raw_record_value(record.line).is_some_and(|row| row["usage"].is_object())
+                                session.raw_record_value(record.line).is_some_and(|row| {
+                                    row["usage"].is_object()
+                                        || (codex && row["payload"]["usage"].is_object())
+                                })
                             })),
                             "usage":usage,
                         }),
@@ -216,12 +249,44 @@ fn tool_rows(
 }
 
 fn error_row(out: &mut String, session: &Session, address: &str, error: &RecordedError<'_>) {
+    let row = error.row;
+    let payload = &row["payload"];
+    let item = &payload["item"];
+    let kind = if row["kind"].is_null() {
+        json!(row["type"]
+            .as_str()
+            .or_else(|| payload["type"].as_str())
+            .or_else(|| item["type"].as_str()))
+    } else {
+        row["kind"].clone()
+    };
+    let status = if row["status"].is_null() {
+        json!(payload["status"]
+            .as_str()
+            .or_else(|| item["status"].as_str()))
+    } else {
+        row["status"].clone()
+    };
+    let outcome = if row["outcome"].is_null() {
+        json!(payload["outcome"]
+            .as_str()
+            .or_else(|| item["outcome"].as_str()))
+    } else {
+        row["outcome"].clone()
+    };
+    let exit_code = if row["exit_code"].is_null() {
+        json!(payload["exit_code"]
+            .as_i64()
+            .or_else(|| item["exit_code"].as_i64()))
+    } else {
+        row["exit_code"].clone()
+    };
     push(
         out,
         json!({
             "type":"error", "address":address, "source_ids":line_source_ids(session, [error.line]),
-            "kind":error.row["kind"], "status":error.row["status"], "outcome":error.row["outcome"],
-            "exit_code":error.row["exit_code"], "message":error.message(),
+            "kind":kind, "status":status, "outcome":outcome,
+            "exit_code":exit_code, "message":error.message(),
         }),
     );
 }

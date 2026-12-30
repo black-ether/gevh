@@ -785,3 +785,260 @@ fn default_exports_match_pre_slice_recordings_byte_for_byte() {
         assert!(!output.status.success(), "{args:?}");
     }
 }
+
+const CODEX_BUNDLE_FIXTURE: &str =
+    "tests/fixtures/codex/bundle/rollout-2026-12-30T00-00-00-codex-bundle-fixture.jsonl";
+
+fn codex_command(input: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gevh"));
+    command
+        .args(["--session", "codex"])
+        .arg(input)
+        .arg("--export-transcript");
+    command
+}
+
+#[test]
+fn golden_codex_bundle_links_index_compaction_and_honesty() {
+    let source = Path::new("tests/fixtures/codex/bundle");
+    let recording = Path::new(CODEX_BUNDLE_FIXTURE);
+    let session = import("codex", recording).unwrap();
+    let bundle = bundle::render(&session, recording);
+    let temp = TestDir::new();
+    let output = bundle.write_new(&temp.0.join("bundle")).unwrap();
+
+    let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
+    let golden = fs::read_to_string(source.join("transcript.golden.md")).unwrap();
+    assert_eq!(transcript, golden.replace("\r\n", "\n"));
+    assert!(transcript.contains("\u{f007} **User:** Inspect the fixture."));
+    assert!(transcript.contains("\u{f4be} **Agent:** Checking the fixture."));
+    assert!(transcript.contains("## Compaction · window-1 → window-2"));
+    assert!(transcript.contains("Thinking unavailable (encrypted)."));
+    let mut link_count = 0;
+    for event in Parser::new(&transcript) {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event {
+            assert!(!dest_url.contains('\\'));
+            let relative = Path::new(dest_url.as_ref());
+            assert!(!relative.is_absolute());
+            assert!(output.join(relative).is_file(), "{dest_url}");
+            link_count += 1;
+        }
+    }
+    assert_eq!(link_count, 7);
+
+    let manifest = json_file(&output.join("manifest.json"));
+    assert_eq!(manifest["schema"], "transcript-bundle/0");
+    assert_eq!(manifest["harness"], "codex");
+    assert_eq!(manifest["session"], "codex-bundle-fixture");
+    assert_eq!(manifest["title"], "Inspect the fixture.");
+    assert_eq!(
+        manifest["inline_limits"],
+        json!({"command_chars":60,"command_lines":1,"result_chars":600,"result_lines":3})
+    );
+    let items = manifest["items"].as_array().unwrap();
+    assert_eq!(items.len(), bundle.files().len() - 2);
+    for (path, bytes) in bundle
+        .files()
+        .iter()
+        .filter(|(path, _)| !matches!(path.as_str(), "transcript.md" | "manifest.json"))
+    {
+        let item = items
+            .iter()
+            .find(|item| item["path"].as_str() == Some(path))
+            .unwrap();
+        assert_eq!(&fs::read(output.join(path)).unwrap(), bytes);
+        assert_eq!(item["bytes"], bytes.len());
+        assert_eq!(
+            item["lines"],
+            std::str::from_utf8(bytes).unwrap().lines().count()
+        );
+        assert_eq!(item["sha256"], format!("{:x}", Sha256::digest(bytes)));
+    }
+    assert_eq!(
+        fs::read(output.join("narration/t1-r1-thinking.md")).unwrap(),
+        b"Visible fixture thought."
+    );
+    assert_eq!(
+        fs::read(output.join("narration/compaction-1.md")).unwrap(),
+        b"Compacted fixture summary."
+    );
+    assert_eq!(
+        fs::read(output.join("tools/t2-r1-call1-result.txt")).unwrap(),
+        b"line one\nline two\nline three\nline four\n"
+    );
+    assert_eq!(
+        fs::read(output.join("tools/t2-r1-call1-call.txt")).unwrap(),
+        b"printf 'abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789\nend'"
+    );
+    assert!(fs::read_to_string(output.join("system.md"))
+        .unwrap()
+        .contains("Developer fixture rules."));
+    assert!(fs::read_to_string(output.join("system.md"))
+        .unwrap()
+        .contains("fixture_tool"));
+    assert!(!fs::read_to_string(output.join("system.md"))
+        .unwrap()
+        .contains("Second turn developer note."));
+    assert!(fs::read_to_string(output.join("system-v2.md"))
+        .unwrap()
+        .contains("Second turn developer note."));
+    assert!(!output.join("system-v3.md").exists());
+    assert!(!transcript.contains("opaque-encrypted"));
+    assert_eq!(
+        manifest["fidelity_notes"][0],
+        json!({"item":"Unknown record types","reason":"unknown","count":1,"types":{"future_record":1}})
+    );
+
+    let rounds = manifest["rounds"].as_array().unwrap();
+    assert_eq!(addresses(&manifest["rounds"]), ["t1-r1", "t1-r2", "t2-r1"]);
+    assert_eq!(rounds[0]["source_ids"]["turn_id"], json!(["turn-1"]));
+    assert_eq!(rounds[0]["source_ids"]["response_id"], json!(["resp-1"]));
+    assert_eq!(
+        rounds[2]["fidelity_notes"],
+        json!([{"item":"Thinking","reason":"encrypted"}])
+    );
+    assert_eq!(rounds[2]["source_ids"]["turn_id"], json!(["turn-2"]));
+    assert_eq!(rounds[0]["system"], "system.md");
+    assert_eq!(rounds[2]["system"], "system-v2.md");
+    let calls = manifest["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["address"], "t1-r1-call1");
+    assert_eq!(calls[0]["tool_call_id"], "call-inline");
+    assert_eq!(calls[0]["source_ids"]["call_id"], json!(["call-inline"]));
+    assert_eq!(calls[0]["source_ids"]["turn_id"], json!(["turn-1"]));
+    assert_eq!(calls[0]["call_inline"], true);
+    assert_eq!(calls[1]["address"], "t2-r1-call1");
+    assert_eq!(calls[1]["tool_call_id"], "call-long");
+    assert_eq!(calls[1]["source_ids"]["call_id"], json!(["call-long"]));
+    assert_eq!(calls[1]["source_ids"]["turn_id"], json!(["turn-2"]));
+    assert_eq!(calls[1]["call_path"], "tools/t2-r1-call1-call.txt");
+    assert_eq!(calls[1]["result_path"], "tools/t2-r1-call1-result.txt");
+}
+
+#[test]
+fn codex_bundle_reports_missing_ids_without_inventing_them() {
+    let temp = TestDir::new();
+    let input = temp.0.join("rollout-2026-12-30T00-00-00-noids.jsonl");
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":"noids","session_id":"noids"}}),
+        json!({"type":"response_item","payload":{"type":"function_call","name":"sample","arguments":"{}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","output":"ok"}}),
+        json!({"type":"event_msg","payload":{"type":"mystery_event"}}),
+    ];
+    fs::write(
+        &input,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let output = bundle::read(&input)
+        .unwrap()
+        .write_new(&temp.0.join("bundle"))
+        .unwrap();
+    let manifest = json_file(&output.join("manifest.json"));
+    assert_eq!(manifest["session"], "noids");
+    assert_eq!(manifest["rounds"][0]["source_ids"], Value::Null);
+    assert_eq!(manifest["calls"][0]["source_ids"], Value::Null);
+    assert_eq!(manifest["calls"][0]["tool_call_id"], Value::Null);
+    assert_eq!(manifest["fidelity_notes"][0]["count"], 1);
+    assert_eq!(
+        manifest["fidelity_notes"][0]["types"]["event_msg/mystery_event"],
+        1
+    );
+    let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
+    assert!(transcript.contains("t1-r1-call1"));
+    assert!(transcript.contains("unassociated-call1"));
+    assert!(transcript.contains("ok"));
+    assert!(!transcript.contains("call_id"));
+}
+
+#[test]
+fn codex_slicing_only_ndjson_and_byte_caps_match_gev_behavior() {
+    let fixture = Path::new(CODEX_BUNDLE_FIXTURE);
+    let t2 = stdout(codex_command(fixture).args(["--select", "t2"]));
+    assert_eq!(round_headings(&t2), ["## Turn 2 · Round 1"]);
+    assert!(!t2.contains("## Turn 1"));
+
+    let narration =
+        stdout(codex_command(fixture).args(["--select", "t1-r1", "--only", "narration"]));
+    assert!(narration.contains("**User:** Inspect the fixture."));
+    assert!(narration.contains("**Agent:** Checking the fixture."));
+    assert!(narration.contains("**Thinking:** [t1-r1-thinking]"));
+    assert!(!narration.contains("**Tools:**"));
+
+    let tools = stdout(codex_command(fixture).args(["--select", "t1-r1..r2", "--only", "tools"]));
+    assert!(tools.contains("**Tools:**"));
+    assert!(tools.contains("inline result"));
+    assert!(!tools.contains("Fixture final answer."));
+    assert!(!tools.contains("**User:**"));
+    assert!(!tools.contains("**Agent:**"));
+    assert!(!tools.contains("**Thinking:**"));
+
+    let failed = stdout(codex_command(fixture).args(["--only", "failures"]));
+    assert_eq!(round_headings(&failed), ["## Turn 2 · Round 1"]);
+    assert!(failed.contains("**User:** Second request."));
+    assert!(failed.contains("call1 exit ? / ?"));
+
+    let selected_bundle = TestDir::new();
+    let destination = selected_bundle.0.join("selected");
+    stdout(
+        codex_command(fixture)
+            .args(["--bundle", "--select", "t2", "--only", "tools", "--output"])
+            .arg(&destination),
+    );
+    let manifest = json_file(&destination.join("manifest.json"));
+    assert_eq!(
+        manifest["selection"],
+        json!({"select":["t2"], "only":"tools"})
+    );
+    assert_eq!(addresses(&manifest["rounds"]), ["t2-r1"]);
+    assert_eq!(addresses(&manifest["calls"]), ["t2-r1-call1"]);
+    let transcript = fs::read_to_string(destination.join("transcript.md")).unwrap();
+    for event in Parser::new(&transcript) {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event {
+            assert!(destination.join(dest_url.as_ref()).is_file(), "{dest_url}");
+        }
+    }
+
+    let rows = ndjson_rows(&stdout(
+        codex_command(fixture).args(["--format", "ndjson", "--select", "t2-r1"]),
+    ));
+    assert_eq!(rows[0]["type"], "session");
+    assert_eq!(rows[0]["harness"], "codex");
+    assert_eq!(
+        rows[0]["source_ids"]["session_id"],
+        json!(["codex-bundle-fixture"])
+    );
+    let round = rows.iter().find(|row| row["type"] == "round").unwrap();
+    assert_eq!(round["address"], "t2-r1");
+    assert_eq!(round["source_ids"]["turn_id"], json!(["turn-2"]));
+    assert_eq!(round["source_ids"]["call_id"], json!(["call-long"]));
+    let call = rows.iter().find(|row| row["type"] == "tool_call").unwrap();
+    assert_eq!(call["source_ids"]["call_id"], json!(["call-long"]));
+    assert_eq!(call["source_ids"]["turn_id"], json!(["turn-2"]));
+    let result = rows
+        .iter()
+        .find(|row| row["type"] == "tool_result")
+        .unwrap();
+    assert_eq!(result["source_ids"]["call_id"], json!(["call-long"]));
+    assert_eq!(
+        result["text"],
+        "line one\nline two\nline three\nline four\n"
+    );
+    assert!(rows.iter().any(|row| row["type"] == "usage"));
+
+    let raw = stdout(codex_command(fixture).args(["--format", "ndjson"]));
+    let marker = "{\"type\":\"truncated\"}\n";
+    let limit = raw.len() / 2 + marker.len();
+    let bounded = stdout(codex_command(fixture).args([
+        "--format",
+        "ndjson",
+        "--max-bytes",
+        &limit.to_string(),
+    ]));
+    assert!(bounded.len() <= limit && bounded.ends_with(marker));
+    for line in bounded.lines() {
+        serde_json::from_str::<Value>(line).unwrap();
+    }
+}

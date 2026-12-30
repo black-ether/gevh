@@ -131,24 +131,53 @@ impl Slice {
     }
 }
 
-pub(super) fn is_error(row: &Value) -> bool {
-    let kind = row["kind"].as_str().unwrap_or_default();
-    let has_error = match &row["error"] {
+fn has_error_value(value: &Value) -> bool {
+    match value {
         Value::Null | Value::Bool(false) => false,
         Value::String(text) => !text.trim().is_empty(),
         _ => true,
-    };
+    }
+}
+
+fn failed_status(source: &Value) -> bool {
+    ["status", "outcome"].iter().any(|key| {
+        matches!(
+            source[*key].as_str(),
+            Some("failed" | "error" | "errored" | "timeout" | "timed_out")
+        )
+    })
+}
+
+pub(super) fn is_error(row: &Value) -> bool {
+    let kind = row["kind"].as_str().unwrap_or_default();
     kind == "error"
         || kind.ends_with("_error")
         || kind == "execution_attempt"
-        || has_error
-        || ["status", "outcome"].iter().any(|key| {
-            matches!(
-                row[key].as_str(),
-                Some("failed" | "error" | "errored" | "timeout" | "timed_out")
-            )
-        })
+        || has_error_value(&row["error"])
+        || failed_status(row)
         || row["exit_code"].as_i64().is_some_and(|code| code != 0)
+}
+
+fn is_codex_error(row: &Value) -> bool {
+    let row_type = row["type"].as_str().unwrap_or_default();
+    let payload = &row["payload"];
+    let kind = payload["type"].as_str().unwrap_or_default();
+    let item = &payload["item"];
+    row_type == "error"
+        || kind == "error"
+        || kind.ends_with("_error")
+        || payload["kind"]
+            .as_str()
+            .is_some_and(|kind| kind == "error" || kind.ends_with("_error"))
+        || has_error_value(&row["error"])
+        || has_error_value(&payload["error"])
+        || row["exit_code"].as_i64().is_some_and(|code| code != 0)
+        || (row_type == "event_msg"
+            && (failed_status(payload)
+                || payload["exit_code"].as_i64().is_some_and(|code| code != 0)
+                || kind == "item_completed"
+                    && (failed_status(item)
+                        || item["exit_code"].as_i64().is_some_and(|code| code != 0))))
 }
 
 type Address = (usize, usize);
@@ -160,16 +189,30 @@ pub(super) struct RecordedError<'a> {
 
 impl RecordedError<'_> {
     pub fn message(&self) -> &Value {
-        ["error", "message", "reason", "error_kind"]
-            .iter()
-            .find_map(|key| self.row.get(key).filter(|value| !value.is_null()))
-            .unwrap_or(&Value::Null)
+        for source in [self.row, &self.row["payload"], &self.row["payload"]["item"]] {
+            if let Some(value) = ["error", "message", "reason", "error_kind"]
+                .iter()
+                .find_map(|key| source.get(key).filter(|value| !value.is_null()))
+            {
+                return value;
+            }
+        }
+        &Value::Null
     }
 
     pub fn write(&self, body: &mut String) {
-        let kind = self.row["kind"].as_str().unwrap_or("error");
+        let kind = self.row["kind"]
+            .as_str()
+            .or_else(|| self.row["payload"]["type"].as_str())
+            .or_else(|| self.row["payload"]["item"]["type"].as_str())
+            .or_else(|| self.row["type"].as_str())
+            .unwrap_or("error");
         write!(body, "**Error:** {}", super::inline_code(kind)).unwrap();
-        if let Some(code) = self.row["exit_code"].as_i64() {
+        let code = self.row["exit_code"]
+            .as_i64()
+            .or_else(|| self.row["payload"]["exit_code"].as_i64())
+            .or_else(|| self.row["payload"]["item"]["exit_code"].as_i64());
+        if let Some(code) = code {
             write!(body, " · exit {code}").unwrap();
         }
         let message = self.message();
@@ -197,11 +240,17 @@ pub(super) struct Errors<'a> {
 
 impl<'a> Errors<'a> {
     pub fn read(session: &'a Session, turns: &BTreeMap<usize, Vec<RoundResource<'a>>>) -> Self {
+        let codex = session.source.starts_with("codex:");
         let rows: Vec<_> = session
             .raw_records
             .iter()
             .filter(|(_, row)| {
-                is_error(row)
+                let error = if codex {
+                    is_error(row) || is_codex_error(row)
+                } else {
+                    is_error(row)
+                };
+                error
                     && !crate::session::id(&row["session_id"])
                         .as_deref()
                         .zip(session.native_id())
@@ -247,10 +296,23 @@ impl<'a> Errors<'a> {
         }
         let mut errors = Self::default();
         for (&line, row) in rows {
+            let nested = |key: &str| {
+                [
+                    row,
+                    &row["payload"],
+                    &row["metadata"],
+                    &row["payload"]["item"],
+                    &row["payload"]["turn_attribution"],
+                ]
+                .into_iter()
+                .find_map(|source| crate::session::id(source.get(key)?))
+            };
             let turn = crate::session::id(&row["origin_turn"])
-                .or_else(|| crate::session::id(&row["turn_id"]));
+                .or_else(|| crate::session::id(&row["turn_id"]))
+                .or_else(|| nested("turn_id"));
             let request = crate::session::id(&row["origin_request"])
-                .or_else(|| crate::session::id(&row["request_id"]));
+                .or_else(|| crate::session::id(&row["request_id"]))
+                .or_else(|| nested("request_id"));
             let address = owned_lines.get(&line).copied().or_else(|| {
                 if let Some(request) = request {
                     return requests.get(&(turn.as_deref(), request)).copied();

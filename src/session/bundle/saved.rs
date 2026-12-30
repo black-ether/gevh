@@ -21,6 +21,17 @@ pub(super) struct SavedSession {
 }
 
 impl SavedSession {
+    pub fn empty() -> Self {
+        Self {
+            root: PathBuf::new(),
+            id: None,
+            title: None,
+            turns: None,
+            last_answer: None,
+            artifacts: Vec::new(),
+        }
+    }
+
     pub fn read(session: &Session, recording: &Path) -> Self {
         let parent = recording.parent().unwrap_or_else(|| Path::new("."));
         let root = parent.canonicalize().unwrap_or_else(|_| parent.to_owned());

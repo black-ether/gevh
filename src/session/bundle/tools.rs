@@ -1,8 +1,8 @@
 use super::super::semantic::{Command, Content, Status};
 use super::{
-    gev, inline_code, line_count, link, seconds, source_ids, write_fenced, Export, FidelityNote,
-    Observation, Payloads, SavedSession, Session, SourceIds, Unavailable, COMMAND_CHARS,
-    RESULT_CHARS, RESULT_LINES,
+    codex, gev, inline_code, line_count, link, seconds, source_ids, write_fenced, Export,
+    FidelityNote, Observation, Payloads, SavedSession, Session, SourceIds, Unavailable,
+    COMMAND_CHARS, RESULT_CHARS, RESULT_LINES,
 };
 use crate::session::{id, ExecutionResource};
 use serde::Serialize;
@@ -46,6 +46,17 @@ impl CallEvidence<'_> {
             Self::Anonymous { call, .. } => super::slice::is_error(call),
         }
     }
+
+    pub fn failed_for(&self, session: &Session) -> bool {
+        if super::is_codex_session(session) {
+            match self {
+                Self::Execution(execution) => codex::execution_failed(*execution),
+                Self::Anonymous { .. } => self.failed(),
+            }
+        } else {
+            self.failed()
+        }
+    }
 }
 
 pub(super) struct CallDetails<'a> {
@@ -67,6 +78,7 @@ impl<'a> CallEvidence<'a> {
         saved: &SavedSession,
         payloads: &Payloads,
     ) -> CallDetails<'a> {
+        let codex = super::is_codex_session(session);
         let (execution, call, label, records) = match self {
             Self::Execution(execution) => (
                 Some(execution),
@@ -95,21 +107,61 @@ impl<'a> CallEvidence<'a> {
         };
         let invocation_id =
             source_records().find_map(|record| id(record.native.get("invocation_id")?));
-        let tool_call_id = execution.and_then(|execution| execution.call_id());
+        let tool_call_id = if codex {
+            execution.and_then(codex::execution_call_id)
+        } else {
+            execution.and_then(|execution| execution.call_id())
+        };
         let mut fidelity_notes = Vec::new();
         let end = commands
             .iter()
             .flat_map(|command| command.records())
             .filter(|record| record.event == "execution_end")
             .last();
-        let exit_code = end.and_then(|record| record.native.get("exit_code")?.as_i64());
-        let duration_ms = end.and_then(|record| record.duration_ms).or_else(|| {
-            execution?
-                .records()
+        let exit_code = if codex {
+            source_records()
+                .filter_map(|record| record.native.get("exit_code")?.as_i64())
+                .last()
+        } else {
+            end.and_then(|record| record.native.get("exit_code")?.as_i64())
+        };
+        let duration_ms = if codex {
+            let command_total: Vec<u64> = commands
                 .iter()
-                .rev()
-                .find_map(|record| record.duration_ms)
-        });
+                .flat_map(|command| command.records())
+                .filter_map(|record| record.duration_ms)
+                .collect();
+            execution
+                .and_then(|execution| {
+                    execution
+                        .records()
+                        .iter()
+                        .rev()
+                        .find_map(|record| record.duration_ms)
+                })
+                .or_else(|| {
+                    (!command_total.is_empty()).then(|| {
+                        command_total
+                            .iter()
+                            .fold(0u64, |sum, value| sum.saturating_add(*value))
+                    })
+                })
+                .or_else(|| {
+                    execution
+                        .and_then(|execution| execution.duration())
+                        .map(|(duration, _)| {
+                            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+                        })
+                })
+        } else {
+            end.and_then(|record| record.duration_ms).or_else(|| {
+                execution?
+                    .records()
+                    .iter()
+                    .rev()
+                    .find_map(|record| record.duration_ms)
+            })
+        };
         if call.is_none() {
             let reason = records
                 .iter()
@@ -135,22 +187,54 @@ impl<'a> CallEvidence<'a> {
             .find(|record| record.event == "retrieval")
             .and_then(|record| payloads.unavailable.get(&record.line))
             .copied();
-        let result = artifact_bytes
-            .or_else(|| {
-                let row = session.raw_record_value(end?.line)?;
-                row["observation"]
-                    .as_str()
-                    .map(|text| text.as_bytes().to_vec())
-            })
-            .or_else(|| {
+        let result = if codex {
+            artifact_bytes.or_else(|| {
                 execution?
                     .result()
-                    .map(|value| value_text(value).into_owned().into_bytes())
-            });
+                    .and_then(codex::result_text)
+                    .map(String::into_bytes)
+            })
+        } else {
+            artifact_bytes
+                .or_else(|| {
+                    let row = session.raw_record_value(end?.line)?;
+                    row["observation"]
+                        .as_str()
+                        .map(|text| text.as_bytes().to_vec())
+                })
+                .or_else(|| {
+                    execution?
+                        .result()
+                        .map(|value| value_text(value).into_owned().into_bytes())
+                })
+        };
         if let Some(reason) = retrieval_issue {
             fidelity_notes.push(FidelityNote::new("Retrieval payload", reason));
         } else if result.is_none() && !missing_artifact {
             fidelity_notes.push(FidelityNote::new("Tool result", Unavailable::Missing));
+        }
+        let mut call_source_ids = source_ids(session, source_records());
+        let mut result_ids = source_ids(
+            session,
+            source_records().filter(|record| {
+                if codex {
+                    record.event.ends_with("_output")
+                        || matches!(
+                            record.event.as_str(),
+                            "execution_end" | "native_result" | "retrieval" | "CommandExecution"
+                        )
+                } else {
+                    matches!(
+                        record.event.as_str(),
+                        "execution_end" | "native_result" | "retrieval"
+                    )
+                }
+            }),
+        );
+        if codex {
+            let turn = execution.and_then(|execution| execution.turn());
+            call_source_ids = super::with_turn_id(call_source_ids, turn);
+            result_ids = super::with_turn_id(result_ids, turn);
         }
         CallDetails {
             call,
@@ -160,16 +244,8 @@ impl<'a> CallEvidence<'a> {
             exit_code,
             duration_ms,
             fidelity_notes,
-            source_ids: source_ids(session, source_records()),
-            result_source_ids: source_ids(
-                session,
-                source_records().filter(|record| {
-                    matches!(
-                        record.event.as_str(),
-                        "execution_end" | "native_result" | "retrieval"
-                    )
-                }),
-            ),
+            source_ids: call_source_ids,
+            result_source_ids: result_ids,
         }
     }
 }

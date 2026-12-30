@@ -1,6 +1,7 @@
 //! Standalone gev transcript and its linked recording evidence.
 
 mod capture;
+mod codex;
 mod ndjson;
 mod saved;
 mod slice;
@@ -26,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use time::{OffsetDateTime, UtcOffset};
 use tools::{retrieval_query, round_calls, CallEvidence, CallIndex};
@@ -189,6 +190,29 @@ impl Export {
         );
         path
     }
+    fn system_codex(&mut self, parts: &codex::SystemParts) -> String {
+        let hash = digest(
+            &serde_json::to_vec(&(&parts.messages, &parts.tools)).expect("JSON system payload"),
+        );
+        if let Some(path) = self.systems.get(&hash) {
+            return path.clone();
+        }
+        let version = self.systems.len() + 1;
+        let path = if version == 1 {
+            "system.md".into()
+        } else {
+            format!("system-v{version}.md")
+        };
+        self.systems.insert(hash, path.clone());
+        self.spill(
+            path.clone(),
+            "system",
+            codex::system_document(parts).into_bytes(),
+            None,
+            None,
+        );
+        path
+    }
 }
 
 fn line_count(bytes: &[u8]) -> usize {
@@ -214,22 +238,78 @@ fn text_content(text: &Text<'_>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+const ID_KEYS: [&str; 16] = [
+    "record_seq",
+    "event_seq",
+    "seq",
+    "event_id",
+    "turn_id",
+    "request_id",
+    "response_id",
+    "tool_call_id",
+    "call_id",
+    "provider_call_id",
+    "invocation_id",
+    "execution_id",
+    "dispatch_id",
+    "retrieval_id",
+    "origin_turn",
+    "origin_request",
+];
+
+fn is_codex_session(session: &Session) -> bool {
+    session.source.starts_with("codex:")
+}
+
+fn codex_nested_values<'a>(row: &'a Value, key: &str) -> Vec<&'a Value> {
+    let payload = &row["payload"];
+    let mut values = Vec::new();
+    for source in [
+        row,
+        payload,
+        &row["metadata"],
+        &payload["item"],
+        &payload["turn_attribution"],
+        &payload["internal_chat_message_metadata_passthrough"],
+        &payload["latest_token_usage_record"],
+    ] {
+        if let Some(value) = source.get(key) {
+            values.push(value);
+        }
+    }
+    values
+}
+
+fn push_id(ids: &mut BTreeMap<&'static str, Vec<Value>>, key: &'static str, value: &Value) {
+    if !(value.as_str().is_some_and(|id| !id.is_empty()) || value.is_number()) {
+        return;
+    }
+    let values = ids.entry(key).or_default();
+    if !values.contains(value) {
+        values.push(value.clone());
+    }
+}
+
 fn source_ids<'a>(
     session: &Session,
     records: impl IntoIterator<Item = &'a Observation>,
 ) -> SourceIds {
-    collect_ids(records.into_iter().map(|record| {
-        (
-            Some(record),
-            session
-                .raw_record_value(record.line)
-                .unwrap_or(&Value::Null),
-        )
-    }))
+    collect_ids(
+        session,
+        records.into_iter().map(|record| {
+            (
+                Some(record),
+                session
+                    .raw_record_value(record.line)
+                    .unwrap_or(&Value::Null),
+            )
+        }),
+    )
 }
 
 fn line_source_ids(session: &Session, lines: impl IntoIterator<Item = usize>) -> SourceIds {
     collect_ids(
+        session,
         lines
             .into_iter()
             .filter_map(|line| Some((None, session.raw_record_value(line)?))),
@@ -237,42 +317,44 @@ fn line_source_ids(session: &Session, lines: impl IntoIterator<Item = usize>) ->
 }
 
 fn collect_ids<'a>(
+    session: &Session,
     rows: impl IntoIterator<Item = (Option<&'a Observation>, &'a Value)>,
 ) -> SourceIds {
-    let mut ids: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let codex = is_codex_session(session);
+    let mut ids: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
     for (record, row) in rows {
-        for key in [
-            "record_seq",
-            "event_seq",
-            "seq",
-            "event_id",
-            "turn_id",
-            "request_id",
-            "response_id",
-            "tool_call_id",
-            "call_id",
-            "provider_call_id",
-            "invocation_id",
-            "execution_id",
-            "dispatch_id",
-            "retrieval_id",
-            "origin_turn",
-            "origin_request",
-        ] {
-            let value = record
-                .and_then(|record| record.native.get(key))
-                .or_else(|| row.get(key));
-            if let Some(value) = value.filter(|value| {
-                value.as_str().is_some_and(|id| !id.is_empty()) || value.is_number()
-            }) {
-                let values = ids.entry(key).or_default();
-                if !values.contains(value) {
-                    values.push(value.clone());
+        for key in ID_KEYS {
+            if codex {
+                if let Some(value) = record.and_then(|record| record.native.get(key)) {
+                    push_id(&mut ids, key, value);
+                }
+                for value in codex_nested_values(row, key) {
+                    push_id(&mut ids, key, value);
+                }
+            } else {
+                let value = record
+                    .and_then(|record| record.native.get(key))
+                    .or_else(|| row.get(key));
+                if let Some(value) = value {
+                    push_id(&mut ids, key, value);
                 }
             }
         }
     }
     (!ids.is_empty()).then_some(ids)
+}
+
+fn with_turn_id(ids: SourceIds, turn: Option<&str>) -> SourceIds {
+    let Some(turn) = turn.filter(|turn| !turn.is_empty()) else {
+        return ids;
+    };
+    let mut ids = ids.unwrap_or_default();
+    let values = ids.entry("turn_id").or_default();
+    let value = json!(turn);
+    if !values.contains(&value) {
+        values.push(value);
+    }
+    Some(ids)
 }
 
 fn system_document(messages: Option<Vec<(&Value, &Value)>>, tools: Option<&Value>) -> String {
@@ -354,23 +436,71 @@ fn plural(count: usize, singular: &str) -> String {
     format!("{count} {singular}{}", if count == 1 { "" } else { "s" })
 }
 
-/// Import one gev recording, verifying its sidecars before semantic reduction.
+fn recording_is_codex(recording: &Path) -> io::Result<bool> {
+    let file = fs::File::open(recording)?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(recording
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rollout-")));
+    }
+    if let Ok(row) = serde_json::from_str::<Value>(line.trim()) {
+        if row["kind"].is_string() {
+            return Ok(false);
+        }
+        if row["type"].is_string() {
+            return Ok(true);
+        }
+    }
+    Ok(recording
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("rollout-")))
+}
+
+fn read_codex_session(recording: &Path) -> io::Result<Session> {
+    let recording = recording.canonicalize()?;
+    let mut reader = Ingestor::new_complete("codex", &recording)?;
+    read_recording(&mut reader, &recording)?;
+    Ok(reader.finish())
+}
+
+fn read_codex(recording: &Path) -> io::Result<(Session, SavedSession, Payloads)> {
+    let session = read_codex_session(recording)?;
+    Ok((session, SavedSession::empty(), Payloads::default()))
+}
+
+/// Import one recording, verifying Gev sidecars before semantic reduction.
 pub fn read(recording: &Path) -> io::Result<Bundle> {
     read_bundle(recording, &Slice::default())
 }
 
 pub fn read_bundle(recording: &Path, slice: &Slice) -> io::Result<Bundle> {
-    let (session, saved, payloads) = read_verified(recording)?;
+    let (session, saved, payloads) = if recording_is_codex(recording)? {
+        read_codex(recording)?
+    } else {
+        read_verified(recording)?
+    };
     Ok(render_markdown(&session, &saved, &payloads, slice, true)?.into_bundle())
 }
 
 pub fn read_markdown(recording: &Path, slice: &Slice) -> io::Result<String> {
-    let (session, saved, payloads) = read_verified(recording)?;
+    let (session, saved, payloads) = if recording_is_codex(recording)? {
+        read_codex(recording)?
+    } else {
+        read_verified(recording)?
+    };
     Ok(render_markdown(&session, &saved, &payloads, slice, false)?.transcript)
 }
 
 pub fn read_ndjson(recording: &Path, slice: &Slice) -> io::Result<String> {
-    let (session, saved, payloads) = read_verified(recording)?;
+    let (session, saved, payloads) = if recording_is_codex(recording)? {
+        read_codex(recording)?
+    } else {
+        read_verified(recording)?
+    };
     ndjson::render(&session, &saved, &payloads, slice)
 }
 
@@ -393,6 +523,17 @@ fn read_verified(recording: &Path) -> io::Result<(Session, SavedSession, Payload
 /// verified sidecars so unavailable evidence cannot enter the bundle model.
 pub fn render(session: &Session, recording: &Path) -> Bundle {
     let recording = std::path::absolute(recording).unwrap_or_else(|_| recording.to_owned());
+    if is_codex_session(session) {
+        return render_markdown(
+            session,
+            &SavedSession::empty(),
+            &Payloads::default(),
+            &Slice::default(),
+            true,
+        )
+        .expect("an unfiltered export has no addresses to validate")
+        .into_bundle();
+    }
     let saved = SavedSession::read(session, &recording);
     let mut payloads = Payloads::default();
     if session.raw_records.is_empty() {
@@ -538,6 +679,16 @@ struct RoundEvidence<'a> {
 }
 
 impl<'a> RoundEvidence<'a> {
+    fn read_codex() -> Self {
+        Self {
+            request: None,
+            response: None,
+            end: None,
+            fidelity_notes: Vec::new(),
+            response_redacted: false,
+        }
+    }
+
     fn read(round: RoundResource<'a>, payloads: &'a Payloads) -> Self {
         let start = request_records(round, "request_start").last();
         let end = request_records(round, "request_end").last();
@@ -580,29 +731,34 @@ fn round_text(
     saved: &SavedSession,
     evidence: &mut RoundEvidence<'_>,
 ) -> RoundText {
+    let codex = is_codex_session(session);
     let Content::Model(model) = round.model().content() else {
         unreachable!("round model")
     };
     let mut result = RoundText::default();
     if index == 0 {
-        result.user = turn_start(round)
-            .and_then(|record| {
-                let question = gev::user_question(session.raw_record_value(record.line)?)?;
-                Some(Passage::new(question.to_owned(), record.line))
-            })
-            .or_else(|| {
-                model
-                    .inputs
-                    .iter()
-                    .rev()
-                    .filter(|message| message.role == Role::User)
-                    .find_map(|message| {
-                        Some(Passage::new(
-                            text_content(&message.body)?,
-                            message.body.line,
-                        ))
-                    })
-            });
+        result.user = if codex {
+            codex::round_user(session, round).map(|(text, line)| Passage::new(text, line))
+        } else {
+            turn_start(round)
+                .and_then(|record| {
+                    let question = gev::user_question(session.raw_record_value(record.line)?)?;
+                    Some(Passage::new(question.to_owned(), record.line))
+                })
+                .or_else(|| {
+                    model
+                        .inputs
+                        .iter()
+                        .rev()
+                        .filter(|message| message.role == Role::User)
+                        .find_map(|message| {
+                            Some(Passage::new(
+                                text_content(&message.body)?,
+                                message.body.line,
+                            ))
+                        })
+                })
+        };
     }
     let executions: Vec<_> = round.executions().collect();
     for message in model.outputs {
@@ -640,24 +796,70 @@ fn round_text(
             }
         }
     }
-    let (parts, lines): (Vec<_>, Vec<_>) = model
-        .reasoning
-        .iter()
-        .filter_map(|value| Some((text_content(value)?, value.line)))
-        .unzip();
-    let text = parts.join("\n\n");
-    result.thinking = if text.is_empty() {
-        // Classic responses record reasoning alongside the answer.
-        evidence.response.and_then(|response| {
-            let text = response["reasoning"]
-                .as_str()
-                .filter(|text| !text.is_empty())?;
-            Some(Passage::new(text.to_owned(), evidence.end?.line))
-        })
+    if codex {
+        let reasoning = codex::round_reasoning(session, round);
+        result.thinking = reasoning.text.map(|text| Passage {
+            text,
+            lines: reasoning.lines,
+        });
+        if let Some(reason) = reasoning
+            .unavailable
+            .iter()
+            .copied()
+            .find(|reason| matches!(reason, Unavailable::Encrypted))
+            .or_else(|| reasoning.unavailable.first().copied())
+        {
+            evidence
+                .fidelity_notes
+                .push(FidelityNote::new("Thinking", reason));
+        }
     } else {
-        Some(Passage { text, lines })
-    };
+        let (parts, lines): (Vec<_>, Vec<_>) = model
+            .reasoning
+            .iter()
+            .filter_map(|value| Some((text_content(value)?, value.line)))
+            .unzip();
+        let text = parts.join("\n\n");
+        result.thinking = if text.is_empty() {
+            // Classic responses record reasoning alongside the answer.
+            evidence.response.and_then(|response| {
+                let text = response["reasoning"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())?;
+                Some(Passage::new(text.to_owned(), evidence.end?.line))
+            })
+        } else {
+            Some(Passage { text, lines })
+        };
+    }
     result
+}
+
+fn render_compaction(
+    body: &mut String,
+    export: &mut Export,
+    entry: &codex::CompactionEntry,
+    number: usize,
+) {
+    let mut label = Vec::new();
+    if let Some(previous) = &entry.previous {
+        label.push(previous.clone());
+    }
+    if let Some(window) = &entry.window {
+        label.push(window.clone());
+    }
+    if label.is_empty() {
+        writeln!(body, "## Compaction\n").unwrap();
+    } else {
+        writeln!(body, "## Compaction · {}\n", label.join(" → ")).unwrap();
+    }
+    if let Some(summary) = &entry.summary {
+        let path = format!("narration/compaction-{number}.md");
+        writeln!(body, "**Summary:** {}\n", link(&path)).unwrap();
+        export.spill(path, "compaction", summary.clone().into_bytes(), None, None);
+    } else {
+        body.push_str("No summary recorded.\n\n");
+    }
 }
 
 fn render_markdown(
@@ -667,6 +869,7 @@ fn render_markdown(
     slice: &Slice,
     bundled: bool,
 ) -> io::Result<Markdown> {
+    let codex = is_codex_session(session);
     let access = session.access();
     let mut export = Export {
         bundled,
@@ -679,7 +882,14 @@ fn render_markdown(
     let start_row = session
         .records
         .iter()
-        .find(|record| record.event == "session_start")
+        .find(|record| {
+            record.event
+                == if codex {
+                    "session_meta"
+                } else {
+                    "session_start"
+                }
+        })
         .and_then(|record| session.raw_record_value(record.line));
     let end_row = session
         .records
@@ -696,25 +906,43 @@ fn render_markdown(
         Errors::default()
     };
     let mut exported_turns = 0;
+    let compactions = if codex {
+        codex::compactions(session)
+    } else {
+        Vec::new()
+    };
+    let mut next_compaction = 0;
 
     for (turn, rounds) in &turns {
         let mut stats = TurnStats::default();
         let mut turn_usage = Usage::default();
         let parent = rounds[0].parent_turn();
-        let mut context_window = turn_start(rounds[0])
-            .and_then(|record| session.raw_record_value(record.line))
-            .and_then(window)
-            .or_else(|| start_row.and_then(window));
+        let mut context_window = if codex {
+            codex::start_window(session)
+        } else {
+            turn_start(rounds[0])
+                .and_then(|record| session.raw_record_value(record.line))
+                .and_then(window)
+                .or_else(|| start_row.and_then(window))
+        };
         let mut emitted_turn = false;
         for (index, &round) in rounds.iter().enumerate() {
             let number = index + 1;
             let round_usage = round.usage_value().map(Usage::recorded).unwrap_or_default();
-            context_window = round_window(round).or(context_window);
+            context_window = if codex {
+                codex::round_window(session, round).or(context_window)
+            } else {
+                round_window(round).or(context_window)
+            };
             if !slice.includes(*turn, number) {
                 stats.line(&round_usage, context_window, index == 0, None);
                 continue;
             }
-            let mut evidence = RoundEvidence::read(round, payloads);
+            let mut evidence = if codex {
+                RoundEvidence::read_codex()
+            } else {
+                RoundEvidence::read(round, payloads)
+            };
             let executions: Vec<_> = round.executions().collect();
             let calls = if slice.tools() {
                 round_calls(session, evidence.end, evidence.response, executions.clone())
@@ -724,13 +952,33 @@ fn render_markdown(
             let round_errors = errors.get(*turn, number);
             if slice.only == Some(Only::Failures)
                 && round_errors.is_empty()
-                && !calls.iter().any(CallEvidence::failed)
+                && !calls.iter().any(|call| call.failed_for(session))
             {
                 stats.line(&round_usage, context_window, index == 0, None);
                 continue;
             }
             emitted_turn = true;
             let address = format!("t{turn}-r{number}");
+            if codex {
+                let round_line = round
+                    .model()
+                    .records()
+                    .iter()
+                    .map(|record| record.line)
+                    .min()
+                    .unwrap_or(usize::MAX);
+                while next_compaction < compactions.len()
+                    && compactions[next_compaction].line < round_line
+                {
+                    render_compaction(
+                        &mut body,
+                        &mut export,
+                        &compactions[next_compaction],
+                        next_compaction + 1,
+                    );
+                    next_compaction += 1;
+                }
+            }
             writeln!(body, "## Turn {turn} · Round {number}\n").unwrap();
             let text = if slice.narration() {
                 round_text(
@@ -748,11 +996,18 @@ fn render_markdown(
             if let Some(user) = text.user {
                 writeln!(body, "\u{f007} **User:** {}\n", user.text).unwrap();
             }
-            let system = evidence
-                .request
-                .filter(|_| bundled)
-                .filter(|request| request["messages"].is_array())
-                .map(|request| export.system(Some(request)));
+            let system = if codex {
+                bundled.then(|| {
+                    let parts = codex::system_parts(session, round);
+                    export.system_codex(&parts)
+                })
+            } else {
+                evidence
+                    .request
+                    .filter(|_| bundled)
+                    .filter(|request| request["messages"].is_array())
+                    .map(|request| export.system(Some(request)))
+            };
             if let Some(path) = &system {
                 if slice.whole_round()
                     && previous_system
@@ -774,9 +1029,14 @@ fn render_markdown(
                     error.write(&mut body);
                 }
             }
+            let round_source_ids = if codex {
+                with_turn_id(source_ids(session, round.model().records()), round.turn())
+            } else {
+                source_ids(session, round.model().records())
+            };
             export.rounds.push(RoundIndex {
                 address: address.clone(),
-                source_ids: source_ids(session, round.model().records()),
+                source_ids: round_source_ids,
                 system,
                 fidelity_notes: if slice.whole_round() {
                     evidence.fidelity_notes
@@ -815,7 +1075,11 @@ fn render_markdown(
                 )
                 .max();
             let start = request_records(round, "request_start").find_map(timestamp);
-            let round_elapsed = start.zip(end).and_then(|(start, end)| elapsed(start, end));
+            let round_elapsed = if codex {
+                codex::round_elapsed(session, round)
+            } else {
+                start.zip(end).and_then(|(start, end)| elapsed(start, end))
+            };
             export.tools(&mut body, session, saved, payloads, Some(&address), calls);
             for answer in text.answers {
                 writeln!(body, "{}\n", answer.text).unwrap();
@@ -853,6 +1117,17 @@ fn render_markdown(
         }
         usage.add(&turn_usage);
     }
+    if codex && !slice.is_active() {
+        while next_compaction < compactions.len() {
+            render_compaction(
+                &mut body,
+                &mut export,
+                &compactions[next_compaction],
+                next_compaction + 1,
+            );
+            next_compaction += 1;
+        }
+    }
 
     let unassociated: Vec<_> = access
         .executions()
@@ -872,22 +1147,34 @@ fn render_markdown(
                 .collect(),
         );
     }
-    if bundled && !slice.is_active() {
+    if bundled && !slice.is_active() && !codex {
         saved.write_context(&mut export, &mut body);
     }
     if bundled && export.systems.is_empty() {
-        export.system(None);
+        if codex {
+            export.system_codex(&codex::SystemParts {
+                messages: Vec::new(),
+                tools: None,
+            });
+        } else {
+            export.system(None);
+        }
     }
     if let Some(row) = end_row.filter(|_| !slice.is_active()) {
         usage.prefer(Usage::recorded(&row["usage"]));
     }
+    let codex_title = codex.then(|| codex::title(session)).flatten();
     let resolved_title = session.resolved_title();
-    let title = session
-        .metadata
-        .title
-        .text()
-        .or(saved.title.as_deref())
-        .or(resolved_title.text());
+    let title = if codex {
+        codex_title.as_deref()
+    } else {
+        session
+            .metadata
+            .title
+            .text()
+            .or(saved.title.as_deref())
+            .or(resolved_title.text())
+    };
     let id = session.native_id().or(saved.id.as_deref());
     let span = session.recorded_span();
     let session_bound = |event: &str| {
@@ -922,6 +1209,18 @@ fn render_markdown(
             })
             .unwrap_or("?")
     };
+    let (provider, model) = if codex {
+        (
+            codex::provider(session).unwrap_or_else(|| "?".into()),
+            codex::model(session).unwrap_or_else(|| "?".into()),
+        )
+    } else {
+        (
+            request_field("provider").to_owned(),
+            request_field("model").to_owned(),
+        )
+    };
+    let harness = if codex { "codex" } else { "gev" };
     let mut transcript = format!(
         "# {}",
         title
@@ -938,8 +1237,8 @@ fn render_markdown(
         };
         write!(
             transcript,
-            "\n\ngev · Session {} · Started {started} CST · Duration {duration}\n\n{} | {} · {} · {} · {}",
-            id.map_or("?".into(), inline_code), request_field("provider"), request_field("model"),
+            "\n\n{harness} · Session {} · Started {started} CST · Duration {duration}\n\n{provider} | {model} · {} · {} · {}",
+            id.map_or("?".into(), inline_code),
             plural(turns, "turn"), plural(export.rounds.len(), "round"), plural(export.calls.len(), "tool call"),
         ).unwrap();
     }
@@ -968,10 +1267,13 @@ fn render_markdown(
         });
     }
     let mut manifest = json!({
-        "schema": "transcript-bundle/0", "harness": "gev", "session": id, "title": title,
+        "schema": "transcript-bundle/0", "harness": harness, "session": id, "title": title,
         "inline_limits": { "command_chars": COMMAND_CHARS, "command_lines": 1, "result_chars": RESULT_CHARS, "result_lines": RESULT_LINES },
         "items": export.items, "rounds": export.rounds, "calls": export.calls,
     });
+    if codex && !codex::unknown_record_counts(session).is_empty() {
+        manifest["fidelity_notes"] = json!([codex::manifest_unknown_notes(session)]);
+    }
     if slice.is_active() {
         manifest["selection"] = slice.manifest();
     }

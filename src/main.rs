@@ -47,6 +47,7 @@ struct Options {
     gev: Option<PathBuf>,
     no_osc8: bool,
     source: Option<(String, PathBuf)>,
+    session_adapter: Option<String>,
     list_sessions: bool,
     sessions_root: Option<PathBuf>,
     limit: Option<usize>,
@@ -62,7 +63,7 @@ impl Options {
     fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, &'static str> {
         let mut options = Self::default();
         let mut args = args.peekable();
-        let mut gev_without_source = false;
+        let mut adapter_without_source = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--headless") => options.headless = true,
@@ -120,32 +121,33 @@ impl Options {
                 Some("--gev") if options.gev.is_none() => {
                     options.gev = Some(args.next().ok_or("expected --gev FILE")?.into())
                 }
-                Some("--session") if options.source.is_none() && !gev_without_source => {
+                Some("--session") if options.session_adapter.is_none() => {
                     let adapter = args.next().ok_or("expected --session codex|gev FILE")?;
                     if adapter != "codex" && adapter != "gev" {
                         return Err("unsupported adapter, expected codex or gev");
                     }
-                    if adapter == "gev"
-                        && args.peek().is_none_or(|next| {
-                            matches!(
-                                next.to_str(),
-                                Some("--list" | "--sessions-root" | "--limit")
-                            )
-                        })
-                    {
-                        gev_without_source = true;
+                    let adapter = adapter.to_string_lossy().into_owned();
+                    if args.peek().is_none_or(|next| {
+                        matches!(
+                            next.to_str(),
+                            Some("--list" | "--sessions-root" | "--limit")
+                        )
+                    }) {
+                        adapter_without_source = Some(adapter.clone());
                     } else {
                         let path = args.next().ok_or("missing session file")?;
-                        options.source =
-                            Some((adapter.to_string_lossy().into_owned(), path.into()));
+                        options.source = Some((adapter.clone(), path.into()));
                     }
+                    options.session_adapter = Some(adapter);
                 }
                 _ => return Err("unexpected argument, see gevh --help"),
             }
         }
         if options.list_sessions {
-            if !gev_without_source {
-                return Err("--list requires --session gev without a file, directory, or prefix");
+            if adapter_without_source.is_none() {
+                return Err(
+                    "--list requires --session gev|codex without a file, directory, or prefix",
+                );
             }
             if options.headless
                 || options.gev.is_some()
@@ -157,25 +159,26 @@ impl Options {
                 || options.output.is_some()
                 || options.transcript.is_active()
             {
-                return Err("unexpected option for --session gev --list");
+                return Err("unexpected option for --session gev|codex --list");
             }
             return Ok(options);
         }
-        if gev_without_source {
-            return Err("missing Gev session file, directory, or prefix");
+        if let Some(adapter) = adapter_without_source {
+            return Err(if adapter == "codex" {
+                "missing Codex session file or prefix"
+            } else {
+                "missing Gev session file, directory, or prefix"
+            });
         }
         if options.limit.is_some() {
-            return Err("--limit requires --session gev --list");
+            return Err("--limit requires --session gev|codex --list");
         }
-        let gev_export = options.export_transcript
-            && matches!(&options.source, Some((adapter, _)) if adapter == "gev");
-        if options.sessions_root.is_some() && !gev_export {
-            return Err("--sessions-root requires Gev session listing or transcript export");
+        let exporting = options.export_transcript && options.source.is_some();
+        if options.sessions_root.is_some() && !exporting {
+            return Err("--sessions-root requires session listing or transcript export");
         }
-        if options.transcript.is_active() && !gev_export {
-            return Err(
-                "--select, --only, --format, and --max-bytes require Gev transcript export",
-            );
+        if options.transcript.is_active() && !exporting {
+            return Err("--select, --only, --format, and --max-bytes require transcript export");
         }
         if options.bundle
             && (options.transcript.format.is_some() || options.transcript.max_bytes.is_some())
@@ -219,8 +222,10 @@ impl Options {
         if options.output.is_some() && !options.export_transcript {
             return Err("--output requires --export-transcript");
         }
-        if options.bundle && (!gev_export || options.output.is_none()) {
-            return Err("--bundle requires --session gev FILE --export-transcript --output DIR");
+        if options.bundle && (options.source.is_none() || options.output.is_none()) {
+            return Err(
+                "--bundle requires --session codex|gev FILE --export-transcript --output DIR",
+            );
         }
         Ok(options)
     }
@@ -286,7 +291,7 @@ fn session_arguments_and_sources() {
         "--export-transcript",
         "--bundle",
         "--session gev file --export-transcript --bundle",
-        "--session codex file --export-transcript --bundle --output directory",
+        "--session codex file --export-transcript --bundle",
         "--session gev file --bundle --output directory",
         "--session codex tests/fixtures/codex.jsonl --output out.md",
         "--session codex tests/fixtures/codex.jsonl --export-transcript --output",
@@ -295,7 +300,6 @@ fn session_arguments_and_sources() {
         "--session gev file --list",
         "--session gev --list --limit -1",
         "--session gev file --export-transcript --limit 1",
-        "--session codex file --export-transcript --sessions-root directory",
         "--session gev file --sessions-root directory",
     ] {
         assert!(parse(invalid).is_err());
@@ -310,6 +314,19 @@ fn session_arguments_and_sources() {
             .unwrap()
             .bundle
     );
+    assert!(
+        parse("--session codex file --export-transcript --bundle --output directory")
+            .unwrap()
+            .bundle
+    );
+    assert!(
+        parse("--session codex file --export-transcript --sessions-root directory")
+            .unwrap()
+            .export_transcript
+    );
+    let codex_list = parse("--session codex --limit 1 --sessions-root directory --list").unwrap();
+    assert!(codex_list.list_sessions);
+    assert_eq!(codex_list.session_adapter.as_deref(), Some("codex"));
     let list = parse("--session gev --limit 1 --sessions-root directory --list").unwrap();
     assert!(list.list_sessions);
     assert_eq!(list.limit, Some(1));
@@ -390,7 +407,8 @@ fn cap_transcript(
     Ok(content)
 }
 
-fn export_gev_transcript(
+fn export_transcript_options(
+    adapter: &str,
     path: &std::path::Path,
     options: &Options,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -405,7 +423,9 @@ fn export_gev_transcript(
     let content = match format {
         TranscriptFormat::Ndjson => bundle::read_ndjson(path, &slice)?,
         TranscriptFormat::Markdown if slice.is_active() => bundle::read_markdown(path, &slice)?,
-        TranscriptFormat::Markdown => gevh::session::import("gev", path)?.markdown().transcript(),
+        TranscriptFormat::Markdown => gevh::session::import(adapter, path)?
+            .markdown()
+            .transcript(),
     };
     let content = cap_transcript(content, view.max_bytes, format)?;
     if let Some(destination) = options
@@ -441,12 +461,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                   attach fullscreen (Ctrl+] to detach)\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
              Gev transcript export accepts events.jsonl, its directory, or a unique prefix of a session ID or directory name.\n\
+             Codex transcript export accepts a rollout file or a unique prefix of a session ID or rollout filename.\n\
              gevh --session gev --list [--sessions-root DIR] [--limit N]\n\
-             Listing and prefix lookup use --sessions-root DIR, GEV_AI_LOG_DIR, or ~/.gev/sessions.\n\
-             gevh --session gev <events.jsonl> --export-transcript --bundle --output <dir>\n\
-             Gev exports accept --select LIST (t1,t2-r1,t3-r1..r4) and --only narration|tools|failures.\n\
-             Gev single-file exports accept --format markdown|ndjson and --max-bytes N.\n\
-             With these Gev options, single-file output defaults to stdout (also --output -).\n\
+             gevh --session codex --list [--sessions-root DIR] [--limit N]\n\
+             Listing and prefix lookup use --sessions-root DIR; default roots are GEV_AI_LOG_DIR or ~/.gev/sessions for Gev,\n\
+             and CODEX_HOME/sessions or ~/.codex/sessions for Codex.\n\
+             gevh --session gev|codex <file> --export-transcript --bundle --output <dir>\n\
+             Transcript exports accept --select LIST (t1,t2-r1,t3-r1..r4) and --only narration|tools|failures.\n\
+             Single-file exports accept --format markdown|ndjson and --max-bytes N.\n\
+             With these options, single-file output defaults to stdout (also --output -).\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
@@ -456,11 +479,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let options = Options::parse(args.into_iter())?;
     if options.list_sessions {
-        discovery::write_list(
-            io::stdout().lock(),
-            options.sessions_root.as_deref(),
-            options.limit,
-        )?;
+        match options.session_adapter.as_deref() {
+            Some("codex") => discovery::write_codex_list(
+                io::stdout().lock(),
+                options.sessions_root.as_deref(),
+                options.limit,
+            )?,
+            _ => discovery::write_list(
+                io::stdout().lock(),
+                options.sessions_root.as_deref(),
+                options.limit,
+            )?,
+        }
         return Ok(());
     }
     if options.headless {
@@ -476,7 +506,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resolved = discovery::export_input(path, options.sessions_root.as_deref())?;
             resolved.as_path()
         } else {
-            path.as_path()
+            resolved = discovery::codex_export_input(path, options.sessions_root.as_deref())?;
+            resolved.as_path()
         };
         if !path.metadata()?.is_file() {
             return Err(std::io::Error::new(
@@ -486,7 +517,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         if options.bundle || options.transcript.is_active() {
-            return export_gev_transcript(path, &options);
+            return export_transcript_options(adapter, path, &options);
         }
         let session = gevh::session::import(adapter, path)?;
         let destination = match &options.output {

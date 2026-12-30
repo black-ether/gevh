@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 pub(super) enum Unavailable {
     Missing,
     Redacted,
+    Encrypted,
     HashMismatch,
     Malformed,
     NoContent,
@@ -29,6 +30,7 @@ impl FidelityNote {
         let reason = match self.reason {
             Unavailable::Missing => "missing or not recorded",
             Unavailable::Redacted => "redacted",
+            Unavailable::Encrypted => "encrypted",
             Unavailable::HashMismatch => "recorded hash does not match",
             Unavailable::Malformed => "malformed",
             Unavailable::NoContent => "no answer content recorded",
