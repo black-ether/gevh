@@ -440,7 +440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              gevh attach <selector> [--instance <prefix>]\n  \
                                   attach fullscreen (Ctrl+] to detach)\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
-             Gev transcript export accepts events.jsonl, its directory, or a unique session ID prefix.\n\
+             Gev transcript export accepts events.jsonl, its directory, or a unique prefix of a session ID or directory name.\n\
              gevh --session gev --list [--sessions-root DIR] [--limit N]\n\
              Listing and prefix lookup use --sessions-root DIR, GEV_AI_LOG_DIR, or ~/.gev/sessions.\n\
              gevh --session gev <events.jsonl> --export-transcript --bundle --output <dir>\n\

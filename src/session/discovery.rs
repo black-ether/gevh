@@ -183,7 +183,7 @@ pub fn write_list(
     Ok(())
 }
 
-/// Resolve an existing path or a bare session ID prefix to its event file.
+/// Resolve an existing path or a prefix of a session ID or directory name to its event file.
 pub fn export_input(input: &Path, override_root: Option<&Path>) -> io::Result<PathBuf> {
     match input.metadata() {
         Ok(metadata) if metadata.is_dir() => {
@@ -214,12 +214,18 @@ pub fn export_input(input: &Path, override_root: Option<&Path>) -> io::Result<Pa
     let Some(prefix) = input.to_str() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "expected a UTF-8 Gev session ID prefix",
+            "expected a UTF-8 Gev session prefix",
         ));
     };
     let mut matching: Vec<_> = entries(&root)?
         .into_iter()
-        .filter(|entry| entry.id.starts_with(prefix))
+        .filter(|entry| {
+            entry.id.starts_with(prefix)
+                || entry
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(prefix.as_bytes()))
+        })
         .collect();
     match matching.as_mut_slice() {
         [entry] => Ok(entry.path.join(EVENTS)),
@@ -231,16 +237,19 @@ pub fn export_input(input: &Path, override_root: Option<&Path>) -> io::Result<Pa
             ),
         )),
         many => {
-            many.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-            let ids = many
+            many.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
+            let matches = many
                 .iter()
-                .map(|entry| entry.id.as_str())
+                .map(|entry| {
+                    let name = entry.path.file_name().unwrap_or_default();
+                    format!("{} ({})", entry.id, name.to_string_lossy())
+                })
                 .collect::<Vec<_>>();
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "Gev session prefix '{prefix}' is ambiguous, matches {}",
-                    ids.join(", ")
+                    matches.join(", ")
                 ),
             ))
         }

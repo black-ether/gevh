@@ -173,8 +173,8 @@ fn roots_follow_override_environment_and_default_and_allow_empty_roots() {
 fn export_resolves_unique_prefix_and_reports_ambiguous_and_missing() {
     let temp = TestDir::new();
     let root = temp.0.join("sessions");
-    let selected = root.join("one");
-    let other = root.join("two");
+    let selected = root.join("20261225-051643-abc111");
+    let other = root.join("20261225-051644-abc222");
     let ts = "2026-12-30T10:00:00Z";
     let event_file = write_session(&selected, "abc111", ts);
     write_session(&other, "abc222", ts);
@@ -198,23 +198,32 @@ fn export_resolves_unique_prefix_and_reports_ambiguous_and_missing() {
 
     for (bundle, relative) in [(false, ""), (true, "transcript.md")] {
         let via_prefix = if bundle { "prefix-bundle" } else { "prefix.md" };
+        let via_name = if bundle { "name-bundle" } else { "name.md" };
         let via_path = if bundle { "path-bundle" } else { "path.md" };
         assert_success(&run(Path::new("abc11"), via_prefix, bundle));
+        assert_success(&run(Path::new("20261225-051643"), via_name, bundle));
         assert_success(&run(&event_file, via_path, bundle));
         let result = |dest| {
             let path = temp.0.join(dest);
             fs::read(if bundle { path.join(relative) } else { path }).unwrap()
         };
         assert_eq!(result(via_prefix), result(via_path));
+        assert_eq!(result(via_name), result(via_path));
     }
     let error = |input| {
         let output = run(Path::new(input), "failed.md", false);
         assert!(!output.status.success());
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
-    let ambiguous = error("abc");
-    for term in ["ambiguous", "abc111", "abc222"] {
-        assert!(ambiguous.contains(term), "{ambiguous}");
+    for prefix in ["abc", "20261225-05164"] {
+        let ambiguous = error(prefix);
+        for term in [
+            "ambiguous",
+            "abc111 (20261225-051643-abc111)",
+            "abc222 (20261225-051644-abc222)",
+        ] {
+            assert!(ambiguous.contains(term), "{ambiguous}");
+        }
     }
     let missing = error("xyz");
     assert!(
@@ -230,12 +239,48 @@ fn export_resolves_unique_prefix_and_reports_ambiguous_and_missing() {
 }
 
 #[test]
+fn export_combines_directory_and_id_matches_once_per_session() {
+    let temp = TestDir::new();
+    let root = temp.0.join("sessions");
+    let ts = "2026-12-30T10:00:00Z";
+    write_session(&root.join("recording"), "abc111", ts);
+    write_session(&root.join("abc-copied"), "def222", ts);
+    write_session(&root.join("same-key-directory"), "same-key-id", ts);
+    fs::create_dir(root.join("same-key-without-events")).unwrap();
+    let run = |prefix: &str, output: &str| {
+        temp.command()
+            .args([
+                prefix,
+                "--export-transcript",
+                "--output",
+                output,
+                "--sessions-root",
+            ])
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+
+    let conflict = run("abc", "conflict.md");
+    assert!(!conflict.status.success());
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    for term in ["ambiguous", "abc111 (recording)", "def222 (abc-copied)"] {
+        assert!(error.contains(term), "{error}");
+    }
+    assert!(!temp.0.join("conflict.md").exists());
+    assert_success(&run("same-key", "unique.md"));
+    assert!(fs::read_to_string(temp.0.join("unique.md"))
+        .unwrap()
+        .contains("same-key-id"));
+}
+
+#[test]
 fn export_prefers_existing_file_or_directory_to_matching_prefix() {
     let temp = TestDir::new();
     let root = temp.0.join("sessions");
     let ts = "2026-12-30T10:00:00Z";
     write_session(&root.join("one"), "file-prefix", ts);
-    write_session(&root.join("two"), "dir-prefix", ts);
+    write_session(&root.join("dir-copy"), "other-id", ts);
     write_session(&root.join("three"), "missing-prefix", ts);
     let local_file = write_session(&temp.0.join("local"), "local-file", ts);
     fs::rename(local_file, temp.0.join("file")).unwrap();
