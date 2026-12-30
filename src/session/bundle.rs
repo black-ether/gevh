@@ -1262,17 +1262,28 @@ fn render_markdown(
         };
         write!(
             transcript,
-            "\n\n{harness} · Session {} · Started {started} CST · Duration {duration}\n\n{provider} | {model} · {} · {} · {}",
+            "\n\n{harness} · Session {}\nStarted {started} CST · Duration {duration}\n{provider} | {model} · {} · {} · {}",
             id.map_or("?".into(), inline_code),
             plural(turns, "turn"), plural(export.rounds.len(), "round"), plural(export.calls.len(), "tool call"),
         ).unwrap();
     }
-    let usage_line = usage.summary();
-    if slice.whole_round() && !usage_line.is_empty() {
-        write!(transcript, "\n{usage_line}").unwrap();
-    }
-    if let Some((input, window)) = peak.filter(|_| slice.whole_round()) {
-        write!(transcript, "\n{}", context_summary(input, window)).unwrap();
+    if slice.whole_round() {
+        let mut stats = Vec::new();
+        let input = usage.input_summary();
+        if !input.is_empty() {
+            stats.push(input);
+        }
+        let output = usage.output_summary();
+        if !output.is_empty() {
+            stats.push(output);
+        }
+        if let Some((input, window)) = peak {
+            stats.push(context_summary(input, window));
+        }
+        if !stats.is_empty() {
+            transcript.push_str("\n\n");
+            transcript.push_str(&stats.join("\n"));
+        }
     }
     if bundled {
         transcript.push_str("\n\n[system](system.md) · [manifest](manifest.json)\n");

@@ -53,7 +53,7 @@ impl Usage {
         self.cost = recorded.cost.or(self.cost);
     }
 
-    pub fn summary(&self) -> String {
+    pub fn input_summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(input) = self.input {
             parts.push(format!("input {}", compact(input, false)));
@@ -80,6 +80,11 @@ impl Usage {
             }
             parts.push(text);
         }
+        parts.join(" · ")
+    }
+
+    pub fn output_summary(&self) -> String {
+        let mut parts = Vec::new();
         let reasoning = self
             .reasoning
             .map(|count| format!("reasoning {}", compact(count, false)));

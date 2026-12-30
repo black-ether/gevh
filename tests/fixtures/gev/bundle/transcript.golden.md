@@ -1,9 +1,11 @@
 # Fixture bundle
 
-gev · Session `bundle-fixture` · Started 2026-12-30 00:00:00.000 CST · Duration 7.250s
-
+gev · Session `bundle-fixture`
+Started 2026-12-30 00:00:00.000 CST · Duration 7.250s
 Fixture | fixture-model · 2 turns · 4 rounds · 3 tool calls
-input 9.4k · fresh 3.5k · cache read 5.8k (62% hit) · output 972 (reasoning 30) · $0.0020
+
+input 9.4k · fresh 3.5k · cache read 5.8k (62% hit)
+output 972 (reasoning 30) · $0.0020
 context peak 7.3k / 1.0M (0.7%)
 
 [system](system.md) · [manifest](manifest.json)

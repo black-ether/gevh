@@ -1,9 +1,11 @@
 # Inspect the fixture.
 
-codex · Session `codex-bundle-fixture` · Started 2026-12-30 00:00:00.000 CST · Duration 0.710s
-
+codex · Session `codex-bundle-fixture`
+Started 2026-12-30 00:00:00.000 CST · Duration 0.710s
 fixture-provider | fixture-model · 2 turns · 3 rounds · 2 tool calls
-input 3.7k · fresh 1.7k · cache read 2k (54% hit) · output 240 (reasoning 60)
+
+input 3.7k · fresh 1.7k · cache read 2k (54% hit)
+output 240 (reasoning 60)
 context peak 1.5k
 
 [system](system.md) · [manifest](manifest.json)
