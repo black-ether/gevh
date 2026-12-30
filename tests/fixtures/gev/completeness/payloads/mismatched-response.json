@@ -1,0 +1,1 @@
+{"content":"Mismatched fake answer text","reasoning":"Mismatched fake thinking text","native":{"tool_calls":[{"provider_call_id":"bogus","name":"shell","arguments":"{\"command\": \"echo bogus\"}","ordinal":0}]}}

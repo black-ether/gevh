@@ -1,15 +1,14 @@
 use super::super::semantic::{Command, Content};
 use super::{
-    gev, inline_code, line_count, link, seconds, source_ids, write_fenced, Export, Observation,
-    Session, SourceIds, COMMAND_CHARS, RESULT_CHARS, RESULT_LINES,
+    gev, inline_code, line_count, link, seconds, source_ids, write_fenced, Export, FidelityNote,
+    Observation, Payloads, SavedSession, Session, SourceIds, Unavailable, COMMAND_CHARS,
+    RESULT_CHARS, RESULT_LINES,
 };
-use crate::session::ExecutionResource;
+use crate::session::{id, ExecutionResource};
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::Path;
 
 #[derive(Serialize)]
 pub(super) struct CallIndex {
@@ -23,6 +22,8 @@ pub(super) struct CallIndex {
     result_inline: bool,
     exit_code: Option<i64>,
     duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fidelity_notes: Vec<FidelityNote>,
 }
 
 pub(super) enum CallEvidence<'a> {
@@ -38,7 +39,8 @@ impl Export {
         &mut self,
         body: &mut String,
         session: &Session,
-        recording: &Path,
+        saved: &SavedSession,
+        payloads: &Payloads,
         round: Option<&str>,
         calls: Vec<CallEvidence<'_>>,
     ) {
@@ -48,6 +50,7 @@ impl Export {
         let mut summary = Vec::new();
         let mut links = Vec::new();
         let mut inline_results = Vec::new();
+        let mut unavailable = String::new();
         for (index, evidence) in calls.into_iter().enumerate() {
             let number = index + 1;
             let address = format!("{}-call{number}", round.unwrap_or("unassociated"));
@@ -72,6 +75,15 @@ impl Export {
                 .into_iter()
                 .flat_map(|execution| execution.commands())
                 .collect();
+            let source_records = || {
+                records
+                    .iter()
+                    .chain(commands.iter().flat_map(|command| command.records()))
+            };
+            let invocation_id =
+                source_records().find_map(|record| id(record.native.get("invocation_id")?));
+            let tool_call_id = execution.and_then(|execution| execution.call_id());
+            let mut fidelity_notes = Vec::new();
             let end = commands
                 .iter()
                 .flat_map(|command| command.records())
@@ -107,6 +119,13 @@ impl Export {
                     Some(path)
                 }
                 None => {
+                    let reason = records
+                        .iter()
+                        .filter(|record| record.event == "request_end")
+                        .find_map(|record| payloads.unavailable.get(&record.line))
+                        .copied()
+                        .unwrap_or(Unavailable::Missing);
+                    fidelity_notes.push(FidelityNote::new("Tool call", reason));
                     if index == 0 {
                         summary.push(label.to_owned());
                     }
@@ -118,8 +137,22 @@ impl Export {
             summary.push(format!("call{number} exit {exit} / {duration}"));
 
             let artifact = end.and_then(|record| record.native.get("artifact"));
-            let result = artifact
-                .and_then(|artifact| artifact_bytes(recording, artifact))
+            let state_path = saved.artifact(invocation_id.as_deref(), tool_call_id.as_deref());
+            let artifact_bytes = saved.artifact_bytes(
+                state_path,
+                artifact.and_then(|value| value["path"].as_str()),
+            );
+            let missing_artifact =
+                (state_path.is_some() || artifact.is_some()) && artifact_bytes.is_none();
+            if missing_artifact {
+                fidelity_notes.push(FidelityNote::new("Overflow artifact", Unavailable::Missing));
+            }
+            let retrieval_issue = records
+                .iter()
+                .find(|record| record.event == "retrieval")
+                .and_then(|record| payloads.unavailable.get(&record.line))
+                .copied();
+            let result = artifact_bytes
                 .or_else(|| {
                     let row = session.raw_record_value(end?.line)?;
                     row["observation"]
@@ -131,6 +164,11 @@ impl Export {
                         .result()
                         .map(|value| value_text(value).into_owned().into_bytes())
                 });
+            if let Some(reason) = retrieval_issue {
+                fidelity_notes.push(FidelityNote::new("Retrieval payload", reason));
+            } else if result.is_none() && !missing_artifact {
+                fidelity_notes.push(FidelityNote::new("Tool result", Unavailable::Missing));
+            }
             let mut result_inline = false;
             let result_path = result.and_then(|bytes| {
                 if let Some(text) = inline_result(&bytes) {
@@ -143,16 +181,14 @@ impl Export {
                 self.spill(path.clone(), "result", bytes, exit_code, duration_ms);
                 Some(path)
             });
-            let source_ids = source_ids(
-                session,
-                records
-                    .iter()
-                    .chain(commands.iter().flat_map(|command| command.records())),
-            );
+            let source_ids = source_ids(session, source_records());
+            for note in &fidelity_notes {
+                note.write(&mut unavailable, &format!("{address} · "));
+            }
             self.calls.push(CallIndex {
                 address,
                 round: round.map(str::to_owned),
-                tool_call_id: execution.and_then(|execution| execution.call_id()),
+                tool_call_id,
                 source_ids,
                 call_path,
                 result_path,
@@ -160,6 +196,7 @@ impl Export {
                 result_inline,
                 exit_code,
                 duration_ms,
+                fidelity_notes,
             });
         }
         write!(body, "**Tools:** {}", summary.join(" · ")).unwrap();
@@ -167,6 +204,7 @@ impl Export {
             write!(body, "\\\n{}", links.join(" · ")).unwrap();
         }
         body.push_str("\n\n");
+        body.push_str(&unavailable);
         for (address, result) in inline_results {
             writeln!(body, "{address}\n").unwrap();
             write_fenced(body, &result, "text");
@@ -314,30 +352,6 @@ fn command_preview(text: &str) -> String {
     let start: String = chars[..edge].iter().collect();
     let end: String = chars[chars.len() - edge..].iter().collect();
     format!("{start}…{end}")
-}
-
-fn artifact_bytes(recording: &Path, artifact: &Value) -> Option<Vec<u8>> {
-    let path = artifact["path"].as_str()?;
-    let filename = path
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !matches!(*name, "" | "." | ".."))?;
-    let parent = recording.parent()?;
-    let local_root = parent.canonicalize().ok()?.join("artifacts");
-    let local = local_root
-        .join(filename)
-        .canonicalize()
-        .ok()
-        .filter(|local| local.parent() == Some(local_root.as_path()));
-    let read = |path: &Path| path.is_file().then(|| fs::read(path).ok()).flatten();
-    local.as_deref().and_then(read).or_else(|| {
-        let path = Path::new(path);
-        if path.is_absolute() {
-            read(path)
-        } else {
-            read(&parent.join(path))
-        }
-    })
 }
 
 #[cfg(test)]

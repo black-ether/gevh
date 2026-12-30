@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TestDir(PathBuf);
@@ -188,8 +189,8 @@ fn bundle_reports_missing_source_ids_cost_and_window() {
         "usage": {"prompt_tokens":402,"completion_tokens":292}
     });
     fs::write(&recording, format!("{row}\n")).unwrap();
-    let session = import("gev", &recording).unwrap();
-    let output = bundle::render(&session, &recording)
+    let output = bundle::read(&recording)
+        .unwrap()
         .write_new(&temp.0.join("bundle"))
         .unwrap();
     let manifest = json_file(&output.join("manifest.json"));
@@ -250,12 +251,166 @@ fn bundle_prefers_the_session_artifact_when_both_paths_exist() {
         events.push_str(&format!("{row}\n"));
     }
     fs::write(&recording, events).unwrap();
-    let session = import("gev", &recording).unwrap();
-    let output = bundle::render(&session, &recording)
+    let output = bundle::read(&recording)
+        .unwrap()
         .write_new(&temp.0.join("bundle"))
         .unwrap();
     assert_eq!(
         fs::read(output.join("tools/t1-r1-call2-result.txt")).unwrap(),
         fs::read(local).unwrap()
     );
+}
+
+#[test]
+fn bundle_preserves_saved_evidence_and_marks_unavailable_sources() {
+    let fixture = Path::new("tests/fixtures/gev/completeness");
+    let temp = TestDir::new();
+    let output = bundle::read(&fixture.join("events.jsonl"))
+        .unwrap()
+        .write_new(&temp.0.join("bundle"))
+        .unwrap();
+    let manifest = json_file(&output.join("manifest.json"));
+    let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
+    assert_eq!(manifest["session"], "saved-completeness-id");
+    assert_eq!(manifest["title"], "Saved session title");
+    assert!(
+        transcript.starts_with("# Saved session title\n\ngev · Session `saved-completeness-id`")
+    );
+
+    let rounds = manifest["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 5);
+    let state_answer = json_file(&fixture.join("state.json"));
+    let state_answer = state_answer["last_answer"].as_str().unwrap();
+    let (answered, failed) = transcript.split_once("## Turn 2 · Round 1").unwrap();
+    assert!(answered
+        .split_once("## Turn 1 · Round 2")
+        .unwrap()
+        .1
+        .contains(state_answer));
+    assert!(!failed.contains(state_answer));
+    assert_eq!(transcript.matches(state_answer).count(), 1);
+    assert_eq!(rounds[1]["address"], "t1-r2");
+    assert_eq!(rounds[1]["answer_source"], "state.json:last_answer");
+    assert_eq!(rounds[1]["fidelity_notes"][0]["reason"], "no_content");
+    for (round, reason) in rounds[2..]
+        .iter()
+        .zip(["missing", "redacted", "hash_mismatch"])
+    {
+        assert!(round.get("answer_source").is_none());
+        let notes = round["fidelity_notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0], json!({"item":"Request payload","reason":reason}));
+        assert_eq!(notes[1], json!({"item":"Response payload","reason":reason}));
+    }
+    for expected in [
+        "A failed request with lost payloads.",
+        "Request payload unavailable (missing or not recorded).",
+        "Response payload unavailable (redacted).",
+        "Response payload unavailable (recorded hash does not match).",
+        "t1-r1-call2 · Overflow artifact unavailable (missing or not recorded).",
+        "A retained excerpt.",
+        "[1200_closed-checkpoint](segments/1200_closed-checkpoint.md)",
+        "[overflow](trimmed-results/overflow.txt)",
+    ] {
+        assert!(
+            transcript.contains(expected),
+            "missing {expected}\n{transcript}"
+        );
+    }
+    assert!(!transcript.contains("Thinking"));
+    assert!(!output.join("narration").exists());
+    assert!(!transcript.contains("Withheld fake"));
+    assert!(!transcript.contains("Mismatched fake"));
+    assert!(!fs::read_to_string(output.join("system.md"))
+        .unwrap()
+        .contains("Withheld fake"));
+
+    let items = manifest["items"].as_array().unwrap();
+    assert!(!items.iter().any(|item| item["kind"] == "thinking"));
+    for (source_path, relative, kind) in [
+        (
+            "segments/1200_closed-checkpoint.md",
+            "segments/1200_closed-checkpoint.md",
+            "context_segment",
+        ),
+        (
+            "trimmed-results/overflow.txt",
+            "trimmed-results/overflow.txt",
+            "trimmed_result",
+        ),
+        (
+            "artifacts/old-overflow-2.txt",
+            "tools/t1-r1-call1-result.txt",
+            "result",
+        ),
+    ] {
+        let expected = fs::read(fixture.join(source_path)).unwrap();
+        assert_eq!(fs::read(output.join(relative)).unwrap(), expected);
+        let item = items.iter().find(|item| item["path"] == relative).unwrap();
+        assert_eq!(item["kind"], kind);
+        assert_eq!(item["bytes"], expected.len());
+        assert_eq!(item["sha256"], format!("{:x}", Sha256::digest(expected)));
+    }
+    let calls = manifest["calls"].as_array().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "no calls from the invalid sidecar: {calls:?}"
+    );
+    assert_eq!(calls[1]["tool_call_id"], "dead");
+    assert_eq!(
+        calls[1]["fidelity_notes"][0],
+        json!({"item":"Overflow artifact","reason":"missing"})
+    );
+    assert_eq!(calls[1]["result_inline"], true);
+}
+
+#[test]
+fn transcript_cli_accepts_gev_directories_in_both_modes() {
+    let temp = TestDir::new();
+    let binary = env!("CARGO_BIN_EXE_gevh");
+    let fixture = "tests/fixtures/gev/bundle";
+    let run = |input: &Path, output: &Path, bundle: bool| {
+        let mut command = Command::new(binary);
+        command
+            .args(["--session", "gev"])
+            .arg(input)
+            .arg("--export-transcript");
+        if bundle {
+            command.arg("--bundle");
+        }
+        command.arg("--output").arg(output).output().unwrap()
+    };
+    for bundle in [false, true] {
+        let from_dir = temp.0.join(if bundle { "dir-bundle" } else { "dir.md" });
+        let from_file = temp.0.join(if bundle { "file-bundle" } else { "file.md" });
+        for (input, output) in [
+            (Path::new(fixture), &from_dir),
+            (&Path::new(fixture).join("events.jsonl"), &from_file),
+        ] {
+            let result = run(input, output, bundle);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        if bundle {
+            assert_eq!(
+                fs::read(from_dir.join("manifest.json")).unwrap(),
+                fs::read(from_file.join("manifest.json")).unwrap()
+            );
+            assert_eq!(
+                fs::read(from_dir.join("transcript.md")).unwrap(),
+                fs::read(from_file.join("transcript.md")).unwrap()
+            );
+        } else {
+            assert_eq!(fs::read(from_dir).unwrap(), fs::read(from_file).unwrap());
+        }
+        let missing = temp.0.join("missing");
+        let result = run(&temp.0, &missing, bundle);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("has no events.jsonl file"));
+        assert!(!missing.exists());
+    }
 }

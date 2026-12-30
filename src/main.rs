@@ -243,6 +243,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              gevh attach <selector> [--instance <prefix>]\n  \
                                   attach fullscreen (Ctrl+] to detach)\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
+             For gev transcript export, --session gev accepts events.jsonl or its directory.\n\
              gevh --session gev <events.jsonl> --export-transcript --bundle --output <dir>\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
@@ -260,6 +261,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .source
             .as_ref()
             .ok_or("--export-transcript requires --session codex|gev FILE")?;
+        let resolved;
+        let path = if adapter == "gev" && path.metadata()?.is_dir() {
+            resolved = path.join("events.jsonl");
+            if !resolved.is_file() {
+                return Err(format!(
+                    "gev session directory {} has no events.jsonl file",
+                    path.display()
+                )
+                .into());
+            }
+            resolved.as_path()
+        } else {
+            path.as_path()
+        };
         if !path.metadata()?.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -268,10 +283,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         if let (true, Some(destination)) = (options.bundle, &options.output) {
-            let recording = std::path::absolute(path)?;
-            let session = gevh::session::import(adapter, &recording)?;
-            let saved =
-                gevh::session::bundle::render(&session, &recording).write_new(destination)?;
+            let saved = gevh::session::bundle::read(path)?.write_new(destination)?;
             println!("wrote {}", saved.display());
             return Ok(());
         }

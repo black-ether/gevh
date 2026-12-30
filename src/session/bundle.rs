@@ -1,12 +1,20 @@
 //! Standalone gev transcript and its linked recording evidence.
 
+mod capture;
+mod saved;
 mod stats;
 mod tools;
 
 use super::markdown::{inline_code, observed, write_fenced};
 use super::model::digest;
 use super::semantic::{Content, Role, Text};
-use super::{gev, parse_recorded_timestamp, Kind, Observation, RoundResource, Session};
+use super::{
+    gev, parse_recorded_timestamp, read_recording, Ingestor, Kind, Observation, RoundResource,
+    Session, TurnState,
+};
+pub(super) use capture::Payloads;
+use capture::{FidelityNote, Unavailable};
+use saved::SavedSession;
 use serde::Serialize;
 use serde_json::{json, Value};
 use stats::{context_summary, round_window, seconds, window, TurnStats, Usage};
@@ -98,6 +106,10 @@ struct RoundIndex {
     address: String,
     source_ids: SourceIds,
     system: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fidelity_notes: Vec<FidelityNote>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_source: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -238,18 +250,6 @@ fn source_ids<'a>(
     (!ids.is_empty()).then_some(ids)
 }
 
-fn sidecar(session: &Session, recording: &Path, record: &Observation) -> Option<Value> {
-    let row = session.raw_record_value(record.line)?;
-    let bytes = gev::sidecar(recording, row)?;
-    if row["sha256"]
-        .as_str()
-        .is_some_and(|hash| digest(&bytes) != hash)
-    {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
-}
-
 fn system_document(messages: Option<Vec<(&Value, &Value)>>, tools: Option<&Value>) -> String {
     let mut document = String::from("# System prompt\n\n");
     let Some(messages) = messages else {
@@ -291,7 +291,19 @@ fn system_document(messages: Option<Vec<(&Value, &Value)>>, tools: Option<&Value
 fn link(path: &str) -> String {
     let label = path.rsplit('/').next().unwrap_or(path);
     let (address, _) = label.rsplit_once('.').unwrap_or((label, ""));
-    format!("[{address}]({path})")
+    let address = address
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    let mut destination = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            destination.push(char::from(byte));
+        } else {
+            write!(destination, "%{byte:02X}").unwrap();
+        }
+    }
+    format!("[{address}]({destination})")
 }
 
 fn timestamp(record: &Observation) -> Option<OffsetDateTime> {
@@ -317,8 +329,73 @@ fn plural(count: usize, singular: &str) -> String {
     format!("{count} {singular}{}", if count == 1 { "" } else { "s" })
 }
 
-/// Render one imported gev recording. The recording path locates its sidecars.
+/// Import one gev recording, verifying its sidecars before semantic reduction.
+pub fn read(recording: &Path) -> io::Result<Bundle> {
+    let recording = recording.canonicalize()?;
+    let mut reader = Ingestor::new_complete("gev", &recording)?;
+    reader.bundle_payloads = Some(Payloads::default());
+    read_recording(&mut reader, &recording)?;
+    reader.finish_tail();
+    let payloads = reader
+        .bundle_payloads
+        .take()
+        .expect("bundle payload capture");
+    let session = reader.finish();
+    let saved = SavedSession::read(&session, &recording);
+    Ok(render_verified(&session, &saved, &payloads))
+}
+
+/// Render from an imported gev snapshot. Reapply its captured events with
+/// verified sidecars so unavailable evidence cannot enter the bundle model.
 pub fn render(session: &Session, recording: &Path) -> Bundle {
+    let recording = std::path::absolute(recording).unwrap_or_else(|_| recording.to_owned());
+    let saved = SavedSession::read(session, &recording);
+    let mut payloads = Payloads::default();
+    if session.raw_records.is_empty() {
+        return render_verified(session, &saved, &payloads);
+    }
+    let mut verified = Session {
+        source: session.source.clone(),
+        ..Session::default()
+    };
+    for (&line, row) in &session.raw_records {
+        let bytes = payloads.verify(line, row, gev::sidecar(&recording, row));
+        gev::read(&mut verified, bytes, line, row);
+    }
+    verified.raw_records.clone_from(&session.raw_records);
+    gev::finish(&mut verified);
+    render_verified(&verified, &saved, &payloads)
+}
+
+fn final_round(round: RoundResource<'_>, response: Option<&Value>) -> bool {
+    if response.is_some_and(|payload| payload["partial"] == true) {
+        return false;
+    }
+    let end = request_records(round, "request_end").last();
+    let outcome = end.and_then(|end| end.native.get("outcome")?.as_str());
+    if matches!(
+        outcome,
+        Some("error" | "failed" | "cancelled" | "canceled" | "interrupted")
+    ) {
+        return false;
+    }
+    let finish_reason = end
+        .and_then(|end| end.native.get("finish_reason")?.as_str())
+        .or_else(|| response.and_then(|payload| payload["native"]["finish_reason"].as_str()));
+    if finish_reason == Some("tool_calls") || round.executions().next().is_some() {
+        return false;
+    }
+    match round.parent_turn().map(|turn| turn.state()) {
+        Some(TurnState::Completed) => true,
+        Some(TurnState::Failed | TurnState::Interrupted) => false,
+        _ => {
+            finish_reason == Some("stop")
+                || (finish_reason.is_none() && outcome == Some("completed"))
+        }
+    }
+}
+
+fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads) -> Bundle {
     let access = session.access();
     let mut export = Export::default();
     let mut body = String::new();
@@ -348,6 +425,25 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
             .or_default()
             .push(round);
     }
+    // last_answer survives later errors. Resolve one terminal round in the
+    // saved snapshot rather than backfilling each gap in the recording.
+    let saved_answer_round = saved.last_answer.as_ref().and_then(|_| {
+        turns
+            .values()
+            .rev()
+            .filter_map(|rounds| rounds.last())
+            .find(|&&round| {
+                let response = request_records(round, "request_end")
+                    .last()
+                    .and_then(|end| payloads.responses.get(&end.line));
+                !saved
+                    .turns
+                    .zip(round.turn().and_then(|turn| turn.parse::<u64>().ok()))
+                    .is_some_and(|(saved, recorded)| recorded > saved)
+                    && final_round(round, response)
+            })
+            .map(RoundResource::id)
+    });
 
     for (turn, rounds) in &turns {
         let mut stats = TurnStats::default();
@@ -370,6 +466,22 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
             let Content::Model(model) = round.model().content() else {
                 unreachable!("round model")
             };
+            let request_start = request_records(round, "request_start").last();
+            let response_end = request_records(round, "request_end").last();
+            let request = request_start.and_then(|record| payloads.requests.get(&record.line));
+            let response = response_end.and_then(|record| payloads.responses.get(&record.line));
+            let mut fidelity_notes = Vec::new();
+            for (item, record) in [
+                ("Request payload", request_start),
+                ("Response payload", response_end),
+            ] {
+                let reason = record.map_or(Some(Unavailable::Missing), |record| {
+                    payloads.unavailable.get(&record.line).copied()
+                });
+                if let Some(reason) = reason {
+                    fidelity_notes.push(FidelityNote::new(item, reason));
+                }
+            }
             if index == 0 {
                 let user = turn_start
                     .and_then(gev::user_question)
@@ -386,11 +498,7 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
                     writeln!(body, "\u{f007} **User:** {user}\n").unwrap();
                 }
             }
-            let request = request_records(round, "request_start")
-                .last()
-                .and_then(|record| sidecar(session, recording, record));
             let system = request
-                .as_ref()
                 .filter(|request| request["messages"].is_array())
                 .map(|request| export.system(Some(request)));
             if let Some(path) = &system {
@@ -402,12 +510,6 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
                 }
                 previous_system = system.clone();
             }
-            export.rounds.push(RoundIndex {
-                address: address.clone(),
-                source_ids: source_ids(session, round.model().records()),
-                system,
-            });
-
             let executions: Vec<_> = round.executions().collect();
             let mut answers = Vec::new();
             for message in model.outputs {
@@ -426,8 +528,34 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
                     }
                 }
             }
-            let response_end = request_records(round, "request_end").last();
-            let response = response_end.and_then(|record| sidecar(session, recording, record));
+            let mut answer_source = None;
+            if answers.is_empty() && index + 1 == rounds.len() && final_round(round, response) {
+                if response.is_some() {
+                    fidelity_notes.push(FidelityNote::new(
+                        "Final answer from response",
+                        Unavailable::NoContent,
+                    ));
+                }
+                let redacted = response_end
+                    .and_then(|record| payloads.unavailable.get(&record.line))
+                    == Some(&Unavailable::Redacted);
+                if saved_answer_round == Some(round.id()) && !redacted {
+                    if let Some(answer) = &saved.last_answer {
+                        answers.push(answer.clone());
+                        answer_source = Some("state.json:last_answer");
+                    }
+                }
+            }
+            for note in &fidelity_notes {
+                note.write(&mut body, "");
+            }
+            export.rounds.push(RoundIndex {
+                address: address.clone(),
+                source_ids: source_ids(session, round.model().records()),
+                system,
+                fidelity_notes,
+                answer_source,
+            });
             let mut thinking = model
                 .reasoning
                 .iter()
@@ -437,10 +565,7 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
             if thinking.is_empty() {
                 // Classic gev responses carried reasoning in the same payload
                 // as the answer, before it was projected as its own occurrence.
-                if let Some(text) = response
-                    .as_ref()
-                    .and_then(|response| response["reasoning"].as_str())
-                {
+                if let Some(text) = response.and_then(|response| response["reasoning"].as_str()) {
                     thinking.push_str(text);
                 }
             }
@@ -466,8 +591,8 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
                 .max();
             let start = request_records(round, "request_start").find_map(timestamp);
             let round_elapsed = start.zip(end).and_then(|(start, end)| elapsed(start, end));
-            let calls = round_calls(session, response_end, response.as_ref(), executions);
-            export.tools(&mut body, session, recording, Some(&address), calls);
+            let calls = round_calls(session, response_end, response, executions);
+            export.tools(&mut body, session, saved, payloads, Some(&address), calls);
             for answer in answers {
                 writeln!(body, "{answer}\n").unwrap();
             }
@@ -512,7 +637,8 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
         export.tools(
             &mut body,
             session,
-            recording,
+            saved,
+            payloads,
             None,
             unassociated
                 .into_iter()
@@ -520,14 +646,21 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
                 .collect(),
         );
     }
+    saved.write_context(&mut export, &mut body);
     if export.systems.is_empty() {
         export.system(None);
     }
     if let Some(row) = end_row {
         usage.prefer(Usage::recorded(&row["usage"]));
     }
-    let title = session.resolved_title();
-    let id = session.native_id();
+    let resolved_title = session.resolved_title();
+    let title = session
+        .metadata
+        .title
+        .text()
+        .or(saved.title.as_deref())
+        .or(resolved_title.text());
+    let id = session.native_id().or(saved.id.as_deref());
     let span = session.recorded_span();
     let session_bound = |event: &str| {
         session
@@ -563,7 +696,7 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
     };
     let mut transcript = format!(
         "# {}\n\ngev · Session {} · Started {started} CST · Duration {duration}\n\n{} | {} · {} · {} · {}",
-        title.text().unwrap_or("Session").lines().collect::<Vec<_>>().join(" "),
+        title.unwrap_or("Session").lines().collect::<Vec<_>>().join(" "),
         id.map_or("?".into(), inline_code), request_field("provider"), request_field("model"),
         plural(turn_count + usize::from(turns.contains_key(&(turn_count + 1))), "turn"), plural(export.rounds.len(), "round"), plural(export.calls.len(), "tool call"),
     );
@@ -581,7 +714,7 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
         transcript.push('\n');
     }
     let manifest = json!({
-        "schema": "transcript-bundle/0", "harness": "gev", "session": id, "title": title.text(),
+        "schema": "transcript-bundle/0", "harness": "gev", "session": id, "title": title,
         "inline_limits": { "command_chars": COMMAND_CHARS, "command_lines": 1, "result_chars": RESULT_CHARS, "result_lines": RESULT_LINES },
         "items": export.items, "rounds": export.rounds, "calls": export.calls,
     });

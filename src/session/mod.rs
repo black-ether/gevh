@@ -233,6 +233,7 @@ pub struct Ingestor {
     path: PathBuf,
     codex: Option<codex::State>,
     sidecars: Option<playback::Sidecars>,
+    bundle_payloads: Option<bundle::Payloads>,
     tail: Vec<u8>,
     line: usize,
     policy: IngestionPolicy,
@@ -276,6 +277,7 @@ impl Ingestor {
             path,
             codex,
             sidecars: None,
+            bundle_payloads: None,
             tail: vec![],
             line: 0,
             policy,
@@ -325,6 +327,11 @@ impl Ingestor {
                         if defer && gev::pending(&row, payload.as_deref()) {
                             return false;
                         }
+                        let payload = if let Some(capture) = &mut self.bundle_payloads {
+                            capture.verify(n, &row, payload)
+                        } else {
+                            payload
+                        };
                         gev::read(s, payload, n, &row);
                     }
                     Some(state) => state.read(s, n, &row, self.policy),
@@ -357,10 +364,14 @@ impl Ingestor {
         }
     }
 
-    pub fn finish(mut self) -> Session {
+    fn finish_tail(&mut self) {
         if !self.tail.is_empty() {
             self.record(false);
         }
+    }
+
+    pub fn finish(mut self) -> Session {
+        self.finish_tail();
         if let Some(mut state) = self.codex {
             state.finish(&mut self.session)
         } else {
@@ -373,11 +384,16 @@ impl Ingestor {
 
 pub fn import(adapter: &str, path: &Path) -> io::Result<Session> {
     let mut reader = Ingestor::new_complete(adapter, path)?;
+    read_recording(&mut reader, path)?;
+    Ok(reader.finish())
+}
+
+fn read_recording(reader: &mut Ingestor, path: &Path) -> io::Result<()> {
     let mut file = File::open(path)?;
     let mut buf = [0; 16384];
     loop {
         match file.read(&mut buf) {
-            Ok(0) => return Ok(reader.finish()),
+            Ok(0) => return Ok(()),
             Ok(n) => reader.push(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
