@@ -19,7 +19,9 @@ Keep the output verbatim.
 I’ll keep the output as written.
 
 
-**Thinking:** [t1-r1-thinking](narration/t1-r1-thinking.md)
+First thought.
+Second thought.  
+
 
 **Tools:** `echo short` · call1 exit 0 / 0.070s · call2 exit 0 / 0.080s
 

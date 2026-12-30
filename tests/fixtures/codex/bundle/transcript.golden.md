@@ -16,7 +16,7 @@ Thinking unavailable (encrypted).
 
  **Agent:** Checking the fixture.
 
-**Thinking:** [t1-r1-thinking](narration/t1-r1-thinking.md)
+Visible fixture thought.
 
 **Tools:** `echo inline` · call1
 

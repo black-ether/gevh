@@ -55,7 +55,7 @@ fn golden_gev_bundle_links_index_and_evidence() {
             link_count += 1;
         }
     }
-    assert_eq!(link_count, 9);
+    assert_eq!(link_count, 8);
 
     let manifest = json_file(&output.join("manifest.json"));
     assert_eq!(manifest["schema"], "transcript-bundle/0");
@@ -125,10 +125,10 @@ fn golden_gev_bundle_links_index_and_evidence() {
 
     let response1 = json_file(&source.join("payloads/response-1.json"));
     assert!(transcript.contains(response1["content"].as_str().unwrap()));
-    assert_eq!(
-        fs::read(output.join("narration/t1-r1-thinking.md")).unwrap(),
-        response1["reasoning"].as_str().unwrap().as_bytes()
-    );
+    assert!(transcript.contains(response1["reasoning"].as_str().unwrap()));
+    assert!(!transcript.contains("**Thinking:**"));
+    assert!(!output.join("narration/t1-r1-thinking.md").exists());
+    assert!(!items.iter().any(|item| item["kind"] == "thinking"));
     let response2 = json_file(&source.join("payloads/response-2.json"));
     for (response, index, address) in [
         (&response1, 1, "t1-r1-call2"),
@@ -526,17 +526,19 @@ fn only_modes_project_narration_and_tools_or_keep_whole_failed_rounds() {
     let manifest = json_file(&destination.join("manifest.json"));
     assert_eq!(manifest["selection"]["only"], "narration");
     assert!(addresses(&manifest["calls"]).is_empty());
-    assert!(destination.join("narration/t1-r1-thinking.md").is_file());
+    assert!(!destination.join("narration/t1-r1-thinking.md").exists());
     assert!(!destination.join("tools").exists());
     let narration = fs::read_to_string(destination.join("transcript.md")).unwrap();
     for text in [
         "**User:** Inspect the fixture.",
         "**Agent:** Checking **the fixture**.",
         "Here is the final line.",
-        "[t1-r1-thinking](narration/t1-r1-thinking.md)",
+        "First thought.",
+        "Second thought.",
     ] {
         assert!(narration.contains(text), "{text}");
     }
+    assert!(!narration.contains("**Thinking:**"));
     for text in ["**Tools:**", "echo short", "↓", "Continue."] {
         assert!(!narration.contains(text), "{text}");
     }
@@ -769,7 +771,7 @@ fn default_exports_match_pre_slice_recordings_byte_for_byte() {
     let manifest_bytes = fs::read(bundle.join("manifest.json")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(manifest_bytes)),
-        "8d4b5ed0ea3d9039aa4f3e314097a55cfedd670e2dfa08fca7de321f811a332e"
+        "0e41f8a040b0f82560b03876f4f4de14dafce435d63b5735bfebd91b6c5c689c"
     );
     for args in [
         ["--format", "ndjson"],
@@ -834,7 +836,7 @@ fn golden_codex_bundle_links_index_compaction_and_honesty() {
             link_count += 1;
         }
     }
-    assert_eq!(link_count, 6);
+    assert_eq!(link_count, 5);
 
     let manifest = json_file(&output.join("manifest.json"));
     assert_eq!(manifest["schema"], "transcript-bundle/0");
@@ -864,10 +866,10 @@ fn golden_codex_bundle_links_index_compaction_and_honesty() {
         );
         assert_eq!(item["sha256"], format!("{:x}", Sha256::digest(bytes)));
     }
-    assert_eq!(
-        fs::read(output.join("narration/t1-r1-thinking.md")).unwrap(),
-        b"Visible fixture thought."
-    );
+    assert!(transcript.contains("Visible fixture thought."));
+    assert!(!transcript.contains("**Thinking:** [t1-r1-thinking]"));
+    assert!(!output.join("narration/t1-r1-thinking.md").exists());
+    assert!(!items.iter().any(|item| item["kind"] == "thinking"));
     assert_eq!(
         fs::read(output.join("narration/compaction-1.md")).unwrap(),
         b"Compacted fixture summary."
@@ -1210,11 +1212,9 @@ fn codex_system_variants_ignore_volatile_developer_instructions() {
         .next()
         .unwrap()
         .contains("Thinking unavailable (encrypted)."));
-    assert!(transcript.contains("**Thinking:** [t3-r1-thinking](narration/t3-r1-thinking.md)"));
-    assert_eq!(
-        fs::read(output.join("narration/t3-r1-thinking.md")).unwrap(),
-        b"Readable third thought."
-    );
+    assert!(transcript.contains("Readable third thought."));
+    assert!(!transcript.contains("**Thinking:** [t3-r1-thinking]"));
+    assert!(!output.join("narration/t3-r1-thinking.md").exists());
     let manifest = json_file(&output.join("manifest.json"));
     let rounds = manifest["rounds"].as_array().unwrap();
     assert_eq!(
@@ -1238,6 +1238,122 @@ fn codex_system_variants_ignore_volatile_developer_instructions() {
         manifest["fidelity_notes"],
         json!([{"item":"Thinking","reason":"encrypted"}])
     );
+}
+
+fn assert_thinking_rendering(recording: &Path, thinking: &str, spills: bool) {
+    let temp = TestDir::new();
+    let output = bundle::read(recording)
+        .unwrap()
+        .write_new(&temp.0.join("bundle"))
+        .unwrap();
+    let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
+    let manifest = json_file(&output.join("manifest.json"));
+    let items = manifest["items"].as_array().unwrap();
+    let path = output.join("narration/t1-r1-thinking.md");
+    if spills {
+        assert!(transcript.contains("**Thinking:** [t1-r1-thinking](narration/t1-r1-thinking.md)"));
+        assert!(!transcript.contains(thinking));
+        assert_eq!(fs::read(&path).unwrap(), thinking.as_bytes());
+        assert!(items.iter().any(
+            |item| item["kind"] == "thinking" && item["path"] == "narration/t1-r1-thinking.md"
+        ));
+    } else {
+        assert!(transcript.contains(thinking));
+        assert!(!transcript.contains("**Thinking:**"));
+        assert!(!path.exists());
+        assert!(!items.iter().any(|item| item["kind"] == "thinking"));
+    }
+}
+
+fn write_gev_thinking(temp: &TestDir, thinking: &str) -> PathBuf {
+    let recording = temp.0.join("events.jsonl");
+    let payloads = temp.0.join("payloads");
+    if !payloads.exists() {
+        fs::create_dir(&payloads).unwrap();
+    }
+    let request = json!({
+        "messages": [
+            {"role": "system", "content": "System rules."},
+            {"role": "user", "content": "Question."}
+        ],
+        "model": "fixture-model"
+    });
+    let response = json!({
+        "content": "Answer.",
+        "reasoning": thinking,
+        "native": {"finish_reason": "stop", "tool_calls": []}
+    });
+    fs::write(temp.0.join("payloads/request-1.json"), request.to_string()).unwrap();
+    fs::write(
+        temp.0.join("payloads/response-1.json"),
+        response.to_string(),
+    )
+    .unwrap();
+    let events = [
+        json!({"kind":"session_start","ts":"2026-12-29T16:00:00.000Z","session_id":"thinking-fixture","record_seq":1,"title":"Thinking fixture","provider":"Fixture","model":"fixture-model"}),
+        json!({"kind":"turn_start","ts":"2026-12-29T16:00:00.010Z","session_id":"thinking-fixture","record_seq":2,"turn_id":1,"question":"Question."}),
+        json!({"kind":"request_start","ts":"2026-12-29T16:00:00.020Z","session_id":"thinking-fixture","record_seq":3,"turn_id":1,"request_id":1,"payload":"payloads/request-1.json"}),
+        json!({"kind":"request_end","ts":"2026-12-29T16:00:00.030Z","session_id":"thinking-fixture","record_seq":4,"turn_id":1,"request_id":1,"response":"payloads/response-1.json","finish_reason":"stop"}),
+        json!({"kind":"turn_end","ts":"2026-12-29T16:00:00.040Z","session_id":"thinking-fixture","record_seq":5,"turn_id":1}),
+        json!({"kind":"session_end","ts":"2026-12-29T16:00:00.050Z","session_id":"thinking-fixture","record_seq":6}),
+    ];
+    fs::write(
+        &recording,
+        events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    recording
+}
+
+#[test]
+fn bundled_gev_thinking_inlines_at_600_chars_and_spills_longer() {
+    let temp = TestDir::new();
+    for (thinking, spills) in [("s".repeat(600), false), ("l".repeat(601), true)] {
+        let recording = write_gev_thinking(&temp, &thinking);
+        assert_thinking_rendering(&recording, &thinking, spills);
+    }
+}
+
+#[test]
+fn bundled_codex_thinking_inlines_at_600_chars_and_spills_longer() {
+    let temp = TestDir::new();
+    for (thinking, spills) in [("s".repeat(600), false), ("l".repeat(601), true)] {
+        let rows = vec![
+            json!({
+                "type": "session_meta", "timestamp": "2026-12-29T16:00:00.000Z",
+                "payload": {
+                    "id": "thinking-fixture", "session_id": "thinking-fixture",
+                    "timestamp": "2026-12-29T16:00:00.000Z", "cwd": "/fixture",
+                    "model_provider": "fixture-provider",
+                    "base_instructions": {"text": "Base thinking rules."}
+                }
+            }),
+            json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.010Z","payload":{"type":"task_started","turn_id":"turn-1"}}),
+            json!({
+                "type": "response_item", "timestamp": "2026-12-29T16:00:00.020Z",
+                "payload": {
+                    "type": "message", "role": "user", "id": "user-1",
+                    "content": [{"type": "input_text", "text": "Question."}]
+                }
+            }),
+            json!({
+                "type": "response_item", "timestamp": "2026-12-29T16:00:00.030Z",
+                "metadata": {"history_sequence": 1, "sampled_through_sequence": 1},
+                "payload": {
+                    "type": "reasoning", "id": "reason-1", "response_id": "resp-1",
+                    "summary": [{"type": "summary_text", "text": thinking}]
+                }
+            }),
+            codex_assistant(2, 1, "resp-1", "Answer."),
+            codex_usage("resp-1", "turn-1"),
+            json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.100Z","payload":{"type":"task_complete","turn_id":"turn-1","duration_ms":10}}),
+        ];
+        let recording = write_codex_rollout(&temp, "rollout-thinking.jsonl", &rows);
+        assert_thinking_rendering(&recording, &thinking, spills);
+    }
 }
 
 #[test]

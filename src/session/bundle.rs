@@ -35,6 +35,7 @@ use tools::{retrieval_query, round_calls, CallEvidence, CallIndex};
 const COMMAND_CHARS: usize = 60;
 const RESULT_LINES: usize = 3;
 const RESULT_CHARS: usize = 600;
+const THINKING_CHARS: usize = 600;
 
 /// Files with bundle-relative paths and final bytes, ready for a destination.
 #[derive(Default)]
@@ -1064,7 +1065,9 @@ fn render_markdown(
                 answer_source: text.answer_source,
             });
             if let Some(thinking) = text.thinking {
-                if bundled {
+                if bundled && thinking.text.chars().count() <= THINKING_CHARS {
+                    writeln!(body, "{}\n", thinking.text).unwrap();
+                } else if bundled {
                     let path = format!("narration/{address}-thinking.md");
                     writeln!(body, "**Thinking:** {}\n", link(&path)).unwrap();
                     export.spill(path, "thinking", thinking.text.into_bytes(), None, None);
